@@ -1,6 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from __future__ import annotations
 
+import functools
+import logging
 import math
 import os
 from dataclasses import dataclass
@@ -43,15 +45,21 @@ from megatron.core.tensor_parallel.mappings import (
     gather_from_tensor_model_parallel_region,
     scatter_to_sequence_parallel_region,
 )
-from megatron.core.transformer.attention import Attention, LinearProjBuilder
+from megatron.core.transformer.attention import (
+    Attention,
+    LinearProjBuilder,
+    resolve_absorbed_mla_decode_kernel,
+)
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.mla_qk_norm_config import QKNormConfigResolver
+from megatron.core.transformer.module import estimate_layer_flops
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module, name_kwarg_if_accepted
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import (
     deprecate_inference_params,
     get_pg_size,
+    log_single_rank,
     make_tp_sharded_tensor_for_checkpoint,
 )
 
@@ -60,11 +68,13 @@ try:
         _FusedMLARoPEKVSplit,
         fused_apply_mla_rope_for_kv,
         fused_apply_mla_rope_for_q,
+        fused_mla_rope_kv_split_emb_grad,
     )
 except:
     _FusedMLARoPEKVSplit = None
     fused_apply_mla_rope_for_kv = None
     fused_apply_mla_rope_for_q = None
+    fused_mla_rope_kv_split_emb_grad = None
 
 
 if HAVE_TE:
@@ -94,6 +104,26 @@ if HAVE_TE:
     except ImportError:
         # Older TE lacks the fused MLA key/value split + RoPE + MXFP8 quantize kernel.
         fused_mla_kv_rope_mxfp8 = None
+    try:
+        from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+            fused_mla_q_rope_backward_,
+            fused_mla_q_rope_mxfp8,
+        )
+    except ImportError:
+        # Older TE lacks the query RoPE + MXFP8 kernel and the kernels writing the attention
+        # scale layout (fused_mla_kv_rope_mxfp8's transpose_swizzle_scales).
+        fused_mla_q_rope_mxfp8 = None
+        fused_mla_q_rope_backward_ = None
+    try:
+        from transformer_engine.pytorch.attention.dot_product_attention.utils import (
+            fused_mla_kv_split_backward_mxfp8,
+            fused_mla_q_rope_backward_mxfp8,
+        )
+    except ImportError:
+        # Older TE lacks the RoPE backward kernels that write the MXFP8 up-projection gradients.
+        fused_mla_kv_split_backward_mxfp8 = None
+        fused_mla_q_rope_backward_mxfp8 = None
+    from transformer_engine.common.recipe import Format
     from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
     from transformer_engine.pytorch.quantized_tensor import QuantizedTensor
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
@@ -120,14 +150,33 @@ else:
         mxfp8_quantize_only,
         mxfp8_transpose_swizzle,
         fused_mla_kv_rope_mxfp8,
+        fused_mla_q_rope_mxfp8,
+        fused_mla_q_rope_backward_,
+        fused_mla_kv_split_backward_mxfp8,
+        fused_mla_q_rope_backward_mxfp8,
+        Format,
         FP8GlobalStateManager,
         QuantizedTensor,
         MXFP8Quantizer,
-    ) = (None, None, None, None, None, None, None, None, None, None, None, None, None, None, None)
+    ) = (None,) * 20
 
 if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.packed_seq_params import PackedSeqParams
+
+logger = logging.getLogger(__name__)
+
+
+@functools.lru_cache(maxsize=None)
+def _warn_unabsorbed_decode(reason: str) -> None:
+    """Warn, once per reason, that MLA layers decode without an absorbed kernel."""
+    log_single_rank(
+        logger,
+        logging.WARNING,
+        f"Dynamic MLA decode steps run unabsorbed: {reason}. Each decode step up-projects "
+        "the layer's whole latent cache to keys and values and runs FlashAttention over them, "
+        "as a mixed step does, which makes decoding much slower.",
+    )
 
 
 class _QuantizeKVForFusedAttn(torch.autograd.Function):
@@ -170,9 +219,18 @@ class _FusedKVRoPEQuantForFusedAttn(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, kv, k_pos_emb, cos, sin, emb_dim, k_dim, v_dim):
-        """Split kv, apply RoPE to k_pos_emb and quantize key and value"""
-        key, value = fused_mla_kv_rope_mxfp8(kv, k_pos_emb, cos, sin, v_dim)
+    def forward(
+        ctx, kv, k_pos_emb, cos, sin, emb_dim, k_dim, v_dim, transpose_swizzle_scales=False
+    ):
+        """Split kv, apply RoPE to k_pos_emb and quantize key and value. With
+        transpose_swizzle_scales, the scales are written in attention's layout (as
+        mxfp8_transpose_swizzle would leave them)."""
+        if transpose_swizzle_scales:
+            key, value = fused_mla_kv_rope_mxfp8(
+                kv, k_pos_emb, cos, sin, v_dim, transpose_swizzle_scales=True
+            )
+        else:
+            key, value = fused_mla_kv_rope_mxfp8(kv, k_pos_emb, cos, sin, v_dim)
         ctx.save_for_backward(cos, sin)
         ctx.emb_dim, ctx.k_dim, ctx.v_dim = emb_dim, k_dim, v_dim
         ctx.cu_seqlens_kv, ctx.cp_rank, ctx.cp_size = None, 0, 1
@@ -183,7 +241,133 @@ class _FusedKVRoPEQuantForFusedAttn(torch.autograd.Function):
     def backward(ctx, dk, dv):
         """Attention returns bf16 key and value gradients"""
         d_kv, d_emb = _FusedMLARoPEKVSplit.backward(ctx, dk, dv)[:2]
-        return d_kv, d_emb, None, None, None, None, None
+        return d_kv, d_emb, None, None, None, None, None, None
+
+
+class _FusedQRoPEQuantForFusedAttn(torch.autograd.Function):
+    """Apply RoPE to the query and quantize it to MXFP8 in one TE kernel, with the scales in
+    attention's layout.
+
+    The output is that of _QuantizeQueryForFusedAttn(fused_apply_mla_rope_for_q(q)) after
+    mxfp8_transpose_swizzle. The backward is the query RoPE backward of
+    fused_apply_mla_rope_for_q (same BF16 operations), in place on the query gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, q, cos, sin):
+        """Apply RoPE to the query and quantize it"""
+        query = fused_mla_q_rope_mxfp8(q, cos, sin)
+        ctx.save_for_backward(cos, sin)
+        return query
+
+    @staticmethod
+    def backward(ctx, dq):
+        """Attention returns a bf16 query gradient"""
+        cos, sin = ctx.saved_tensors
+        return fused_mla_q_rope_backward_(dq.contiguous(), cos, sin), None, None
+
+
+class _FusedQUpProjRoPEQuantForFusedAttn(torch.autograd.Function):
+    """_FusedQRoPEQuantForFusedAttn on the query projection output [num_tokens, n * d], whose
+    gradient is returned already quantized to MXFP8.
+
+    The backward applies the query RoPE backward and quantizes the result as the projection's
+    grad_output (row-wise and column-wise, GEMM-swizzled scales, E4M3) in one TE kernel. TE's
+    linear layers use a quantized grad_output as is, so the BF16 gradient is neither written nor
+    quantized again. Bitwise identical to _FusedQRoPEQuantForFusedAttn followed by TE's
+    quantization of the BF16 gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, q_proj_out, cos, sin, num_heads):
+        """Apply RoPE to the query and quantize it"""
+        s, b, n = q_proj_out.shape
+        query = fused_mla_q_rope_mxfp8(q_proj_out.view(s, b, num_heads, n // num_heads), cos, sin)
+        ctx.save_for_backward(cos, sin)
+        return query
+
+    @staticmethod
+    def backward(ctx, dq):
+        """Attention returns a bf16 query gradient"""
+        cos, sin = ctx.saved_tensors
+        return fused_mla_q_rope_backward_mxfp8(dq.contiguous(), cos, sin), None, None, None
+
+
+class _FusedKVUpProjRoPEQuantForFusedAttn(torch.autograd.Function):
+    """_FusedKVRoPEQuantForFusedAttn (attention scale layout) on the key/value up-projection
+    output [num_tokens, n * (k_dim + v_dim)], whose gradient is returned already quantized to
+    MXFP8.
+
+    The backward writes the key/value split gradient as the projection's grad_output (row-wise and
+    column-wise MXFP8, GEMM-swizzled scales, E4M3) in one TE kernel, and the k_pos_emb gradient
+    with the Triton key/value split backward kernel (same autotuned config, same bits). Bitwise
+    identical to _FusedKVRoPEQuantForFusedAttn followed by TE's quantization of the BF16 gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, kv_proj_out, k_pos_emb, cos, sin, num_heads, emb_dim, k_dim, v_dim):
+        """Split kv, apply RoPE to k_pos_emb and quantize key and value"""
+        s, b, n = kv_proj_out.shape
+        kv = kv_proj_out.view(s, b, num_heads, n // num_heads)
+        key, value = fused_mla_kv_rope_mxfp8(
+            kv, k_pos_emb, cos, sin, v_dim, transpose_swizzle_scales=True
+        )
+        ctx.save_for_backward(cos, sin)
+        ctx.emb_dim, ctx.k_dim, ctx.v_dim = emb_dim, k_dim, v_dim
+        return key, value
+
+    @staticmethod
+    def backward(ctx, dk, dv):
+        """Attention returns bf16 key and value gradients"""
+        cos, sin = ctx.saved_tensors
+        dk, dv = dk.contiguous(), dv.contiguous()
+        d_emb = fused_mla_rope_kv_split_emb_grad(dk, cos, sin, ctx.emb_dim, ctx.k_dim, ctx.v_dim)
+        d_kv = fused_mla_kv_split_backward_mxfp8(dk, dv, ctx.k_dim)
+        return d_kv, d_emb, None, None, None, None, None, None
+
+
+def _quantizes_grad_output_to_mxfp8_e4m3(projection: torch.nn.Module) -> bool:
+    """Whether the TE linear ``projection``, as set up by its last forward, runs an FP8 backward
+    that quantizes its grad_output to MXFP8 E4M3 (so that an MXFP8 E4M3 grad_output with
+    GEMM-swizzled scales is used as is)."""
+    fp8_meta = getattr(projection, "fp8_meta", None)
+    if not getattr(projection, "fp8", False) or not isinstance(fp8_meta, dict):
+        return False
+    # TE's debug tools (e.g. DisableQuantizationGEMM) may run this iteration's backward in high
+    # precision or through debug quantizers, which need the BF16 grad_output.
+    if getattr(projection, "debug_enabled_in_this_iteration", False):
+        return False
+    recipe = fp8_meta.get("recipe")
+    return (
+        recipe is not None
+        and recipe.mxfp8()
+        and recipe.fp8_format == Format.E4M3
+        and getattr(recipe, "backward_override", None) is None
+    )
+
+
+# TE's query RoPE + MXFP8 kernel and the key/value kernel writing attention's scale layout use
+# 32-bit offsets: they reject a BF16 key/value up-projection output [s, b, h, 256] of 2 GiB or more.
+_FUSED_MLA_QKV_ROPE_QUANT_MAX_KV_BYTES = 2**31
+_logged_fused_mla_qkv_rope_quant_size = False
+
+
+def _fits_fused_mla_qkv_rope_quant_kernels(kv: torch.Tensor) -> bool:
+    """Whether TE's fused query (and attention-layout key/value) RoPE + MXFP8 kernels accept the
+    key/value up-projection output ``kv`` [s, b, h, 256]; logs once when it is too large."""
+    global _logged_fused_mla_qkv_rope_quant_size
+    if kv.shape[2] % 2 != 0:
+        return False
+    if kv.numel() * kv.element_size() < _FUSED_MLA_QKV_ROPE_QUANT_MAX_KV_BYTES:
+        return True
+    if not _logged_fused_mla_qkv_rope_quant_size:
+        _logged_fused_mla_qkv_rope_quant_size = True
+        logger.info(
+            f"use_fused_mla_kv_rope_quant: the key/value up-projection output {tuple(kv.shape)} "
+            "is at or above the 2 GiB limit of the fused MLA query RoPE + MXFP8 kernel; the "
+            "query is RoPE'd and quantized separately."
+        )
+    return False
 
 
 # Transformer Engine's DotProductAttention reads these once, when it is imported; mirror that.
@@ -353,6 +537,23 @@ class MultiLatentAttention(Attention):
             and self.config.qk_pos_emb_head_dim == 64
             and self.config.v_head_dim == 128
         )
+        # When TE has it, use_fused_mla_kv_rope_quant also runs the query RoPE and quantization in
+        # one TE kernel, with both kernels writing the scales in attention's layout (no separate
+        # scale permute and swizzle). Same bits; an older TE keeps the key/value-only path.
+        self._use_fused_qkv_rope_quant = (
+            self._use_fused_kv_rope_quant
+            and fused_mla_q_rope_mxfp8 is not None
+            and self.config.qk_head_dim + self.config.qk_pos_emb_head_dim == 192
+        )
+        # On top of that, when TE has them: the RoPE backward kernels write the up-projections'
+        # gradients already quantized to MXFP8, for the projections' backward to use as is. Same
+        # bits.
+        self._use_fused_up_proj_grad_quant = (
+            self._use_fused_qkv_rope_quant
+            and fused_mla_q_rope_backward_mxfp8 is not None
+            and fused_mla_kv_split_backward_mxfp8 is not None
+            and fused_mla_rope_kv_split_emb_grad is not None
+        )
 
         mscale = _yarn_get_mscale(self.config.rotary_scaling_factor, self.config.mscale_all_dim)
         self.softmax_scale = (
@@ -365,6 +566,13 @@ class MultiLatentAttention(Attention):
             )
         )
         self.cache_mla_latents = self.config.cache_mla_latents
+        # The kernel for absorbed decode over the cached latents on this device, or None if
+        # none covers this layer (see _absorbs_cached_latents).
+        self.absorbed_decode_kernel = None
+        if self.cache_mla_latents:
+            self.absorbed_decode_kernel, reason = resolve_absorbed_mla_decode_kernel(self.config)
+            if self.absorbed_decode_kernel is None and not self.batch_invariant_mode:
+                _warn_unabsorbed_decode(reason)
 
         if self.config.rope_type == "rope":
             self.rotary_pos_emb = RotaryEmbedding(
@@ -478,6 +686,23 @@ class MultiLatentAttention(Attention):
                 self.core_attention.hidden_size_per_attention_head_v = orig_v_head_dim
 
         return _trim_mla_core_attention_output(core_attn_out, need_v_pad, orig_v_dim, padded_v_dim)
+
+    def _absorbs_cached_latents(self, inference_context: BaseInferenceContext) -> bool:
+        """Whether this step attends over the cached latents with absorbed attention.
+
+        Only decode-only steps absorb, and only where a decode kernel covers this layer
+        (``absorbed_decode_kernel``: FlashMLA, on SM90). Every other step up-projects the cached
+        latents and runs unabsorbed attention, the math training uses. Batch-invariant mode never
+        absorbs: FlashMLA derives its split-KV schedule from the whole batch, and absorbed and
+        unabsorbed attention round differently, so a request's output would depend on its
+        co-batch.
+        """
+        return (
+            self.cache_mla_latents
+            and self.absorbed_decode_kernel is not None
+            and not self.batch_invariant_mode
+            and inference_context.is_decode_only()
+        )
 
     def forward(
         self,
@@ -613,6 +838,9 @@ class MultiLatentAttention(Attention):
                 q, k, v = (query, key, value)
                 cu_query_lengths, max_seqlen_q = inference_context.cu_query_lengths()
                 cu_kv_lengths, kv_lengths, max_seqlen_k = inference_context.cu_kv_lengths()
+                # Absorbed steps run the FlashMLA decode kernel over the latents; all others run
+                # the varlen kernel over the up-projected keys and values.
+                absorbed = self._absorbs_cached_latents(inference_context)
 
                 core_attn_out = self.flash_decode_and_prefill(
                     q,
@@ -624,10 +852,11 @@ class MultiLatentAttention(Attention):
                     cu_kv_lengths,
                     kv_lengths,
                     block_table,
-                    inference_context.is_decode_only(),
+                    absorbed,
+                    softmax_offset=self._get_inference_softmax_offset(),
                 )
                 # Only rearrange if not in absorption mode (Flash MLA handles format correctly)
-                if not inference_context.is_decode_only():
+                if not absorbed:
                     core_attn_out = rearrange(core_attn_out, 's b h d -> s b (h d)')
                 needs_output_trim = need_v_pad
             forced = [
@@ -640,7 +869,7 @@ class MultiLatentAttention(Attention):
             )
 
         # We are doing absorption with cache mla latents and decode mode.
-        if self.cache_mla_latents and inference_context.is_decode_only():
+        if self._absorbs_cached_latents(inference_context):
             # core_attn_out = self.self.up_v_layer(core_attn_out)
             core_attn_out = torch.einsum("sbhc,hdc->sbhd", core_attn_out, self.up_v_weight)
             core_attn_out = core_attn_out.contiguous()
@@ -676,6 +905,61 @@ class MultiLatentAttention(Attention):
         return output, bias
 
 
+def mla_projection_flops_per_token(config: MLATransformerConfig) -> float:
+    """Count the Q, KV, and output projection work shared by dense and sparse MLA."""
+    q_dim = config.qk_head_dim + config.qk_pos_emb_head_dim
+    q_term = (
+        config.hidden_size * config.num_attention_heads * q_dim
+        if config.q_lora_rank is None
+        else config.q_lora_rank * (config.hidden_size + config.num_attention_heads * q_dim + 1)
+    )
+    return 2 * (
+        q_term
+        + config.kv_lora_rank
+        * (
+            config.hidden_size
+            + config.num_attention_heads * (config.qk_head_dim + config.v_head_dim)
+            + 1
+        )
+        + config.hidden_size * config.qk_pos_emb_head_dim
+        + config.num_attention_heads * config.v_head_dim * config.hidden_size
+    )
+
+
+def mla_attention_flops(
+    config: MLATransformerConfig,
+    *,
+    total_real_tokens_in_batch: float,
+    seqlen_squared_sum_in_batch: float,
+    absorbed_mla: bool = False,
+) -> float:
+    """Count MLA projections and attention for one forward pass, excluding the indexer."""
+    from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import (
+        DSALayerConfig,
+    )
+    from megatron.core.transformer.mla_layer_config import MLALayerConfig
+
+    if isinstance(config, DSALayerConfig) or (
+        (absorbed_mla or not isinstance(config, MLALayerConfig))
+        and config.experimental_attention_variant == "dsa"
+    ):
+        from megatron.core.transformer.experimental_attention_variant.dsa import dsa_attention_flops
+
+        return dsa_attention_flops(
+            config,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+            absorbed_mla=absorbed_mla,
+        )
+
+    q_dim = config.qk_head_dim + config.qk_pos_emb_head_dim
+    projections = total_real_tokens_in_batch * mla_projection_flops_per_token(config)
+    attention = (
+        seqlen_squared_sum_in_batch * config.num_attention_heads * (q_dim + config.v_head_dim)
+    )
+    return projections + attention
+
+
 class MLASelfAttention(MultiLatentAttention):
     """MLA Self-attention layer class
 
@@ -683,53 +967,24 @@ class MLASelfAttention(MultiLatentAttention):
     and returns output of the same size.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: MLATransformerConfig,
+        self,
         *,
-        total_real_tokens_in_batch: float,
-        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+        **batch_stats: float,
     ) -> float:
-        """Estimate forward MLA projections and attention, excluding any DSA indexer."""
-        from megatron.core.transformer.experimental_attention_variant.dsa_layer_config import (
-            DSALayerConfig,
-        )
-        from megatron.core.transformer.mla_layer_config import MLALayerConfig
-
-        if isinstance(config, DSALayerConfig) or (
-            not isinstance(config, MLALayerConfig)
-            and config.experimental_attention_variant == "dsa"
-        ):
-            from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
-
-            return DSAttention.estimate_flops(
-                config,
-                total_real_tokens_in_batch=total_real_tokens_in_batch,
-                seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+        """Include the constructed sparse core's indexer and optional backward work."""
+        if getattr(self.core_attention, "requires_dsa_inputs", False):
+            return estimate_layer_flops(
+                self.core_attention,
                 absorbed_mla=False,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
             )
-        q_dim = config.qk_head_dim + config.qk_pos_emb_head_dim
-        q_term = (
-            config.hidden_size * config.num_attention_heads * q_dim
-            if config.q_lora_rank is None
-            else config.q_lora_rank * (config.hidden_size + config.num_attention_heads * q_dim + 1)
-        )
-        projections = 2 * (
-            q_term
-            + config.kv_lora_rank
-            * (
-                config.hidden_size
-                + config.num_attention_heads * (config.qk_head_dim + config.v_head_dim)
-                + 1
-            )
-            + config.hidden_size * config.qk_pos_emb_head_dim
-            + config.num_attention_heads * config.v_head_dim * config.hidden_size
-        )
-        return (
-            total_real_tokens_in_batch * projections
-            + seqlen_squared_sum_in_batch * config.num_attention_heads * (q_dim + config.v_head_dim)
-        )
+        forward = mla_attention_flops(self.config, absorbed_mla=False, **batch_stats)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -998,22 +1253,33 @@ class MLASelfAttention(MultiLatentAttention):
         # QKV down projection and layernorm
         # =========================================
         q_compressed, kv_combined = self._qkv_down_projection(hidden_states)
+        # With sequence parallelism, kv_compressed can stay split along the sequence, since the
+        # column-parallel linear_kv_up_proj gathers it. The latent KV cache instead stores every
+        # token's latent on each TP rank (latents are shared by all heads), so when caching
+        # latents, kv_compressed keeps the full sequence, as k_pos_emb does.
+        sequence_parallel = get_pg_size(self.tp_group) > 1 and self.config.sequence_parallel
         if kv_combined.size(-1) != self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim:
             # kv_combined: [s, b, (kv_lora_rank + qk_pos_emb_head_dim)]
-            kv_combined = gather_from_tensor_model_parallel_region(kv_combined)
+            kv_combined = gather_from_tensor_model_parallel_region(kv_combined, group=self.tp_group)
             # kv_compressed:[s, b, kv_lora_rank], k_pos_emb: [s, b, qk_pos_emb_head_dim]
             kv_compressed, k_pos_emb = torch.split(
                 kv_combined, [self.config.kv_lora_rank, self.config.qk_pos_emb_head_dim], dim=-1
             )
-            if self.config.sequence_parallel:
+            if sequence_parallel and not self.cache_mla_latents:
                 # kv_compressed:[s / TP, b, kv_lora_rank]
-                kv_compressed = scatter_to_sequence_parallel_region(kv_compressed)
+                kv_compressed = scatter_to_sequence_parallel_region(
+                    kv_compressed, group=self.tp_group
+                )
         else:
+            if sequence_parallel and self.cache_mla_latents:
+                # kv_combined: [s, b, (kv_lora_rank + qk_pos_emb_head_dim)]
+                kv_combined = gather_from_sequence_parallel_region(kv_combined, group=self.tp_group)
             # kv_compressed:[s / TP, b, kv_lora_rank], k_pos_emb: [s / TP, b, qk_pos_emb_head_dim]
+            # (both [s, ...] if gathered above)
             kv_compressed, k_pos_emb = torch.split(
                 kv_combined, [self.config.kv_lora_rank, self.config.qk_pos_emb_head_dim], dim=-1
             )
-            if get_pg_size(self.tp_group) > 1 and self.config.sequence_parallel:
+            if sequence_parallel and not self.cache_mla_latents:
                 # k_pos_emb: [s, b, qk_pos_emb_head_dim]
                 k_pos_emb = gather_from_sequence_parallel_region(k_pos_emb, group=self.tp_group)
 
@@ -1083,13 +1349,8 @@ class MLASelfAttention(MultiLatentAttention):
             k_pos_emb_squeezed = k_pos_emb.squeeze(1)
             kv_cached = torch.cat([kv_compressed, k_pos_emb_squeezed], dim=-1)
 
-            # Flag for whether to use absorption. We only use absorption
-            # when caching the latents and in decode-only mode
-            use_absorption = (
-                self.config.cache_mla_latents
-                and inference_context
-                and inference_context.is_decode_only()
-            )
+            # Flag for whether to use absorption (see _absorbs_cached_latents).
+            use_absorption = inference_context and self._absorbs_cached_latents(inference_context)
             # Compute query components. Multiply by up k if absorbing
             q_content = (
                 torch.einsum("sbhd,hdk->sbhk", q_no_pe, self.up_k_weight)
@@ -1122,6 +1383,7 @@ class MLASelfAttention(MultiLatentAttention):
                 and runtime_cp_group.size() == 1
             )
 
+            q_proj_out = None  # The query projection output, unless use_fused_q_uproj.
             if use_fused_q_uproj:
                 b = q_compressed.shape[1]
 
@@ -1165,11 +1427,13 @@ class MLASelfAttention(MultiLatentAttention):
                     # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
                     q, _ = self.linear_q_proj(q_compressed)
 
+                q_proj_out = q
                 # q: [num_tokens, n, q_head_dim]
                 q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
 
             # kv: [num_tokens, n * (qk_head_dim + v_head_dim)]
             kv, _ = self.linear_kv_up_proj(_up_proj_input(self.linear_kv_up_proj, kv_compressed))
+            kv_proj_out = kv
 
             # kv: [num_tokens, n, (qk_head_dim + v_head_dim)]
             kv = kv.view(
@@ -1195,6 +1459,62 @@ class MLASelfAttention(MultiLatentAttention):
                 and k_pos_emb.dtype == torch.bfloat16
                 and _is_mxfp8_attention_active()
             )
+            use_fused_qkv_rope_quant = (
+                use_fused_kv_rope_quant
+                and self._use_fused_qkv_rope_quant
+                and not use_fused_q_uproj
+                and q.dtype == torch.bfloat16
+                and rotary_pos_cos.dtype == torch.bfloat16
+                and rotary_pos_sin.dtype == torch.bfloat16
+                and _fits_fused_mla_qkv_rope_quant_kernels(kv)
+            )
+            q_projection = (
+                self.linear_q_up_proj if self.config.q_lora_rank is not None else self.linear_q_proj
+            )
+            if (
+                use_fused_qkv_rope_quant
+                and self._use_fused_up_proj_grad_quant
+                and q_proj_out.is_contiguous()
+                and kv_proj_out.is_contiguous()
+                and _quantizes_grad_output_to_mxfp8_e4m3(q_projection)
+                and _quantizes_grad_output_to_mxfp8_e4m3(self.linear_kv_up_proj)
+            ):
+                # As the branch below, on the projection outputs: their gradients come back as
+                # the MXFP8 grad_output the projections' backward would have quantized.
+                quantized_query = _FusedQUpProjRoPEQuantForFusedAttn.apply(
+                    q_proj_out,
+                    rotary_pos_cos,
+                    rotary_pos_sin,
+                    self.num_attention_heads_per_partition,
+                )
+                key, value = _FusedKVUpProjRoPEQuantForFusedAttn.apply(
+                    kv_proj_out,
+                    k_pos_emb,
+                    rotary_pos_cos,
+                    rotary_pos_sin,
+                    self.num_attention_heads_per_partition,
+                    self.config.qk_pos_emb_head_dim,
+                    self.config.qk_head_dim,
+                    self.config.v_head_dim,
+                )
+                return quantized_query, key, value
+            if use_fused_qkv_rope_quant:
+                # One kernel each for q and for k/v: RoPE, MXFP8 quantization and the scales in
+                # attention's layout. Same MXFP8 q/k/v as the branch below.
+                quantized_query = _FusedQRoPEQuantForFusedAttn.apply(
+                    q, rotary_pos_cos, rotary_pos_sin
+                )
+                key, value = _FusedKVRoPEQuantForFusedAttn.apply(
+                    kv,
+                    k_pos_emb,
+                    rotary_pos_cos,
+                    rotary_pos_sin,
+                    self.config.qk_pos_emb_head_dim,
+                    self.config.qk_head_dim,
+                    self.config.v_head_dim,
+                    True,
+                )
+                return quantized_query, key, value
             if use_fused_kv_rope_quant:
                 # RoPE'd q quantized as attention would; k and v split, RoPE'd and quantized in
                 # one kernel. Same MXFP8 q/k/v as the unfused path gives attention.
@@ -1345,6 +1665,32 @@ class MLASelfAttention(MultiLatentAttention):
 
         return query, key, value, q_compressed, kv_compressed
 
+    def up_project_whole_latents(self, latents: torch.Tensor) -> torch.Tensor:
+        """Up-project KV latents that every TP rank holds in full to this rank's heads.
+
+        With cached latents, each TP rank holds the normalized latent of every token: the latent
+        KV cache stores them so, and get_query_key_value_tensors gathers them along the sequence
+        under sequence parallelism. Their up-projection is a local GEMM on this rank's column
+        shard of the KV up-projection weight, whatever module linear_kv_up_proj_linear is; running
+        that module could all-gather its input along the sequence first. As in the absorbed decode
+        path (up_k_weight, up_v_weight), the GEMM runs in high precision: quantized (FP8 or MXFP8)
+        weight storage is dequantized, and the latents are not quantized.
+
+        Use it wherever such latents are up-projected without absorption, such as the latent
+        cache in prefill and mixed steps.
+
+        Args:
+            latents: [..., kv_lora_rank] normalized KV latents, the same on every TP rank.
+
+        Returns:
+            [..., num_attention_heads_per_partition * (qk_head_dim + v_head_dim)]: for each head
+            of this rank, the key without its RoPE part followed by the value.
+        """
+        weight = self.linear_kv_up_proj_linear.weight
+        if HAVE_TE and isinstance(weight, QuantizedTensor):
+            weight = weight.dequantize()
+        return F.linear(latents, weight)
+
     def uncompress_kv_from_cache(self, kv_cached):
         """
         Take a compressed kv and uncompress them
@@ -1353,8 +1699,8 @@ class MLASelfAttention(MultiLatentAttention):
             kv_cached, [self.config.kv_lora_rank, self.config.qk_pos_emb_head_dim], dim=-1
         )
 
-        # Seperated out the norm and linear
-        kv, _ = self.linear_kv_up_proj_linear(kv_compressed)
+        # The cache holds every token's latent on each TP rank.
+        kv = self.up_project_whole_latents(kv_compressed)
 
         kv = kv.view(
             *kv.size()[:-1],

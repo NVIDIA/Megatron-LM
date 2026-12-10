@@ -28,9 +28,102 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Runs held at the `public-ci` gate are also `waiting`. List waiting CICD runs
+  # once, classify them 100 at a time via GraphQL, and keep those pending at
+  # `test`, so the matrix never inspects gated runs.
+  list-test-deployments:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+    if: github.repository == 'NVIDIA/Megatron-LM'
+    outputs:
+      run_ids: ${{ steps.list.outputs.run_ids }}
+    steps:
+      - name: List runs pending at the test environment
+        id: list
+        env:
+          READ_TOKEN: ${{ github.token }}
+          PYTHONUNBUFFERED: 1
+        shell: python
+        run: |
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          API = "https://api.github.com"
+          HEADERS = {"Authorization": f"Bearer {os.environ['READ_TOKEN']}", "X-GitHub-Api-Version": "2022-11-28"}
+          QUERY = ("query($ids:[ID!]!){ nodes(ids:$ids){ ... on WorkflowRun { databaseId "
+                   "pendingDeploymentRequests(first:5){ nodes { environment { name } } } } } }")
+
+          def finish(run_ids):
+              """Publish the CICD runs pending at the test environment and stop."""
+              print(f"Runs pending at test: {run_ids}")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                  output.write(f"run_ids={json.dumps(run_ids)}\n")
+              exit(0)
+
+          def skip_rate_limited(endpoint):
+              """Leave this tick to the next run, like the matrix's make_request."""
+              print(f"::warning::GitHub API rate limit hit on {endpoint}; skipping this run")
+              finish([])
+
+          def make_request(endpoint, body=None, max_retries=5):
+              """Return (json, headers), retrying 5xx and network errors with backoff."""
+              data = None if body is None else json.dumps(body).encode()
+              for attempt in range(max_retries):
+                  try:
+                      request = urllib.request.Request(f"{API}/{endpoint}", data=data, headers=HEADERS)
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return json.load(response), response.headers
+                  except urllib.error.HTTPError as e:
+                      if e.code == 429 or (e.code == 403 and (
+                              e.headers.get("X-RateLimit-Remaining") == "0" or "Retry-After" in e.headers)):
+                          skip_rate_limited(endpoint)
+                      if e.code < 500:
+                          raise SystemExit(f"HTTP {e.code} on {endpoint}")
+                  except (urllib.error.URLError, TimeoutError, ConnectionError):
+                      pass
+                  delay = 2 ** attempt
+                  print(f"Transient error on {endpoint}, retrying in {delay}s (attempt {attempt + 1}/{max_retries})")
+                  time.sleep(delay)
+              raise SystemExit(f"Max retries ({max_retries}) exceeded for {endpoint}")
+
+          node_ids, page = {}, 1
+          while True:
+              runs, headers = make_request(
+                  f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs?status=waiting&per_page=100&page={page}")
+              node_ids.update({run["id"]: run["node_id"] for run in runs["workflow_runs"]
+                               if run["name"] == "CICD Megatron-LM"})
+              if 'rel="next"' not in headers.get("Link", ""):
+                  break
+              page += 1
+
+          batch_ids, run_ids = list(node_ids.values()), []
+          for start in range(0, len(batch_ids), 100):
+              result, _ = make_request("graphql", {"query": QUERY, "variables": {"ids": batch_ids[start:start + 100]}})
+              errors = result.get("errors") or []
+              if any(error.get("type") == "RATE_LIMITED" for error in errors):
+                  skip_rate_limited("graphql")
+              if result.get("data") is None or any(error.get("type") != "NOT_FOUND" for error in errors):
+                  raise SystemExit(f"GraphQL errors: {errors}")
+              for node in filter(None, result["data"]["nodes"]):
+                  environments = {(pending.get("environment") or {}).get("name")
+                                  for pending in node["pendingDeploymentRequests"]["nodes"]}
+                  if "test" in environments:
+                      run_ids.append(node["databaseId"])
+          finish(sorted(run_ids))
+
   approve-queue:
+    needs: [list-test-deployments]
     runs-on: ubuntu-latest
     environment: main
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     if: github.repository == 'NVIDIA/Megatron-LM'
     strategy:
       matrix:
@@ -69,7 +162,8 @@ jobs:
 
       - name: Approve waiting deployments
         env:
-          GITHUB_TOKEN: ${{ secrets.PAT }}
+          APPROVAL_TOKEN: ${{ secrets.PAT }}
+          READ_TOKEN: ${{ github.token }}
           MAX_CONCURRENCY: ${{ vars.MAX_CONCURRENCY || 1 }}
           MAX_CONCURRENCY_DEV: ${{ vars.MAX_CONCURRENCY_DEV }}
           MAX_CONCURRENCY_OTHERS: ${{ vars.MAX_CONCURRENCY_OTHERS }}
@@ -78,6 +172,7 @@ jobs:
           CONTRIBUTOR_TYPE: ${{ matrix.contributor_type }}
           TARGET_BRANCH: ${{ matrix.branch }}
           SSO_USERS_FILE: users_sso.json
+          TEST_RUN_IDS: ${{ needs.list-test-deployments.outputs.run_ids }}
           PYTHONUNBUFFERED: 1
         shell: python
         run: |
@@ -88,7 +183,8 @@ jobs:
           import time
 
           # GitHub API configuration
-          GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+          APPROVAL_TOKEN = os.environ["APPROVAL_TOKEN"]
+          READ_TOKEN = os.environ["READ_TOKEN"]
           REPO = os.environ["GITHUB_REPOSITORY"]
           CONTRIBUTOR_TYPE = os.environ["CONTRIBUTOR_TYPE"]
           INTERNAL_SERVICE_ACCOUNTS = {"svcnemo-autobot"}
@@ -121,11 +217,12 @@ jobs:
               sso_users = json.load(f)
 
           # Headers for GitHub API
-          headers = {
-              "Authorization": f"token {GITHUB_TOKEN}",
+          read_headers = {
+              "Authorization": f"token {READ_TOKEN}",
               "Accept": "application/vnd.github.v3+json",
               "X-GitHub-Api-Version": "2022-11-28",
           }
+          approval_headers = {**read_headers, "Authorization": f"token {APPROVAL_TOKEN}"}
 
           MAX_RATE_LIMIT_WAIT = 60
 
@@ -145,9 +242,9 @@ jobs:
               for attempt in range(max_retries):
                   try:
                       if method == "GET":
-                          response = requests.get(url, headers=headers, timeout=30)
+                          response = requests.get(url, headers=read_headers, timeout=30)
                       else:
-                          response = requests.post(url, headers=headers, json=data, timeout=30)
+                          response = requests.post(url, headers=approval_headers, json=data, timeout=30)
                       wait = get_rate_limit_wait(response)
                       if wait is None and response.status_code == 429:
                           wait = 2 ** attempt
@@ -345,6 +442,8 @@ jobs:
               exit(1)
           pending_workflows = waiting_resp.get("workflow_runs", [])
           print("Pending workflows:", len(pending_workflows))
+          test_run_ids = set(json.loads(os.environ["TEST_RUN_IDS"]))
+          pending_workflows = [run for run in pending_workflows if run["id"] in test_run_ids]
           if CONTRIBUTOR_TYPE == "external":
               pending_workflows = [run for run in pending_workflows
                                   if run["name"] == CICD_WORKFLOW_NAME and matches_contributor(run, CONTRIBUTOR_TYPE)]
@@ -395,10 +494,13 @@ jobs:
 
               deployment_url = f"actions/runs/{workflow_id}/pending_deployments"
               deployments = make_request(deployment_url)
-              if not deployments:
+              if deployments is None:
                   print(f"Failed to fetch pending deployments for run {workflow_id}")
                   exit(1)
-              deployment = deployments[0]
+              deployment = next((d for d in deployments if d["environment"].get("name") == "test"), None)
+              if deployment is None:
+                  print(f"Skipping workflow {workflow_name} with Run Id: {workflow_id}; no pending test deployment")
+                  continue
               environment_id = deployment["environment"]["id"]
 
               # Approve the deployment

@@ -31,11 +31,10 @@ from megatron.core.config_logger import has_config_logger_enabled, log_config_to
 from megatron.core.distributed.data_parallel_base import _BaseDataParallel
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
-from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import register_combined_1f1b_hooks
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import log_single_rank
+from megatron.core.utils import log_single_rank, unwrap_model
 
 __all__ = ["FullyShardedDataParallelV2"]
 
@@ -45,6 +44,7 @@ try:
         FsdpContext,
         GradientFinalizationMode,
         Placements,
+        PrefetchOrder,
         RuntimePolicy,
         SchedulePolicy,
         ShardLayout,
@@ -61,6 +61,7 @@ try:
         sync_model_weights_from_main_weights,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
+    from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import register_fsdp_module_hooks
 
     HAVE_MEGATRON_FSDP = True
 except ImportError as import_megatron_fsdp_error:
@@ -280,19 +281,37 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # Join the caller's ambient context when one is active (VPP chunks); otherwise
         # open and finalize our own. MCore's finalize_model_grads() owns the wait
         # after the schedule completes, including delayed wgrad and custom 1F1B work.
+        # Execution also ends at that boundary, even for a single pipeline stage.
         active_context = current_fully_shard_context()
+        prefetch_order = self.prefetch_order_for(config)
         if active_context is None:
             construction_context = fully_shard_context(
                 FsdpContext(
                     device=device,
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
                     runtime_policy=RuntimePolicy(
+                        prefetch_order=prefetch_order,
+                        autograd_completes_execution=False,
                         use_symmetric_memory=ddp_config.nccl_ub,
                         overlap_outer_communication=ddp_config.overlap_outer_communication,
                     ),
                 )
             )
         else:
+            if (
+                prefetch_order is PrefetchOrder.RECORDED
+                and active_context.prefetch_order is not PrefetchOrder.RECORDED
+            ):
+                raise ValueError(
+                    "Ordinary PP/VPP MFSDP v2 schedules require "
+                    "RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)."
+                )
+            if active_context.autograd_completes_execution:
+                raise ValueError(
+                    "The MCore adapter requires autograd_completes_execution=False because "
+                    "the caller completes execution through finalize_model_grads() after all "
+                    "microbatch backwards in the schedule."
+                )
             construction_context = nullcontext(active_context)
         with construction_context:
             collector = FsdpUnitCollector(fsdp_unit_modules)
@@ -313,9 +332,18 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 )
 
         super().__init__(config=config, module=module)
-
         if config.overlap_moe_expert_parallel_comm:
-            register_combined_1f1b_hooks(self.module)
+            register_fsdp_module_hooks(self.module)
+
+    @staticmethod
+    def prefetch_order_for(config: TransformerConfig) -> "PrefetchOrder":
+        """Record ordinary pipeline schedules; combined 1F1B gathers only on demand."""
+        if not config.overlap_moe_expert_parallel_comm and (
+            config.pipeline_model_parallel_size > 1
+            or config.virtual_pipeline_model_parallel_size is not None
+        ):
+            return PrefetchOrder.RECORDED
+        return PrefetchOrder.REGISTRATION
 
     def load_state_dict(self, state_dict, strict=True):
         """Load main weights and refresh the buffers used for forward compute."""
@@ -360,12 +388,38 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         if not hasattr(pg_collection, 'dp_cp'):
             raise ValueError("MFSDP v2 requires an explicit dp_cp process group.")
 
-        if "residual_stream" in (config.recompute_modules or []):
-            # Stack-managed replay can run before the owning layer gathers its weights.
+        if (
+            "residual_stream" in (config.recompute_modules or [])
+            and config.residual_stream_recompute_num_layers != 1
+        ):
+            # Larger blocks (including None) still replay outside the FSDP owner.
             raise ValueError(
-                "MFSDP v2 does not support residual_stream recomputation (#7777). "
-                "Remove it from recompute_modules and clear residual_stream_recompute_num_layers."
+                "MFSDP v2 residual_stream recomputation requires "
+                "residual_stream_recompute_num_layers=1."
             )
+
+        mtp_number_layers = 0 if config.mtp_num_layers is None else config.mtp_num_layers
+        model = unwrap_model(module)
+        if config.overlap_moe_expert_parallel_comm and getattr(
+            model, "share_embeddings_and_output_weights", False
+        ):
+            # Use the model-wide flag so every PP rank rejects before FSDP setup.
+            raise ValueError(
+                "MFSDP v2 with MoE EP overlap does not currently support tied embedding and "
+                "output weights. Set share_embeddings_and_output_weights=False."
+            )
+
+        if config.pipeline_model_parallel_size > 1 and mtp_number_layers > 0:
+            if getattr(model, "share_embeddings_and_output_weights", False):
+                # Check global topology, rather than rank-local mtp_process, so
+                # every PP rank rejects before constructing FSDP collective state.
+                # TODO: Remove after GPTModel/HybridModel stop allocating an unused
+                # tied MTP output weight (https://github.com/NVIDIA/Megatron-LM/pull/8330).
+                raise ValueError(
+                    "MFSDP v2 does not currently support PP > 1 with MTP and tied embeddings. "
+                    "The last MTP stage allocates an unused output weight that never receives "
+                    "a gradient. See https://github.com/NVIDIA/Megatron-LM/pull/8330."
+                )
 
         if config.mtp_detach_heads:
             # Detached MTP heads are tagged into a separate gradient-norm group, which
@@ -496,7 +550,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
         MCore's schedules wrap every microbatch but the last in ``no_sync_func``.
         """
-        with self.module.context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+        with self.module.context.finalize_gradients(
+            mode=GradientFinalizationMode.REDUCE_INNER_ONLY
+        ):
             yield
 
     @torch.no_grad()

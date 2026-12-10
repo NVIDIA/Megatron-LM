@@ -156,25 +156,30 @@ class Response:
 
 def load(responses):
     """Run the workflow helpers against a scripted sequence of API responses."""
-    state = SimpleNamespace(requests=[], sleeps=[])
+    state = SimpleNamespace(requests=[], sleeps=[], tokens=[])
 
-    def send(*args, **kwargs):
-        state.requests.append(args[0])
-        return responses.pop(0)
+    def sender(method):
+        def send(*args, **kwargs):
+            state.requests.append(args[0])
+            state.tokens.append((method, kwargs["headers"]["Authorization"]))
+            return responses.pop(0)
+
+        return send
 
     def fail_exit(code=0):
         raise SystemExit(code)
 
     fake_requests = SimpleNamespace(
-        get=send,
-        post=send,
+        get=sender("GET"),
+        post=sender("POST"),
         exceptions=SimpleNamespace(
             ConnectionError=ConnectionError, Timeout=TimeoutError, RequestException=RequestException
         ),
     )
     fake_time = SimpleNamespace(time=lambda: 1000, sleep=state.sleeps.append)
     state.ns = {
-        "GITHUB_TOKEN": "token",
+        "READ_TOKEN": "read-token",
+        "APPROVAL_TOKEN": "approval-token",
         "API_BASE": "https://api.example",
         "INTERNAL_SERVICE_ACCOUNTS": set(),
         "sso_users": {},
@@ -223,6 +228,12 @@ assert state.ns["make_request"]("x") == {"ok": True} and state.sleeps == [1, 2]
 response = Response(200, body={"ok": True})
 assert load([response]).ns["make_request"]("x", return_response=True) is response
 assert load([Response(200, body=[1])]).ns["make_request"]("x", method="POST", data={}) == [1]
+
+# Reads use the job token; only the approval POST uses the PAT.
+state = load([Response(200, body={}), Response(200, body=[1])])
+state.ns["make_request"]("x")
+state.ns["make_request"]("x", method="POST", data={})
+assert state.tokens == [("GET", "token read-token"), ("POST", "token approval-token")]
 
 
 def pr(number, base="main", labels=()):
@@ -274,11 +285,12 @@ from types import SimpleNamespace
 from unittest.mock import mock_open, patch
 
 source = Path(sys.argv[1]).read_text()
-source = textwrap.dedent(source.split('        shell: python\n        run: |\n', 1)[1].split('\n  notify:', 1)[0])
+source = source.split('      - name: Approve waiting deployments\n', 1)[1]
+source = textwrap.dedent(source.split('        run: |\n', 1)[1].split('\n  notify:', 1)[0])
 
 
 def approvals(prs, queued=(), running=(), waiting=(), branch="main", contributor="internal", limit=20,
-              labels=None, allow_full=True):
+              labels=None, allow_full=True, held=(), refetch=None):
     runs = {}
     approved = []
     by_status = {}
@@ -295,28 +307,33 @@ def approvals(prs, queued=(), running=(), waiting=(), branch="main", contributor
         return SimpleNamespace(status_code=200, links={}, json=lambda: data, raise_for_status=lambda: None)
 
     def get(url, **kwargs):
+        assert kwargs["headers"]["Authorization"] == "token read", url
         if "actions/runs?" in url:
             status = re.search(r"status=([^&]+)", url).group(1)
             return response({"workflow_runs": by_status[status]})
         if "/pulls/" in url:
             number = int(url.rsplit("/", 1)[1])
+            assert number not in held, f"looked up PR #{number} held at public-ci"
             author, base = prs[number]
             pr_labels = [{"name": label} for label in (labels or {}).get(number, ())]
             return response({"number": number, "user": {"login": author}, "base": {"ref": base}, "labels": pr_labels})
         if url.endswith("/pending_deployments"):
-            return response([{"id": 1, "environment": {"id": 1}}])
+            number = runs[int(url.split("/runs/")[1].split("/")[0])]
+            return response((refetch or {}).get(number, [{"id": 1, "environment": {"id": 1, "name": "test"}}]))
         raise AssertionError(url)
 
     def post(url, **kwargs):
+        assert kwargs["headers"]["Authorization"] == "token pat", url
         approved.append(runs[int(url.split("/runs/")[1].split("/")[0])])
         return response([{"state": "approved"}])
 
     sso = {author: {"org_roles": ["NVIDIA:Member"]} for author, _ in prs.values()} if contributor == "internal" else {}
-    env = {"GITHUB_TOKEN": "test", "GITHUB_REPOSITORY": "NVIDIA/Megatron-LM",
+    env = {"APPROVAL_TOKEN": "pat", "READ_TOKEN": "read", "GITHUB_REPOSITORY": "NVIDIA/Megatron-LM",
            "CONTRIBUTOR_TYPE": contributor, "MAX_CONCURRENCY": str(limit * 2),
            "MAX_CONCURRENCY_EXTERNAL": str(limit), "SSO_USERS_FILE": "sso.json",
            "TARGET_BRANCH": branch,
-           "ALLOW_PR_RUN_ALL_TESTS": str(allow_full).lower()}
+           "ALLOW_PR_RUN_ALL_TESTS": str(allow_full).lower(),
+           "TEST_RUN_IDS": json.dumps([run["id"] for run in by_status["waiting"] if runs[run["id"]] not in held])}
     with patch.dict(os.environ, env), patch.dict(sys.modules, {"requests": SimpleNamespace(get=get, post=post)}), \
          patch("builtins.open", mock_open(read_data=json.dumps(sso))), contextlib.redirect_stdout(io.StringIO()):
         try:
@@ -342,6 +359,12 @@ release_prs = {n: (author, "release/a" if base == "main" else "release/b")
 assert approvals(release_prs, running=[1, 2], waiting=[3, 4, 5], branch="others") == [4, 5]
 # The existing queue-wide limit still applies.
 assert approvals(prs, waiting=[1, 2, 4], limit=2) == [1, 2]
+# Runs held at the public-ci gate are never looked up, approved, or counted.
+assert approvals(prs, waiting=[1, 4], held={1}) == [4]
+assert approvals(prs, waiting=[1, 4], held={1}, limit=1) == [4]
+# A run that left the test queue after the snapshot is skipped without exiting.
+for stale in ([], [{"id": 2, "environment": {"id": 2, "name": "public-ci"}}]):
+    assert approvals(prs, waiting=[1, 4], refetch={1: stale}, limit=1) == [4]
 for label in ("Run functional tests", "Run Merge-Queue jobs"):
     assert approvals(prs, waiting=[1, 4], labels={1: [label], 4: [label]}) == [1]
     assert approvals(prs, waiting=[1, 4], labels={1: [label]}, allow_full=False) == [4]
@@ -350,4 +373,107 @@ for label in ("Run functional tests", "Run Merge-Queue jobs"):
         assert approvals(prs, queued=[5], waiting=[4], labels=labels) == []
         assert approvals(prs, running=[5], waiting=[4], labels=labels) == []
 print("Approve Test Queue limits each author to two active PRs per base branch")
+PY
+
+python3 - "$WORKFLOW" <<'PY'
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import textwrap
+import urllib.error
+from pathlib import Path
+from unittest.mock import patch
+
+step = Path(sys.argv[1]).read_text().split("      - name: List runs pending at the test environment\n", 1)[1]
+code = compile(textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n  approve-queue:", 1)[0]), "list", "exec")
+
+
+class Response(io.BytesIO):
+    def __init__(self, data, headers=None):
+        super().__init__(json.dumps(data).encode())
+        self.headers = headers or {}
+
+
+def http_error(status, headers=None):
+    return urllib.error.HTTPError("https://api.example", status, "error", headers or {}, None)
+
+
+def list_test_runs(runs, nodes, faults=None):
+    """Run the listing against fake REST pages and GraphQL nodes; return (exit code, run_ids, batch sizes, stdout)."""
+    faults = {kind: list(items) for kind, items in (faults or {}).items()}
+    pages = [runs[i:i + 100] for i in range(0, len(runs), 100)] or [[]]
+    batches = []
+
+    def urlopen(request, timeout):
+        assert timeout == 30 and request.headers["Authorization"] == "Bearer read"
+        kind = "graphql" if request.full_url.endswith("/graphql") else "rest"
+        if faults.get(kind):
+            fault = faults[kind].pop(0)
+            if isinstance(fault, Exception):
+                raise fault
+            return Response(fault)
+        if kind == "rest":
+            page = int(request.full_url.rsplit("page=", 1)[1])
+            return Response({"workflow_runs": pages[page - 1]},
+                            {"Link": '<next>; rel="next"' if page < len(pages) else ""})
+        ids = json.loads(request.data)["variables"]["ids"]
+        batches.append(len(ids))
+        found = [nodes.get(node_id) for node_id in ids]
+        errors = [{"type": "NOT_FOUND", "path": ["nodes", i]} for i, node in enumerate(found) if node is None]
+        return Response({"data": {"nodes": found}, **({"errors": errors} if errors else {})})
+
+    with tempfile.NamedTemporaryFile("r") as output, patch("urllib.request.urlopen", urlopen), \
+         patch("time.sleep"), contextlib.redirect_stdout(io.StringIO()) as stdout, \
+         patch.dict(os.environ, {"READ_TOKEN": "read", "GITHUB_REPOSITORY": "NVIDIA/Megatron-LM",
+                                 "GITHUB_OUTPUT": output.name}):
+        status = None
+        try:
+            exec(code, {"__name__": "__main__"})
+        except SystemExit as exc:
+            status = exc.code
+        lines = Path(output.name).read_text().splitlines()
+    return status, (json.loads(lines[0].split("=", 1)[1]) if lines else None), batches, stdout.getvalue()
+
+
+def run(run_id, name="CICD Megatron-LM"):
+    return {"id": run_id, "node_id": f"WFR_{run_id}", "name": name}
+
+
+def node(run_id, *environments):
+    return {"databaseId": run_id,
+            "pendingDeploymentRequests": {"nodes": [{"environment": {"name": e}} for e in environments]}}
+
+
+# 150 CICD runs over two REST pages: test, public-ci, empty pending list, and NOT_FOUND (finished) nodes.
+runs = [run(i) for i in range(1, 151)] + [run(999, "Approve Test Queue")]
+nodes = {f"WFR_{i}": node(i, "test") if i % 4 == 0 else node(i, "public-ci") if i % 4 == 1 else node(i)
+         for i in range(1, 151) if i % 4 != 3}
+expected = [i for i in range(1, 151) if i % 4 == 0]
+status, run_ids, batches, _ = list_test_runs(runs, nodes)
+assert (status, run_ids, batches) == (0, expected, [100, 50]), (status, run_ids, batches)
+assert list_test_runs([], {})[:3] == (0, [], [])
+
+# Transient 5xx and timeouts are retried.
+faults = {"rest": [http_error(502), TimeoutError()], "graphql": [http_error(503)]}
+assert list_test_runs(runs, nodes, faults)[:2] == (0, expected)
+
+# Rate limits on REST or GraphQL skip this tick with an empty queue and a warning.
+for faults in ({"rest": [http_error(403, {"X-RateLimit-Remaining": "0"})]},
+               {"rest": [http_error(429)]},
+               {"graphql": [http_error(403, {"Retry-After": "30"})]},
+               {"graphql": [{"data": None, "errors": [{"type": "RATE_LIMITED"}]}]}):
+    status, run_ids, _, stdout = list_test_runs(runs, nodes, faults)
+    assert (status, run_ids) == (0, []) and "::warning::" in stdout, faults
+
+# Persistent or non-rate-limit failures fail the job without publishing a queue.
+for faults in ({"graphql": [http_error(502)] * 5},
+               {"rest": [http_error(404)]},
+               {"rest": [http_error(403)]},
+               {"graphql": [{"data": None, "errors": [{"type": "FORBIDDEN"}]}]}):
+    status, run_ids, _, _ = list_test_runs(runs, nodes, faults)
+    assert status not in (0, None) and run_ids is None, faults
+print("Approve Test Queue lists only runs pending at the test environment")
 PY

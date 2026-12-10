@@ -26,6 +26,7 @@ from torch.utils._pytree import tree_map as tree_map_pyt
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CudaRNGStatesTracker,
@@ -237,8 +238,8 @@ def _set_skip_fp8_weight_update_tensor(skip: bool) -> None:
     qstate.skip_fp8_weight_update_tensor.fill_(skip)
 
 
-# Freeze GC during capture.
-# TODO (@lmcafee): remove all freeze-GC code once most users are on PyTorch 2.9+.
+# Freeze GC during capture, which makes capture faster before PyTorch 2.9.
+# TODO (@lmcafee): remove the freeze once most users are on PyTorch 2.9+.
 FREEZE_GC = os.getenv("CUDA_GRAPH_CAPTURE_FREEZE_GC") != "0"
 try:
     from packaging.version import Version as PkgVersion
@@ -248,6 +249,45 @@ try:
         FREEZE_GC = False
 except ImportError:
     pass
+
+
+# Whether a capture guard (no_gc_during_capture) has frozen the heap.
+_CAPTURE_FROZE_HEAP = False
+
+
+@contextmanager
+def no_gc_during_capture(freeze: bool = False):
+    """Keep Python's automatic garbage collection out of a CUDA graph capture.
+
+    A collection that runs while a stream is capturing can free tensors held by unreachable
+    objects, such as a released inference engine's pinned host buffers. Releasing them mid-capture
+    can leave PyTorch's pinned host allocator failing its next request with "CUDA error: invalid
+    argument". Automatic collection is therefore paused for the capture and resumes afterwards,
+    when it collects what the capture left unreachable.
+
+    With `freeze` and FREEZE_GC, the heap is also frozen for the capture, as the layer and TE
+    captures always did: that makes them faster before PyTorch 2.9, but it also keeps the
+    collection PyTorch 2.8 runs before a capture from freeing unreachable tensors left by warmup.
+    gc.unfreeze() thaws every frozen object, so a guard inside one that froze the heap leaves the
+    freeze to it. A freeze from other code cannot be told apart: since Python 3.12, immortal
+    objects share the frozen generation, so gc.get_freeze_count() is never zero. Set
+    CUDA_GRAPH_CAPTURE_FREEZE_GC=0 to keep such a freeze through captures before PyTorch 2.9.
+    """
+    global _CAPTURE_FROZE_HEAP
+    gc_was_enabled = gc.isenabled()
+    freeze = freeze and FREEZE_GC and not _CAPTURE_FROZE_HEAP
+    gc.disable()
+    if freeze:
+        gc.freeze()
+        _CAPTURE_FROZE_HEAP = True
+    try:
+        yield
+    finally:
+        if freeze:
+            _CAPTURE_FROZE_HEAP = False
+            gc.unfreeze()
+        if gc_was_enabled:
+            gc.enable()
 
 
 def is_graph_capturing():
@@ -592,6 +632,10 @@ class _CudagraphGlobalRecord:
     """A record of fwd and bwd graph creation, populated with 'record_fwd_graph' and
     'record_bwd_graph."""
     cudagraph_record: list[tuple] = []
+    """Forward-only graphs for eval-mode calls, populated with 'record_val_graph'. They are
+    captured after 'cudagraph_record', so they can reuse storage that training backwards release.
+    """
+    cudagraph_val_record: list[tuple] = []
     cudagraph_inference_record: list[tuple] = []
     _saved_tensors_observer = None
     _te_capture_started = False
@@ -646,6 +690,11 @@ class _CudagraphGlobalRecord:
         cls.cudagraph_record.append((runner, "bwd"))
 
     @classmethod
+    def record_val_graph(cls, runner, args, kwargs):
+        """Record a forward-only validation graph to 'cudagraph_val_record'."""
+        cls.cudagraph_val_record.append((runner, "fwd", args, kwargs, None))
+
+    @classmethod
     def create_cudagraphs(cls):
         """Create recorded CUDA graphs, then remove the saved-tensor observer."""
         # Forward-only schedules can reach this before training records any graphs.
@@ -680,6 +729,11 @@ class _CudagraphGlobalRecord:
         # No cudagraphs have been created or recorded, so do nothing
         if len(cls.cudagraph_record) == 0:
             return
+
+        # Validation runs between training steps. Capture its forward-only graphs after all
+        # training backwards have released their activations, so both can share the pool.
+        cls.cudagraph_record.extend(cls.cudagraph_val_record)
+        cls.cudagraph_val_record = []
 
         # Otherwise, create all the recorded cudagraphs.
         has_te_modules = False
@@ -757,7 +811,19 @@ class _CudagraphGlobalRecord:
             runner, graph_type = g[0:2]
             if graph_type == 'fwd':
                 args, kwargs, out = g[2:]
-                runner.create_fwd_graph(args, kwargs, out, clone_inputs=True)
+                if runner.training:
+                    runner.create_fwd_graph(args, kwargs, out, clone_inputs=True)
+                else:
+                    # Validation graphs capture eval-mode forwards.
+                    module = runner.base_module
+                    was_training = module.training
+                    module.train(False)
+                    try:
+                        runner.create_fwd_graph(
+                            args, kwargs, out, clone_inputs=True, preserve_model_state=True
+                        )
+                    finally:
+                        module.train(was_training)
             else:
                 assert fwd_buffer_reuse_ref_count == 0
                 runner.create_bwd_graph()
@@ -875,6 +941,7 @@ def delete_cuda_graphs():
     runners = set(_CudagraphGlobalRecord.captured_runners)
     for record in [
         *_CudagraphGlobalRecord.cudagraph_record,
+        *_CudagraphGlobalRecord.cudagraph_val_record,
         *_CudagraphGlobalRecord.cudagraph_inference_record,
     ]:
         runners.add(record[0])
@@ -895,21 +962,46 @@ def delete_cuda_graphs():
         runner.bwd_graph_recorded = False
         runner.fwd_graph = None
         runner.bwd_graph = None
+        # Validation graphs own their outputs because no backward releases them. Their runners
+        # stay in their managers, so drop the outputs here to release the graph pool.
+        runner.fwd_graph_outputs = None
+        runner.fwd_graph_output_surface = None
         runner.mempool = None
         runner._gtp_fwd_params_to_ensure_ready = ()
 
     # Reset global tracking state
     _CudagraphGlobalRecord.cudagraph_created = False
     _CudagraphGlobalRecord.cudagraph_record = []
+    _CudagraphGlobalRecord.cudagraph_val_record = []
     _CudagraphGlobalRecord.cudagraph_inference_record = []
     _CudagraphGlobalRecord.captured_runners.clear()
     _GTP_RUNNER_STREAMS.clear()
 
-    # TODO: Optional?: Force garbage collection to clean up memory
-    gc.collect()
+    if runners:
+        # Free the memory the reset graphs and their capture inputs held. With no graphs
+        # there is nothing to free, and a full collection costs ~0.4 s on a large heap.
+        gc.collect()
     torch.cuda.empty_cache()
 
     CudaGraphManager.global_mempool = None
+
+
+def release_all_cuda_graphs() -> None:
+    """Release local CUDA graphs before destroying their communicators.
+
+    Forward capture registers its runner before recording any CUDA work, so
+    ``captured_runners`` also covers interrupted captures.
+    """
+    if (
+        _CudagraphGlobalRecord.captured_runners
+        or _CudagraphGlobalRecord.cudagraph_record
+        or _CudagraphGlobalRecord.cudagraph_inference_record
+        or CudaGraphManager.global_mempool is not None
+    ):
+        delete_cuda_graphs()
+
+
+register_model_parallel_teardown(TeardownStage.RELEASE_CUDA_GRAPHS, release_all_cuda_graphs)
 
 
 class _GraphStatus(Enum):
@@ -986,11 +1078,13 @@ class _CudagraphReplayNode(torch.autograd.Function):
 
         ctx.runner = runner
         if runner.fp8_enabled or runner.fp4_enabled:
-            if isinstance(FP8GlobalStateManager.get_fp8_recipe(), te.common.recipe.DelayedScaling):
+            if runner.fp8_enabled and isinstance(
+                runner.fp8_recipe, te.common.recipe.DelayedScaling
+            ):
                 for m in runner.base_module.modules():
                     if isinstance(m, TransformerEngineBaseModule):
                         m.fp8_meta["fp8_group"] = FP8GlobalStateManager.get_fp8_group()
-                        m.fp8_meta["recipe"] = FP8GlobalStateManager.get_fp8_recipe()
+                        m.fp8_meta["recipe"] = runner.fp8_recipe
 
                         if is_te_min_version("1.13.0"):
                             FP8GlobalStateManager.add_fp8_tensors_to_global_buffer(m.fp8_meta)
@@ -1001,9 +1095,9 @@ class _CudagraphReplayNode(torch.autograd.Function):
 
             # Note that FP8GlobalStateManager.is_first_fp8_module() is inacccurate as each
             # layer may be in its own fp8 context, when the fp8 recipe != delayed_scaling
-            if runner.is_first_layer and (runner.fp8_param_cache_updated != is_first_microbatch):
+            if runner.is_first_layer and (runner.fp8_param_cache_updated[0] != is_first_microbatch):
                 _set_skip_fp8_weight_update_tensor(not is_first_microbatch)
-                runner.fp8_param_cache_updated = is_first_microbatch
+                runner.fp8_param_cache_updated[0] = is_first_microbatch
 
         if runner.use_stream:
             runner.stream.wait_stream(torch.cuda.current_stream())
@@ -1058,9 +1152,7 @@ class _CudagraphReplayNode(torch.autograd.Function):
         runner.status = _GraphStatus.FWD_READY
 
         # Update FP8 scale factors if needed
-        if runner.fp8_enabled and isinstance(
-            FP8GlobalStateManager.get_fp8_recipe(), te.common.recipe.DelayedScaling
-        ):
+        if runner.fp8_enabled and isinstance(runner.fp8_recipe, te.common.recipe.DelayedScaling):
             FP8GlobalStateManager.reduce_and_update_fp8_tensors(forward=False)
 
         # DDP grad-ready hook is silenced at capture/replay, so fire it here (on each param's
@@ -1146,7 +1238,7 @@ class _CudaGraphRunner(torch.nn.Module):
         # replay so that way we only update the value of this flag in FP8GlobalStateManager when
         # it changes which incurs an HtoD sync
         if self.is_first_layer:
-            self.fp8_param_cache_updated = None
+            self.fp8_param_cache_updated: List[bool | None] = [None]
 
         if hasattr(self.base_module, "config") and isinstance(
             self.base_module.config, TransformerConfig
@@ -1176,7 +1268,9 @@ class _CudaGraphRunner(torch.nn.Module):
                 _GTP_RUNNER_STREAMS.append(self.stream)
 
             if self.fp8_enabled:
-                self.fp8_recipe = FP8GlobalStateManager.get_fp8_recipe()
+                from megatron.core.fp8_utils import get_fp8_recipe  # to avoid circular import
+
+                self.fp8_recipe = get_fp8_recipe(self.base_module.config)
                 _set_skip_fp8_weight_update_tensor(False)
 
             if self.fp4_enabled:
@@ -1307,7 +1401,9 @@ class _CudaGraphRunner(torch.nn.Module):
         self.fwd_graph_outputs = tree_map(weakref_output, self.fwd_graph_outputs)
         self.fwd_graph_output_surface = tree_map(weakref_output, self.fwd_graph_output_surface)
 
-    def create_fwd_graph(self, args, kwargs, outputs=None, clone_inputs=True):
+    def create_fwd_graph(
+        self, args, kwargs, outputs=None, clone_inputs=True, *, preserve_model_state: bool = False
+    ):
         """Create a fwd cudagraph for this runner. Should be called inside
         'create_cudagraphs()'."""
 
@@ -1325,12 +1421,11 @@ class _CudaGraphRunner(torch.nn.Module):
         # _fc2_weight) that misalign the positional restore.
 
         if self.training and torch.is_grad_enabled():
-            buffer_backup = []
-            for buf in self.base_module.buffers():
-                buffer_backup.append(buf.clone())
-
+            preserve_model_state = True
             grad_backup = _backup_grads_before_capture(self)
 
+        if preserve_model_state:
+            buffer_backup = [buf.clone() for buf in self.base_module.buffers()]
             saved_fp8_tensors = None
             if self.fp8_enabled:
                 if is_te_min_version("1.13.0"):
@@ -1479,7 +1574,14 @@ class _CudaGraphRunner(torch.nn.Module):
                         self._wait_side_streams(warmup_rs_streams)
             _set_warmup_end()
 
-        with grad_context:
+        # Validation's actual capture must also preserve GTP handoff flags; the context
+        # above only protects warmup. Inference leaves preserve_model_state disabled.
+        preserve_prefetch_context = (
+            preserve_gtp_prefetch_state(self.base_module.parameters())
+            if preserve_model_state and self.gtp_remat and not self.grad_enabled
+            else nullcontext()
+        )
+        with grad_context, preserve_prefetch_context:
             with self.get_quantization_context():
                 torch.cuda.synchronize()
                 # Register default CUDA generators ourselves (fixed in-place to have normal tensors)
@@ -1492,14 +1594,11 @@ class _CudaGraphRunner(torch.nn.Module):
                         if cudagraph_needs_generator_registration():
                             self.fwd_graph.register_generator_state(default_gen)
 
-                # Freeze GC, to speed up capture time ~15-20x.
-                if FREEZE_GC:
-                    gc.freeze()
-
                 capture_comm_context = (
                     track_gtp_capture_comms() if self.gtp_remat else nullcontext(None)
                 )
                 with (
+                    no_gc_during_capture(freeze=True),
                     capture_comm_context as capture_comms,
                     capture_constants(self.fwd_graph),
                     torch.cuda.graph(
@@ -1533,16 +1632,12 @@ class _CudaGraphRunner(torch.nn.Module):
                         capture_comms.params_to_ensure_ready
                     )
 
-                # Unfreeze GC.
-                if FREEZE_GC:
-                    gc.unfreeze()
-
-                    # gc.collect() drops references to unreachable tensors created during capture,
-                    # returning their storage to the allocator to avoid a slowdown during replay.
-                    # However, it forces expensive global garbage collection, so must be done
-                    # only on the last layer per-device to avoid slowing down graph creation.
-                    if self.is_last_layer:
-                        gc.collect()
+                # gc.collect() drops references to unreachable tensors created during capture,
+                # returning their storage to the allocator to avoid a slowdown during replay.
+                # However, it forces expensive global garbage collection, so must be done
+                # only on the last layer per-device to avoid slowing down graph creation.
+                if FREEZE_GC and self.is_last_layer:
+                    gc.collect()
 
         # Deallocate buffers forwarded from previous graphs that are no longer in use
         for arg in args_to_clear_buffers:
@@ -1584,12 +1679,24 @@ class _CudaGraphRunner(torch.nn.Module):
             self.num_dgrads = len(self.fwd_graph_input_surface)
             self.fwd_graph_input_surface = self.fwd_graph_input_surface + self.params_to_backprop
 
-            if self.fp8_enabled:
-                restore_fp8_tensors([self.base_module], saved_fp8_tensors)
             # restore cached grads
             _restore_grads_after_capture(grad_backup)
+        elif not self.grad_enabled and preserve_model_state:
+            # Validation has no backward, so keep its outputs alive while releasing its inputs
+            # for later captures. make_weakref() swaps `.data` in place, so hold the outputs
+            # through new tensor objects: detach() makes aliases even when an output is the
+            # same object as an input. Inference keeps input ownership.
+            outputs = tree_map(
+                lambda value: value.detach() if torch.is_tensor(value) else value,
+                self.fwd_graph_outputs,
+            )
+            self._weakref_forward_buffers(preserve_forward_to_backward_lifetimes=False)
+            self.fwd_graph_outputs = outputs
+            self.fwd_graph_output_surface = self.get_tensors(outputs)
 
-            # restore cached buffers
+        if preserve_model_state:
+            if self.fp8_enabled or self.fp4_enabled:
+                restore_fp8_tensors([self.base_module], saved_fp8_tensors)
             for buf_copy, buf in zip(buffer_backup, self.base_module.buffers()):
                 buf.copy_(buf_copy)
 
@@ -1636,12 +1743,9 @@ class _CudaGraphRunner(torch.nn.Module):
                     out_grad = alloc_tensor_from_graph_mempool(o)
             self.static_grad_outputs.append(out_grad)
 
-        # Freeze GC, to speed up capture time ~15-20x.
-        if FREEZE_GC:
-            gc.freeze()
-
         capture_comm_context = track_gtp_capture_comms() if self.gtp_remat else nullcontext(None)
         with (
+            no_gc_during_capture(freeze=True),
             capture_comm_context as capture_comms,
             _preserve_parameter_grads_during_backward_capture(self),
             capture_constants(self.bwd_graph),
@@ -1705,10 +1809,6 @@ class _CudaGraphRunner(torch.nn.Module):
         _CudagraphGlobalRecord.capture_constants[self.bwd_graph].update(
             _CudagraphGlobalRecord.capture_constants.get(self.fwd_graph, {})
         )
-
-        # Unfreeze GC.
-        if FREEZE_GC:
-            gc.unfreeze()
 
         self._gtp_wgrad_ring_slots = list(capture_comms.wgrad_ring_slots) if self.gtp_remat else []
         self._set_gtp_finalize_hook_plan(capture_comms.finalized_params if self.gtp_remat else ())
@@ -1775,20 +1875,25 @@ class _CudaGraphRunner(torch.nn.Module):
         if not (self.is_last_layer and self.deallocate_pipeline_outputs):
             return output
 
-        return tree_map(
-            lambda value: (
-                make_viewless_tensor(inp=value, requires_grad=value.requires_grad, keep_graph=True)
-                if torch.is_tensor(value)
-                else value
-            ),
-            output,
-        )
+        def make_viewless(value):
+            if not torch.is_tensor(value):
+                return value
+            if not torch.is_grad_enabled():
+                # Without autograd, replay returns the graph-owned output tensor itself. Return an
+                # alias, so pseudo-deallocating it cannot shrink the tensor the next replay returns.
+                return value.detach()
+            return make_viewless_tensor(
+                inp=value, requires_grad=value.requires_grad, keep_graph=True
+            )
 
-    def record_graph_capture(self, args, kwargs):
+        return tree_map(make_viewless, output)
+
+    def record_graph_capture(self, args, kwargs, val_runner=None):
         """Records the data needed to create this runner's forward cudagraph.
         The first pass records a graph and appends the runner to _CudagraphGlobalRecord.
         The actual cudagraph will be created when 'create_cudagraphs()` is called. Subsequent
-        passes should replay the graph."""
+        passes should replay the graph. If given, 'val_runner' also records a forward-only
+        graph with the same inputs for eval-mode calls."""
 
         # Run the forward pass as normal in eager mode.
         out = self.func(*args, **kwargs)
@@ -1825,10 +1930,17 @@ class _CudaGraphRunner(torch.nn.Module):
                 if torch.is_tensor(value)
             }
 
-            def _replace_with_meta(arg):
+            def _replace_with_meta(arg, detach=False):
                 if not torch.is_tensor(arg):
                     return arg
-                return ArgMetadata(arg, keep_values=id(arg) in warmup_value_ids)
+                keep_values = id(arg) in warmup_value_ids
+                if detach:
+                    # Forward-only inputs: no grad and no training buffer-reuse metadata.
+                    # Non-CUDA tensors keep their values, as in the original validation record.
+                    arg = arg.detach()
+                    if not arg.is_cuda:
+                        return arg.clone()
+                return ArgMetadata(arg, keep_values=keep_values)
 
             m_args = tree_map(_replace_with_meta, args)
             m_kwargs = tree_map(_replace_with_meta, kwargs)
@@ -1850,6 +1962,17 @@ class _CudaGraphRunner(torch.nn.Module):
                         self.fp8_runtime_enabled = True
 
             self.fwd_graph_recorded = True
+
+            if val_runner is not None and not val_runner.fwd_graph_recorded:
+                val_runner.fp8_runtime_enabled = self.fp8_runtime_enabled
+                val_runner.fp4_runtime_enabled = self.fp4_runtime_enabled
+                if self.fp8_enabled:
+                    val_runner.fp8_recipe = self.fp8_recipe
+                val_args, val_kwargs = tree_map(
+                    partial(_replace_with_meta, detach=True), (args, kwargs)
+                )
+                _CudagraphGlobalRecord.record_val_graph(val_runner, val_args, val_kwargs)
+                val_runner.fwd_graph_recorded = True
 
         if len(out) == 1:
             return out[0]
@@ -2030,6 +2153,10 @@ class CudaGraphManager(torch.nn.Module):
             num_warmup_steps: If set, overrides the per-runner warmup step count.
         """
         self._inline_capture = inline_capture
+        self.capture_eval_graphs = config.cuda_graph_capture_eval
+        # All first-layer runners update the same TE flag, including validation runners.
+        # Share its cached value so switching runners cannot leave a stale weight cache.
+        self.fp8_param_cache_updated: List[bool | None] = [None]
         self._num_warmup_steps = num_warmup_steps
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -2068,6 +2195,8 @@ class CudaGraphManager(torch.nn.Module):
         ), "RNG tracker does not support cudagraphs!"
 
         assert config.cuda_graph_impl == "local", "Option cuda_graph_impl=local not enabled."
+        # Training runners and forward-only validation runners (training=False), in creation
+        # order. With PP, training replay rotates only the training runners.
         self.cudagraph_runners: list[_CudaGraphRunner] = []
         self.custom_cudagraphs_lookup_table: dict = defaultdict(lambda: None)
         self.is_first_microbatch = False
@@ -2119,13 +2248,17 @@ class CudaGraphManager(torch.nn.Module):
                 # Only hooks from Mcore DDP, which take no args, should be called at this point.
                 hook(module)
 
-    def get_cudagraph_runner(self, megatron_module, args, kwargs, reuse_cudagraphs, cache_key=None):
+    def get_cudagraph_runner(
+        self, megatron_module, args, kwargs, reuse_cudagraphs, cache_key=None, training=None
+    ):
         '''Returns a valid cudagraph runner for the current forward call.
         The cudagraph corresponding to this call is the first element of 'self.cudagraph_runners'.
         We iterate through the list by 1 for each call, and the number of calls is equal to the
         length of 'self.cudagraph_runners'.
         Otherwise, we assign a mempool per microbatch, which allows cudagraphs to be reused
-        over different microbatches by tracking their respective fwd and bwd passes.'''
+        over different microbatches by tracking their respective fwd and bwd passes.
+        'training' restricts the lookup to training runners (True) or to forward-only
+        validation runners (False); inference passes None to consider every runner.'''
 
         self._initialize_mempool()
         if self.need_backward and not _CudagraphGlobalRecord.cudagraph_created:
@@ -2143,6 +2276,7 @@ class CudaGraphManager(torch.nn.Module):
                 def is_valid(r):
                     return (
                         r.status == _GraphStatus.FWD_READY
+                        and (training is None or r.training == training)
                         and not r.get_mismatch_errors(args, kwargs)
                         and (not require_grad or r.grad_enabled)
                     )
@@ -2167,6 +2301,8 @@ class CudaGraphManager(torch.nn.Module):
                         self.func,
                         self.need_backward,
                     )
+                    if training is False:
+                        runner.training = False
                     if self._num_warmup_steps is not None:
                         runner.num_warmup_steps = self._num_warmup_steps
                     self.cudagraph_runners.append(runner)
@@ -2175,9 +2311,11 @@ class CudaGraphManager(torch.nn.Module):
         else:
             # Create cudagraphs for every microbatch
             if _CudagraphGlobalRecord.cudagraph_created:
-                runner = self.cudagraph_runners[0]
+                # Rotate only training runners; validation runners are shared across microbatches.
+                runner = next(r for r in self.cudagraph_runners if r.training)
                 assert runner.status == _GraphStatus.FWD_READY
-                self.cudagraph_runners = self.cudagraph_runners[1:] + self.cudagraph_runners[:1]
+                self.cudagraph_runners.remove(runner)
+                self.cudagraph_runners.append(runner)
             else:
                 runner = _CudaGraphRunner(
                     megatron_module,
@@ -2191,6 +2329,8 @@ class CudaGraphManager(torch.nn.Module):
 
         if runner.mempool is None:
             runner.mempool = CudaGraphManager.global_mempool
+        if runner.is_first_layer:
+            runner.fp8_param_cache_updated = self.fp8_param_cache_updated
         return runner
 
     def __call__(self, megatron_module, args, kwargs, cache_key=None):
@@ -2219,7 +2359,29 @@ class CudaGraphManager(torch.nn.Module):
         if HAVE_TE_GRAPHS:
             is_in_checkpoint_fwd = is_in_checkpoint_fwd or is_fp8_activation_recompute_enabled()
 
+        # Inference keeps its own runner lookup. Otherwise, eval-mode calls replay forward-only
+        # validation graphs and training-mode calls replay training graphs.
+        runner_training = None
+        if not is_inference_mode and not self._inline_capture:
+            runner_training = bool(getattr(megatron_module, "training", self.training))
+        is_validation = runner_training is False
+
         if _CudagraphGlobalRecord.cudagraph_created:
+            if is_validation and not (
+                self.capture_eval_graphs
+                and not (self.need_backward and torch.is_grad_enabled())
+                and any(
+                    not r.training and not r.get_mismatch_errors(args, kwargs)
+                    for r in self.cudagraph_runners
+                )
+            ):
+                # Replaying a training graph would repeat its training-only branches and buffer
+                # updates, such as MoE router token counts, so run eval-mode calls eagerly.
+                # So do eval-mode calls that no forward-only validation graph matches, such as a
+                # ragged batch or a call with autograd enabled.
+                if self.func is not None:
+                    return self.func(*args, **kwargs)
+                return super(MegatronModule, megatron_module).__call__(*args, **kwargs)
             if self.training and torch.is_grad_enabled():
                 # Trigger Mcore DDP pre-forward hooks
                 self.call_ddp_preforward_hook(megatron_module)
@@ -2227,7 +2389,13 @@ class CudaGraphManager(torch.nn.Module):
                     self.call_ddp_preforward_hook(module)
 
             runner = self.get_cudagraph_runner(
-                megatron_module, args, kwargs, self.reuse_cudagraphs, cache_key=cache_key
+                megatron_module,
+                args,
+                kwargs,
+                # Validation graphs serve every microbatch, so PP does not rotate them.
+                self.reuse_cudagraphs or is_validation,
+                cache_key=None if is_validation else cache_key,
+                training=runner_training,
             )
             out = runner.replay_graph_capture(self.is_first_microbatch, args, kwargs)
         else:
@@ -2285,9 +2453,21 @@ class CudaGraphManager(torch.nn.Module):
                 out = runner.replay_graph_capture(self.is_first_microbatch, args, kwargs)
             elif self.training or is_in_checkpoint_fwd:
                 runner = self.get_cudagraph_runner(
-                    megatron_module, args, kwargs, self.reuse_cudagraphs
+                    megatron_module, args, kwargs, self.reuse_cudagraphs, training=True
                 )
-                out = runner.record_graph_capture(args, kwargs)
+                val_runner = None
+                if (
+                    self.capture_eval_graphs
+                    and runner.grad_enabled
+                    and not runner.fwd_graph_recorded
+                ):
+                    # With PP, each microbatch records its own training runner with the same
+                    # signature. They share one validation runner, found by this lookup.
+                    with torch.no_grad():
+                        val_runner = self.get_cudagraph_runner(
+                            megatron_module, args, kwargs, True, training=False
+                        )
+                out = runner.record_graph_capture(args, kwargs, val_runner=val_runner)
             else:
                 # No cudagraphs were found in training mode with grad disabled, so fallback to
                 # eager since autograd is needed to correctly trace the backward graph.
@@ -2315,6 +2495,450 @@ def _te_cuda_graph_layer_is_graphable(layer, config):
         and layer.config.cuda_graph_impl == "transformer_engine"
         and layer.is_graphable_for_scope(config.cuda_graph_modules)
     )
+
+
+@contextmanager
+def _keep_class_calls(callables) -> Iterator[None]:
+    """Give the classes of TE graphed callables back their own __call__ after capture.
+
+    make_graphed_callables wraps the __call__ of each callable's class in an FP8/FP4 autocast that
+    looks up its enabled flag by module, and afterwards assigns each class the __call__ it had read
+    through the MRO. A subclass wrapped after its base class, such as MoETransformerLayer after
+    TransformerLayer, therefore keeps the base class's wrapper. Every later call of its layers then
+    runs with FP8/FP4 off unless the layer was itself a callable of that capture, which the
+    feed-forward layer of a pair and an eager MTP layer are not.
+
+    Args:
+        callables: The modules passed to make_graphed_callables.
+    """
+    missing = object()
+    saved_calls = {}
+    for module in callables:
+        saved_calls.setdefault(type(module), vars(type(module)).get("__call__", missing))
+    try:
+        yield
+    finally:
+        for module_class, call in saved_calls.items():
+            if call is not missing:
+                module_class.__call__ = call
+            elif "__call__" in vars(module_class):
+                del module_class.__call__
+
+
+class _TECudaGraphPairLink:
+    """Replay-time link from a Hybrid layer to the TE graphed callable it shares.
+
+    A plain object rather than a module, so assigning it to a layer leaves the layer's module tree,
+    parameter names and state dict unchanged.
+
+    Args:
+        pair (_TECudaGraphLayerPair): The callable the layer shares with its neighbor.
+        role (str): "mixer" for the layer that launches the graph, "partner" for the feed-forward
+            layer that takes the graph outputs.
+    """
+
+    def __init__(self, pair: "_TECudaGraphLayerPair", role: str) -> None:
+        self.pair = pair
+        self.role = role
+
+
+class _TECudaGraphLayerPair(torch.nn.Module):
+    """One TE graphed callable for a Hybrid mixer layer and the feed-forward layer after it.
+
+    HybridStack runs each block as two layers: a mixer (attention, GDN, ...) without a feed-forward
+    branch, then an MoE or MLP layer (the partner) without an attention branch. Per-layer graphs
+    launch two forward and two backward graphs per block. This callable captures the mixer's graph
+    scope followed by the partner's graph scope as one graph. At replay, the mixer launches it and
+    keeps the partner's graph outputs, and the partner runs only its eager remainder, such as the
+    MoE dispatch, experts and combine.
+
+    The pair is never registered in the model, so parameter names, checkpoints and the module tree
+    stay as they are. Its ``parameters()`` are the union of both layers' parameters, which TE uses
+    as the graph's parameter inputs, so the one backward graph returns the gradients of both.
+
+    The partner takes the mixer's output in the dtype of its own graph's hidden_states input, as
+    with per-layer graphs: with fp32_residual_connection, the mixer returns an FP32 residual, and
+    the partner's graph input is BF16.
+
+    Args:
+        mixer (TransformerLayer): The attention-type layer, which launches the graph.
+        partner (TransformerLayer): The feed-forward layer that follows it.
+    """
+
+    def __init__(self, mixer: TECudaGraphMixin, partner: TECudaGraphMixin) -> None:
+        super().__init__()
+        self.mixer = mixer
+        self.partner = partner
+        # Static-input keys owned by the partner, such as its router's padding_mask.
+        self._partner_input_keys: tuple = ()
+        # The dtype of the partner's own static hidden_states input. Set with the keys above, by
+        # get_layer_static_inputs.
+        self._partner_input_dtype: torch.dtype | None = None
+        # Whether the mixer's output is appended to the graph outputs. Partial MoE scopes already
+        # return it as the partner's residual, the last output, when the partner takes it without
+        # a cast. Set at capture.
+        self._appends_mixer_output: bool | None = None
+        # (mixer output, partner graph outputs) from the mixer's replay, for the partner's call.
+        self._stash = None
+        mixer._te_cuda_graph_pair_link = _TECudaGraphPairLink(self, "mixer")
+        partner._te_cuda_graph_pair_link = _TECudaGraphPairLink(self, "partner")
+
+    @property
+    def layer_number(self) -> int:
+        """The mixer's layer number, which selects the FP8/FP4 first/last-layer status."""
+        return self.mixer.layer_number
+
+    @property
+    def te_cuda_graphs(self) -> list:
+        """The pair's graphs, one per captured microbatch."""
+        return self.mixer.te_cuda_graphs
+
+    @te_cuda_graphs.setter
+    def te_cuda_graphs(self, graphs: list) -> None:
+        # Both layers hold the same list, so both take the TE replay path.
+        self.mixer.te_cuda_graphs = graphs
+        self.partner.te_cuda_graphs = graphs
+
+    @property
+    def te_cuda_graph_manual_hooks(self) -> list:
+        """The pre-forward hooks of both layers, run by the mixer before it launches the graph."""
+        return self.mixer.te_cuda_graph_manual_hooks
+
+    @te_cuda_graph_manual_hooks.setter
+    def te_cuda_graph_manual_hooks(self, hooks: list) -> None:
+        self.mixer.te_cuda_graph_manual_hooks = hooks
+        self.partner.te_cuda_graph_manual_hooks = []
+
+    def setup_manual_hooks(self, make_hook_func) -> None:
+        """Set up the hooks of both layers' graphed parameters on the mixer."""
+        self.mixer.setup_manual_hooks(make_hook_func)
+        self.partner.setup_manual_hooks(make_hook_func)
+        self.te_cuda_graph_manual_hooks = (
+            self.mixer.te_cuda_graph_manual_hooks + self.partner.te_cuda_graph_manual_hooks
+        )
+
+    def _after_te_cuda_graphs_deleted(self) -> None:
+        """Release what the pair's graphs pinned in either layer, after the graphs were deleted."""
+        self.mixer._after_te_cuda_graphs_deleted()
+        self.partner._after_te_cuda_graphs_deleted()
+
+    def get_layer_static_inputs(self, seq_length: int, micro_batch_size: int) -> dict:
+        """Return the mixer's static inputs plus the partner's other inputs."""
+        static_inputs = self.mixer.get_layer_static_inputs(seq_length, micro_batch_size)
+        partner_inputs = self.partner.get_layer_static_inputs(seq_length, micro_batch_size)
+        # The partner takes the mixer's output instead, cast to this input's dtype; see forward.
+        self._partner_input_dtype = partner_inputs.pop("hidden_states").dtype
+        collisions = static_inputs.keys() & partner_inputs.keys()
+        if collisions:
+            raise ValueError(f"Paired TE CUDA graph inputs collide: {sorted(collisions)}.")
+        self._partner_input_keys = tuple(partner_inputs)
+        static_inputs.update(partner_inputs)
+        return static_inputs
+
+    def forward(self, hidden_states: torch.Tensor, **kwargs) -> tuple:
+        """Capture body: the mixer's graph scope, then the partner's graph scope."""
+        partner_kwargs = {key: kwargs.pop(key) for key in self._partner_input_keys if key in kwargs}
+        mixer_outputs = self.mixer._te_cuda_graph_capture(hidden_states, **kwargs)
+        if len(mixer_outputs) != 1:
+            raise RuntimeError("A paired mixer's CUDA graph must return only its layer output.")
+        mixer_output = mixer_outputs[0]
+        # The partner's own graph would copy the mixer's output into its static input, rounding an
+        # FP32 residual to BF16, and autograd would upcast that input's BF16 gradient for the
+        # mixer. The cast does the same inside the pair, and returns mixer_output itself when the
+        # dtypes already match.
+        partner_input = mixer_output.to(self._partner_input_dtype)
+        outputs = list(self.partner._te_cuda_graph_capture(partner_input, **partner_kwargs))
+        appends_mixer_output = outputs[-1] is not mixer_output
+        if self._appends_mixer_output is None:
+            self._appends_mixer_output = appends_mixer_output
+        elif self._appends_mixer_output != appends_mixer_output:
+            raise RuntimeError("Paired CUDA graph outputs changed between capture passes.")
+        if appends_mixer_output:
+            outputs.append(mixer_output)
+        return tuple(outputs)
+
+    def stash_partner_outputs(self, graph_outputs: list) -> torch.Tensor:
+        """At the mixer's replay, keep the partner's graph outputs and return the mixer output."""
+        mixer_output = graph_outputs.pop() if self._appends_mixer_output else graph_outputs[-1]
+        self._stash = (mixer_output, graph_outputs)
+        return mixer_output
+
+    def take_partner_outputs(self, hidden_states: torch.Tensor) -> list:
+        """At the partner's replay, return the graph outputs of its mixer's replay."""
+        stash, self._stash = self._stash, None
+        if stash is None or stash[0] is not hidden_states:
+            raise RuntimeError(
+                "A paired feed-forward layer must be called right after its mixer, with the "
+                "mixer's output, while replaying TE CUDA graphs."
+            )
+        return list(stash[1])
+
+
+def _te_cuda_graph_pair_supported(mixer, partner, config) -> bool:
+    """Whether two adjacent Hybrid layers can be captured as one TE graphed callable.
+
+    The mixer must be an attention-type layer whose feed-forward branch is an identity, so that its
+    graph output is its layer output, and the partner a feed-forward layer whose attention branch
+    is an identity, so that its graph starts at its layer input. Both layers must replay TE graphs
+    under their own configs: the mixer launches the pair's graph, and the partner takes its outputs.
+    """
+    from megatron.core.transformer.identity_op import IdentityOp
+    from megatron.core.transformer.transformer_layer import TransformerLayer
+
+    if not (isinstance(mixer, TransformerLayer) and isinstance(partner, TransformerLayer)):
+        return False
+    # _te_cuda_graph_layer_is_graphable also reads each layer's own cuda_graph_impl, which a
+    # hybrid_layer_config_list can set per layer. A mixer that runs eagerly never launches the
+    # graph, so its partner finds no outputs to take; a partner that runs eagerly repeats the part
+    # of its layer that the graph already ran.
+    if not (
+        _te_cuda_graph_layer_is_graphable(mixer, config)
+        and _te_cuda_graph_layer_is_graphable(partner, config)
+    ):
+        return False
+    if mixer.is_mtp_layer != partner.is_mtp_layer:
+        return False
+    mixer_is_attention_only = (
+        not isinstance(mixer.self_attention, IdentityOp)
+        and isinstance(mixer.cross_attention, IdentityOp)
+        and isinstance(mixer.pre_mlp_layernorm, IdentityOp)
+        and isinstance(mixer.mlp, IdentityOp)
+        and isinstance(mixer.mlp_bda, IdentityOp)
+    )
+    partner_is_feed_forward_only = (
+        isinstance(partner.input_layernorm, IdentityOp)
+        and isinstance(partner.self_attention, IdentityOp)
+        and isinstance(partner.cross_attention, IdentityOp)
+        and not isinstance(partner.mlp, IdentityOp)
+    )
+    if not (mixer_is_attention_only and partner_is_feed_forward_only):
+        return False
+    # Hash routing reads input_ids, which HybridStack passes to the hash-routed layer only.
+    if partner.is_moe_layer and getattr(partner.mlp.router, "is_hash_layer", False):
+        return False
+    # A graph that contains an MoE megakernel needs the layer's eager weight-view refresh
+    # (_before_te_cuda_graph_replay) before every replay, which only the layer's own graph runs.
+    if partner._cuda_graph_megakernel() is not None:
+        return False
+    # One graph runs both layers under one FP8/FP4 setting. All layers of an MTP block run under
+    # the block's setting, to which the first/last-layer BF16 rule does not apply.
+    if (config.fp8 or config.fp4) and not mixer.is_mtp_layer:
+        from megatron.core.fp8_utils import is_first_last_bf16_layer
+
+        if is_first_last_bf16_layer(config, mixer.layer_number - 1) != is_first_last_bf16_layer(
+            config, partner.layer_number - 1
+        ):
+            return False
+    return True
+
+
+def _pair_hybrid_layers_enabled(config: TransformerConfig) -> bool:
+    """Whether TE graphs pair adjacent Hybrid mixer and feed-forward layers.
+
+    A pair skips whatever would run between its two layers, so features that convert layouts or
+    schedule work between layers turn pairing off with a warning instead of failing.
+    """
+    if not config.cuda_graph_pair_hybrid_layers or config.cuda_graph_impl != "transformer_engine":
+        return False
+    blocking_features = [
+        name
+        for name, enabled in (
+            ("overlap_moe_expert_parallel_comm", config.overlap_moe_expert_parallel_comm),
+            ("delay_wgrad_compute", config.delay_wgrad_compute),
+            ("fine_grained_activation_offloading", config.fine_grained_activation_offloading),
+            (
+                "sequence_packing_scheduler",
+                getattr(config, "sequence_packing_scheduler", None) is not None,
+            ),
+            ("enable_mhc_connections", config.enable_mhc_connections),
+            # TransformerConfig rejects wide residual streams with TE CUDA graphs today; this
+            # keeps pairing off should that combination ever be allowed.
+            ("wide_residual", config.wide_residual is not None),
+            ("context_parallel_size > 1", config.context_parallel_size > 1),
+        )
+        if enabled
+    ]
+    if blocking_features:
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            f'cuda_graph_pair_hybrid_layers is ignored with {", ".join(blocking_features)}; '
+            'every layer keeps its own CUDA graph.',
+        )
+        return False
+    return True
+
+
+def _hybrid_mtp_graphs_supported(config: TransformerConfig) -> bool:
+    """Whether Hybrid MTP layers can be captured with the model's TE graph settings.
+
+    A graph keeps the activations of one call per microbatch, so a block that runs once per MTP
+    depth (mtp_use_repeated_layer) stays eager. TE graphs capture MTP layers with the model's
+    FP8/FP4 setting, so a block kept out of it (keep_mtp_in_bf16) stays eager too, and so does a
+    block whose layer configs select another recipe (see _hybrid_mtp_recipe_differences). A
+    graph's hidden_states input is BF16, so with fp32_residual_connection graphed layers would
+    round the FP32 residual stream that the block's eager layers keep, and the block stays eager
+    as well.
+    """
+    blocking_features = [
+        name
+        for name, enabled in (
+            (
+                "mtp_use_repeated_layer",
+                config.mtp_use_repeated_layer and (config.mtp_num_layers or 0) > 1,
+            ),
+            ("keep_mtp_in_bf16", config.keep_mtp_in_bf16 and bool(config.fp8 or config.fp4)),
+            ("fp32_residual_connection", config.fp32_residual_connection),
+        )
+        if enabled
+    ]
+    if blocking_features:
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            f'Hybrid MTP layers are not CUDA-graphed with {", ".join(blocking_features)}; '
+            'they run eagerly.',
+        )
+        return False
+    return True
+
+
+def _hybrid_mtp_moe_blocking_features(config: TransformerConfig) -> list:
+    """Return the settings with which pairing keeps an MoE layer of a Hybrid MTP block eager.
+
+    Per-layer graphs leave Hybrid MTP blocks eager, so their MoE layers never had to be capturable.
+    A graph that ends inside the MoE layer (moe_router, moe_preprocess) returns its intermediate
+    tensors, which the chunk loop of mlp_chunks_for_training cannot join. A graph that runs the
+    token dispatch (moe, or empty cuda_graph_modules for the whole layer) needs static dispatch
+    shapes. Pairing captures it only with drop-and-pad MoE or virtual-expert load balancing, the
+    settings with which TransformerConfig allows the moe scope, and never with the allgather
+    dispatcher, which copies token counts to the host in every mode. Such MoE layers stay eager,
+    and the mixers before them keep their own graphs.
+
+    Args:
+        config (TransformerConfig): The MoE layer's own config, whose graph scope, MLP chunks and
+            token dispatcher its capture uses.
+
+    Returns:
+        list: The names of the blocking settings. Empty when pairing can graph the layer.
+    """
+    modules = config.cuda_graph_modules
+    partial_moe_graph = (
+        CudaGraphModule.moe_router in modules or CudaGraphModule.moe_preprocess in modules
+    )
+    whole_moe_graph = not modules or CudaGraphModule.moe in modules
+    drop_and_pad = (
+        config.moe_expert_capacity_factor is not None and config.moe_pad_expert_input_to_capacity
+    )
+    return [
+        name
+        for name, enabled in (
+            (
+                "mlp_chunks_for_training > 1 and the moe_router scope",
+                partial_moe_graph and config.mlp_chunks_for_training > 1,
+            ),
+            (
+                "the moe or whole-layer scope with neither drop-and-pad MoE nor virtual-expert "
+                "load balancing",
+                whole_moe_graph and not (drop_and_pad or config.moe_virtual_expert_load_balance),
+            ),
+            (
+                "the moe or whole-layer scope and the allgather dispatcher",
+                whole_moe_graph and config.moe_token_dispatcher_type == "allgather",
+            ),
+        )
+        if enabled
+    ]
+
+
+# The TransformerConfig fields from which get_fp8_recipe, get_fp4_recipe, get_fp8_context and
+# get_fp4_context build a layer's FP8/FP4 recipe and amax reduction group.
+_QUANTIZATION_RECIPE_FIELDS = (
+    "fp8",
+    "fp8_recipe",
+    "fp8_margin",
+    "fp8_interval",
+    "fp8_amax_history_len",
+    "fp8_amax_compute_algo",
+    "fp8_wgrad",
+    "fp8_dot_product_attention",
+    "fp8_multi_head_attention",
+    "fp8_quantizer_factory",
+    "fp8_recipe_attrs",
+    "fp4",
+    "fp4_recipe",
+    "fp4_quantizer_factory",
+    "fp4_recipe_attrs",
+    "tp_only_amax_red",
+)
+
+
+def _hybrid_mtp_recipe_differences(mtp_block, config: TransformerConfig) -> list:
+    """Return the FP8/FP4 recipe settings in which Hybrid MTP layers differ from the model.
+
+    make_graphed_callables takes one recipe for all callables, the model's. The eager MTP block
+    runs inside the model's FP8/FP4 context and, except with delayed scaling, enters each layer's
+    own context inside it, so a layer whose config selects another recipe can run differently
+    once graphed. Such a block stays eager, as with per-layer graphs. The first/last-layer BF16
+    settings are not compared: inside the model's context they cannot turn FP8/FP4 off for an MTP
+    layer, and TE graphs enable FP8/FP4 for every MTP layer.
+
+    Args:
+        mtp_block (HybridStack): The mtp_model_layer of a Hybrid MTP block.
+        config (TransformerConfig): The model config that TE graphs are captured with.
+
+    Returns:
+        list: The names of the differing settings, sorted. Empty without FP8/FP4 training, in
+        which neither the eager block nor the graphs quantize.
+    """
+    if not (config.fp8 or config.fp4):
+        return []
+    return sorted(
+        {
+            name
+            for layer_config in mtp_block.layer_config_list
+            for name in _QUANTIZATION_RECIPE_FIELDS
+            if getattr(layer_config, name) != getattr(config, name)
+        }
+    )
+
+
+def _te_graph_callables(
+    layers, config: TransformerConfig, pair_hybrid_layers: bool, eager_layers=()
+) -> tuple:
+    """Return the TE graphed callables of consecutive layers and how many of them are pairs.
+
+    With pair_hybrid_layers, each mixer is captured with the layer after it where
+    _te_cuda_graph_pair_supported allows it. Every other graphable layer keeps its own callable;
+    as with per-layer graphs, a layer whose own config selects another cuda_graph_impl is not
+    graphable and stays eager. The eager_layers are neither graphed nor paired.
+    """
+    callables, num_pairs, index = [], 0, 0
+    while index < len(layers):
+        layer = layers[index]
+        partner = layers[index + 1] if pair_hybrid_layers and index + 1 < len(layers) else None
+        if partner in eager_layers:
+            partner = None
+        if partner is not None and _te_cuda_graph_pair_supported(layer, partner, config):
+            callables.append(_TECudaGraphLayerPair(layer, partner))
+            num_pairs += 1
+            index += 2
+            continue
+        if _te_cuda_graph_layer_is_graphable(layer, config) and layer not in eager_layers:
+            callables.append(layer)
+        index += 1
+    return callables, num_pairs
+
+
+def _is_mtp_te_graph_layer(layer, chunk_with_decoder) -> bool:
+    """Whether a layer is the model layer of an MTP block, or a layer of a Hybrid MTP block."""
+    for mtp_layer in getattr(getattr(chunk_with_decoder, "mtp", None), "layers", ()):
+        mtp_model_layer = mtp_layer.mtp_model_layer
+        if layer is mtp_model_layer or any(
+            layer is inner_layer for inner_layer in getattr(mtp_model_layer, "layers", ())
+        ):
+            return True
+    return False
 
 
 class TECudaGraphHelper:
@@ -2377,12 +3001,30 @@ class TECudaGraphHelper:
 
     def _discover_layers(self):
         """Discover captureable layers from the model and populate internal data structures."""
+        from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
+            HyperConnectionHybridLayer,
+        )
+
         self.chunks_with_decoder = []
         self.num_layers_per_chunk = []
         self.callables_per_chunk = []
         self.callables_per_chunk_is_mtp = []
         self.flattened_callables = []
         self.flattened_callables_is_mtp = []
+        pair_hybrid_layers = _pair_hybrid_layers_enabled(self.config)
+        # mHC captures each eligible MTP wrapper independently. Other Hybrid MTP blocks
+        # opt into capture through layer pairing.
+        graph_hybrid_mtp = (
+            self.config.cuda_graph_impl == "transformer_engine"
+            and (pair_hybrid_layers or self.config.enable_mhc_connections)
+            and bool(self.config.mtp_num_layers)
+            and _hybrid_mtp_graphs_supported(self.config)
+        )
+        num_pairs, num_hybrid_mtp_callables = 0, 0
+        # The settings that keep MoE layers of Hybrid MTP blocks eager, for one warning.
+        mtp_moe_blocking_features = set()
+        # The FP8/FP4 settings that keep Hybrid MTP blocks eager, for one warning.
+        mtp_recipe_differences = set()
         for chunk_number, model_chunk in enumerate(self.model):
             try:
                 chunk_with_decoder = get_attr_wrapped_model(
@@ -2402,25 +3044,70 @@ class TECudaGraphHelper:
                     f'No valid layer in model chunk {chunk_number}.',
                 )
             else:
-                num_decoder_layers = len(chunk_with_decoder.decoder.layers)
-                if hasattr(chunk_with_decoder, 'mtp'):
-                    num_mtp_layers = len(chunk_with_decoder.mtp.layers)
-                else:
-                    num_mtp_layers = 0
                 num_graphable_layers = 0
-                callables, callables_is_mtp = [], []
-                for layer_number in range(num_decoder_layers):
-                    layer = chunk_with_decoder.decoder.layers[layer_number]
-                    if _te_cuda_graph_layer_is_graphable(layer, self.config):
-                        num_graphable_layers += 1
-                        callables.append(layer)
-                        callables_is_mtp.append(False)
-                for layer_number in range(num_mtp_layers):
-                    layer = chunk_with_decoder.mtp.layers[layer_number].mtp_model_layer
-                    if _te_cuda_graph_layer_is_graphable(layer, self.config):
-                        num_graphable_layers += 1
-                        callables.append(layer)
-                        callables_is_mtp.append(True)
+                decoder_layers = chunk_with_decoder.decoder.layers
+                mtp_layers = (
+                    chunk_with_decoder.mtp.layers if hasattr(chunk_with_decoder, 'mtp') else []
+                )
+                num_decoder_layers, num_mtp_layers = len(decoder_layers), len(mtp_layers)
+                hybrid_mtp_blocks = [
+                    mtp_layer.mtp_model_layer
+                    for mtp_layer in mtp_layers
+                    if getattr(mtp_layer, "is_hybrid_mtp", False)
+                ]
+                for layers in (decoder_layers, *(block.layers for block in hybrid_mtp_blocks)):
+                    for layer in layers:
+                        # Drop pair links left by an earlier helper, so that layers graphed
+                        # again with a different setting never replay a stale pair.
+                        if getattr(layer, "_te_cuda_graph_pair_link", None) is not None:
+                            layer._te_cuda_graph_pair_link = None
+                callables, chunk_pairs = _te_graph_callables(
+                    decoder_layers, self.config, pair_hybrid_layers
+                )
+                callables_is_mtp = [False] * len(callables)
+                for mtp_layer in mtp_layers:
+                    if _te_cuda_graph_layer_is_graphable(mtp_layer.mtp_model_layer, self.config):
+                        mtp_callables = [mtp_layer.mtp_model_layer]
+                    elif graph_hybrid_mtp and getattr(mtp_layer, "is_hybrid_mtp", False):
+                        recipe_differences = _hybrid_mtp_recipe_differences(
+                            mtp_layer.mtp_model_layer, self.config
+                        )
+                        if recipe_differences:
+                            mtp_recipe_differences.update(recipe_differences)
+                            continue
+                        mtp_block_layers = mtp_layer.mtp_model_layer.layers
+                        # An MoE layer is captured with its own config, which a
+                        # hybrid_layer_config_list can set apart from the model config.
+                        eager_moe_layers = []
+                        for layer in mtp_block_layers:
+                            # An mHC wrapper owns the graph; its inner layer owns the MoE.
+                            inner = (
+                                layer.inner_layer
+                                if isinstance(layer, HyperConnectionHybridLayer)
+                                else layer
+                            )
+                            blocking_features = (
+                                _hybrid_mtp_moe_blocking_features(inner.config)
+                                if getattr(inner, "is_moe_layer", False)
+                                else []
+                            )
+                            if blocking_features:
+                                eager_moe_layers.append(layer)
+                                mtp_moe_blocking_features.update(blocking_features)
+                        mtp_callables, mtp_pairs = _te_graph_callables(
+                            mtp_block_layers,
+                            self.config,
+                            pair_hybrid_layers,
+                            eager_layers=eager_moe_layers,
+                        )
+                        chunk_pairs += mtp_pairs
+                        num_hybrid_mtp_callables += len(mtp_callables)
+                    else:
+                        continue
+                    callables += mtp_callables
+                    callables_is_mtp += [True] * len(mtp_callables)
+                num_pairs += chunk_pairs
+                num_graphable_layers = len(callables)
                 log_on_each_pipeline_stage(
                     logger=logger,
                     tp_group=self.tp_group,
@@ -2444,6 +3131,40 @@ class TECudaGraphHelper:
                     self.callables_per_chunk.append([])
                     self.callables_per_chunk_is_mtp.append([])
 
+        # Logged per pipeline stage: only the stage that holds the MTP blocks has their layers.
+        if mtp_moe_blocking_features:
+            log_on_each_pipeline_stage(
+                logger=logger,
+                tp_group=self.tp_group,
+                dp_cp_group=self.dp_cp_group,
+                level=logging.WARNING,
+                msg='MoE layers of Hybrid MTP blocks are not CUDA-graphed with '
+                f'{", ".join(sorted(mtp_moe_blocking_features))}; they run eagerly.',
+            )
+        if mtp_recipe_differences:
+            log_on_each_pipeline_stage(
+                logger=logger,
+                tp_group=self.tp_group,
+                dp_cp_group=self.dp_cp_group,
+                level=logging.WARNING,
+                msg='Hybrid MTP layers are not CUDA-graphed because their layer configs differ '
+                f'from the model in {", ".join(sorted(mtp_recipe_differences))}, and TE graphs '
+                "would capture them with the model's FP8/FP4 recipe; they run eagerly.",
+            )
+        # _te_cuda_graph_pair_supported never pairs such a layer, so it is graphed on its own.
+        if pair_hybrid_layers and any(
+            getattr(c, "is_moe_layer", False) and c._cuda_graph_megakernel() is not None
+            for c in self.flattened_callables
+        ):
+            log_on_each_pipeline_stage(
+                logger=logger,
+                tp_group=self.tp_group,
+                dp_cp_group=self.dp_cp_group,
+                level=logging.WARNING,
+                msg='cuda_graph_pair_hybrid_layers does not pair MoE layers whose CUDA graph '
+                'contains the MoE megakernel (moe_megakernel_backend); they keep their own CUDA '
+                'graphs.',
+            )
         log_on_each_pipeline_stage(
             logger=logger,
             tp_group=self.tp_group,
@@ -2452,6 +3173,16 @@ class TECudaGraphHelper:
             msg=f'Rank {torch.distributed.get_rank()}: '
             f'{len(self.flattened_callables)} graphable layers.',
         )
+        if pair_hybrid_layers:
+            log_on_each_pipeline_stage(
+                logger=logger,
+                tp_group=self.tp_group,
+                dp_cp_group=self.dp_cp_group,
+                level=logging.INFO,
+                msg=f'Rank {torch.distributed.get_rank()}: {num_pairs} Hybrid mixer and '
+                'feed-forward layer pairs are graphed as one callable each, and '
+                f'{num_hybrid_mtp_callables} graphed callables belong to Hybrid MTP blocks.',
+            )
 
     def capture_finished(self):
         """
@@ -2541,8 +3272,13 @@ class TECudaGraphHelper:
             """
             Get the static inputs for a layer.
             """
-            assert layer in chunk_of_the_layer.decoder.layers or any(
-                layer is mtp_layer.mtp_model_layer for mtp_layer in chunk_of_the_layer.mtp.layers
+            graphed_callable = layer
+            if isinstance(layer, _TECudaGraphLayerPair):
+                # A pair's inputs are its mixer's plus the partner's extras, so check the chunk
+                # and add the rotary input for the mixer.
+                layer = layer.mixer
+            assert layer in chunk_of_the_layer.decoder.layers or _is_mtp_te_graph_layer(
+                layer, chunk_of_the_layer
             ), "Layer is not in the chunk"
 
             def get_rotary_pos_emb(transformer_module, transformer_input):
@@ -2568,14 +3304,22 @@ class TECudaGraphHelper:
                 else:
                     return None
 
-            static_inputs = layer.get_layer_static_inputs(self.seq_length, self.micro_batch_size)
+            static_inputs = graphed_callable.get_layer_static_inputs(
+                self.seq_length, self.micro_batch_size
+            )
 
+            from megatron.core.models.hybrid.layers.hybrid_hyper_connection import (
+                HyperConnectionHybridLayer,
+            )
             from megatron.core.transformer.identity_op import IdentityOp
             from megatron.core.transformer.transformer_layer import TransformerLayer
 
+            attention_layer = (
+                layer.inner_layer if isinstance(layer, HyperConnectionHybridLayer) else layer
+            )
             contains_self_attn = (
-                isinstance(layer, TransformerLayer)
-                and not isinstance(layer.self_attention, IdentityOp)
+                isinstance(attention_layer, TransformerLayer)
+                and not isinstance(attention_layer.self_attention, IdentityOp)
                 and (
                     not self.config.cuda_graph_modules
                     or CudaGraphModule.attn in self.config.cuda_graph_modules
@@ -2922,8 +3666,6 @@ class TECudaGraphHelper:
         torch.cuda.synchronize()
         gc.collect()
         torch.cuda.empty_cache()
-        if FREEZE_GC:
-            gc.freeze()
 
         _set_capture_start()
         log_single_rank(logger, logging.INFO, f'Start CUDA Graphs capture...')
@@ -2963,8 +3705,6 @@ class TECudaGraphHelper:
             off_interface.reset()
         torch.cuda.synchronize()
         self._reset_after_capture()
-        if FREEZE_GC:
-            gc.unfreeze()
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -2991,7 +3731,12 @@ class TECudaGraphHelper:
                 rng_context = get_cuda_rng_tracker().fork()
             else:
                 rng_context = nullcontext()
-            with rng_context, capture_constants(self):
+            with (
+                rng_context,
+                capture_constants(self),
+                _keep_class_calls(self.flattened_callables),
+                no_gc_during_capture(freeze=True),
+            ):
                 graphs = make_graphed_callables(
                     tuple(self.flattened_callables), sample_args, **kwargs
                 )
