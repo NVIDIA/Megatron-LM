@@ -886,11 +886,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
             C + "test_gpt_model.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",
+            "tests/unit_tests/distributed/test_reduce_scatter_in_rank_order.py",
             "tests/unit_tests/rl/test_rl_utils.py",
             "tests/unit_tests/test_layer_wise_optimizer.py",
         ),
         kind="external-lib",
         notes="NCCL reduce-scatter / all-gather; covered by the FSDP/DP cells of the model-level suite. "
+        "With deterministic_mode, the DistOpt grad reduce-scatter is an all-to-all plus a rank-order "
+        "FP32 sum, compared bit-exactly with a CPU left fold (SUM/AVG, FP32/BF16 grads, dense and "
+        "expert buffers, several buckets per group, two optimizer instances). "
         "Relocated parameter storage is checked exactly after all-gather and CUDA graph replay; "
         "the RL test checks exact classic-DDP reduce-scatter after gradient-buffer restoration. "
         "Token scaling is compared exactly with FP32 multiplication in eager and CUDA graph "

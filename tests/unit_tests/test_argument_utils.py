@@ -198,6 +198,21 @@ def test_no_megatron_fsdp_padded_shards_flag_reaches_ddp_config():
     assert ddp_config.megatron_fsdp_padded_shards is False
 
 
+def test_deterministic_mode_flag_reaches_ddp_config():
+    """--deterministic-mode should turn on the rank-order gradient reduce-scatter."""
+    from megatron.training.argument_utils import get_megatron_ddp_config
+
+    parser = ArgumentParser()
+    add_megatron_arguments(parser)
+
+    assert not get_megatron_ddp_config(
+        parser.parse_args([]), use_torch_fsdp2=False
+    ).deterministic_mode
+    assert get_megatron_ddp_config(
+        parser.parse_args(["--deterministic-mode"]), use_torch_fsdp2=False
+    ).deterministic_mode
+
+
 @pytest.mark.parametrize('explicit_hash_vocab_size', [None, 100007])
 def test_hash_moe_vocab_is_initialized_before_config_conversion(
     monkeypatch, explicit_hash_vocab_size

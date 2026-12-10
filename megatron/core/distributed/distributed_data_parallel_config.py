@@ -88,6 +88,17 @@ class DistributedDataParallelConfig:
        over the wire (using an all-to-all to keep total communication overhead in line
        with the standard ring implementation) but performs accumulation locally in FP32."""
 
+    deterministic_mode: bool = False
+    """If true, the distributed-optimizer gradient reduce-scatter (dense and expert buffers)
+       adds the data-parallel contributions in a fixed group-rank order: an all-to-all,
+       then a local FP32 sum in rank order 0..W-1. A ring reduce-scatter adds them in ring
+       order, and NCCL builds the ring from the topology, so the gradients can change with
+       the allocation when a data-parallel group spans several NVLink domains. Costs one
+       extra buffer the size of the bucket per in-flight bucket group (plus an FP32 shard
+       when gradients are not FP32), and an all-to-all in place of the ring. The all-reduce
+       path (no distributed optimizer) and the all-reduce over distributed-optimizer
+       instances keep the NCCL order. Training sets this from ``--deterministic-mode``."""
+
     param_name_patterns_for_fp32_local_accumulation: Tuple[str, ...] = ()
     """List of param_name patterns (in Python's fnmatch format) to match against to do
        local gradient accumulation in FP32. The special pattern 'all' matches every

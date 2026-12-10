@@ -46,7 +46,11 @@ from .param_gather import (
     _copy_back_layerwise_gather,
     start_layerwise_param_gather,
 )
-from .reduce_scatter_with_fp32_accumulation import reduce_scatter_with_fp32_accumulation
+from .reduce_scatter_with_fp32_accumulation import (
+    MultiWorkHandle,
+    reduce_scatter_in_rank_order,
+    reduce_scatter_with_fp32_accumulation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -726,9 +730,24 @@ class _ParamAndGradBucketGroup:
         else:
             communication_group = self.data_parallel_group
 
+        # In deterministic mode, reduce-scatter in a fixed group-rank order instead of the
+        # NCCL ring order, which depends on the topology. Each bucket issues its own
+        # all-to-all (they are not coalesced), and its local sum runs on wait().
+        rank_order_reduce_scatter = (
+            self.ddp_config.deterministic_mode
+            and self.num_optimizer_shards is not None
+            and not force_all_reduce
+        )
+        rank_order_handles = []
+
         # Coalesce communication kernels across buckets in the bucket group.
         grad_reduce_handle = None
-        with stream_context, _coalescing_manager(communication_group, async_ops=async_op) as cm:
+        coalescing_context = (
+            nullcontext()
+            if rank_order_reduce_scatter
+            else _coalescing_manager(communication_group, async_ops=async_op)
+        )
+        with stream_context, coalescing_context as cm:
             for idx, bucket in enumerate(self.buckets):
                 if self.num_optimizer_shards is not None and not force_all_reduce:
                     if self.cached_grad_buffer_shard_list[idx] is None:
@@ -738,6 +757,17 @@ class _ParamAndGradBucketGroup:
                     local_data_view = self.cached_grad_buffer_shard_list[idx][
                         self.intra_distributed_optimizer_instance_rank
                     ]
+                    if rank_order_reduce_scatter:
+                        rank_order_handles.append(
+                            reduce_scatter_in_rank_order(
+                                local_data_view,
+                                bucket.grad_data,
+                                op=reduce_op,
+                                group=communication_group,
+                                async_op=True,
+                            )
+                        )
+                        continue
                     grad_reduce_handle = dist_reduce_scatter_func(
                         local_data_view,
                         bucket.grad_data,
@@ -753,6 +783,11 @@ class _ParamAndGradBucketGroup:
                     torch.distributed.all_reduce(
                         bucket.grad_data, op=reduce_op, group=communication_group, async_op=async_op
                     )
+            if rank_order_reduce_scatter:
+                grad_reduce_handle = MultiWorkHandle(rank_order_handles)
+                if not async_op:
+                    # Add the chunks on this stream, before the inter-instance all-reduce.
+                    grad_reduce_handle.wait()
 
         # With multiple DistOpt instances, we need to all-reduce across instances.
         if (
@@ -784,8 +819,10 @@ class _ParamAndGradBucketGroup:
                     )
 
         if async_op:
+            if rank_order_reduce_scatter:
+                self.grad_reduce_handle = grad_reduce_handle
             # fp32-accum RS needs the distributed optimizer; else fall through (all-reduce -> cm).
-            if (
+            elif (
                 self.ddp_config.reduce_scatter_with_fp32_accumulation
                 and self.num_optimizer_shards is not None
                 and not force_all_reduce
