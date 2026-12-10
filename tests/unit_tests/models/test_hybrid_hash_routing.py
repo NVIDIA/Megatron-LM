@@ -10,7 +10,7 @@ from megatron.core import tensor_parallel
 from megatron.core.context_parallel.utils import ContextParallelBatch
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
-from megatron.core.models.hybrid.hybrid_layer_allocation import PipelineSplit
+from megatron.core.models.hybrid.hybrid_layer_allocation import HybridLayerPattern, PipelineSplit
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
 from megatron.core.models.hybrid.hybrid_layer_allocation import validate_segment_layers
 from megatron.core.models.hybrid.hybrid_model import (
@@ -693,7 +693,8 @@ def test_hash_moe_threshold_counts_group_members_as_physical_layers():
 
 
 def test_hash_moe_pipeline_placement_checks_grouped_moe_members():
-    grouped_layers = [(LayerSymbols.MAMBA, LayerSymbols.ATTENTION, LayerSymbols.MOE)]
+    """A bracketed segment reaches the placement check as its physical layers."""
+    grouped_layers = HybridLayerPattern.parse("[M*E]").layers
     with pytest.raises(ValueError, match=r"hash MoE layer\(s\) \[6\]"):
         _validate_hash_moe_pipeline_placement(
             grouped_layers, layer_offset=3, hash_moe_layer_threshold=6, pre_process=False
