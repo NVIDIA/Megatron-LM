@@ -105,6 +105,45 @@ To train a top-2 MoE model with 8 experts and auxiliary loss, add the following 
 
 Detailed documentation for each feature is available in the [Feature Documentation](#feature-documentation) section.
 
+### Global-batch quantile balancing in logit space
+
+Use `--moe-router-qb-bias-space logit` with `quantile_balancing`,
+`--moe-router-quantile-balancing-estimation-scope global_batch`, sigmoid scores,
+and `--moe-aux-loss-coeff 0`. The default bias space remains `score`.
+
+Logit mode selects the top-k experts using `logits + expert_bias`. Contribution
+weights still come from the original `sigmoid(logits)`, normalized over the
+selected experts when k > 1 and multiplied by the configured scaling factor.
+Bias changes selection only. This avoids compressing low sigmoid scores into
+very few histogram bins, but does not increase their contribution weights.
+
+For each token, the histogram records `cutoff - logits`, where `cutoff` is the
+(k+1)-th largest biased logit. Histograms are pooled over all microbatches and
+participating ranks before the usual k/E quantile update. Repeated calls to a
+shared router accumulate into the same histogram. No forward-pass collective
+is added; the per-router logit range is reduced at the global-batch boundary.
+
+Histogram bounds start at [-16, 16], configurable with
+`--moe-router-qb-logit-initial-bound`. The next bounds are
+`[min(bias) - 1.1 * span, max(bias) + 1.1 * span]`, where `span` is the largest
+within-token logit range observed across the global batch (floored at 1e-3).
+Common token-wide logit shifts do not widen the range. Samples outside the
+current bounds enter the edge bins; an abrupt range increase can affect one
+update before the next batch uses wider bounds. Nonfinite observed logits
+preserve the previous bias and bounds.
+
+The unfused implementation works without new dependencies. `--moe-router-fusion`
+requires a Transformer Engine router exposing `qb_bias_space`; older versions
+raise an actionable error. The score-only Triton inference router is bypassed
+for logit mode. Group-limited routing and micro-batch QB are not supported in
+logit mode.
+
+Logit checkpoints use `logit_expert_bias` and `logit_qb_bin_bounds`. Loading bias
+from the other space is rejected, including Core loads with `strict=False`.
+Score-space checkpoints keep their existing keys and defaults. Switching an
+existing model requires separately recalibrating bias on representative inputs;
+there is no universal elementwise conversion preserving the selected experts.
+
 ### Use the pre-defined config to train the popular MoE models
 We have provided some pre-defined config to train the popular MoE models in the [Megatron-MoE-Model-Zoo](https://github.com/yanring/Megatron-MoE-ModelZoo/tree/main) repository. You can use them as a reference to configure your training script. Currently we have added the config for Mixtral 8x7B, Mixtral 8x22B, DeepSeek-V3, Qwen3-30B-A3B, Qwen3-235B-A22B.
 
@@ -548,6 +587,10 @@ EP All-to-All can consume 30-40% of training time without optimization. These fe
 
 > **Full activation recompute with EP A2A Overlap**: `--recompute-granularity full` is supported and is applied per layer segment, so `--recompute-method` and `--recompute-num-layers` carry exactly the same meaning as without `--overlap-moe-expert-parallel-comm`. Both flags are required. This overlap recompute path requires `--cuda-graph-impl none`; CUDA Graph execution, including `full_iteration`, is not supported.
 
+##### Waiting for the Backward PP Receive on the Communication Stream
+
+With PP/VPP and `--overlap-moe-expert-parallel-comm`, the backward pipeline receive is waited for on the EP communication stream instead of the computation stream, so the paired forward layer's pre-dispatch computation does not wait for a late gradient. Results are bitwise identical to waiting on the computation stream. See [Combined 1F1B: Expert-Parallel All-to-All Overlap](https://github.com/NVIDIA/Megatron-LM/blob/main/docs/user-guide/features/moe_a2a_overlap.md#backward-pipeline-receive-wait) for the behavior, a diagram, limitations and profiling.
+
 ### Compute Optimization
 
 Fine-grained MoE produces many small operations that can underutilize GPU resources. These optimizations reduce kernel launch overhead and improve GPU utilization.
@@ -611,6 +654,89 @@ FP8 training provides benefits across all three performance walls:
 
 ### MoE Megakernel Backends
 
+#### Transformer Engine fused MoE op with NCCL EP
+
+Select `moe_megakernel_backend="te"` to execute routed experts through `TEFusedMoEOp`,
+currently composed as a TE `Sequential`: `MoeDispatch -> GroupedLinear -> ScaledSwiGLU -> GroupedLinear -> MoeCombine`.
+MCore retains routing, expert parameters, optimizer state, DDP hooks, and checkpoint keys.
+The backend passes the same NCCL EP `EpBuffer` to dispatch and combine, and allocates a
+new buffer for each forward so pending microbatches retain their own backward routing state.
+Token counts and dispatched routing probabilities stay inside the MegaMoE op through TE channels.
+This path uses NCCL EP communication and TE grouped MLP operations; it does not require
+cuDNN MegaMoE or selection of a whole-MoE fused kernel.
+
+The intended evolution is for TE to implement MegaMoE internally as fused operations,
+covering dispatch, expert computation, and combine, using the NCCL EP `EpBuffer`.
+Routing remains in MCore through `MoELayer.route` in the shared `megakernel_forward` path;
+it is not part of the planned TE fusion. `_make_megamoe_op` constructs the post-router
+TE operation today. Future TE fusion can replace this composition while preserving
+MCore's routing and parameter ownership.
+
+```bash
+--moe-megakernel-backend te \
+--bf16 --swiglu --disable-bias-linear \
+--expert-model-parallel-size 2 --expert-tensor-parallel-size 1 \
+--moe-router-dtype fp32 --moe-single-grouped-weight \
+--moe-megakernel-backend-config '{"max_tokens_per_rank": 4096}'
+```
+
+Use Transformer Engine 2.21.0 or newer, providing `EpConfig`, `EpBuffer`, `MoeDispatch`, `MoeCombine`, and
+operation-fuser channels, built with NCCL EP support. `use_transformer_engine_op_fuser`
+is not required; `moe_token_dispatcher_type` and `moe_flex_dispatcher_backend` do not
+choose this backend's transport. TP and expert TP must both be one, and EP must be at least two.
+BF16 and MXFP8 compute are supported. For MXFP8 add `--fp8-format e4m3 --fp8-recipe mxfp8`;
+native MXFP8 parameters are optional through `--fp8-param-gather`. MXFP8 communication additionally
+uses `--moe-dispatch-fwd-dtype mxfp8 --moe-combine-bwd-dtype mxfp8`, with hidden size
+divisible by 512. Dispatch backward and combine forward retain BF16 communication.
+
+Without a rank capacity factor, NCCL EP sizes receive tensors from actual token counts.
+`moe_expert_rank_capacity_factor` selects a fixed receive allocation, rounded to the
+grouped-MLP token alignment. It must include expert padding and the worst expected routing
+imbalance: overflow fails instead of silently dropping tokens. Zero-copy
+communication, delayed wgrad, native communication overlap, latent MoE,
+GTP weight rematerialization, and layer-level `--cpu-offloading` are not supported
+by this adapter.
+Optional shared experts execute through their native MCore module and are added after combine.
+The token bound defaults to the first forward's maximum token count across EP ranks,
+rounded up to a multiple of 64; later layers share that bound.
+Set `max_tokens_per_rank` explicitly for variable-length workloads and consistently across layers.
+CUDA graph capture requires a fixed receive capacity via `moe_expert_rank_capacity_factor`
+and warmup before capture. Dynamic receive sizing synchronizes with the host and cannot
+be captured. Capture the whole MoE operation or full iteration; partial `moe_router` and
+`moe_preprocess` scopes are not supported by this backend.
+
+With fixed receive capacity, `--moe-paged-stash` packs marked expert activations into
+the existing paged CUDA pool. Set `--moe-paged-stash-buffer-size-factor-cpu` above
+zero to spill to pinned host memory when CUDA pages are exhausted; reloading uses
+the existing paged-stash pipeline schedule. This host-spill path is separate from
+`--cpu-offloading` and fine-grained expert activation offloading, which must not
+claim the same tensors. NCCL EP supplies the active row count after dispatch, and
+stashing uses the existing activation markers from TE's fused grouped MLP.
+On stash exhaustion, the runner retries without stashing and rebuilds the EP context.
+The TE backend retains its fixed receive budget during that retry; receive-capacity
+overflow still fails rather than silently dropping tokens.
+
+For host activation offloading, use `--fine-grained-activation-offloading`
+with `--offload-modules fused_moe_op`. The TE MegaMoE backend wraps its complete
+dispatch/expert-compute/combine operation in the existing fine-grained offload manager,
+which copies eligible saved activations to pinned host storage and reloads them for backward.
+This request is independent of TE's internal fusion choices.
+`fused_group_mlp`, `expert_fc1`, and `moe_act` remain specific to existing grouped-MLP
+paths and are not accepted for TE MegaMoE expert offloading.
+`--use-transformer-engine-op-fuser` is not required for this backend.
+Routing and optional shared experts remain outside this offload group. Do not combine
+expert activation offloading with `--moe-paged-stash`; both would own the same saved
+activations. MOK and native token-dispatcher offloading behavior are unchanged.
+
+The distributed numerical suite compares the MegaMoE op with native all-to-all plus TE grouped
+MLP, including two outstanding forwards before backward, masked routes, empty experts,
+input/router/weight gradients, main-gradient accumulation, and checkpoint reload:
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node 2 -m pytest -q \
+  tests/unit_tests/transformer/moe/test_te_fused_moe_op.py
+```
+
 #### MOK
 
 A megakernel backend replaces the native post-router dispatch, expert-compute, and combine path.
@@ -653,7 +779,7 @@ target is unsupported.
 | Parallelism | TP=1, expert TP=1, EP in {1, 4, 8, 16, 32, 64}; each EP group must fit within one NVLink domain supporting PyTorch symmetric memory and multicast |
 | Shapes | Hidden and expert intermediate sizes divisible by 256; at least 512 local tokens per rank, divisible by 256; identical token, hidden, and top-k shapes across EP ranks |
 | Recomputation | Whole-MoE activation recompute |
-| CUDA Graph | Full-iteration capture |
+| CUDA Graph | Full-iteration capture; per-layer Transformer Engine capture with the `moe` scope or whole-layer capture (empty `cuda_graph_modules`), whose graph contains the router and the megakernel (Transformer Engine 2.19 or later and `pipeline_model_parallel_size=1`; not with `moe` in `recompute_modules`). The capture requires a `padding_mask` model input in at least one eager warm-up step (`cuda_graph_warmup_steps` > 0; an all-False mask is enough) and raises an error without one, because the capture warm-up would route every token to the same experts and can exceed MOK's schedule capacity (a device-side trap). Runs whose batches carry no `padding_mask` must keep the MoE layer out of the graph (for example `cuda_graph_modules=[attn]`). Only `moe_router_force_load_balancing` (benchmark-only random routing) is exempt |
 | Checkpointing | Save/resume with unchanged backend, weight layout, and parallel configuration |
 
 Wgrad GEMMs accumulate in FP32. The destination `main_grad` dtype selects the reduction-store
@@ -670,15 +796,28 @@ require this mode in the current MCore buffer implementation. MOK aliases the na
 and refreshes its converted scale buffers once per optimizer iteration. The adapter requires
 both native weight layouts; TE's `post_all_gather_processing` is not an MXFP8 capability check.
 
-Per-layer whole-layer capture is distinct from `cuda_graph_impl=full_iteration`. Supporting
-per-layer MOK replay needs saved-state stashing or a recompute path for pending microbatches;
-static input token counts alone do not establish that lifecycle.
+Per-layer whole-layer capture (empty `cuda_graph_modules`) is distinct from
+`cuda_graph_impl=full_iteration`. Per-layer MOK replay goes through a Transformer Engine graph that
+contains the megakernel: the `moe` scope, or whole-layer capture, whose graph also contains the
+rest of the layer. The layer refreshes MOK's weight views eagerly before each replay. The `moe`
+scope was validated only without pipeline parallelism, where each microbatch's backward runs before
+the next microbatch replays the layer's graph, so both require `pipeline_model_parallel_size=1`.
+Pipeline schedules keep several microbatches in flight, and per-layer MOK replay has not been
+validated there. Transformer Engine's capture warm-up runs the layer on static inputs whose
+all-ones hidden states route every token to the same experts. The layer's static `padding_mask`
+input marks every token as padding, so the warm-up routes none, and each replay copies the batch's
+mask into it. The layer reserves that input only if a `padding_mask` reached it during the eager
+warm-up steps (`cuda_graph_warmup_steps` > 0). Otherwise the capture raises an error before the
+warm-up, unless `moe_router_force_load_balancing` (benchmark-only random routing) is set, so a run
+whose batches carry no `padding_mask` must keep the MoE layer out of the graph, for example with
+`cuda_graph_modules=[attn]`. Graphs that end between the router and MOK are not supported: capture
+the whole MoE layer, or leave it out of the graph.
 
 The current backend requires grouped experts and fused gradient accumulation. It does not support
 linear biases, applying router probabilities to expert inputs, MCore EP 1F1B overlap or delayed
 wgrad, native shared-expert overlap, shared-expert-only
 recompute, latent MoE, GTP weight rematerialization, shortcut MoE, inference-optimized layers,
-partial MoE CUDA Graph replay, MCore expert-input
+the `moe_router` and `moe_preprocess` CUDA Graph scopes, MCore expert-input
 capacity padding, FC1 GLU-interleaved weights, or checkpoint conversion between physical weight
 layouts.
 
@@ -749,6 +888,8 @@ For MoE models, certain configurations may prevent CUDA Graph capture of MoE lay
 | --moe-router-load-balancing-type | Load balancing: aux_loss, seq_aux_loss, global_aux_loss, sinkhorn, quantile_balancing, none | aux_loss |
 | --moe-router-quantile-balancing-estimation-scope | Quantile population: micro_batch or global_batch | micro_batch |
 | --moe-router-qb-num-bins | Uniform histogram bins per expert for global-batch quantile balancing | 1000 |
+| --moe-router-qb-bias-space | Global-batch QB selection and histogram space: score or logit | score |
+| --moe-router-qb-logit-initial-bound | Initial symmetric histogram bound for logit-space QB | 16.0 |
 | --moe-router-topk | Number of experts per token | 2 |
 | --moe-router-score-function | Score function: softmax, sigmoid | softmax |
 | --moe-router-pre-softmax | Softmax before top-k | False |

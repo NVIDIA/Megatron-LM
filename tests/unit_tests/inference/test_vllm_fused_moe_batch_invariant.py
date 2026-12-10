@@ -25,10 +25,13 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     set_batch_invariant_mode,
 )
 
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not HAVE_TRITON,
-    reason="batch-invariant MoE kernels require CUDA and Triton",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not torch.cuda.is_available() or not HAVE_TRITON,
+        reason="batch-invariant MoE kernels require CUDA and Triton",
+    ),
+    pytest.mark.single_rank,
+]
 
 
 def _vt(n):
@@ -554,7 +557,7 @@ class TestTeNativeBackend:
             # te_native must NOT reroute aten::mm — native kernels stay
             a = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16)
             b = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16)
-            torch.mm(a, b)  # should not raise / not require DeepGEMM
+            torch.mm(a, b)  # should not raise
         finally:
             disable_batch_invariant_mode()
         assert not is_batch_invariant_mode_enabled()

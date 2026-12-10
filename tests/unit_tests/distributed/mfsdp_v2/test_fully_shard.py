@@ -19,10 +19,10 @@ from torch.utils.checkpoint import checkpoint
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
+    GradientFinalizationMode,
     Placements,
     PrefetchOrder,
     RuntimePolicy,
-    finalize_gradients,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
@@ -36,6 +36,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement imp
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
 from tests.unit_tests.distributed.mfsdp_v2.profiler_utils import collect_linked_event_groups
+from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_model
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +230,13 @@ def test_fully_shard_sgd_losses_match_baseline(
             optimizer.zero_grad()
 
             for microbatch_index, (microbatch_x, microbatch_target) in enumerate(microbatches):
-                with finalize_gradients(context, enabled=microbatch_index == num_microbatches - 1):
+                with context.finalize_gradients(
+                    mode=(
+                        GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                        if microbatch_index == num_microbatches - 1
+                        else GradientFinalizationMode.REDUCE_INNER_ONLY
+                    )
+                ):
                     loss = torch.nn.functional.mse_loss(model(microbatch_x), microbatch_target)
                     losses.append(loss.detach())
                     logger.debug(
@@ -436,21 +443,12 @@ def test_losses_match_baseline(
     target = torch.randn(num_microbatches, micro_batch_size, dim, device=device)
     microbatches = tuple(zip(x.unbind(), target.unbind()))
 
-    def train(model, optimizer) -> list[torch.Tensor]:
-        losses = []
-        for _ in range(5):
-            optimizer.zero_grad(set_to_none=set_to_none)
-            for microbatch_index, (microbatch_x, microbatch_target) in enumerate(microbatches):
-                is_last = microbatch_index == num_microbatches - 1
-                with finalize_gradients(context, enabled=is_last):
-                    loss = torch.nn.functional.mse_loss(model(microbatch_x), microbatch_target)
-                    (loss / num_microbatches).backward()
-                losses.append(loss.detach())
-            optimizer.step()
-        return losses
-
-    baseline_losses = train(baseline, baseline_optimizer)
-    sharded_losses = train(model, optimizer)
+    baseline_losses = train_model(
+        baseline, baseline_optimizer, microbatches, set_to_none=set_to_none
+    )
+    sharded_losses = train_model(
+        model, optimizer, microbatches, fsdp_context=context, set_to_none=set_to_none
+    )
 
     torch.testing.assert_close(
         torch.stack(sharded_losses),
@@ -497,7 +495,13 @@ def test_hsdp_defers_dp_outer_allreduce_to_last_microbatch(distributed_setup):
         optimizer.zero_grad(set_to_none=True)
         for microbatch_index, (microbatch_x, microbatch_target) in enumerate(microbatches):
             is_last = microbatch_index == num_microbatches - 1
-            with finalize_gradients(context, enabled=is_last):
+            with context.finalize_gradients(
+                mode=(
+                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                    if is_last
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
+                )
+            ):
                 loss = torch.nn.functional.mse_loss(model(microbatch_x), microbatch_target)
                 (loss / num_microbatches).backward()
         optimizer.step()
@@ -561,7 +565,13 @@ def test_hfsdp_reduce_scatters_dp_outer_on_last_microbatch(distributed_setup):
         optimizer.zero_grad(set_to_none=True)
         for microbatch_index, (microbatch_x, microbatch_target) in enumerate(microbatches):
             is_last = microbatch_index == num_microbatches - 1
-            with finalize_gradients(context, enabled=is_last):
+            with context.finalize_gradients(
+                mode=(
+                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                    if is_last
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
+                )
+            ):
                 loss = torch.nn.functional.mse_loss(model(microbatch_x), microbatch_target)
                 (loss / num_microbatches).backward()
         optimizer.step()
@@ -602,7 +612,7 @@ def test_backward_averages_across_dp_and_accumulates_across_calls(distributed_se
         fully_shard(model, mesh=mesh, placements=_default_placements())
 
     x = torch.full((1, 1), float(rank + 1), device=device)
-    with finalize_gradients(context, enabled=False):
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(x).sum().backward()
     model(x).sum().backward()
 
@@ -881,20 +891,8 @@ def test_fully_shard_tensor_atomic_losses_match_baseline(
     target = torch.randn(num_microbatches, 2, 4, device=device)
     microbatches = tuple(zip(x.unbind(), target.unbind()))
 
-    def train(model, optimizer) -> list[torch.Tensor]:
-        losses = []
-        for _ in range(5):
-            optimizer.zero_grad()
-            for microbatch_index, (microbatch_x, microbatch_target) in enumerate(microbatches):
-                with finalize_gradients(context, enabled=microbatch_index == num_microbatches - 1):
-                    loss = torch.nn.functional.mse_loss(model(microbatch_x), microbatch_target)
-                    losses.append(loss.detach())
-                    (loss / num_microbatches).backward()
-            optimizer.step()
-        return losses
-
-    baseline_losses = train(baseline, baseline_optimizer)
-    sharded_losses = train(model, optimizer)
+    baseline_losses = train_model(baseline, baseline_optimizer, microbatches)
+    sharded_losses = train_model(model, optimizer, microbatches, fsdp_context=context)
     torch.testing.assert_close(
         torch.stack(sharded_losses),
         torch.stack(baseline_losses),
