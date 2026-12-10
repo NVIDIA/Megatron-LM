@@ -1983,7 +1983,10 @@ def _compute_sparse_indexer_loss_and_grads(
     calculate_per_token_loss: bool,
     tp_group,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Compute sparse indexer KL loss and precomputed indexer gradients."""
+    """Compute sparse KL gradients with the same BF16 operands as indexer scoring."""
+    q_idx_bshd = q_idx_bshd.to(torch.bfloat16)
+    k_idx_bsd = k_idx_bsd.to(torch.bfloat16)
+    w_bsh = w_bsh.to(torch.bfloat16)
     sq, b, num_heads, _d = query.shape
     skv = kv_full.shape[0]
 
@@ -2096,6 +2099,9 @@ def _compute_dense_indexer_loss_and_grads(
 
     Sibling of :func:`_compute_sparse_indexer_loss_and_grads` for the non-sparse-loss path.
     """
+    q_idx_bshd = q_idx_bshd.to(torch.bfloat16)
+    k_idx_bsd = k_idx_bsd.to(torch.bfloat16)
+    w_bsh = w_bsh.to(torch.bfloat16)
     sq, b, num_heads, _d = query.shape
     # Attention-path tensors are detached; the KL loss trains only the indexer.
     q_attn_bshd = query.detach().permute(1, 0, 2, 3).contiguous()

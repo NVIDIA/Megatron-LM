@@ -1753,23 +1753,24 @@ class TestRotateActivation:
         yield
         Utils.destroy_model_parallel()
 
-    def test_rotate_activation_shape(self):
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_rotate_activation_shape(self, dtype):
         """Test that rotate_activation preserves shape."""
         batch_size = 2
         seq_len = 16
         hidden_size = 128
 
-        x = torch.randn(seq_len, batch_size, hidden_size, dtype=torch.bfloat16).cuda()
+        x = torch.randn(seq_len, batch_size, hidden_size, dtype=dtype).cuda()
         output = rotate_activation(x)
 
         assert output.shape == x.shape
-        assert output.dtype == torch.bfloat16
+        assert output.dtype == dtype
 
     def test_rotate_activation_dtype_check(self):
-        """Test that rotate_activation only accepts bfloat16."""
-        x = torch.randn(16, 2, 128, dtype=torch.float32).cuda()
+        """Test that rotation rejects unsupported operand types."""
+        x = torch.randn(16, 2, 128, dtype=torch.float64).cuda()
 
-        with pytest.raises(AssertionError, match="only support bf16"):
+        with pytest.raises(AssertionError, match="only support bf16 or fp32"):
             rotate_activation(x)
 
 
@@ -2807,6 +2808,72 @@ class TestDSAIndexer:
         for b in range(batch_size):
             for i in range(seqlen):
                 assert torch.all(topk_indices[b, i] <= max(self.index_topk, i))
+
+    def test_fp32_preprocessing_matches_reference(self, seqlen, monkeypatch):
+        monkeypatch.setattr(self.config, "dsa_indexer_rope_fp32", True)
+        monkeypatch.setattr(self.config, "dsa_indexer_scoring_precision", "fp8")
+        monkeypatch.setattr(self.config, "dsa_indexer_rope_interleaved", True)
+        monkeypatch.setattr(self.config, "dsa_indexer_rotate_activation", True)
+        monkeypatch.setattr(self.config, "apply_rope_fusion", False)
+        self.indexer.cuda()
+        torch.manual_seed(1701)
+        hidden = torch.randn(
+            seqlen, 1, self.config.hidden_size, device="cuda", dtype=torch.bfloat16
+        )
+        query_latent = torch.randn(
+            seqlen, 1, self.config.q_lora_rank, device="cuda", dtype=torch.bfloat16
+        )
+        projected_query, _ = self.indexer.linear_wq_b(query_latent)
+        projected_key, _ = self.indexer.linear_wk(hidden)
+        projected_weights, _ = self.indexer.linear_weights_proj(hidden)
+        query_reference = projected_query.double().reshape(
+            seqlen, 1, self.indexer.index_n_heads, self.indexer.index_head_dim
+        )
+        key_reference = projected_key.double()
+        centered = key_reference - key_reference.mean(dim=-1, keepdim=True)
+        key_reference = centered * torch.rsqrt(
+            centered.square().mean(dim=-1, keepdim=True) + self.indexer.k_norm.eps
+        )
+        norm_weight = self.indexer.k_norm.weight.double()
+        if self.config.layernorm_zero_centered_gamma:
+            norm_weight = norm_weight + 1.0
+        key_reference = key_reference * norm_weight + self.indexer.k_norm.bias.double()
+        frequencies = self.indexer.rotary_pos_emb(seqlen).double()
+        half_rotary_dim = self.indexer.qk_pos_emb_head_dim // 2
+        cosine = frequencies[..., :half_rotary_dim].cos()
+        sine = frequencies[..., :half_rotary_dim].sin()
+        hadamard = torch.ones(1, 1, device="cuda", dtype=torch.float64)
+        while hadamard.size(0) < self.indexer.index_head_dim:
+            hadamard = torch.cat(
+                (torch.cat((hadamard, hadamard), dim=1), torch.cat((hadamard, -hadamard), dim=1)),
+                dim=0,
+            )
+
+        def reference_rope_and_rotation(operand):
+            rotary_dim = self.indexer.qk_pos_emb_head_dim
+            even = operand[..., :rotary_dim:2]
+            odd = operand[..., 1:rotary_dim:2]
+            rotated = torch.stack(
+                (even * cosine - odd * sine, odd * cosine + even * sine), dim=-1
+            ).flatten(-2)
+            combined = torch.cat((rotated, operand[..., rotary_dim:]), dim=-1)
+            return (combined @ hadamard * self.indexer.index_head_dim**-0.5).float()
+
+        expected_query = reference_rope_and_rotation(query_reference)
+        expected_key = reference_rope_and_rotation(key_reference.unsqueeze(2)).squeeze(2)
+        expected_weights = (
+            projected_weights.double()
+            * self.indexer.index_n_heads**-0.5
+            * self.indexer.softmax_scale
+        ).float()
+        first = self.indexer.forward_before_topk(hidden, query_latent)
+        second = self.indexer.forward_before_topk(hidden, query_latent)
+        for actual, replay, expected in zip(
+            first, second, (expected_query, expected_key, expected_weights)
+        ):
+            assert actual.dtype == torch.float32
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+            assert torch.equal(actual, replay)
 
     def test_scoring_precision_config_contract(self, seqlen):
         """Defaults plus the fp8 gating contract (cuDNN backend, zero indexer loss)."""

@@ -185,8 +185,11 @@ def test_dsa_indexer_scoring_replays(precision):
     q = torch.randn(b, sq, h, d, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(b, sk, 1, d, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(b, sq, h, device="cuda", dtype=torch.bfloat16)
+    query_carrier = q.float() + 2**-10
+    key_carrier = k.float() + 2**-10
+    weights_carrier = w.float() * (h**-0.5) * (d**-0.5)
 
-    assert_replays_bit_exact(
+    outputs, _ = assert_replays_bit_exact(
         lambda query, key, weights: kern._indexer_forward(
             query,
             key,
@@ -195,12 +198,21 @@ def test_dsa_indexer_scoring_replays(precision):
             sm_scale=kern._INDEXER_SOFTMAX_SCALE,
             scoring_precision=precision,
         )["scores"],
-        (q.float(), k.float(), w.float() * (h**-0.5) * (d**-0.5)),
+        (query_carrier, key_carrier, weights_carrier),
         replays=3,
         backward=False,
         contention=True,
         what=f"DSA indexer scoring {precision}",
     )
+    if precision == "bf16":
+        expected = kern._cudnn_dsa.indexer_forward_wrapper(
+            query_carrier.bfloat16(),
+            key_carrier.bfloat16(),
+            weights_carrier.bfloat16(),
+            ratio=kern._INDEXER_RATIO,
+            sm_scale=kern._INDEXER_SOFTMAX_SCALE,
+        )["scores"]
+        assert torch.equal(outputs["out"], expected)
 
 
 def test_dsa_kpool_chunked_selection_replays(monkeypatch):

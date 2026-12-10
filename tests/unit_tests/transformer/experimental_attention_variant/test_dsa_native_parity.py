@@ -18,7 +18,7 @@ from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_pari
 )
 from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_parity_utils import (
     run_absorbed_mla_dsa_parity,
-    run_fused_dsa_fp8_integration,
+    run_fused_dsa_precision_integration,
 )
 
 pytestmark = pytest.mark.single_rank
@@ -52,7 +52,14 @@ def test_fused_absorbed_mla_dsa_matches_native(
 @pytest.mark.parametrize("rope_fp32", [False, True], ids=["bf16_preproc", "fp32_preproc"])
 def test_fused_absorbed_mla_dsa_fp8_scoring(rope_fp32: bool) -> None:
     """FP8 indexer scoring is threaded through the full-fusion forward + backward path."""
-    run_fused_dsa_fp8_integration(seqlen=128, rope_fp32=rope_fp32)
+    run_fused_dsa_precision_integration(seqlen=128, rope_fp32=rope_fp32)
+
+
+@pytest.mark.parametrize("use_sparse_loss", [False, True], ids=["dense_loss", "sparse_loss"])
+def test_fused_fp32_rope_with_indexer_loss(use_sparse_loss: bool) -> None:
+    run_fused_dsa_precision_integration(
+        seqlen=128, rope_fp32=True, scoring_precision="bf16", use_sparse_loss=use_sparse_loss
+    )
 
 
 # Disabled in dev (flaky_in_dev) and LTS (flaky) CI: this real-kernel cuDNN/flash_mla

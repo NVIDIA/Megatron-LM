@@ -340,14 +340,15 @@ def rotate_activation(x: torch.Tensor) -> torch.Tensor:
         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L424-L428
 
     Args:
-        x: Input tensor (must be bfloat16).
+        x: Input tensor (bfloat16 or float32); rotation preserves its dtype.
 
     Returns:
         Rotated tensor.
     """
-    assert (
-        x.dtype == torch.bfloat16
-    ), f"rotate_activation only support bf16 input, but got {x.dtype}"
+    assert x.dtype in (
+        torch.bfloat16,
+        torch.float32,
+    ), f"rotate_activation only support bf16 or fp32 input, but got {x.dtype}"
     assert hadamard_transform is not None, "fast_hadamard_transform is not installed."
     hidden_size = x.size(-1)
     return hadamard_transform(x, scale=hidden_size**-0.5)

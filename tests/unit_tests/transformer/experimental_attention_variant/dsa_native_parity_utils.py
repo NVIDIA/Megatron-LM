@@ -570,20 +570,20 @@ def run_absorbed_mla_dsa_parity(
         Utils.destroy_model_parallel()
 
 
-def run_fused_dsa_fp8_integration(*, seqlen: int, rope_fp32: bool) -> None:
-    """Build a cuDNN FP8 absorbed-MLA DSA layer and run forward + backward.
+def run_fused_dsa_precision_integration(
+    *, seqlen: int, rope_fp32: bool, scoring_precision: str = "fp8", use_sparse_loss: bool = False
+) -> None:
+    """Exercise real RoPE/rotation and fused attention at the requested precision.
 
-    FP8 scoring intentionally diverges from the BF16 native reference, so instead of parity
-    this asserts that (1) FP8 scoring is actually reached through the full-fusion path and
-    (2) the full-fusion forward/backward is numerically healthy, which exercises the
-    ``FusedIndexerSparseAttnFunc`` autograd return arity for the threaded precision.
+    BF16 scoring also exercises positive dense or sparse indexer loss and its gradients.
+    FP8 scoring exercises the loss-free path with BF16 or FP32 preprocessing.
     """
     import dataclasses
 
     from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
 
     _skip_if_backend_unavailable("cudnn")
-    if torch.cuda.get_device_capability()[0] != 9:
+    if scoring_precision == "fp8" and torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("Native per-vector FP8 scoring requires SM90 (Hopper)")
 
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=1)
@@ -593,12 +593,14 @@ def run_fused_dsa_fp8_integration(*, seqlen: int, rope_fp32: bool) -> None:
         torch.cuda.manual_seed(1234)
 
         config = _make_config(
-            use_sparse_loss=False, calculate_per_token_loss=False, dsa_kernel_backend="cudnn"
+            use_sparse_loss=use_sparse_loss,
+            calculate_per_token_loss=False,
+            dsa_kernel_backend="cudnn",
         )
         config = dataclasses.replace(
             config,
-            dsa_indexer_loss_coeff=0.0,
-            dsa_indexer_scoring_precision="fp8",
+            dsa_indexer_loss_coeff=0.0 if scoring_precision == "fp8" else 0.1,
+            dsa_indexer_scoring_precision=scoring_precision,
             dsa_indexer_rope_fp32=rope_fp32,
         )
         object.__setattr__(config, "attention_backend", AttnBackend.auto)
@@ -617,8 +619,6 @@ def run_fused_dsa_fp8_integration(*, seqlen: int, rope_fp32: bool) -> None:
             return original_indexer_forward(*args, scoring_precision=scoring_precision, **kwargs)
 
         dsa_cudnn_kernels._indexer_forward = _spy_indexer_forward
-        original_rotate_activation = dsa_module.rotate_activation
-        dsa_module.rotate_activation = _mock_rotate_activation
         try:
             attention_mask = torch.triu(
                 torch.full((1, 1, seqlen, seqlen), float("-inf"), device="cuda"), diagonal=1
@@ -634,12 +634,22 @@ def run_fused_dsa_fp8_integration(*, seqlen: int, rope_fp32: bool) -> None:
             out.backward(grad)
         finally:
             dsa_cudnn_kernels._indexer_forward = original_indexer_forward
-            dsa_module.rotate_activation = original_rotate_activation
 
         assert (
-            "fp8" in seen_precisions
-        ), f"FP8 scoring was never reached; saw {set(seen_precisions)}"
+            scoring_precision in seen_precisions
+        ), f"{scoring_precision} scoring was never reached; saw {set(seen_precisions)}"
         assert torch.isfinite(out).all()
         assert hidden_states.grad is not None and torch.isfinite(hidden_states.grad).all()
+        if scoring_precision == "bf16":
+            indexer_gradients = [
+                parameter.grad
+                for name, parameter in real_layer.named_parameters()
+                if "indexer" in name and parameter.requires_grad
+            ]
+            assert indexer_gradients
+            assert all(
+                gradient is not None and torch.isfinite(gradient).all()
+                for gradient in indexer_gradients
+            )
     finally:
         Utils.destroy_model_parallel()

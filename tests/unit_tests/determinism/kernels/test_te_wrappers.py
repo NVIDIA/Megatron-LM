@@ -589,6 +589,22 @@ class TestTEWrappers:
             )
             assert outputs["out"].dtype is torch.float32
 
+    def test_dsa_fp32_rotation_replays(self):
+        from megatron.core.transformer.experimental_attention_variant.dsa import rotate_activation
+
+        seeded()
+        operand = torch.randn(2, 3, 128, device="cuda", dtype=torch.float32, requires_grad=True)
+        outputs, gradients = assert_replays_bit_exact(
+            rotate_activation,
+            (operand,),
+            replays=3,
+            backward=True,
+            contention=True,
+            what="DSA FP32 Hadamard rotation",
+        )
+        assert outputs["out"].dtype == torch.float32
+        assert gradients["in[0]"].dtype == torch.float32
+
     @pytest.mark.parametrize("use_relu", [False, True], ids=["no-relu", "relu"])
     def test_dsa_indexer_fp32_carrier_index_scores_replays(self, use_relu):
         """Replay index scoring on FP32 q/k carriers (as dsa_indexer_rope_fp32 produces).
