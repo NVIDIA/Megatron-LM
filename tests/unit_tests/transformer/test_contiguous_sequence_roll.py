@@ -19,6 +19,7 @@ from tests.unit_tests.process_group_test_utils import cleanup_process_groups
 from tests.unit_tests.test_utilities import Utils
 
 
+@pytest.mark.single_rank
 def test_roll_tensor_fill_value_contract():
     """Nonzero fill is explicit and applies only to the contiguous layout."""
     tensor = torch.zeros(1, 4, dtype=torch.bool)
@@ -174,6 +175,7 @@ def test_exchange_neighbor_tokens_uses_one_all_gather(cp_size, wrap, monkeypatch
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 def test_dense_fields_do_not_build_a_boundary_mask():
     tokens = torch.arange(1, 9).view(1, -1)
     padding = torch.zeros_like(tokens, dtype=torch.bool)
