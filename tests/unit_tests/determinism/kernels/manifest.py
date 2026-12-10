@@ -861,6 +861,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
     ),
     KernelEntry(
+        name="mfsdp_v2_grad_norm",
+        sources=("megatron/core/optimizer/fully_sharded_optimizer.py",),
+        tests=(K + "test_optimizer_kernels.py",),
+        kind="dispatch",
+        notes="FullyShardedOptimizer.get_grad_norm dispatches TE multi-tensor L2 for contiguous "
+        "unreplicated FP32, BF16, and FP16 shards, one batch per dtype. The global norm is "
+        "replayed under side-stream contention.",
+    ),
+    KernelEntry(
         name="param_norm_constraints",
         sources=("megatron/core/optimizer/param_norm_constraints.py",),
         tests=(K + "test_optimizer_kernels.py",),

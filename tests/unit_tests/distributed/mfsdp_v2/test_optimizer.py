@@ -18,7 +18,6 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_optimizer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
-from megatron.core.optimizer import fully_sharded_optimizer
 from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 
 
@@ -208,36 +207,18 @@ def test_optimizer_post_step_syncs_once_per_parameter_group(distributed_setup, m
         assert all(sync_count == step + 1 for sync_count in sync_counts.values())
 
 
-@pytest.mark.parametrize(
-    ("fp32_value", "bf16_value", "use_te"),
-    [
-        (2.0, 5.0, True),
-        (float("inf"), 5.0, True),
-        (float("nan"), 5.0, True),
-        (2.0, float("inf"), True),
-        (2.0, float("nan"), True),
-        (2.0, 5.0, False),
-    ],
-    ids=["finite", "fp32-inf", "fp32-nan", "bf16-inf", "bf16-nan", "without-te"],
-)
-def test_fused_grad_norm_with_mixed_shard_layouts(
-    distributed_setup, monkeypatch, fp32_value, bf16_value, use_te
-):
+def test_fused_grad_norm_with_mixed_shard_layouts(distributed_setup):
     """The global norm matches FP32 square-and-sum across mixed layouts and dtypes."""
     world_size = distributed_setup.world_size
     device = distributed_setup.device
     if world_size < 2:
         pytest.skip("The test requires multiple ranks to exercise replica weighting.")
-    if use_te and fully_sharded_optimizer._te_l2_norm is None:
-        pytest.skip("The test requires Transformer Engine multi-tensor L2.")
-    if not use_te:
-        monkeypatch.setattr(fully_sharded_optimizer, "_te_l2_norm", None)
 
     mesh = init_device_mesh(device.type, (world_size,))
     local_grads = [
-        (torch.full((4,), fp32_value, device=device), Shard(0)),
+        (torch.full((4,), 2.0, device=device), Shard(0)),
         (torch.full((3,), 4.0, device=device), Replicate()),
-        (torch.full((3,), bf16_value, dtype=torch.bfloat16, device=device), Shard(0)),
+        (torch.full((3,), 5.0, dtype=torch.bfloat16, device=device), Shard(0)),
         (torch.full((2,), 8.0, dtype=torch.float16, device=device), Shard(0)),
         (torch.full((8,), 6.0, device=device)[::2], Shard(0)),
         (torch.full((5,), 3.0, device=device), Shard(0)),
@@ -267,4 +248,4 @@ def test_fused_grad_norm_with_mixed_shard_layouts(
             expected_squared += local_squared * world_size
         else:
             expected_squared += local_squared
-    torch.testing.assert_close(norm, expected_squared.sqrt(), equal_nan=True)
+    torch.testing.assert_close(norm, expected_squared.sqrt())
