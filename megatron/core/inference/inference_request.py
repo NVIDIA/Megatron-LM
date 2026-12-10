@@ -1042,6 +1042,8 @@ class DynamicInferenceRequest(InferenceRequest):
     prompt_tokens: Optional[torch.Tensor] = None
     # Media tensors the vision encoder consumed; kept for the payload stager, never on the wire.
     media_tensors: Optional[Dict[str, torch.Tensor]] = None
+    # ``(offset, length)`` runs of media embeddings in the prompt; set by merge() on the reply.
+    media_spans: Optional[List[Tuple[int, int]]] = None
     # Opaque JSON/msgpack-compatible metadata owned by an external payload stager.
     offload_params: Optional[Dict[str, Any]] = None
     # remaining prompt tokens are used for chunked prefill
@@ -1686,6 +1688,12 @@ class DynamicInferenceRequestRecord:
         # Preserve KV handoff metadata when merging request segments.
         disaggregated_params = self.requests[-1].disaggregated_params
 
+        media_spans = None
+        if isinstance(latest_request, DynamicVLMInferenceRequest) and (
+            latest_request.image_token_mask is not None
+        ):
+            media_spans = media_spans_from_mask(latest_request.image_token_mask)
+
         # Merged request.
         request = DynamicInferenceRequest(
             request_id=self.requests[0].request_id,
@@ -1693,6 +1701,7 @@ class DynamicInferenceRequestRecord:
             prompt=prompt_text,
             prompt_tokens=prompt_tokens,
             media_tensors=first_request.media_tensors,
+            media_spans=media_spans,
             offload_params=first_request.offload_params,
             prompt_log_probs=self.requests[0].prompt_log_probs,
             prompt_top_n_logprobs=self.requests[0].prompt_top_n_logprobs,
@@ -2181,8 +2190,6 @@ class DynamicVLMInferenceRequest(DynamicInferenceRequest, VLMInferenceRequest):
     video_fps: Optional[List[float]] = None
     media_tokens_preexpanded: bool = False
     media_block_hash_index: Optional[Dict[int, str]] = None
-    media_spans: Optional[List[Tuple[int, int]]] = None
-    """``(offset, length)`` runs of media embeddings in the prompt, set on the finished reply."""
     media_hash_keychain: Optional[Tuple[str, ...]] = None
     """Per-item media hashes before preprocessing; the key of the vision embedding cache."""
     deferred_image_embedding_count: Optional[int] = None

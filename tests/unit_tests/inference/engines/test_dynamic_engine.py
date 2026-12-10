@@ -3677,7 +3677,6 @@ def test_finished_vlm_reply_omits_input_only_tensors():
     serialized = engine._serialize_finished_request(request, None)
 
     assert serialized["generated_tokens"] == [7]
-    assert serialized["media_spans"] == [(0, 1)]
     for key in (
         "imgs",
         "num_tiles",

@@ -786,6 +786,29 @@ def test_vlm_checkpoint_preserves_video_timing_metadata_and_mask():
     assert checkpoint.media_tokens_preexpanded is True
 
 
+def test_merged_vlm_request_serializes_media_spans_from_the_last_segment_mask():
+    request = DynamicVLMInferenceRequest(
+        request_id=5,
+        prompt_tokens=torch.tensor([10, 99, 99, 5]),
+        sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=0),
+        generated_tokens=[99, 8],
+        num_img_embeddings_per_tile=0,
+        imgs=torch.ones(1, 3, 4, 4),
+        num_tiles=None,
+        imgs_sizes=torch.tensor([[1, 1]]),
+        decoder_seq_length=0,
+        image_token_mask=torch.tensor([-1, 0, 1, -1]),
+    )
+    record = DynamicInferenceRequestRecord.from_request(request)
+    record.checkpoint()
+
+    merged = record.merge()
+
+    assert not isinstance(merged, DynamicVLMInferenceRequest)
+    assert merged.media_spans == [(1, 2)]
+    assert merged.serialize()["media_spans"] == [(1, 2)]
+
+
 def test_checkpoint_preserves_runtime_state_without_aliasing():
     """Checkpointing preserves state that controls re-admission and generation."""
     sampling_params = SamplingParams(num_tokens_to_generate=5, termination_id=0)

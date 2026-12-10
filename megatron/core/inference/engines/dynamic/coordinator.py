@@ -29,7 +29,6 @@ from megatron.core.inference.inference_request import (
     RequestPayloadStager,
     RequestPayloadStageResult,
     Status,
-    media_spans_from_mask,
     merge_multimodal_data,
     normalize_media_cache_keychain,
     resolve_multimodal_data_for_engine,
@@ -577,8 +576,6 @@ class CoordinatorMixin:
             ),
         )
         if isinstance(request, DynamicVLMInferenceRequest):
-            if request.image_token_mask is not None:
-                serialized["media_spans"] = media_spans_from_mask(request.image_token_mask)
             # Active VLM requests retain these inputs for refresh/cache bookkeeping,
             # but completion replies must not echo large input-only tensors.
             for key in (
