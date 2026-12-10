@@ -108,22 +108,38 @@ class _SequenceParallelConvHalo(torch.autograd.Function):
 
 
 class EngramGroupRMSNorm(torch.nn.Module):
-    """Apply independent RMS normalization to each residual stream."""
+    """RMSNorm over groups of ``group_size`` channels with optional zero-centered gamma.
 
-    def __init__(self, width: int, group_size: int, eps: float, **factory) -> None:
+    One weight of width ``num_groups * group_size`` normalized per group is mathematically
+    identical to independent per-group RMSNorms, and matches the official Qwen PLE layout
+    (one norm per role across all residual streams). Normalization and scaling run in fp32
+    for half-precision inputs, mirroring the reference implementation; wider dtypes (fp64
+    parity tests) keep their own precision.
+    """
+
+    def __init__(
+        self, width: int, group_size: int, eps: float, zero_centered: bool, **factory
+    ) -> None:
         super().__init__()
         if width % group_size != 0:
             raise ValueError(f"width ({width}) must be divisible by group_size ({group_size}).")
         self.group_size = group_size
         self.eps = eps
-        self.weight = nn.Parameter(torch.ones(width, **factory))
+        self.zero_centered = zero_centered
+        initial = torch.zeros(width, **factory) if zero_centered else torch.ones(width, **factory)
+        self.weight = nn.Parameter(initial)
 
     def forward(self, hidden: Tensor) -> Tensor:
         """Normalize each ``group_size`` channel group of ``hidden``."""
         compute = hidden.float() if hidden.dtype in (torch.float16, torch.bfloat16) else hidden
         grouped = compute.reshape(*compute.shape[:-1], -1, self.group_size)
         gamma = self.weight.to(compute.dtype)
-        normed = F.rms_norm(grouped, (self.group_size,), eps=self.eps)
+        if self.zero_centered:
+            normed = grouped * torch.rsqrt(grouped.pow(2).mean(-1, keepdim=True) + self.eps)
+            gamma = 1.0 + gamma
+        else:
+            # Match the paper reference's native RMSNorm rounding in forward and backward.
+            normed = F.rms_norm(grouped, (self.group_size,), eps=self.eps)
         return (normed.flatten(-2) * gamma).type_as(hidden)
 
 
@@ -307,9 +323,13 @@ class Engram(MegatronModule):
             torch.device("cpu") if config.use_cpu_initialization else torch.cuda.current_device()
         )
 
-        self.register_buffer(
-            "tokenizer_remap", engram_config.tokenizer_remap.to(device=device), persistent=False
-        )
+        if engram_config.tokenizer_remap is not None:
+            self.register_buffer(
+                "tokenizer_remap", engram_config.tokenizer_remap.to(device=device), persistent=False
+            )
+        else:
+            # The qwen variant hashes raw token IDs directly.
+            self.tokenizer_remap = None
         self.register_buffer(
             "hash_multipliers",
             torch.tensor(engram_config.multipliers(layer_number), dtype=torch.int64, device=device),
@@ -335,15 +355,24 @@ class Engram(MegatronModule):
             for table in self.embedding.tables:
                 table.weight.requires_grad_(False)
         factory_kwargs = {"device": device, "dtype": config.params_dtype}
+        # Official Qwen PLE layout: one fused key projection over all residual streams, one
+        # shared value projection, and one group RMSNorm per role. This is mathematically
+        # identical to per-stream projections/norms and maps 1:1 onto the HF weights. The
+        # qwen variant uses bias-free projections and zero-centered gamma.
+        use_bias = engram_config.variant_spec.projection_bias
+        zero_centered = engram_config.variant_spec.zero_centered_gamma
         stream_width = self.num_streams * config.hidden_size
         self.value_projection = nn.Linear(
-            engram_config.total_memory_dim, config.hidden_size, **factory_kwargs
+            engram_config.total_memory_dim, config.hidden_size, bias=use_bias, **factory_kwargs
         )
         self.key_projection = nn.Linear(
-            engram_config.total_memory_dim, stream_width, **factory_kwargs
+            engram_config.total_memory_dim, stream_width, bias=use_bias, **factory_kwargs
         )
         norm_kwargs = dict(
-            group_size=config.hidden_size, eps=config.layernorm_epsilon, **factory_kwargs
+            group_size=config.hidden_size,
+            eps=config.layernorm_epsilon,
+            zero_centered=zero_centered,
+            **factory_kwargs,
         )
         self.key_norm = EngramGroupRMSNorm(stream_width, **norm_kwargs)
         self.query_norm = EngramGroupRMSNorm(stream_width, **norm_kwargs)
@@ -381,8 +410,10 @@ class Engram(MegatronModule):
             self.config.init_method(self.value_projection.weight)
             self.config.init_method(self.key_projection.weight)
         with torch.no_grad():
-            self.value_projection.bias.zero_()
-            self.key_projection.bias.zero_()
+            if self.value_projection.bias is not None:
+                self.value_projection.bias.zero_()
+            if self.key_projection.bias is not None:
+                self.key_projection.bias.zero_()
             self.short_conv.weight.zero_()
 
         if self.config.sequence_parallel:
@@ -578,6 +609,7 @@ class Engram(MegatronModule):
                 max_ngram_order=self.engram_config.max_ngram_order,
                 num_hash_heads=self.engram_config.num_hash_heads,
                 boundary_token_id=self.engram_config.hash_boundary_token_id,
+                reset_at_boundary=self.engram_config.variant_spec.resets_windows_at_boundary_token,
                 cu_seqlens=row_cu_seqlens,
             )
             if cp_size > 1:
