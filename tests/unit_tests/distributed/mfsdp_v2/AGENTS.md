@@ -18,7 +18,7 @@ antipatterns that agents fall into a lot when writing tests.
   assert on what a user can observe. Examples:
   - Per-step losses:
     `test_gradient_accumulation.py::test_grad_comm_dtype_losses_match_baseline`.
-  - Gradients and updated weights, gathered to full tensors:
+  - Gradients and updated weights:
     `test_gradient_accumulation.py::test_multiple_backward_calls_match_baseline`.
   - Peak memory (`torch.cuda.max_memory_allocated`):
     `test_memory.py::test_fully_shard_reduces_peak_training_memory`.
