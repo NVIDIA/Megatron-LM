@@ -54,6 +54,7 @@ class ExperimentWriter:
         self._mlflow_module = None
         self.comet = None
         self._owns_mlflow_run = False
+        self._mlflow_system_monitor = None
         self._mlflow_run_id = None
         self._finish_lock = Lock()
         self._closed = False
@@ -163,6 +164,8 @@ class ExperimentWriter:
                     self.mlflow.log_batch(
                         self._mlflow_run_id, params=items[start : start + 100], synchronous=True
                     )
+                if logger_cfg.log_system_metrics:
+                    self._start_mlflow_system_metrics()
             if logger_cfg.comet_project:
                 try:
                     import comet_ml
@@ -173,6 +176,12 @@ class ExperimentWriter:
                     workspace=logger_cfg.comet_workspace,
                     auto_metric_logging=False,
                     auto_param_logging=False,
+                    log_env_details=logger_cfg.log_system_metrics,
+                    log_env_gpu=logger_cfg.log_system_metrics,
+                    log_env_cpu=logger_cfg.log_system_metrics,
+                    log_env_host=logger_cfg.log_system_metrics,
+                    log_env_disk=logger_cfg.log_system_metrics,
+                    log_env_network=logger_cfg.log_system_metrics,
                 )
                 self.comet.set_name(logger_cfg.comet_experiment_name)
                 if logger_cfg.comet_tags:
@@ -364,6 +373,27 @@ class ExperimentWriter:
             except Exception:
                 logger.warning("Failed to record loaded checkpoint in Comet", exc_info=True)
 
+    def _start_mlflow_system_metrics(self) -> None:
+        """Start MLflow's system-metrics sampler for the run.
+
+        MLflow attaches the sampler only inside ``mlflow.start_run``; runs created or resumed
+        through ``MlflowClient`` (as here, so every call is addressed by run ID) get none,
+        so start it explicitly. It is a best-effort extra and must not fail training.
+        """
+        try:
+            from mlflow.system_metrics.system_metrics_monitor import SystemMetricsMonitor
+
+            monitor = SystemMetricsMonitor(
+                self._mlflow_run_id, resume_logging=not self._owns_mlflow_run
+            )
+            monitor.start()
+            self._mlflow_system_monitor = monitor
+        except Exception:
+            logger.warning(
+                "MLflow system metrics are unavailable (needs a recent mlflow and psutil).",
+                exc_info=True,
+            )
+
     def finish(self, status: str = "FINISHED", close_wandb: bool = True) -> None:
         """Close owned runs once; leave externally managed MLflow runs open.
 
@@ -382,6 +412,11 @@ class ExperimentWriter:
                 self.wandb.finish(exit_code=0 if status == "FINISHED" else 1)
             except Exception:
                 logger.warning("Failed to finish W&B run", exc_info=True)
+        if self._mlflow_system_monitor is not None:
+            try:
+                self._mlflow_system_monitor.finish()
+            except Exception:
+                logger.warning("Failed to stop MLflow system metrics", exc_info=True)
         if self.mlflow is not None:
             # Queued metric batches are otherwise lost if the process exits first, including
             # for externally managed runs, whose termination is not ours to perform.

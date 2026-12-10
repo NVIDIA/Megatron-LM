@@ -497,6 +497,10 @@ class LoggerConfig:
     comet_tags: list[str] | None = None
     """Tags added to the Comet experiment."""
 
+    log_system_metrics: bool = True
+    """Log hardware metrics (GPU, CPU, memory, disk, network) to MLflow and Comet, as W&B
+    already does on its own. MLflow additionally needs ``psutil`` (and ``pynvml`` for GPUs)."""
+
     logging_level: int | None = None
     """Set default logging level"""
 

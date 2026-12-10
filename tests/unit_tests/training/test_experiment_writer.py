@@ -224,6 +224,44 @@ def test_mlflow_metrics_are_chunked_and_flushed(run_config, tracking_sdks):
     mlflow.flush_async_logging.assert_called_once_with()
 
 
+def test_system_metrics_are_started_and_stopped_for_mlflow_and_comet(
+    run_config, tracking_sdks, monkeypatch
+):
+    monitor_module = Mock()
+    monkeypatch.setitem(sys.modules, "mlflow.system_metrics", Mock())
+    monkeypatch.setitem(sys.modules, "mlflow.system_metrics.system_metrics_monitor", monitor_module)
+    _, comet = tracking_sdks
+    run_config.logger = LoggerConfig(
+        mlflow_experiment="experiment",
+        mlflow_run_name="run",
+        comet_project="project",
+        comet_experiment_name="run",
+    )
+    writer = ExperimentWriter(run_config)
+    monitor_module.SystemMetricsMonitor.assert_called_once_with("run-id", resume_logging=False)
+    monitor = monitor_module.SystemMetricsMonitor.return_value
+    monitor.start.assert_called_once_with()
+    assert comet.Experiment.call_args.kwargs["log_env_gpu"] is True
+    writer.finish()
+    monitor.finish.assert_called_once_with()
+
+
+def test_system_metrics_can_be_disabled(run_config, tracking_sdks, monkeypatch):
+    monitor_module = Mock()
+    monkeypatch.setitem(sys.modules, "mlflow.system_metrics.system_metrics_monitor", monitor_module)
+    _, comet = tracking_sdks
+    run_config.logger = LoggerConfig(
+        mlflow_experiment="experiment",
+        mlflow_run_name="run",
+        comet_project="project",
+        comet_experiment_name="run",
+        log_system_metrics=False,
+    )
+    ExperimentWriter(run_config).finish()
+    monitor_module.SystemMetricsMonitor.assert_not_called()
+    assert comet.Experiment.call_args.kwargs["log_env_gpu"] is False
+
+
 def test_wandb_requires_an_experiment_name(monkeypatch, run_config):
     monkeypatch.delenv("WANDB_NAME", raising=False)
     logger_config = LoggerConfig(wandb_project="project")
