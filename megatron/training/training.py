@@ -2624,8 +2624,13 @@ def setup_model_and_optimizer(
             if peft_config is not None:
                 from megatron.training.peft.utils import prepare_lora_model
 
-                model_config.pre_wrap_hooks.append(
-                    functools.partial(prepare_lora_model, config=cfg)
+                # Like ModelOpt, install runtime hooks only on this build's config view.
+                model_config = dataclasses.replace(
+                    model_config,
+                    pre_wrap_hooks=[
+                        *model_config.pre_wrap_hooks,
+                        functools.partial(prepare_lora_model, config=cfg),
+                    ],
                 )
             builder = builder_cls(model_config)
             layout_kwargs = {}

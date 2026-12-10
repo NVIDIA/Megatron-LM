@@ -3,11 +3,16 @@
 """Small numerical and config checks for native LoRA."""
 
 from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from torch import nn
+from torch.nn import functional as F
 
+from megatron.core import dist_checkpointing
+from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.extensions.transformer_engine import TELinear
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
@@ -71,6 +76,140 @@ def test_lora_freezes_base_and_updates_only_adapter():
     assert not torch.equal(model(x), expected)
     model[0].disable_adapter_layers()
     torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
+
+
+def test_setup_can_rebuild_one_peft_recipe(monkeypatch, run_config):
+    from megatron.training import training
+
+    class BuiltModel(Exception):
+        pass
+
+    models = []
+
+    class Builder:
+        def __init__(self, config):
+            self.config = config
+
+        def build_distributed_models(self, **kwargs):
+            model = nn.Sequential(nn.Linear(4, 4))
+            model.pg_collection = None
+            chunks = [model]
+            for hook in self.config.pre_wrap_hooks:
+                chunks = hook(chunks)
+            models.append(chunks[0])
+            # Stop before optimizer and checkpoint-resume setup; hooks run for real.
+            raise BuiltModel
+
+    user_hook = Mock(side_effect=lambda chunks: chunks)
+    run_config.model.pre_wrap_hooks = [user_hook]
+    run_config.model.peft = LoRAConfig(target_modules=["0"], dim=2)
+    monkeypatch.setattr(GPTModelConfig, "get_builder_cls", lambda self: Builder)
+    monkeypatch.setattr(training, "get_args", lambda: SimpleNamespace())
+    monkeypatch.setattr(training, "get_train_state", lambda: SimpleNamespace())
+    monkeypatch.setattr(training, "get_timers", Mock())
+    monkeypatch.setattr(training, "get_one_logger", lambda: None)
+    monkeypatch.setattr("megatron.training.utils.start_memory_history_recording", Mock())
+    monkeypatch.setattr("megatron.training.peft.utils.load_base_weights", Mock())
+
+    for _ in range(2):
+        with pytest.raises(BuiltModel):
+            training.setup_model_and_optimizer(None, cfg_container=run_config)
+    assert user_hook.call_count == 2
+    assert run_config.model.pre_wrap_hooks == [user_hook]
+    assert models[0][0].adapter is not models[1][0].adapter
+    for model in models:
+        assert not model[0].to_wrap.weight.requires_grad
+        assert model[0].adapter.linear_out.weight.requires_grad
+
+
+@pytest.mark.parametrize("projections", [("gate",), ("up",), ("gate", "up")])
+def test_canonical_mlp_outputs_gradients_and_checkpoint(projections, tmp_path_dist_ckpt):
+    Utils.initialize_model_parallel(1, 1)
+    previous_precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        model_parallel_cuda_manual_seed(123)
+        torch.manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        transformer = TransformerConfig(
+            num_layers=1,
+            hidden_size=4,
+            num_attention_heads=1,
+            ffn_hidden_size=8,
+            gated_linear_unit=True,
+            gradient_accumulation_fusion=False,
+        )
+        model = nn.Module()
+        model.linear_fc1 = ColumnParallelLinear(
+            4,
+            16,
+            config=transformer,
+            init_method=transformer.init_method,
+            bias=False,
+            gather_output=False,
+            tp_group=groups.tp,
+        )
+        apply_lora(
+            model,
+            LoRAConfig(
+                target_modules=[f"linear_fc1_{projection}" for projection in projections],
+                dim=2,
+                alpha=4,
+                canonical_mlp_projections=True,
+            ),
+            pg_collection=groups,
+        )
+        model.cuda()
+        wrapper = model.linear_fc1
+        x = torch.randn(3, 1, 4, device="cuda", requires_grad=True)
+        ref_x = x.detach().clone().requires_grad_()
+        reference_weights, deltas = {}, []
+        for projection in ("gate", "up"):
+            adapter = wrapper.adapter[f"adapter_{projection}"]
+            if projection not in projections:
+                assert adapter is None
+                deltas.append(ref_x.new_zeros(3, 1, 8))
+                continue
+            with torch.no_grad():
+                adapter.linear_out.weight.normal_(std=0.1)
+            a = adapter.linear_in.weight.detach().clone().requires_grad_()
+            b = adapter.linear_out.weight.detach().clone().requires_grad_()
+            reference_weights[projection] = (a, b)
+            deltas.append(F.linear(F.linear(ref_x, a), b) * 2)
+        expected = F.linear(ref_x, wrapper.to_wrap.weight) + torch.cat(deltas, dim=-1)
+        actual = wrapper(x)[0]
+        torch.testing.assert_close(actual, expected)
+        grad = torch.randn_like(actual)
+        actual.backward(grad)
+        expected.backward(grad)
+        torch.testing.assert_close(x.grad, ref_x.grad)
+        for projection, (a, b) in reference_weights.items():
+            adapter = wrapper.adapter[f"adapter_{projection}"]
+            torch.testing.assert_close(adapter.linear_in.weight.grad, a.grad)
+            torch.testing.assert_close(adapter.linear_out.weight.grad, b.grad)
+
+        metadata = {"dp_cp_group": groups.dp_cp}
+        state = wrapper.adapter.sharded_state_dict(metadata=metadata)
+        for projection in projections:
+            # Each projection is already one half of FC1; no extra SwiGLU split.
+            shard = state[f"adapter_{projection}.linear_out.weight"]
+            assert isinstance(shard, ShardedTensor)
+            assert shard.global_shape == (8, 2)
+        saved = {name: p.detach().clone() for name, p in wrapper.adapter.named_parameters()}
+        dist_checkpointing.save(state, str(tmp_path_dist_ckpt))
+        with torch.no_grad():
+            for parameter in wrapper.adapter.parameters():
+                parameter.zero_()
+        loaded = dist_checkpointing.load(
+            wrapper.adapter.sharded_state_dict(metadata=metadata), str(tmp_path_dist_ckpt)
+        )
+        wrapper.adapter.load_state_dict(loaded)
+        for name, parameter in wrapper.adapter.named_parameters():
+            torch.testing.assert_close(parameter, saved[name], rtol=0, atol=0)
+        torch.testing.assert_close(wrapper(x)[0], actual.detach(), rtol=0, atol=0)
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
+        Utils.destroy_model_parallel()
 
 
 def test_target_mutation_and_exclusion_are_applied_at_build_time():
