@@ -20,13 +20,21 @@ by position), followed by ``values``, ``indices_low``, optionally ``indices_high
 data that must not be ignored is declared in the contract's ``features``.
 """
 
+from __future__ import annotations
+
 import base64
 import json
 from typing import Any
 
 import numpy as np
-import pyarrow as pa
 import torch
+
+try:
+    import pyarrow as pa
+
+    HAVE_PYARROW = True
+except ImportError:
+    HAVE_PYARROW = False
 
 from .contract import (
     LOGPROB_SENTINEL,
@@ -41,6 +49,15 @@ INPUT_COLUMNS = ("tokens", "labels", "position_ids", "loss_mask", "segments")
 TOKEN_COLUMNS = ("tokens", "labels", "position_ids", "loss_mask")
 DEFAULT_BLOCK_BYTES = 32 << 20
 _MAGIC_BYTES = 8  # "ARROW1" plus padding at the start of an IPC file.
+
+
+def require_pyarrow() -> None:
+    """Raise a clear error before any V3 cache is written or read without pyarrow."""
+    if not HAVE_PYARROW:
+        raise ImportError(
+            "pyarrow is required to write or read offline KD V3 caches. "
+            "Install via `pip install pyarrow`."
+        )
 
 
 def _numpy(value: Any) -> np.ndarray:

@@ -9,6 +9,7 @@ from typing import Any, Callable
 import torch
 import torch.distributed as dist
 
+from .format.arrow import require_pyarrow
 from .v3_format import (
     FORMAT_VERSION,
     attention_mode_for_layout,
@@ -74,6 +75,7 @@ def validate_options(args: Any) -> None:
         raise ValueError("Shuffling requires a V3 cache (--logits-load-format 3)")
     if not (saving or loading):
         return
+    require_pyarrow()
     if args.sequence_packing_scheduler or args.dynamic_context_parallel or args.use_varlen_dataset:
         raise ValueError(
             "Offline KD v3 does not yet support runtime packing, variable-length datasets, or dynamic CP"

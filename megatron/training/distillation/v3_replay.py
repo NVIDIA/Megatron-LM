@@ -2,6 +2,8 @@
 
 """Sample replay, collation, and token mappings for paired offline KD data."""
 
+from __future__ import annotations
+
 import bisect
 import concurrent.futures
 import functools
@@ -13,7 +15,6 @@ import threading
 from typing import Any, Callable
 
 import numpy as np
-import pyarrow as pa
 import torch
 
 from .format.arrow import block_range, decode_block, load_schema, read_block_bytes
@@ -23,6 +24,11 @@ from .format.index_cache import BoundedIndexCache
 from .v3_format import TOKEN_FIELDS, mismatched_settings, validate_metadata
 from .v3_prefetch import PartFiles
 from .v3_storage import INDEX, REPLAY, Storage, flush_dir, published_spans, read_group
+
+try:
+    import pyarrow as pa
+except ImportError:  # Optional: V3 runs call require_pyarrow before replaying.
+    pa = None
 
 
 def merged_boundaries(rows: list[torch.Tensor], sample_lengths: list[int]) -> torch.Tensor:

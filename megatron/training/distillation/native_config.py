@@ -21,6 +21,10 @@ def validate_native_config(cfg: Any) -> None:
 
     from megatron.training.models import is_text_model_config
 
+    from .format.arrow import require_pyarrow
+
+    require_pyarrow()
+
     if not is_text_model_config(cfg.model):
         raise ValueError("Offline KD V3 requires a text GPTModelConfig or HybridModelConfig")
     transformer, dataset = cfg.model.transformer, cfg.data.dataset
