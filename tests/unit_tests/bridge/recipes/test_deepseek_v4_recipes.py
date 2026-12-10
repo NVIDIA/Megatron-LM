@@ -122,8 +122,8 @@ def offline_hf_configs(monkeypatch):
 def build_host(monkeypatch):
     """Build as on an SM10x host by default; the CPU or H100 test host would turn fused mHC off."""
     monkeypatch.setattr(deepseek_v4, "deepseek_v4_supports_blackwell_fused_kernels", lambda: True)
-    # The MXFP8 library deterministic recipe requires the CuTe-DSL grouped MLP at launch.
-    monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+    # The BF16 and MXFP8 64-GPU recipes offload activations, which needs the TE v1 offload path.
+    monkeypatch.setenv("NVTE_CPU_OFFLOAD_V1", "1")
 
     def set_fused_kernels(supported):
         monkeypatch.setattr(
@@ -158,8 +158,7 @@ def comparable(config_dict):
     config_dict = deepcopy(config_dict)
     transformer = config_dict["model"]["transformer"]
     if transformer.get("quant_recipe") is not None:
-        recipe = transformer["quant_recipe"]
-        transformer["quant_recipe"] = {"configs": recipe.configs, "matchers": len(recipe.matchers)}
+        transformer["quant_recipe"] = transformer["quant_recipe"].as_dict()
     return config_dict
 
 
@@ -444,10 +443,15 @@ def test_base_recipe_follows_build_host_for_mhc(build_host, launch_size):
     assert (model.use_fused_mhc, model.mhc_norm_eps_inside_sqrt) == (False, True)
 
 
-def test_library_deterministic_recipe_requires_cutedsl_grouped_mlp(monkeypatch):
-    monkeypatch.delenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP")
-    with pytest.raises(RuntimeError, match="NVTE_CUTEDSL_FUSED_GROUPED_MLP=1"):
-        deepseek_v4.deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config()
+def test_activation_offloading_requires_te_v1_offload(launch_size, monkeypatch):
+    """Without NVTE_CPU_OFFLOAD_V1=1, TE >= 2.10 would also offload weights; validation refuses."""
+    monkeypatch.setattr(container, "is_te_min_version", lambda version: True)
+    cfg = build("deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config", launch_size, finalize=False)
+    cfg.model.dsa_kernel_backend = "none"
+    cfg.validate()
+    monkeypatch.delenv("NVTE_CPU_OFFLOAD_V1")
+    with pytest.raises(ValueError, match="NVTE_CPU_OFFLOAD_V1=1"):
+        cfg.validate()
 
 
 def test_virtual_pipeline_override_needs_a_new_layout(launch_size):

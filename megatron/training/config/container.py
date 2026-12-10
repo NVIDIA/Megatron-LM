@@ -610,6 +610,17 @@ class PretrainConfigContainer(ConfigContainerBase):
                 raise ValueError("GTP sequence sharding uses Megatron DDP, not FSDP")
             if self.dist.use_tp_pp_dp_mapping:
                 raise ValueError("GTP sequence sharding does not support TP-PP-DP mapping")
+        # Same rule as the argparse path: TE >= 2.10 offloads weights too unless the v1 path is on.
+        if (
+            transformer.fine_grained_activation_offloading
+            and transformer.transformer_impl == "transformer_engine"
+            and is_te_min_version("2.10.0")
+            and os.getenv("NVTE_CPU_OFFLOAD_V1", "0") != "1"
+        ):
+            raise ValueError(
+                "For fine-grained activation offloading with TE >= 2.10.0, export "
+                "NVTE_CPU_OFFLOAD_V1=1 before launch to avoid offloading weights."
+            )
         effective._validate_checkpoint()
         if self.fault_tolerance.enable_ft_package and not self.checkpoint.save:
             raise ValueError("checkpointing save dir must be set to enable fault tolerance")

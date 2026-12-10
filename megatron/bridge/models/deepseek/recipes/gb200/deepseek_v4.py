@@ -54,19 +54,18 @@ The MXFP8 library recipes:
     NUM_OF_TOKENS_PER_CHUNK_COMBINE_API=128 NVLINK_DOMAIN_SIZE=72 USE_MNNVL=1
     NVTE_CPU_OFFLOAD_V1=0 NVTE_FWD_LAYERNORM_SM_MARGIN=20 NVTE_BWD_LAYERNORM_SM_MARGIN=20
     NVTE_NORM_FWD_USE_CUDNN=1 NVTE_NORM_BWD_USE_CUDNN=1 NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
-    NVTE_CUTEDSL_FUSED_GROUPED_MLP=1
+    NVTE_CUTEDSL_FUSED_GROUPED_MLP=1  (read only by Transformer Engine before 2.21)
 
 The proxy recipes: the library list with NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=8,
 and without NVTE_CPU_OFFLOAD_V1 and NVTE_CUTEDSL_FUSED_GROUPED_MLP.
 
-For the deterministic recipes, MLM's runtime sets NCCL_ALGO=Ring,
+For the deterministic recipes, MLM's runtime fills in NCCL_ALGO=Ring,
 NCCL_EP_HT_EM_AG_SCAN_MODE=1, NVTE_ALLOW_NONDETERMINISTIC_ALGO=0 and
-CUBLAS_WORKSPACE_CONFIG=:4096:8 when deterministic_mode is on.
+CUBLAS_WORKSPACE_CONFIG=:4096:8 when they are unset and deterministic_mode is on.
 
-Set checkpoint.save_optim=False when using HybridEP.
+Set checkpoint.save_optim=False when using HybridEP. MLM's run_config.yaml does not
+keep the MXFP8 recipes' quant_recipe; rebuild it from the recipe function.
 """
-
-import os
 
 import torch
 
@@ -484,21 +483,14 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config() 
     parameter all-gather stays overlapped: mHC waits for it. All other settings stay the base
     recipe's.
 
-    Requirements, in addition to those of the BF16 recipe:
-
-    - ``NVTE_CUTEDSL_FUSED_GROUPED_MLP=1``, exported before Transformer Engine is imported. It
-      selects the CuTe-DSL grouped MLP, whose router-probability gradient Megatron-Core
-      accumulates deterministically. Building this recipe raises without it.
+    Under deterministic mode, Megatron-Core applies the router probabilities after FC2 of the
+    Transformer Engine operation-fuser grouped MLP, so their gradient is not accumulated with
+    atomic adds (Megatron-LM PR #7769). The numerics therefore differ from the
+    non-deterministic recipe.
 
     Each data-parallel gradient group is 16 ranks on 4 nodes, so launch with a Slurm
     ``--segment`` that is a multiple of 4.
     """
-    if os.environ.get("NVTE_CUTEDSL_FUSED_GROUPED_MLP") != "1":
-        raise RuntimeError(
-            "deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_deterministic_config needs "
-            "NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 exported before launch; without it Transformer "
-            "Engine selects a grouped-MLP path whose determinism is not established."
-        )
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config()
     _apply_deepseek_v4_determinism_overrides(cfg, keep_param_gather_overlap=True)
     return cfg
@@ -516,9 +508,10 @@ def deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_deterministic_config() -> (
     the config has an SM10x GPU.
 
     The proxy runs every DeepSeek-V4 layer type (sliding-window, CSA with the DSA indexer, HCA,
-    mHC, hash-routed MoE and MTP) on two nodes, so it is the cheap check for the 64-GPU
-    deterministic recipes. Launch it with a Slurm ``--segment`` of 2, so both nodes share one
-    rack.
+    mHC, hash-routed MoE and MTP) on two nodes, so it is the cheap check for
+    :func:`deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config`. It runs BF16 on one
+    pipeline stage, so it does not cover the MXFP8, interleaved-pipeline or library paths.
+    Launch it with a Slurm ``--segment`` of 2, so both nodes share one rack.
 
     Requirements:
 
