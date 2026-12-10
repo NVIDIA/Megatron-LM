@@ -1932,9 +1932,7 @@ class TestMoEModules:
         not hasattr(torch, "float8_e8m0fnu") or torch.cuda.get_device_capability()[0] < 10,
         reason="MXFP8 parameter storage needs Blackwell",
     )
-    @pytest.mark.parametrize(
-        "backend", ["vllm", "flashinfer_cutlass", "flashinfer_clamped", "flashinfer_routed"]
-    )
+    @pytest.mark.parametrize("backend", ["vllm", "cutlass", "trtllm"])
     @pytest.mark.single_rank
     def test_mxfp8_expert_weight_build_replays(self, backend):
         """Canonical and write-through routed expert stacks build bit-exactly."""
@@ -1948,12 +1946,9 @@ class TestMoEModules:
         from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
         from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 
-        if backend == "flashinfer_cutlass" and not HAVE_FLASHINFER_CUTLASS_MXFP8:
+        if backend == "cutlass" and not HAVE_FLASHINFER_CUTLASS_MXFP8:
             pytest.skip("requires FlashInfer CUTLASS MXFP8")
-        if (
-            backend in ("flashinfer_clamped", "flashinfer_routed")
-            and not HAVE_FLASHINFER_ROUTED_MXFP8
-        ):
+        if backend == "trtllm" and not HAVE_FLASHINFER_ROUTED_MXFP8:
             pytest.skip("requires FlashInfer routed MXFP8")
 
         class GroupedMLPStub:
@@ -1968,14 +1963,9 @@ class TestMoEModules:
             grouped = GroupedMLPStub()
             grouped.num_local_experts = 2
             grouped.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.from_config(
-                backend.split("_")[0]
+                "vllm" if backend == "vllm" else "flashinfer"
             )
-            grouped.config = SimpleNamespace(
-                inference_flashinfer_backend=(
-                    "cutlass" if backend == "flashinfer_cutlass" else "trtllm"
-                )
-            )
-            grouped._activation_clamp_scale = None if backend == "flashinfer_routed" else 16.0
+            grouped.config = SimpleNamespace(inference_flashinfer_backend=backend)
             grouped.linear_fc1 = SimpleNamespace()
             grouped.linear_fc2 = SimpleNamespace()
             for linear, offset in ((grouped.linear_fc1, 0), (grouped.linear_fc2, 2)):
@@ -1990,7 +1980,7 @@ class TestMoEModules:
                 stack = getattr(grouped, buf_name)
                 for i in range(grouped.num_local_experts):
                     weight = getattr(getattr(grouped, linear_name), f"weight{i}")
-                    if backend in ("flashinfer_clamped", "flashinfer_routed"):
+                    if backend == "trtllm":
                         assert weight.writeback is not None
                         assert weight.data.untyped_storage().nbytes() == weight.data.element_size()
                         assert (

@@ -286,7 +286,7 @@ class TestMXFP8ReshardTransform:
     @pytest.mark.skipif(
         not HAVE_FLASHINFER_ROUTED_MXFP8, reason="test requires FlashInfer routed MXFP8"
     )
-    @pytest.mark.parametrize(("clamp_scale", "rows"), [(None, 96), (16.0, 128)])
+    @pytest.mark.parametrize(("clamp_scale", "rows"), [(None, 256), (16.0, 128)])
     def test_flashinfer_moe_buffers_refresh_in_place(self, clamp_scale, rows, monkeypatch):
         """Refit updates FlashInfer weights in place without changing graph addresses."""
         from flashinfer.fused_moe.core import ActivationType
