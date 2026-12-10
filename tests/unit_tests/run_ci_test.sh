@@ -3,7 +3,7 @@ set -euxo pipefail
 
 # Parse command line arguments
 usage() {
-    echo "Usage: $0 --tag {latest|legacy} --environment {lts|dev} --bucket BUCKET [--bucket-shard K/N] [--platform {h100|gb200}] [--unit-test-repeat N] [--unit-test-timeout N] --log-dir LOG_DIR"
+    echo "Usage: $0 --tag {latest|legacy} --environment {lts|dev} --bucket BUCKET [--bucket-shard K/N] [--platform {h100|gb200}] [--unit-test-repeat N] [--unit-test-timeout N] [--scope {unit-tests|unit-tests-large}] --log-dir LOG_DIR"
     exit 1
 }
 
@@ -16,6 +16,7 @@ UNIT_TEST_REPEAT=1
 UNIT_TEST_TIMEOUT=10
 LOG_DIR=$(pwd)/logs
 PLATFORM=h100
+SCOPE=unit-tests
 UNIT_TESTMON_MODE=${UNIT_TESTMON_MODE:-full}
 UNIT_TESTMON_CACHE_DIR=${UNIT_TESTMON_CACHE_DIR:-assets_dir/testmon}
 UNIT_TEST_BUCKET_SHARD=${UNIT_TEST_BUCKET_SHARD:-}
@@ -59,6 +60,10 @@ while [[ $# -gt 0 ]]; do
         LOG_DIR="$2"
         shift 2
         ;;
+    --scope)
+        SCOPE="$2"
+        shift 2
+        ;;
     *)
         echo "Unknown option: $1"
         usage
@@ -90,6 +95,10 @@ if [[ "$UNIT_TESTMON_MODE" != "full" && "$UNIT_TESTMON_MODE" != "enforce" && "$U
 fi
 if [[ "$UNIT_TESTMON_MODE" != "full" && ( "$TAG" != "latest" || "$ENVIRONMENT" != "dev" ) ]]; then
     echo "Testmon is only enabled for the latest dev suite; running the full bucket."
+    UNIT_TESTMON_MODE=full
+fi
+if [[ "$SCOPE" == "unit-tests-large" && "$UNIT_TESTMON_MODE" != "full" ]]; then
+    echo "Large unit tests run every case; running the full bucket."
     UNIT_TESTMON_MODE=full
 fi
 
@@ -250,7 +259,9 @@ set_unit_profiles() {
     fi
 }
 
-set_unit_profiles
+# The unit-tests-large scope runs each case in its own process (run_large_tests), so it needs
+# no profiles.
+[[ "$SCOPE" == "unit-tests-large" ]] || set_unit_profiles
 if (( ${#UNIT_PROFILES[@]} )) && [[ -n "$UNIT_TEST_BUCKET_SHARD" ]]; then
     # validate_profile_results requires tests from every profile, which a shard need not hold.
     echo "Error: $BUCKET runs profiles, which bucket shards do not support." >&2
@@ -265,8 +276,22 @@ if (( ${#UNIT_PROFILES[@]} )); then
 fi
 
 MARKER=()
+# The recipe's scope, which launch_nemo_run_workload.py --scope also filters on. Tests marked
+# large need several GiB of device memory each: only the unit-tests-large scope runs them.
+case "$SCOPE" in
+unit-tests) MARKER+=("not large") ;;
+unit-tests-large) MARKER+=("large" "not experimental") ;;
+*)
+    echo "Unknown scope: $SCOPE"
+    usage
+    ;;
+esac
 if [[ "$PLATFORM" == "gb200" ]]; then
     MARKER+=("launch_on_gb200")
+elif [[ "$SCOPE" == "unit-tests-large" ]]; then
+    # A large test that needs GB200 memory carries launch_on_gb200; here it
+    # could only skip.
+    MARKER+=("not launch_on_gb200")
 fi
 
 if [[ "$TAG" == "legacy" ]]; then
@@ -518,13 +543,18 @@ run_profiled_command() {
     fi
 }
 
+# validate_profile_results [GROUP:RANKS:SKIPS_OK...]: every launch under UNIT_RESULTS_DIR/GROUP
+# wrote a report for each of its RANKS, a full run's prod launches ran a test on every rank, and no
+# test failed, errored or (unless SKIPS_OK) skipped. The groups default to UNIT_PROFILES.
 validate_profile_results() {
     local profile
-    local -a worlds=()
-    for profile in "${UNIT_PROFILES[@]}"; do
-        profile_spec "$profile"
-        worlds+=("$profile:$PROFILE_WORLD:$PROFILE_SKIPS_OK")
-    done
+    local -a worlds=("$@")
+    if (( ${#worlds[@]} == 0 )); then
+        for profile in "${UNIT_PROFILES[@]}"; do
+            profile_spec "$profile"
+            worlds+=("$profile:$PROFILE_WORLD:$PROFILE_SKIPS_OK")
+        done
+    fi
     uv run --no-sync python - "$UNIT_RESULTS_DIR" "$UNIT_RESULTS_MODE" "${worlds[@]}" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
@@ -547,6 +577,101 @@ for profile, ranks, skips_ok in (item.split(":") for item in worlds):
                 f"{profile}: rank {rank} has {' or '.join(banned)} tests in {launch.name}"
             )
 PY
+}
+
+# Scope unit-tests-large: run each case marked large under the bucket in its own torchrun, so
+# that one case's allocation or sticky CUDA error cannot reach the next. The cases run
+# concurrently, each on its own slice of the runner's GPUs (NODE_DEVICES, sliced as run_sharded
+# slices them), on the ranks its marker asks for: @pytest.mark.large(ranks=2), one by default.
+run_large_tests() {
+    local target plan case_id ranks i pid status rc=0
+    local -a cases=() free=("${NODE_DEVICES[@]}") devices=() released=() groups=() failed=()
+    local -A held=() owner=()
+    target=$(echo "$BUCKET" | sed 's|/\*\*/\*\.py$||')
+    # Search the whole bucket: IGNORE_ARGS skips the child buckets of unit-tests.yaml, which
+    # never runs large tests.
+    if ! uses_mark large "$target"; then
+        echo "No test file under $target is marked large; nothing to run."
+        return 0
+    fi
+    # For UNIT_TEST_LARGE_PLAN the conftest adds the Testmon selector's output plugin, which
+    # lists each collected case as "<node id>[ single_rank] ranks=<N>".
+    plan="$(cd "$LOG_DIR" && pwd)/large-cases.txt"
+    UNIT_TEST_LARGE_PLAN="$plan" uv run --no-sync python -m pytest --collect-only -q \
+        -p no:cacheprovider -m "$MARKER_ARG" "$target" > "$LOG_DIR/collected.txt" || rc=$?
+    if (( rc != 0 )); then
+        cat "$LOG_DIR/collected.txt"
+        return "$rc"
+    fi
+    while IFS= read -r case_id; do
+        ranks=1
+        if [[ "$case_id" =~ ^(.*)\ ranks=([0-9]+)$ ]]; then
+            case_id=${BASH_REMATCH[1]} ranks=${BASH_REMATCH[2]}
+        fi
+        cases+=("$ranks ${case_id% single_rank}")
+    done < "$plan"
+    # The conftest runs pytest's "no tests collected" as a success, so an empty plan, not the
+    # exit status, shows that no case matched although a file under the bucket is marked large.
+    if (( ${#cases[@]} == 0 )); then
+        echo "No case marked large under $target matches -m '$MARKER_ARG'." >&2
+        return 1
+    fi
+
+    UNIT_RESULTS_DIR="$(cd "$LOG_DIR" && pwd)/unit-results"
+    UNIT_RESULTS_MODE=full
+    rm -rf -- "$UNIT_RESULTS_DIR"
+    echo "Running ${#cases[@]} large cases, one process each, on $NODE_GPUS GPUs."
+    i=0
+    while (( i < ${#cases[@]} || ${#held[@]} )); do
+        if (( i < ${#cases[@]} )); then
+            ranks=${cases[i]%% *}
+            case_id=${cases[i]#* }
+            if (( ranks > NODE_GPUS )); then
+                failed+=("$case_id (needs $ranks GPUs; the runner has $NODE_GPUS)")
+                i=$((i + 1))
+                continue
+            fi
+            if (( ranks <= ${#free[@]} )); then
+                devices=("${free[@]:0:ranks}")
+                free=("${free[@]:ranks}")
+                [[ " ${groups[*]} " == *" large-$ranks:"* ]] || groups+=("large-$ranks:$ranks:false")
+                echo "Large case $i on GPU ${devices[*]}: $case_id"
+                (
+                    for iteration in $(seq "$UNIT_TEST_REPEAT"); do
+                        export UNIT_TEST_JUNIT_DIR="$UNIT_RESULTS_DIR/large-$ranks/prod-$i-$iteration"
+                        mkdir -p "$UNIT_TEST_JUNIT_DIR"
+                        # RANK expands inside each worker. A hung case must not use up the job.
+                        # shellcheck disable=SC2016
+                        CUDA_VISIBLE_DEVICES=$(IFS=,; echo "${devices[*]}") \
+                            timeout --kill-after=60 900 uv run --no-sync python -m torch.distributed.run \
+                            --standalone --nnodes=1 --nproc-per-node="$ranks" --max-restarts=0 \
+                            --log-dir "$LOG_DIR/large-$i" --redirects=3 --tee=3 --no-python bash -c \
+                            'exec uv run --no-sync python -m pytest -vs "$@" --junitxml="$UNIT_TEST_JUNIT_DIR/rank-$RANK.xml"' \
+                            bash -m "$MARKER_ARG" "$case_id" || exit
+                    done
+                ) &
+                held[$!]="${devices[*]}"
+                owner[$!]=$case_id
+                i=$((i + 1))
+                continue
+            fi
+        fi
+        # The next case waits for GPUs: free those of the next case to finish.
+        status=0
+        wait -n -p pid "${!held[@]}" || status=$?
+        (( status == 0 )) || failed+=("${owner[$pid]} (exit $status)")
+        read -r -a released <<< "${held[$pid]}"
+        free+=("${released[@]}")
+        unset "held[$pid]" "owner[$pid]"
+    done
+
+    echo "${#cases[@]} large cases ran; ${#failed[@]} failed."
+    if (( ${#failed[@]} )); then
+        printf 'FAILED %s\n' "${failed[@]}"
+        return 1
+    fi
+    # Each rank of each case reported a test, and none skipped.
+    validate_profile_results "${groups[@]}"
 }
 
 # Keep this path identical to exhaustive CI. The installed Testmon plugin is
@@ -882,6 +1007,11 @@ data.write()
     coverage combine -q
     write_testmon_summary "selective tests passed" "$((prod_count + experimental_count))" "$mandatory_count"
 }
+
+if [[ "$SCOPE" == "unit-tests-large" ]]; then
+    run_large_tests
+    exit
+fi
 
 pack_plan "$(echo "$BUCKET" | sed 's|/\*\*/\*\.py$||')"
 
