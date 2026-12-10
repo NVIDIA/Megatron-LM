@@ -38,7 +38,7 @@ backward
   ``_sp_pre_bwd_main_kernel`` x's whole gradient
                           ``round(round(g_res + round(g_agg * pre_mix_j)) + round(g_map))``, the
                           operands, order and roundings of the default exact three-way sum
-                          (MCORE_MHC_SP_FUSED_GRAD_ADD=exact), and pre-mix gradient partials.
+                          (mhc_single_pass_grad_add="exact"), and pre-mix gradient partials.
                           On VR200, ``_sp_pre_bwd_main_tma_kernel`` does the same in token-major
                           tiles with TMA loads in a software-pipelined loop (on GB300,
                           ``_sp_pre_bwd_main_pf_kernel``: the next block's loads issued ahead).
@@ -62,14 +62,7 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
-from megatron.core.env_flags import env_flag
 from megatron.core.ops._backends import is_available
-
-# Optionally, each BDA also writes the next sublayer's aggregate and sum(x^2)
-# partials (``NextAggregate``), so that sublayer skips ``_sp_agg_sq_kernel``. On the 64K proxy
-# this saved about 40 ms per step (0.2%) but raised peak allocated memory by about 1.6 GB, for
-# a reason not yet identified, so it stays off by default.
-SINGLE_PASS_FAST_NEXT_AGG = env_flag("MCORE_MHC_SP_FAST_NEXT_AGG", False)
 
 try:
     import triton

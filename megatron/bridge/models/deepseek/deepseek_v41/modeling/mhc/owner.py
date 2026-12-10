@@ -2,8 +2,6 @@
 
 """Fused V4.1 residual mapping, aggregation, and branch write for the Hybrid stack."""
 
-import logging
-import os
 import warnings
 import weakref
 from collections.abc import Callable
@@ -15,8 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
-from megatron.core._rank_utils import log_single_rank
-from megatron.core.env_flags import FALSE_VALUES, TRUE_VALUES, env_flag
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc.config import SinglePassMHCConfig
 from megatron.core.tensor_parallel.random import (
     CheckpointWithoutOutput,
     CheckpointWithoutOutputManager,
@@ -27,43 +24,9 @@ from megatron.core.transformer.hyper_connection import (
     BroadcastTensorFused,
     HyperConnectionModule,
     _resolve_mhc_checkpoint,
-    native_fused_add_3,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import ensure_params_ready
-
-logger = logging.getLogger(__name__)
-
-# MCORE_MHC_SP_CUTILE_PROJ_RMS (read once at import; opt-in, default off). When on, single-pass
-# (V4.1) HyperConnectionModules whose backend policy selects cuTile compute the mapping
-# projection + RMS + coefficient activations with the split-K proj_rms_compute_h kernels in their
-# eps-inside-sqrt variant (inv = rsqrt(mean(x^2) + eps), the V4.1 formula) instead of Inductor
-# + TF32 cuBLAS on an FP32 copy of the residual. Not bit-identical to that path. See
-# HyperConnectionModule._single_pass_coefficients_cutile.
-SINGLE_PASS_CUTILE_PROJ_RMS = env_flag("MCORE_MHC_SP_CUTILE_PROJ_RMS", False)
-_SINGLE_PASS_CUTILE_PROJ_RMS_LOGGED: set[str] = set()
-
-
-def single_pass_cutile_proj_rms_enabled(backend: str = "auto") -> bool:
-    """Whether MCORE_MHC_SP_CUTILE_PROJ_RMS routes single-pass mappings to cuTile for a policy."""
-    if not SINGLE_PASS_CUTILE_PROJ_RMS:
-        return False
-    from megatron.core.fusions.fused_mhc_kernels import _backend_uses_cutile
-
-    enabled = _backend_uses_cutile(backend)
-    if backend not in _SINGLE_PASS_CUTILE_PROJ_RMS_LOGGED:
-        _SINGLE_PASS_CUTILE_PROJ_RMS_LOGGED.add(backend)
-        log_single_rank(
-            logger,
-            logging.INFO if enabled else logging.WARNING,
-            f"[mHC] MCORE_MHC_SP_CUTILE_PROJ_RMS=1, policy={backend}: single-pass projection+RMS "
-            + (
-                "uses the cuTile split-K proj_rms_compute_h kernels (eps inside the RMS sqrt)"
-                if enabled
-                else "keeps the Inductor path (the policy does not select cuTile here)"
-            ),
-        )
-    return enabled
 
 
 @dataclass
@@ -75,7 +38,7 @@ class SinglePassMHCState:
     """
 
     pre_mix: Tensor | None = None
-    # MCORE_MHC_SP_FAST: the next sublayer's aggregate, computed by the last BDA
+    # Single-pass Triton path: the next sublayer's aggregate, computed by the last BDA
     # (fused_mhc_single_pass.NextAggregate); used only when its output is the next input.
     next_aggregate: object | None = None
 
@@ -110,44 +73,6 @@ def get_mhc_aggregate(config: TransformerConfig) -> Callable[[Tensor, Tensor], T
     return partial(fused_h_aggregate, backend=config.mhc_fused_backend)
 
 
-def _parse_single_pass_fused_grad_add(value: Optional[str]) -> Optional[str]:
-    """Return the MCORE_MHC_SP_FUSED_GRAD_ADD mode: None (off), "exact" or "fp32".
-
-    Unset selects "exact". ``0``, ``false``, ``no`` and ``off`` turn the fused sum off;
-    ``1``, ``true``, ``yes``, ``on`` and ``exact`` select the bit-exact sum, and ``fp32`` the
-    FP32 one (the on and off spellings are those of ``env_flag``). Matching ignores case and
-    surrounding whitespace; any other value raises.
-    """
-    if value is None:
-        return "exact"
-    mode = value.strip().lower()
-    if mode in FALSE_VALUES:
-        return None
-    if mode in TRUE_VALUES or mode == "exact":
-        return "exact"
-    if mode == "fp32":
-        return "fp32"
-    raise ValueError(
-        f"Environment variable MCORE_MHC_SP_FUSED_GRAD_ADD={value!r} is not a mode; use exact "
-        "(or 1/true/yes/on), fp32 or 0/false/no/off, or unset it for exact."
-    )
-
-
-# MCORE_MHC_SP_FUSED_GRAD_ADD (read once at import). The single-pass forward reads each
-# sublayer's residual input in three places: the mappings, the aggregate and the
-# residual-mixing BDA, so autograd sums three full-size gradients with two sequential adds.
-# Unless it is off, BroadcastTensorFused splits the input of callers that take the residual
-# alias (return_residual=True), and one kernel sums the three gradients:
-#   exact (default): (residual + aggregate) + mappings, rounded after each add exactly as
-#                    autograd accumulates them in that arrival order (bit-identical gradients);
-#   fp32:            native_fused_add_3 (torch.compile), rounding the FP32 sum once (opt-in,
-#                    not bit-identical).
-_SINGLE_PASS_FUSED_GRAD_ADD = _parse_single_pass_fused_grad_add(
-    os.environ.get("MCORE_MHC_SP_FUSED_GRAD_ADD")
-)
-_SINGLE_PASS_FUSED_GRAD_ADD_LOGGED: set[str] = set()
-
-
 def _ordered_single_pass_grad_add_3(
     add_3_sequential: Callable[[Tensor, Tensor, Tensor], Tensor],
     grad_mappings: Tensor,
@@ -163,17 +88,20 @@ def _ordered_single_pass_grad_add_3(
     return add_3_sequential(grad_residual, grad_aggregate, grad_mappings)
 
 
-def _single_pass_grad_add_3_op(mode: str) -> Callable[[Tensor, Tensor, Tensor], Tensor]:
+@torch.compile
+def _fp32_single_pass_grad_add_3(mappings: Tensor, aggregate: Tensor, residual: Tensor) -> Tensor:
+    """Round once to the activation dtype, including when compilation is disabled."""
+    return (mappings.float() + aggregate.float() + residual.float()).to(mappings.dtype)
+
+
+def _single_pass_grad_add_3_op(mode: str) -> Callable[[Tensor, Tensor, Tensor], Tensor] | None:
     """Return BroadcastTensorFused's combiner of (mappings, aggregate, residual) gradients."""
-    if mode not in _SINGLE_PASS_FUSED_GRAD_ADD_LOGGED:
-        _SINGLE_PASS_FUSED_GRAD_ADD_LOGGED.add(mode)
-        log_single_rank(
-            logging.getLogger(__name__),
-            logging.INFO,
-            f"[mHC] MCORE_MHC_SP_FUSED_GRAD_ADD={mode}: one fused sum per single-pass residual",
-        )
+    if mode not in ("off", "exact", "fp32"):
+        raise ValueError("mhc_single_pass_grad_add must be 'off', 'exact', or 'fp32'")
+    if mode == "off":
+        return None
     if mode == "fp32":
-        return native_fused_add_3
+        return _fp32_single_pass_grad_add_3
     from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc.grad_add import (
         fused_add_3_sequential,
     )
@@ -285,7 +213,7 @@ def _single_pass_coefficient_activations(
 
 
 class _SinglePassAggregateReplay(CheckpointWithoutOutput):
-    """MCORE_MHC_SP_FAST: drop the fused forward's aggregate and refill it at block replay.
+    """Single-pass Triton path: drop the fused forward's aggregate and refill it at block replay.
 
     It stands in for the default path's checkpointed aggregate in the mHC recompute manager:
     the manager releases the output storage at the block end and calls ``_recompute`` in forward
@@ -346,19 +274,37 @@ class V41HyperConnection(HyperConnectionModule):
         self.compute_h_eps = self.sinkhorn_eps = (
             getattr(config, "mhc_epsilon", 1e-6) if epsilon is None else epsilon
         )
-        self._single_pass_cutile_proj_rms = (
-            config.use_fused_mhc
+        # Generic per-layer configs may predate the Bridge options. TransformerConfig.from_config
+        # copies the model's overrides into each physical attention or expert layer.
+        use_cutile = getattr(config, "mhc_single_pass_cutile_proj_rms", False)
+        self._precompute_next_aggregate = getattr(
+            config, "mhc_single_pass_precompute_next_aggregate", False
+        )
+        if type(use_cutile) is not bool or type(self._precompute_next_aggregate) is not bool:
+            raise ValueError(
+                "single-pass cuTile projection and aggregate precomputation require booleans"
+            )
+        self._single_pass_cutile_proj_rms = False
+        if (
+            use_cutile
+            and config.use_fused_mhc
             and self.n & (self.n - 1) == 0
             and self.n * self.n + 2 * self.n <= 256
-            and single_pass_cutile_proj_rms_enabled(config.mhc_fused_backend)
+        ):
+            from megatron.core.fusions.fused_mhc_kernels import _backend_uses_cutile
+
+            self._single_pass_cutile_proj_rms = _backend_uses_cutile(config.mhc_fused_backend)
+        grad_add = getattr(
+            config, "mhc_single_pass_grad_add", SinglePassMHCConfig.mhc_single_pass_grad_add
         )
-        self._single_pass_grad_add_3_op = (
-            _single_pass_grad_add_3_op(_SINGLE_PASS_FUSED_GRAD_ADD)
-            if _SINGLE_PASS_FUSED_GRAD_ADD is not None
-            else None
-        )
+        self._single_pass_grad_add_3_op = _single_pass_grad_add_3_op(grad_add)
         # Fused single-pass Triton uses its shape and dtype check at the call site.
-        self._sp_fast = config.use_fused_mhc and config.mhc_fused_backend in ("auto", "triton")
+        # The fused Triton backward implements the ordered (exact) sum.
+        self._sp_fast = (
+            grad_add == "exact"
+            and config.use_fused_mhc
+            and config.mhc_fused_backend in ("auto", "triton")
+        )
         self._sp_fast_pending = None
 
     def _single_pass_coefficients(self, hidden_states: Tensor) -> tuple[Tensor, Tensor, Tensor]:
@@ -402,7 +348,7 @@ class V41HyperConnection(HyperConnectionModule):
     def _single_pass_coefficients_cutile(
         self, hidden_states: Tensor
     ) -> tuple[Tensor, Tensor, Tensor]:
-        """MCORE_MHC_SP_CUTILE_PROJ_RMS: _single_pass_coefficients on the cuTile split-K kernels.
+        """mhc_single_pass_cutile_proj_rms: _single_pass_coefficients on the cuTile split-K kernels.
 
         Same formula and FP32 outputs (inv = rsqrt(mean(x^2) + eps), h_pre = sigmoid + eps,
         h_post = 2 * sigmoid, raw residual logits). The kernels read the residual in its own
@@ -433,7 +379,7 @@ class V41HyperConnection(HyperConnectionModule):
         else:
             if self._single_pass_cutile_proj_rms:
                 warnings.warn(
-                    f"MCORE_MHC_SP_CUTILE_PROJ_RMS: residual {tuple(hidden_states.shape)} "
+                    f"mhc_single_pass_cutile_proj_rms: residual {tuple(hidden_states.shape)} "
                     f"{hidden_states.dtype} is not tiled by the cuTile kernels; using the "
                     "Inductor single-pass mapping",
                     stacklevel=2,
@@ -494,7 +440,12 @@ class V41HyperConnection(HyperConnectionModule):
                     single_pass_fast_supports,
                 )
 
-                if single_pass_fast_supports(hidden_states, self.n, self.mapping_proj.weight):
+                if single_pass_fast_supports(
+                    hidden_states, self.n, self.mapping_proj.weight
+                ) and not (
+                    self._single_pass_cutile_proj_rms
+                    and self._single_pass_cutile_supports(hidden_states)
+                ):
                     return self._single_pass_fast_forward(
                         hidden_states, mhc_recompute_manager, mhc_state
                     )
@@ -514,7 +465,7 @@ class V41HyperConnection(HyperConnectionModule):
             # Exact mode matches autograd only while these three are the input's only
             # consumers, each alias feeds a single node, and the gradients arrive as BDA,
             # aggregate, mappings (see _ordered_single_pass_grad_add_3). Another consumer
-            # or a reordering changes bits silently; MCORE_MHC_SP_FUSED_GRAD_ADD=0 restores
+            # or a reordering changes bits silently; mhc_single_pass_grad_add="off" restores
             # autograd's own sum and is the first switch to flip when bisecting a mismatch.
             hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
                 hidden_states, self._single_pass_grad_add_3_op
@@ -536,7 +487,7 @@ class V41HyperConnection(HyperConnectionModule):
         manager: Optional[CheckpointWithoutOutputManager],
         mhc_state: SinglePassMHCState,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-        """MCORE_MHC_SP_FAST: aggregate and mappings in one fused Function.
+        """Single-pass Triton path: aggregate and mappings in one fused Function.
 
         The residual input is not split: the BDA hands its residual gradient to this sublayer's
         mapping backward through a stash, and that backward returns the input's whole gradient,
@@ -585,7 +536,7 @@ class V41HyperConnection(HyperConnectionModule):
     def _single_pass_bda_fast(
         self, h_res, original_residual, h_post, x, stash, next_agg=None
     ) -> Tensor:
-        """MCORE_MHC_SP_FAST BDA: residual gradient to the stash when one is given, and the next
+        """Single-pass Triton BDA: residual gradient to the stash when one is given, and the next
         sublayer's aggregate into ``next_agg`` (first call only, not on checkpoint replay)."""
         from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc.fused_single_pass import (
             SinglePassBDAFunction,
@@ -626,7 +577,7 @@ class V41HyperConnection(HyperConnectionModule):
             h_pre = mhc_state.pre_mix
             next_agg = (
                 fused_mhc_single_pass.NextAggregate(h_pre.reshape(-1, self.n))
-                if fused_mhc_single_pass.SINGLE_PASS_FAST_NEXT_AGG
+                if self._precompute_next_aggregate
                 and h_pre is not None
                 and h_pre.dtype == torch.float32
                 and h_pre.is_contiguous()

@@ -2,7 +2,7 @@
 # VR200 BDA backward adapted from Guihong Li, BSD-3-Clause (see LICENSE).
 # https://github.com/guihong-nv/Megatron-LM/commit/e2a7d6ef817bec1c74d096daa70129e5f7124fc6
 
-"""Tests of the opt-in fast single-pass mHC path (MCORE_MHC_SP_FAST).
+"""Tests of the opt-in fast single-pass mHC path.
 
 The aggregate, the BDA and the gradient-sum chain must match the default Triton kernels bit for
 bit; the mapping projection and its gradients must be at least as accurate as the TF32 paths
@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc import fused_single_pass as SP
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc.config import SinglePassMHCConfig
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc.owner import SinglePassMHCState
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc.owner import (
     V41HyperConnection as HyperConnectionModule,
@@ -277,8 +278,8 @@ def test_gradient_chain_matches_ordered_sum(data, entry):
 
 
 def _run_chain(monkeypatch, fast, recompute, layers=4):
-    monkeypatch.setattr(SP, "SINGLE_PASS_FAST_NEXT_AGG", True)
-    config = TransformerConfig(
+    config = SinglePassMHCConfig(
+        mhc_single_pass_precompute_next_aggregate=True,
         num_layers=layers,
         hidden_size=C,
         num_attention_heads=8,

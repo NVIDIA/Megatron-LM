@@ -841,7 +841,7 @@ class TestFusedProjRmsComputeH:
 
 
 class TestCutileProjRmsEpsInsideSqrt:
-    """The single-pass (V4.1) cuTile proj_rms_compute_h kernels of MCORE_MHC_SP_CUTILE_PROJ_RMS.
+    """The single-pass (V4.1) cuTile proj_rms_compute_h kernels.
 
     ``eps_inside_sqrt=True`` uses inv = rsqrt(mean(x^2) + eps), returned as the fourth output.
     The kernels use TF32 MMAs, so results are compared with an FP64 evaluation of the same

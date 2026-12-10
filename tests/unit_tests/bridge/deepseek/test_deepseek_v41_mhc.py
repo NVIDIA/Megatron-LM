@@ -3,12 +3,14 @@
 """Test the inter-sublayer dependency introduced by V4.1 mHC."""
 
 import copy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc import owner as hyper_connection
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc.config import SinglePassMHCConfig
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc.owner import SinglePassMHCState
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.mhc.owner import (
     V41HyperConnection as HyperConnectionModule,
@@ -493,12 +495,12 @@ def test_single_pass_mhc_replays_bit_exact(fused):
 def test_fused_residual_grad_add_matches_autograd_accumulation(
     monkeypatch, dtype, fused, recompute
 ):
-    """MCORE_MHC_SP_FUSED_GRAD_ADD=exact (the default) sums each single-pass residual input's
+    """mhc_single_pass_grad_add="exact" (the default) sums each single-pass residual input's
     three gradients in the order autograd accumulates them: a chain of sublayers gets bit-
     identical outputs and gradients with the switch off and on. 3-tuple callers never split."""
     from tests.unit_tests.determinism.kernels.harness import bytes_equal
 
-    config = TransformerConfig(
+    config = SinglePassMHCConfig(
         num_layers=3,
         hidden_size=64,
         num_attention_heads=2,
@@ -522,9 +524,9 @@ def test_fused_residual_grad_add_matches_autograd_accumulation(
     probe = torch.randn(256, 2, 64, device="cuda", dtype=dtype)
 
     def run(mode, return_residual):
-        monkeypatch.setattr(hyper_connection, "_SINGLE_PASS_FUSED_GRAD_ADD", mode)
+        layer_config = replace(config, mhc_single_pass_grad_add=mode)
         torch.manual_seed(7)
-        mhcs = [HyperConnectionModule(config, i + 1).cuda() for i in range(3)]
+        mhcs = [HyperConnectionModule(layer_config, i + 1).cuda() for i in range(3)]
         branches = [torch.nn.Linear(64, 64).cuda().to(dtype) for _ in range(3)]
         x = hidden.clone().requires_grad_()
         mix = previous.clone().requires_grad_()
@@ -555,7 +557,7 @@ def test_fused_residual_grad_add_matches_autograd_accumulation(
 
     for return_residual in (True, False):
         calls.clear()
-        expected_output, expected_grads = run(None, return_residual)
+        expected_output, expected_grads = run("off", return_residual)
         assert not calls
         output, grads = run("exact", return_residual)
         assert len(calls) == (3 if return_residual else 0)
@@ -565,57 +567,42 @@ def test_fused_residual_grad_add_matches_autograd_accumulation(
             assert bytes_equal(actual, expected), index
 
 
-@pytest.mark.parametrize(
-    "value,mode",
-    [
-        (None, "exact"),
-        ("1", "exact"),
-        (" Exact ", "exact"),
-        ("on", "exact"),
-        ("fp32", "fp32"),
-        ("0", None),
-        ("off", None),
-        ("", ValueError),
-        ("2", ValueError),
-    ],
-)
-def test_fused_grad_add_mode_parsing(value, mode):
-    """MCORE_MHC_SP_FUSED_GRAD_ADD: unset is exact; other values must name a mode."""
-    if mode is ValueError:
-        with pytest.raises(ValueError, match="MCORE_MHC_SP_FUSED_GRAD_ADD"):
-            hyper_connection._parse_single_pass_fused_grad_add(value)
-    else:
-        assert hyper_connection._parse_single_pass_fused_grad_add(value) == mode
+def test_grad_add_binds_per_model():
+    config = SinglePassMHCConfig(num_layers=1, hidden_size=64, num_attention_heads=2)
+    exact = HyperConnectionModule(config, 1)
+    fp32 = HyperConnectionModule(replace(config, mhc_single_pass_grad_add="fp32"), 1)
+    # 256 + 1 rounds back to 256 in BF16. FP32 retains it through the cancellation.
+    args = [torch.tensor([v], device="cuda", dtype=torch.bfloat16) for v in (-256, 1, 256)]
+    assert exact._single_pass_grad_add_3_op(*args).item() == 0
+    assert fp32._single_pass_grad_add_3_op(*args).item() == 1
+    assert not fp32._sp_fast
+    with pytest.raises(ValueError, match="mhc_single_pass_grad_add"):
+        HyperConnectionModule(replace(config, mhc_single_pass_grad_add="unknown"), 1)
 
 
 def test_cutile_proj_rms_is_opt_in_and_falls_back(monkeypatch):
-    """MCORE_MHC_SP_CUTILE_PROJ_RMS is off by default, so single-pass modules keep the Inductor
+    """mhc_single_pass_cutile_proj_rms is off by default, so single-pass modules keep the Inductor
     mapping. On, residuals the cuTile kernels do not tile (K = n * hidden < 8192 here) warn and
     keep the Inductor mapping, bit for bit."""
-    import os
-
     from megatron.core.fusions import fused_mhc_kernels
     from tests.unit_tests.determinism.kernels.harness import bytes_equal
 
-    if os.environ.get("MCORE_MHC_SP_CUTILE_PROJ_RMS") is None:
-        assert hyper_connection.SINGLE_PASS_CUTILE_PROJ_RMS is False
-    config = TransformerConfig(
+    config = SinglePassMHCConfig(
         num_layers=1,
         hidden_size=64,
         num_attention_heads=2,
         enable_mhc_connections=True,
         use_fused_mhc=True,
     )
-    monkeypatch.setattr(hyper_connection, "SINGLE_PASS_CUTILE_PROJ_RMS", False)
     assert not HyperConnectionModule(config, 1)._single_pass_cutile_proj_rms
     if not fused_mhc_kernels.is_cutile_available():
         pytest.skip("cuTile unavailable")
-    monkeypatch.setattr(hyper_connection, "SINGLE_PASS_CUTILE_PROJ_RMS", True)
+    config = replace(config, mhc_single_pass_cutile_proj_rms=True)
     torch.manual_seed(1302)
     module = HyperConnectionModule(config, 1).cuda()
     assert module._single_pass_cutile_proj_rms
     hidden = torch.randn(128, 1, 4 * 64, device="cuda", dtype=torch.bfloat16)
-    with pytest.warns(UserWarning, match="MCORE_MHC_SP_CUTILE_PROJ_RMS"):
+    with pytest.warns(UserWarning, match="mhc_single_pass_cutile_proj_rms"):
         routed = module.compute_mappings(hidden)
     monkeypatch.setattr(module, "_single_pass_cutile_proj_rms", False)
     for actual, expected in zip(routed, module.compute_mappings(hidden)):
