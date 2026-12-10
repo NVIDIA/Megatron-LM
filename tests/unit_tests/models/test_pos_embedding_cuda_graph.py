@@ -526,14 +526,15 @@ def test_mutated_inv_freq_falls_back_to_instance_cache(embedding_type):
 
 
 @pytest.mark.parametrize("embedding_type", [RotaryEmbedding, YarnRotaryEmbedding])
-@pytest.mark.parametrize("cache_hit", [False, True])
-def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_hit):
-    """Captured cos/sin constants survive clear_cache() and release with their graph."""
+@pytest.mark.parametrize("cache_state", ["cold", "warm_emb", "warm_cos_sin"])
+def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_state):
+    """Captured cos/sin (and reused eager emb) constants survive clear_cache() until teardown."""
     Utils.initialize_model_parallel(1, 1)
     try:
         embedding_type.clear_cache()
         module = embedding_type(32, 1.0)
-        if cache_hit:
+        emb_ref = None
+        if cache_state == "warm_cos_sin":
             warmup_cos, warmup_sin = module.get_cached_cos_sin(32, dtype=torch.bfloat16)
             expected = warmup_cos + warmup_sin
             del warmup_cos, warmup_sin
@@ -542,6 +543,8 @@ def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_hi
             expected = (expected_cos + expected_sin).clone()
             del expected_cos, expected_sin
             module.clear_cache()
+            if cache_state == "warm_emb":
+                emb_ref = weakref.ref(_embedding_tensor(module, 32))
 
         graph = torch.cuda.CUDAGraph()
         with capture_constants(graph), torch.cuda.graph(graph):
@@ -550,14 +553,18 @@ def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_hi
             output = cos + sin
         del cos, sin
 
-        if not cache_hit:
+        if cache_state == "cold":
             assert len(embedding_type._cache.entries) == 0
+        elif cache_state == "warm_emb":
+            assert [k.kind for k in embedding_type._cache.entries] == ["emb"]
 
         module.clear_cache()
         gc.collect()
         torch.cuda.empty_cache()
         assert cos_ref() is not None
         assert sin_ref() is not None
+        if emb_ref is not None:
+            assert emb_ref() is not None
         graph.replay()
         torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
@@ -567,6 +574,8 @@ def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_hi
         gc.collect()
         assert cos_ref() is None
         assert sin_ref() is None
+        if emb_ref is not None:
+            assert emb_ref() is None
     finally:
         embedding_type.clear_cache()
         Utils.destroy_model_parallel()
