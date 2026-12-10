@@ -22,6 +22,7 @@ https://github.com/radixark/miles/tree/dc62a0bd4b7af1c59ee2084852eb18b5585ec082/
 """
 
 import copy
+import math
 
 import torch
 from einops import rearrange
@@ -46,6 +47,7 @@ from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
 )
+from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -257,6 +259,8 @@ class KimiK3Attention(MegatronModule):
                 torch.empty(self.local_projection_size, dtype=torch.float32, device=device)
             )
         )
+        if config.perform_initialization:
+            self._init_kda_decay()
         self._keep_in_float32_parameter_names = ("A_log", "dt_bias")
         set_tensor_model_parallel_attributes(self.A_log, True, 0, 1)
         set_tensor_model_parallel_attributes(self.dt_bias, True, 0, 1)
@@ -271,6 +275,24 @@ class KimiK3Attention(MegatronModule):
         _mark_tp_replicated(self.o_norm, reduction="sum")
         self.o_proj = self._row_linear(self.projection_size, hidden_size)
         self.gate_lower_bound = config.kimi_kda_gate_lower_bound
+
+    @torch.no_grad()
+    def _init_kda_decay(self) -> None:
+        """Draw KDA's decay parameters for training from scratch, as Core's KDA layer does.
+
+        A_log is log U(1, 16), the range in Kimi K3's Hugging Face code, which leaves dt_bias
+        uninitialized. dt_bias puts softplus(dt_bias) log-uniform in [1e-3, 0.1]. Both are
+        sharded over TP, so each rank draws its shard from the model-parallel RNG tracker.
+        """
+        dt_min, dt_max, dt_init_floor = 0.001, 0.1, 1e-4
+        with get_cuda_rng_tracker().fork():
+            self.A_log.uniform_(1, 16).log_()
+            dt = torch.exp(
+                torch.rand_like(self.dt_bias) * (math.log(dt_max) - math.log(dt_min))
+                + math.log(dt_min)
+            ).clamp(min=dt_init_floor)
+            # Inverse of softplus.
+            self.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
 
     def _init_mla(self, config) -> None:
         hidden_size = config.hidden_size
