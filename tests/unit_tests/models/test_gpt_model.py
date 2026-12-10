@@ -74,7 +74,7 @@ class TestGPTModel:
         assert message == (
             "GPTModel IS DEPRECATED. GPTModel is only accepting critical bug fixes, no new "
             "features. Please reference the migration guide "
-            "`docs/user-guide/hybrid-model-migration.md` for details on how to use `HybridModel`"
+            "`docs/user-guide/hybrid-model-migration.mdx` for details on how to use `HybridModel`"
         )
 
         assert isinstance(self.gpt_model, GPTModel)

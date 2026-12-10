@@ -164,7 +164,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             logging.WARNING,
             "GPTModel IS DEPRECATED. GPTModel is only accepting critical bug fixes, no new "
             "features. Please reference the migration guide "
-            "`docs/user-guide/hybrid-model-migration.md` for details on how to use `HybridModel`",
+            "`docs/user-guide/hybrid-model-migration.mdx` for details on how to use `HybridModel`",
         )
         if config.moe_num_hash_layers > 0:
             raise ValueError(

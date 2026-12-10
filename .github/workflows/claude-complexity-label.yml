@@ -73,7 +73,7 @@ jobs:
             STEPS:
             1. Get the PR diff by running: gh pr diff $PR_NUMBER --repo $REPO
             2. Analyze every changed line (added or removed) in the diff and classify each as one of:
-               - "docs-only": changes to docstrings, comments (lines starting with # or //), documentation files (.md, .rst, .txt), or similar non-functional text
+               - "docs-only": changes to docstrings, comments (lines starting with # or //), documentation files (.md, .mdx, .rst, .txt), or similar non-functional text
                - "test": changes in test files (files with "test" in the name/path, or inside a tests/ directory)
                - "real code": all other changes (functional source code)
             3. Compute "real code line changes" using this formula:

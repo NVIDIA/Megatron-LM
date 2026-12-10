@@ -105,7 +105,7 @@ def _hybrid_pattern(num_layers, mtp_num_layers):
     """Attention-only main pattern plus one single-attention block per MTP depth.
 
     `*` denotes a whole GPT-equivalent block here rather than the canonical `*-` attention/
-    MLP split from `docs/user-guide/hybrid-model-migration.md`, because
+    MLP split from `docs/user-guide/hybrid-model-migration.mdx`, because
     `_build_hybrid_stack_spec` supplies `get_gpt_layer_local_spec` as the attention layer and
     that spec already carries its own MLP/MoE sublayer. So `num_layers` symbols reproduce the
     GPT arm's `num_layers` blocks one-for-one.

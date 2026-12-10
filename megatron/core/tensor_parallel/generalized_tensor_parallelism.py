@@ -19,7 +19,7 @@ Materialization uses a per-weight prefetch chain + ticket-based buffer cache
 co-designed for CUDA graph capture/replay. Quantized AG (FP8 / MXFP8 / NVFP4)
 composes with the sharding for compounding bandwidth reduction.
 
-See ``docs/api-guide/core/generalized_tensor_parallel.md`` for design and usage.
+See ``docs/api-guide/core/generalized_tensor_parallel.mdx`` for design and usage.
 """
 
 from __future__ import annotations

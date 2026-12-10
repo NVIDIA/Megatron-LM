@@ -287,7 +287,7 @@ class InferenceSetupConfig:
     engine and two TP=1 decode engines. Shard sizes (``tp * pp * dp``) must sum to
     the world size. Native disaggregation requires every shard to declare a role,
     both prefill and decode roles to be present, and prefix caching to be enabled.
-    See "Disaggregated Prefill and Decode" in ``docs/mcore-inference-user-guide.md``
+    See "Disaggregated Prefill and Decode" in ``docs/mcore-inference-user-guide.mdx``
     for a frontend launch example."""
 
     disagg_kv_transport_backend: Literal["nixl", "nccl"] = "nixl"

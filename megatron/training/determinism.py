@@ -272,7 +272,7 @@ def apply_determinism_to_args(args) -> None:
             "collective. With NCCL >= 2.24 the candidates include NVLS, where available, and "
             "Tree, which is not an accepted NCCL_ALGO token. Bit-exact reproducibility "
             'then rests on what NCCL selects; see "Letting NCCL choose the algorithm" in '
-            "docs/user-guide/deterministic-training.md."
+            "docs/user-guide/deterministic-training.mdx."
         )
 
     # Torch global state last — all assertions have already passed.

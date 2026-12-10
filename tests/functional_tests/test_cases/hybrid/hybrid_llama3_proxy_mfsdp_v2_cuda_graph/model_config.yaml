@@ -4,7 +4,7 @@
 # Covers #6152. MoE is intentionally excluded: expert dispatch sizes buffers
 # from data-dependent token counts via a host sync, which is illegal during
 # graph capture. That is a documented MoE limitation independent of FSDP
-# (see megatron/core/transformer/moe/README.md).
+# (see megatron/core/transformer/moe/README.mdx).
 ENV_VARS:
   # run_ci_test.sh always exports this (yq prints "null" for a missing key,
   # which fails determinism.py's validator), so it must be set explicitly.

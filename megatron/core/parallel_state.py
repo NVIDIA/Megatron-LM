@@ -27,7 +27,7 @@
     ``initialize_model_parallel`` / ``destroy_model_parallel`` / ``is_initialized`` are not
     deprecated by this migration.
 
-    See ``docs/developer/parallel-state-deprecation.md``.
+    See ``docs/developer/parallel-state-deprecation.mdx``.
 """
 
 import enum
@@ -1651,7 +1651,7 @@ def initialize_model_parallel(
     # Expert+tensor+pipeline group merged across EGTP peers — expert analog of the dense
     # _MODEL_PARALLEL_GROUP merge (above). The 'tp-ep-gtp_remat-pp' token spans the egtp axis; with
     # expert_gtp_remat_size=1 it reduces to the plain tp-ep-pp groups. Merging gives EGTP peers
-    # distinct ranks; see docs/api-guide/core/generalized_tensor_parallel.md §3.3
+    # distinct ranks; see docs/api-guide/core/generalized_tensor_parallel.mdx §3.3
     # (Optimizer state) for the DCP-collision rationale.
     global _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP_WITH_EGTP
     for ranks in expert_decoder_rank_generator.get_ranks('tp-ep-gtp_remat-pp'):
@@ -1973,7 +1973,7 @@ def get_model_parallel_group(check_initialized=True):
     """Get the model-parallel group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.mp group.
-    See docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    See docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     if check_initialized:
@@ -1985,7 +1985,7 @@ def get_tensor_model_parallel_group(check_initialized=True):
     """Get the tensor-model-parallel group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.tp group.
-    See docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    See docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     if check_initialized:
@@ -1999,7 +1999,7 @@ def get_gtp_weight_remat_group(check_initialized=True):
     """Get the parameter-sharding group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.gtp_remat
-    group. See docs/developer/parallel-state-deprecation.md for migration details and
+    group. See docs/developer/parallel-state-deprecation.mdx for migration details and
     optional-group handling.
     """
     if check_initialized:
@@ -2013,7 +2013,7 @@ def get_gtp_weight_remat_world_size():
     """Return world size for the parameter-sharding group.
 
     Deprecated: reads the global parallel state. Use pg_collection.gtp_remat.size() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2027,7 +2027,7 @@ def get_gtp_weight_remat_rank():
     """Return caller's rank in the parameter-sharding group.
 
     Deprecated: reads the global parallel state. Use pg_collection.gtp_remat.rank() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2042,7 +2042,7 @@ def get_gtp_weight_remat_global_ranks(check_initialized=True):
 
     Deprecated: reads the global parallel state. Use
     torch.distributed.get_process_group_ranks(pg_collection.gtp_remat) on the caller-provided
-    group. See docs/developer/parallel-state-deprecation.md for migration details and
+    group. See docs/developer/parallel-state-deprecation.mdx for migration details and
     optional-group handling.
     """
     if check_initialized:
@@ -2056,7 +2056,7 @@ def get_pipeline_model_parallel_group(check_initialized=True):
     """Get the pipeline-model-parallel group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.pp group.
-    See docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    See docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     if check_initialized:
@@ -2073,7 +2073,7 @@ def get_data_parallel_group(
 
     Deprecated: reads the global parallel state. Use the caller-provided data group matching the
     context, GTP-remat, and partial-group flags. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
 
     GTP_remat is an independent axis layered on DP.
@@ -2131,7 +2131,7 @@ def get_data_parallel_group_gloo(
     Deprecated: reads the global parallel state. Pass an explicit Gloo data-parallel group from
     the caller, such as pg_collection.intra_dp_cp_gloo for the partial data-parallel group; the
     other Gloo groups have no ProcessGroupCollection field. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
 
     Args:
@@ -2164,7 +2164,7 @@ def get_context_parallel_group(check_initialized=True):
     """Get the context-parallel group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.cp group.
-    See docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    See docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     if check_initialized:
@@ -2177,7 +2177,7 @@ def get_context_parallel_global_ranks(check_initialized=True):
 
     Deprecated: reads the global parallel state. Use
     torch.distributed.get_process_group_ranks(pg_collection.cp) on the caller-provided group.
-    See docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    See docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     if check_initialized:
@@ -2191,7 +2191,7 @@ def get_hierarchical_context_parallel_groups(check_initialized=True):
     """Get the inner ring of context parallel group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.hcp list.
-    See docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    See docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     if check_initialized:
@@ -2203,7 +2203,7 @@ def get_dynamic_data_context_parallel_group_map() -> Dict[int, torch.distributed
     """Snapshot local runtime CP groups keyed by CP size.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.dynamic_cp
-    map. See docs/developer/parallel-state-deprecation.md for migration details and
+    map. See docs/developer/parallel-state-deprecation.mdx for migration details and
     optional-group handling.
 
     The map includes the full DPxCP domain and, when initialized, the singleton
@@ -2218,7 +2218,7 @@ def get_dynamic_tensor_data_context_parallel_group_map() -> (
     """Snapshot TP x runtime-CP groups, keyed by the runtime CP size.
 
     Deprecated: reads the global parallel state. Use the caller-provided
-    pg_collection.dynamic_tp_cp map. See docs/developer/parallel-state-deprecation.md for
+    pg_collection.dynamic_tp_cp map. See docs/developer/parallel-state-deprecation.mdx for
     migration details and optional-group handling.
 
     With TP1 these are the runtime CP groups themselves. The returned maps keep
@@ -2237,7 +2237,7 @@ def get_dynamic_data_context_parallel_groups(
     """Get the dynamic CP group of ``group_size`` containing the caller rank.
 
     Deprecated: reads the global parallel state. Use pg_collection.dynamic_cp[group_size] from
-    the caller-provided collection. See docs/developer/parallel-state-deprecation.md for
+    the caller-provided collection. See docs/developer/parallel-state-deprecation.mdx for
     migration details and optional-group handling.
     """
     # Runtime DCP subdivides the replicate DPxCP domain, not the independent
@@ -2257,7 +2257,7 @@ def get_dynamic_tensor_data_context_parallel_group(
     """Get the TP x runtime-DPxCP group containing the caller rank.
 
     Deprecated: reads the global parallel state. Use pg_collection.dynamic_tp_cp[group_size] from
-    the caller-provided collection. See docs/developer/parallel-state-deprecation.md for
+    the caller-provided collection. See docs/developer/parallel-state-deprecation.mdx for
     migration details and optional-group handling.
 
     ``group_size`` is the runtime CP size; the returned process group has
@@ -2277,7 +2277,7 @@ def get_embedding_group(check_initialized=True):
     """Get the embedding group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.embd
-    group. See docs/developer/parallel-state-deprecation.md for migration details and
+    group. See docs/developer/parallel-state-deprecation.mdx for migration details and
     optional-group handling.
     """
     if check_initialized:
@@ -2289,7 +2289,7 @@ def get_position_embedding_group(check_initialized=True):
     """Get the position embedding group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.pos_embd
-    group. See docs/developer/parallel-state-deprecation.md for migration details and
+    group. See docs/developer/parallel-state-deprecation.mdx for migration details and
     optional-group handling.
     """
     if check_initialized:
@@ -2302,7 +2302,7 @@ def get_amax_reduction_group(with_context_parallel=False, tp_only_amax_red=False
 
     Deprecated: reads the global parallel state. Pass the caller-provided reduction group
     matching both flags; tp, tp_cp, and tp_dp_cp cover three of the four variants. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     if with_context_parallel:
@@ -2334,7 +2334,7 @@ def get_tensor_and_data_parallel_group(check_initialized=True, with_context_para
 
     Deprecated: reads the global parallel state. Use pg_collection.tp_dp_cp when
     with_context_parallel=True; otherwise pass the tensor/data group explicitly. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
 
     The group spans gtp_remat (like dp), so it serves both FP8 amax reduction and the MoE router's
@@ -2358,7 +2358,7 @@ def get_tensor_and_context_parallel_group(check_initialized=True):
     """Get the tensor- and context-parallel group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.tp_cp
-    group. See docs/developer/parallel-state-deprecation.md for migration details and
+    group. See docs/developer/parallel-state-deprecation.mdx for migration details and
     optional-group handling.
     """
     if check_initialized:
@@ -2390,7 +2390,7 @@ def get_tensor_model_parallel_world_size():
     """Return world size for the tensor-model-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.tp.size() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     global _MPU_TENSOR_MODEL_PARALLEL_WORLD_SIZE
@@ -2403,7 +2403,7 @@ def get_pipeline_model_parallel_world_size():
     """Return world size for the pipeline-model-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.pp.size() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     global _MPU_PIPELINE_MODEL_PARALLEL_WORLD_SIZE
@@ -2428,7 +2428,7 @@ def get_tensor_model_parallel_rank():
     """Return caller's rank for the tensor-model-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.tp.rank() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     global _MPU_TENSOR_MODEL_PARALLEL_RANK
@@ -2441,7 +2441,7 @@ def get_pipeline_model_parallel_rank():
     """Return caller's rank for the pipeline-model-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.pp.rank() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     global _MPU_PIPELINE_MODEL_PARALLEL_RANK
@@ -2524,7 +2524,7 @@ def get_tensor_model_parallel_src_rank():
 
     Deprecated: reads the global parallel state. Use
     torch.distributed.get_global_rank(pg_collection.tp, 0). See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     assert (
@@ -2539,7 +2539,7 @@ def get_model_parallel_src_rank():
 
     Deprecated: reads the global parallel state. Use
     torch.distributed.get_global_rank(pg_collection.mp, 0). See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     assert _MODEL_PARALLEL_GLOBAL_RANKS is not None, "Model parallel group is not initialized"
@@ -2552,7 +2552,7 @@ def get_data_parallel_src_rank(with_context_parallel=False):
 
     Deprecated: reads the global parallel state. Use torch.distributed.get_global_rank(pg, 0)
     with pg_collection.dp or dp_cp according to with_context_parallel. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     if with_context_parallel:
@@ -2570,7 +2570,7 @@ def get_pipeline_model_parallel_first_rank():
 
     Deprecated: reads the global parallel state. Derive the global pipeline peer rank from the
     caller-provided pp group; preserve pipeline ordering. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     assert _PIPELINE_GLOBAL_RANKS is not None, "Pipeline parallel group is not initialized"
@@ -2582,7 +2582,7 @@ def get_pipeline_model_parallel_last_rank():
 
     Deprecated: reads the global parallel state. Derive the global pipeline peer rank from the
     caller-provided pp group; preserve pipeline ordering. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     assert _PIPELINE_GLOBAL_RANKS is not None, "Pipeline parallel group is not initialized"
@@ -2595,7 +2595,7 @@ def get_pipeline_model_parallel_next_rank():
 
     Deprecated: reads the global parallel state. Derive the global pipeline peer rank from the
     caller-provided pp group; preserve pipeline ordering. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     assert _PIPELINE_GLOBAL_RANKS is not None, "Pipeline parallel group is not initialized"
@@ -2609,7 +2609,7 @@ def get_pipeline_model_parallel_prev_rank():
 
     Deprecated: reads the global parallel state. Derive the global pipeline peer rank from the
     caller-provided pp group; preserve pipeline ordering. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     assert _PIPELINE_GLOBAL_RANKS is not None, "Pipeline parallel group is not initialized"
@@ -2624,7 +2624,7 @@ def get_data_parallel_world_size(
     """Return the data-parallel world size.
 
     Deprecated: reads the global parallel state. Use pg.size() on the caller-provided group
-    matching all accessor flags. See docs/developer/parallel-state-deprecation.md for migration
+    matching all accessor flags. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
 
     DEFAULT (with_gtp_remat=True): full degree (replicate_DP x gtp_remat).
@@ -2655,7 +2655,7 @@ def get_data_parallel_rank(
     """Return the caller's data-parallel rank.
 
     Deprecated: reads the global parallel state. Use pg.rank() on the caller-provided group
-    matching all accessor flags. See docs/developer/parallel-state-deprecation.md for migration
+    matching all accessor flags. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
 
     DEFAULT (with_gtp_remat=True): rank in the full group (replicate_DP x gtp_remat).
@@ -2678,7 +2678,7 @@ def get_context_parallel_world_size():
     """Return world size for the context parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.cp.size() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2691,7 +2691,7 @@ def get_context_parallel_rank():
     """Return caller's rank in the context-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.cp.rank() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2704,7 +2704,7 @@ def get_tensor_and_context_parallel_world_size():
     """Return world size for the tensor and context-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.tp_cp.size() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2717,7 +2717,7 @@ def get_tensor_and_context_parallel_rank():
     """Return caller's rank in the joint tensor-model-parallel and context-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.tp_cp.rank() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2731,7 +2731,7 @@ def get_expert_gtp_weight_remat_group(check_initialized=True):
     """Get the expert-parameter-sharding group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided
-    pg_collection.expt_gtp_remat group. See docs/developer/parallel-state-deprecation.md for
+    pg_collection.expt_gtp_remat group. See docs/developer/parallel-state-deprecation.mdx for
     migration details and optional-group handling.
     """
     if check_initialized:
@@ -2745,7 +2745,7 @@ def get_expert_gtp_weight_remat_world_size():
     """Return world size for the expert-parameter-sharding group.
 
     Deprecated: reads the global parallel state. Use pg_collection.expt_gtp_remat.size() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2759,7 +2759,7 @@ def get_expert_gtp_weight_remat_rank():
     """Return caller's rank in the expert-parameter-sharding group.
 
     Deprecated: reads the global parallel state. Use pg_collection.expt_gtp_remat.rank() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2774,7 +2774,7 @@ def get_expert_gtp_weight_remat_global_ranks(check_initialized=True):
 
     Deprecated: reads the global parallel state. Use
     torch.distributed.get_process_group_ranks(pg_collection.expt_gtp_remat) on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if check_initialized:
@@ -2788,7 +2788,7 @@ def get_expert_model_parallel_group(check_initialized=True):
     """Get the expert-model-parallel group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.ep group.
-    See docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    See docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     if check_initialized:
@@ -2804,7 +2804,7 @@ def get_expert_model_parallel_src_rank():
 
     Deprecated: reads the global parallel state. Use
     torch.distributed.get_global_rank(pg_collection.ep, 0). See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     assert (
@@ -2817,7 +2817,7 @@ def get_expert_model_parallel_world_size():
     """Return world size for the expert-model-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.ep.size() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if _MPU_EXPERT_MODEL_PARALLEL_WORLD_SIZE is not None:
@@ -2838,7 +2838,7 @@ def get_expert_model_parallel_rank():
     """Return caller's rank in the expert-model-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.ep.rank() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if _MPU_EXPERT_MODEL_PARALLEL_RANK is not None:
@@ -2859,7 +2859,7 @@ def get_expert_tensor_parallel_group(check_initialized=True):
     """Get the expert-tensor-parallel group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.expt_tp
-    group. See docs/developer/parallel-state-deprecation.md for migration details and
+    group. See docs/developer/parallel-state-deprecation.mdx for migration details and
     optional-group handling.
     """
     if check_initialized:
@@ -2873,7 +2873,7 @@ def get_expert_tensor_parallel_world_size():
     """Return world size for the expert tensor parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.expt_tp.size() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     global _MPU_EXPERT_TENSOR_PARALLEL_WORLD_SIZE
@@ -2896,7 +2896,7 @@ def get_expert_tensor_parallel_rank():
     """Return my rank for the expert tensor parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.expt_tp.rank() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     global _MPU_EXPERT_TENSOR_PARALLEL_RANK
@@ -2919,7 +2919,7 @@ def get_expert_tensor_and_model_parallel_group(check_initialized=True):
     """Get the expert-tensor and expert-model group the caller rank belongs to.
 
     Deprecated: reads the global parallel state. Use the caller-provided pg_collection.tp_ep
-    group. See docs/developer/parallel-state-deprecation.md for migration details and
+    group. See docs/developer/parallel-state-deprecation.mdx for migration details and
     optional-group handling.
     """
     if check_initialized:
@@ -2933,7 +2933,7 @@ def get_expert_tensor_and_model_parallel_world_size():
     """Return world size for the expert model parallel group times expert tensor parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.tp_ep.size() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2947,7 +2947,7 @@ def get_expert_tensor_and_model_parallel_rank():
     """Return caller's rank in the joint tensor- and expert-model-parallel group.
 
     Deprecated: reads the global parallel state. Use pg_collection.tp_ep.rank() on the
-    caller-provided group. See docs/developer/parallel-state-deprecation.md for migration
+    caller-provided group. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -2961,7 +2961,7 @@ def get_expert_tensor_model_pipeline_parallel_group(check_initialized=True, with
 
     Deprecated: reads the global parallel state. Use pg_collection.tp_ep_pp, or
     pg_collection.tp_ep_pp_with_egtp_remat when with_egtp_remat=True. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
 
     Args:
@@ -2992,7 +2992,7 @@ def get_expert_data_parallel_group(
 
     Deprecated: reads the global parallel state. Use pg_collection.expt_dp_gtp_remat by default,
     expt_dp for with_gtp_remat=False, or the matching partial group. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
 
     DEFAULT (with_gtp_remat=True): full group for data distribution (EGTP_remat peers
@@ -3028,7 +3028,7 @@ def get_expert_data_parallel_group_gloo(partial_expert_data_parallel=False, chec
     Deprecated: reads the global parallel state. Pass an explicit Gloo expert-data-parallel
     group from the caller, such as pg_collection.intra_expt_dp_gloo for the partial expert
     data-parallel group; the other expert Gloo group has no ProcessGroupCollection field. See
-    docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
 
     Args:
@@ -3053,7 +3053,7 @@ def get_expert_data_parallel_rank(with_gtp_remat=True, partial_expert_data_paral
     """Return the caller's expert-data-parallel rank (default: EGTP_remat-inclusive).
 
     Deprecated: reads the global parallel state. Use pg.rank() on the caller-provided group
-    matching all accessor flags. See docs/developer/parallel-state-deprecation.md for migration
+    matching all accessor flags. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -3068,7 +3068,7 @@ def get_expert_data_parallel_world_size(with_gtp_remat=True, partial_expert_data
     """Return the expert-data-parallel world size (default: EGTP_remat-inclusive).
 
     Deprecated: reads the global parallel state. Use pg.size() on the caller-provided group
-    matching all accessor flags. See docs/developer/parallel-state-deprecation.md for migration
+    matching all accessor flags. See docs/developer/parallel-state-deprecation.mdx for migration
     details and optional-group handling.
     """
     if torch.distributed.is_available() and torch.distributed.is_initialized():
@@ -3083,7 +3083,7 @@ def get_intra_distributed_optimizer_instance_group(check_initialized=True):
     """Get the group of all GPUs in a distributed optimizer instance.
 
     Deprecated: reads the global parallel state. Use the caller-provided
-    pg_collection.intra_dist_opt group. See docs/developer/parallel-state-deprecation.md for
+    pg_collection.intra_dist_opt group. See docs/developer/parallel-state-deprecation.mdx for
     migration details and optional-group handling.
     """
     if check_initialized:
@@ -3099,7 +3099,7 @@ def get_inter_distributed_optimizer_instance_group(check_initialized=True, exper
 
     Deprecated: reads the global parallel state. Use the caller-provided
     pg_collection.inter_dist_opt (dense) or pg_collection.inter_expt_dist_opt (expert) group.
-    See docs/developer/parallel-state-deprecation.md for migration details and optional-group
+    See docs/developer/parallel-state-deprecation.mdx for migration details and optional-group
     handling.
     """
     group = (

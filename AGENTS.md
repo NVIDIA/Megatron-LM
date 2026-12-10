@@ -37,7 +37,7 @@ skill keyword — infer it from the artifact you read.
   copied to `pull-request/<PR number>` automatically.
 - Both commands copy the head to `pull-request/<PR number>` first when needed. Don't
   post `/ok to test`; it only copies the head and starts no costly CI. See
-  [docs/developer/submit.md](./docs/developer/submit.md).
+  [docs/developer/submit.mdx](./docs/developer/submit.mdx).
 - Authors in `NVIDIA/mcore-engineers` should sign using their NVIDIA emails so they
   are automatically added to the right user groups on the internal Slack
   workspace.
@@ -45,7 +45,7 @@ skill keyword — infer it from the artifact you read.
   `pull-request/<this PR number>`. Retarget every such dependent PR to `main`
   before merging; otherwise GitHub may close it and discard review discussion
   or approvals.
-- Read [docs/developer/contribute.md](./docs/developer/contribute.md) for the full contribution policy, including code style, commit message conventions, and issue guidelines.
+- Read [docs/developer/contribute.mdx](./docs/developer/contribute.mdx) for the full contribution policy, including code style, commit message conventions, and issue guidelines.
 
 ### Code Provenance
 

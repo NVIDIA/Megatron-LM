@@ -47,7 +47,7 @@ if [ -n "${MLM_PROMPTS}" ]; then
 fi
 
 if [ -z ${MLM_MODEL_CKPT} ]; then
-    printf "${MLM_ERROR} Variable ${PURPLE}MLM_MODEL_CKPT${WHITE} is not set! Import the Hugging Face checkpoint with Megatron-Bridge first (see README.md).\n"
+    printf "${MLM_ERROR} Variable ${PURPLE}MLM_MODEL_CKPT${WHITE} is not set! Import the Hugging Face checkpoint with Megatron-Bridge first (see README.mdx).\n"
     exit 1
 fi
 

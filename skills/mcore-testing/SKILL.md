@@ -242,7 +242,7 @@ For ad-hoc runs, prefer the direct `torch.distributed.run` invocations above.
    `tests/unit_tests/determinism/kernels/manifest.py`. The `linting` CI job
    (`tools/check_kernel_determinism_coverage.py`) fails kernel PRs without
    this; the `determinism-exempt` label overrides it for non-numeric edits.
-   See `docs/developer/determinism/testing.md`.
+   See `docs/developer/determinism/testing.mdx`.
 
 ---
 
@@ -279,7 +279,7 @@ decimals until they are regenerated from a CI run.
 
 ---
 
-Golden comparisons report absolute and relative errors; see [diagnostics](../../docs/developer/determinism/testing.md).
+Golden comparisons report absolute and relative errors; see [diagnostics](../../docs/developer/determinism/testing.mdx).
 
 ## Common Pitfalls
 

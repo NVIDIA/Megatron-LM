@@ -73,7 +73,7 @@ fi
 # Attach an EAGLE3 draft module to the Megatron-Core checkpoint if not done yet
 if [[ ! -d ${MLM_MODEL_SAVE} ]]; then
     if [ -z ${MLM_MODEL_CKPT} ]; then
-        printf "${MLM_ERROR} Variable ${PURPLE}MLM_MODEL_CKPT${WHITE} is not set! Import the Hugging Face checkpoint with Megatron-Bridge first (see README.md).\n"
+        printf "${MLM_ERROR} Variable ${PURPLE}MLM_MODEL_CKPT${WHITE} is not set! Import the Hugging Face checkpoint with Megatron-Bridge first (see README.mdx).\n"
         exit 1
     fi
     ${LAUNCH_SCRIPT} ${SCRIPT_DIR}/convert_speculative.py \

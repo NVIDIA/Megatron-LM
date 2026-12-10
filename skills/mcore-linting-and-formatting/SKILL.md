@@ -52,4 +52,4 @@ This installs `ruff`, `black`, `isort`, `pylint` — the same tools used by
 
 ## Code Style Rules
 
-Follow [style-guide.md](../../style-guide.md).
+Follow [style-guide.mdx](../../style-guide.mdx).

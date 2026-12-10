@@ -11,7 +11,7 @@ metadata:
 ## Answer-First Migration Guidance
 
 - The canonical source is
-  [`docs/user-guide/hybrid-model-migration.md`](../../docs/user-guide/hybrid-model-migration.md).
+  [`docs/user-guide/hybrid-model-migration.mdx`](../../docs/user-guide/hybrid-model-migration.mdx).
 - Read the canonical document completely before answering, planning, reviewing,
   editing, converting, or training.
 - Keep migration behavior, commands, mappings, prerequisites, limitations, and

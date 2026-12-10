@@ -188,7 +188,7 @@ def check(
             violations.append(
                 f"{path}: {reason} but is not registered in {manifest_display}. "
                 "Add a KernelEntry naming its bit-exact determinism test (see "
-                "docs/developer/determinism/testing.md)."
+                "docs/developer/determinism/testing.mdx)."
             )
             continue
         for entry in entries:
