@@ -2183,15 +2183,70 @@ def test_dsa_handoff_rejects_mismatched_index_key_cache(handoff_loop):
     engine._dsa_transfer_agent = _TransferAgent()
     engine._dsa_local_meta = _dsa_meta("decode-dsa", "nvfp4")
     meta = {"request_id": 12, "resume_tokens": [99], "dsa": _dsa_meta("prefill-dsa", "bf16")}
+    with pytest.raises(ValueError, match="index_key_dtype: peer=bf16 local=nvfp4"):
+        engine.add_request_with_kv_handoff(
+            12, [6] * 8, SamplingParams(num_tokens_to_generate=2), meta, [100, 101]
+        )
+    assert not engine._pending_kv_imports and not engine._pending_handoff_hash_owners
+    assert not engine._kv_transfer_agent.calls and not engine._dsa_transfer_agent.calls
+
+
+@pytest.mark.parametrize("layout", ["flat", "tp", "pp"])
+@pytest.mark.parametrize(
+    "decode_has_dsa",
+    [False, True],
+    ids=["dsa-prefill-to-plain-decode", "plain-prefill-to-dsa-decode"],
+)
+def test_dsa_mismatch_is_rejected_before_transfer_ready(handoff_loop, layout, decode_has_dsa):
+    """A decode whose DSA transfer setup does not match the handoff must reject it before it
+    reserves anything or sends KV_TRANSFER_READY. Otherwise the prefill fails its push after
+    the decode posted its receives, and the decode blocks in the NCCL rendezvous."""
+    engine = _HandoffHarness(handoff_loop)
+    engine._kv_transfer_agent.is_push = True
+    engine._notify_kv_transfer_ready = mock.Mock()
+    if decode_has_dsa:
+        engine._dsa_transfer_agent = _TransferAgent()
+        engine._dsa_local_meta = _dsa_meta("decode-dsa")
+
+    def rank(r, dsa):
+        return {"agent": f"kv-{r}", **({"dsa": _dsa_meta(f"dsa-{r}")} if dsa else {})}
+
+    def handoff_meta(dsa):
+        meta = {
+            "flat": rank(0, dsa),
+            "tp": {"tp_metas": [rank(0, dsa), rank(1, dsa)]},
+            "pp": {
+                "pp_metas": [
+                    {"tp_metas": [rank(0, dsa)], "block_ids": [100, 101]},
+                    {"tp_metas": [rank(1, dsa)], "block_ids": [200, 201]},
+                ]
+            },
+        }[layout]
+        return {**meta, "resume_tokens": [99]}
+
+    error = (
+        "DSA decode received a handoff without DSA index-key metadata"
+        if decode_has_dsa
+        else "Non-DSA decode received DSA index-key metadata from a DSA prefill"
+    )
+    params = SamplingParams(num_tokens_to_generate=2)
+    with pytest.raises(RuntimeError, match=error):
+        engine.add_request_with_kv_handoff(
+            12, [6] * 8, params, handoff_meta(not decode_has_dsa), [100, 101]
+        )
+    engine._notify_kv_transfer_ready.assert_not_called()
+    assert not engine._kv_transfer_agent.calls
+    assert not engine._pending_kv_imports and not engine._deferred_kv_handoffs
+    assert not engine._pending_handoff_hash_owners
+    assert engine.context.kv_block_allocator.next_block == 10
+
+    # Nothing was reserved, so a matching handoff is admitted as usual.
     engine.add_request_with_kv_handoff(
-        12, [6] * 8, SamplingParams(num_tokens_to_generate=2), meta, [100, 101]
+        13, [6] * 8, params, handoff_meta(decode_has_dsa), [100, 101]
     )
     _drain_loop(handoff_loop)
-
-    pending = engine._pending_kv_imports[0]
-    assert isinstance(pending.local_error, ValueError)
-    assert "index_key_dtype: peer=bf16 local=nvfp4" in str(pending.local_error)
-    assert not engine._kv_transfer_agent.calls and not engine._dsa_transfer_agent.calls
+    assert engine._pending_kv_imports[0].local_error is None
+    engine._notify_kv_transfer_ready.assert_called_once_with(13, 0)
 
 
 def test_decode_role_rejects_prompt_scheduling(handoff_loop):

@@ -43,6 +43,7 @@ from megatron.core.inference.disaggregation.utils import (
     dsa_index_key_transfer_view,
     dsa_transfer_meta,
     transfer_block_count,
+    transfer_peer_records,
 )
 from megatron.core.inference.inference_request import (
     DynamicInferenceEvent,
@@ -936,6 +937,22 @@ class InferenceStateHandoffMixin:
             raise RuntimeError("Transformer decode received SSM metadata from a hybrid prefill")
         if self._kv_transfer_agent is None:
             raise RuntimeError("KV handoff received without a transfer backend")
+        # DSA index keys move in the same transfer as the KV blocks. Reject a mismatch here,
+        # before KV_TRANSFER_READY: the prefill would fail its push after this decode posted
+        # its receives, leaving the decode engine blocked in the NCCL rendezvous.
+        peer_has_dsa = ["dsa" in peer for peer, _ in transfer_peer_records(kv_meta, src_block_ids)]
+        if self._dsa_transfer_agent is None:
+            if any(peer_has_dsa):
+                raise RuntimeError(
+                    "Non-DSA decode received DSA index-key metadata from a DSA prefill"
+                )
+        else:
+            if not all(peer_has_dsa):
+                raise RuntimeError(
+                    "DSA decode received a handoff without DSA index-key metadata; "
+                    "prefill and decode must use the same DSA model"
+                )
+            dsa_transfer_meta(kv_meta, self._dsa_local_meta)  # Index-key cache geometry.
 
         block_hash_salt = _unpack_block_hash_salt(kv_meta.get("block_hash_salt"))
         if block_hash_salt is not None:

@@ -2,12 +2,17 @@
 
 """DSA index-key transfer for disaggregated prefill -> decode handoffs."""
 
+import asyncio
+import faulthandler
 import os
 
 import pytest
 import torch
 import torch.distributed as dist
 
+from megatron.core.inference.disaggregation.inference_state_handoff import (
+    InferenceStateHandoffMixin,
+)
 from megatron.core.inference.disaggregation.transfer_backends.nccl import NcclTransferBackend
 from megatron.core.inference.disaggregation.utils import (
     drop_transfer_prefix_blocks,
@@ -15,6 +20,8 @@ from megatron.core.inference.disaggregation.utils import (
     dsa_transfer_meta,
     transfer_peer_records,
 )
+from megatron.core.inference.sampling_params import SamplingParams
+from tests.unit_tests.inference.test_disagg_handoff_lifecycle import _HandoffHarness
 
 LAYERS, HEADS, TOKENS, HEAD_DIM, POOL = 4, 2, 128, 2, 9
 # NVFP4 caches hold 64-key pages of packed keys and scales (here a stand-in page size).
@@ -252,3 +259,130 @@ def test_nccl_index_keys_follow_kv_blocks(
     status = torch.tensor(int(ok))
     dist.all_reduce(status, op=dist.ReduceOp.MIN, group=control_group)
     assert status.item() == 1
+
+
+# A regression blocks the decode in the NCCL rendezvous; dump stacks and exit instead of hanging CI.
+_HANG_TIMEOUT_S = 300
+
+
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available()
+        and torch.cuda.device_count() >= 2
+        and int(os.environ.get("WORLD_SIZE", "1")) >= 2
+    ),
+    reason="requires torchrun with at least two CUDA ranks",
+)
+@pytest.mark.parametrize(
+    "decode_has_dsa",
+    [False, True],
+    ids=["dsa-prefill-to-plain-decode", "plain-prefill-to-dsa-decode"],
+)
+def test_nccl_dsa_mismatch_is_rejected_before_receives(distributed_world, decode_has_dsa):
+    """Rank 0 prefills and rank 1 decodes, through the engines' handoff paths and the NCCL
+    backend. The decode must reject a handoff whose DSA setup differs from its own before
+    KV_TRANSFER_READY: receives the prefill never matches block its engine loop in the
+    first-use rendezvous. A matching handoff on the same pair then transfers."""
+    rank, device, control_group = distributed_world
+    dtype, prefill, decode = "bf16", 0, 1
+    failures, request_id = [], None
+    faulthandler.dump_traceback_later(_HANG_TIMEOUT_S, exit=True)
+    loop = asyncio.new_event_loop()
+    try:
+        kv, keys = _canonical(device)
+        role, engine, local = None, None, None
+        if rank in (prefill, decode):
+            role = _make_rank(rank, [rank], (1, 1), device, dtype, kv, keys, rank == prefill)
+            local = (role["kv"].export_meta(), role["dsa"].export_meta())
+        all_meta = [None] * dist.get_world_size()
+        dist.all_gather_object(all_meta, local, group=control_group)
+
+        def rank_meta(peer, dsa):
+            kv_meta, dsa_meta = all_meta[peer]
+            return _rank_meta(kv_meta, dsa_meta, dtype) if dsa else dict(kv_meta)
+
+        if rank == prefill:
+            engine = object.__new__(InferenceStateHandoffMixin)
+            engine._initialize_disaggregation_state()
+            engine._kv_transfer_agent = role["kv"]
+            engine._dsa_local_meta = rank_meta(prefill, True)["dsa"]
+        elif rank == decode:
+            engine = _HandoffHarness(loop)
+            engine._kv_transfer_agent = role["kv"]
+            if decode_has_dsa:
+                engine._dsa_transfer_agent = role["dsa"]
+                engine._dsa_local_meta = rank_meta(decode, True)["dsa"]
+            # Imported blocks plus one continuation block, inside the small pool.
+            engine.context.kv_block_allocator.next_block = POOL - len(SRC_BLOCKS) - 1
+
+        for request_id, prefill_has_dsa in ((1, not decode_has_dsa), (2, decode_has_dsa)):
+            matched = prefill_has_dsa == decode_has_dsa
+            failure = None
+            if rank == decode:
+                ready = []
+
+                def notify(request_id, cached_prefix_blocks):
+                    # KV_TRANSFER_READY; the coordinator relays it to the prefill as SEND_KV.
+                    ready.append(request_id)
+                    dist.send(torch.tensor([1]), dst=prefill, group=control_group)
+
+                engine._notify_kv_transfer_ready = notify
+                error = None
+                try:
+                    engine.add_request_with_kv_handoff(
+                        request_id,
+                        [5] * (len(SRC_BLOCKS) * engine.context.block_size_tokens),
+                        SamplingParams(num_tokens_to_generate=2),
+                        dict(rank_meta(prefill, prefill_has_dsa), resume_tokens=[99]),
+                        SRC_BLOCKS,
+                    )
+                except RuntimeError as exc:
+                    error = exc
+                if not ready:
+                    dist.send(torch.tensor([0]), dst=prefill, group=control_group)
+                loop.run_until_complete(asyncio.sleep(0))
+                pending = engine._pending_kv_imports[-1] if engine._pending_kv_imports else None
+                if not matched:
+                    if error is None or "DSA" not in str(error) or ready or pending:
+                        failure = f"decode accepted the mismatch: error={error!r} ready={ready}"
+                elif error is not None or ready != [request_id] or pending.local_error:
+                    local_error = pending.local_error if pending else None
+                    failure = f"decode: error={error!r} ready={ready} local_error={local_error!r}"
+                else:
+                    pending.handle.wait()
+                    torch.cuda.synchronize()
+                    for index, block in enumerate(pending.local_blocks):
+                        if not torch.equal(
+                            role["kv_buf"][:, :, block], kv[:, :, index].to(role["kv_buf"].dtype)
+                        ):
+                            failure = f"decode: wrong KV in block {block}"
+                        elif decode_has_dsa and not torch.equal(
+                            role["key_buf"][:, block], keys[dtype][:, index]
+                        ):
+                            failure = f"decode: wrong index keys in block {block}"
+            elif rank == prefill:
+                send_kv = torch.zeros(1, dtype=torch.int64)
+                dist.recv(send_kv, src=decode, group=control_group)
+                engine._dsa_transfer_agent = role["dsa"] if prefill_has_dsa else None
+                engine._pinned_handoff_blocks[request_id] = list(SRC_BLOCKS)
+                if send_kv.item():
+                    try:
+                        engine.push_handoff_kv(request_id, [rank_meta(decode, decode_has_dsa)])
+                        engine._pending_kv_pushes[-1][1][0].wait()
+                        if not matched:
+                            failure = "prefill: pushed a mismatched handoff"
+                    except ValueError as exc:  # "peer does not export DSA index keys"
+                        failure = f"prefill: push failed after the decode committed: {exc}"
+                elif matched:
+                    failure = "prefill: no SEND_KV for a matching handoff"
+            failures = [None] * dist.get_world_size()
+            dist.all_gather_object(failures, failure, group=control_group)
+            failures = [f for f in failures if f]
+            if failures:
+                break
+        torch.cuda.synchronize()
+        dist.barrier(group=control_group)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        loop.close()
+    assert not failures, f"handoff {request_id}: {failures}"
