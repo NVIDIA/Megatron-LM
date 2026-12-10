@@ -3,16 +3,12 @@
 
 from typing import Any
 
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import AutoMapping, QKVMapping, ReplicatedMapping
 from megatron.bridge.models.apertus.model_config import (
     ApertusModelConfig,
     apertus_hybrid_stack_spec,
-)
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import (
-    AutoMapping,
-    QKVMapping,
-    ReplicatedMapping,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 
@@ -95,7 +91,9 @@ class ApertusBridge(MegatronModelBridge):
             mlp = f"decoder.layers.{2 * block + 1}"
             hf = f"model.layers.{block}"
             pairs = {
-                f"{attention}.self_attention.linear_qkv.layer_norm_weight": f"{hf}.attention_layernorm.weight",
+                f"{attention}.self_attention.linear_qkv.layer_norm_weight": (
+                    f"{hf}.attention_layernorm.weight"
+                ),
                 f"{attention}.input_layernorm.weight": f"{hf}.attention_layernorm.weight",
                 f"{attention}.self_attention.linear_proj.weight": f"{hf}.self_attn.o_proj.weight",
                 f"{attention}.self_attention.q_layernorm.weight": f"{hf}.self_attn.q_norm.weight",

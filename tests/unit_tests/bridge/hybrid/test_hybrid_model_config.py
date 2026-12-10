@@ -22,15 +22,15 @@ import pytest
 import torch.nn.functional as F
 from transformers import DeepseekV3Config
 
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.hybrid.hybrid_builder import BridgeHybridModelBuilder
-from megatron.bridge.models.hybrid.model_config import (
+from megatron.bridge.models.common.hybrid.hybrid_builder import BridgeHybridModelBuilder
+from megatron.bridge.models.common.hybrid.model_config import (
     BridgeHybridMLAModelConfig,
     BridgeHybridModelConfig,
 )
-from megatron.bridge.models.transformer_config import MLATransformerConfig, TransformerConfig
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.activations import squared_relu
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
@@ -242,7 +242,7 @@ class TestBuilderStackSpec:
         modelopt_spec = ModuleSpec(module=object)
 
         with patch(
-            "megatron.bridge.models.hybrid.hybrid_builder.get_hybrid_stack_modelopt_spec",
+            "megatron.bridge.models.common.hybrid.hybrid_builder.get_hybrid_stack_modelopt_spec",
             return_value=modelopt_spec,
         ) as get_spec:
             resolved = BridgeHybridModelBuilder(config)._resolve_hybrid_stack_spec()
@@ -263,7 +263,7 @@ class TestBuilderStackSpec:
         wide_spec = ModuleSpec(module=object)
 
         with patch(
-            "megatron.bridge.models.hybrid.hybrid_builder.resolve_hybrid_stack_spec",
+            "megatron.bridge.models.common.hybrid.hybrid_builder.resolve_hybrid_stack_spec",
             return_value=wide_spec,
         ) as resolve:
             resolved = BridgeHybridModelBuilder(config)._resolve_hybrid_stack_spec()
@@ -316,7 +316,7 @@ class TestBuilderStackSpec:
         assert "chunk_size" not in hybrid_stack_spec.submodules.mamba_layer.submodules.mixer.params
 
     @pytest.mark.parametrize("explicit_spec", [False, True])
-    @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
+    @patch("megatron.training.models.hybrid.HybridModel")
     def test_build_model_preserves_norm_backend(self, mock_model, explicit_spec) -> None:
         from megatron.core.extensions.transformer_engine import TENorm
         from megatron.core.ops.norm.liger_norm import LigerRMSNorm
@@ -348,7 +348,7 @@ class TestBuilderStackSpec:
                 Mock(), pre_process=True, post_process=True
             )
 
-    @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
+    @patch("megatron.training.models.hybrid.HybridModel")
     def test_llama3_scaling_does_not_replace_yarn(self, mock_model) -> None:
         from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import (
             YarnRotaryEmbedding,
@@ -362,7 +362,7 @@ class TestBuilderStackSpec:
         )
         assert model.rotary_pos_emb is original
 
-    @patch("megatron.bridge.models.hybrid.hybrid_builder.HybridModel")
+    @patch("megatron.training.models.hybrid.HybridModel")
     def test_build_model_passes_the_resolved_spec_and_restores_the_config(self, mock_model) -> None:
         def config_factory(config):
             return hybrid_stack_spec
@@ -562,3 +562,12 @@ class TestMLAConfig:
         assert kwargs["rotary_scaling_factor"] == 40
         assert kwargs["original_max_position_embeddings"] == 4096
         assert "yarn_rotary_scaling_factor" not in kwargs
+
+
+def test_separate_output_width_rejects_config_list_mtp():
+    from megatron.core.models.hybrid.hybrid_layer_allocation import MTPSplit
+
+    config = _make_model_config(output_vocab_size=128)
+    config.hybrid_layer_config_list = [config.transformer, MTPSplit, config.transformer]
+    with pytest.raises(ValueError, match="not supported with MTP"):
+        BridgeHybridModelBuilder(config).build_model(Mock(), pre_process=True, post_process=True)

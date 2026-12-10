@@ -7,7 +7,7 @@ from functools import partial
 
 from megatron.bridge.models.apertus.modeling.mlp import ApertusMLP
 from megatron.bridge.models.apertus.modeling.xielu import xielu
-from megatron.bridge.models.hybrid import BridgeHybridModelConfig
+from megatron.bridge.models.common.hybrid import BridgeHybridModelConfig
 from megatron.core.extensions.transformer_engine import (
     TELayerNormColumnParallelLinear,
     TERowParallelLinear,
@@ -19,7 +19,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 
 
 def apertus_hybrid_stack_spec() -> ModuleSpec:
-    """Compose per-head Q/K RMSNorm and an unfused xIELU MLP."""
+    """Compose per-head Q/K RMSNorm and the model-specific xIELU MLP."""
     spec = deepcopy(hybrid_stack_spec)
     attention = spec.submodules.attention_layer.submodules.self_attention.submodules
     attention.q_layernorm = TESpecProvider().layer_norm(for_qk=True)

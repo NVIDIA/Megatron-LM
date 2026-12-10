@@ -7,7 +7,7 @@ import subprocess
 import sys
 from copy import deepcopy
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -16,16 +16,23 @@ from transformers import ApertusConfig, ApertusForCausalLM
 from transformers.activations import XIELUActivation
 
 from megatron.bridge import AutoBridge
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.apertus.apertus_bridge import ApertusBridge
 from megatron.bridge.models.apertus.model_config import ApertusModelConfig
 from megatron.bridge.models.apertus.modeling.mlp import ApertusMLP
-from megatron.bridge.models.apertus.modeling.xielu import XIELU, xielu
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.models.apertus.modeling.xielu import XIELU, _FusedXIELU, xielu
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 
 _IEEE_FP32 = os.environ.get("NVIDIA_TF32_OVERRIDE") == "0"
+
+
+@pytest.fixture(autouse=True)
+def hf_eager_xielu_reference(monkeypatch):
+    # Keep the independent HF reference on its documented PyTorch formula even
+    # when the optional extension is installed. Bridge still uses the real kernel.
+    monkeypatch.setattr(XIELUActivation, "forward", XIELUActivation._xielu_python)
 
 
 def _hf_config(**kwargs):
@@ -254,12 +261,17 @@ class _Linear(torch.nn.Linear):
         return super().forward(x), None
 
 
-def test_mlp_stateful_activation_recompute_and_gradients():
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_mlp_stateful_activation_recompute_and_gradients(device):
     from torch.utils.checkpoint import checkpoint
 
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            pytest.skip("CUDA is required")
+        pytest.importorskip("xielu.ops")
     config = _transformer()
-    mlp = ApertusMLP(config, MLPSubmodules(_Linear, _Linear), tp_group=Mock())
-    x = torch.randn(3, 2, 8, requires_grad=True)
+    mlp = ApertusMLP(config, MLPSubmodules(_Linear, _Linear), tp_group=Mock()).to(device)
+    x = torch.randn(3, 2, 8, device=device, requires_grad=True)
     expected = torch.nn.functional.linear(
         mlp.activation_func(torch.nn.functional.linear(x, mlp.linear_fc1.weight)),
         mlp.linear_fc2.weight,
@@ -351,7 +363,10 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
     # Trailing sequence padding contributes no training loss.
     loss_mask = torch.tensor([[1, 1, 1, 0]], device="cuda")
     reference = source(ids).logits
-    actual = model(ids, positions, None, runtime_gather_output=True)
+    with patch.object(_FusedXIELU, "apply", wraps=_FusedXIELU.apply) as fused:
+        actual = model(ids, positions, None, runtime_gather_output=True)
+        using_fused_xielu = fused.call_count > 0
+        print(f"Model forward fused xIELU calls: {fused.call_count}")
     width = reference.shape[-1]
     bf16 = config.params_dtype == torch.bfloat16
     torch.testing.assert_close(
@@ -378,10 +393,8 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
             fp32_logits.flatten(0, 1), labels.flatten(), reduction="none"
         ).reshape_as(labels)
         ((fp32_loss * loss_mask).sum() / loss_mask.sum()).backward()
-        scalar_gradients = {
-            name: parameter.grad.cpu()
-            for name, parameter in fp32_source.named_parameters()
-            if parameter.numel() == 1
+        fp32_gradients = {
+            name: parameter.grad.cpu() for name, parameter in fp32_source.named_parameters()
         }
 
     # Reuse the conversion transforms to compare every parameter gradient in HF layout.
@@ -400,7 +413,7 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
             # Fused TE and HF RMSNorm round at different points in BF16. Check the whole
             # gradient and its largest error without magnifying near-zero entries.
             if parameter.numel() == 1:
-                fp32_grad = scalar_gradients[name]
+                fp32_grad = fp32_gradients[name]
                 hf_error = (expected_grad.float() - fp32_grad).abs().max()
                 assert hf_error <= 0.02 * fp32_grad.abs().max() + 2e-5, name
                 expected_grad = fp32_grad
@@ -413,8 +426,23 @@ def _check_megatron_round_trip(bridge, source, destination, backend):
                 f"BF16 gradient {name}: relative L2={relative_l2.item():.6g}, "
                 f"max={relative_max.item():.6g}, absolute max={difference.abs().max().item():.6g}"
             )
-            assert difference.norm() <= 0.02 * expected_grad.float().norm() + 2e-5, name
-            assert difference.abs().max() <= 0.03 * expected_grad.float().abs().max() + 2e-5, name
+            # CUDA xIELU and TE introduce additional BF16 rounding. Bound both
+            # the HF BF16 comparison and the independent FP32 reference.
+            l2_tolerance = 0.05 if using_fused_xielu else 0.02
+            max_tolerance = 0.05 if using_fused_xielu else 0.03
+            assert difference.norm() <= l2_tolerance * expected_grad.float().norm() + 2e-5, name
+            assert (
+                difference.abs().max() <= max_tolerance * expected_grad.float().abs().max() + 2e-5
+            ), name
+            fp32_grad = fp32_gradients[name]
+            fp32_difference = gradients[name].float() - fp32_grad
+            print(
+                f"BF16 vs FP32 gradient {name}: relative L2="
+                f"{(fp32_difference.norm() / fp32_grad.norm().clamp_min(1e-7)).item():.6g}, "
+                f"absolute max={fp32_difference.abs().max().item():.6g}"
+            )
+            assert fp32_difference.norm() <= 0.05 * fp32_grad.norm() + 2e-5, name
+            assert fp32_difference.abs().max() <= 0.05 * fp32_grad.abs().max() + 2e-5, name
         else:
             torch.testing.assert_close(
                 gradients[name],

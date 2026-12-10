@@ -16,6 +16,8 @@ class ApertusMLP(MLP):
             or config.bias_activation_fusion
             or config.gated_linear_unit
         ):
-            raise ValueError("ApertusMLP requires unfused, non-gated xIELU.")
+            raise ValueError(
+                "ApertusMLP requires non-gated xIELU without TE or bias-activation fusion."
+            )
         super().__init__(config=config, submodules=submodules, **kwargs)
         self.activation_func = XIELU(config=config)
