@@ -1,10 +1,14 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import contextlib
 import logging
+import os
+import sys
+import traceback
 import warnings
 from argparse import ArgumentParser, Namespace
 from copy import copy
-from typing import Literal, Optional
+from typing import Iterator, Literal, Optional
 
 import torch
 
@@ -55,6 +59,29 @@ except ImportError:
     HAS_NVIDIA_MODELOPT = False
 
 logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def exit_distributed_server() -> Iterator[None]:
+    """Run a distributed inference server body; tear the process groups down only on a clean exit.
+
+    ``torch.distributed.destroy_process_group()`` is a collective teardown. A rank that raised
+    while its peers are inside, or about to enter, a collective (e.g. a CUDA-graph warmup forward)
+    blocks in it for good, and Python prints the pending traceback only once ``finally`` returns,
+    so one rank's error shows up as a silent hang of the whole job. On an exception this prints the
+    traceback and ends the process at once; the launcher (e.g. torchrun) then stops the other ranks.
+    """
+    try:
+        yield
+    except BaseException:
+        if not torch.distributed.is_initialized():
+            raise
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
+    if torch.distributed.is_initialized():
+        torch.distributed.destroy_process_group()
 
 
 def get_model_builder(
