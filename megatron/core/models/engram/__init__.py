@@ -4,6 +4,7 @@
 
 from .config import EngramConfig
 from .engram import Engram
+from .symmetric_lookup import close_engram_transports, initialize_engram_transports
 from .table_sharding import initialize_engram_parallel_state
 from .variants import ENGRAM_VARIANTS, EngramVariant, resolve_variant
 
@@ -12,6 +13,8 @@ __all__ = [
     "Engram",
     "EngramConfig",
     "EngramVariant",
+    "close_engram_transports",
     "initialize_engram_parallel_state",
+    "initialize_engram_transports",
     "resolve_variant",
 ]
