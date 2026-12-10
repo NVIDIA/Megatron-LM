@@ -388,7 +388,7 @@ def instantiate_node(
 
     If the node is a dictionary containing a `_target_` key, it resolves and
     instantiates the target callable/class using the other items in the
-    dictionary as keyword arguments. Nested nodes are recursively instantiated.
+    dictionary as keyword arguments. Accepted argument values are recursively instantiated.
 
     If the node is a list, it recursively instantiates each item in the list.
 
@@ -445,7 +445,6 @@ def instantiate_node(
             _target_ = _resolve_target(
                 node.get(_Keys.TARGET), full_key, check_callable=should_call_target
             )
-            kwargs = {}
             is_partial = node.get(_Keys.PARTIAL, False) or partial
 
             if not should_call_target:
@@ -465,17 +464,20 @@ def instantiate_node(
             if model_config_target:
                 exclude_keys.add("_builder_")
 
-            for key in node.keys():
-                if key not in exclude_keys:
-                    if OmegaConf.is_missing(node, key) and is_partial:
-                        continue
-                    value = node[key]
-                    value = instantiate_node(value, mode=mode)
-                    kwargs[key] = _convert_node(value)
-
             assert callable(_target_)
+            candidate_keys = [
+                key
+                for key in node.keys()
+                if key not in exclude_keys and not (is_partial and OmegaConf.is_missing(node, key))
+            ]
             # Drop unexpected kwargs in lenient mode or raise in strict mode
-            kwargs = _filter_kwargs_for_target(_target_, kwargs, full_key, mode)
+            accepted_keys = _filter_kwarg_keys_for_target(_target_, candidate_keys, full_key, mode)
+
+            kwargs = {}
+            for key in accepted_keys:
+                value = instantiate_node(node[key], mode=mode)
+                kwargs[key] = _convert_node(value)
+
             result = _call_target(_target_, partial, args, kwargs, full_key)
             if model_config_target and not partial and "_builder_" in node:
                 result.builder = node["_builder_"]
@@ -632,40 +634,37 @@ def _convert_target_to_string(t: Any) -> Any:
         return t
 
 
-def _filter_kwargs_for_target(
+def _filter_kwarg_keys_for_target(
     target: Callable[..., Any] | type,
-    kwargs: dict[str, Any],
+    candidate_keys: list[str],
     full_key: str,
     mode: InstantiationMode,
-) -> dict[str, Any]:
-    """Drop unexpected keyword arguments for a target and warn.
+) -> list[str]:
+    """Return accepted argument names in config order without reading their values.
 
-    If the target accepts ``**kwargs`` we forward everything. Otherwise we
-    inspect the signature and remove keys not present as keyword-capable
-    parameters, emitting a warning with the dropped keys.
+    Pass through all names when the target accepts ``**kwargs`` or its signature
+    cannot be inspected. Preserve ``_args_`` for positional argument handling.
     """
     try:
         signature = inspect.signature(target)
     except (TypeError, ValueError):
         # Some builtins or C-extensions may not have an inspectable signature.
-        return kwargs
+        return candidate_keys
 
     parameters = signature.parameters
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
-        return kwargs
+        return candidate_keys
 
     allowed_keys = {
         name
         for name, param in parameters.items()
         if param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
     }
+    allowed_keys.add(_Keys.ARGS)
 
-    unexpected = set(kwargs.keys()) - allowed_keys
-    if _Keys.ARGS in unexpected:
-        unexpected.remove(_Keys.ARGS)
-
+    unexpected = set(candidate_keys) - allowed_keys
     if not unexpected:
-        return kwargs
+        return candidate_keys
 
     target_str = _convert_target_to_string(target)
     if mode == InstantiationMode.LENIENT:
@@ -676,10 +675,7 @@ def _filter_kwargs_for_target(
         if full_key:
             warning_msg += f"\nfull_key: {full_key}"
         logging.warning(warning_msg)
-        filtered = {k: v for k, v in kwargs.items() if k in allowed_keys}
-        if _Keys.ARGS in kwargs:
-            filtered[_Keys.ARGS] = kwargs[_Keys.ARGS]
-        return filtered
+        return [key for key in candidate_keys if key in allowed_keys]
     else:
         msg = f"Unexpected config keys for target '{target_str}': {sorted(unexpected)}"
         if full_key:
