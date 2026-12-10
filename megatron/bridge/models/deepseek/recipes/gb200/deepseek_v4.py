@@ -87,8 +87,6 @@ from megatron.training.utils.cuda_graph import set_cuda_graph_modules
 
 DEEPSEEK_V4_FLASH_HF_PATH = "deepseek-ai/DeepSeek-V4-Flash"
 
-_LLM_STEP = "megatron.training.forward_steps.llm_step:forward_step"
-
 # The vocabulary size of DeepSeek-V4-Flash's Hugging Face config, which its hash-routing
 # tables and embeddings use.
 _DEEPSEEK_V4_FLASH_VOCAB_SIZE = 129280
@@ -124,89 +122,6 @@ def _deepseek_v4_flash_model_config():
     ).get_model_config()
 
 
-def _set_flash_parallelism(cfg: PretrainConfigContainer, pp: int, vpp: int | None, ep: int) -> None:
-    """Set TP1/CP1 with the given PP, VPP and EP, then re-segment the hybrid layer pattern."""
-    cfg.model.tensor_model_parallel_size = 1
-    cfg.model.pipeline_model_parallel_size = pp
-    cfg.model.virtual_pipeline_model_parallel_size = vpp
-    cfg.model.context_parallel_size = 1
-    cfg.model.expert_model_parallel_size = ep
-    cfg.model.expert_tensor_parallel_size = 1
-    cfg.model.sequence_parallel = False
-    cfg.model.account_for_embedding_in_pipeline_split = False
-    cfg.model.account_for_loss_in_pipeline_split = False
-    cfg.model.num_layers_in_first_pipeline_stage = None
-    cfg.model.num_layers_in_last_pipeline_stage = None
-    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
-
-
-def _set_flash_train_settings(cfg: PretrainConfigContainer) -> None:
-    """Batch, schedule, data, logging and checkpoint settings shared by every recipe."""
-    cfg.model.seq_length = 4096
-    cfg.data.dataset.sequence_length = 4096
-    cfg.data.dataloader.num_workers = 8
-    cfg.data.dataloader.dataloader_type = "single"
-    cfg.train.train_iters = 1_000_000
-    cfg.train.global_batch_size = 256
-    cfg.train.micro_batch_size = 1
-    cfg.train.manual_gc = True
-    cfg.train.manual_gc_interval = 5
-    cfg.train.manual_gc_eval = True
-    cfg.validation.eval_interval = 2000
-    cfg.validation.eval_iters = 32
-    cfg.logger.log_interval = 10
-    cfg.checkpoint.save_interval = 2000
-    cfg.checkpoint.async_save = False
-    cfg.comm_overlap = CommOverlapConfig(
-        tp_comm_overlap=False,
-        overlap_grad_reduce=True,
-        delay_wgrad_compute=False,
-        overlap_moe_expert_parallel_comm=False,
-    )
-    cfg.forward_step = _LLM_STEP
-
-
-def _set_flash_kernels(cfg: PretrainConfigContainer) -> None:
-    """Attention, DSA indexer and mHC kernels. Fused mHC follows the build host's GPU."""
-    use_fused_mhc = deepseek_v4_supports_blackwell_fused_kernels()
-    cfg.model.transformer_impl = "transformer_engine"
-    cfg.model.attention_backend = AttnBackend.auto
-    cfg.model.dsa_kernel_backend = "cudnn"
-    cfg.model.apply_rope_fusion = True
-    cfg.model.use_fused_mhc = use_fused_mhc
-    cfg.model.mhc_norm_eps_inside_sqrt = (
-        not use_fused_mhc
-    )  # fused mHC only supports eps outside the sqrt
-    cfg.model.dsa_indexer_loss_coeff = 0.01
-    cfg.model.dsa_indexer_use_sparse_loss = True
-    cfg.model.cross_entropy_loss_fusion = True
-    cfg.model.cross_entropy_fusion_impl = "te"
-
-
-def _use_library_adam(cfg: PretrainConfigContainer) -> None:
-    """Use Bridge's precision-aware DSv4 Adam: warm-up 2000, peak LR 2.7e-4, weight decay 0.1."""
-    optimizer, scheduler = distributed_fused_adam_with_cosine_annealing(
-        lr_warmup_iters=2000,
-        lr_decay_iters=1_000_000,
-        max_lr=2.7e-4,
-        min_lr=2.7e-5,
-        weight_decay=0.1,
-        clip_grad=1.0,
-    )
-    optimizer.use_precision_aware_optimizer = True
-    optimizer.main_grads_dtype = torch.float32
-    optimizer.main_params_dtype = torch.float32
-    optimizer.exp_avg_dtype = torch.bfloat16
-    optimizer.exp_avg_sq_dtype = torch.bfloat16
-    optimizer.adam_beta1 = 0.9
-    optimizer.adam_beta2 = 0.95
-    optimizer.adam_eps = 1e-20
-    # Optimizer policy is authoritative; container finalization derives the DDP copy.
-    optimizer.overlap_param_gather = True
-    cfg.optimizer = optimizer
-    cfg.scheduler = scheduler
-
-
 def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config() -> PretrainConfigContainer:
     """DeepSeek-V4-Flash BF16 pre-training on 64-GPU GB200 (PP=8, EP=8).
 
@@ -214,37 +129,57 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config() -> PretrainConfigContai
     DSA indexer and loss, HybridEP, grouped GEMM, permute fusion, and selective
     recompute.
     """
+    use_fused_mhc = deepseek_v4_supports_blackwell_fused_kernels()
     cfg = _pretrain_common()
     cfg.model = _deepseek_v4_flash_model_config()
-    _set_flash_parallelism(cfg, pp=8, vpp=None, ep=8)
-    _set_flash_kernels(cfg)
 
-    cfg.model.moe_token_dispatcher_type = "flex"
-    cfg.model.moe_flex_dispatcher_backend = "hybridep"
-    cfg.model.moe_flex_dispatcher_num_sms = 16
-    cfg.model.moe_grouped_gemm = True
-    cfg.model.moe_permute_fusion = True
+    cfg.model.pipeline_model_parallel_size = 8
+    cfg.model.expert_model_parallel_size = 8
+    cfg.model.expert_tensor_parallel_size = 1
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
+
+    cfg.model.attention_backend = AttnBackend.auto
+    cfg.model.dsa_kernel_backend = "cudnn"
+    cfg.model.use_fused_mhc = use_fused_mhc
+    # Fused mHC only supports the norm epsilon outside the square root.
+    cfg.model.mhc_norm_eps_inside_sqrt = not use_fused_mhc
+    cfg.model.dsa_indexer_loss_coeff = 0.01
+    cfg.model.dsa_indexer_use_sparse_loss = True
+
+    # The converted config already selects HybridEP flex dispatch (16 SMs), grouped GEMM, the
+    # permute fusion, TE cross-entropy and no CUDA graphs; the recipe adds router fusion.
     cfg.model.moe_router_fusion = True
-    cfg.model.moe_aux_loss_coeff = 0.0
-    cfg.model.moe_router_force_load_balancing = False
     cfg.model.moe_pad_experts_for_cuda_graph_inference = True
 
     cfg.model.recompute_granularity = "selective"
     # MCore does not support mHC recompute together with activation offloading.
     cfg.model.recompute_modules = ["moe_act", "mla_up_proj"]
-    cfg.model.recompute_method = None
-    cfg.model.recompute_num_layers = None
     cfg.model.fine_grained_activation_offloading = True
     cfg.model.offload_modules = ["core_attn", "attn_proj"]
     cfg.model.fine_grained_offloading_max_inflight_offloads = 2
-    cfg.model.cuda_graph_impl = "none"
-    cfg.model.cuda_graph_warmup_steps = 3
-
     cfg.mixed_precision = bf16_mixed()
+
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = _DEEPSEEK_V4_FLASH_VOCAB_SIZE
-    _set_flash_train_settings(cfg)
+
+    cfg.data.dataloader.num_workers = 8
+
+    cfg.train.train_iters = 1_000_000
+    cfg.train.global_batch_size = 256
+    cfg.train.micro_batch_size = 1
+    cfg.train.manual_gc_interval = 5
+    cfg.validation.eval_interval = 2000
     cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+
+    cfg.checkpoint.save_interval = 2000
+
+    cfg.comm_overlap = CommOverlapConfig(
+        tp_comm_overlap=False,
+        overlap_grad_reduce=True,
+        delay_wgrad_compute=False,
+        overlap_moe_expert_parallel_comm=False,
+    )
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -255,13 +190,24 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config() -> PretrainConfigConta
     # Keep cuDNN attention enabled when indexer training is disabled.
     cfg.model.dsa_indexer_loss_coeff = 0.0
     cfg.model.dsa_indexer_use_sparse_loss = False
-    cfg.model.recompute_modules = ["moe_act", "mla_up_proj"]
-    _use_library_adam(cfg)
 
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.grad_reduce_in_fp32 = True
-    cfg.ddp.average_in_collective = True
-    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    optimizer, scheduler = distributed_fused_adam_with_cosine_annealing(
+        lr_warmup_iters=2000,
+        lr_decay_iters=cfg.train.train_iters,
+        max_lr=2.7e-4,
+        min_lr=2.7e-5,
+        weight_decay=0.1,
+        clip_grad=1.0,
+    )
+    optimizer.use_precision_aware_optimizer = True
+    optimizer.exp_avg_dtype = torch.bfloat16
+    optimizer.exp_avg_sq_dtype = torch.bfloat16
+    optimizer.adam_eps = 1e-20
+    # Optimizer policy is authoritative; container finalization derives the DDP copy.
+    optimizer.overlap_param_gather = True
+    cfg.optimizer = optimizer
+    cfg.scheduler = scheduler
+
     cfg.mixed_precision = bf16_with_mxfp8_mixed()
     cfg.mixed_precision.fp8_param_gather = False
     cfg.mixed_precision.reuse_grad_buf_for_mxfp8_param_ag = False
@@ -278,13 +224,14 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config() -> PretrainCon
     load balancing remain disabled to preserve natural-routing training semantics.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_config()
-    _set_flash_parallelism(cfg, pp=4, vpp=4, ep=16)
 
-    cfg.model.moe_token_dispatcher_type = "flex"
-    cfg.model.moe_flex_dispatcher_backend = "hybridep"
+    cfg.model.pipeline_model_parallel_size = 4
+    cfg.model.virtual_pipeline_model_parallel_size = 4
+    cfg.model.expert_model_parallel_size = 16
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
+
     cfg.model.moe_shared_expert_overlap = False
     cfg.model.moe_flex_dispatcher_num_sms = 32
-    cfg.model.moe_hybridep_num_sms_preprocessing = 108
     cfg.model.moe_mlp_glu_interleave_size = 32
     cfg.model.use_transformer_engine_op_fuser = True
     cfg.model.recompute_modules = ["mhc", "mla_up_proj"]
@@ -292,9 +239,7 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_fp8mx_library_config() -> PretrainCon
     cfg.model.offload_modules = None
     cfg.model.fine_grained_offloading_max_inflight_offloads = None
     cfg.model.moe_pad_experts_for_cuda_graph_inference = False
-    cfg.model.cuda_graph_impl = "none"
     set_cuda_graph_modules(cfg.model.transformer, [])
-    cfg.rng.te_rng_tracker = False
     cfg.mixed_precision.fp8_param_gather = True
     cfg.mixed_precision.reuse_grad_buf_for_mxfp8_param_ag = True
     cfg.ddp.average_in_collective = False
@@ -311,6 +256,7 @@ def deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config() -> PretrainConfigC
     natural-routing and HybridEP execution settings on one pipeline stage, in BF16
     with the 64-GPU BF16 recipe's DSA indexer loss.
     """
+    use_fused_mhc = deepseek_v4_supports_blackwell_fused_kernels()
     cfg = _pretrain_common()
     cfg.model = _deepseek_v4_flash_model_config()
 
@@ -320,46 +266,69 @@ def deepseek_v4_flash_proxy_pretrain_8gpu_gb200_bf16_config() -> PretrainConfigC
     cfg.model.hybrid_layer_pattern = "WEWECEHECEHE"
     cfg.model.num_layers = 12
     cfg.model.csa_compress_ratios = [0, 0, 0, 0, 4, 0, 128, 0, 4, 0, 128, 0, 0, 0]
-    cfg.model.moe_num_hash_layers = 3
-    cfg.model.mtp_num_layers = 1
-    _set_flash_parallelism(cfg, pp=1, vpp=None, ep=8)
-    _set_flash_kernels(cfg)
 
-    cfg.model.moe_token_dispatcher_type = "flex"
-    cfg.model.moe_flex_dispatcher_backend = "hybridep"
+    cfg.model.expert_model_parallel_size = 8
+    cfg.model.expert_tensor_parallel_size = 1
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
+
+    cfg.model.attention_backend = AttnBackend.auto
+    cfg.model.dsa_kernel_backend = "cudnn"
+    cfg.model.use_fused_mhc = use_fused_mhc
+    # Fused mHC only supports the norm epsilon outside the square root.
+    cfg.model.mhc_norm_eps_inside_sqrt = not use_fused_mhc
+    cfg.model.dsa_indexer_loss_coeff = 0.01
+    cfg.model.dsa_indexer_use_sparse_loss = True
+
     cfg.model.moe_flex_dispatcher_num_sms = 32
-    cfg.model.moe_hybridep_num_sms_preprocessing = 108
     cfg.model.moe_shared_expert_overlap = False
-    cfg.model.moe_grouped_gemm = True
-    cfg.model.moe_permute_fusion = True
     cfg.model.moe_router_fusion = True
-    cfg.model.moe_aux_loss_coeff = 0.0
-    cfg.model.moe_router_force_load_balancing = False
-    cfg.model.moe_pad_experts_for_cuda_graph_inference = False
 
     cfg.model.recompute_granularity = "selective"
     cfg.model.recompute_modules = ["mhc", "mla_up_proj"]
-    cfg.model.recompute_method = None
-    cfg.model.recompute_num_layers = None
-    cfg.model.fine_grained_activation_offloading = False
     cfg.model.offload_modules = None
-    cfg.model.fine_grained_offloading_max_inflight_offloads = None
-    cfg.model.cuda_graph_impl = "none"
     set_cuda_graph_modules(cfg.model.transformer, [])
-    cfg.rng.te_rng_tracker = False
 
     # Hash routing looks experts up by token ID, so the proxy reads DeepSeek-V4 tokens and keeps
     # the model's 129,280-row vocabulary, which the imported embeddings and routing tables use.
-    cfg.tokenizer.tokenizer_type = "HuggingFaceTokenizer"
     cfg.tokenizer.tokenizer_model = DEEPSEEK_V4_FLASH_HF_PATH
 
-    cfg.mixed_precision = bf16_mixed()
-    _set_flash_train_settings(cfg)
-    _use_library_adam(cfg)
-    cfg.ddp.overlap_grad_reduce = True
-    cfg.ddp.grad_reduce_in_fp32 = True
+    cfg.data.dataloader.num_workers = 8
+
+    cfg.train.train_iters = 1_000_000
+    cfg.train.global_batch_size = 256
+    cfg.train.micro_batch_size = 1
+    cfg.train.manual_gc_interval = 5
+    cfg.validation.eval_interval = 2000
+
+    cfg.checkpoint.save_interval = 2000
+
+    optimizer, scheduler = distributed_fused_adam_with_cosine_annealing(
+        lr_warmup_iters=2000,
+        lr_decay_iters=cfg.train.train_iters,
+        max_lr=2.7e-4,
+        min_lr=2.7e-5,
+        weight_decay=0.1,
+        clip_grad=1.0,
+    )
+    optimizer.use_precision_aware_optimizer = True
+    optimizer.exp_avg_dtype = torch.bfloat16
+    optimizer.exp_avg_sq_dtype = torch.bfloat16
+    optimizer.adam_eps = 1e-20
+    # Optimizer policy is authoritative; container finalization derives the DDP copy.
+    optimizer.overlap_param_gather = True
+    cfg.optimizer = optimizer
+    cfg.scheduler = scheduler
+
     cfg.ddp.average_in_collective = False
-    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.mixed_precision = bf16_mixed()
+
+    cfg.comm_overlap = CommOverlapConfig(
+        tp_comm_overlap=False,
+        overlap_grad_reduce=True,
+        delay_wgrad_compute=False,
+        overlap_moe_expert_parallel_comm=False,
+    )
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
 
@@ -454,7 +423,10 @@ def deepseek_v4_flash_pretrain_64gpu_gb200_bf16_vpp_deterministic_config() -> (
     ``--segment`` that is a multiple of 4.
     """
     cfg = deepseek_v4_flash_pretrain_64gpu_gb200_bf16_deterministic_config()
-    _set_flash_parallelism(cfg, pp=4, vpp=4, ep=16)
+    cfg.model.pipeline_model_parallel_size = 4
+    cfg.model.virtual_pipeline_model_parallel_size = 4
+    cfg.model.expert_model_parallel_size = 16
+    set_deepseek_v4_pipeline_model_parallel_layout(cfg.model)
     return cfg
 
 
