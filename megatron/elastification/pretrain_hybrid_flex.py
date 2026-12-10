@@ -124,6 +124,9 @@ def model_provider(pre_process=True, post_process=True, vp_stage: Optional[int] 
     Returns:
         HybridModel: The returned model
     """
+    if pg_collection is None:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+
     args = get_args()
     cfg_container = get_run_config()
     if has_nvidia_modelopt:
@@ -173,7 +176,8 @@ def model_provider(pre_process=True, post_process=True, vp_stage: Optional[int] 
         position_embedding_type=args.position_embedding_type,
         rotary_percent=args.rotary_percent,
         rotary_base=args.rotary_base,
-        vp_stage=vp_stage
+        vp_stage=vp_stage,
+        pg_collection=pg_collection,
     )
     from megatron.elastification.flextron_utils import (
         inject_flextron_forward_logic,
@@ -575,7 +579,7 @@ if __name__ == "__main__":
     _mtt.get_standard_config_overrides = _patched_get_opt_cfg_overrides
 
     # `pretrain()` no longer accepts extra_args_provider / args_defaults; parse
-    # args up-front instead (see pretrain_mamba.py for the same pattern).
+    # args up-front instead (see pretrain_hybrid.py for the same pattern).
     args = parse_and_validate_args(
         extra_args_provider=mamba_flex_extra_args_provider,
         args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},
