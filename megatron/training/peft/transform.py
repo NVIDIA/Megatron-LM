@@ -287,8 +287,15 @@ def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
     if enable_expert_parallel_grad_sync_in_finalize(chunks):
         transformers = {id(chunk.config): chunk.config for chunk in chunks}
         for transformer in transformers.values():
-            if transformer.finalize_model_grads_func not in (None, finalize_model_grads):
+            finalizer = transformer.finalize_model_grads_func
+            peft_finalizer = (
+                isinstance(finalizer, partial)
+                and finalizer.func is finalize_model_grads_with_expert_adapter_sync
+            )
+            if finalizer not in (None, finalize_model_grads) and not peft_finalizer:
                 raise ValueError("Shared expert LoRA cannot replace a custom gradient finalizer")
+            # A reused recipe may retain our finalizer from a previous model build.
+            # Always bind the current model's groups, not the previous build's groups.
             transformer.finalize_model_grads_func = partial(
                 finalize_model_grads_with_expert_adapter_sync,
                 pg_collection=pg_collection,

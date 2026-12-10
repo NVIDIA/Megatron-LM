@@ -13,12 +13,13 @@ from torch.nn import functional as F
 
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
-from megatron.core.extensions.transformer_engine import TELinear
+from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedLinear, TELinear
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.peft.lora import LoRALinearSplitQKV
+from megatron.core.transformer.peft.utils import finalize_model_grads_with_expert_adapter_sync
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models import GPTModelConfig, HybridModelConfig
 from megatron.training.peft import LoRAConfig
@@ -78,31 +79,60 @@ def test_lora_freezes_base_and_updates_only_adapter():
     torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
 
 
-def test_setup_can_rebuild_one_peft_recipe(monkeypatch, run_config):
+@pytest.mark.parametrize("shared_experts", [False, True])
+def test_setup_can_rebuild_one_peft_recipe(monkeypatch, run_config, request, shared_experts):
     from megatron.training import training
+
+    Utils.initialize_model_parallel()
+    request.addfinalizer(Utils.destroy_model_parallel)
+    model_parallel_cuda_manual_seed(123)
+    transformer = run_config.model.transformer
+    transformer.num_moe_experts = 2
+    transformer.gradient_accumulation_fusion = False
 
     class BuiltModel(Exception):
         pass
 
     models = []
+    finalizers = []
 
     class Builder:
         def __init__(self, config):
             self.config = config
 
         def build_distributed_models(self, **kwargs):
-            model = nn.Sequential(nn.Linear(4, 4))
-            model.pg_collection = None
+            model = nn.Module()
+            model.config = self.config.transformer
+            model.pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+            if shared_experts:
+                model.mlp = nn.Module()
+                model.mlp.experts = nn.Module()
+                model.mlp.experts.linear_fc1 = TEColumnParallelGroupedLinear(
+                    2,
+                    32,
+                    64,
+                    config=model.config,
+                    init_method=model.config.init_method,
+                    bias=False,
+                    skip_bias_add=True,
+                    is_expert=True,
+                    pg_collection=model.pg_collection,
+                )
+            else:
+                model.proj = nn.Linear(4, 4)
             chunks = [model]
             for hook in self.config.pre_wrap_hooks:
                 chunks = hook(chunks)
             models.append(chunks[0])
+            finalizers.append(model.config.finalize_model_grads_func)
             # Stop before optimizer and checkpoint-resume setup; hooks run for real.
             raise BuiltModel
 
     user_hook = Mock(side_effect=lambda chunks: chunks)
     run_config.model.pre_wrap_hooks = [user_hook]
-    run_config.model.peft = LoRAConfig(target_modules=["0"], dim=2)
+    run_config.model.peft = LoRAConfig(
+        target_modules=["linear_fc1" if shared_experts else "proj"], dim=2
+    )
     monkeypatch.setattr(GPTModelConfig, "get_builder_cls", lambda self: Builder)
     monkeypatch.setattr(training, "get_args", lambda: SimpleNamespace())
     monkeypatch.setattr(training, "get_train_state", lambda: SimpleNamespace())
@@ -116,10 +146,22 @@ def test_setup_can_rebuild_one_peft_recipe(monkeypatch, run_config):
             training.setup_model_and_optimizer(None, cfg_container=run_config)
     assert user_hook.call_count == 2
     assert run_config.model.pre_wrap_hooks == [user_hook]
-    assert models[0][0].adapter is not models[1][0].adapter
-    for model in models:
-        assert not model[0].to_wrap.weight.requires_grad
-        assert model[0].adapter.linear_out.weight.requires_grad
+    layers = [model.mlp.experts.linear_fc1 if shared_experts else model.proj for model in models]
+    assert layers[0].adapter is not layers[1].adapter
+    for layer in layers:
+        assert all(not p.requires_grad for p in layer.to_wrap.parameters())
+        assert layer.adapter.linear_out.weight.requires_grad
+    if shared_experts:
+        assert finalizers[0] is not finalizers[1]
+        for model, finalizer in zip(models, finalizers):
+            assert finalizer.func is finalize_model_grads_with_expert_adapter_sync
+            assert finalizer.keywords["pg_collection"] is model.pg_collection
+            assert finalizer.keywords["ep_group"] is model.pg_collection.ep
+        custom_finalizer = Mock()
+        transformer.finalize_model_grads_func = custom_finalizer
+        with pytest.raises(ValueError, match="cannot replace a custom gradient finalizer"):
+            training.setup_model_and_optimizer(None, cfg_container=run_config)
+        assert transformer.finalize_model_grads_func is custom_finalizer
 
 
 def test_setup_resumes_adapter_state_from_custom_storage(monkeypatch, run_config):
