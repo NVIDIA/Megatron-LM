@@ -656,7 +656,44 @@ def test_dense_and_expert_groups_use_their_own_domains(ns_batch):
 
 
 @pytest.mark.launch_on_gb200
-def test_concurrent_groups_match_serial_bitwise(caplog):
+def test_concurrent_groups_match_serial_bitwise():
+    """Per-group CUDA streams only reorder work across groups, so any difference is a
+    synchronization bug, not rounding."""
+    cuda = os.environ.get("TEST_DEVICE", "cuda" if torch.cuda.is_available() else "cpu") == "cuda"
+    if not cuda or dist.get_world_size() != 4:
+        pytest.skip("Requires exactly 4 ranks on CUDA (streams are a no-op on CPU)")
+    r = dist.get_rank()
+    t, g = r % 2, r // 2
+    ep_rank, egtp_rank = r // 2, r % 2
+    tp_group, gtp_remat_group = _get_2d_groups()
+    egtp_group = _get_expert_group()
+
+    def _run(concurrent):
+        dense, _, _, expert, _, _, homes = _dense_and_expert_params(
+            t, g, ep_rank, egtp_rank, n_same_experts=2
+        )
+        opt = _muon(
+            [{"params": dense}, {"params": expert}],
+            gtp_remat_group=gtp_remat_group,
+            tp_group=tp_group,
+            concurrent_groups=concurrent,
+        )
+        opt.set_group_process_groups({0: (gtp_remat_group, tp_group), 1: (egtp_group, None)})
+        opt.set_param_ns_homes(homes)
+        for _ in range(2):  # the second step reads momentum the first one wrote
+            opt.step()
+        torch.cuda.synchronize()
+        return [p.data.clone() for p in dense + expert]
+
+    for i, (a, b) in enumerate(zip(_run(False), _run(True))):
+        assert torch.equal(a, b), (
+            f"param {i} differs between serial and concurrent groups on rank {r}: "
+            f"max |diff| = {(a - b).abs().max().item():.3e}"
+        )
+
+
+@pytest.mark.launch_on_gb200
+def test_concurrent_groups_take_priority_over_chunk_pipeline(caplog):
     """Concurrent groups take priority over chunk pipelining without changing updates."""
     cuda = os.environ.get("TEST_DEVICE", "cuda" if torch.cuda.is_available() else "cpu") == "cuda"
     if not cuda or dist.get_world_size() != 4:
@@ -671,7 +708,6 @@ def test_concurrent_groups_match_serial_bitwise(caplog):
         dense, _, _, expert, _, _, homes = _dense_and_expert_params(
             t, g, ep_rank, egtp_rank, n_same_experts=4
         )
-        expert = expert[:-1]  # Keep only the equal-shape experts eligible for pipelining.
         opt = _muon(
             [{"params": dense}, {"params": expert}],
             gtp_remat_group=gtp_remat_group,
@@ -905,14 +941,29 @@ def test_batched_matches_unbatched(ns_batch_size, n_same, n_other, home):
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize("layout", ["balanced", "uneven", "mixed_shapes"])
-def test_chunk_pipeline_matches_serial_bitwise(layout, caplog):
+@pytest.mark.parametrize(
+    "layout,ns_batch_size,tail_matrices,expect_pipeline",
+    [
+        ("balanced", 2, 0, True),
+        ("balanced", 2, 1, True),
+        ("uneven", 2, 0, False),
+        ("mixed_shapes", 2, 0, False),
+        ("mixed_shapes", 1, 1, True),
+    ],
+)
+def test_chunk_pipeline_matches_serial_bitwise(
+    layout, ns_batch_size, tail_matrices, expect_pipeline, caplog
+):
     """Keep the serial NS batches, padding, momentum, and updates across steps."""
+    cuda = os.environ.get("TEST_DEVICE", "cuda" if torch.cuda.is_available() else "cpu") == "cuda"
+    if not cuda:
+        pytest.skip("Requires CUDA for chunk pipelining")
     _require_multi_rank()
-    _require_batched_ns(2)
+    _require_batched_ns(ns_batch_size)
     world_size = dist.get_world_size()
     models = [[], []]
-    for i in range(5 * world_size):
+    num_matrices = 5 * world_size + tail_matrices
+    for i in range(num_matrices):
         width = 24 if layout == "mixed_shapes" and i == 0 else 16
         shard = torch.randn(8, width)
         for params in models:
@@ -925,7 +976,7 @@ def test_chunk_pipeline_matches_serial_bitwise(layout, caplog):
         optimizer = _muon(
             params,
             gtp_remat_group=_world(),
-            ns_batch_size=2,
+            ns_batch_size=ns_batch_size,
             weight_decay=0.01,
             pipeline_chunks=pipeline,
         )
@@ -948,15 +999,16 @@ def test_chunk_pipeline_matches_serial_bitwise(layout, caplog):
                     optimizers[1].state[pipelined]["momentum_buffer"],
                 )
 
-    # A balanced plan must use the new branch. Both unsuitable plans must use
-    # the existing single forward exchange.
     routes = optimizers[1]._plans[0].route_plans
-    if layout == "balanced":
-        assert ("pipeline_fwd", 4 * world_size) in routes
+    if expect_pipeline:
+        chunk_size = ns_batch_size * world_size
+        for start in range(0, num_matrices, chunk_size):
+            assert ("pipeline_fwd", start) in routes
+            assert ("pipeline_bwd", start) in routes
     else:
         assert "s1f" in routes
     if dist.get_rank() == 0:
-        assert caplog.text.count("skipping chunk pipelining:") == (0 if layout == "balanced" else 1)
+        assert caplog.text.count("skipping chunk pipelining:") == (0 if expect_pipeline else 1)
 
 
 @pytest.mark.launch_on_gb200

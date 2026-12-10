@@ -349,11 +349,12 @@ class LayerShardedMuon(TensorParallelMuon):
             be disjoint; groups sharing a (gtp_remat, tp) domain are automatically
             serialized (NCCL forbids concurrent collectives on one communicator).
         pipeline_chunks: Overlap one chunk's Newton-Schulz with other chunks' exchanges
-            within a serially scheduled group. Uses the existing NS batch boundaries for
-            equal-shape, evenly homed GTP-only groups with multiple batches. When disjoint
-            groups run on concurrent streams, group-level overlap takes priority. Groups
-            with the same (GTP-remat, TP) domain are scheduled serially and remain eligible.
-            Defaults to False.
+            within a serially scheduled GTP-only group with multiple exchange chunks and
+            SYRK disabled. Full chunks must assign one NS batch to each home. The final
+            partial chunk may be uneven, and mixed shapes are supported with
+            ``ns_batch_size=1``. When disjoint groups run on concurrent streams, group-level
+            overlap takes priority. Groups with the same (GTP-remat, TP) domain are
+            scheduled serially and remain eligible. Defaults to False.
         All other args: same as :class:`TensorParallelMuon`. In particular
             ``split_qkv`` / ``is_qkv_fn`` / ``qkv_split_shapes``, ``tp_mode`` and
             ``pg_collection`` only take effect on the path that delegates to the
@@ -763,20 +764,20 @@ class LayerShardedMuon(TensorParallelMuon):
             or torch.distributed.get_backend(gtp_remat_group) != 'nccl'
         ):
             return [], "chunk pipelining requires CUDA tensors and NCCL"
-        if len({specs[i].full_shape for i in routed}) != 1:
-            return [], "the routed matrices have different full shapes"
+        if self.ns_batch_size > 1 and len({specs[i].full_shape for i in routed}) != 1:
+            return [], "batched NS requires routed matrices of the same full shape"
 
-        # All ranks derive the same schedule. Each full chunk must give each
-        # home exactly one original NS batch, in the original matrix order.
+        # Each full chunk must give each home one original NS batch in matrix order.
+        # The last partial chunk contains each home's remaining matrices.
         chunks = []
         for start in range(0, len(routed), chunk_size):
             count = min(chunk_size, len(routed) - start)
             homes = {i: g_home[start + i] for i in range(count)}
-            if any(
+            if count == chunk_size and any(
                 len(indices) * gtp_remat_size != count
                 for indices in params_by_home(count, homes, gtp_remat_size)
             ):
-                return [], "a chunk assigns different numbers of matrices to its NS homes"
+                return [], "a full chunk assigns different numbers of matrices to its NS homes"
             chunks.append(homes)
         return chunks, None
 

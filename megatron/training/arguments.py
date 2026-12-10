@@ -2694,8 +2694,10 @@ def _add_regularization_args(parser):
     group.add_argument('--muon-pipeline-chunks', action='store_true',
                        help='Overlap Newton-Schulz and shard exchanges within eligible '
                        'GTP-only groups under --muon-tp-mode layer_sharded. Applies to '
-                       'equal-shape, evenly homed groups with multiple NS batches, '
-                       'serial group scheduling and SYRK disabled. Use '
+                       'serially scheduled groups with multiple exchange chunks and '
+                       'SYRK disabled. Full chunks must be evenly homed. A final '
+                       'partial chunk may be uneven. Mixed shapes are supported '
+                       'with --muon-ns-batch-size 1. Use '
                        '--muon-no-concurrent-groups to serialize groups that '
                        'would otherwise run concurrently.')
     group.add_argument('--muon-extra-scale-factor', type=float, default=1.0,
