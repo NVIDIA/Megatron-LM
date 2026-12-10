@@ -37,15 +37,21 @@ BRIDGE_SOURCE_MODE=mcore /opt/venv/bin/python -m torch.distributed.run \
   --device gpu --hf-model /path/to/local/model --tp 1 --pp 1 --ep 1 --etp 1
 ```
 
-## Final-image prerequisite
+## Final Framework assembly
 
-The final Framework assembly and its support project, including the Lightning
-stub dependency manifest, require a maintainer follow-up at their original paths.
-They are not part of this base/conversion change. Do not select
-`docker/framework/Dockerfile.fw_final` or activate final-image nightly/release jobs
-until that follow-up lands and its dependency and source guards are validated.
-The complete final assembly must keep both Megatron distributions excluded from
-dependency installation and verify source provenance after every installation.
+`Dockerfile.fw_final` adds the pinned NeMo and NeMo-Run checkouts to the
+validated conversion image. Pass `NEMO_COMMIT` and `NEMO_RUN_COMMIT` alongside
+the same `MCORE_SHA`, `MCORE_REF` and `MBRIDGE_SHA` used by the conversion layer.
+Its support manifest keeps both Megatron distributions excluded from dependency
+installation and verifies source provenance after environment changes.
+
+The final image excludes Export-Deploy, Evaluator and `nvidia-lm-eval`, matching
+Bridge's Framework assembly. The base example skips the unused vLLM wheel.
+Ray's optional Java archive is removed, so Java workers and Python-to-Java
+cross-language calls are unsupported. Python Ray workloads keep their runtime.
+Framework sync preserves the inherited wandb, protobuf, sentencepiece and
+OmegaConf packages instead of replacing them. The system wandb-core binary is
+rebuilt against its owning interpreter's package version with patched Go modules.
 
 Image assembly runs provenance imports through `common/with_driverless_cuda.sh`.
 The wrapper exposes the native CUDA toolkit driver stub only to each build-time
@@ -78,11 +84,11 @@ MLM's current Bridge package provides conversion APIs. It does not provide the
 standalone `training`, `recipes`, `perf_recipes` or `diffusion` APIs. These images
 are not a drop-in replacement for standalone Bridge training jobs.
 
-The maintainer final-assembly follow-up also needs validated runtime dependencies,
+The final assembly also needs validated runtime dependencies,
 including FlashAttention-4, Transformer Engine and system and virtualenv wandb.
 This minimal conversion layer does not build those kernels. Before activating
 this image stack, validate those dependencies in its chosen runtime layer and
-run the unchanged final import/security checks. Keep legacy training jobs on
+run the final import and security checks. Keep legacy training jobs on
 their existing image until their API migration is separately complete.
 
 Real image-build, nightly and release source-selection runs remain required;
@@ -93,5 +99,7 @@ CPU context, syntax and fixture tests do not satisfy those execution criteria.
 The Framework base Dockerfile and its support inputs are adapted from
 [NVIDIA-NeMo/Megatron-Bridge](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/88c69034ade976b6fa21e9851c4d56b1274cb2ee/docker)
 at `88c69034ade976b6fa21e9851c4d56b1274cb2ee`, licensed under Apache-2.0.
+Final assembly dependency and security alignment is adapted from
+[Bridge commit `ac435bacf28ebce7227946efb11db05544988715`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/ac435bacf28ebce7227946efb11db05544988715).
 Each migrated file retains its original notices and identifies its source path.
 MLM's root project, root lock and existing Dockerfiles are unchanged.

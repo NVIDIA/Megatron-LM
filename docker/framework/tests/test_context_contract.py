@@ -118,6 +118,58 @@ class ContextTests(unittest.TestCase):
             ["bash", "-n", str(FRAMEWORK / "common/with_driverless_cuda.sh")], check=True
         )
 
+    def test_final_assembly_has_only_shipped_framework_sources(self):
+        """Removed evaluation projects cannot enter clone, sync or revision reporting."""
+        final = (FRAMEWORK / "Dockerfile.fw_final").read_text()
+        report = (FRAMEWORK / "common/print_sha.sh").read_text()
+        for removed in ("Export-Deploy", "Evaluator"):
+            with self.subTest(repository=removed):
+                self.assertNotIn(removed, final)
+                self.assertNotIn(removed, report)
+        for argument in ("NEMO_EXPORT_DEPLOY_COMMIT", "NEMO_EVALUATOR_COMMIT"):
+            self.assertNotIn(argument, final)
+        for repository in ("NeMo", "Run"):
+            self.assertIn(f"https://github.com/NVIDIA-NeMo/{repository}", final)
+            self.assertIn(f"{repository},/opt/{repository}", report)
+        self.assertIn('git -C /opt/NeMo fetch origin "$NEMO_COMMIT"', final)
+        self.assertIn("git fetch origin $NEMO_RUN_COMMIT", final)
+        self.assertIn(
+            "--no-install-package megatron-core --no-install-package megatron-bridge", final
+        )
+        self.assertIn('com.nvidia.bridge.source="NVIDIA/Megatron-LM"', final)
+
+    def test_final_assembly_preserves_runtime_wandb_and_security_steps(self):
+        """The inherited wandb keeps its patched build without a new virtualenv copy."""
+        final = (FRAMEWORK / "Dockerfile.fw_final").read_text()
+        self.assertIn('WANDB_VERSION=$(/usr/bin/python3 -c "import wandb;', final)
+        self.assertNotIn("WANDB_CORE_BIN=/opt/venv/", final)
+        for pin in (
+            "CRYPTO_VERSION=0.58.0",
+            "NET_VERSION=0.62.0",
+            "GRPC_VERSION=1.84.0",
+            "GO_VERSION=1.27.4",
+        ):
+            self.assertEqual(final.count(pin), 1, pin)
+        self.assertEqual(final.count("golang.org/x/net@v${NET_VERSION}"), 1)
+        self.assertIn("opencv-python-headless nvidia-dali-cuda130 pynvvideocodec", final)
+        self.assertNotIn("pynvvideocodec==", final)
+        self.assertIn('"fsspec[http]>=2026.6.0"', final)
+        self.assertIn("rm -f /opt/venv/lib/python3.12/site-packages/ray/jars/ray_dist.jar", final)
+        self.assertIn("uv cache clean", final)
+        for unneeded in ("xgrammar", "prometheus-fastapi-instrumentator", "python-multipart"):
+            self.assertNotIn(unneeded, final)
+
+    def test_target_architecture_is_declared_before_use(self):
+        """Automatic platform arguments need stage-local declarations before RUN."""
+        declared = False
+        for line in instructions(FRAMEWORK / "Dockerfile.fw_final"):
+            if line.startswith("FROM "):
+                declared = False
+            elif line == "ARG TARGETARCH" or line.startswith("ARG TARGETARCH="):
+                declared = True
+            elif "${TARGETARCH}" in line:
+                self.assertTrue(declared, line)
+
     def test_base_stage_interface_is_preserved(self):
         """Existing stage selection remains compatible with the migrated base."""
         base = (FRAMEWORK / "Dockerfile.fw_base").read_text()
