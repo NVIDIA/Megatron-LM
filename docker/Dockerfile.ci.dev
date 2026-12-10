@@ -129,7 +129,7 @@ ARG NVTE_CUDA_ARCHS="80;90;100"
 ARG NVTE_BUILD_THREADS_PER_JOB
 # Keep compiled wheels separate when the CPU or TE GPU targets change. The frontend
 # suffix forces TE to rebuild against the 1.33 headers rather than reuse an old wheel.
-RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS}-cudnn-fe-1.33,target=/root/.cache/uv \
+RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS}-cudnn-fe-1.33-flashmla-sm90,target=/root/.cache/uv \
     bash -ex <<"EOF"
     export TMS_CUDA_MAJOR="$("${CUDA_HOME:-/usr/local/cuda}"/bin/nvcc --version | sed -n 's/.*release \([0-9][0-9]*\).*/\1/p' | head -1)"
     test -n "$TMS_CUDA_MAJOR"
@@ -139,7 +139,7 @@ RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS}-cudnn-fe-1.33,targ
     FLASH_MLA_GROUP=""
     if [ "$IMAGE_TYPE" != "lts" ]; then
         FLASH_MLA_GROUP="--group no_pypi_wheels"
-        export FLASH_MLA_DISABLE_SM90=1 NVCC_THREADS=16 \
+        export FLASH_MLA_DISABLE_SM90=0 NVCC_THREADS=16 \
             CFLAGS="-I/usr/local/cuda/include/cccl" CXXFLAGS="-I/usr/local/cuda/include/cccl"
     fi
     uv venv ${UV_PROJECT_ENVIRONMENT} --system-site-packages
