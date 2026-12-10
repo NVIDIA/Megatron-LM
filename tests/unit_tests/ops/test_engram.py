@@ -95,6 +95,7 @@ def _host_transport(monkeypatch, size=2):
     transport.windows, transport.next_window_id = {}, 0
     transport.lookup_kernels, transport.exchange_kernels = {}, {}
     transport.barrier = Mock()
+    transport._drain_acks = Mock()
     transport.uniform_plan = None
     transport.device_view, transport.published, transport.failed = None, True, False
     # Every window the mocked communicator registered, in order.
@@ -330,6 +331,7 @@ def test_engram_clean_close_destroys_without_aborting(monkeypatch):
     table = SimpleNamespace(close=Mock())
     transport.windows[0] = SimpleNamespace(window=table)
     transport.close(clean=True)
+    transport._drain_acks.assert_called_once_with()
     transport.barrier.assert_called_once_with()
     table.close.assert_called_once_with()
     workspace.close.assert_called_once_with()
@@ -367,9 +369,12 @@ def test_engram_communicator_has_one_cta_and_no_nvls(runtime):
         assert config.nvls_host_mode == mode.DISABLE_TRANSPORT | mode.DISABLE_SYMMETRIC_MULTIMEM
 
 
-@pytest.mark.parametrize("has_gin,remote_only", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "has_gin,remote_only,direct",
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+)
 @pytest.mark.parametrize("word_bytes", [1, 4])
-def test_engram_device_exchange_compiles(runtime, has_gin, remote_only, word_bytes):
+def test_engram_device_exchange_compiles(runtime, has_gin, remote_only, direct, word_bytes):
     """Compile actual NCCL bitcode for Blackwell, including both signal protocols."""
     import cutlass
     import cutlass.cute as cute
@@ -384,14 +389,16 @@ def test_engram_device_exchange_compiles(runtime, has_gin, remote_only, word_byt
         make_fake_tensor(dtype, (cute.sym_int64(),), (1,)),
         make_fake_tensor(dtype, (cute.sym_int64(),), (1,)),
         make_fake_tensor(cutlass.Int64, (4, 4), (4, 1)),
-        make_fake_tensor(cutlass.Int64, (16,), (1,)),
+        make_fake_tensor(cutlass.Int64, (24,), (1,)),
         cutlass.Int64(4096),
         cutlass.Int64(65536),
+        cutlass.Int64(0),
         cutlass.Int64(264 // word_bytes),
         4,
         1,
         has_gin,
         remote_only,
+        direct,
         make_fake_stream(),
         options="--gpu-arch sm_100a",
     )
@@ -426,7 +433,7 @@ def test_engram_device_lookup_compiles(runtime, local_requests, data_bytes):
         # [tables, row ranks, (offset, stride)], as the count exchange delivers it.
         make_fake_tensor(cutlass.Int64, (2, 4, 2), (8, 2, 1)),
         make_fake_tensor(cutlass.Int64, (cute.sym_int64(),), (1,)),
-        make_fake_tensor(cutlass.Int64, (cute.sym_int64(),), (1,)),
+        make_fake_tensor(cutlass.Int64, (4, 4), (4, 1)),
         make_fake_tensor(dtype, (cute.sym_int64(),), (1,)),
         cutlass.Int64(16),
         data_bytes // word_bytes,
@@ -510,8 +517,15 @@ def test_engram_device_exchange_reuses_slots(device_group, stripes):
                 data = data.view(dtype).view(sum(splits), width)
                 expected = data.new_empty((sum(recv), width))
                 dist.all_to_all_single(expected, data, recv, splits, group=device_group)
-                for _ in range(3):
-                    actual = transport.exchange(data, plan)
+                for iteration in range(3):
+                    # Alternate staging and direct GIN puts. A producer can fill the registered
+                    # send area after the previous kernel completed its local NIC reads.
+                    source = data
+                    staging_bytes = 2 * transport.channels * stripes * transport.slot_bytes
+                    if iteration % 2 and transport.has_gin and data.nbytes <= staging_bytes:
+                        source = transport.buffer[: data.nbytes].view(dtype).view_as(data)
+                        source.copy_(data)
+                    actual = transport.exchange(source, plan)
                     torch.testing.assert_close(
                         actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0
                     )

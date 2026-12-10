@@ -1438,7 +1438,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes=(
             "Sorted-segment FP32 Triton row accumulation without atomics; integer bincount "
             "counts; the CuTe/NCCL exchange and lookup only copy bytes; replayed bit-exactly "
-            "under contention."
+            "under contention. Alternating slots retain peer credits across exchanges; the "
+            "GIN backward reuses the forward owner row order."
         ),
     ),
     KernelEntry(

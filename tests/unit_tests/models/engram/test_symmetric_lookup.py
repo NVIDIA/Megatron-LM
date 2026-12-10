@@ -142,8 +142,9 @@ def _expected_grads(full, ids, grad, embedding):
     return result
 
 
-def _empty_ranks_case(rank):
+def _empty_ranks_case(rank, retain_owner_requests):
     embedding, full, transport, lookup = _build(dist.group.WORLD)
+    transport.has_gin = retain_owner_requests
     assert embedding.tables[1].local_num_embeddings == (1 if rank < 2 else 0)
     for step in range(3):
         # Rank 0 requests nothing in the middle step; ranks 2 and 3 never own table 1 rows.
@@ -152,7 +153,11 @@ def _empty_ranks_case(rank):
         assert output.shape == (*ids.shape, DIM)
         assert torch.equal(output, _expected_rows(full, ids))
         grad = _upstream_grad(ids)
+        assert (transport.lookups[-1].owner_requests is not None) == retain_owner_requests
         output.backward(grad)
+        assert transport.last_exchange_row_bytes == DIM * grad.element_size() + (
+            0 if retain_owner_requests else 16
+        )
         for module, expected in zip(embedding.tables, _expected_grads(full, ids, grad, embedding)):
             assert torch.equal(module.weight.grad, expected)
             module.weight.grad = None
@@ -160,9 +165,16 @@ def _empty_ranks_case(rank):
     # gradient exchange, on every rank, including the empty requester.
     assert transport.exchanges == 3 * 4
 
+    # Even when only some ranks record autograd, every rank makes the same decision
+    # about sending local requests. No backward is scheduled for this mixed-mode pass.
+    with torch.set_grad_enabled(rank != 0):
+        assert torch.equal(lookup(ids), _expected_rows(full, ids))
+    assert transport.lookups[-1].owner_requests is None
 
-def test_cpu_empty_requester_and_empty_owners(tmp_path):
-    _spawn(tmp_path, _empty_ranks_case)
+
+@pytest.mark.parametrize("retain_owner_requests", [False, True])
+def test_cpu_empty_requester_and_empty_owners(tmp_path, retain_owner_requests):
+    _spawn(tmp_path, _empty_ranks_case, retain_owner_requests)
 
 
 def _duplicates_case(rank):
