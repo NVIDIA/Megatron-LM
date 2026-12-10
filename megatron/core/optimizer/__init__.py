@@ -1400,11 +1400,16 @@ def get_megatron_optimizer(
             must belong to a DistributedOptimizer. Unsupported modes reject an explicit recipe
             even when it selects nothing. The plan owns the counters for built-in rules.
             Two rules match when their classes and ``validation_key()`` results match.
+            Recipes support pipeline parallelism. For example, each stage can constrain an MLP
+            weight in a layer it owns. The ``pipeline_parallel`` and ``flextron_router_pp_sync``
+            flags mark individual parameters for gradient synchronization across stages. Selecting
+            a weight with either flag set, such as a Flextron router weight, raises
+            ``NotImplementedError`` even at pipeline size one because setup does not compare
+            norm rules across copies of these weights.
             All trainable tied embedding copies on one rank must share one rule or all be left
-            unselected. Weights marked ``pipeline_parallel`` or ``flextron_router_pp_sync``,
-            such as Flextron routers, are rejected at any pipeline size. Setup does not check
-            other weights that pipeline stages keep equal, such as position embeddings when
-            ``pg_collection.pos_embd`` spans stages; give each of their copies the same rule.
+            unselected. For other weights that pipeline stages keep equal, such as position
+            embeddings when ``pg_collection.pos_embd`` spans stages, callers must give each copy
+            the same rule because setup does not check them.
             This keyword and ``config.embedding_min_norm`` are mutually exclusive.
 
     Returns:
