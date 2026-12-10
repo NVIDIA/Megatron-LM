@@ -10,6 +10,11 @@ mock data with a 32000-token NullTokenizer, not the checkpoint's vocabulary. Mod
 not downloaded: constructing the recipe reads the Hugging Face config of MiniMaxAI/MiniMax-M3
 (or its cached copy).
 
+One setting differs from Bridge's: gradients are reduced in FP32, not BF16. MiniMax-M3 keeps its
+router weights in FP32, and on Megatron-LM main the precision-aware optimizer's gradient norm
+fails on mixed BF16/FP32 gradients (Megatron Core bug, fix in #10375). Reducing in FP32 keeps
+every gradient FP32.
+
 Launch with MLM's examples/bridge/recipes/run_recipe.py. On each of the 32 nodes, for example:
 
     MODULE=megatron.bridge.models.minimax.recipes.h100.minimax_m3
@@ -66,7 +71,10 @@ def minimax_m3_pretrain_256gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.optimizer.exp_avg_dtype = torch.bfloat16
     cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
     cfg.scheduler.lr_warmup_iters = 2000
-    cfg.ddp.grad_reduce_in_fp32 = False
+    # Bridge reduces gradients in BF16, but on Megatron-LM main the precision-aware optimizer's
+    # gradient norm fails on mixed BF16/FP32 gradients (Core bug, fix in #10375). Reducing in
+    # FP32 keeps every gradient FP32.
+    cfg.ddp.grad_reduce_in_fp32 = True
     cfg.ddp.data_parallel_sharding_strategy = "no_shard"
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_type = "NullTokenizer"

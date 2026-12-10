@@ -120,7 +120,6 @@ BRIDGE_SETTINGS = {
     "scheduler.start_weight_decay": 0.033,
     "scheduler.end_weight_decay": 0.033,
     "scheduler.weight_decay_incr_style": "constant",
-    "ddp.grad_reduce_in_fp32": False,
     "ddp.overlap_grad_reduce": True,
     "ddp.overlap_param_gather": True,
     "ddp.average_in_collective": True,
@@ -173,16 +172,25 @@ BRIDGE_SETTINGS = {
     "tokenizer.vocab_size": 32000,
 }
 
+# Deliberate differences from Bridge's finalized values. Bridge reduces gradients in BF16; on
+# Megatron-LM main the precision-aware optimizer's gradient norm fails on mixed BF16/FP32
+# gradients (#10375), so the recipe reduces them in FP32.
+DIFFERENCES_FROM_BRIDGE = {"ddp.grad_reduce_in_fp32": True}
+
 
 def _get(cfg, dotted):
     return functools.reduce(getattr, dotted.split("."), cfg)
 
 
 def test_recipe_keeps_bridge_settings():
-    """Batch, data, optimizer, schedule, precision, routing and parallelism match Bridge."""
+    """Batch, data, optimizer, schedule, precision, routing and parallelism match Bridge.
+
+    The only differences are the recorded ones in DIFFERENCES_FROM_BRIDGE.
+    """
     cfg = minimax_m3_pretrain_256gpu_h100_bf16_config()
     cfg.finalize()
     assert {key: _get(cfg, key) for key in BRIDGE_SETTINGS} == BRIDGE_SETTINGS
+    assert {key: _get(cfg, key) for key in DIFFERENCES_FROM_BRIDGE} == DIFFERENCES_FROM_BRIDGE
 
 
 def test_architecture_comes_from_the_hf_config(hf_config_reads):
