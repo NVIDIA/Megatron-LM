@@ -1,20 +1,9 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Unit tests for empty grid_thw handling in Qwen3VLVisionModel."""
 
 import os
+from collections.abc import Callable, Generator
 from types import SimpleNamespace
 
 import pytest
@@ -33,8 +22,11 @@ class _StubVisionModel(nn.Module):
     """Lightweight stand-in exercising Qwen3VLVisionModel.forward and _empty_output."""
 
     def __init__(
-        self, out_hidden_size: int = 32, deepstack_indexes=(2, 5), mixed_dtype: bool = False
-    ):
+        self,
+        out_hidden_size: int = 32,
+        deepstack_indexes: tuple[int, ...] = (2, 5),
+        mixed_dtype: bool = False,
+    ) -> None:
         super().__init__()
         self.config = SimpleNamespace(
             out_hidden_size=out_hidden_size, deepstack_visual_indexes=list(deepstack_indexes)
@@ -45,7 +37,7 @@ class _StubVisionModel(nn.Module):
         self.norm_weight = nn.Parameter(torch.ones(16, dtype=torch.float32))
         self.proj = nn.Linear(16, out_hidden_size, bias=False).to(dtype=dtype)
 
-    def patch_embed(self, hidden_states):
+    def patch_embed(self, hidden_states: torch.Tensor) -> torch.Tensor:
         raise AssertionError("patch_embed must not be called for empty grid_thw")
 
     _empty_output = Qwen3VLVisionModel._empty_output
@@ -55,7 +47,9 @@ class _StubVisionModel(nn.Module):
 class _StructuredVisionModel(nn.Module):
     """Multi-submodule stand-in mirroring Qwen3VLVisionModel's interleaved forward order."""
 
-    def __init__(self, hidden_size: int = 64, num_layers: int = 3, deepstack_indexes=(0,)):
+    def __init__(
+        self, hidden_size: int = 64, num_layers: int = 3, deepstack_indexes: tuple[int, ...] = (0,)
+    ) -> None:
         super().__init__()
         self.config = SimpleNamespace(
             out_hidden_size=hidden_size, deepstack_visual_indexes=list(deepstack_indexes)
@@ -76,7 +70,9 @@ class _StructuredVisionModel(nn.Module):
 
     _empty_output = Qwen3VLVisionModel._empty_output
 
-    def forward(self, hidden_states, grid_thw):
+    def forward(
+        self, hidden_states: torch.Tensor, grid_thw: torch.Tensor
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         if grid_thw.shape[0] == 0:
             return self._empty_output(hidden_states)
         h = self.patch_embed(hidden_states)
@@ -92,7 +88,7 @@ class _StructuredVisionModel(nn.Module):
         return self.merger(h), deepstack_outputs
 
 
-def test_empty_grid_shapes_dtype_and_zero_grad():
+def test_empty_grid_shapes_dtype_and_zero_grad() -> None:
     """Empty grid_thw returns zero-row outputs, keeps dtype under mixed precision, and attaches grads."""
     model = _StubVisionModel(out_hidden_size=24, deepstack_indexes=(1, 3, 5), mixed_dtype=True)
     empty_grid = torch.empty((0, 3), dtype=torch.long)
@@ -118,7 +114,7 @@ def test_empty_grid_shapes_dtype_and_zero_grad():
         assert torch.isfinite(p.grad).all()
 
 
-def test_empty_grid_frozen_parameters_no_error():
+def test_empty_grid_frozen_parameters_no_error() -> None:
     """When all vision parameters are frozen, empty grid_thw succeeds without requiring grad."""
     model = _StubVisionModel(out_hidden_size=16, deepstack_indexes=(0,))
     for p in model.parameters():
@@ -134,7 +130,7 @@ def test_empty_grid_frozen_parameters_no_error():
     assert deepstack[0].requires_grad is False
 
 
-def test_empty_grid_no_grad_skips_anchor_graph():
+def test_empty_grid_no_grad_skips_anchor_graph() -> None:
     """Under torch.no_grad(), empty grid_thw produces detached zero-row outputs with no autograd graph."""
     model = _StubVisionModel(out_hidden_size=16, deepstack_indexes=(0, 2))
     empty_grid = torch.empty((0, 3), dtype=torch.long)
@@ -153,7 +149,7 @@ def test_empty_grid_no_grad_skips_anchor_graph():
         assert feat.grad_fn is None
 
 
-def test_empty_grid_invokes_param_ready_callbacks_in_forward_order():
+def test_empty_grid_invokes_param_ready_callbacks_in_forward_order() -> None:
     """Empty-grid forward fires parameter-ready callbacks once per bucket in exact forward order."""
     model = _StructuredVisionModel(hidden_size=16, num_layers=3, deepstack_indexes=(0, 2))
     fired_order: list[str] = []
@@ -171,7 +167,7 @@ def test_empty_grid_invokes_param_ready_callbacks_in_forward_order():
     ]
     for label, submod in named_groups:
 
-        def _make_cb(name: str):
+        def _make_cb(name: str) -> Callable[[], None]:
             def _cb() -> None:
                 fired_order.append(name)
 
@@ -198,7 +194,7 @@ def test_empty_grid_invokes_param_ready_callbacks_in_forward_order():
 
 
 @pytest.fixture(scope="module")
-def _dist_env():
+def _dist_env() -> Generator[tuple[int, int, torch.device], None, None]:
     """Module-scoped 2-GPU NCCL process group shared across distributed tests in this file."""
     created_pg = False
     if not dist.is_initialized():
@@ -220,12 +216,14 @@ def _dist_env():
     int(os.environ.get("WORLD_SIZE", "1")) < 2 or not torch.cuda.is_available(),
     reason="Requires >=2 GPUs under torchrun to verify DDP synchronization",
 )
-def test_empty_grid_ddp_mixed_rank_backward_no_deadlock(_dist_env):
+def test_empty_grid_ddp_mixed_rank_backward_no_deadlock(
+    _dist_env: tuple[int, int, torch.device],
+) -> None:
     """Rank 0 processes an image while Rank 1 gets empty grid_thw; DDP backward stays in sync."""
     rank, world_size, device = _dist_env
 
     class _TwoBranchVision(nn.Module):
-        def __init__(self):
+        def __init__(self) -> None:
             super().__init__()
             self.config = SimpleNamespace(out_hidden_size=16, deepstack_visual_indexes=[0])
             self.input_tensor = None
@@ -234,7 +232,9 @@ def test_empty_grid_ddp_mixed_rank_backward_no_deadlock(_dist_env):
 
         _empty_output = Qwen3VLVisionModel._empty_output
 
-        def forward(self, hidden_states, grid_thw):
+        def forward(
+            self, hidden_states: torch.Tensor, grid_thw: torch.Tensor
+        ) -> tuple[torch.Tensor, list[torch.Tensor]]:
             if grid_thw.shape[0] == 0:
                 return self._empty_output(hidden_states)
             h = self.proj(hidden_states + self.pos_embed.weight[: hidden_states.shape[0]])
@@ -267,7 +267,9 @@ def test_empty_grid_ddp_mixed_rank_backward_no_deadlock(_dist_env):
     int(os.environ.get("WORLD_SIZE", "1")) < 2 or not torch.cuda.is_available(),
     reason="Requires >=2 GPUs under torchrun to verify Megatron DDP overlap_param_gather",
 )
-def test_empty_grid_megatron_ddp_overlap_param_gather_multi_bucket(_dist_env):
+def test_empty_grid_megatron_ddp_overlap_param_gather_multi_bucket(
+    _dist_env: tuple[int, int, torch.device],
+) -> None:
     """Megatron DDP with overlap_param_gather=True, align_param_gather=False, and >=3 buckets.
 
     Rank 0 processes a non-empty image while Rank 1 receives empty ``grid_thw`` across two
