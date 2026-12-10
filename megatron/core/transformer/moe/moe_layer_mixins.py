@@ -38,6 +38,25 @@ class TEPartialCaptureMoEMixin:
         The parent retains the residual. With EP overlap, the schedule owns the
         remaining work and receives (hidden_states, probs, shared_expert_output).
         """
+        if self.config.moe_megakernel_backend == "te":
+            # Unlike a token dispatcher, TE owns the complete eager expert path. Both
+            # partial scopes return three tensors and keep shared experts outside capture.
+            hidden_states, probs, routing_map = cuda_graph_output
+            nvtx_range_push(suffix="mlp")
+            try:
+                output = apply_module(self.megakernel_experts)(
+                    hidden_states,
+                    probs,
+                    routing_map,
+                    padding_mask,
+                    routing_preprocessed=(
+                        CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
+                    ),
+                )
+                return output, None
+            finally:
+                nvtx_range_pop(suffix="mlp")
+
         shared_expert_output, routing_map = None, None
         if (
             self.config.moe_shared_expert_intermediate_size is not None
@@ -130,6 +149,7 @@ class TEMoECudaGraphPartialCaptureSignal(Exception):
         - routed experts path outputs
           - hidden states, probs, and routing map for capturing router
           - hidden states and probs for capturing router and preprocess
+          - hidden states, compact probs, and expert indices for TE backend preprocessing
         - intermediate attributes of the token dispatcher (if capturing the preprocess step)
         - shared expert path output (if exists)
         """
@@ -137,6 +157,9 @@ class TEMoECudaGraphPartialCaptureSignal(Exception):
             # Capturing the router step returns three intermediate tensors:
             # hidden states, routing probabilities, and routing map.
             outputs = [hidden_states, self.kwargs['probs'], self.kwargs['routing_map']]
+        elif self.return_step == "te_preprocess":
+            # TE consumes fixed-width compact routes directly, without dispatcher attributes.
+            outputs = [self.kwargs[name] for name in ("hidden_states", "probs", "routing_map")]
         elif self.return_step == "preprocess":
             # Capturing the preprocess step returns two intermediate tensors:
             # hidden states and routing probabilities.

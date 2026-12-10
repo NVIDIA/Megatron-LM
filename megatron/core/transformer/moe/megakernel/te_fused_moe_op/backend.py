@@ -209,18 +209,43 @@ class TEFusedMoEOp(MegakernelBackend):
             padding_mask,
         )
 
+    def prepare_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        probs: torch.Tensor,
+        routing_map: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Prepare fixed-shape graph outputs without initializing EP or receiving tokens.
+
+        Preserve the logical hidden-state shape for the eager backend's output view.
+        The compact weights remain differentiable, including through padding masking.
+        Receive counts, buffers, and TE operand preparation belong to ``forward``.
+        """
+        weights, indices = self._routing_inputs(probs, routing_map, padding_mask)
+        return hidden_states.contiguous(), weights, indices
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         probs: torch.Tensor,
         routing_map: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
+        *,
+        routing_preprocessed: bool = False,
     ) -> torch.Tensor:
         """Run NCCL EP and grouped MLP, retaining per-forward routing state for backward."""
         from transformer_engine.pytorch import ep
 
         if hidden_states.dtype != torch.bfloat16:
             raise TypeError("The TE MoE backend requires BF16 hidden states")
+        if routing_preprocessed:
+            # Partial graph replay already produced compact, masked routing inputs.
+            weights, indices = probs, routing_map
+        else:
+            hidden_states, weights, indices = self.prepare_inputs(
+                hidden_states, probs, routing_map, padding_mask
+            )
         shape = hidden_states.shape
         tokens = hidden_states.reshape(-1, shape[-1]).contiguous()
         self._initialize_ep(tokens.shape[0])
@@ -242,7 +267,6 @@ class TEFusedMoEOp(MegakernelBackend):
             combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
         )
         mega_op = self._get_megamoe_op(buffer)
-        weights, indices = self._routing_inputs(probs, routing_map, padding_mask)
         experts, shared_experts = self._native_experts
         fc1_recipe = _get_fp8_autocast_recipe_for_quant_params(
             experts.linear_fc1.te_quant_params, experts.linear_fc1.training

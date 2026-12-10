@@ -4625,15 +4625,17 @@ class TransformerConfig(ModelParallelConfig):
         ), 'cuda_graph_modules must be empty when cuda_graph_impl="full_iteration".'
 
         if self.moe_megakernel_backend == "te" and self.cuda_graph_impl != "none":
-            if {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess} & set(
-                self.cuda_graph_modules
-            ):
+            if self.cuda_graph_impl != "transformer_engine" and {
+                CudaGraphModule.moe_router,
+                CudaGraphModule.moe_preprocess,
+            } & set(self.cuda_graph_modules):
                 raise ValueError(
-                    "The TE MoE backend requires whole-MoE CUDA graph capture; "
-                    "moe_router/moe_preprocess scopes are not supported"
+                    "The TE MoE backend supports moe_router/moe_preprocess partial capture "
+                    "only with cuda_graph_impl='transformer_engine'"
                 )
-            # Scope and legacy flags are normalized above. Attention and dense-MLP graphs
-            # leave MoE eager, so only graphs that include MoE need a fixed receive shape.
+            # Scope and legacy flags are normalized above. Mixer/dense-MLP graphs and TE
+            # router/preprocess graphs leave the expert backend eager. Only graphs including
+            # the expert dispatch/compute/combine need a fixed receive shape.
             captures_moe = (
                 self.cuda_graph_impl == "full_iteration"
                 or not self.cuda_graph_modules
