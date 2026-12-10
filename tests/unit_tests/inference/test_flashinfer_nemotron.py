@@ -48,7 +48,7 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
         activation_func_tanh_clamp_scale=16.0,
         inference_flashinfer_mxfp8_token_capacity=None,
     )
-    with pytest.warns(UserWarning, match="FlashInfer 0.7.7rc2"):
+    with pytest.warns(UserWarning, match=r"FlashInfer 0\.7\.7"):
         assert not supports_flashinfer_nemotron(config)
     api.refit_nemotron_mxfp8_weights = lambda: None
     assert supports_flashinfer_nemotron(config)
@@ -62,9 +62,9 @@ def test_nemotron_vlm_expert_conversion():
     import transformer_engine_torch as tex
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
-    from examples.inference.advanced.vlm_dynamic_inference import _quantize_vlm_experts
     from megatron.core.inference.moe.fused_moe import _mxfp8_grouped_mm
     from megatron.core.transformer.moe.experts import InferenceGroupedMLP
+    from megatron.inference.utils import quantize_model_weights_for_inference
 
     quantize = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=False)
     identity = torch.eye(128, dtype=torch.bfloat16, device="cuda")
@@ -80,7 +80,12 @@ def test_nemotron_vlm_expert_conversion():
         quantize(2 * identity), requires_grad=False
     )
 
-    _quantize_vlm_experts(model, "triton")
+    args = SimpleNamespace(
+        transformer_impl="inference_optimized",
+        fp8_recipe="mxfp8",
+        inference_grouped_gemm_backend="flashinfer",
+    )
+    assert quantize_model_weights_for_inference(model, args)
     activations = MXFP8Tensor.from_bf16(model.vision(identity), backend="triton")
     weight = model.experts._stack_mxfp8_linear_weight("linear_fc1", "triton")
     offsets = torch.tensor([128], device="cuda", dtype=torch.int32)

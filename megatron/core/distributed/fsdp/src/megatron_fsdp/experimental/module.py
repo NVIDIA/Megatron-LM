@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import cached_property
 from typing import cast
 from weakref import ref
 
@@ -31,7 +32,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from .context import FsdpContext, GradientFinalizationMode
 from .countdown import Countdown
-from .execution_order import ExecutionEvent, ExecutionOrder
+from .execution_order import ExecutionEvent
 from .module_utils import get_parameter_owner, is_in_backward
 from .parameter_group import (
     FsdpParameter,
@@ -118,7 +119,7 @@ class FsdpModule:
         # required to keep loading a state dict safe when ``schedule_policy.register_hooks`` is
         # False (i.e. execution hooks are disabled), so it must not be turned off
         # together with the auto-execution hooks below.
-        self.register_load_state_dict_pre_hook(FsdpModule._pre_load_state_dict)
+        cast(nn.Module, self).register_load_state_dict_pre_hook(FsdpModule._pre_load_state_dict)
         if schedule_policy.register_hooks:
             self._register_hooks()
         context.register_module(cast(nn.Module, self))
@@ -176,7 +177,9 @@ class FsdpModule:
 
         Without input gradients, PyTorch's module hook fires before internal
         backward. Defer that case to autograd completion instead.
-        Custom schedulers must call context.post_backward() after each microbatch's backward.
+        Custom schedulers that bypass the autograd completion callback must call
+        ``context.post_microbatch()`` after each microbatch's backward to release deferred
+        weights, then ``context.post_backward()`` once after the complete schedule.
         """
 
         def grad_checking_post_backward_hook(module, grad_input, _grad_output):
@@ -232,6 +235,7 @@ class FsdpModule:
                 continue
             yield from group.fsdp_parameters
 
+    @cached_property
     def _has_delayed_weight_gradients(self) -> bool:
         """Whether any owned trainable parameter computes its gradient in backward_dw()."""
         return any(
@@ -302,79 +306,62 @@ class FsdpModule:
             # A REGISTRATION order has no recomputation events.
             return not is_recomputing
 
-        self.unshard(Phase.FORWARD, prefetch=should_prefetch())
+        self.unshard(Phase.FORWARD)
+        if should_prefetch():
+            self._prefetch_parameter_groups(
+                Phase.FORWARD, self._schedule_policy.forward_prefetch_size
+            )
 
-    def unshard(self, phase: Phase | None = None, prefetch: bool = False) -> None:
-        """Unshard this FsdpModule's parameter groups immediately.
+    def unshard(self, phase: Phase | None = None, *, wait: bool = True) -> None:
+        """Enqueue this module's all-gather and optionally make compute wait for it.
 
         Args:
-            phase: In what phase this module runs. None unshards for every phase.
-            prefetch: Whether to also prefetch successors in the module order of
-                ``phase``, which must then be FORWARD or BACKWARD.
+            phase: Select the weights for this phase. None gathers both phases.
+            wait: Make the compute stream wait for the gather. Prefetch uses False.
 
-        External schedulers invoking this directly (rather than through the
-        automatic ``pre_forward`` hook) must first synchronize the all-gather
-        stream on the root by calling
-        ``context.allgather_stream.wait_stream(context.current_stream())``
-        before this when ``self.is_root()``; the automatic forward path
-        performs that root sync in ``pre_forward()`` immediately before this.
+        External schedulers must order the root's all-gather stream after the current
+        stream before issuing the gather.
         """
         with self._nvtx_range("unshard"):
-            compute_stream = self.context.current_stream()
-            self._unshard_parameter_groups(phase)
-            # Compute waits only for this FsdpModule's all-gather (the prefetch below is
-            # issued afterwards, so it is free to run concurrently with this FsdpModule).
-            with torch.cuda.stream(compute_stream):
+            if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
+                raise ValueError(
+                    f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
+                )
+            # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
+            # planes in backward, so gather them together with columnwise ones. Other dtype
+            # weights serve both phases already.
+            gather_phase = phase
+            if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
+                gather_phase = None
+            with torch.cuda.stream(self.context.allgather_stream):
+                for group in self._parameter_groups:
+                    group.unshard_parameters(gather_phase)
+
+            if not wait:
+                return
+            with torch.cuda.stream(self.context.current_stream()):
                 for group in self._parameter_groups:
                     group.wait_for_unshard(phase)
 
-            if not prefetch:
-                return
-            match phase:
-                case Phase.FORWARD:
-                    prefetch_size = self._schedule_policy.forward_prefetch_size
-                case Phase.BACKWARD:
-                    prefetch_size = self._schedule_policy.backward_prefetch_size
-                case _:
-                    raise ValueError(
-                        f"Prefetching requires a FORWARD or BACKWARD phase, got {phase!r}."
-                    )
-            order = self.context.execution_order
-            event = ExecutionEvent(cast(nn.Module, self), phase)
-            if order.peek() != event:
-                raise RuntimeError(
-                    "FSDP module calls diverged from the expected execution order "
-                    f"at position {order.position}: expected {order.peek()}, got {event}."
-                )
-            self._prefetch_parameter_groups(order, prefetch_size)
-
-    def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
+    def _prefetch_parameter_groups(self, phase: Phase, prefetch_size: int | None) -> None:
         """Prefetch successors of the current event and advance once."""
+        order = self.context.execution_order
+        event = ExecutionEvent(cast(nn.Module, self), phase)
+        if order.peek() != event:
+            raise RuntimeError(
+                "FSDP module calls diverged from the expected execution order "
+                f"at position {order.position}: expected {order.peek()}, got {event}."
+            )
         prefetched_size = 0
         for next_event in order.successors():
             if prefetch_size is not None and prefetched_size >= prefetch_size:
                 break
             fsdp_module = cast(FsdpModule, next_event.module)
-            fsdp_module._unshard_parameter_groups(next_event.phase)
+            fsdp_module.unshard(next_event.phase, wait=False)
             if prefetch_size is None:
                 break
             prefetched_size += fsdp_module.num_parameter_elements
         order.advance()
-
-    def _unshard_parameter_groups(self, phase: Phase | None) -> None:
-        """Ask each group to gather missing weights on the all-gather stream."""
-        if phase not in (Phase.FORWARD, Phase.BACKWARD, None):
-            raise ValueError(
-                f"Unsharding requires a FORWARD, BACKWARD, or None phase, got {phase!r}."
-            )
-        # Recomputation that does not re-enter this module's pre_forward reads MXFP8 rowwise
-        # planes in backward, so gather them together with columnwise ones. Other dtype
-        # weights serve both phases already.
-        if phase is Phase.BACKWARD and self._schedule_policy.unshard_all_planes_in_backward:
-            phase = None
-        with torch.cuda.stream(self.context.allgather_stream):
-            for group in self._parameter_groups:
-                group.unshard_parameters(phase)
 
     def _preallocate_partial_gradients(self) -> None:
         """Prepare the destination for fused weight gradients before backward."""
@@ -452,13 +439,13 @@ class FsdpModule:
         if (
             self.context.gradient_finalization_mode
             is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
-            and self._has_delayed_weight_gradients()
+            and self._has_delayed_weight_gradients
         ):
             raise RuntimeError(
                 "Delayed weight gradients require "
                 "context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER) "
                 "around backward and backward_dw(), then finish_grad_sync() before "
-                "the optimizer step. Use SKIP_OUTER for earlier accumulation calls."
+                "the optimizer step. Use REDUCE_INNER_ONLY for earlier accumulation calls."
             )
         self.phase = Phase.BACKWARD
         torch.cuda.nvtx.range_push(self._nvtx_label("backward"))
@@ -470,7 +457,11 @@ class FsdpModule:
             context.pre_backward()
 
         prefetch = not context.is_recording_execution_order
-        self.unshard(Phase.BACKWARD, prefetch=prefetch)
+        self.unshard(Phase.BACKWARD)
+        if prefetch:
+            self._prefetch_parameter_groups(
+                Phase.BACKWARD, self._schedule_policy.backward_prefetch_size
+            )
 
         # The previous module in backward order allocated this module's fused partial_grads;
         # the first module allocates its own. Wait even when the previous module is this one's
@@ -480,7 +471,7 @@ class FsdpModule:
         # With no fused reduce-scatter inputs, the event stays unrecorded and the wait is a no-op.
         context.current_stream().wait_event(self._partial_grad_preallocated)
         # Allocate the next module's while prefetching, ahead of this module's reduce-scatter, so
-        # that they are freed right after their own. unshard() advanced the order to that module.
+        # that they are freed right after their own. Weight prefetch advanced the execution order.
         if prefetch:
             next_event = context.execution_order.peek()
             if next_event is not None and next_event.phase is Phase.BACKWARD:
@@ -490,7 +481,11 @@ class FsdpModule:
         """Finish this module's backward and release weights when safe."""
         if self.phase is not Phase.BACKWARD:
             return
-        self.release_unsharded_storage()
+        if self._has_delayed_weight_gradients:
+            # Transformer Engine's backward_dw() still needs the full parameter binding.
+            self.release_unsharded_storage()
+        else:
+            self.reshard()
         self.phase = Phase.RESTING
         torch.cuda.nvtx.range_pop()
 
@@ -498,6 +493,12 @@ class FsdpModule:
         """Pack completed gradients and immediately launch their reductions."""
         self.context.validate_grad_sync()
         self._reduce_gradient_groups()
+        if self._has_delayed_weight_gradients:
+            # For two microbatches A and B, backward(A), backward(B), backward_dw(A), backward_dw(B)
+            # would make backward_dw(B) see the shard installed by backward_dw(A).
+            # Supporting that order is YAGNI for now: Megatron drains each microbatch's
+            # delayed wgrads before the next backward for this module.
+            self.bind_sharded_parameters()
 
     def _reduce_gradient_groups(self) -> None:
         """Pack gradients and launch their reductions.
@@ -519,7 +520,7 @@ class FsdpModule:
                 else:
                     self._accumulate_local_gradients(group)
 
-                if context.gradient_finalization_mode is GradientFinalizationMode.SKIP_OUTER:
+                if context.gradient_finalization_mode is GradientFinalizationMode.REDUCE_INNER_ONLY:
                     continue
                 # Finalize the DP-outer reduction. When overlap is enabled its stream is
                 # distinct, so it overlaps the following group's DP-inner reduce; the
