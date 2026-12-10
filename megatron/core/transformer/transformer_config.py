@@ -2148,24 +2148,6 @@ class TransformerConfig(ModelParallelConfig):
         if self.wide_residual is not None:
             if self.enable_mhc_connections:
                 raise ValueError("wide_residual and enable_mhc_connections are mutually exclusive.")
-            if (
-                self.cuda_graph_impl not in ("none", "full_iteration")
-                or self.enable_cuda_graph
-                or self.external_cuda_graph
-            ) and not (
-                self.cuda_graph_impl == "local"
-                and not self.enable_cuda_graph
-                and not self.external_cuda_graph
-                and normalize_inference_cuda_graph_scope(
-                    self.inference_cuda_graph_scope, self.cuda_graph_impl
-                )
-                == InferenceCudaGraphScope.block
-            ):
-                raise NotImplementedError(
-                    "wide_residual supports CUDA graphs only with "
-                    "cuda_graph_impl='full_iteration', or cuda_graph_impl='local' with "
-                    "inference_cuda_graph_scope='block'."
-                )
             if self.pipeline_model_parallel_size > 1:
                 raise NotImplementedError(
                     "wide_residual does not yet support pipeline_model_parallel_size > 1. "
@@ -3630,18 +3612,6 @@ class TransformerConfig(ModelParallelConfig):
                         "norms, and writes. Fine-grained activation offloading will skip "
                         f"{sorted(replay_owned_norms)} only on connected branches."
                     )
-            if self.cuda_graph_impl not in ("none", "full_iteration"):
-                raise ValueError(
-                    "'residual_stream' recomputation requires cuda_graph_impl='none' or "
-                    "'full_iteration': its Python checkpoint manager spans layers, so it cannot "
-                    "sit outside a per-layer CUDA graph, but a whole-step graph captures it."
-                )
-            if self.cuda_graph_impl == "full_iteration" and self.hidden_dropout > 0:
-                raise ValueError(
-                    "'residual_stream' recomputation with cuda_graph_impl='full_iteration' "
-                    "requires hidden_dropout=0: the recomputation does not restore the RNG state "
-                    "during graph capture, so backward would draw a different dropout mask."
-                )
         elif self.residual_stream_recompute_num_layers is not None:
             raise ValueError(
                 "residual_stream_recompute_num_layers requires selective recomputation with "
@@ -4724,6 +4694,37 @@ class TransformerConfig(ModelParallelConfig):
             "cuda_graph_impl='full_iteration', or cuda_graph_impl='local' with "
             "inference_cuda_graph_scope='block'."
         )
+
+        # Like the check above, these run after the deprecated CUDA graph options have been
+        # migrated and inference_cuda_graph_scope normalized, so they see the effective values.
+        if (
+            self.wide_residual is not None
+            and self.cuda_graph_impl not in ("none", "full_iteration")
+            and not (
+                self.cuda_graph_impl == "local"
+                and self.inference_cuda_graph_scope == InferenceCudaGraphScope.block
+            )
+        ):
+            raise NotImplementedError(
+                "wide_residual supports CUDA graphs only with "
+                "cuda_graph_impl='full_iteration', or cuda_graph_impl='local' with "
+                "inference_cuda_graph_scope='block'."
+            )
+        if self.recompute_granularity == "selective" and "residual_stream" in (
+            self.recompute_modules or []
+        ):
+            if self.cuda_graph_impl not in ("none", "full_iteration"):
+                raise ValueError(
+                    "'residual_stream' recomputation requires cuda_graph_impl='none' or "
+                    "'full_iteration': its Python checkpoint manager spans layers, so it cannot "
+                    "sit outside a per-layer CUDA graph, but a whole-step graph captures it."
+                )
+            if self.cuda_graph_impl == "full_iteration" and self.hidden_dropout > 0:
+                raise ValueError(
+                    "'residual_stream' recomputation with cuda_graph_impl='full_iteration' "
+                    "requires hidden_dropout=0: the recomputation does not restore the RNG state "
+                    "during graph capture, so backward would draw a different dropout mask."
+                )
 
         if (
             self.cuda_graph_impl == "full_iteration"

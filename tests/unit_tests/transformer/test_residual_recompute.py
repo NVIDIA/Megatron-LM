@@ -560,6 +560,18 @@ class TestResidualStreamRecomputeConfig:
         with pytest.raises(ValueError, match="requires hidden_dropout=0"):
             self._config_with_cuda_graphs(cuda_graph_impl="full_iteration", hidden_dropout=0.1)
 
+    @pytest.mark.parametrize(
+        "deprecated_cuda_graph",
+        [{"cuda_graph_modules": "full_iteration"}, {"cuda_graph_scope": "full_iteration"}],
+        ids=("cuda_graph_modules", "cuda_graph_scope"),
+    )
+    def test_rejects_hidden_dropout_under_migrated_full_iteration_cuda_graphs(
+        self, deprecated_cuda_graph
+    ):
+        """Deprecated options that enable full-iteration graphs are checked after migration."""
+        with pytest.raises(ValueError, match="requires hidden_dropout=0"):
+            self._config_with_cuda_graphs(hidden_dropout=0.1, **deprecated_cuda_graph)
+
     def test_rejects_per_layer_cuda_graphs(self):
         """wide_residual allows local block-scope graphs, but the recompute cannot sit in one."""
         with pytest.raises(ValueError, match="requires cuda_graph_impl='none' or 'full_iteration'"):
