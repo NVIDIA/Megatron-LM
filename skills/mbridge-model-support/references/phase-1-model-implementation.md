@@ -93,9 +93,12 @@ Phases 2 and 3 will be defined later; completing this guide completes Phase 1 on
 
 ## 1.3. Reference logits and distributed correctness
 
-Provide a reusable model-owned validation entrypoint rather than a succession of
-one-off commands. Reuse shared helpers where available. Its inputs and results
-must identify:
+Use the bundled [validate_logits.py](../scripts/validate_logits.py) and its
+[launch commands](running-validation.md#step-3-reference-logits) for ordinary
+logit comparison. Supply a model-owned adapter only when its documented input
+contract needs extending; keep the common capture and comparison code shared.
+Keep the runner's inputs and metrics, independent weight-coverage checks, and
+model-specific diagnostics together in the completion record:
 
 - Source/model revision, runtime versions, dtype, seed, exact input token IDs and
   masks/positions, checkpoint, and parallel layout.
@@ -145,7 +148,9 @@ Exercise diagnostic modes on the proxy before loading a full checkpoint.
   seed, topology, and step count. A short run (for example, 20 optimizer steps)
   should establish sensible initial loss and no immediate divergence. This is
   not a convergence or performance result.
-- Provide a reusable result checker. Require all expected optimizer steps,
+- Launch through [verify_training.py](../scripts/verify_training.py) using the
+  [step 4 commands](running-validation.md#step-4-basic-training). Its `check`
+  command requires all expected optimizer steps,
   finite losses and nonzero finite gradient norms, no skipped/NaN steps, expected
   consumed samples, checkpoint-load evidence, and a saved final checkpoint with
   metadata and nonempty shards. Run it only after every training process exits

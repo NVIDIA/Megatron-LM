@@ -23,6 +23,17 @@ Architecture/parallelism feasibility, proxy validation, and numerical diagnosis
 support those steps and are also part of Phase 1. The Phase 1 guide links to
 additional numerical checks when needed.
 
+Use the bundled scripts for Phase 1 steps 3 and 4:
+
+- [validate_logits.py](scripts/validate_logits.py): capture HF and distributed
+  Megatron logits, then compare with the 1% default gate.
+- [verify_training.py](scripts/verify_training.py): launch a native model recipe
+  and check basic training results.
+
+[Launch commands and supported inputs](references/running-validation.md) use
+existing real checkpoints. Proxy generation is model-specific: the implementing
+agent creates it when needed, then reuses these same validation scripts.
+
 Report completion by phase. Successful basic training verification completes
 Phase 1; it does not establish completion of Phases 2 or 3, production readiness,
 full-model convergence, or performance qualification. Do not infer requirements
