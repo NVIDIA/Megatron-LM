@@ -176,4 +176,4 @@ def forward_step(
                 output, loss_mask = output
     if loss_mask is not None:
         loss_mask = loss_mask.contiguous()
-    return output, partial(masked_next_token_loss, loss_mask)
+    return output, partial(masked_next_token_loss, loss_mask, model=model)

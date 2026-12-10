@@ -187,9 +187,12 @@ def get_batch(
 
 
 def masked_next_token_loss(
-    loss_mask: torch.Tensor, output_tensor: torch.Tensor
+    loss_mask: torch.Tensor, output_tensor: torch.Tensor, *, model: torch.nn.Module | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-    """Return the masked loss sum, valid-token count, and MLM reporting metrics."""
+    """Return the masked loss sum, valid-token count, and MLM reporting metrics.
+
+    ``model`` is unused; it keeps the signature shared by every MLM loss function.
+    """
     losses = output_tensor.view(-1).float()
     loss_mask = loss_mask.view(-1).float()
     loss = torch.sum(losses * loss_mask)
@@ -294,9 +297,5 @@ def forward_step(
             if isinstance(cfg.model, HybridModelConfig):
                 forward_args["cp_batch"] = cp_batch
             output = model(**forward_args)
-    loss_callback = (
-        partial(_loss_func, batch.get("loss_mask"), model=model)
-        if _loss_func is not None
-        else partial(masked_next_token_loss, batch.get("loss_mask"))
-    )
-    return output, loss_callback
+    loss_func = _loss_func or masked_next_token_loss
+    return output, partial(loss_func, batch.get("loss_mask"), model=model)
