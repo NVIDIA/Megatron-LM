@@ -43,6 +43,9 @@ below; export them before launching.
 
     NCCL_GRAPH_REGISTER=0 NCCL_NVLS_ENABLE=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     TORCH_NCCL_AVOID_RECORD_STREAMS=1 TORCH_NCCL_HIGH_PRIORITY=1
+
+Also export CUDA_DEVICE_MAX_CONNECTIONS=1, as Megatron-LM requires for tensor parallelism on
+Hopper: with it unset, DeepEP's dispatch can hang while the backward pass recomputes a layer.
 """
 
 import torch
