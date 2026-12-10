@@ -50,6 +50,7 @@ For NVIDIA GPU Cloud (NGC) container setup and all installation options, review 
 
 # Latest News
 
+- **[2026/12]** **Megatron Bridge contributions are now welcome in Megatron-LM!** Please submit new features and improvements directly to this repository. Explore the [`megatron/bridge/`](megatron/bridge/) folder and see the [migration guide](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for details.
 - **[2026/11]** **Megatron Bridge will be merged into the Megatron-LM repository.** See [Unified Megatron-LM](https://docs.nvidia.com/nemo/megatron-bridge/nightly/unified-megatron.html) for more details.
 - **[2026/11]** **[The Ultimate MoE Training Handbook](https://huggingface.co/spaces/huggingface/moe-blogpost)** - Hugging Face's hands-on guide to training MoE models with Megatron, covering routing, load balancing, expert parallelism, and training-to-serving workflows.
 - **[2026/10]** **[Scale Bitwise-Deterministic Pretraining with NVIDIA Megatron Core](https://developer.nvidia.com/blog/scale-bitwise-deterministic-pretraining-with-nvidia-megatron-core/)** - A guide to reproducing training runs, validating checkpoint resume, and reducing determinism overhead at scale with Megatron Core.
