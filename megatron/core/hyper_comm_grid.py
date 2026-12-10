@@ -2,6 +2,7 @@
 
 import inspect
 import itertools
+import logging as _std_logging
 import numbers
 import os
 from dataclasses import dataclass
@@ -9,8 +10,6 @@ from typing import Any, Optional, Union
 
 import numpy as np
 import torch.distributed as dist
-
-import logging as _std_logging
 
 from megatron.core._rank_utils import log_single_rank
 
@@ -47,6 +46,50 @@ def _can_use_local_sync(use_local_synchronization: bool) -> bool:
         )
     except (TypeError, ValueError):
         return False
+
+
+def _local_sync_advances_group_count() -> bool:
+    """Return True if PyTorch salts local-sync hashed group names with ``_world.group_count``."""
+    c10d = getattr(dist, "distributed_c10d", None)
+    world = getattr(c10d, "_world", None)
+    if world is None or not hasattr(world, "group_count"):
+        return False
+    hash_fn = getattr(c10d, "_hash_ranks_to_str", None)
+    code = getattr(hash_fn, "__code__", None)
+    return code is not None and "group_count" in getattr(code, "co_names", ())
+
+
+def _perform_nocolor_split_if_needed(count: int, backend: Optional[str] = None) -> None:
+    """Execute matching no-color splits on eager split-capable default PGs for skipped groups."""
+    if count <= 0 or not dist.is_initialized():
+        return
+    if backend is not None and str(backend).lower() in ("gloo", "mpi", "ucc"):
+        return
+    c10d = getattr(dist, "distributed_c10d", None)
+    get_split_source = getattr(c10d, "_get_split_source", None)
+    use_torchcomms = getattr(c10d, "_use_torchcomms_enabled", None)
+    default_pg = getattr(getattr(c10d, "_world", None), "default_pg", None)
+    if default_pg is None or get_split_source is None:
+        return
+    if use_torchcomms is not None and use_torchcomms():
+        return
+    bound_device = getattr(default_pg, "bound_device_id", None)
+    if bound_device is None:
+        return
+    split_from = get_split_source(default_pg)
+    if split_from is None or not hasattr(split_from, "perform_nocolor_split"):
+        return
+    for _ in range(count):
+        split_from.perform_nocolor_split(bound_device)
+
+
+def _advance_local_group_count(count: int = 1, backend: Optional[str] = None) -> None:
+    """Keep ``_world.group_count`` and eager split state aligned on non-member local-sync skips."""
+    if count <= 0:
+        return
+    if _local_sync_advances_group_count():
+        dist.distributed_c10d._world.group_count += count
+    _perform_nocolor_split_if_needed(count, backend=backend)
 
 
 _BASE_VIEW_NAME = "base"
@@ -296,16 +339,16 @@ class HyperCommGrid:
             local_ranks = self._gen_local_rank_list_for(
                 enum_view.shape, enum_view.dim_names, enum_dims, dist.get_rank()
             )
-            pg = (
-                dist.new_group(
+            if local_ranks:
+                pg = dist.new_group(
                     ranks=local_ranks,
                     backend=self.backend,
                     use_local_synchronization=True,
                     **kwargs,
                 )
-                if local_ranks
-                else getattr(getattr(dist, "GroupMember", None), "NON_GROUP_MEMBER", None)
-            )
+            else:
+                _advance_local_group_count(1, backend=self.backend)
+                pg = getattr(getattr(dist, "GroupMember", None), "NON_GROUP_MEMBER", None)
             label = (
                 unique_group_key
                 if self._is_base_pg_key(unique_group_key)
