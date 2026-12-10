@@ -1315,10 +1315,11 @@ class TestTop2Router:
     @pytest.mark.parametrize("with_padding_mask", [False, True])
     @pytest.mark.parametrize("per_token", [False, True])
     @pytest.mark.parametrize("precomputed_counts", [False, True])
+    @pytest.mark.parametrize("row_layout", ["unpacked_equal", "packed_equal", "packed_uneven"])
     def test_global_aux_loss_uneven_dp_gradient(
-        self, monkeypatch, with_padding_mask, per_token, precomputed_counts
+        self, monkeypatch, with_padding_mask, per_token, precomputed_counts, row_layout
     ):
-        """Unequal DP shards must give each valid token the centralized auxiliary gradient."""
+        """Packed and unpacked inputs must match the centralized auxiliary parameter gradient."""
         config = dataclasses.replace(
             self.transformer_config,
             moe_router_load_balancing_type="global_aux_loss",
@@ -1332,7 +1333,12 @@ class TestTop2Router:
             pytest.skip("requires multiple data-parallel ranks")
         monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
         # All ranks build the same unsharded example. Different slices enter the router.
-        lengths = [257 + rank for rank in range(group.size())]
+        packed = row_layout != "unpacked_equal"
+        params = PackedSeqParams(qkv_format="thd") if packed else None
+        lengths = [
+            257 + rank if row_layout == "packed_uneven" else 257
+            for rank in range(group.size())
+        ]
         total = sum(lengths)
         start = sum(lengths[: group.rank()])
         valid = lengths[group.rank()]
@@ -1359,12 +1365,24 @@ class TestTop2Router:
         routes = torch.zeros_like(scores, dtype=torch.bool)
         routes[:valid].scatter_(1, choices.narrow(0, start, valid), True)
         masked_scores = scores * mask[:, None]
+        _, _, global_count = get_tokens_per_expert_and_token_count(
+            routing_map=None if precomputed_counts else routes,
+            reduce_group=group,
+            topk=router.topk,
+            with_padding_mask=with_padding_mask,
+            local_tokens_per_expert=routes.sum(dim=0) if precomputed_counts else None,
+            num_local_tokens=scores.shape[0],
+            require_exact_counts=packed,
+        )
+        assert global_count == total
+        assert isinstance(global_count, int) == (not with_padding_mask and not packed)
         attached = router._apply_global_aux_loss(
             scores,
             masked_scores,
             None if precomputed_counts else routes,
             with_padding_mask,
             local_tokens_per_expert=routes.sum(dim=0) if precomputed_counts else None,
+            packed_seq_params=params,
         )
         (attached.sum() * 0).backward()
         torch.testing.assert_close(router.global_tokens_per_expert, counts)

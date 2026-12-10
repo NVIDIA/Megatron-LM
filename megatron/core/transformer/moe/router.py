@@ -797,6 +797,7 @@ class TopKRouter(Router):
         routing_map: Optional[torch.Tensor],
         with_padding_mask: bool = False,
         local_tokens_per_expert: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
     ):
         """Apply the global auxiliary loss for the given scores and routing map.
 
@@ -807,6 +808,8 @@ class TopKRouter(Router):
         if global_aux_loss_coeff == 0:
             return probs
 
+        packed_rows = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+
         # Use unified function to compute tokens_per_expert and num_tokens
         global_tokens_per_expert, local_num_tokens, total_num_tokens = (
             get_tokens_per_expert_and_token_count(
@@ -814,7 +817,7 @@ class TopKRouter(Router):
                 reduce_group=self.tp_dp_cp_group,
                 with_padding_mask=with_padding_mask,
                 topk=self.topk,
-                require_exact_counts=True,
+                require_exact_counts=packed_rows,
                 local_tokens_per_expert=local_tokens_per_expert,
                 num_local_tokens=scores_for_aux_loss.shape[0],
             )
@@ -1281,7 +1284,11 @@ class TopKRouter(Router):
             local_tokens_per_expert=aux_tokens_per_expert,
         )
         probs = self._apply_global_aux_loss(
-            probs, scores_for_aux_loss, None, local_tokens_per_expert=aux_tokens_per_expert
+            probs,
+            scores_for_aux_loss,
+            None,
+            local_tokens_per_expert=aux_tokens_per_expert,
+            packed_seq_params=packed_seq_params,
         )
         return probs, top_indices
 
@@ -1482,6 +1489,7 @@ class TopKRouter(Router):
                     scores_for_aux_loss,
                     routing_map_for_aux_loss,
                     with_padding_mask=padding_mask is not None,
+                    packed_seq_params=packed_seq_params,
                 )
 
         # Optionally apply expert bias
