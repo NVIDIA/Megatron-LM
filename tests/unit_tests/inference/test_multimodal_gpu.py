@@ -445,6 +445,17 @@ def _assert_step(admission, step, finished):
 
 def _install_forward_trace(engine):
     trace, original_forward = [], engine.controller._dynamic_step_forward_logits
+    original_dummy_forward = engine.controller._run_dummy_base_forward
+    in_dummy_forward = [False]
+
+    def traced_dummy_forward(input_ids, position_ids):
+        # Idle tp_ep ranks (TP > 1 included) run a dummy forward whose row 0 keeps a stale
+        # request ID; mark it so tests can tell it from a real forward.
+        in_dummy_forward[0] = True
+        try:
+            original_dummy_forward(input_ids, position_ids)
+        finally:
+            in_dummy_forward[0] = False
 
     def traced_forward(input_ids, position_ids):
         active_slice = slice(
@@ -466,10 +477,12 @@ def _install_forward_trace(engine):
                 "embeddings": (None if embeddings is None else embeddings.detach().cpu().clone()),
                 "logits": engine.controller._all_logits_cuda.detach().cpu().clone(),
                 "graphed": engine.context.using_cuda_graph_this_step(),
+                "dummy": in_dummy_forward[0],
             }
         )
 
     engine.controller._dynamic_step_forward_logits = traced_forward
+    engine.controller._run_dummy_base_forward = traced_dummy_forward
     return trace
 
 
@@ -844,7 +857,9 @@ def test_chunk_boundaries_inside_media_match_unchunked_real_model(
         chunk_engine.add_request(request_id=31, prompt=prompt, sampling_params=params, **media)
         chunk_admitted = chunk_engine.get_request(31)
         chunk_finished = _drain(chunk_engine)
-    request_steps = [step for step in chunk_trace if step["request_ids"] == [31]]
+    request_steps = [
+        step for step in chunk_trace if step["request_ids"] == [31] and not step["dummy"]
+    ]
     assert baseline_encoder.call_count == chunk_encoder.call_count == 1
     assert [step["kv_offsets"] for step in request_steps] == expected_offsets
     assert [step["query_lengths"] for step in request_steps] == expected_query_lengths
