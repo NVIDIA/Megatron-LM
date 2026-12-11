@@ -1701,7 +1701,8 @@ class TransformerConfig(ModelParallelConfig):
     inference_flashinfer_backend: Literal["trtllm", "cutlass", "auto"] = "trtllm"
     """FlashInfer kernel for MXFP8 experts. TRT-LLM is the default. For tanh-clamped
     squared ReLU, CUTLASS computes the same activation and can be faster at high concurrency.
-    With `auto`, eligible models can use a specialized kernel and all others use TRT-LLM."""
+    For clamped MXFP8, `auto` selects TRT-LLM when the global expert count is divisible by
+    four and greater than the router top-k. Otherwise it selects CUTLASS."""
 
     moe_training_matches_inference: bool = False
     """Run the training MoE forward through generation's FlashInfer routed MXFP8 or
