@@ -632,7 +632,11 @@ class DBuffer:
             )
         elif symmetric:
             symmetric_reduce_scatter(
-                self.local_buffer, out.local_buffer, out.offset - self.offset, group
+                self.local_buffer,
+                out.local_buffer,
+                out.offset - self.offset,
+                group,
+                barrier_channel(self.mesh, axis),
             )
         else:
             chunks = self._peer_chunks(self, placements, axis)
