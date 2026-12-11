@@ -344,6 +344,11 @@ class TransformerConfig(ModelParallelConfig):
     test_mode: bool = False
     """Whether to run real-time tests."""
 
+    project_only_supervised_tokens: bool = False
+    """In eager, single-row TP1 HybridModel training, project only nonzero loss-mask
+    positions through the language-model head. Skipped positions return zero loss.
+    Fully masked batches and output layers with forward hooks use the full projection."""
+
     calculate_per_token_loss: bool = False
     """Whether cross entropy loss is calculated over the actual number of non-padded tokens in the
     global batch, versus the default behavior of assuming all tokens are non-padded."""
