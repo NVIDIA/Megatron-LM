@@ -7,8 +7,8 @@ with a wrapper that masks the upper expert indices before delegating, and
 must save/restore ``router.expert_bias`` around the call (regression
 guard for the prior permanent-mutation bug).
 
-The soft-mask path goes through ``topk_softmax_with_capacity``, which
-requires real MoE plumbing — covered by integration tests, not here.
+The soft-mask path goes through ``topk_softmax_with_capacity``. Only its
+expert-bias token counts are checked here; integration tests cover the rest.
 
 Run with:
     torchrun --nproc_per_node=1 -m pytest tests/unit_tests/elastification/test_flextron_topk_router_elasticity_manager.py
@@ -25,7 +25,7 @@ from megatron.elastification.flextron_elasticity_hooks import (
 )
 
 
-def _config(num_moe_experts=8, soft_mask=False, flex_hetero_moe_expert=False):
+def _config(num_moe_experts=8, soft_mask=False, flex_hetero_moe_expert=False, **kwargs):
     return SimpleNamespace(
         flextron=True,
         soft_mask=soft_mask,
@@ -33,6 +33,7 @@ def _config(num_moe_experts=8, soft_mask=False, flex_hetero_moe_expert=False):
         num_moe_experts=num_moe_experts,
         moe_expert_int_list=[num_moe_experts, num_moe_experts // 2],
         hybrid_layer_pattern="E",
+        **kwargs,
     )
 
 
@@ -184,6 +185,47 @@ class TestFlextronTopKRouterElasticityManager:
         assert torch.isinf(router.seen[:, 4:]).all()
         # The bias attribute must remain None — no accidental clone-binding.
         assert router.expert_bias is None
+
+    @pytest.mark.parametrize(
+        ("capacity_factor", "pad_to_capacity", "dispatched"),
+        [(None, False, [14, 10, 7, 1]), (1.0, False, [8, 8, 7, 1]), (1.0, True, [8, 8, 8, 8])],
+    )
+    def test_soft_mask_counts_expert_bias_tokens_before_dropping(
+        self, capacity_factor, pad_to_capacity, dispatched
+    ):
+        """The expert bias balances the router's selection, so the soft-mask
+        path must count tokens before dropping and padding change the map."""
+        cfg = _config(
+            num_moe_experts=4,
+            soft_mask=True,
+            deterministic_mode=False,
+            moe_expert_capacity_factor=capacity_factor,
+            moe_pad_expert_input_to_capacity=pad_to_capacity,
+            moe_router_enable_expert_bias=True,
+            moe_router_group_topk=None,
+            moe_router_load_balancing_type="none",
+            moe_router_num_groups=None,
+            moe_router_pre_softmax=False,
+            moe_router_score_function="sigmoid",
+            moe_router_topk=2,
+            moe_router_topk_scaling_factor=None,
+            moe_token_drop_policy="probs",
+        )
+        router = _StubRouter(expert_bias=torch.zeros(4))
+        router.apply_z_loss = lambda logits: logits
+        router.local_tokens_per_expert = torch.zeros(4, dtype=torch.int64)
+        mgr = FlextronTopKRouterElasticityManager(cfg)
+        mgr.attach_hooks(router)
+        # One-hot on the full-experts choice (index 0 of moe_expert_int_list = 4 experts).
+        mgr.set_elasticity_params(router_moe_expert=(torch.tensor([1.0, 0.0]), 4))
+
+        # 16 tokens pick 2 of 4 experts 14, 10, 7 and 1 times; at factor 1.0 the capacity is 8.
+        pairs = torch.tensor([[0, 1]] * 9 + [[0, 2]] * 5 + [[1, 2]] + [[2, 3]])
+        logits = torch.zeros(16, 4).scatter(1, pairs, 1.0).unsqueeze(1)
+        _, routing_map = router.routing(logits)
+
+        assert routing_map.sum(dim=0).tolist() == dispatched
+        assert router.local_tokens_per_expert.tolist() == [14, 10, 7, 1]
 
     def test_detach_restores_original_routing(self):
         cfg = _config()
