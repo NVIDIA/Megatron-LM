@@ -28,6 +28,9 @@ from megatron.core.inference.sampling.flashinfer_sampling import FlashInferSampl
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.text_generation_controllers.text_generation_controller import (
+    TextGenerationController,
+)
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
@@ -3441,14 +3444,24 @@ class TestDynamicContext:
 
     @pytest.mark.internal
     @rounder_override(64)
-    @pytest.mark.parametrize("is_hybrid_model", [False, True])
-    def test_ep_dummy_step_keeps_a_hidden_chunked_prefill(self, is_hybrid_model):
-        """An idle EP dummy step can run while the context holds a chunked prefill hidden
-        between chunks, e.g. when its next chunk does not fit. The step must give the request's
-        row and counts back: a reset would free its KV blocks and the next chunk would run on a
-        block table of -1."""
+    @pytest.mark.parametrize(
+        "is_hybrid_model, reserve_dummy_slot",
+        [(False, False), (True, False), (True, True)],
+        ids=["dense", "hybrid", "hybrid-reserved-dummy-slot"],
+    )
+    def test_ep_dummy_step_keeps_a_hidden_chunked_prefill(
+        self, is_hybrid_model, reserve_dummy_slot
+    ):
+        """An idle async EP dummy base step can run while the context holds a chunked prefill
+        hidden between chunks, when its next chunk could not be admitted in that step. The step
+        must give the request's row and counts back: a context reset would free its KV blocks
+        and recurrent state, and its next chunk would run on a block table of -1."""
         if is_hybrid_model:
-            ctx = self._get_hybrid_ep_context(num_cuda_graphs=16, enable_chunked_prefill=True)
+            ctx = self._get_hybrid_ep_context(
+                num_cuda_graphs=16,
+                enable_chunked_prefill=True,
+                reserve_recurrent_state_dummy_slot=reserve_dummy_slot,
+            )
         else:
             ctx = self._get_dynamic_context(
                 params_dtype=torch.float32,
@@ -3481,9 +3494,20 @@ class TestDynamicContext:
             state_idx = ctx.mamba_metadata.request_to_mamba_state_idx[0].item()
             free_state_slots = ctx.mamba_metadata.mamba_state_free_slot_count
 
-        ctx.initialize_attention_state(is_expert_parallel_dummy_cuda_graph_step=True)
-        assert ctx.using_cuda_graph_this_step()
-        ctx.end_expert_parallel_dummy_step()
+        # The controller's idle dummy base step on this context, with its forward stubbed.
+        def dummy_step_context_init(is_dummy_forward):
+            assert is_dummy_forward
+            ctx.initialize_attention_state(is_expert_parallel_dummy_cuda_graph_step=True)
+            assert ctx.using_cuda_graph_this_step()
+            assert ctx.request_to_kv_block_ids[0, 0] == ctx.kv_block_allocator.dummy_block_idx
+            return None, None, None
+
+        controller = SimpleNamespace(
+            inference_wrapped_model=SimpleNamespace(inference_context=ctx),
+            _dynamic_step_context_init=dummy_step_context_init,
+            _run_dummy_base_forward=lambda input_ids, position_ids: None,
+        )
+        TextGenerationController._run_dummy_async_sched_base_step(controller)
 
         assert ctx.chunked_prefill_request_id == 7
         assert (ctx.total_request_count, ctx.paused_request_count, ctx.active_token_count) == (

@@ -299,10 +299,19 @@ class TestAsyncSchedulePhaseAgreement(_DynamicInferenceEngineTestBase):
         Utils.destroy_model_parallel()
 
     @classmethod
-    def _run(cls, agreed, prompt_lengths, num_tokens_to_generate=4, **config):
-        """Run the prompts to completion. Returns the context's state before every step, the
-        hidden-chunk state seen by every idle dummy base step, and every launch as (its step,
-        the step's vote, whether the launch is decode-only)."""
+    def _run(
+        cls,
+        agreed,
+        prompt_lengths,
+        num_tokens_to_generate=4,
+        refused_chunk_steps=(),
+        spans_replicas=True,
+        **config,
+    ):
+        """Run the prompts to completion, refusing to continue a chunked prefill in the steps
+        `refused_chunk_steps`. Returns the context's state before every step, the hidden-chunk
+        state seen by every idle dummy base step, and every launch as (its step, the step's
+        vote, whether the launch is decode-only)."""
         env = cls._build_test_env(
             _DynamicEngineTestConfig(
                 num_requests=0,
@@ -324,8 +333,8 @@ class TestAsyncSchedulePhaseAgreement(_DynamicInferenceEngineTestBase):
             return torch.zeros(1, tokens, controller.vocab_size, device="cuda")
 
         controller.inference_wrapped_model.run_one_forward_step = zero_logits
-        # The tp_ep group spans two replicas.
-        controller._moe_dispatch_spans_ranks = lambda: True
+        # The tp_ep group spans two replicas, or holds one.
+        controller._moe_dispatch_spans_ranks = lambda: spans_replicas
         dummy_base_steps = []
         dummy_base_step = controller._run_dummy_async_sched_base_step
 
@@ -355,7 +364,14 @@ class TestAsyncSchedulePhaseAgreement(_DynamicInferenceEngineTestBase):
 
             context.agree_on_moe_decode_only = record_vote
             context.initialize_attention_state = record_launch
-        assert context.moe_step_phase_is_agreed == agreed
+            assert context.moe_step_phase_is_agreed
+
+        if refused_chunk_steps:
+            # As when the continuing chunk gets no KV block or token budget in that step.
+            can_schedule_chunk = engine._can_schedule_chunked_prefill
+            engine._can_schedule_chunked_prefill = lambda req: (
+                len(trace) - 1 not in refused_chunk_steps and can_schedule_chunk(req)
+            )
 
         sampling_params = SamplingParams(
             num_tokens_to_generate=num_tokens_to_generate, termination_id=-1, top_k=1
@@ -429,6 +445,31 @@ class TestAsyncSchedulePhaseAgreement(_DynamicInferenceEngineTestBase):
         paused_steps = {step for step, (_, _, paused, *_) in enumerate(trace) if paused}
         paused_votes = [vote for step, vote, _ in launches if step in paused_steps]
         assert paused_votes and all(paused_votes)
+
+    @torch.inference_mode()
+    @pytest.mark.parametrize("agreed", [False, True])
+    def test_idle_dummy_base_step_keeps_a_hidden_chunk(self, agreed):
+        """A chunk whose continuation is refused in step 2 (as when it gets no KV block) stays
+        hidden in the context while nothing else is active, so with two replicas that step runs
+        the idle dummy base step. The dummy step must give the chunk back: the prompt then
+        prefills in steps 0, 1, 3 and 4, exactly as with a single replica, which runs no dummy
+        step. A context reset would drop the chunk and free its KV blocks."""
+        refused = (2,)
+        expected, single_replica_dummy_steps, _ = self._run(
+            agreed,
+            [256],
+            refused_chunk_steps=refused,
+            spans_replicas=False,
+            enable_chunked_prefill=True,
+        )
+        trace, dummy_base_steps, _ = self._run(
+            agreed, [256], refused_chunk_steps=refused, enable_chunked_prefill=True
+        )
+        assert single_replica_dummy_steps == []
+        # Step 2's dummy base step ran while request 0's chunk was hidden.
+        assert dummy_base_steps[0] == 0
+        assert trace == expected
+        assert [chunk for chunk, *_ in trace[:6]] == [-1, 0, 0, 0, 0, -1]
 
 
 @pytest.mark.parametrize(

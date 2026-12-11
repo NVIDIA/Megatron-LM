@@ -2886,8 +2886,8 @@ class TextGenerationController(MTPControllerMixin):
     def _run_dummy_async_sched_base_step(self) -> None:
         """Run the base-forward half of an async EP step after local work finishes.
 
-        The context may still hold paused requests or a chunked prefill hidden between chunks;
-        the dummy step sets them aside and gives them back.
+        The context may still hold a chunked prefill hidden between chunks, whose next chunk
+        could not be admitted this step; the dummy step sets its row aside and gives it back.
         """
         context = self.inference_wrapped_model.inference_context
 

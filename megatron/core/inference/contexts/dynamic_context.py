@@ -1166,9 +1166,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         )
         self._moe_replicas_agree_decode_only = False
         self.use_bounded_mxfp8_rows = False
-        # Requests an expert-parallel dummy step sets aside (see
-        # add_dummy_requests_for_expert_parallel_step).
-        self._dummy_step_held_requests = None
+
+        # The rows and counts of a hidden chunked prefill that an expert-parallel dummy step
+        # sets aside (see add_dummy_requests_for_expert_parallel_step).
+        self._dummy_step_hidden_chunk = None
 
         # Allocate per-step dispatcher buffers upfront so update_metadata never
         # triggers an allocation inside a captured CUDA graph.
@@ -3100,15 +3101,14 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         We setup minimal state such that initialize_attention_state and the forward
         pass can run without error.
 
-        The context may still hold requests without any active one: paused requests, or a
-        chunked prefill hidden between chunks. Their counts and the request rows the dummy
-        step writes are set aside here, and end_expert_parallel_dummy_step() restores them.
+        A chunked prefill request between chunks can still be held, hidden past the request
+        rows. Its row and the counts are set aside here, and end_expert_parallel_dummy_step()
+        restores them.
 
         Called AFTER the EP sync so graph_dimensions reflects the agreed-upon graph.
         """
-        # The dummy request takes row 0 and the step ends with a context reset, so no request
-        # may be resident (evict_overflow_paused_requests never leaves paused requests without
-        # an active one).
+        # The dummy request takes row 0, so no request may be resident
+        # (evict_overflow_paused_requests never leaves paused requests without an active one).
         assert (
             self.paused_request_count == 0
         ), f"EP dummy step with {self.paused_request_count} paused requests resident"
@@ -3119,35 +3119,25 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         T = graph_dimensions.token_count
         dummy_block_idx = self.kv_block_allocator.dummy_block_idx
 
-        # 0. Set aside the requests the context still holds.
-        assert self.total_request_count == self.paused_request_count, (
-            "An expert-parallel dummy step runs only without active requests, but "
-            f"{self.total_request_count - self.paused_request_count} are active"
-        )
-        self._dummy_step_held_requests = None
-        if self.total_request_count > 0 or self.chunked_prefill_request_id != -1:
+        # 0. A chunked prefill request between chunks stays hidden in row total_request_count
+        #    (row 0 here), keeping its KV blocks and recurrent state, until its next chunk
+        #    re-adds it. Set aside the counts and the rows the dummy requests overwrite.
+        self._dummy_step_hidden_chunk = None
+        if self.chunked_prefill_request_id != -1:
             rows = slice(0, N)
             held_rows = [
                 self.request_query_lengths,
                 self.request_kv_length_offsets,
                 self.request_to_kv_block_ids,
-                self.request_in_prefill_status_tensor,
             ]
             if self.mtp_metadata.enabled:
                 held_rows.append(self.mtp_metadata.request_matched_prefix_blocks)
             if self.is_hybrid_model:
                 held_rows.append(self.mamba_metadata.request_to_mamba_state_idx)
-            self._dummy_step_held_requests = dict(
-                counts=(
-                    self.total_request_count,
-                    self.paused_request_count,
-                    self.active_token_count,
-                    self.num_prefill_requests,
-                ),
-                rows=[(tensor, tensor[rows].clone()) for tensor in held_rows],
+            self._dummy_step_hidden_chunk = (
+                (self.total_request_count, self.active_token_count, self.num_prefill_requests),
+                [(tensor, tensor[rows].clone()) for tensor in held_rows],
             )
-            self.paused_request_count = 0
-            self.request_in_prefill_status_tensor[rows] = 0
 
         # 1. Request counts and token count.
         self.total_request_count = N
@@ -3217,28 +3207,24 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
     def end_expert_parallel_dummy_step(self) -> None:
         """Clear an expert-parallel dummy step's state once its forward is launched.
 
-        A context without requests is reset, keeping its prefix cache and counters. Requests
-        that add_dummy_requests_for_expert_parallel_step() set aside (paused requests, or a
-        chunked prefill hidden between chunks) get their rows and counts back instead: a reset
-        would drop them and free their KV blocks.
+        The context is reset, keeping its prefix cache and counters, unless it holds a chunked
+        prefill hidden between chunks: a reset would drop that request and free its KV blocks,
+        and its next chunk would run on a block table of -1. The step then gives back the rows
+        and counts that add_dummy_requests_for_expert_parallel_step() set aside.
         """
-        held = self._dummy_step_held_requests
-        self._dummy_step_held_requests = None
+        held = self._dummy_step_hidden_chunk
+        self._dummy_step_hidden_chunk = None
         if held is None:
             self.reset(preserve_prefix_cache=True, preserve_counters=True)
             return
+        counts, rows = held
         if self.is_hybrid_model and self.mamba_metadata.dummy_state_idx is None:
             # Return the recurrent-state slots the dummy rows allocated.
-            dummy_rows = self.total_request_count - self.paused_request_count
-            self.mamba_metadata.free_slots(torch.arange(dummy_rows))
-        for tensor, rows in held["rows"]:
-            tensor[: rows.shape[0]] = rows
-        (
-            self.total_request_count,
-            self.paused_request_count,
-            self.active_token_count,
-            self.num_prefill_requests,
-        ) = held["counts"]
+            self.mamba_metadata.free_slots(torch.arange(self.total_request_count))
+        for tensor, saved_rows in rows:
+            tensor[: saved_rows.shape[0]] = saved_rows
+        self.total_request_count, self.active_token_count, self.num_prefill_requests = counts
+        self.reset_attention_state()
 
     @contextmanager
     def counts_after_update(self):
