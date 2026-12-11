@@ -3874,7 +3874,7 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
         ctrl._sampling.chain_speculative_sampling = chain_spy
         ctrl._dynamic_step_sample_logits_and_verify_tokens(input_ids)
         assert len(chain_results) == (1 if rejection else 0)
-        assert ctrl._mtp_draft_row_of_request is None
+        assert ctrl._mtp_draft_request_ids is None
 
         accepted = ctrl._accepted_token_counts_per_request[:n].tolist()
         sampled = ctrl._sampled_tokens_cuda[:n]

@@ -272,7 +272,7 @@ class _Controller(MTPControllerMixin):
             if self._mtp_rejection_enabled()
             else None
         )
-        self._mtp_draft_row_of_request = None
+        self._mtp_draft_request_ids = None
         self._imported_mtp_draft_q = {}
 
 
@@ -490,7 +490,7 @@ class TestControllerRejectionSampling:
             row in greedy_rows for row in range(n)
         ]
         assert (ctx.active_request_metadata["top_k"] != 1).all()
-        assert r.plan.rows == sampled_rows
+        assert r.plan.rows.tolist() == sampled_rows
         for row in greedy_rows:
             assert torch.equal(
                 ctrl._sampled_mtp_tokens_cuda[:, row], draft_logits[:, row].argmax(-1)
@@ -546,8 +546,8 @@ class TestControllerRejectionSampling:
                 depth, draft_logits[depth], n
             )
         ctrl._record_mtp_draft_rows(ctx, n)
-        # Request 3 resumes from a pause and was not in the last draft loop.
-        del ctrl._mtp_draft_row_of_request[int(ctx.request_ids[3])]
+        # Row 3 now holds a request resumed from a pause, which was not in the last draft loop.
+        ctx.request_ids[3] = 999
         # Request 0's verified drafts differ from what was drafted (e.g. replaced upstream).
         inputs = torch.cat(
             [torch.zeros(n, 1, dtype=torch.long, device=DEVICE), ctrl._sampled_mtp_tokens_cuda.T],
@@ -564,9 +564,9 @@ class TestControllerRejectionSampling:
 
         ctrl._sampling.chain_speculative_sampling = spy
         plan = ctrl._mtp_rejection_plan(n)
-        assert plan.rows == [0, 1, 2]
-        # The map is consumed: a second verification without a new draft loop is exact match.
-        assert ctrl._mtp_draft_row_of_request is None
+        assert plan.rows.tolist() == [0, 1, 2]
+        # The record is consumed: a second verification without a new draft loop is exact match.
+        assert ctrl._mtp_draft_request_ids is None
         assert ctrl._mtp_rejection_plan(n) is None
 
         output = ctrl._sample_speculative_verify_rows(target_logits, None, n, 0, plan)
@@ -605,7 +605,7 @@ class TestControllerRejectionSampling:
 
         ctrl._sampling.chain_speculative_sampling = spy
         plan = ctrl._mtp_rejection_plan(n)
-        assert plan.draft_rows == perm
+        assert plan.draft_rows.tolist() == perm
         output = ctrl._sample_speculative_verify_rows(target_logits, None, n, 0, plan)
         ctrl._apply_mtp_rejection_sampling(output, target_logits, None, inputs.reshape(-1), plan)
         assert torch.equal(captured["drafts"], drafts)
@@ -663,7 +663,7 @@ class TestControllerRejectionSampling:
                         assert torch.equal(imported_q, exported_q)
                         decode.import_mtp_draft_q(rid, imported_q, exported_drafts)
                 plan = verifier._mtp_rejection_plan(n)
-                assert plan.rows == list(range(n))
+                assert plan.rows.tolist() == list(range(n))
                 assert len(plan.imported) == (n if path == "imported" else 0)
                 output = verifier._sample_speculative_verify_rows(target_logits, None, n, 0, plan)
                 inputs = torch.cat([base, drafts], dim=1).reshape(-1)
@@ -685,6 +685,198 @@ class TestControllerRejectionSampling:
         rates = {path: (acc >= 1).double().mean().item() for path, (_, acc) in stats.items()}
         sigma = math.sqrt(2 * alpha * (1 - alpha) / (n * rounds))
         assert abs(rates["imported"] - rates["collocated"]) < 5 * sigma + 1e-3, rates
+
+
+# ---------------------------------------------------------------------------
+# Rejection plan and verify-row selection vs a per-request reference loop
+# ---------------------------------------------------------------------------
+
+
+def _reference_plan(draft_request_ids, request_ids, is_greedy):
+    """Per-request loop: non-greedy requests the last draft loop drafted for, by request id."""
+    row_of_request = {rid: row for row, rid in enumerate(draft_request_ids)}
+    rows, draft_rows = [], []
+    for row, (rid, greedy) in enumerate(zip(request_ids, is_greedy)):
+        if not greedy and rid in row_of_request:
+            rows.append(row)
+            draft_rows.append(row_of_request[rid])
+    return rows, draft_rows
+
+
+def _reference_kept_rows(rows, num_decode, num_prefill, stride, num_depths):
+    """Verify rows sampled independently (and their requests) when `rows` are planned."""
+    row_request = torch.cat(
+        [
+            torch.arange(num_decode).repeat_interleave(stride),
+            torch.arange(num_decode, num_decode + num_prefill),
+        ]
+    )
+    keep = torch.ones(row_request.numel(), dtype=torch.bool)
+    for row in rows:
+        keep[row * stride : row * stride + num_depths + 1] = False
+    kept = keep.nonzero().squeeze(1)
+    return kept.tolist(), row_request[kept].tolist()
+
+
+class _PlanCtx:
+    """Context with only what the plan reads: absolute `request_ids`, active-relative metadata."""
+
+    def __init__(self, paused, request_ids, is_greedy):
+        self.paused_request_count = paused
+        self.request_ids = torch.tensor([-7] * paused + request_ids, dtype=torch.int32)
+        self.active_request_metadata = {"is_greedy": torch.tensor(is_greedy, dtype=torch.bool)}
+
+    def active_sampling_filter_flags(self):
+        return True, True
+
+
+class TestRejectionPlanMatchesReference:
+    """The vectorized plan and keep mask select the same rows, in the same order, as the loop."""
+
+    @staticmethod
+    def _check(ctrl, draft_ids, paused, ids, greedy, num_prefill, num_depths):
+        num_spec = ctrl.num_speculative_tokens
+        ctrl.num_mtp_depths = num_depths
+        draft_ctx = _PlanCtx(3, draft_ids, [False] * len(draft_ids))
+        ctrl.inference_wrapped_model.inference_context = draft_ctx
+        ctrl._record_mtp_draft_rows(draft_ctx, len(draft_ids))
+
+        ctx = _PlanCtx(paused, ids + [10_000 + i for i in range(num_prefill)], greedy)
+        ctrl.inference_wrapped_model.inference_context = ctx
+        num_decode = len(ids)
+        plan = ctrl._mtp_rejection_plan(num_decode)
+        ref_rows, ref_draft_rows = _reference_plan(draft_ids, ids, greedy[:num_decode])
+        if not ref_rows:
+            assert plan is None
+            return
+        assert plan.rows.tolist() == ref_rows
+        assert plan.draft_rows.tolist() == ref_draft_rows
+        assert plan.rows_gpu.tolist() == ref_rows
+        assert plan.draft_rows_gpu.tolist() == ref_draft_rows
+
+        calls = []
+
+        def sample_kernel(logits, n, context, *, gather_indices, token_to_request_index, **_):
+            calls.append((n, gather_indices.tolist(), token_to_request_index.tolist()))
+            return torch.arange(n, device=logits.device)
+
+        ctrl._sampling = SimpleNamespace(sample_kernel=sample_kernel)
+        total = num_decode * (num_spec + 1) + num_prefill
+        logits = torch.zeros(total, 1, device=DEVICE)
+        output = ctrl._sample_speculative_verify_rows(logits, None, num_decode, num_prefill, plan)
+        kept, kept_requests = _reference_kept_rows(
+            ref_rows, num_decode, num_prefill, num_spec + 1, num_depths
+        )
+        expected = torch.full((total,), -1, dtype=torch.int64)
+        expected[kept] = torch.arange(len(kept))
+        assert torch.equal(output.cpu(), expected)
+        assert calls == ([(len(kept), kept, kept_requests)] if kept else [])
+
+    def test_random_mixes(self):
+        """Greedy mixes, paused offsets, resumed/stale and finished requests, reordering."""
+        gen = torch.Generator().manual_seed(0)
+        num_spec, n = 3, 4
+        ctx = _Ctx([1.0] * n, [0] * n, [0.0] * n)
+        ctrl = _Controller(ctx, None, num_spec, VOCAB, "rejection")
+        for trial in range(60):
+            size = [1, 2, 7, 64, 512][trial % 5]
+            pool = torch.randperm(4 * size + 4, generator=gen)[: 2 * size + 2].tolist()
+            draft_ids = pool[:size]
+            # Survivors in a new order, minus finished ones, plus resumed / new requests.
+            keep = torch.rand(size, generator=gen) > 0.25
+            ids = [rid for rid, k in zip(draft_ids, keep.tolist()) if k]
+            ids += pool[size : size + int(torch.randint(0, size + 1, (1,), generator=gen))]
+            ids = [ids[i] for i in torch.randperm(len(ids), generator=gen).tolist()]
+            num_prefill = int(torch.randint(0, 3, (1,), generator=gen))
+            greedy_frac = [0.0, 0.5, 1.0][trial % 3]
+            greedy = (torch.rand(len(ids) + num_prefill, generator=gen) < greedy_frac).tolist()
+            paused = int(torch.randint(0, 4, (1,), generator=gen))
+            num_depths = 1 + trial % num_spec
+            self._check(ctrl, draft_ids, paused, ids, greedy, num_prefill, num_depths)
+
+    def test_edge_cases(self):
+        """Empty plans, every planned row, and a plan covering every decode request."""
+        num_spec, n = 2, 4
+        ctx = _Ctx([1.0] * n, [0] * n, [0.0] * n)
+        ctrl = _Controller(ctx, None, num_spec, VOCAB, "rejection")
+        cases = [
+            ([5, 6, 7], 0, [7, 5, 6], [False] * 3, 0),  # reordered, all planned, no kept rows
+            ([5, 6, 7], 2, [7, 5, 6], [False] * 3 + [True], 1),  # + one kept prefill row
+            ([5, 6, 7], 0, [8, 9], [False] * 2, 0),  # only resumed requests: empty plan
+            ([5, 6, 7], 1, [7, 6, 5], [True] * 3, 0),  # all greedy: empty plan
+            ([5], 0, [5], [False], 0),
+            ([5, 6, 5], 0, [6, 5], [False] * 2, 0),  # repeated draft id: its last row
+            ([3, 1, 2], 0, [], [], 2),  # no decode requests
+        ]
+        for draft_ids, paused, ids, greedy, num_prefill in cases:
+            self._check(ctrl, draft_ids, paused, ids, greedy, num_prefill, num_spec)
+        # No draft loop since the last verification (or an empty one): no plan.
+        ctrl.inference_wrapped_model.inference_context = _PlanCtx(0, [5], [False])
+        assert ctrl._mtp_rejection_plan(1) is None
+        ctrl._record_mtp_draft_rows(_PlanCtx(0, [], []), 0)
+        assert ctrl._mtp_rejection_plan(1) is None
+
+    def test_imported_requests_match_reference(self):
+        """Disaggregated imports: consumed by their first sampled, undrafted verification, kept
+        while greedy or drafted, dropped once their request left the context."""
+
+        def reference(draft_ids, ids, greedy, imported, live):
+            row_of_request = {rid: row for row, rid in enumerate(draft_ids)}
+            rows, draft_rows, plan_imported = [], [], {}
+            for row, (rid, is_greedy) in enumerate(zip(ids, greedy)):
+                if is_greedy:
+                    continue
+                draft_row = row_of_request.get(rid)
+                if draft_row is None:
+                    entry = imported.pop(rid, None)
+                    if entry is None:
+                        continue
+                    plan_imported[len(rows)] = entry
+                    draft_row = -1
+                rows.append(row)
+                draft_rows.append(draft_row)
+            for rid in [rid for rid in imported if rid not in live]:
+                del imported[rid]
+            return rows, draft_rows, plan_imported
+
+        gen = torch.Generator().manual_seed(1)
+        num_spec, n = 2, 4
+        ctrl = _Controller(_Ctx([1.0] * n, [0] * n, [0.0] * n), None, num_spec, VOCAB, "rejection")
+        for trial in range(40):
+            size = [1, 5, 64, 512][trial % 4]
+            pool = torch.randperm(8 * size + 8, generator=gen)[: 3 * size + 3].tolist()
+            draft_ids = pool[:size] if trial % 5 else []  # some steps: no draft loop, imports only
+            ids = [rid for rid in pool[: 2 * size] if bool(torch.rand(1, generator=gen) < 0.7)]
+            ids = ids or pool[:1]
+            ids = [ids[i] for i in torch.randperm(len(ids), generator=gen).tolist()]
+            greedy = (torch.rand(len(ids), generator=gen) < 0.3).tolist()
+            paused = int(torch.randint(0, 3, (1,), generator=gen))
+            # Imports among drafted, undrafted and departed requests.
+            import_ids = [rid for rid in pool if bool(torch.rand(1, generator=gen) < 0.3)]
+            entries = {rid: (torch.tensor([rid]), torch.tensor([rid])) for rid in import_ids}
+
+            draft_ctx = _PlanCtx(0, draft_ids, [False] * len(draft_ids))
+            ctrl._record_mtp_draft_rows(draft_ctx, len(draft_ids))
+            ctrl._imported_mtp_draft_q = dict(entries)
+            ctx = _PlanCtx(paused, ids, greedy)
+            ctx.total_request_count = paused + len(ids)
+            ctrl.inference_wrapped_model.inference_context = ctx
+            plan = ctrl._mtp_rejection_plan(len(ids))
+
+            ref_imported = dict(entries)
+            live = set(ctx.request_ids[: ctx.total_request_count].tolist())
+            ref_rows, ref_draft_rows, ref_plan_imported = reference(
+                draft_ids, ids, greedy, ref_imported, live
+            )
+            assert ctrl._imported_mtp_draft_q.keys() == ref_imported.keys()
+            if not ref_rows:
+                assert plan is None
+                continue
+            assert plan.rows.tolist() == ref_rows
+            assert plan.draft_rows.tolist() == ref_draft_rows
+            assert plan.draft_rows_gpu.tolist() == [max(row, 0) for row in ref_draft_rows]
+            assert list(plan.imported) == list(ref_plan_imported)
+            assert all(plan.imported[i] is ref_plan_imported[i] for i in ref_plan_imported)
 
 
 # ---------------------------------------------------------------------------

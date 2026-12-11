@@ -197,7 +197,7 @@ def test_sampled_mtp_handoff_verifies_first_drafts_with_transferred_q(transport_
             assert kv_meta[MTP_VERIFICATION_KEY] == "rejection"
             assert kv_meta[MTP_DRAFT_SAMPLE_METHOD_KEY] == "probabilistic"
             drafts = kv_meta["resume_tokens"][1:]
-            row = controller._mtp_draft_row_of_request[101]
+            row = controller._mtp_last_draft_row(101)
             q_ref = controller._mtp_draft_probs[:, row].cpu()
             assert drafts == controller._sampled_mtp_tokens_cuda[:depth, row].tolist()
             decoded = decode_mtp_draft_q(
