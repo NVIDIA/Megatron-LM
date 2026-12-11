@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import hashlib
 import warnings
 from unittest import mock
 
@@ -15,8 +16,11 @@ from megatron.core.inference.inference_request import (
     DynamicVLMInferenceRequest,
     FinishedRequestRecord,
     InferenceRequest,
+    LiveRequestSnapshot,
     OffloadedRequestPayload,
+    ResumedGeneration,
     Status,
+    _serialize_inference_value,
     compute_block_hashes_batched,
     compute_media_cache_key,
     deserialize_ndarray,
@@ -26,7 +30,9 @@ from megatron.core.inference.inference_request import (
     serialize_multimodal_data,
     serialize_ndarray,
     serialize_tensor,
+    split_packed_media_items,
     unwrap_serialized_tensors,
+    update_inference_hash,
 )
 from megatron.core.inference.sampling_params import SamplingParams
 
@@ -124,15 +130,35 @@ def test_serialization_helpers_round_trip():
     assert out["tokens"] == [4, 5, 6]
 
 
+@pytest.mark.parametrize(
+    "value, python_value",
+    [
+        (np.int64(3), 3),
+        (np.float32(1.5), 1.5),
+        (np.bool_(True), True),
+        ([np.int64(0), np.int64(1)], [0, 1]),
+        ({"fps": [np.float32(30.0)]}, {"fps": [30.0]}),
+    ],
+)
+def test_numpy_scalars_hash_and_serialize_like_python_values(value, python_value):
+    def digest(data):
+        hash_obj = hashlib.sha256()
+        update_inference_hash(hash_obj, data)
+        return hash_obj.digest()
+
+    assert digest(value) == digest(python_value)
+    assert _serialize_inference_value(value) == _serialize_inference_value(python_value)
+
+
 def test_prepared_multimodal_data_protects_computed_identity():
     prepared = prepare_multimodal_data({"image": [b"image"]})
     wire = serialize_multimodal_data(prepared)
-    expected_key = wire["media_cache_key"]
-    wire["media_cache_key"] = "forged"
+    expected_key = wire["media_hash_keychain"]
+    wire["media_hash_keychain"] = "forged"
     wire["image"].append(b"different-image")
 
     fresh_wire = serialize_multimodal_data(prepared)
-    assert fresh_wire["media_cache_key"] == expected_key
+    assert fresh_wire["media_hash_keychain"] == expected_key
     assert fresh_wire["image"] == [b"image"]
 
 
@@ -147,7 +173,7 @@ def test_preexpanded_multimodal_request_round_trip():
 
     resolved = resolve_multimodal_data_for_engine(wire)
     assert resolved["media_tokens_preexpanded"] is True
-    assert resolved["media_cache_key"] == wire["media_cache_key"]
+    assert resolved["media_hash_keychain"] == wire["media_hash_keychain"]
     assert torch.equal(resolved["imgs"], media["image"]["imgs"])
     assert torch.equal(resolved["imgs_sizes"], media["image"]["imgs_sizes"])
 
@@ -170,6 +196,44 @@ def test_preprocessed_video_timing_metadata_round_trip():
     assert resolved["video_fps"] == [29.97]
 
 
+def test_nested_multimodal_values_round_trip_through_msgpack():
+    media = {
+        "image": {
+            "imgs": torch.ones(1, 2, 4),
+            "imgs_sizes": torch.tensor([[2, 2]]),
+            "metadata": {
+                "array": np.array([1, 2], dtype=np.int32),
+                "parts": (torch.tensor([3]), bytearray(b"raw"), None),
+            },
+        }
+    }
+
+    wire = serialize_multimodal_data(media)
+    unpacked = msgpack.unpackb(msgpack.packb(wire, use_bin_type=True), raw=False)
+    resolved = resolve_multimodal_data_for_engine(unpacked)
+
+    assert np.array_equal(resolved["metadata"]["array"], np.array([1, 2], dtype=np.int32))
+    assert isinstance(resolved["metadata"]["parts"], tuple)
+    assert torch.equal(resolved["metadata"]["parts"][0], torch.tensor([3]))
+    assert resolved["metadata"]["parts"][1:] == (b"raw", None)
+
+
+def test_tag_shaped_lists_round_trip_as_lists():
+    media = {
+        "image": {
+            "imgs": torch.ones(1, 2, 4),
+            "imgs_sizes": torch.tensor([[2, 2]]),
+            "metadata": [["tuple", [1, 2]], ["tensor", {"user": "data"}]],
+        }
+    }
+
+    wire = serialize_multimodal_data(media)
+    unpacked = msgpack.unpackb(msgpack.packb(wire, use_bin_type=True), raw=False)
+    resolved = resolve_multimodal_data_for_engine(unpacked)
+
+    assert resolved["metadata"] == [["tuple", [1, 2]], ["tensor", {"user": "data"}]]
+
+
 def test_gym_style_compact_multimodal_request_omits_preexpanded_flag():
     wire = serialize_multimodal_data(
         {"image": {"imgs": torch.ones(1, 2, 4), "imgs_sizes": torch.tensor([[2, 2]])}}
@@ -182,8 +246,8 @@ def test_multimodal_serialization_generates_stable_content_keys():
     raw_a = serialize_multimodal_data({"image": [b"same-image"]})
     raw_b = serialize_multimodal_data({"image": [b"same-image"]})
     raw_c = serialize_multimodal_data({"image": [b"different-image"]})
-    assert raw_a["media_cache_key"] == raw_b["media_cache_key"]
-    assert raw_a["media_cache_key"] != raw_c["media_cache_key"]
+    assert raw_a["media_hash_keychain"] == raw_b["media_hash_keychain"]
+    assert raw_a["media_hash_keychain"] != raw_c["media_hash_keychain"]
 
     tensor_a = serialize_multimodal_data(
         {
@@ -209,9 +273,90 @@ def test_multimodal_serialization_generates_stable_content_keys():
             }
         }
     )
-    assert tensor_a["media_cache_key"] == tensor_b["media_cache_key"]
+    assert tensor_a["media_hash_keychain"] == tensor_b["media_hash_keychain"]
     # Shape participates in identity even when the flattened bytes are equal.
-    assert tensor_a["media_cache_key"] != tensor_c["media_cache_key"]
+    assert tensor_a["media_hash_keychain"] != tensor_c["media_hash_keychain"]
+
+
+def test_two_raw_images_get_one_ordered_key_each():
+    keychain = serialize_multimodal_data({"image": [b"first", b"second"]})["media_hash_keychain"]
+    reordered = serialize_multimodal_data({"image": [b"second", b"first"]})["media_hash_keychain"]
+
+    assert keychain == (
+        compute_media_cache_key("image", b"first"),
+        compute_media_cache_key("image", b"second"),
+    )
+    assert reordered == keychain[::-1]
+
+
+def _packed_media(modality):
+    """Two packed images or videos; with patch_dim 2 a 4x4 frame is 4 patches, a 2x4 frame is 2."""
+    if modality == "static":
+        return {"imgs": torch.arange(24.0).reshape(3, 1, 2, 4), "num_tiles": torch.tensor([2, 1])}
+    imgs = torch.arange(30.0).reshape(1, 10, 3)
+    if modality == "image":
+        return {"imgs": imgs[:, :6], "imgs_sizes": torch.tensor([[4, 4], [2, 4]])}
+    return {
+        "imgs": imgs,
+        "imgs_sizes": torch.tensor([[4, 4], [4, 4], [2, 4]]),
+        "num_frames": torch.tensor([2, 1]),
+        "video_frame_indices": [[0, 1], [0]],
+        "video_fps": [30.0, 24.0],
+    }
+
+
+def _packed_media_items(modality):
+    packed = _packed_media(modality)
+    if modality == "static":
+        imgs, num_tiles = packed["imgs"], packed["num_tiles"]
+        return [
+            {"imgs": imgs[:2], "num_tiles": num_tiles[:1]},
+            {"imgs": imgs[2:], "num_tiles": num_tiles[1:]},
+        ]
+    imgs, sizes = packed["imgs"], packed["imgs_sizes"]
+    if modality == "image":
+        return [
+            {"imgs": imgs[:, :4], "imgs_sizes": sizes[:1]},
+            {"imgs": imgs[:, 4:], "imgs_sizes": sizes[1:]},
+        ]
+    return [
+        {
+            "imgs": imgs[:, :8],
+            "imgs_sizes": sizes[:2],
+            "num_frames": packed["num_frames"][:1],
+            "video_frame_indices": [[0, 1]],
+            "video_fps": [30.0],
+        },
+        {
+            "imgs": imgs[:, 8:],
+            "imgs_sizes": sizes[2:],
+            "num_frames": packed["num_frames"][1:],
+            "video_frame_indices": [[0]],
+            "video_fps": [24.0],
+        },
+    ]
+
+
+@pytest.mark.parametrize("modality", ["static", "image", "video"])
+def test_packed_media_gets_one_key_per_image_or_video(modality):
+    wire_modality = "video" if modality == "video" else "image"
+    keychain = serialize_multimodal_data({wire_modality: _packed_media(modality)})[
+        "media_hash_keychain"
+    ]
+    items = _packed_media_items(modality)
+
+    assert keychain == tuple(compute_media_cache_key(wire_modality, item) for item in items)
+    # Each key equals the key of that item sent on its own.
+    for key, item in zip(keychain, items):
+        assert serialize_multimodal_data({wire_modality: item})["media_hash_keychain"] == (key,)
+
+
+def test_split_packed_media_items_keeps_single_items_and_unpacked_input_whole():
+    single = {"imgs": torch.ones(1, 4, 3), "imgs_sizes": torch.tensor([[4, 4]])}
+    no_sizes = {"imgs": torch.ones(1, 4, 3)}
+
+    assert split_packed_media_items(single) == [single]
+    assert split_packed_media_items(no_sizes) == [no_sizes]
 
 
 def test_prepared_multimodal_data_reuses_computed_content_key():
@@ -230,7 +375,7 @@ def test_prepared_multimodal_data_reuses_computed_content_key():
 
 def test_multimodal_serialization_rejects_user_media_cache_key():
     with pytest.raises(ValueError, match="computed automatically"):
-        serialize_multimodal_data({"image": [b"image"], "media_cache_key": "user-provided"})
+        serialize_multimodal_data({"image": [b"image"], "media_hash_keychain": ["user-provided"]})
 
 
 def test_compute_block_hashes_batched():
@@ -251,10 +396,67 @@ def test_compute_block_hashes_batched():
         compute_block_hashes_batched(torch.arange(8, dtype=torch.int64), block_size=4)[1] != h_b[1]
     )
     tokens = torch.arange(8, dtype=torch.int64)
-    media_a = compute_block_hashes_batched(tokens, block_size=4, cache_salt="media-a")
-    media_b = compute_block_hashes_batched(tokens, block_size=4, cache_salt="media-b")
+    media_a = compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: "media-a"})
+    media_b = compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: "media-b"})
     assert media_a != media_b
-    assert media_a == compute_block_hashes_batched(tokens, block_size=4, cache_salt="media-a")
+    assert media_a == compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: "media-a"})
+
+    # Salt payloads are length-framed, so embedded position bytes cannot make
+    # one salt entry encode identically to two entries in the same block.
+    combined_salt = "a" + (1).to_bytes(8, "big").decode() + "b"
+    assert compute_block_hashes_batched(
+        tokens, block_size=4, cache_salt={0: "a", 1: "b"}
+    ) != compute_block_hashes_batched(tokens, block_size=4, cache_salt={0: combined_salt})
+
+
+def _salted_hashes(salt, num_tokens=16, block_size=4):
+    tokens = torch.arange(num_tokens, dtype=torch.int64)
+    return compute_block_hashes_batched(tokens, block_size=block_size, cache_salt=salt)
+
+
+@pytest.mark.parametrize("salt", [None, {}])
+def test_block_hash_without_salt_is_the_plain_token_chain(salt):
+    """Text-only prompts (no media salt) hash exactly as before positional salting."""
+    tokens = torch.arange(16, dtype=torch.int64)
+    parent, expected = b"", []
+    for i in range(4):
+        parent = hashlib.sha256(parent + tokens[i * 4 : (i + 1) * 4].numpy().tobytes()).digest()
+        expected.append((int.from_bytes(parent[:8], "little") % (2**63 - 1)) + 1)
+
+    assert _salted_hashes(salt) == expected
+
+
+@pytest.mark.parametrize("salt_position", [0, 3, 4, 7, 8, 12])
+def test_block_hash_salt_changes_only_its_block_and_later_blocks(salt_position):
+    """A salt at token position p leaves every block before p // block_size untouched."""
+    plain = _salted_hashes(None)
+    salted = _salted_hashes({salt_position: "media"})
+    salt_block = salt_position // 4
+
+    assert salted[:salt_block] == plain[:salt_block]
+    assert all(a != b for a, b in zip(salted[salt_block:], plain[salt_block:]))
+
+
+def test_block_hash_salt_changes_with_the_media_and_its_position():
+    base = _salted_hashes({4: "media-a"})
+
+    assert _salted_hashes({4: "media-b"}) != base
+    # The same media starting in another block is a different prefix.
+    assert _salted_hashes({8: "media-a"}) != base
+    # The offset inside the block matters: the media starts at a different token.
+    assert _salted_hashes({5: "media-a"}) != base
+
+
+def test_block_hash_salt_is_independent_of_dict_insertion_order():
+    assert _salted_hashes({4: "a", 12: "b"}) == _salted_hashes({12: "b", 4: "a"})
+    # Two media in one block are merged in position order.
+    assert _salted_hashes({5: "a", 6: "b"}) == _salted_hashes({6: "b", 5: "a"})
+    assert _salted_hashes({5: "a", 6: "b"}) != _salted_hashes({5: "b", 6: "a"})
+
+
+def test_block_hash_salt_in_the_incomplete_trailing_block_is_ignored():
+    """Position 16 is outside the four complete blocks of a 17-token prompt."""
+    assert _salted_hashes({16: "media"}, num_tokens=17) == _salted_hashes(None, num_tokens=17)
 
 
 def test_inference_parameters_alias_warns_and_copies():
@@ -355,7 +557,8 @@ def test_dynamic_inference_request_record_checkpoint_and_merge():
     prefix-cache configuration is inherited while hashes are recomputed for the
     expanded prompt. The add_engine event is inherited (or created) so
     downstream tooling can find it. RequestRecord.merge() collapses the chain
-    back into a single request with concatenated tokens, routing_indices, and
+    back into a single request with concatenated tokens, the routing rows
+    beyond what earlier segments recorded, and
     the record's latency while leaving text finalization to the caller. Both
     are non-trivial state machines."""
     sp = SamplingParams(num_tokens_to_generate=8, termination_id=0)
@@ -414,7 +617,7 @@ def test_dynamic_inference_request_record_checkpoint_and_merge():
     record2.checkpoint()
     assert record2.requests[-1].event_add_engine is not None
 
-    # merge() concatenates tokens and ndarray routing_indices, but never segment text.
+    # merge() concatenates tokens and combines per-segment routing, but never segment text.
     a = DynamicInferenceRequest(
         request_id=3,
         prompt_tokens=torch.tensor([1, 2, 3]),
@@ -430,10 +633,14 @@ def test_dynamic_inference_request_record_checkpoint_and_merge():
     a.generated_text = "foo"
     b.generated_text = "bar"
     a.generated_log_probs = None
+    a.prompt_log_probs = [-1.0, -1.1]
     b.generated_log_probs = [-0.5]
-    a.routing_indices = np.array([[1, 2]])
-    b.routing_indices = np.array([[3, 4]])
+    # Each segment's routing starts at the sequence's first row: b ran the whole sequence
+    # again, so a's rows win for the prefix and b supplies the one row beyond it.
+    a.routing_indices = np.full((4, 1, 2), 1)
+    b.routing_indices = np.array([[[9, 9]]] * 4 + [[[2, 2]]])
     b.policy_epoch = [(0, 3)]
+    b.finish_reason = "length"
     a.add_event_evict()
     rec = DynamicInferenceRequestRecord(requests=[a, b])
     rec.latency = 4.2
@@ -442,7 +649,7 @@ def test_dynamic_inference_request_record_checkpoint_and_merge():
     assert (merged.prompt, merged.generated_text) == (None, None)
     assert merged.generated_log_probs == [-0.5]
     assert merged.generated_length == 3 and merged.latency == 4.2
-    assert merged.routing_indices.tolist() == [[1, 2], [3, 4]]
+    assert merged.routing_indices.tolist() == [[[1, 1]]] * 4 + [[[2, 2]]]
     # Every request mints a distinct chatcmpl- uid; merge() keeps the FIRST
     # segment's — the id the response and the finished-request ledger key on.
     assert a.uid.startswith("chatcmpl-") and a.uid != b.uid
@@ -450,7 +657,16 @@ def test_dynamic_inference_request_record_checkpoint_and_merge():
     # FinishedRequestRecord mirrors the merged stamps and counts EVICT events.
     finished = FinishedRequestRecord.from_request(merged)
     assert finished.policy_epoch == [(0, 3)] and finished.kv_cache_epoch is None
-    assert finished.num_evictions == 1
+    assert (finished.num_evictions, finished.num_tokens_to_generate) == (1, 8)
+    assert finished.finish_reason == "length"
+    # A live snapshot is the merged payload and record, keyed like a completion.
+    snapshot = LiveRequestSnapshot.from_record(rec)
+    assert (snapshot.uid, snapshot.request_id, snapshot.record) == (a.uid, 3, finished)
+    payload = snapshot.payload
+    assert payload.prompt_tokens.tolist() == [1, 2, 3]
+    assert payload.generated_token_ids == [10, 11, 12]
+    assert (payload.generated_log_probs, payload.prompt_log_probs) == ([-0.5], [-1.0, -1.1])
+    assert payload.routing_indices.tolist() == [[[1, 1]]] * 4 + [[[2, 2]]]
 
     class NonComposableTokenizer:
         eod = 0
@@ -591,6 +807,26 @@ def test_dynamic_inference_request_serialize_strips_event_add_engine():
     assert out.request_id == req.request_id
     assert len(out.events) == 1
     assert out.events[0].type == DynamicInferenceEventType.FINISH
+
+
+def test_dynamic_vlm_request_serialize_omits_integer_keyed_engine_salts():
+    request = DynamicVLMInferenceRequest(
+        request_id=1,
+        prompt_tokens=torch.tensor([1, 2, 3, 4]),
+        sampling_params=SamplingParams(),
+        block_hash_salt={1: "media"},
+        media_block_hash_index={1: "media"},
+        num_img_embeddings_per_tile=0,
+        imgs=None,
+        num_tiles=None,
+        decoder_seq_length=0,
+    )
+
+    serialized = request.serialize()
+
+    assert "block_hash_salt" not in serialized
+    assert "media_block_hash_index" not in serialized
+    msgpack.unpackb(msgpack.packb(serialized, use_bin_type=True), raw=False)
 
 
 @pytest.mark.parametrize(
@@ -757,7 +993,7 @@ def test_weight_scoped_salt_partitions_the_hash_space():
     Under PERSIST the prefix cache survives a refit, so without this a request
     admitted after new weights land can match KV the old weights computed.
     """
-    from megatron.core.inference.engines.dynamic_engine import _weight_scoped_salt
+    from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
 
     tokens = torch.arange(8, dtype=torch.int64)
     gen1 = compute_block_hashes_batched(
@@ -776,10 +1012,10 @@ def test_weight_scoped_salt_partitions_the_hash_space():
 
 def test_weight_scoped_salt_is_inert_before_the_first_resume():
     """Epoch 0 hashes exactly as an unsalted engine did, media key and all."""
-    from megatron.core.inference.engines.dynamic_engine import _weight_scoped_salt
+    from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
 
     assert _weight_scoped_salt(0, None) is None
-    assert _weight_scoped_salt(0, "img-1") == "img-1"
+    assert _weight_scoped_salt(0, {0: "img-1"}) == {0: "img-1"}
 
     tokens = torch.arange(8, dtype=torch.int64)
     assert compute_block_hashes_batched(
@@ -789,14 +1025,14 @@ def test_weight_scoped_salt_is_inert_before_the_first_resume():
 
 def test_weight_scoped_salt_keeps_media_identity_distinct():
     """Within one generation, different media must still not share KV."""
-    from megatron.core.inference.engines.dynamic_engine import _weight_scoped_salt
+    from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
 
     tokens = torch.arange(8, dtype=torch.int64)
     a = compute_block_hashes_batched(
-        tokens, block_size=4, cache_salt=_weight_scoped_salt(3, "img-a")
+        tokens, block_size=4, cache_salt=_weight_scoped_salt(3, {0: "img-a"})
     )
     b = compute_block_hashes_batched(
-        tokens, block_size=4, cache_salt=_weight_scoped_salt(3, "img-b")
+        tokens, block_size=4, cache_salt=_weight_scoped_salt(3, {0: "img-b"})
     )
     text = compute_block_hashes_batched(
         tokens, block_size=4, cache_salt=_weight_scoped_salt(3, None)
@@ -812,7 +1048,7 @@ def test_text_request_hashes_are_scoped_to_the_weight_generation():
     common case; testing the helper alone would pass with the engine never
     applying it.
     """
-    from megatron.core.inference.engines.dynamic_engine import _weight_scoped_salt
+    from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
 
     tokens = list(range(8))
 
@@ -847,7 +1083,7 @@ def test_supplied_block_hashes_are_not_re_salted():
         block_size_tokens=4,
         enable_prefix_caching=True,
         precomputed_block_hashes=[11, 22],
-        block_hash_salt="w9",
+        block_hash_salt={0: "w9"},
     )
     assert request.precomputed_block_hashes == [11, 22]
 
@@ -864,6 +1100,12 @@ def test_payload_staging_metadata_survives_checkpoint_and_stays_off_reply():
     request.generated_log_probs = [-0.25]
     record = DynamicInferenceRequestRecord.from_request(request)
     record.checkpoint()
+    # A live snapshot keeps the admission budget and offload params but drops the media; the
+    # record keeps its continuation budget and its media.
+    snapshot = LiveRequestSnapshot.from_record(record)
+    assert (snapshot.uid, snapshot.offload_params) == ("chatcmpl-fixed", {"ng_capture": admission})
+    assert (snapshot.record.num_tokens_to_generate, snapshot.payload.media_tensors) == (5, None)
+    assert record.requests[-1].sampling_params.num_tokens_to_generate == 4
     assert record.requests[-1].media_tensors is media_tensors
     merged = record.merge()
 
@@ -887,9 +1129,9 @@ def test_payload_staging_metadata_survives_checkpoint_and_stays_off_reply():
 
 
 def test_offloaded_request_payload_and_serialize():
-    """The payload copies a finished request's per-token data as plain host-side lists;
-    serialize(payload_offloaded=True) drops that data from the wire, marks the reply, and
-    restores local state; defaults are unchanged."""
+    """The payload copies a finished request's per-token data as plain host-side lists and
+    shares its prompt tensor; serialize(payload_offloaded=True) drops that data from the wire,
+    marks the reply, and restores local state; defaults are unchanged."""
     routing = np.array([[1], [2], [3], [4]])  # total_tokens - 1 rows
     imgs = torch.arange(12, dtype=torch.float32).reshape(1, 3, 4)
 
@@ -904,15 +1146,23 @@ def test_offloaded_request_payload_and_serialize():
         req.generated_log_probs = [-0.5, -0.25]
         req.prompt_log_probs = torch.tensor([-1.0, -2.0])
         req.routing_indices = routing
+        req.generated_top_n_logprobs = [{"a": -0.5}, {"b": -0.25}]
+        req.prompt_top_n_logprobs = [{"p": -1.0}, {"q": -2.0}]
+        req.acceptance_step_lengths = [1, 1]
         return req
 
     req = make_request()
     payload = OffloadedRequestPayload.from_request(req)
-    assert payload.prompt_token_ids == [1, 2, 3]
+    assert payload.prompt_tokens is req.prompt_tokens  # the request's host tensor, not a copy
+    assert payload.prompt_tokens.tolist() == [1, 2, 3]
     assert payload.generated_token_ids == [10, 11]
     assert payload.generated_log_probs == [-0.5, -0.25]
     assert payload.prompt_log_probs == [-1.0, -2.0]  # coerced from tensor
     assert payload.routing_indices is routing
+    assert payload.generated_top_n_logprobs == [{"a": -0.5}, {"b": -0.25}]
+    assert payload.prompt_top_n_logprobs == [{"p": -1.0}, {"q": -2.0}]
+    assert payload.acceptance_step_lengths == [1, 1]
+    assert payload.acceptance_step_lengths is not req.acceptance_step_lengths
     assert payload.media_tensors is None
 
     vlm_payload = OffloadedRequestPayload.from_request(make_request(multimodal=True))
@@ -942,6 +1192,7 @@ def test_offloaded_request_payload_and_serialize():
     assert obj["generated_log_probs"] is None
     assert obj["prompt_log_probs"] is None and obj["routing_indices"] is None
     assert obj["generated_tokens"] == [10, 11]  # token ids stay: they are the response
+    assert obj["generated_top_n_logprobs"] == [{"a": -0.5}, {"b": -0.25}]  # top-N stays too
     # The drop is wire-only: local state is restored after the send.
     assert req.generated_log_probs == [-0.5, -0.25] and req.routing_indices is routing
 
@@ -949,3 +1200,239 @@ def test_offloaded_request_payload_and_serialize():
     assert obj["payload_offloaded"] is False
     assert obj["generated_log_probs"] == [-0.5, -0.25]
     assert obj["routing_indices"][0] == "ndarray"
+
+
+_WIRE = ResumedGeneration([1], 2).to_wire()
+
+
+@pytest.mark.parametrize(
+    ("wire", "reason"),
+    [
+        ({**_WIRE, "token_ids": [1, 2.0]}, "holds non-integer tokens"),
+        ({**_WIRE, "num_tokens_to_generate": -1}, "has a malformed budget"),
+        ({**_WIRE, "num_evictions": -1}, "has a malformed eviction count"),
+        ({**_WIRE, "token_ids": [1, 2, 3]}, "holds 3 tokens over a budget of 2"),
+        (
+            {**_WIRE, "log_probs": [-0.1, -0.2]},
+            "has log probs and tokens of different lengths, 2 and 1",
+        ),
+        ({**_WIRE, "policy_epoch": [[0]]}, "has malformed policy_epoch boundaries"),
+        ({**_WIRE, "kv_cache_epoch": []}, "has malformed kv_cache_epoch boundaries"),
+        (
+            {**_WIRE, "policy_epoch": [[1, 3]]},
+            "has policy_epoch boundaries that do not start at admission",
+        ),
+        (
+            {**_WIRE, "policy_epoch": [[0, 3], [1, 4], [0, 5]]},
+            "has policy_epoch boundaries out of order",
+        ),
+        (
+            {**_WIRE, "generated_top_n_logprobs": [{"a": -0.1}, {"b": -0.2}]},
+            "has top-N log probs and tokens of different lengths, 2 and 1",
+        ),
+        ({**_WIRE, "prompt_top_n_logprobs": [[-0.1]]}, "has malformed prompt top-N log probs"),
+        ({**_WIRE, "acceptance_step_lengths": [0, 1]}, "has malformed acceptance step lengths"),
+        ({**_WIRE, "acceptance_step_lengths": [2]}, "has malformed acceptance step lengths"),
+        ({**_WIRE, "finish_reason": "eos"}, "has a malformed finish reason"),
+        (
+            {**_WIRE, "routing_indices": serialize_ndarray(np.zeros((1, 1)))},
+            "has malformed routing indices",
+        ),
+        (
+            {k: v for k, v in _WIRE.items() if k != "token_ids"},
+            "wire is malformed: KeyError: 'token_ids'",
+        ),
+        (list(_WIRE.values()), "wire is malformed: TypeError: .*"),
+        ({**_WIRE, "token_ids": 1}, "wire is malformed: TypeError: .*"),
+        ({**_WIRE, "policy_epoch": [3]}, "wire is malformed: TypeError: .*"),
+        ({**_WIRE, "acceptance_step_lengths": None}, "wire is malformed: TypeError: .*"),
+        ({**_WIRE, "routing_indices": [1]}, "wire is malformed: TypeError: .*"),
+    ],
+    ids=[
+        "non-int-tokens",
+        "negative-budget",
+        "negative-evictions",
+        "tokens-over-budget",
+        "misaligned-log-probs",
+        "malformed-policy-epoch",
+        "empty-kv-cache-epoch",
+        "policy-epoch-not-at-admission",
+        "policy-epoch-out-of-order",
+        "misaligned-top-n",
+        "malformed-prompt-top-n",
+        "zero-step-length",
+        "step-lengths-over-tokens",
+        "unknown-finish-reason",
+        "flat-routing",
+        "missing-field",
+        "not-a-mapping",
+        "unlistable-tokens",
+        "unlistable-boundary",
+        "unlistable-step-lengths",
+        "undecodable-routing",
+    ],
+)
+def test_reject_malformed_resumed_generation(wire, reason):
+    """A payload that does not read back as a consistent resumed generation is refused with its
+    reason as it is rebuilt, whether a field is inconsistent or the wire itself is unreadable."""
+    with pytest.raises(ValueError, match=f"^resumed generation {reason}$"):
+        ResumedGeneration.from_wire(wire)
+
+
+def test_served_resume_reproduces_its_snapshot():
+    """A snapshot of a request that has ended, resumed through the wire, is served as the very
+    payload and record its engine held: every field crosses, so one added to either without a
+    carrier fails here rather than in review."""
+    params = SamplingParams(
+        num_tokens_to_generate=4, termination_id=-1, return_log_probs=True, top_n_logprobs=1
+    )
+    request = _make_dynamic_request(
+        prompt_tokens=torch.tensor([1, 2, 3]), sampling_params=params, generated_tokens=[10, 11]
+    )
+    request.generated_log_probs, request.prompt_log_probs = [-0.1, -0.2], [-1.0, -1.1]
+    request.generated_top_n_logprobs = [{"10": -0.1}, {"11": -0.2}]
+    request.prompt_top_n_logprobs = [{"2": -1.0}, {"3": -1.1}]
+    request.acceptance_step_lengths = [2]
+    request.policy_epoch, request.kv_cache_epoch = [(0, 6), (3, 7)], [(0, 6)]
+    request.finish_reason = "stop"  # detected; completion has still to run
+    request.add_event_evict()
+    rows = np.arange(4 * 2, dtype=np.int32).reshape(4, 1, 2)  # four of five tokens ran forward
+    snapshot = LiveRequestSnapshot.from_record(
+        DynamicInferenceRequestRecord.from_request(request), routing_indices=rows
+    )
+
+    # "Every field set" is enforced: a payload or record field this test leaves
+    # unset (or left at a None/empty default) would make the round-trip equality
+    # below pass for it vacuously.
+    def seeded(value):
+        return value is not None and not (isinstance(value, (list, dict)) and not value)
+
+    assert all(
+        seeded(value) for name, value in vars(snapshot.payload).items() if name != "media_tensors"
+    ), vars(snapshot.payload)
+    # payload is consumer-owned (Megatron RL's stager pins it); the engine never fills it.
+    assert all(
+        seeded(value) for name, value in vars(snapshot.record).items() if name != "payload"
+    ), vars(snapshot.record)
+
+    wire = ResumedGeneration.from_snapshot(snapshot).to_wire()
+    served = DynamicInferenceRequestRecord.from_resumed_generation(
+        _make_dynamic_request(prompt_tokens=torch.tensor([1, 2, 3]), sampling_params=params),
+        ResumedGeneration.from_wire(wire),
+        generation_epoch=9,
+    ).merge()
+
+    assert served.status is Status.COMPLETED
+    assert FinishedRequestRecord.from_request(served) == snapshot.record
+    payload, expected = vars(OffloadedRequestPayload.from_request(served)), vars(snapshot.payload)
+    assert payload.pop("routing_indices").tolist() == expected.pop("routing_indices").tolist()
+    assert torch.equal(payload.pop("prompt_tokens"), expected.pop("prompt_tokens"))
+    assert payload == expected
+
+
+@pytest.mark.parametrize("new_epoch", [7, 8], ids=["same-epoch", "new-epoch"])
+def test_resumed_record_merge(new_epoch):
+    """Run A evicts, maybe under a new epoch, and finishes. Run B is killed at that point and a
+    consumer resumes it from its snapshot of the live request, the engine's stamps carried as they
+    are. Both merge to the same payload and telemetry, the kill being the one eviction, and a
+    snapshot of the resumed request reads whole.
+    The engine's bookkeeping is replayed by hand: appends, the restamp at total − 1 on an epoch
+    change, the kv stamp at schedule time, and completion."""
+    scores, part_one, part_two = (
+        [-1.0, -1.1],
+        ([10, 11, 12], [-0.1, -0.2, -0.3]),
+        ([13, 14], [-0.4, -0.5]),
+    )
+    # Routing replay: the rows a completion reconstructs for the eight-token sequence, and the
+    # rows a continuation that re-prefills the first six tokens records for them instead.
+    rows = np.arange(7 * 2, dtype=np.int32).reshape(7, 1, 2)
+    recomputed = np.concatenate([np.full((5, 1, 2), -1, dtype=np.int32), rows[5:]])
+
+    def admitted():
+        return _make_dynamic_request(
+            prompt_tokens=torch.tensor([1, 2, 3]),
+            sampling_params=SamplingParams(
+                num_tokens_to_generate=10,
+                termination_id=-1,
+                return_log_probs=True,
+                top_n_logprobs=1,
+            ),
+        )
+
+    def generate(request, tokens, log_probs, prompt_log_probs):
+        """One speculative step emits every token, each scored with its top-1 alternative."""
+        request.generated_tokens += tokens
+        request.generated_log_probs = (request.generated_log_probs or []) + log_probs
+        request.generated_top_n_logprobs = (request.generated_top_n_logprobs or []) + [
+            {str(token): score} for token, score in zip(tokens, log_probs)
+        ]
+        request.acceptance_step_lengths.append(len(tokens))
+        # A prefill rescores the prompt it ran on.
+        request.prompt_log_probs = prompt_log_probs
+        request.prompt_top_n_logprobs = [{"p": score} for score in prompt_log_probs]
+
+    def schedule(request, epoch):
+        if request.policy_epoch[-1][1] != epoch:
+            total = len(request.prompt_tokens) + len(request.generated_tokens)
+            request.policy_epoch.append((total - 1, epoch))
+        request.kv_cache_epoch = request.kv_cache_epoch or [(0, epoch)]
+        return request
+
+    def finish(record, routing):
+        record[-1].status = Status.COMPLETED
+        record[-1].finish_reason = "stop"
+        record[-1].routing_indices = routing  # reconstructed from the blocks it ran
+        record[-1].add_event_finish()
+        merged = record.merge()
+        return OffloadedRequestPayload.from_request(merged), FinishedRequestRecord.from_request(
+            merged
+        )
+
+    # Run A, never killed: admitted under 6, restamped 7 before any token, evicted after part
+    # one, finished under new_epoch.
+    first = admitted()
+    first.policy_epoch, first.kv_cache_epoch = [(0, 6), (2, 7)], [(0, 6), (2, 7)]
+    generate(first, *part_one, scores)
+    record = DynamicInferenceRequestRecord.from_request(first)
+    # Run B's copy, taken here, with the routing the blocks hold for the six tokens so far.
+    snapshot = LiveRequestSnapshot.from_record(record, routing_indices=rows[:5])
+    record.checkpoint()
+    record[-1].add_event_evict()
+    generate(schedule(record[-1], new_epoch), *part_two, [-9.0])
+    expected_payload, expected_telemetry = finish(record, rows)
+
+    # Run B: killed at the snapshot, resumed from it under new_epoch, finished the same way.
+    resumed = ResumedGeneration.from_snapshot(snapshot)
+    assert (resumed.policy_epoch, resumed.kv_cache_epoch) == ([(0, 6), (2, 7)], [(0, 6), (2, 7)])
+    record = DynamicInferenceRequestRecord.from_resumed_generation(
+        admitted(), resumed, generation_epoch=new_epoch
+    )
+    assert len(record.requests) == 2 and record[-1].kv_cache_epoch is None
+    generate(schedule(record[-1], new_epoch), *part_two, [-9.0])
+    whole = LiveRequestSnapshot.from_record(record)
+    assert (whole.payload.generated_token_ids, whole.record.num_tokens_to_generate) == (
+        [*part_one[0], *part_two[0]],
+        10,
+    )
+    # Without the blocks' rows the carried prefix is incomplete; with them, the prefix's own
+    # rows win over the re-prefill's and the continuation supplies the rest.
+    assert whole.payload.routing_indices is None
+    again = LiveRequestSnapshot.from_record(record, routing_indices=recomputed)
+    assert again.payload.routing_indices.tolist() == rows.tolist()
+    payload, telemetry = finish(record, recomputed)
+
+    def plain(payload):
+        """The payload's fields with its arrays as lists, which equality can compare."""
+        fields = dict(vars(payload))
+        return [fields.pop(name).tolist() for name in ("routing_indices", "prompt_tokens")], fields
+
+    assert plain(payload) == plain(expected_payload) and payload.prompt_log_probs == scores
+    assert payload.routing_indices.tolist() == rows.tolist()
+    assert payload.prompt_top_n_logprobs == [{"p": score} for score in scores]
+    assert len(payload.generated_top_n_logprobs) == sum(payload.acceptance_step_lengths) == 5
+    restamp = [] if new_epoch == 7 else [(5, new_epoch)]
+    assert (
+        telemetry
+        == expected_telemetry
+        == FinishedRequestRecord([(0, 6), (2, 7), *restamp], [(0, new_epoch)], 1, 10, "stop")
+    )
