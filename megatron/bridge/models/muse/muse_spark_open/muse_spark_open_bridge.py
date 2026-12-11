@@ -89,15 +89,14 @@ class MuseSparkBridge(MegatronModelBridge):
         """Emit small tensors first so interleaved HF shards can release expert weights."""
         if conversion_tasks is not None and (weight_dtype is not None or preserve_parameter_dtype):
             raise ValueError(
-                "weight_dtype cannot be combined with caller-supplied conversion_tasks"
+                "weight_dtype or preserve_parameter_dtype cannot be combined with "
+                "caller-supplied conversion_tasks"
             )
         models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
         if conversion_tasks is None:
+            task_options = {"preserve_parameter_dtype": True} if preserve_parameter_dtype else {}
             conversion_tasks = self.build_conversion_tasks(
-                hf_pretrained,
-                models,
-                weight_dtype=weight_dtype,
-                preserve_parameter_dtype=preserve_parameter_dtype,
+                hf_pretrained, models, weight_dtype=weight_dtype, **task_options
             )
         # Source shards mix each layer's large expert tensors with small tensors
         # from many other layers. Exporting those small tensors first prevents

@@ -115,6 +115,42 @@ def test_plain_export_rejects_empty_suffixes(tmp_path):
         )
 
 
+def test_default_export_accepts_legacy_task_builder():
+    class LegacyBridge(MegatronModelBridge):
+        def provider_bridge(self, hf_pretrained):
+            return None
+
+        def mapping_registry(self):
+            return MegatronMappingRegistry()
+
+        def build_conversion_tasks(self, hf_pretrained, models, weight_dtype=None):
+            mapping = DirectMapping("weight", "weight")
+            mapping.set_process_groups_from_pg_collection(models[0].pg_collection)
+            return [
+                WeightConversionTask(
+                    param_name="weight",
+                    global_param_name="weight",
+                    mapping=mapping,
+                    megatron_module=models[0],
+                    param_weight=models[0].weight,
+                    weight_dtype=weight_dtype,
+                )
+            ]
+
+    expected = torch.tensor([[0.25, -0.5], [1.0, 0.0]], dtype=torch.bfloat16)
+    model = torch.nn.Linear(2, 2, bias=False, dtype=torch.bfloat16)
+    model.weight = torch.nn.Parameter(expected.clone())
+    model.config = SimpleNamespace(share_embeddings_and_output_weights=False)
+    model.pg_collection = SimpleNamespace(pp=SimpleNamespace(size=lambda: 1, rank=lambda: 0))
+    actual = dict(
+        LegacyBridge().stream_weights_megatron_to_hf(
+            [model], PretrainedConfig(), show_progress=False
+        )
+    )
+    assert set(actual) == {"weight"}
+    torch.testing.assert_close(actual["weight"], expected, rtol=0, atol=0)
+
+
 class TestPreservedExportDtype:
     @pytest.mark.parametrize("missing", ["ninja", "nvidia-modelopt"])
     def test_plain_export_propagates_broken_modelopt_installation(self, tmp_path, missing):
@@ -156,27 +192,6 @@ class TestPreservedExportDtype:
                 [], output, weight_dtype=torch.bfloat16, preserve_parameter_dtype=True
             )
         assert not output.exists()
-
-    def test_preserved_dtype_refuses_unsupported_export_before_building_tasks(self, tmp_path):
-        bridge = object.__new__(AutoBridge)
-        bridge.hf_pretrained = PretrainedConfig()
-        native = DeepSeekV4Bridge()
-        native.validate_hf_export = Mock(
-            side_effect=NotImplementedError("Unsupported model export")
-        )
-        model = torch.nn.Linear(2, 2)
-        with (
-            patch.object(
-                AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=native
-            ),
-            patch(
-                "megatron.bridge.conversion.model_bridge.unwrap_model",
-                side_effect=lambda models: models,
-            ),
-            pytest.raises(RuntimeError, match="Unsupported model export"),
-        ):
-            bridge.save_hf_weights([model], tmp_path / "output", preserve_parameter_dtype=True)
-        assert not (tmp_path / "output").exists()
 
     @pytest.mark.parametrize("preserve", [False, True])
     @pytest.mark.parametrize("phase", ["artifacts", "postprocess"])

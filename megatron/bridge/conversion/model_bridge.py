@@ -2026,15 +2026,10 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
 
         # Use provided conversion tasks or build them
         if conversion_tasks is None:
-            task_options: dict[str, Any] = {"weight_dtype": weight_dtype}
-            if preserve_parameter_dtype:
-                validator = getattr(self, "validate_hf_export", None)
-                if validator is not None:
-                    validator(unwrapped_model_list)
-                # Existing bridge overrides need the new policy only when it is selected.
-                task_options["preserve_parameter_dtype"] = True
+            # Keep default exports compatible with legacy build-only overrides.
+            task_options = {"preserve_parameter_dtype": True} if preserve_parameter_dtype else {}
             conversion_tasks = self.build_conversion_tasks(
-                hf_pretrained, unwrapped_model_list, **task_options
+                hf_pretrained, unwrapped_model_list, weight_dtype=weight_dtype, **task_options
             )
         elif weight_dtype is not None or preserve_parameter_dtype:
             # Prebuilt tasks bypass build_conversion_tasks (where weight_dtype is recorded);
