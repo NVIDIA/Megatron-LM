@@ -5,7 +5,7 @@
 import pytest
 
 from megatron.training.checkpointing import (
-    _is_adapter_resume,
+    _is_adapter_load,
     apply_peft_adapter_filter_to_state_dict,
 )
 
@@ -93,13 +93,12 @@ class TestApplyPeftAdapterFilter:
 
 
 @pytest.mark.parametrize(
-    "key_filter, finetune, loading_pretrained, expected",
+    "key_filter, loading_pretrained, expected",
     [
-        (_is_adapter, False, False, True),  # resuming the run's own adapter checkpoint
-        (None, False, False, False),  # no adapter filter configured
-        (_is_adapter, True, False, False),  # finetune loads weights only
-        (_is_adapter, False, True, False),  # loading the pretrained base checkpoint
+        (_is_adapter, False, True),  # training resume or weights-only adapter load
+        (None, False, False),  # no adapter filter configured
+        (_is_adapter, True, False),  # loading the pretrained base checkpoint
     ],
 )
-def test_is_adapter_resume(key_filter, finetune, loading_pretrained, expected):
-    assert _is_adapter_resume(key_filter, finetune, loading_pretrained) is expected
+def test_is_adapter_load(key_filter, loading_pretrained, expected):
+    assert _is_adapter_load(key_filter, loading_pretrained) is expected

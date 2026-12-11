@@ -26,6 +26,7 @@ from megatron.core.extensions.transformer_engine import (
 )
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.inference_layers import InferenceLayerNormColumnParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe.router import TopKRouter
@@ -263,6 +264,60 @@ def test_shared_expert_lora_rejects_grouped_fusion(groups):
     )
     with pytest.raises(NotImplementedError, match="use_grouped_gemm_for_shared_expert"):
         apply_lora(model, LoRAConfig(target_modules=["linear_fc1"]), pg_collection=groups)
+
+
+@pytest.mark.parametrize("projection", ["linear_qkv", "linear_fc1"])
+@pytest.mark.parametrize("implementation", ["transformer_engine", "inference_optimized"])
+def test_inference_lora_requires_normalized_projection_input(groups, projection, implementation):
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=4,
+        normalization="RMSNorm",
+        transformer_impl=implementation,
+        add_bias_linear=False,
+        gradient_accumulation_fusion=False,
+    )
+    linear_type = (
+        InferenceLayerNormColumnParallelLinear
+        if implementation == "inference_optimized"
+        else TELayerNormColumnParallelLinear
+    )
+    layer = linear_type(
+        64,
+        64,
+        config=config,
+        init_method=config.init_method,
+        bias=False,
+        gather_output=False,
+        skip_bias_add=False,
+        is_expert=False,
+        tp_group=groups.tp,
+    )
+    model = nn.Module()
+    model.add_module(projection, layer)
+    peft = LoRAConfig(target_modules=[projection], dim=2, alpha=2)
+    if implementation == "inference_optimized":
+        with pytest.raises(NotImplementedError, match="inference_optimized"):
+            apply_lora(model, peft, pg_collection=groups, training=False)
+        return
+    with torch.no_grad():
+        layer.weight.zero_()
+        layer.layer_norm_weight.fill_(2)
+    apply_lora(model, peft, pg_collection=groups, training=False)
+    model.cuda()
+    wrapped = getattr(model, projection)
+    with torch.no_grad():
+        wrapped.adapter.linear_in.weight.fill_(0.125)
+        wrapped.adapter.linear_out.weight.fill_(0.25)
+        x = torch.arange(128, device="cuda", dtype=torch.float32).reshape(2, 1, 64) / 128
+        actual, _ = wrapped(x)
+        normalized = torch.nn.functional.rms_norm(
+            x, (64,), layer.layer_norm_weight, config.layernorm_epsilon
+        )
+        expected = (normalized.sum(-1, keepdim=True) * 0.0625).expand_as(actual)
+        torch.testing.assert_close(actual, expected)
+        assert not torch.allclose(actual, (x.sum(-1, keepdim=True) * 0.0625).expand_as(actual))
 
 
 def make_te_lora_output_head(groups, gather_output=True, sequence_parallel=False):

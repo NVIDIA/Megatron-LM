@@ -12,6 +12,7 @@ import torch
 import torch.distributed.checkpoint
 import yaml
 
+from megatron.core import dist_checkpointing
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.models.gpt import GPTModel
@@ -27,6 +28,7 @@ from megatron.core.transformer import MegatronModule, WideResidualConfig
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_torch_min_version
 from megatron.training import checkpointing
+from megatron.training.checkpoint_manager import CheckpointLoadContext, DefaultCheckpointManager
 from megatron.training.checkpointing import (
     CheckpointType,
     _build_sharded_state_dict_metadata,
@@ -1289,7 +1291,9 @@ def test_disabled_rng_is_not_collected_on_save_or_load(
         assert iteration == 3
 
 
-@pytest.mark.parametrize("resume_source", ["persistent", "non_persistent", "explicit_step"])
+@pytest.mark.parametrize(
+    "resume_source", ["persistent", "non_persistent", "explicit_step", "fully_frozen"]
+)
 def test_adapter_only_save_and_resume(
     init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config, resume_source
 ):
@@ -1297,17 +1301,23 @@ def test_adapter_only_save_and_resume(
     those, leaving the rest of the model untouched."""
     args = create_ckpt_load_args
     non_persistent = resume_source == "non_persistent"
+    fully_frozen = resume_source == "fully_frozen"
     args.padded_vocab_size = None
     run_config.tokenizer.padded_vocab_size = 128
-    args.ckpt_format = "torch_dist" if non_persistent else "torch"
+    args.ckpt_format = "torch_dist" if non_persistent or fully_frozen else "torch"
     args.use_distributed_optimizer = True
-    args.use_dist_ckpt = non_persistent
+    args.use_dist_ckpt = non_persistent or fully_frozen
     args.fp16 = False
     args.bf16 = False
 
     def is_adapter(key):
         return key == "l.bias"
 
+    class ShardedModel(MockModel):
+        # Real tensor shards make the loader reject a missing base-weight template.
+        sharded_state_dict = MegatronModule.sharded_state_dict
+
+    model_type = ShardedModel if fully_frozen else MockModel
     with TempNamedDir(
         tmp_path_dist_ckpt / "test_adapter_only_save_and_resume", sync=True
     ) as ckpt_dir:
@@ -1317,7 +1327,7 @@ def test_adapter_only_save_and_resume(
         set_args(args)
 
         config = TransformerConfig(num_layers=1, kv_channels=1)
-        model = MockModel(config)  # weight = ones, bias = zeros
+        model = model_type(config)  # weight = ones, bias = zeros
         with torch.no_grad():
             model.l.bias.fill_(5)
         optimizer = MockState({"optimizer": "optimizer_state"})
@@ -1339,8 +1349,12 @@ def test_adapter_only_save_and_resume(
         assert adapter_checkpoint_exists(run_config.checkpoint, {})
         if non_persistent:
             assert not checkpointing.checkpoint_exists(args.load)
-        saved, _, _, _ = _load_base_checkpoint(args.save, args, rank0=True)
-        assert set(saved["model"]) == {"l.bias"}
+        if fully_frozen:
+            metadata = dist_checkpointing.load_tensors_metadata(ckpt_dir / "iter_0000123")
+            assert set(metadata) == {"l.bias"}
+        else:
+            saved, _, _, _ = _load_base_checkpoint(args.save, args, rank0=True)
+            assert set(saved["model"]) == {"l.bias"}
 
         if resume_source == "explicit_step":
             # An explicitly selected checkpoint does not require a latest tracker.
@@ -1353,23 +1367,32 @@ def test_adapter_only_save_and_resume(
             assert adapter_checkpoint_exists(run_config.checkpoint, {})
 
         # Resume into a model whose adapter and base weights both differ from the saved ones.
-        new_model = MockModel(config)
+        new_model = model_type(config)
         with torch.no_grad():
             new_model.l.weight.zero_()
             new_model.l.bias.zero_()
         # PEFT already loaded the base before creating adapters. Do not fall back to it
         # when only a non-persistent adapter checkpoint exists.
         run_config.checkpoint.pretrained_checkpoint = str(ckpt_dir / "unused_base")
-        loaded_iter, loaded_flops = load_checkpoint(
-            [new_model],
-            MockState({"optimizer": "dummy1"}),
-            MockState({"opt_param_scheduler": "dummy2"}),
-            strict=True,
+        if fully_frozen:
+            new_model.requires_grad_(False)
+            run_config.train.freeze_all_layers = True
+            run_config.checkpoint.save = str(ckpt_dir / "frozen_output")
+        ctx = CheckpointLoadContext(
+            model=[new_model],
+            optimizer=None if fully_frozen else MockState({"optimizer": "dummy1"}),
+            opt_param_scheduler=(
+                None if fully_frozen else MockState({"opt_param_scheduler": "dummy2"})
+            ),
+            restore_training_state=fully_frozen,
             adapter_key_filter=is_adapter,
-            pretrained_checkpoint=None,
         )
+        with mock.patch(
+            "megatron.training.checkpointing.get_train_state", return_value=TrainState()
+        ):
+            loaded_iter, loaded_flops = DefaultCheckpointManager(run_config.checkpoint).load(ctx)
 
-        assert (loaded_iter, loaded_flops) == (123, 456)
+        assert (loaded_iter, loaded_flops) == (0 if fully_frozen else 123, 456)
         assert torch.equal(new_model.l.bias, model.l.bias)  # the adapter weight is restored
         assert torch.equal(new_model.l.weight, torch.zeros_like(new_model.l.weight))  # base is not
 

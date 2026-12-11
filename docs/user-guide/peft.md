@@ -194,6 +194,10 @@ GTP weight rematerialization, MIMO, or ModelOpt transformations. DoRA and MultiL
 are not supported. Adapter checkpoint import/export to Hugging Face and a
 checkpoint merge workflow are not provided.
 
+Use `transformer_impl="transformer_engine"` for inference with adapters.
+The `inference_optimized` implementation is not supported: its fused projections
+do not return the normalized inputs needed by the adapters.
+
 QK clipping is incompatible with a frozen base: it changes weights that an
 adapter-only checkpoint does not save. Deferred weight-gradient computation
 is also not supported by the adapter wrappers. Set

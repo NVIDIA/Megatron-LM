@@ -55,6 +55,11 @@ def _wrap(module, path, components, config, pg_collection):
             adapter, config.lora_B_init_method, config.dim, module.out_features
         )(adapter.linear_out.weight)
         return LoRALinear(module, adapter, pg_collection=pg_collection)
+    if getattr(module.config, "transformer_impl", None) == "inference_optimized":
+        raise NotImplementedError(
+            "LoRA does not support transformer_impl='inference_optimized'; "
+            "use transformer_engine so adapters receive the normalized input"
+        )
     expert = is_expert_linear(path)
     if expert and module.config.moe_megakernel_backend is not None:
         raise NotImplementedError(

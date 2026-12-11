@@ -3593,12 +3593,12 @@ def load_checkpoint(
         state_dict['_model'] = model
         load_kwargs['sharded_state_dict'] = state_dict
 
-    adapter_resume = _is_adapter_resume(adapter_key_filter, finetune, loading_pretrained_checkpoint)
-    if adapter_resume and load_kwargs.get('sharded_state_dict') is not None:
+    adapter_load = _is_adapter_load(adapter_key_filter, loading_pretrained_checkpoint)
+    if adapter_load and load_kwargs.get('sharded_state_dict') is not None:
         load_kwargs['sharded_state_dict'] = apply_peft_adapter_filter_to_state_dict(
             load_kwargs['sharded_state_dict'], adapter_key_filter
         )
-    if adapter_resume:
+    if adapter_load:
         # The checkpoint holds only adapters, so base-model keys are legitimately absent.
         strict = False
 
@@ -4075,17 +4075,16 @@ def _to_dtensor(wrapped_model, model_state_dict):
     return new_model_sd
 
 
-def _is_adapter_resume(
+def _is_adapter_load(
     adapter_key_filter: Optional[Callable[[str], bool]],
-    finetune: bool,
     loading_pretrained_checkpoint: bool,
 ) -> bool:
-    """Whether this load resumes an adapter-only checkpoint.
+    """Whether this load reads an adapter-only checkpoint after loading the base.
 
-    True only when an adapter filter is set and the load reads the run's own ``load``
-    checkpoint (not the pretrained base checkpoint) with full resume semantics.
+    Weights-only loads (including fully frozen runs) still need adapter filtering;
+    finetune controls training-state restoration, not which model weights were saved.
     """
-    return adapter_key_filter is not None and not finetune and not loading_pretrained_checkpoint
+    return adapter_key_filter is not None and not loading_pretrained_checkpoint
 
 
 def apply_peft_adapter_filter_to_state_dict(
