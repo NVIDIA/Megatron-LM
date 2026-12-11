@@ -145,6 +145,7 @@ def add_text_generation_server_args(parser: argparse.ArgumentParser):
             "defaults to false so prompt token IDs are not returned."
         ),
     )
+    parser.set_defaults(inference_grouped_gemm_backend="auto")
     return parser
 
 

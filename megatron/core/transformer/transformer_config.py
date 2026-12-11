@@ -41,6 +41,7 @@ from ..utils import (
     _validate_dsa_kernel_backend_dependencies,
     get_te_version,
     init_method_normal,
+    is_flashinfer_min_version,
     is_te_min_version,
     is_torch_min_version,
     mup_scaled_init_method_normal,
@@ -1661,11 +1662,14 @@ class TransformerConfig(ModelParallelConfig):
     inference_disable_triton_nvls_kernels: bool = False
     """ If true, disables the use of Triton NVLS kernels during inference. """
 
-    inference_grouped_gemm_backend: Literal['flashinfer', 'torch', 'vllm', 'trtllm_bf16_routed'] = (
-        "vllm"
-    )
+    inference_grouped_gemm_backend: Literal[
+        'auto', 'flashinfer', 'torch', 'vllm', 'trtllm_bf16_routed'
+    ] = "vllm"
     """Specifies the backend to use for grouped GEMM operations during inference.
     Options:
+    - 'auto': In standalone serving, prefer FlashInfer TRT-LLM for supported Blackwell BF16
+      squared-ReLU experts, including tanh-clamped experts. Other configurations use vLLM.
+      Select 'vllm' explicitly when serving with weight refit.
     - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and tanh-clamped
       squared-ReLU MXFP8, and TRT-LLM routed block-scale MoE for unclamped MXFP8.
       The MXFP8 paths retain canonical expert weights
@@ -2466,6 +2470,31 @@ class TransformerConfig(ModelParallelConfig):
                 "inference_moe_nvfp4_recipe requires transformer_impl='inference_optimized' "
                 "and an MoE model (num_moe_experts set)."
             )
+
+        if self.inference_grouped_gemm_backend == "auto":
+            self.inference_grouped_gemm_backend = "vllm"
+            if (
+                self.transformer_impl == "inference_optimized"
+                and self.num_moe_experts
+                and self.bf16
+                and not (
+                    self.fp8 or self.fp4 or self.quant_recipe or self.inference_moe_nvfp4_recipe
+                )
+                and self.fp8_recipe != Fp8Recipe.mxfp8
+                and self.expert_tensor_parallel_size == 1
+                and not self.batch_invariant_mode
+                and not self.add_bias_linear
+                and (self.moe_latent_size or self.hidden_size) % 128 == 0
+                and self.num_moe_experts % 4 == 0
+                and self.moe_router_topk < self.num_moe_experts
+                and self.moe_router_topk <= 32
+                and not self.gated_linear_unit
+                and self.activation_func == squared_relu
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+                and is_flashinfer_min_version("0.7.7")
+            ):
+                self.inference_grouped_gemm_backend = "trtllm_bf16_routed"
 
         if self.transformer_impl == "inference_optimized" and self.num_moe_experts is not None:
             self.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.from_config(

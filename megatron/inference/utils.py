@@ -268,7 +268,7 @@ def get_model_for_inference(
     model.eval()
 
     if args.transformer_impl == "inference_optimized" and args.fp8_recipe == "mxfp8":
-        quant_backend = resolve_mxfp8_backend(args.inference_grouped_gemm_backend)
+        quant_backend = resolve_mxfp8_backend(unwrap_model(model).config.inference_grouped_gemm_backend)
         quantize_model_to_mxfp8(unwrap_model(model), backend=quant_backend)
     return model
 

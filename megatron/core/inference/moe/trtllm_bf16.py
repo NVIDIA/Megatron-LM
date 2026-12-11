@@ -320,6 +320,7 @@ def trtllm_routed_moe_forward(
     intermediate_size: int,
     activation_type: int,
     rows: int,
+    clamp_limit: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     valid_tokens: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -377,6 +378,8 @@ def trtllm_routed_moe_forward(
         )
     else:
         require_flashinfer_trtllm_bf16()
+        if clamp_limit is not None:
+            kernel_args["gemm1_clamp_limit"] = clamp_limit
         result = trtllm_bf16_routed_moe(
             hidden_states=hidden_states[:rows],
             gemm1_weights=fc1_weight,

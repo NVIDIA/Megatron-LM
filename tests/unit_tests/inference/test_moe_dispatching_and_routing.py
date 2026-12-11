@@ -97,6 +97,24 @@ def _make_base_config(**overrides):
     return TransformerConfig(**params)
 
 
+def test_serving_bf16_backend(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
+    monkeypatch.setattr(
+        "megatron.core.transformer.transformer_config.is_flashinfer_min_version", lambda _: True
+    )
+
+    def backend(choice="auto", **kwargs):
+        cfg = _make_base_config(inference_grouped_gemm_backend=choice, **kwargs)
+        return cfg.inference_grouped_gemm_backend.value
+
+    assert backend(activation_func_tanh_clamp_scale=2.0) == "trtllm_bf16_routed"
+    assert backend("vllm") == "vllm"
+    assert backend(fp8="hybrid", fp8_recipe="mxfp8", fp8_param=True) == "vllm"
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    assert backend() == "vllm"
+
+
 def test_config_accepts_vllm_mxfp8():
     config = _make_base_config(
         inference_grouped_gemm_backend="vllm", fp8="hybrid", fp8_recipe="mxfp8", fp8_param=True

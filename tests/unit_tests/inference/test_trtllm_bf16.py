@@ -10,13 +10,16 @@ from megatron.core.inference.batch_dimensions_utils import InferenceBatchDimensi
 from megatron.core.inference.moe import trtllm_bf16
 
 
-def _reference(hidden, routing, probs, fc1, fc2, local_offset):
+def _reference(hidden, routing, probs, fc1, fc2, local_offset, clamp=None):
     """fp32 squared-ReLU MoE over the local experts; non-local / -1 ids contribute nothing."""
     out = torch.zeros(hidden.shape[0], fc2.shape[1], device=hidden.device)
     for e in range(fc1.shape[0]):
         tok, slot = (routing == e + local_offset).nonzero(as_tuple=True)
         if tok.numel():
-            h = torch.relu(hidden[tok].float() @ fc1[e].float().t()) ** 2
+            h = torch.relu(hidden[tok].float() @ fc1[e].float().t())
+            if clamp is not None:
+                h = clamp * torch.tanh(h / clamp)
+            h = h.square()
             y = h.bfloat16().float() @ fc2[e].float().t()
             out.index_add_(0, tok, y * probs[tok, slot][:, None])
     return out
@@ -52,20 +55,24 @@ class TestTrtllmBf16RoutedMoe:
         out = torch.full((buffer_rows, hidden), 7.0, device="cuda", dtype=out_dtype)
         valid_t = torch.tensor([valid], dtype=torch.int32, device="cuda")
 
+        # Exercise both BF16 activations in the existing shape matrix.
+        clamp = 0.25 if inter == 320 else None
+        activation = ActivationType.ClampedRelu2 if clamp is not None else ActivationType.Relu2
+        limit = torch.full((local,), clamp, device="cuda") if clamp is not None else None
         with torch.inference_mode():
             packed = trtllm_bf16.pack_routing(r, p, valid_t)
             trtllm_bf16.trtllm_routed_moe_forward(
                 h, packed, w1, w2,
                 num_experts=num_experts, local_expert_offset=offset, intermediate_size=padded,
-                activation_type=ActivationType.Relu2.value, rows=rows, out=out, valid_tokens=valid_t,
+                activation_type=activation.value, clamp_limit=limit, rows=rows, out=out, valid_tokens=valid_t,
             )
             finalized = trtllm_bf16.trtllm_routed_moe_forward(
                 h, packed, w1, w2,
                 num_experts=num_experts, local_expert_offset=offset, intermediate_size=padded,
-                activation_type=ActivationType.Relu2.value, rows=rows,
+                activation_type=activation.value, clamp_limit=limit, rows=rows,
             )
         torch.cuda.synchronize()
-        ref = _reference(h[:valid], r[:valid], p[:valid], fc1, fc2, offset)
+        ref = _reference(h[:valid], r[:valid], p[:valid], fc1, fc2, offset, clamp)
         scale = ref.norm().clamp_min(1e-6)
         assert (out[:valid].float() - ref).norm() / scale < 2e-2
         assert (finalized[:valid].float() - ref).norm() / scale < 2e-2

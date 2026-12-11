@@ -1511,13 +1511,21 @@ class InferenceGroupedMLP(TEGroupedMLP):
     @torch.inference_mode(False)
     def _build_flashinfer_clamp_limit(self, device: torch.device) -> None:
         """Allocate the FP32 limit once during inference warmup, before graph capture."""
-        if (
-            self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
-            and self._activation_clamp_scale is not None
-        ):
-            self._flashinfer_clamp_limit = torch.full(
-                (1,), self._activation_clamp_scale, dtype=torch.float32, device=device
-            )
+        if self._activation_clamp_scale is None:
+            return
+        if self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER:
+            count = 1
+        elif self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED:
+            if self._flashinfer_activation_type != ActivationType.ClampedRelu2:
+                raise ValueError("TRT-LLM BF16 supports tanh clamping only for squared ReLU.")
+            if self._expert_weights_use_mxfp8():
+                raise ValueError("TRT-LLM routed MXFP8 does not support tanh clamping.")
+            count = self.num_local_experts
+        else:
+            return
+        self._flashinfer_clamp_limit = torch.full(
+            (count,), self._activation_clamp_scale, dtype=torch.float32, device=device
+        )
 
     def _resolve_flashinfer_activation_type(self):
         """Map megatron activation config to FlashInfer ActivationType."""
@@ -1953,9 +1961,6 @@ class InferenceGroupedMLP(TEGroupedMLP):
     def _trtllm_routed_forward(self, hidden_states, probs, routing_map):
         """FlashInfer TRT-LLM routed MoE (BF16 or MXFP8 experts) on the host-known bound of
         gathered rows."""
-        assert self._activation_clamp_scale is None, (
-            "activation_func_tanh_clamp_scale is not supported by trtllm_bf16_routed."
-        )
         assert routing_map is not None, "routing_map is required for trtllm_bf16_routed."
         # NVLS: the host-known row bound the context sets each step (see
         # DynamicInferenceContext._ep_moe_row_bound); rows past it are never touched. The NCCL
@@ -1978,6 +1983,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
             intermediate_size=self._trtllm_intermediate_size,
             activation_type=self._flashinfer_activation_type.value,
             rows=rows,
+            clamp_limit=self._flashinfer_clamp_limit,
             out=out,
             valid_tokens=InferenceAllGatherDispatcherBase._valid_tokens(),
         )

@@ -91,6 +91,7 @@ def add_serve_args(parser: ArgumentParser) -> ArgumentParser:
         action="store_true",
         help="Avoid returning prompt token IDs by default for pure serving.",
     )
+    parser.set_defaults(inference_grouped_gemm_backend="auto")
     return parser
 
 
