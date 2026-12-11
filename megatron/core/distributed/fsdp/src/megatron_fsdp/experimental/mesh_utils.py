@@ -42,11 +42,13 @@ def mesh_axis_index(mesh: DeviceMesh, axis: MeshAxis) -> int:
 
 @functools.cache
 def _barrier_channels(shape: tuple[int, ...]) -> tuple[int, ...]:
-    """Per-axis symmetric-memory barrier channels for a mesh of ``shape``.
+    """Assign each mesh axis a symmetric-memory barrier channel with disjoint signal slots.
 
-    Handles of one allocation share its signal pad across groups, and a barrier over a
-    group of size ``w`` on channel ``c`` uses signal slots ``[w * c, w * c + w)``. Each axis
-    gets the first channel whose slots start after the previous axis's.
+    All process groups that rendezvous on the same symmetric-memory buffer share one
+    signal pad (an array of uint32 flags). PyTorch's ``barrier(channel=c)`` over a group
+    of size ``w`` uses slots ``[w * c, w * c + w)`` of that pad. Each axis gets a
+    channel whose slot range does not overlap earlier axes (e.g. ``(2, 1, 2)`` ->
+    channels ``(0, 2, 2)``, slots ``[0, 2)``, ``[2, 3)``, ``[4, 6)``).
     """
     channels, start = [], 0
     for size in shape:
