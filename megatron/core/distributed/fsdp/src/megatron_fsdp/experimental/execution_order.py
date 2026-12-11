@@ -12,30 +12,42 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Weak, phase-tagged execution sequences with a sequential cursor."""
+"""Weak hook trace with one sequential cursor."""
 
 from collections.abc import Iterable, Iterator
-from typing import NamedTuple
+from dataclasses import dataclass
+from enum import Enum, auto
 from weakref import ref
 
 from torch import nn
 
-from .phase import Phase
 
+@dataclass(frozen=True, slots=True)
+class ExecutionEvent:
+    """One recorded hook on a module."""
 
-class ExecutionEvent(NamedTuple):
-    """A module and its compute phase."""
+    class Kind(Enum):
+        """Hooks recorded on one execution trace."""
+
+        PRE_FORWARD = auto()
+        """This module is about to run forward."""
+
+        PRE_BACKWARD = auto()
+        """This module is about to run backward."""
+
+        POST_ACCUMULATE_GRAD = auto()
+        """This module has accumulated its parameter gradients."""
 
     module: nn.Module
-    phase: Phase
+    kind: Kind
 
 
 class ExecutionOrder:
-    """Store an execution trace with one sequential cursor across all phases."""
+    """Store one execution trace with one sequential cursor."""
 
     def __init__(self, items: Iterable[ExecutionEvent] = ()) -> None:
         """Create a weak sequence, preserving every repeated occurrence."""
-        self._items: list[tuple[ref[nn.Module], Phase]] = []
+        self._items: list[tuple[ref[nn.Module], ExecutionEvent.Kind]] = []
         self._position = 0
         for item in items:
             self.append(item)
@@ -46,24 +58,32 @@ class ExecutionOrder:
         return self._position
 
     def append(self, item: ExecutionEvent) -> None:
-        """Append an event without consuming it."""
-        self._items.append((ref(item.module), item.phase))
+        """Append a hook without consuming it."""
+        self._items.append((ref(item.module), item.kind))
 
     def __iter__(self) -> Iterator[ExecutionEvent]:
         """Iterate over live occurrences without retaining their modules."""
-        for module_ref, phase in self._items:
+        for module_ref, kind in self._items:
             module = module_ref()
             if module is not None:
-                yield ExecutionEvent(module, phase)
+                yield ExecutionEvent(module, kind)
+
+    def expect(self, event: ExecutionEvent) -> None:
+        """Raise when the cursor is not at ``event`` without advancing."""
+        if self.peek() != event:
+            raise RuntimeError(
+                "FSDP module calls diverged from the expected execution order "
+                f"at position {self.position}: expected {self.peek()}, got {event}."
+            )
 
     def peek(self, offset: int = 0) -> ExecutionEvent | None:
         """Read an event relative to the cursor without wrapping or advancing."""
         index = self._position + offset
         if not 0 <= index < len(self._items):
             return None
-        module_ref, phase = self._items[index]
+        module_ref, kind = self._items[index]
         module = module_ref()
-        return None if module is None else ExecutionEvent(module, phase)
+        return None if module is None else ExecutionEvent(module, kind)
 
     def successors(self) -> Iterator[ExecutionEvent]:
         """Look ahead from the current occurrence without wrapping or advancing."""

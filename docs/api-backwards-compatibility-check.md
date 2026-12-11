@@ -2,14 +2,14 @@
 orphan: true
 ---
 
-<!---
+{/*
    Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
    NVIDIA CORPORATION and its licensors retain all intellectual property
    and proprietary rights in and to this software, related documentation
    and any modifications thereto. Any use, reproduction, disclosure or
    distribution of this software and related documentation without an express
    license agreement from NVIDIA CORPORATION is strictly prohibited.
--->
+*/}
 
 # API Backward Compatibility Checking
 
@@ -57,13 +57,13 @@ The compatibility checker:
 pip install griffe
 
 # Check against latest release
-python scripts/check_api_backwards_compatibility.py --baseline core_r0.8.0
+python tools/check_api_backwards_compatibility.py --baseline core_r0.8.0
 
 # Check with verbose output
-python scripts/check_api_backwards_compatibility.py --baseline core_r0.8.0 -v
+python tools/check_api_backwards_compatibility.py --baseline core_r0.8.0 -v
 
 # Compare two specific branches
-python scripts/check_api_backwards_compatibility.py --baseline core_r0.8.0 --current main
+python tools/check_api_backwards_compatibility.py --baseline core_r0.8.0 --current main
 ```
 
 ### Marking Functions as Exempt
@@ -250,7 +250,7 @@ CI fails if breaking changes detected
 
 ### Customizing Filters
 
-Edit `scripts/check_api_backwards_compatibility.py`:
+Edit `tools/check_api_backwards_compatibility.py`:
 
 ```python
 # Add more exempt decorators
@@ -277,7 +277,7 @@ The workflow auto-detects the latest `core_r*` tag. To manually specify:
 # In .github/workflows/check_api_backwards_compatibility_workflow.yml
 - name: Run compatibility check
   run: |
-    python scripts/check_api_backwards_compatibility.py \
+    python tools/check_api_backwards_compatibility.py \
       --baseline your_custom_baseline
 ```
 
@@ -305,7 +305,7 @@ The workflow auto-detects the latest `core_r*` tag. To manually specify:
 
 ### Q: Can I run this locally before pushing?
 
-**A:** Yes! Run `python scripts/check_api_backwards_compatibility.py --baseline core_r0.8.0`
+**A:** Yes! Run `python tools/check_api_backwards_compatibility.py --baseline core_r0.8.0`
 
 ### Q: What if there's no release tag yet?
 
@@ -329,7 +329,7 @@ If the checker reports a breaking change that isn't actually breaking, file an i
 
 ## References
 
-- **Script:** `scripts/check_api_backwards_compatibility.py`
+- **Script:** `tools/check_api_backwards_compatibility.py`
 - **Workflow:** `.github/workflows/check_api_backwards_compatibility_workflow.yml`
 - **Decorators:** `megatron/core/backwards_compatibility_decorators.py`
 - **Griffe Documentation:** https://mkdocstrings.github.io/griffe/
