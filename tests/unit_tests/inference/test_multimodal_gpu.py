@@ -26,9 +26,10 @@ from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngin
 from megatron.core.inference.inference_request import (
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
     PREFIX_MEDIA_COUNT_FIELD,
-    compute_media_cache_key,
+    compute_media_hash_keychain,
     resolve_multimodal_data_for_engine,
     serialize_multimodal_data,
+    split_packed_media_items,
 )
 from megatron.core.inference.model_inference_wrappers.multimodal.nemotron_omni_inference_wrapper import (
     NemotronOmniInferenceWrapper,
@@ -472,6 +473,11 @@ def _install_forward_trace(engine):
     return trace
 
 
+def _media_keychain(modality, fields):
+    """Return the per-item media hashes the inference client sends for these inputs."""
+    return compute_media_hash_keychain(modality, split_packed_media_items(fields))
+
+
 def _media(modality, offset):
     if modality == "image":
         imgs = torch.linspace(-1, 1, 3 * 8 * 8, dtype=torch.float32).reshape(1, 3, 8, 8)
@@ -494,7 +500,7 @@ def _media(modality, offset):
             "video_frame_indices": [[0, 3]],
             "video_fps": [30.0],
         }
-    fields["media_cache_key"] = compute_media_cache_key(modality, fields)
+    fields["media_hash_keychain"] = _media_keychain(modality, fields)
     return fields
 
 
@@ -510,7 +516,7 @@ def _run_request(engine, request_id, media, trace, prompt=None, num_tokens=1):
     # Main defers a dynamic-resolution image's encode to the pre-prefill batch; run it now.
     engine._encode_waiting_images()
     admission = {
-        "key": admitted.media_cache_key,
+        "key": admitted.media_hash_keychain,
         "tokens": admitted.prompt_tokens.detach().cpu().clone(),
         "mask": admitted.image_token_mask.detach().cpu().clone(),
         "embeddings": admitted.image_embeddings.detach().cpu().clone(),
@@ -535,7 +541,7 @@ def _multiple_videos(offset):
         "video_frame_indices": [[0, 3], [5]],
         "video_fps": [30.0, 24.0],
     }
-    fields["media_cache_key"] = compute_media_cache_key("video", fields)
+    fields["media_hash_keychain"] = _media_keychain("video", fields)
     return fields
 
 
@@ -547,7 +553,7 @@ def _two_images():
         "num_tiles": torch.tensor([1, 1], dtype=torch.int32),
         "num_img_embeddings_per_tile": 4,
     }
-    fields["media_cache_key"] = compute_media_cache_key("image", fields)
+    fields["media_hash_keychain"] = _media_keychain("image", fields)
     return fields
 
 
@@ -560,7 +566,7 @@ def _dynamic_image(offset):
         + offset,
         "imgs_sizes": torch.tensor([[8, 8]], dtype=torch.int32),
     }
-    fields["media_cache_key"] = compute_media_cache_key("image", fields)
+    fields["media_hash_keychain"] = _media_keychain("image", fields)
     return fields
 
 
@@ -574,7 +580,7 @@ def test_real_encoder_cache_reuse_matches_uncached_and_separates_distinct_media(
     with _encoder_patch(wrapper) as encoder:
         first, first_step, first_finished = _run_request(engine, 10, first_media, trace)
         reuse, reuse_step, reuse_finished = _run_request(
-            engine, 11, {"media_cache_key": first_media["media_cache_key"]}, trace
+            engine, 11, {"media_hash_keychain": first_media["media_hash_keychain"]}, trace
         )
         distinct, distinct_step, distinct_finished = _run_request(engine, 12, distinct_media, trace)
         if modality == "video":
@@ -610,9 +616,9 @@ def test_real_encoder_cache_reuse_matches_uncached_and_separates_distinct_media(
             tensor_args = {
                 key: (value.clone() if torch.is_tensor(value) else copy.deepcopy(value))
                 for key, value in raw_args.items()
-                if key != "media_cache_key"
+                if key != "media_hash_keychain"
             }
-            tensor_args["media_cache_key"] = compute_media_cache_key("video", tensor_args)
+            tensor_args["media_hash_keychain"] = _media_keychain("video", tensor_args)
             raw, raw_step, raw_finished = _run_request(engine, 15, raw_args, trace)
             tensor, tensor_step, tensor_finished = _run_request(engine, 16, tensor_args, trace)
     assert encoder.call_count == (4 if modality == "video" else 2)
@@ -657,7 +663,7 @@ def test_native_vision_family_real_encoder_reuse_and_distinct_media(
     with _encoder_patch(wrapper) as encoder:
         first, first_step, first_finished = _run_request(engine, 170, first_media, trace)
         reuse, reuse_step, reuse_finished = _run_request(
-            engine, 171, {"media_cache_key": first_media["media_cache_key"]}, trace
+            engine, 171, {"media_hash_keychain": first_media["media_hash_keychain"]}, trace
         )
         distinct, distinct_step, distinct_finished = _run_request(
             engine, 172, distinct_media, trace
@@ -696,7 +702,7 @@ def test_temporal_tubelet_encoder_reuse_and_exact_media_rows(
     ):
         first, first_step, first_finished = _run_request(engine, 178, first_media, trace)
         reuse, reuse_step, reuse_finished = _run_request(
-            engine, 179, {"media_cache_key": first_media["media_cache_key"]}, trace
+            engine, 179, {"media_hash_keychain": first_media["media_hash_keychain"]}, trace
         )
         distinct, distinct_step, distinct_finished = _run_request(
             engine, 180, distinct_media, trace
@@ -728,7 +734,7 @@ def test_nemotron_omni_real_pixel_shuffle_encoder_reuse_and_prompt_ownership(
     with _encoder_patch(wrapper) as encoder:
         first, first_step, first_finished = _run_request(engine, 180, first_media, trace)
         reuse, reuse_step, reuse_finished = _run_request(
-            engine, 181, {"media_cache_key": first_media["media_cache_key"]}, trace
+            engine, 181, {"media_hash_keychain": first_media["media_hash_keychain"]}, trace
         )
         distinct, distinct_step, distinct_finished = _run_request(
             engine, 182, distinct_media, trace
@@ -765,11 +771,11 @@ def test_multiple_videos_preexpanded_equivalence_and_real_cache_eviction(model_p
             engine, 21, preexpanded_media, trace, preexpanded_prompt.tolist()
         )
         entry_size = engine._vision_cache_entry_nbytes(
-            engine._vision_embedding_cache[first_media["media_cache_key"]]
+            engine._vision_embedding_cache[first_media["media_hash_keychain"]]
         )
         engine.vision_embedding_cache_max_bytes = entry_size
         _run_request(engine, 22, distinct_media, trace, compact_prompt)
-        assert list(engine._vision_embedding_cache) == [distinct_media["media_cache_key"]]
+        assert list(engine._vision_embedding_cache) == [distinct_media["media_hash_keychain"]]
         replay, replay_step, replay_finished = _run_request(
             engine, 23, first_media, trace, compact_prompt
         )
@@ -798,7 +804,7 @@ def test_expanded_media_prefix_stitching_matches_compact_real_model(model_parall
         stitched, stitched_step, stitched_finished = _run_request(
             engine,
             25,
-            {"media_cache_key": media["media_cache_key"], "offload_params": stitching},
+            {"media_hash_keychain": media["media_hash_keychain"], "offload_params": stitching},
             trace,
             stitched_prompt,
         )
@@ -930,13 +936,13 @@ def test_real_media_prefix_cache_reuses_only_matching_text_and_media(
         different_text, _, _ = _run_request(
             engine,
             61,
-            {"media_cache_key": first_media["media_cache_key"]},
+            {"media_hash_keychain": first_media["media_hash_keychain"]},
             trace,
             [9, IMAGE_TOKEN_ID, 6],
         )
         skipped_after_different_text = engine._prefill_tokens_skipped
         matching, matching_step, matching_finished = _run_request(
-            engine, 62, {"media_cache_key": first_media["media_cache_key"]}, trace
+            engine, 62, {"media_hash_keychain": first_media["media_hash_keychain"]}, trace
         )
         skipped_after_match = engine._prefill_tokens_skipped
         distinct, _, _ = _run_request(engine, 63, distinct_media, trace)
@@ -1045,7 +1051,7 @@ def test_raw_image_matches_preprocessed_dynamic_input_on_real_model(model_parall
         "imgs": raw_args["imgs"].clone(),
         "imgs_sizes": raw_args["imgs_sizes"].clone(),
     }
-    preprocessed_args["media_cache_key"] = compute_media_cache_key("image", preprocessed_args)
+    preprocessed_args["media_hash_keychain"] = _media_keychain("image", preprocessed_args)
     model = _build_model("video")
     engine, wrapper = _build_engine("video", model=model)
     trace = _install_forward_trace(engine)
@@ -1246,7 +1252,7 @@ def test_real_media_executes_attention_variant_and_reuses_exact_result(model_par
             reuse, reuse_step, reuse_finished = _run_request(
                 engine,
                 121,
-                {"media_cache_key": media["media_cache_key"]},
+                {"media_hash_keychain": media["media_hash_keychain"]},
                 trace,
                 [5, IMAGE_TOKEN_ID, 6, 7, 8, 9],
             )
@@ -1384,7 +1390,7 @@ def test_real_media_top_p_seed_and_logprobs_match_distribution(model_parallel, l
 
     with _encoder_patch(wrapper) as encoder:
         first, first_steps = run(155, media)
-        repeated, repeated_steps = run(156, {"media_cache_key": media["media_cache_key"]})
+        repeated, repeated_steps = run(156, {"media_hash_keychain": media["media_hash_keychain"]})
     assert encoder.call_count == 1
     assert first_steps[0]["mask"].ge(0).sum().item() == 4
     assert first.generated_tokens == repeated.generated_tokens
