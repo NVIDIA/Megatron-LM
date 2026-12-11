@@ -12,6 +12,7 @@ from datetime import timedelta
 import torch
 
 from megatron.core import Timers
+from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.config import set_experimental_flag
 from megatron.core.energy_monitor import EnergyMonitor
 from megatron.core.jit import disable_jit_fuser
@@ -19,7 +20,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     unset_num_microbatches_calculator,
 )
-from megatron.core.tensor_parallel.gtp_parallel_layout import get_batch_parallel_size
+from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.dist_signal_handler import DistributedSignalHandler
 from megatron.training.state import TrainState
 
@@ -36,14 +37,13 @@ _GLOBAL_ENERGY_MONITOR = None
 _GLOBAL_SIGNAL_HANDLER = None
 _GLOBAL_TELEMETRY_HANDLE = None
 
-def get_args():
-    """Return arguments."""
-    _ensure_var_is_initialized(_GLOBAL_ARGS, 'args')
+def get_args() -> Namespace | None:
+    """Return CLI arguments, or None for config-only runs without registered arguments."""
     return _GLOBAL_ARGS
 
 
 def get_run_config():
-    """Return the full pretrain config container."""
+    """Return the active training or inference run config container."""
     _ensure_var_is_initialized(_GLOBAL_RUN_CONFIG, 'run config')
     return _GLOBAL_RUN_CONFIG
 
@@ -177,8 +177,10 @@ def set_global_variables(args, cfg_container, build_tokenizer=True):
     cfg_container.validate()
     set_run_config(cfg_container)
     set_args(args)
-    if training:
-        cfg_container.finalize()
+    # Every container is finalized here: the checkpoint derivations apply to inference containers
+    # too, and the checkpoint converters bootstrap through this function without reaching
+    # initialize_megatron. Finalizing constructs no runtime service.
+    cfg_container.finalize()
     initialize_runtime_services(
         args,
         build_tokenizer=build_tokenizer,
@@ -190,20 +192,23 @@ def set_global_variables(args, cfg_container, build_tokenizer=True):
 
 
 def initialize_runtime_services(
-    args: Namespace, *, build_tokenizer: bool = True, training: bool = False
+    args: Namespace | None = None, *, build_tokenizer: bool = True, training: bool = False
 ) -> None:
-    """Build services from validated config; normally called by initialize_megatron."""
+    """Build services from finalized config; normally called by initialize_megatron."""
     from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 
     cfg = get_run_config()
     if build_tokenizer:
         _build_tokenizer(cfg, args)
-    resolve_tokenizer_vocab_size(cfg)
+    # Tokenizer-free bootstrap may discover the model family and rebuild the
+    # tokenizer later. Bind known sizes now; otherwise defer until that rebuild.
+    if build_tokenizer or cfg.tokenizer.padded_vocab_size is not None:
+        resolve_tokenizer_vocab_size(cfg)
     _bind_dataset_tokenizer(cfg)
     _set_wandb_writer(args)
     _set_telemetry(args, include_training=training)
 
-    if args.enable_experimental:
+    if getattr(args, 'enable_experimental', False):
         set_experimental_flag(True)
 
     if cfg.dist.disable_jit_fuser:
@@ -213,7 +218,7 @@ def initialize_runtime_services(
         initialize_training_runtime_services(args)
 
 
-def initialize_training_runtime_services(args: Namespace) -> None:
+def initialize_training_runtime_services(args: Namespace | None = None) -> None:
     """Initialize training-only services after the shared runtime services."""
     cfg = get_run_config()
     if cfg.train.step_batch_size_schedule is not None:
@@ -223,18 +228,19 @@ def initialize_training_runtime_services(args: Namespace) -> None:
         print_rank_0(f'> using step batch size schedule: {cfg.train.step_batch_size_schedule}')
 
     init_num_microbatches_calculator(
-        rank=args.rank,
+        rank=safe_get_rank(),
+        rampup_batch_size=cfg.train.rampup_batch_size,
         global_batch_size=cfg.train.global_batch_size,
         micro_batch_size=cfg.train.micro_batch_size,
         # Independent sequences, including when CP and weight sharding share ranks.
-        data_parallel_size=get_batch_parallel_size(args),
+        data_parallel_size=cfg.get_batch_parallel_size(),
         decrease_batch_size_if_needed=cfg.train.decrease_batch_size_if_needed,
         step_batch_size_schedule=cfg.train.step_batch_size_schedule,
-        seq_length=args.seq_length,
+        seq_length=get_training_data_sequence_length(cfg),
     )
     _set_tensorboard_writer(args)
     _set_one_logger(args)
-    _set_adlr_autoresume(args)
+    _set_adlr_autoresume()
     _set_timers(args)
     _set_energy_monitor(args)
     _set_train_state()
@@ -245,6 +251,18 @@ def initialize_training_runtime_services(args: Namespace) -> None:
     if cfg.train.exit_signal_handler_for_training:
         signal.signal(signal.SIGINT, _graceful_shutdown)
         signal.signal(signal.SIGTERM, _graceful_shutdown)
+
+
+def _reset_checkpoint_manager():
+    """Drop the cached checkpoint manager.
+
+    The manager is cached per run; a second run reusing the same CheckpointConfig object (for
+    example an in-process restart) must not get back a manager, and its backend, that the first run
+    already shut down. Shared by every teardown path.
+    """
+    from megatron.training.checkpoint_manager import set_checkpoint_manager
+
+    set_checkpoint_manager(None)
 
 
 def unset_global_variables():
@@ -283,6 +301,8 @@ def unset_global_variables():
 
     unset_num_microbatches_calculator()
 
+    _reset_checkpoint_manager()
+
 
 def set_args(args):
     global _GLOBAL_ARGS
@@ -304,14 +324,12 @@ def _set_train_state():
 
 def _build_tokenizer(cfg, args):
     """Initialize tokenizer."""
-    from megatron.training.models.gpt import GPTModelConfig
-    from megatron.training.models.hybrid import HybridModelConfig
     from megatron.training.vocab_utils import build_tokenizer_and_pad_vocab_size
 
     global _GLOBAL_TOKENIZER
     _ensure_var_is_not_initialized(_GLOBAL_TOKENIZER, 'tokenizer')
 
-    if isinstance(cfg.model, (GPTModelConfig, HybridModelConfig)):
+    if cfg.model is not None:
         make_vocab_size_divisible_by = cfg.model.make_vocab_size_divisible_by
         tp_size = cfg.model.transformer.tensor_model_parallel_size
     else:
@@ -319,12 +337,6 @@ def _build_tokenizer(cfg, args):
         tp_size = args.tensor_model_parallel_size
 
     _GLOBAL_TOKENIZER = build_tokenizer_and_pad_vocab_size(cfg.tokenizer, make_vocab_size_divisible_by, tp_size)
-
-    # TODO (@maanug): remove this WAR once all reads from args.padded_vocab_size 
-    # have been updated to read from cfg.tokenizer.padded_vocab_size
-    if getattr(args, "padded_vocab_size", None) is None:
-        args.padded_vocab_size = cfg.tokenizer.padded_vocab_size
-
     # Resolve the declared model field once, before any args-to-config conversion.
     # The tokenizer includes added tokens; padded_vocab_size also includes TP padding.
     if (
@@ -371,7 +383,7 @@ def _set_tensorboard_writer(args):
     _ensure_var_is_not_initialized(_GLOBAL_TENSORBOARD_WRITER,
                                    'tensorboard writer')
 
-    if cfg.logger.tensorboard_dir and args.rank == (args.world_size - 1):
+    if cfg.logger.tensorboard_dir and safe_get_rank() == (safe_get_world_size() - 1):
         try:
             from torch.utils.tensorboard import SummaryWriter
             print('> setting tensorboard ...')
@@ -399,7 +411,7 @@ def _set_wandb_writer(args):
     global _GLOBAL_WANDB_WRITER
     _ensure_var_is_not_initialized(_GLOBAL_WANDB_WRITER,
                                    'wandb writer')
-    if cfg.logger.wandb_project and args.rank == (args.world_size - 1):
+    if cfg.logger.wandb_project and safe_get_rank() == (safe_get_world_size() - 1):
         if cfg.logger.wandb_exp_name == '':
             raise ValueError("Please specify the wandb experiment name!")
 
@@ -408,10 +420,13 @@ def _set_wandb_writer(args):
             save_dir = cfg.logger.wandb_save_dir
         else:
             # Defaults to the save dir.
-            save_dir = os.path.join(args.save, 'wandb')
+            save_dir = os.path.join(cfg.checkpoint.save, 'wandb')
         # Private attributes are runtime state rather than configuration and can be large; keep
         # them out of the wandb config. Copy so the kitchen contents added below stay off args.
-        wandb_config = {k: v for k, v in vars(args).items() if not k.startswith('_')}
+        wandb_config = (
+            {k: v for k, v in vars(args).items() if not k.startswith('_')}
+            if args is not None else cfg.to_dict()
+        )
         if 'kitchen_config_file' in wandb_config and wandb_config['kitchen_config_file'] is not None:
             # Log the contents of the config for discovery of what the quantization
             # settings were.
@@ -446,7 +461,7 @@ def _set_one_logger(args):
     global _GLOBAL_ONE_LOGGER
     _ensure_var_is_not_initialized(_GLOBAL_ONE_LOGGER, 'one logger')
 
-    if cfg.logger.enable_one_logger and args.rank == (args.world_size - 1):
+    if cfg.logger.enable_one_logger and safe_get_rank() == (safe_get_world_size() - 1):
         if cfg.logger.one_logger_async or cfg.logger.wandb_project:
             one_logger_async = True
         else:
@@ -466,12 +481,13 @@ def _set_one_logger(args):
                   'https://confluence.nvidia.com/display/MLWFO/Package+Repositories'
                   ' for details to install it')
 
-def _set_adlr_autoresume(args):
+def _set_adlr_autoresume():
     """Initialize ADLR autoresume."""
     global _GLOBAL_ADLR_AUTORESUME
     _ensure_var_is_not_initialized(_GLOBAL_ADLR_AUTORESUME, 'adlr autoresume')
 
-    if args.adlr_autoresume:
+    cfg = get_run_config()
+    if cfg.fault_tolerance.adlr_autoresume:
         from megatron.training.utils import print_rank_0
         print_rank_0('enabling autoresume ...')
         sys.path.append(os.environ.get('SUBMIT_SCRIPTS', '.'))
@@ -510,11 +526,10 @@ def _ensure_var_is_not_initialized(var, name):
 def _detect_gpu_identity(local_rank):
     """Best-effort physical GPU identity for this rank: index/name/UUID/serial/PCI.
 
-    Uses ``local_rank`` directly (not ``torch.cuda.current_device()``) because
-    this runs from ``set_global_variables`` during arg parsing, before
-    ``torch.cuda.set_device(cfg.dist.local_rank)`` happens in
-    ``_initialize_distributed`` -- ``current_device()`` would still read back
-    the default (always 0) at this point. ``local_rank`` is resolved against
+    The caller passes the selected CUDA index in ``local_rank``: normally the
+    local rank, or zero under external GPU mapping. This runs before device
+    selection in ``_initialize_distributed``, so ``torch.cuda.current_device()``
+    would still read the default device. The supplied index is resolved against
     ``CUDA_VISIBLE_DEVICES`` the same way ``set_device`` will later resolve it,
     so the reported index matches reality. Returns {} on any failure (no NVML,
     no visible GPU, MIG/UUID-style CUDA_VISIBLE_DEVICES entries we can't map
@@ -560,48 +575,63 @@ def _detect_gpu_identity(local_rank):
 
 
 def build_telemetry_resource_attrs(args, *, include_training: bool = True):
-    """Build the OTel resource-attribute dict from training config.
-
-    Shared by _set_telemetry() (the main process) and
-    megatron.training.async_utils.build_otel_worker_bootstrap() (the persistent
-    checkpoint worker process) so both end up with identical resource attributes
-    by construction, rather than two independently-written implementations that
-    could silently drift apart as args evolve.
-    """
+    """Build the OTel resource-attribute dict from training config."""
     # Attach training config as resource attributes so they appear as
     # Process tags in Jaeger, making it easy to identify and compare runs.
     cfg = get_run_config()
     resource_attrs = {'dl.local_rank': cfg.dist.local_rank}
-    fields = [
-        ('dl.tensor_parallel.size', 'tensor_model_parallel_size'),
-        ('dl.pipeline_parallel.size', 'pipeline_model_parallel_size'),
-        ('dl.data_parallel.size', 'data_parallel_size'),
-        ('dl.sequence_length', 'seq_length'),
-        ('megatron.num_layers', 'num_layers'),
-        ('megatron.hidden_size', 'hidden_size'),
-        ('megatron.num_attention_heads', 'num_attention_heads'),
-        ('megatron.ckpt_format', 'ckpt_format'),
-    ]
+    resource_attrs['megatron.ckpt_format'] = cfg.checkpoint.ckpt_format
+    fields = []
     if include_training:
-        fields.extend([
+        resource_attrs['dl.data_parallel.size'] = cfg.get_data_parallel_size()
+        for attr, name in (
             ('dl.batch_size', 'global_batch_size'),
             ('megatron.train_iters', 'train_iters'),
             ('megatron.micro_batch_size', 'micro_batch_size'),
-        ])
+        ):
+            value = getattr(cfg.train, name)
+            if value is not None:
+                resource_attrs[attr] = value
+    else:
+        fields.append(('dl.data_parallel.size', 'data_parallel_size'))
     for attr, arg_name in fields:
         val = getattr(args, arg_name, None)
         if val is not None:
             resource_attrs[attr] = val
+    # Loader telemetry describes dataset rows, not VLM's expanded model input.
+    if include_training:
+        sequence_length = get_training_data_sequence_length(cfg)
+    else:
+        sequence_length = getattr(args, 'seq_length', None)
+    if sequence_length is not None:
+        resource_attrs['dl.sequence_length'] = sequence_length
+
+    # Preserve inference's CLI boundary; training's existing model tags use its config owner.
+    if include_training:
+        model_config = cfg.model.transformer
+    else:
+        model_config = args
+    for attr, name in (
+        ('dl.tensor_parallel.size', 'tensor_model_parallel_size'),
+        ('dl.pipeline_parallel.size', 'pipeline_model_parallel_size'),
+        ('megatron.num_layers', 'num_layers'),
+        ('megatron.hidden_size', 'hidden_size'),
+        ('megatron.num_attention_heads', 'num_attention_heads'),
+    ):
+        val = getattr(model_config, name, None)
+        if val is not None:
+            resource_attrs[attr] = val
 
     # Derive precision from flags
-    if getattr(args, 'fp16', False):
+    if getattr(model_config, 'fp16', False):
         resource_attrs['megatron.precision'] = 'fp16'
-    elif getattr(args, 'bf16', False):
+    elif getattr(model_config, 'bf16', False):
         resource_attrs['megatron.precision'] = 'bf16'
     else:
         resource_attrs['megatron.precision'] = 'fp32'
 
-    resource_attrs.update(_detect_gpu_identity(cfg.dist.local_rank))
+    device_index = 0 if cfg.dist.external_gpu_device_mapping else cfg.dist.local_rank
+    resource_attrs.update(_detect_gpu_identity(device_index))
 
     # SLURM identity, so EVERY span can be correlated with the out-of-band reckoner (which keys
     # on SLUID). SLUID is not in the job env, so the launch script fetches it from sacct (it's
@@ -689,7 +719,7 @@ def _set_telemetry(args, *, include_training: bool = True):
     )
 
     _GLOBAL_TELEMETRY_HANDLE = setup_telemetry(
-        config, rank=args.rank, world_size=args.world_size,
+        config, rank=safe_get_rank(), world_size=safe_get_world_size(),
         resource_attributes=resource_attrs,
     )
 
@@ -735,3 +765,5 @@ def destroy_global_vars():
 
     global _GLOBAL_TELEMETRY_HANDLE
     _GLOBAL_TELEMETRY_HANDLE = None
+
+    _reset_checkpoint_manager()
