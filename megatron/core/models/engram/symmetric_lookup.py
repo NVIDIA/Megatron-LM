@@ -5,7 +5,7 @@
 Ported from NVIDIA/Megatron-LM#7224 by Hongxiao Bai (hxbai), commits 610449cd5 and 906ccd59e,
 and reduced to a synchronous lookup inside the Engram layer: the deduplicated request routing,
 the lookup ticket, its autograd bridge and the symmetric branch of the gradient delivery. The
-prefetch budget, deferred gradients, MXFP8 tables and the HybridEP backend are not part of it.
+prefetch budget, deferred gradients and the HybridEP backend are not part of it.
 
 The device transport, ``megatron.core.ops.engram``, imports cutlass and nccl at module import.
 This module reaches it only through :func:`require_symmetric_transport`, so importing the
@@ -23,7 +23,7 @@ One lookup runs on every rank of the row group, on the current stream, in the sa
     rows = transport.exchange(one row per peer)                       # every lookup, every rank
     copy send and the received counts and flags to the host once     # host sync 2
     an error flag on any rank raises on every rank; a change flag re-registers on every rank
-    metadata[T, N, 2] = received (offset, stride); rebuilt on the device every lookup
+    metadata[T, N, :] = received (offset, stride) for each value and scale plane
     payload = transport.lookup(requests)   # barrier, LSA reads, GIN request/row exchange, barrier
 
 Backward sums duplicate gradients in FP32. Each GIN owner reuses the row IDs received during
@@ -67,6 +67,7 @@ from typing import Callable, Mapping, NamedTuple, Optional, Sequence, Tuple
 import torch
 from torch import Tensor
 
+from megatron.core.fp8_utils import is_mxfp8tensor
 from megatron.core.ops._backends import require
 from megatron.core.utils import (
     ensure_params_ready,
@@ -77,6 +78,7 @@ from megatron.core.utils import (
 )
 
 from .distributed_embedding import EPShardedMultiTableEmbedding
+from .mxfp8 import decode_rows, rowwise_storage
 
 logger = logging.getLogger(__name__)
 
@@ -307,7 +309,7 @@ class LookupCounts(NamedTuple):
     plan: EngramExchangePlan
     # Requests this rank receives for each of its tables, summed over all requesters.
     table_counts: tuple
-    # [T, N, 2] int64 (byte offset, byte row stride) of every peer's tables, on the device.
+    # [T, N, 2 or 4] int64 (byte offset, byte row stride) per value and optional scale plane.
     metadata: Tensor
     # Row ranks that reported a storage change or a failure to describe their tables.
     changed_ranks: tuple
@@ -329,18 +331,16 @@ def exchange_lookup_counts(
 
     The row this rank sends to peer ``p`` holds the requests it sends ``p`` per table
     (``send_counts[p]``), its change, route-retention and error flags, and the
-    (offset, stride) of each of its tables; ``3 T + 2`` int64 words. The flags make
+    (offset, stride) of each table's values and optional scales. The flags make
     window registration a collective decision without a host collective, and the offsets
     become the lookup kernel's metadata.
     """
     size, num_tables = send_counts.shape
-    row = send_counts.new_empty((size, 3 * num_tables + 2))
+    row = send_counts.new_empty((size, num_tables + 2 + 2 * len(layout)))
     row[:, :num_tables].copy_(send_counts)
     row[:, num_tables].fill_(int(changed) | (int(retain_owner_requests) << 1))
     row[:, num_tables + 1].fill_(int(error))
-    row[:, num_tables + 2 :].copy_(
-        _layout_tensor(tuple(layout), send_counts.device).expand(size, 2 * num_tables)
-    )
+    row[:, num_tables + 2 :].copy_(_layout_tensor(tuple(layout), send_counts.device))
     received = transport.exchange(row, _uniform_plan(size, send_counts.device))
     recv_counts = received[:, :num_tables]
     # The only device-to-host copy of the lookup: split sizes, owner table counts and flags.
@@ -353,7 +353,7 @@ def exchange_lookup_counts(
         host_recv.sum(dim=1).tolist(),
     )
     metadata = (
-        received[:, num_tables + 2 :].reshape(size, num_tables, 2).transpose(0, 1).contiguous()
+        received[:, num_tables + 2 :].reshape(size, num_tables, -1).transpose(0, 1).contiguous()
     )
     flags = host[:, 2 * num_tables]
     retain = False
@@ -368,6 +368,13 @@ def exchange_lookup_counts(
         tuple(host[:, 2 * num_tables + 1].nonzero().flatten().tolist()),
         retain,
     )
+
+
+def _lookup_storage(weights):
+    """Physical rows read by the device, including the current per-block scale storage."""
+    if is_mxfp8tensor(weights[0]):
+        return tuple(rowwise_storage(weight) for weight in weights)
+    return weights
 
 
 class EngramRowGroupError(RuntimeError):
@@ -391,7 +398,13 @@ def prepare_table_windows(
     Tables that some rank cannot describe or register raise :class:`EngramRowGroupError` on
     every rank of the row group. Any other exception is raised by this rank alone.
     """
-    changed, error, layout = transport.describe_tables(key, tables)
+    try:
+        storage = _lookup_storage(tables)
+    except (ValueError, RuntimeError) as exc:
+        # A missing or invalid MXFP8 plane on one owner must fail every rank's count exchange.
+        changed, error, layout = True, str(exc), ((0, 0),) * (2 * len(tables))
+    else:
+        changed, error, layout = transport.describe_tables(key, storage)
     counts = exchange_lookup_counts(
         transport,
         send_counts,
@@ -576,7 +589,9 @@ def deliver_row_gradients(
             weight.grad_added_to_main_grad = True
             # AccumulateGrad steals this layout-matching view without a copy; DDP's hook sees
             # grad_added_to_main_grad and drops it.
-            result.append(weight.detach())
+            # A quantized parameter has no model-dtype storage for a placeholder; the DDP hook
+            # also accepts a missing gradient when grad_added_to_main_grad is set.
+            result.append(None if is_mxfp8tensor(weight) else weight.detach())
         else:
             if hasattr(weight, "grad_added_to_main_grad"):
                 # A dense gradient: the DDP hook must add it, even if an earlier microbatch
@@ -712,7 +727,7 @@ class SymmetricEngramLookup:
             )
             payload = transport.lookup(
                 embedding,
-                weights,
+                _lookup_storage(weights),
                 requests,
                 counts.plan,
                 counts.metadata,
@@ -732,9 +747,13 @@ class SymmetricEngramLookup:
             self.accumulate_rows,
             owner_requests,
         )
-        return _SymmetricEngramLookup.apply(
-            ticket, payload.view(weights[0].dtype), inverse_order[inverse], *weights
-        )
+        weight = weights[0]
+        if is_mxfp8tensor(weight):
+            width = weight.shape[1]
+            payload = decode_rows(payload[:, :width], payload[:, width:], weight.dtype)
+        else:
+            payload = payload.view(weight.dtype)
+        return _SymmetricEngramLookup.apply(ticket, payload, inverse_order[inverse], *weights)
 
 
 # --- Lifecycle ---------------------------------------------------------------------------------
@@ -766,6 +785,7 @@ def _table_signature(embedding: EPShardedMultiTableEmbedding) -> tuple:
         embedding.table_sizes,
         embedding.embedding_dim,
         tuple(str(weight.dtype) for weight in weights),
+        tuple(is_mxfp8tensor(weight) for weight in weights),
         tuple(weight.requires_grad for weight in weights),
     )
 

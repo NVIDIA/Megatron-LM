@@ -8,13 +8,20 @@ checkpoint shapes and rank-local initialization that preserves replicated RNG.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Callable, Optional
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict, ShardedTensor
+from megatron.core.dist_checkpointing.mapping import (
+    ShardedStateDict,
+    ShardedTensor,
+    ShardedTensorFactory,
+)
+from megatron.core.fp8_utils import dequantize_fp8_tensor, is_mxfp8tensor
+from megatron.core.models.engram.mxfp8 import decode_rows, gather_rows, make_weight
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_pg_rank, get_pg_size, nvtx_range_pop, nvtx_range_push
 
@@ -81,26 +88,64 @@ class _DeterministicEmbedding(torch.autograd.Function):
         nvtx_range_push(message)
         try:
             (row_ids,) = ctx.saved_tensors
-            accumulation_dtype = (
-                torch.float32
-                if grad_output.dtype in (torch.float16, torch.bfloat16)
-                else grad_output.dtype
-            )
-            # The table shard is large, so allocate the dense gradient once in its final dtype
-            # and keep the higher-precision accumulation to the touched rows.
-            grad_weight = torch.zeros(
-                ctx.weight_shape, dtype=ctx.weight_dtype, device=grad_output.device
-            )
-            if row_ids.numel() > 0:
-                order = torch.argsort(row_ids, stable=True)
-                sorted_rows = row_ids.index_select(0, order)
-                sorted_grads = grad_output.index_select(0, order).to(accumulation_dtype)
-                unique_rows, counts = torch.unique_consecutive(sorted_rows, return_counts=True)
-                row_grads = torch.segment_reduce(sorted_grads, "sum", lengths=counts)
-                grad_weight.index_copy_(0, unique_rows, row_grads.to(ctx.weight_dtype))
-            return grad_weight, None
+            return _embedding_grad(row_ids, grad_output, ctx.weight_shape, ctx.weight_dtype), None
         finally:
             nvtx_range_pop(message)
+
+
+def _embedding_grad(row_ids, grad_output, shape, dtype):
+    """Accumulate repeated rows in FP32 using storage proportional to the requests."""
+    accumulation_dtype = (
+        torch.float32 if grad_output.dtype in (torch.float16, torch.bfloat16) else grad_output.dtype
+    )
+    # The table shard is large, so allocate the dense gradient once in its final dtype
+    # and keep the higher-precision accumulation to the touched rows.
+    grad_weight = torch.zeros(shape, dtype=dtype, device=grad_output.device)
+    if row_ids.numel() > 0:
+        order = torch.argsort(row_ids, stable=True)
+        sorted_rows = row_ids.index_select(0, order)
+        sorted_grads = grad_output.index_select(0, order).to(accumulation_dtype)
+        unique_rows, counts = torch.unique_consecutive(sorted_rows, return_counts=True)
+        row_grads = torch.segment_reduce(sorted_grads, "sum", lengths=counts)
+        grad_weight.index_copy_(0, unique_rows, row_grads.to(dtype))
+    return grad_weight
+
+
+class _MXFP8ReturnRows(torch.autograd.Function):
+    """Transport packed rows forward and route full-precision embedding gradients backward."""
+
+    @staticmethod
+    def forward(ctx, group, packed, send_splits, recv_splits, rows, order, counts, *weights):
+        """Return the requested rows in the consumer dtype."""
+        ctx.group = group
+        ctx.splits = (recv_splits, send_splits)
+        ctx.counts = counts
+        ctx.shapes = [weight.shape for weight in weights]
+        ctx.save_for_backward(rows, order)
+        if group is not None:
+            packed = _DifferentiableEngramAllToAll._exchange(
+                group, packed, send_splits, recv_splits
+            )
+        width = weights[0].shape[1]
+        return decode_rows(packed[:, :width], packed[:, width:], weights[0].dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Route each gradient to its owning table and accumulate repeated rows."""
+        rows, order = ctx.saved_tensors
+        if ctx.group is not None:
+            grad_output = _DifferentiableEngramAllToAll._exchange(
+                ctx.group, grad_output, *ctx.splits
+            )
+        if order is not None:
+            grad_output = grad_output.index_select(0, order)
+        gradients = [
+            _embedding_grad(ids, grads, shape, grad_output.dtype)
+            for ids, grads, shape in zip(
+                rows.split(ctx.counts), grad_output.split(ctx.counts), ctx.shapes
+            )
+        ]
+        return (None,) * 7 + tuple(gradients)
 
 
 def get_contiguous_row_range(global_rows: int, rank: int, world_size: int) -> tuple[int, int]:
@@ -129,8 +174,16 @@ class EPShardedEmbeddingTable(MegatronModule):
         ep_group=None,
         tp_group=None,
         expt_dp_group=None,
+        fp8_storage: bool = False,
     ) -> None:
         super().__init__(config=config)
+        self.fp8_storage = fp8_storage
+        if fp8_storage and (
+            embedding_dim % 32 or config.params_dtype not in (torch.float16, torch.bfloat16)
+        ):
+            raise ValueError(
+                "Engram MXFP8 requires a width divisible by 32 and FP16/BF16 parameters."
+            )
         self.global_num_embeddings = global_num_embeddings
         self.embedding_dim = embedding_dim
         self.tp_group = tp_group
@@ -145,15 +198,19 @@ class EPShardedEmbeddingTable(MegatronModule):
         device = (
             torch.device("cpu") if config.use_cpu_initialization else torch.cuda.current_device()
         )
+        rows = self.local_num_embeddings
+        if fp8_storage:
+            rows = max(32, (rows + 31) // 32 * 32)
         self.weight = nn.Parameter(
-            torch.empty(
-                (self.row_end - self.row_start, embedding_dim),
-                device=device,
-                dtype=config.params_dtype,
-            )
+            torch.empty((rows, embedding_dim), device=device, dtype=config.params_dtype)
         )
         if config.perform_initialization:
             self._initialize_weight(init_method)
+
+        if fp8_storage:
+            with torch.no_grad():
+                self.weight[self.local_num_embeddings :].zero_()
+            self._materialize_mxfp8()
 
         # The row shard is distinct across EP and synchronized only over expert-DP.
         self.weight.allreduce = False
@@ -161,6 +218,36 @@ class EPShardedEmbeddingTable(MegatronModule):
         self.weight.is_embedding_or_output_parameter = True
         if config.sequence_parallel:
             self.weight.sequence_parallel = True
+
+    def _materialize_mxfp8(self):
+        """Convert a CUDA table to primary MXFP8; CPU initialization is deferred until .cuda()."""
+        source = self.weight
+        if source.device.type != "cuda" or is_mxfp8tensor(source):
+            return
+        self.weight = make_weight(source)
+        if torch.is_grad_enabled():
+            # The master-weight optimizer consumes and releases this CPU initializer.
+            self._high_precision_init_val = source.detach().cpu()
+            self.weight.get_high_precision_init_val = self._get_high_precision_init_val
+            self.weight.clear_high_precision_init_val = self._clear_high_precision_init_val
+
+    def _get_high_precision_init_val(self):
+        return self._high_precision_init_val
+
+    def _clear_high_precision_init_val(self):
+        self._high_precision_init_val = None
+
+    def _apply(self, fn, recurse=True):
+        if not self.fp8_storage:
+            return super()._apply(fn, recurse=recurse)
+        # PyTorch can swap the parameter during device/type conversions. Preserve optimizer
+        # and process-group annotations, while using the new tensor's internal TE buffers.
+        annotations = {k: v for k, v in vars(self.weight).items() if not k.startswith("_")}
+        result = super()._apply(fn, recurse=recurse)
+        self._materialize_mxfp8()
+        for name, value in annotations.items():
+            setattr(self.weight, name, value)
+        return result
 
     def _initialize_weight(self, init_method: Callable[[Tensor], None]) -> None:
         """Initialize the row shard on a forked RNG stream keyed by (table, EP rank).
@@ -183,18 +270,69 @@ class EPShardedEmbeddingTable(MegatronModule):
                 # default generator with the EP-rank-dependent shard seed, and fork_rng([])
                 # restores only the CPU state.
                 torch.default_generator.manual_seed(shard_seed)
-            init_method(self.weight)
+            init_method(
+                self.weight[: self.local_num_embeddings] if self.fp8_storage else self.weight
+            )
 
     @property
     def local_num_embeddings(self) -> int:
         """Number of rows owned by this rank."""
         return self.row_end - self.row_start
 
-    def forward(self, local_row_ids: Tensor) -> Tensor:
+    def forward(self, local_row_ids: Tensor, packed: bool = False) -> Tensor:
         """Look up owner-local row IDs."""
+        if is_mxfp8tensor(self.weight):
+            rows = local_row_ids.reshape(-1)
+            payload = gather_rows(self.weight, rows, self.local_num_embeddings)
+            if packed:
+                return payload
+            return _MXFP8ReturnRows.apply(
+                None, payload, None, None, rows, None, [rows.numel()], self.weight
+            ).view(*local_row_ids.shape, self.embedding_dim)
+        weight = self.weight[: self.local_num_embeddings] if self.fp8_storage else self.weight
         if self.deterministic_mode:
-            return _DeterministicEmbedding.apply(self.weight, local_row_ids)
-        return F.embedding(local_row_ids, self.weight)
+            return _DeterministicEmbedding.apply(weight, local_row_ids)
+        return F.embedding(local_row_ids, weight)
+
+    def _logical_weight(self, weight: Tensor) -> Tensor:
+        if is_mxfp8tensor(weight):
+            weight = dequantize_fp8_tensor(weight)
+        return weight[: self.local_num_embeddings]
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self.fp8_storage:
+            key = prefix + "weight"
+            destination[key] = self._logical_weight(destination[key])
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        key = prefix + "weight"
+        source = state_dict.get(key)
+        pad = self.weight.shape[0] - self.local_num_embeddings
+        if (
+            self.fp8_storage
+            and pad
+            and isinstance(source, Tensor)
+            and source.shape == (self.local_num_embeddings, self.embedding_dim)
+        ):
+            state_dict = {**state_dict, key: F.pad(source, (0, 0, 0, pad))}
+        source = state_dict.get(key)
+        if (
+            is_mxfp8tensor(self.weight)
+            and isinstance(source, Tensor)
+            and source.shape == self.weight.shape
+        ):
+            # Keep TE storage and EP annotations when a caller requests assign=True.
+            local_metadata = {**local_metadata, "assign_to_params_buffers": False}
+            if getattr(self, "_high_precision_init_val", None) is not None:
+                self._high_precision_init_val = source.detach().to(
+                    device="cpu", dtype=self.weight.dtype, copy=True
+                )
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: tuple = (), metadata: Optional[dict] = None
@@ -210,19 +348,40 @@ class EPShardedEmbeddingTable(MegatronModule):
 
         replica_id = (0, get_pg_rank(self.tp_group), get_pg_rank(self.expt_dp_group))
         key = f"{prefix}weight"
-        return {
-            key: ShardedTensor(
-                key=key,
-                data=self.weight,
-                dtype=self.weight.dtype,
-                local_shape=tuple(self.weight.shape),
-                global_shape=tuple(global_shape),
-                global_offset=tuple(global_offset),
-                axis_fragmentations=None,
-                replica_id=replica_id,
-                prepend_axis_num=prepend_axis_num,
-            )
-        }
+        shard = ShardedTensor(
+            key=key,
+            data=None,
+            dtype=self.weight.dtype,
+            local_shape=(self.local_num_embeddings, self.embedding_dim),
+            global_shape=tuple(global_shape),
+            global_offset=tuple(global_offset),
+            axis_fragmentations=None,
+            replica_id=replica_id,
+            prepend_axis_num=prepend_axis_num,
+        )
+        if not self.fp8_storage:
+            return {key: replace(shard, data=self.weight)}
+
+        @torch.no_grad()
+        def build(key, data, replica_id, flattened_range):
+            # Keep the factory linked to the physical parameter so the same transformation
+            # applies to FP32 master weights and Adam moments. Checkpoints contain logical rows.
+            logical = self._logical_weight(data)
+            return [
+                replace(
+                    shard,
+                    key=key,
+                    data=logical,
+                    dtype=logical.dtype,
+                    replica_id=replica_id,
+                    flattened_range=flattened_range,
+                )
+            ]
+
+        def merge(parts):
+            return F.pad(parts[0], (0, 0, 0, self.weight.shape[0] - self.local_num_embeddings))
+
+        return {key: ShardedTensorFactory(key, self.weight, build, merge, replica_id)}
 
 
 class EPShardedMultiTableEmbedding(MegatronModule):
@@ -237,6 +396,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         ep_group=None,
         tp_group=None,
         expt_dp_group=None,
+        fp8_storage: bool = False,
     ) -> None:
         super().__init__(config=config)
         self.table_sizes = tuple(table_sizes)
@@ -253,6 +413,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
                     ep_group=ep_group,
                     tp_group=tp_group,
                     expt_dp_group=expt_dp_group,
+                    fp8_storage=fp8_storage,
                 )
                 for table_size in self.table_sizes
             ]
@@ -282,7 +443,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
     @property
     def local_parameter_count(self) -> int:
         """Local sparse parameter count."""
-        return sum(table.weight.numel() for table in self.tables)
+        return sum(table.local_num_embeddings for table in self.tables) * self.embedding_dim
 
     @property
     def global_parameter_count(self) -> int:
@@ -304,7 +465,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
             )
         return sharded_state_dict
 
-    def _lookup_received_requests(self, requests: Tensor, table_counts: list[int]) -> Tensor:
+    def _lookup_received_requests(self, requests: Tensor, table_counts: list[int], packed: bool):
         """Look up owner-local rows, grouping the received requests by table.
 
         ``table_counts`` comes from the request-count exchange, so no extra host
@@ -315,11 +476,13 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         values = []
         start = 0
         for table, count in zip(self.tables, table_counts):
-            values.append(table(sorted_rows.narrow(0, start, count)))
+            ids = sorted_rows.narrow(0, start, count)
+            values.append(table(ids, packed=True) if packed else table(ids))
             start += count
-        output = self.tables[0].weight.new_empty((requests.shape[0], self.embedding_dim))
-        output.index_copy_(0, order, torch.cat(values))
-        return output
+        values = torch.cat(values)
+        output = torch.empty_like(values)
+        output.index_copy_(0, order, values)
+        return output, sorted_rows, order
 
     def forward(self, hash_ids: Tensor) -> Tensor:
         """Route global table rows to owners and restore token/head ordering.
@@ -418,12 +581,27 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         message = "engram.lookup.local-embedding"
         nvtx_range_push(message)
         try:
-            owner_embeddings = self._lookup_received_requests(received_requests, table_counts)
+            packed = is_mxfp8tensor(self.tables[0].weight)
+            owner_embeddings, sorted_rows, order = self._lookup_received_requests(
+                received_requests, table_counts, packed
+            )
         finally:
             nvtx_range_pop(message)
-        sorted_embeddings = _DifferentiableEngramAllToAll.apply(
-            self.ep_group, owner_embeddings, send_splits, recv_splits
-        )
+        if packed:
+            sorted_embeddings = _MXFP8ReturnRows.apply(
+                self.ep_group,
+                owner_embeddings,
+                send_splits,
+                recv_splits,
+                sorted_rows,
+                order,
+                table_counts,
+                *(table.weight for table in self.tables),
+            )
+        else:
+            sorted_embeddings = _DifferentiableEngramAllToAll.apply(
+                self.ep_group, owner_embeddings, send_splits, recv_splits
+            )
         output = torch.empty_like(sorted_embeddings)
         output.index_copy_(0, owner_order, sorted_embeddings)
         return output.view(*original_shape, self.embedding_dim)

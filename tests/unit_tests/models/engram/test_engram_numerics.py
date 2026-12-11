@@ -17,6 +17,36 @@ from megatron.core.models.engram.hashing import build_ngram_hashes
 from ._test_utils import make_module_config, make_pg_collection, write_tokenizer_map
 
 
+def test_mxfp8_table_storage_respects_bf16_layers(tmp_path):
+    layer_ids = (1, 2)
+    config = EngramConfig(
+        global_vocab_sizes=(17, 19),
+        layer_ids=layer_ids,
+        max_ngram_order=3,
+        num_hash_heads=2,
+        memory_dim=64,
+        kernel_size=4,
+        hash_seed=0,
+        boundary_token_id=0,
+        tokenizer_map_path=str(write_tokenizer_map(tmp_path / "map.json", layer_ids=layer_ids)),
+        table_storage="mxfp8",
+    )
+    model = make_module_config(dtype=torch.bfloat16)
+    model.fp8 = "e4m3"
+    model.fp8_recipe = "mxfp8"
+    model.fp8_param = False
+    with pytest.raises(ValueError, match="FP8 primary parameters"):
+        Engram(model, config, 1, make_pg_collection())
+    model.fp8_param = True
+    model.num_layers = 2
+    model.first_last_layers_bf16 = True
+    model.num_layers_at_start_in_bf16 = 1
+    model.num_layers_at_end_in_bf16 = 0
+    for layer in layer_ids:
+        memory = Engram(model, config, layer, make_pg_collection())
+        assert all(table.fp8_storage == (layer == 2) for table in memory.embedding.tables)
+
+
 def _official_reference(module: Engram, hidden_states: torch.Tensor, input_ids: torch.Tensor):
     hashes = build_ngram_hashes(
         input_ids,
