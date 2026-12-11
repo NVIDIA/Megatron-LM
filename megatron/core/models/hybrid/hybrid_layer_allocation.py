@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple, TypeAlias
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple, TypeAlias
 
 import torch
 
@@ -40,6 +40,167 @@ class MTPSplit:
 # A hybrid architecture entry is a layer config instance or a bare PipelineSplit/MTPSplit class.
 # Parsing accepts built-in configs and configs with a direct layer_type, validating markers.
 HybridLayerEntry: TypeAlias = TransformerConfig | type[PipelineSplit] | type[MTPSplit]
+
+
+def validate_layer_group(layer_types: Sequence[str]) -> None:
+    """Validate the layer symbols of one bracketed group.
+
+    A group must not be empty, and an MoE layer must be its last member.
+    """
+    if not layer_types:
+        raise ValueError("Layer groups cannot be empty.")
+    if Symbols.MOE in layer_types[:-1]:
+        raise ValueError(f"MoE layer '{Symbols.MOE}' must be the last symbol inside a layer group.")
+
+
+@dataclass(frozen=True)
+class HybridLayerPattern:
+    """A parsed pipe-free hybrid layer pattern.
+
+    ``layers`` holds one symbol per physical layer, in order. ``schedule_group_sizes``
+    splits those layers into EP-overlap schedule entries: a bracketed group such as
+    ``[M*E]`` is one entry of three layers, and every other layer is an entry of one.
+    Brackets change only the schedule entries, so every other consumer reads ``layers``.
+
+    Example:
+        >>> pattern = HybridLayerPattern.parse("M[*E]-")
+        >>> pattern.layers
+        ('M', '*', 'E', '-')
+        >>> pattern.schedule_group_sizes
+        (1, 2, 1)
+        >>> str(pattern.slice(1, 3))
+        '[*E]'
+
+    Attributes:
+        layers: One layer symbol per physical layer.
+        schedule_group_sizes: Number of layers in each schedule entry. The sizes add up
+            to ``len(layers)``.
+    """
+
+    layers: Tuple[str, ...]
+    schedule_group_sizes: Tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if any(size < 1 for size in self.schedule_group_sizes) or sum(
+            self.schedule_group_sizes
+        ) != len(self.layers):
+            raise ValueError(
+                f"Schedule group sizes {self.schedule_group_sizes} do not partition "
+                f"{len(self.layers)} layers."
+            )
+        for group in self.groups():
+            validate_layer_group(group)
+
+    @classmethod
+    def parse(cls, segment: str) -> "HybridLayerPattern":
+        """Parse a pipe-free pattern segment such as ``"M[M*]-"``.
+
+        Groups cannot be empty or nested. An MoE layer inside a group must be its last
+        symbol, so that EP-overlap scheduling can split the group into pre-dispatch
+        compute and the terminal MoE layer.
+
+        Args:
+            segment: A single pipeline segment pattern string.
+
+        Returns:
+            The parsed pattern.
+
+        Raises:
+            ValueError: If the segment contains invalid symbols or malformed groups.
+        """
+        layers: List[str] = []
+        sizes: List[int] = []
+        i = 0
+        while i < len(segment):
+            layer_char = segment[i]
+            if layer_char == Symbols.GROUP_START:
+                group_end = segment.find(Symbols.GROUP_END, i + 1)
+                if group_end == -1:
+                    raise ValueError(
+                        f"'{Symbols.GROUP_START}' starts a layer group without a matching "
+                        f"'{Symbols.GROUP_END}'."
+                    )
+                group = segment[i + 1 : group_end]
+                if group == "":
+                    raise ValueError("Layer groups cannot be empty.")
+                if Symbols.GROUP_START in group or Symbols.GROUP_END in group:
+                    raise ValueError("Nested layer groups are not supported.")
+                for group_char in group:
+                    if not layer_utils.is_valid_symbol(group_char):
+                        raise ValueError(_invalid_symbol_message(group_char))
+                layers.extend(group)
+                sizes.append(len(group))
+                i = group_end + 1
+                continue
+            if layer_char == Symbols.GROUP_END:
+                raise ValueError(f"'{Symbols.GROUP_END}' closes a layer group that was not opened.")
+            if not layer_utils.is_valid_symbol(layer_char):
+                raise ValueError(_invalid_symbol_message(layer_char))
+            layers.append(layer_char)
+            sizes.append(1)
+            i += 1
+
+        _validate_attention_mix(layers)
+        return cls(tuple(layers), tuple(sizes))
+
+    @property
+    def has_groups(self) -> bool:
+        """Whether any schedule entry holds more than one layer."""
+        return any(size > 1 for size in self.schedule_group_sizes)
+
+    def num_layers(self) -> int:
+        """Return the number of physical layers."""
+        return len(self.layers)
+
+    def groups(self) -> Iterator[Tuple[str, ...]]:
+        """Yield the layer symbols of each schedule entry, in order."""
+        start = 0
+        for size in self.schedule_group_sizes:
+            yield self.layers[start : start + size]
+            start += size
+
+    def slice(self, start: int, stop: int) -> "HybridLayerPattern":
+        """Return physical layers ``[start, stop)`` as a pattern.
+
+        Raises:
+            ValueError: If the range is out of bounds or would split a bracketed group.
+        """
+        if not 0 <= start <= stop <= len(self.layers):
+            raise ValueError(
+                f"Layer range [{start}, {stop}) is outside a pattern of "
+                f"{len(self.layers)} layers."
+            )
+        sizes = []
+        group_start = 0
+        for size in self.schedule_group_sizes:
+            group_stop = group_start + size
+            if group_start < stop and start < group_stop:
+                if group_start < start or group_stop > stop:
+                    raise ValueError(
+                        "Pipeline splitting would split a bracketed hybrid layer group. "
+                        "Add pipe ('|') separators around bracketed groups to define valid "
+                        "boundaries."
+                    )
+                sizes.append(size)
+            group_start = group_stop
+        return HybridLayerPattern(self.layers[start:stop], tuple(sizes))
+
+    def layer_configs(self, config: TransformerConfig) -> List[TransformerConfig]:
+        """Copy ``config`` into one independent layer config per physical layer.
+
+        Each copy skips a second ``__post_init__``.
+        """
+        return [layer_utils.create_layer_config(config, symbol) for symbol in self.layers]
+
+    def __str__(self) -> str:
+        return "".join(
+            (
+                group[0]
+                if len(group) == 1
+                else f"{Symbols.GROUP_START}{''.join(group)}{Symbols.GROUP_END}"
+            )
+            for group in self.groups()
+        )
 
 
 @dataclass
@@ -277,7 +438,7 @@ def get_hybrid_total_layer_count(pattern: str) -> int:
     """Returns the total number of main decoder layers in a hybrid layer pattern.
 
     Extracts the main pattern (before the first MTP separator '/'), strips
-    pipeline stage separators '|', and returns the character count.
+    pipeline stage separators '|', and returns the physical layer count.
 
     Args:
         pattern: Full hybrid layer pattern, possibly including MTP and pipe separators.
@@ -287,7 +448,10 @@ def get_hybrid_total_layer_count(pattern: str) -> int:
     """
     main_pattern = pattern.split(Symbols.MTP_SEPARATOR)[0]
     _validate_pattern(main_pattern, allow_pipe=True)
-    return len(main_pattern.replace(Symbols.PIPE, ''))
+    return sum(
+        HybridLayerPattern.parse(segment).num_layers()
+        for segment in main_pattern.split(Symbols.PIPE)
+    )
 
 
 def get_hybrid_total_pipeline_segment_count(pattern: str) -> int:
@@ -310,8 +474,9 @@ def get_hybrid_layer_counts(pattern: str) -> Dict[str, int]:
     """Count layers by type across the full hybrid pattern (main + MTP).
 
     Parses the pattern to extract main and MTP components, then counts
-    each layer type. Main pattern '|' separators are skipped. MTP layers
-    are counted once per MTP depth.
+    each layer type. Main pattern '|' separators are skipped and bracketed
+    groups are flattened to their physical layers. MTP layers are counted
+    once per MTP depth.
 
     Args:
         pattern: Full hybrid layer pattern string.
@@ -332,15 +497,14 @@ def get_hybrid_layer_counts(pattern: str) -> Dict[str, int]:
 
     # Count main decoder layers (skip '|' pipe separators)
     if parsed.main_pattern:
-        for char in parsed.main_pattern:
-            if char in counts:
+        for segment in parsed.main_pattern.split(Symbols.PIPE):
+            for char in HybridLayerPattern.parse(segment).layers:
                 counts[char] += 1
 
     # Count MTP layers (pattern repeated mtp_num_depths times)
     if parsed.mtp_pattern and parsed.mtp_num_depths > 0:
-        for char in parsed.mtp_pattern:
-            if char in counts:
-                counts[char] += parsed.mtp_num_depths
+        for char in HybridLayerPattern.parse(parsed.mtp_pattern).layers:
+            counts[char] += parsed.mtp_num_depths
 
     return counts
 
@@ -417,6 +581,16 @@ def parse_hybrid_pattern(pattern: Optional[str]) -> ParsedHybridPattern:
     # Decoder and MTP share the model's MLA mode and positional embeddings.
     _validate_pattern(main_pattern + mtp_pattern, allow_pipe=True)
 
+    # MTP layers are themselves a fused unit (each MTP depth contains its own attention
+    # + MLP), so it does not make sense to wrap them in a HybridStack group. Reject
+    # bracketed groups inside MTP patterns to keep downstream construction simple.
+    if Symbols.GROUP_START in mtp_pattern or Symbols.GROUP_END in mtp_pattern:
+        raise ValueError(
+            f"In MTP pattern, layer groups '{Symbols.GROUP_START}...{Symbols.GROUP_END}' "
+            f"are not supported because each MTP depth is already a fused unit. "
+            f"Got MTP pattern: '{mtp_pattern}'."
+        )
+
     return ParsedHybridPattern(
         main_pattern=main_pattern if main_pattern else None,
         mtp_pattern=mtp_pattern,
@@ -424,81 +598,88 @@ def parse_hybrid_pattern(pattern: Optional[str]) -> ParsedHybridPattern:
     )
 
 
+def _invalid_symbol_message(char: str) -> str:
+    return (
+        f"'{char}' is not a valid layer symbol. "
+        f"Valid symbols are: {Symbols.LAYER_CONFIG_MAP.keys()}"
+    )
+
+
+def _validate_attention_mix(layers: Sequence[str]) -> None:
+    """Reject standard attention mixed with MLA-family attention."""
+    # MLA variants may coexist, but standard attention cannot share a model with them.
+    if Symbols.ATTENTION in layers and any(symbol in layers for symbol in Symbols.MLA_ATTENTION):
+        raise ValueError(
+            "Not supported to have both Attention and MLA/DSA/CSA/HCA/Window in one model"
+        )
+
+
 def _validate_pattern(pattern: str, allow_pipe: bool = False) -> None:
-    """Validate that a pattern contains only valid layer symbols.
+    """Validate that a pattern contains only valid layer symbols and well-formed groups.
 
     Args:
         pattern: Layer pattern string to validate
         allow_pipe: Whether to allow the pipe '|' separator (for main patterns)
 
     Raises:
-        ValueError: If pattern contains invalid symbols
+        ValueError: If pattern contains invalid symbols or malformed bracketed groups
     """
-    for char in pattern:
-        if not layer_utils.is_valid_symbol(char, allow_pipe=allow_pipe):
-            raise ValueError(
-                f"'{char}' is not a valid layer symbol. "
-                f"Valid symbols are: {Symbols.LAYER_CONFIG_MAP.keys()}"
-            )
+    if not allow_pipe and Symbols.PIPE in pattern:
+        raise ValueError(_invalid_symbol_message(Symbols.PIPE))
 
-    # MLA variants may coexist, but standard attention cannot share a model with them.
-    if Symbols.ATTENTION in pattern and any(symbol in pattern for symbol in Symbols.MLA_ATTENTION):
-        raise ValueError(
-            "Not supported to have both Attention and MLA/DSA/CSA/HCA/Window in one model"
-        )
+    layers = []
+    for segment in pattern.split(Symbols.PIPE):
+        layers.extend(HybridLayerPattern.parse(segment).layers)
+    _validate_attention_mix(layers)
 
 
 def validate_segment_layers(segment: str, config: TransformerConfig) -> List[TransformerConfig]:
     """Validate and convert a single pipeline segment pattern to layer configs.
 
     This is used after the main pattern has been split by '|' into segments.
-    Each segment should contain only valid layer symbols (no '|').
+    Each segment should contain only valid layer symbols (no '|'). Bracketed groups
+    such as ``M[M*]-`` are accepted. They only group EP-overlap schedule entries, so
+    the result has one config per physical layer. Read the groups from
+    ``HybridLayerPattern.parse(segment).schedule_group_sizes``.
 
     Each layer config is copied from the source config without running ``__post_init__``
     a second time.
 
     Args:
-        segment: A single pipeline segment pattern string (e.g., "M-M*-")
+        segment: A single pipeline segment pattern string (e.g., "M-M*-" or "M[M*]-")
         config: Normalized stack-level config to copy for each layer.
 
     Returns:
         List of independent per-layer configs.
 
     Raises:
-        ValueError: If segment contains invalid layer symbols.
+        ValueError: If segment contains invalid layer symbols or malformed groups.
     """
-    _validate_pattern(segment)
-
-    layer_configs: list[TransformerConfig] = []
-    for layer_symbol in segment:
-        layer_configs.append(layer_utils.create_layer_config(config, layer_symbol))
-
-    return layer_configs
+    return HybridLayerPattern.parse(segment).layer_configs(config)
 
 
-def select_pipeline_segment(
+def select_pipeline_segment_pattern(
     main_pattern: str,
-    config: TransformerConfig,
     pp_group: Optional[torch.distributed.ProcessGroup],
     vp_stage: Optional[int],
     first_stage_layers: Optional[int] = None,
     last_stage_layers: Optional[int] = None,
     tp_group: Optional[torch.distributed.ProcessGroup] = None,
     dp_cp_group: Optional[torch.distributed.ProcessGroup] = None,
-) -> Tuple[List[TransformerConfig], int]:
-    """Select and validate the pipeline segment for the given PP rank and VP stage.
+) -> Tuple[HybridLayerPattern, int]:
+    """Select the pipeline segment pattern for the given PP rank and VP stage.
 
     When the main pattern contains '|' pipe separators, splits by '|' into
     pipeline segments and selects the segment for the current PP rank / VP stage.
 
     When the pattern has no pipes but pp_size > 1, falls back to runtime layer
     slicing (for backwards compatibility), supporting both even and uneven PP splits
-    via first_stage_layers / last_stage_layers.
+    via first_stage_layers / last_stage_layers. Layer counts are physical layer
+    counts, and a split may not fall inside a bracketed group.
 
     Args:
         main_pattern: Main decoder pattern (may contain '|' separators).
             Empty string is allowed (produces one empty segment).
-        config: Normalized stack-level config to copy for each selected layer.
         pp_group: Pipeline parallel process group, or None if not using PP.
         vp_stage: Virtual pipeline stage, or None if not using VPP.
         first_stage_layers: Number of layers on the first pipeline stage for
@@ -509,9 +690,8 @@ def select_pipeline_segment(
         dp_cp_group: Optional data/context-parallel process group used for per-stage logging.
 
     Returns:
-        Tuple of (layer_config_list, layer_offset) where layer_config_list is
-        the list of independent configs for this segment, and layer_offset
-        is the sum of layer counts from all preceding segments.
+        Tuple of (segment, layer_offset) where segment is this stage's pattern and
+        layer_offset is the number of physical layers in all preceding segments.
 
     Raises:
         ValueError: If the segment contains invalid layer symbols, if
@@ -548,9 +728,8 @@ def select_pipeline_segment(
             "separators to explicitly define pipeline stage boundaries. "
             "Example: 'M*M*M*M*' with pp_size=2 should become 'M*M*|M*M*'.",
         )
-        full_pattern = segments[0]
-        _validate_pattern(full_pattern)
-        num_layers = len(full_pattern)
+        full_pattern = HybridLayerPattern.parse(segments[0])
+        num_layers = full_pattern.num_layers()
 
         if first_stage_layers is not None or last_stage_layers is not None:
             first = first_stage_layers or 0
@@ -593,14 +772,12 @@ def select_pipeline_segment(
             offset = pp_rank * layers_per_rank
             count = layers_per_rank
 
-        selected_pattern = full_pattern[offset : offset + count]
-        layer_utils.validate_tp_comm_overlap(config, selected_pattern)
-        selected = validate_segment_layers(selected_pattern, config)
+        selected = full_pattern.slice(offset, offset + count)
         log_on_each_pipeline_stage(
             logger,
             logging.INFO,
             f"HybridModel: pp_rank={pp_rank}/{pp_size}, vp_stage={vp_stage}, "
-            f"layers='{selected_pattern}' ({len(selected)} layers), "
+            f"layers='{selected}' ({selected.num_layers()} layers), "
             f"layer_offset={offset} (auto-split)",
             tp_group=tp_group,
             dp_cp_group=dp_cp_group,
@@ -626,24 +803,72 @@ def select_pipeline_segment(
             f"the current PP/VPP configuration."
         )
 
-    layer_offset = sum(len(segments[i]) for i in range(segment_index))
-    my_segment = segments[segment_index]
-
-    layer_utils.validate_tp_comm_overlap(config, my_segment)
-    layer_config_list = validate_segment_layers(my_segment, config)
+    layer_offset = sum(
+        HybridLayerPattern.parse(segments[i]).num_layers() for i in range(segment_index)
+    )
+    selected = HybridLayerPattern.parse(segments[segment_index])
 
     log_on_each_pipeline_stage(
         logger,
         logging.INFO,
         f"HybridModel: pp_rank={pp_rank}/{pp_size}, vp_stage={vp_rel}, "
         f"segment_index={segment_index}/{len(segments)}, "
-        f"layers='{my_segment}' ({len(layer_config_list)} layers), "
+        f"layers='{selected}' ({selected.num_layers()} layers), "
         f"layer_offset={layer_offset}",
         tp_group=tp_group,
         dp_cp_group=dp_cp_group,
     )
 
-    return layer_config_list, layer_offset
+    return selected, layer_offset
+
+
+def select_pipeline_segment(
+    main_pattern: str,
+    config: TransformerConfig,
+    pp_group: Optional[torch.distributed.ProcessGroup],
+    vp_stage: Optional[int],
+    first_stage_layers: Optional[int] = None,
+    last_stage_layers: Optional[int] = None,
+    tp_group: Optional[torch.distributed.ProcessGroup] = None,
+    dp_cp_group: Optional[torch.distributed.ProcessGroup] = None,
+) -> Tuple[List[TransformerConfig], int]:
+    """Select and validate the pipeline segment for the given PP rank and VP stage.
+
+    Selects the segment with ``select_pipeline_segment_pattern`` and copies ``config``
+    into one layer config per physical layer.
+
+    Args:
+        main_pattern: Main decoder pattern (may contain '|' separators).
+            Empty string is allowed (produces one empty segment).
+        config: Normalized stack-level config to copy for each selected layer.
+        pp_group: Pipeline parallel process group, or None if not using PP.
+        vp_stage: Virtual pipeline stage, or None if not using VPP.
+        first_stage_layers: Number of layers on the first pipeline stage for
+            uneven PP. Only valid when the pattern has no pipe separators.
+        last_stage_layers: Number of layers on the last pipeline stage for
+            uneven PP. Only valid when the pattern has no pipe separators.
+        tp_group: Optional tensor-parallel process group used for per-stage logging.
+        dp_cp_group: Optional data/context-parallel process group used for per-stage logging.
+
+    Returns:
+        Tuple of (layer_config_list, layer_offset) where layer_config_list is
+        the list of independent configs for this segment, and layer_offset is
+        the number of physical layers in all preceding segments.
+
+    Raises:
+        ValueError: Under the same conditions as ``select_pipeline_segment_pattern``.
+    """
+    segment, layer_offset = select_pipeline_segment_pattern(
+        main_pattern,
+        pp_group,
+        vp_stage,
+        first_stage_layers=first_stage_layers,
+        last_stage_layers=last_stage_layers,
+        tp_group=tp_group,
+        dp_cp_group=dp_cp_group,
+    )
+    layer_utils.validate_tp_comm_overlap(config, "".join(segment.layers))
+    return segment.layer_configs(config), layer_offset
 
 
 def select_pipeline_segment_from_config_list(

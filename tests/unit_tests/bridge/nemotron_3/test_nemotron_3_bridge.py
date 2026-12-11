@@ -598,6 +598,15 @@ class TestNemotron3BridgeMegatronToHFConfig:
         assert hf_cfg["mtp_hybrid_override_pattern"] == "*E"
         assert hf_cfg["num_nextn_predict_layers"] == 1
 
+    def test_megatron_to_hf_config_strips_layer_group_brackets(self):
+        """EP-overlap group brackets are scheduling syntax and are not exported to HF."""
+        provider = SimpleNamespace(hybrid_layer_pattern="[M*E]|[M*E]/*E", mtp_num_layers=1)
+
+        hf_cfg = Nemotron3Bridge.megatron_to_hf_config(provider)
+
+        assert hf_cfg["hybrid_override_pattern"] == "M*EM*E"
+        assert hf_cfg["mtp_hybrid_override_pattern"] == "*E"
+
     def test_megatron_to_hf_config_keeps_repeated_identical_mtp_pattern_separate(self):
         """Collapse repeated unified MTP blocks to the HF MTP block pattern field."""
         provider = SimpleNamespace(hybrid_layer_pattern="MEME/*E/*E", mtp_num_layers=2)
