@@ -27,10 +27,7 @@ from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.transformer_layer import (
-    TransformerLayer,
-    TransformerLayerSubmodules,
-)
+from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from megatron.core.utils import (
     get_batch_on_this_cp_rank,
     get_te_version,
@@ -483,8 +480,7 @@ class TestUpcyclingGLUAndBiases:
             experts_spec = ModuleSpec(
                 module=TEGroupedMLP,
                 submodules=MLPSubmodules(
-                    linear_fc1=TEColumnParallelGroupedLinear,
-                    linear_fc2=TERowParallelGroupedLinear,
+                    linear_fc1=TEColumnParallelGroupedLinear, linear_fc2=TERowParallelGroupedLinear
                 ),
             )
         else:
