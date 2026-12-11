@@ -2018,6 +2018,10 @@ class TestMLADynamicInferenceLatentCache:
         )
         is_fused = isinstance(attention.linear_kv_up_proj, TELayerNormColumnParallelLinear)
         assert is_fused == (kv_norm == "fused")
+        # Decode absorbed, as where FlashMLA covers the layer (only on SM90, with DeepSeek's latent
+        # shape); this small layer would otherwise decode unabsorbed. The stand-in kernel below
+        # needs no FlashMLA.
+        attention.absorbed_decode_kernel = "flash_mla"
 
         # Prefill.
         context = self._prefill_context(config)
