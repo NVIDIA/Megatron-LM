@@ -22,11 +22,20 @@ cdiv, next_power_of_2 = triton.cdiv.fn, triton.next_power_of_2.fn
 
 @dataclass(frozen=True)
 class SavedWrite:
-    """Detached write inputs and reader statistics needed by replay and backward.
+    """Forward state for replaying one write and differentiating its readers.
 
-    ``coefficients`` is [write, retain, read0, read1, their derivative terms] x streams.
-    ``has_retention`` False is the static identity retention, never inferred from values.
-    ``update_count`` counts the branch updates whose BF16 sum is ``update``.
+    update [Tensor]: BF16 branch update [M, H], or the BF16 sum of both shortcut branches.
+    coefficients [Tensor]: FP32 table [8 * S] for S streams. The first four rows hold
+        write, retention and up to two read coefficients. The last four hold their derivatives.
+    gammas [tuple[Tensor, ...]]: One detached RMSNorm weight [H] per reader.
+    rstd [tuple[Tensor, ...]]: One saved FP32 inverse RMS [M] per reader.
+    controller_sizes [tuple[int, ...]]: Original logit buffer lengths in write, retention,
+        then reader order. They include padding. Zero denotes an absent retention parameter.
+    num_streams [int]: Number of residual streams S.
+    has_retention [bool]: True for learned retention. Fixed retention has coefficient one.
+    update_count [int]: Number of branch updates that contributed to the write, one or two.
+    compact_scales_for_tp [tuple[bool, ...]]: Per-reader flags selecting compact MXFP8
+        scales for tensor-parallel gathering. An empty tuple selects GEMM layout for all.
     """
 
     update: torch.Tensor
@@ -41,25 +50,38 @@ class SavedWrite:
 
 
 def validate_num_streams(num_streams):
-    """Validate the residual stream count (1-6)."""
+    """Check that the stream count is supported by the fused kernels.
+
+    num_streams [int]: Number of residual streams per token, from one through six.
+    """
     if type(num_streams) is not int or not 1 <= num_streams <= 6:
         raise ValueError("num_streams must be an integer from 1 through 6")
 
 
-def _tensor(t, shape, dtype, device, name):
+def _tensor(tensor, shape, dtype, device, name):
     if (
-        not isinstance(t, torch.Tensor)
-        or tuple(t.shape) != tuple(shape)
-        or t.dtype != dtype
-        or t.device != device
-        or not t.is_contiguous()
+        not isinstance(tensor, torch.Tensor)
+        or tuple(tensor.shape) != tuple(shape)
+        or tensor.dtype != dtype
+        or tensor.device != device
+        or not tensor.is_contiguous()
     ):
         raise ValueError(f"{name} must be contiguous {dtype} {tuple(shape)} on {device}")
 
 
 def allocate_operand(shape, device, *, rowwise=True, columnwise=False, compact_scales_for_tp=False):
-    """Allocate an MXFP8 operand with the requested TE orientations (its own
-    quantizer: TE may change a tensor's quantizer usage)."""
+    """Allocate the MXFP8 data and scales consumed by Transformer Engine (TE).
+
+    shape [tuple[int, int]]: Logical activation shape [token rows, hidden features].
+    device [torch.device]: Device that will produce and consume the operand.
+    rowwise [bool]: Allocate data with a scale for each group of 32 adjacent features.
+    columnwise [bool]: Allocate data with a scale for each group of 32 adjacent token rows.
+    compact_scales_for_tp [bool]: Use compact scales for a tensor-parallel gather. The
+        default uses TE's swizzled scale layout for a local GEMM.
+
+    Returns:
+        A TE MXFP8Tensor with its own quantizer so TE can adjust its usage independently.
+    """
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
     from transformer_engine_torch import DType  # constants does not re-export it in every TE
 
@@ -134,10 +156,8 @@ def _swizzled_scale_index(outer, inner, width):
     return index + (outer % 128 // 32) * 4 + inner % 4
 
 
-# Packed FP32 (f32x2) arithmetic for the backward kernel. Inline PTX: Blackwell's
-# fma.rn.f32x2 / mul.rn.f32x2 issue two FP32 operations per instruction, but Gluon's gl.fma and *
-# leave most of them unpacked (2080 -> 426 packed FMAs in the backward) and, under the backward's
-# FP contraction, round some products differently; measured ~5% slower and not bit-identical.
+# Blackwell can perform two FP32 operations in one instruction. Explicit PTX keeps the
+# operations packed and preserves the separate round-to-nearest step for each product.
 
 
 @g.jit
@@ -251,10 +271,8 @@ def _widen_bf16(x):
     return x.to(gl.float32)
 
 
-# Uncontracted IEEE FP32 multiply for replay. Inline PTX: replay must reproduce the forward's
-# FP32 rounding exactly, but the compiler still contracts a plain ``*`` into a neighboring FMA
-# even with enable_fp_fusion=False (measured: replay no longer bit-identical), and
-# libdevice.mul_rn flushes subnormals under reflect-FTZ.
+# Replay needs the same rounded product as forward, including subnormals. Explicit PTX
+# prevents contraction into the following FMA and avoids a flush-to-zero multiply.
 
 
 @g.jit
@@ -266,14 +284,20 @@ def _mul_rn(a, b):
 
 
 @g.jit
-def _forward_value(previous, update, write, retain):
+def _forward_value(wr_input_residual, wr_update, wr_write_coeff, wr_retain_coeff):
     """The forward's residual write: the rounded retain product, then one fused write."""
-    return gl.fma(write, update, _mul_rn(retain, previous))
+    return gl.fma(wr_write_coeff, wr_update, _mul_rn(wr_retain_coeff, wr_input_residual))
 
 
 def named_jit(fn, name):
-    """Gluon-jit ``fn`` under ``name``, the kernel name profilers show: one kernel body appears
-    under a descriptive name per variant (each name compiles only its own specializations)."""
+    """Compile a kernel under the variant name shown by profilers.
+
+    fn [Callable]: Shared Gluon kernel implementation.
+    name [str]: Profiler name for this variant, which has its own specializations.
+
+    Returns:
+        The Gluon JIT kernel for this variant.
+    """
     copy = types.FunctionType(fn.__code__, fn.__globals__, name, fn.__defaults__, fn.__closure__)
     copy.__qualname__, copy.__module__, copy.__doc__ = name, fn.__module__, fn.__doc__
     copy.__annotations__, copy.__kwdefaults__ = dict(fn.__annotations__), fn.__kwdefaults__
@@ -294,54 +318,81 @@ class _Reduction(NamedTuple):
 
 
 @triton.jit
-def _reduce_tile(source, output, factor, spec: tl.constexpr, terms, base_weight):
-    if tl.program_id(0) >= spec.begin and tl.program_id(0) < spec.end:
-        width: tl.constexpr = spec.width
-        height: tl.constexpr = spec.height
-        chunks: tl.constexpr = tl.cdiv(height, spec.chunk)
-        tiles: tl.constexpr = tl.cdiv(width, spec.tile)
-        bid = tl.program_id(0) - spec.begin
-        rows = bid % tiles * spec.tile + tl.arange(0, spec.tile)
-        cols = bid // tiles * spec.chunk + tl.arange(0, spec.chunk)
-        i, j = (cols[:, None], rows[None, :]) if spec.axis == 0 else (rows[:, None], cols[None, :])
-        h, w = (height, width) if spec.axis == 0 else (width, height)
-        total = tl.sum(tl.load(source + i * w + j, (i < h) & (j < w), 0), spec.axis)
-        # A reader contributes one shared B row to the write/read derivative and
-        # one A row per stream to retention. Keep each reduction's original sum tree.
-        for k in tl.static_range(len(terms)):
-            partial, weight = terms[k]
-            if spec.term_ranks[k] == 2:
-                part = tl.sum(tl.load(partial + i * w + j, (i < h) & (j < w), 0), spec.axis)
+def _reduce_tile(
+    grad_partials,
+    grad_output,
+    logit_derivative,
+    weighted_terms,
+    base_weight,
+    REDUCTION: tl.constexpr,
+):
+    if tl.program_id(0) >= REDUCTION.begin and tl.program_id(0) < REDUCTION.end:
+        width: tl.constexpr = REDUCTION.width
+        height: tl.constexpr = REDUCTION.height
+        chunks: tl.constexpr = tl.cdiv(height, REDUCTION.chunk)
+        tiles: tl.constexpr = tl.cdiv(width, REDUCTION.tile)
+        bid = tl.program_id(0) - REDUCTION.begin
+        rows = bid % tiles * REDUCTION.tile + tl.arange(0, REDUCTION.tile)
+        cols = bid // tiles * REDUCTION.chunk + tl.arange(0, REDUCTION.chunk)
+        i, j = (
+            (cols[:, None], rows[None, :])
+            if REDUCTION.axis == 0
+            else (rows[:, None], cols[None, :])
+        )
+        h, w = (height, width) if REDUCTION.axis == 0 else (width, height)
+        total = tl.sum(tl.load(grad_partials + i * w + j, (i < h) & (j < w), 0), REDUCTION.axis)
+        # Some gradient terms have one row per stream. Others are shared across all streams.
+        # Reduce each term over its own rows before multiplying by the stream coefficient.
+        for k in tl.static_range(len(weighted_terms)):
+            partial, weight = weighted_terms[k]
+            if REDUCTION.term_ranks[k] == 2:
+                part = tl.sum(tl.load(partial + i * w + j, (i < h) & (j < w), 0), REDUCTION.axis)
             else:
                 part = tl.sum(tl.load(partial + cols, cols < height, 0), 0)
             w_k = tl.load(weight + rows, rows < width, 0)
             if k == 0 and base_weight is not None:
                 total *= tl.load(base_weight + rows, rows < width, 0)
             total += w_k * part
-        if factor is not None:
-            total *= tl.load(factor + rows, rows < width, 0)
-        if spec.accumulate:
-            if spec.accumulate == 2:
+        if logit_derivative is not None:
+            total *= tl.load(logit_derivative + rows, rows < width, 0)
+        if REDUCTION.accumulate:
+            if REDUCTION.accumulate == 2:
                 total = total.to(tl.bfloat16).to(tl.float32)
-            total += tl.load(output + rows, rows < width, 0).to(tl.float32)
-        tl.store(output + rows * chunks + bid // tiles, total, rows < width)
-        if spec.output_size > width and bid == 0 and not spec.accumulate:
-            padding = tl.arange(0, triton.next_power_of_2(spec.output_size))
-            tl.store(output + padding, 0, (padding >= width) & (padding < spec.output_size))
+            total += tl.load(grad_output + rows, rows < width, 0).to(tl.float32)
+        tl.store(grad_output + rows * chunks + bid // tiles, total, rows < width)
+        if REDUCTION.output_size > width and bid == 0 and not REDUCTION.accumulate:
+            padding = tl.arange(0, triton.next_power_of_2(REDUCTION.output_size))
+            tl.store(
+                grad_output + padding, 0, (padding >= width) & (padding < REDUCTION.output_size)
+            )
 
 
 @triton.jit
-def bwd_wr_writeread_reduce(JOBS):
-    """Reduce disjoint matrix tiles in one launch, preserving each axis's sum tree. An
-    accumulating job adds its result, rounded to the parameter dtype first, into the output (a
-    parameter's main_grad): autograd's cast of the returned gradient, then the DDP hook's add."""
-    for job in tl.static_range(len(JOBS)):
-        _reduce_tile(*JOBS[job])
+def bwd_wr_writeread_reduce(
+    grad_partials, grad_outputs, logit_derivatives, weighted_terms, base_weights, REDUCTIONS
+):
+    """Reduce each parameter's partial gradients over its assigned range of CTAs."""
+    for job in tl.static_range(len(REDUCTIONS)):
+        _reduce_tile(
+            grad_partials=grad_partials[job],
+            grad_output=grad_outputs[job],
+            logit_derivative=logit_derivatives[job],
+            weighted_terms=weighted_terms[job],
+            base_weight=base_weights[job],
+            REDUCTION=REDUCTIONS[job],
+        )
 
 
 def reduce_jobs(jobs):
-    """Pack ``(source, output, axis, tile, chunk, factor, combo, accumulate)`` reductions into one
-    launch (``accumulate`` as in bwd_wr_writeread_reduce; a single chunk only)."""
+    """Reduce controller or RMSNorm parameter-gradient partials in one GPU launch.
+
+    jobs [Sequence[tuple]]: Each entry is (source, output, axis, tile, chunk, factor,
+        combo, accumulate). Sum the 2D source along axis, processing tile output values
+        per CTA and chunk inputs per sum. A zero chunk reduces the whole axis. Optional
+        combo supplies (weighted terms, base weight) for controller gradients, and factor
+        applies the logit derivative. Mode 0 stores the result. Modes 1 and 2 add a final
+        single-chunk result to main_grad, with mode 2 rounding to BF16 before the add.
+    """
     packed, grid = [], 0
     for job in jobs:
         source, output, axis, tile, chunk, factor, combo, accumulate = job
@@ -352,7 +403,20 @@ def reduce_jobs(jobs):
         terms, base_weight = combo or ((), None)
         ranks = tuple(partial.ndim for partial, _ in terms)
         spec = _Reduction(width, height, tile, chunk, axis, size, grid, end, ranks, accumulate)
-        packed.append((source, output, factor, tl.constexpr(spec), terms, base_weight))
+        # Triton specializes each job on its own geometry and accumulation mode.
+        packed.append((source, output, factor, terms, base_weight, tl.constexpr(spec)))
         grid = end
     if packed:
-        bwd_wr_writeread_reduce[(grid,)](tuple(packed), num_warps=4, enable_fp_fusion=False)
+        grad_partials, grad_outputs, logit_derivatives, weighted_terms, base_weights, reductions = (
+            zip(*packed)
+        )
+        bwd_wr_writeread_reduce[(grid,)](
+            grad_partials=grad_partials,
+            logit_derivatives=logit_derivatives,
+            weighted_terms=weighted_terms,
+            base_weights=base_weights,
+            grad_outputs=grad_outputs,
+            num_warps=4,
+            enable_fp_fusion=False,
+            REDUCTIONS=reductions,
+        )

@@ -1,7 +1,5 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Measured heuristics and configs of the fused seams: the qualified device, the admitted shapes,
-and each kernel's schedule selection. Plain Python (no GPU
-imports), so the op module can consult it eagerly."""
+"""Select forward, backward, and replay schedules for the wide-residual kernels."""
 
 from typing import NamedTuple
 
@@ -22,12 +20,18 @@ SMS, SM_SHARED_BYTES = 152, 232_000  # the qualified GB300
 
 
 def qualified_device(properties):
-    """The measured GB300 residency is not portable to every SM103 device."""
+    """Check that the GPU can use the persistent backward schedule.
+
+    properties [torch.cuda._CudaDeviceProperties]: Result of torch.cuda.get_device_properties().
+
+    Returns:
+        True for the 152-SM GB300 on which the number of resident CTAs was measured.
+    """
     return (
         "GB300" in properties.name
         and properties.major == 10
         and properties.minor == 3
-        and properties.multi_processor_count == 152
+        and properties.multi_processor_count == SMS
     )
 
 
@@ -35,13 +39,29 @@ def qualified_device(properties):
 
 
 class _ForwardConfig(NamedTuple):
-    """Row-kernel schedule: ceil(H / WIDTH) segments of VECTOR columns per thread.
+    """Schedule for the fused wide-residual write, read and RMSNorm forward kernel.
 
-    Reader emits trail the norm by PIPELINE_DEPTH segments, the first OFFLOAD_SEGMENTS wait in
-    shared memory, REDUCE_VECTOR is the sum-of-squares layout (0: the mixing one). PARTS CTAs
-    replicate a row and each stores a slice; SPLIT gives each of two readers a CTA; CLUSTER CTAs
-    each own a column slice and exchange partial sums (sm_90+, needs LOADS_FIRST, PARTS == 1 and
-    WIDTH dividing H / CLUSTER). LOADS_FIRST issues the row's loads before any store.
+    WIDTH: Hidden features in one segment of a token row.
+    PIPELINE_DEPTH: Number of segments to queue before emitting normalized reader outputs.
+        Zero emits each segment as soon as its inputs are ready.
+    OFFLOAD_SEGMENTS: Number of leading segments whose mixed reader activations live in shared
+        memory until RMSNorm uses them. The remaining segments stay in registers.
+    PAIRED_REDUCE: Reduce the two readers' RMSNorm sums of squares together. Each reader
+        still gets its own inverse RMS.
+    REDUCE_VECTOR: Contiguous values per thread in the layout used to reduce each reader separately.
+        Zero keeps the layout of the partial sums.
+    NUM_WARPS: Warps per CUDA thread block (CTA).
+    MAXNREG: Maximum 32-bit registers per thread. None lets the compiler choose.
+    STORE_LATE: Store each updated residual stream after accumulating its contribution to the
+        readers. False stores it before the accumulation.
+    PARTS: CTAs that repeat a row's computation and divide ownership of the output columns.
+        One disables this replication.
+    SPLIT: Give each of two readers its own CTA or cluster for the same token row.
+    LOADS_FIRST: Load the residual streams and branch updates for all segments before mixing.
+    CLUSTER: Cooperating CTAs per row and reader group. Each processes a slice of the hidden
+        width and exchanges partial sums for RMSNorm. One disables the exchange. A cluster
+        needs SM90 or newer, LOADS_FIRST, PARTS equal to one and WIDTH dividing H / CLUSTER.
+    VECTOR: Contiguous hidden features per thread in the residual mixing layout.
     """
 
     WIDTH: int = 128
@@ -112,7 +132,13 @@ def _inference_config(m, h, streams, readers, bf16_residual, outputs):
                     if m * (1 + split) * ctas > 512:
                         return cfg
                     return _ForwardConfig(
-                        width, 0, 0, False, 0, warps, None, True, 1, split, True, ctas
+                        width,
+                        REDUCE_VECTOR=0,
+                        NUM_WARPS=warps,
+                        STORE_LATE=True,
+                        SPLIT=split,
+                        LOADS_FIRST=True,
+                        CLUSTER=ctas,
                     )
             if m <= 64 and not cfg.SPLIT:
                 # Replicate a row when the grid is small and its width cannot tile a cluster.
@@ -188,20 +214,33 @@ def _training_config(h, streams, readers, bf16_residual):
 def choose_forward_config(
     m, h, streams, readers=1, *, outputs=None, inference=False, updates=None, bf16_residual=False
 ):
-    """Choose the row-kernel schedule. Readers default to BF16. The update count can be
-    supplied by callers benchmarking the seam and does not affect the schedule."""
+    """Choose the forward schedule for one local batch.
+
+    m [int]: Number of token rows.
+    h [int]: Hidden features per residual stream.
+    streams [int]: Number of residual streams per token.
+    readers [int]: Number of RMSNorm outputs produced by the seam, one or two.
+    outputs [Sequence[str] | None]: Format per reader (bf16, mxfp8 or both). None uses BF16.
+    inference [bool]: Select the inference schedule, including short decode batches.
+    updates [int | None]: Branch update count accepted by benchmark callers. Both counts
+        use the same schedule.
+    bf16_residual [bool]: The stored residual is BF16. FP32 doubles its memory traffic.
+
+    Returns:
+        A _ForwardConfig for the row kernel.
+    """
     outputs = ("bf16",) * readers if outputs is None else tuple(outputs)
     if 2048 <= h <= 16384 and not inference and m >= 2048:
         cfg = _training_config(h, streams, readers, bf16_residual)
     elif 2048 <= h <= 16384 and inference:
         cfg = _inference_config(m, h, streams, readers, bf16_residual, outputs)
     else:
-        cfg = _choose(m, h, streams, readers, inference)
+        cfg = _fallback_forward_config(m, h, streams, readers, inference)
     # Pairing the two readers' reductions needs two readers.
     return cfg._replace(PAIRED_REDUCE=False) if cfg.PAIRED_REDUCE and readers == 1 else cfg
 
 
-def _choose(m, h, streams, readers, inference):
+def _fallback_forward_config(m, h, streams, readers, inference):
     """Fallback for short training batches and untuned widths."""
     if inference and m <= 1024:
         if h < 3072:
@@ -234,8 +273,16 @@ def _choose(m, h, streams, readers, inference):
 
 
 class _BackwardConfig(NamedTuple):
-    """Launch grid (whole width-spanning CTA groups), register cap, and the shared bytes a CTA
-    may add without lowering how many share an SM."""
+    """Launch budget for the persistent backward kernel.
+
+    TARGET_CTAS: Total thread blocks in the grid. A group covers the hidden width in
+        256-column tiles and works on 16 token rows at a time.
+    MAXNREG: Maximum 32-bit registers per thread at the selected number of resident blocks
+        per streaming multiprocessor (SM).
+    SPARE_SHARED: Shared-memory bytes available per block after staging the input tile,
+        while keeping that many blocks resident. The layout selector spends this budget on
+        MXFP8 gradient staging, bulk stores, or sharing partials between column halves.
+    """
 
     TARGET_CTAS: int
     MAXNREG: int
@@ -243,32 +290,45 @@ class _BackwardConfig(NamedTuple):
 
 
 def get_backward_knobs(m, h, streams, readers=1, *, grid="auto", bf16=False, second=False):
-    """Select the launch knobs for one shape; an explicit grid overrides the auto grid.
+    """Choose a persistent grid and register limit that fit the staged inputs on GB300.
 
-    Each CTA stages one row tile in shared memory (the predecessor streams, the update and,
-    below six streams, every reader gradient), and the grid keeps as many CTAs per SM as that
-    allows, at most four. Four leave 128 registers each, enough only for one reader or one
-    stream; three take 168 and fewer take them all. From an 8K-row sweep of widths 2048-10240,
-    1-6 streams, both residual dtypes and all reader variants.
+    m [int]: Number of token rows.
+    h [int]: Hidden features per stream.
+    streams [int]: Number of residual streams per token.
+    readers [int]: Number of RMSNorm readers, one or two.
+    grid [int | str]: Total CTAs, or "auto" to fit whole row groups on the GPU.
+    bf16 [bool]: The input residual uses two bytes per value. FP32 uses four.
+    second [bool]: One reader also has a second consumer gradient to stage.
+
+    Returns:
+        A _BackwardConfig with the grid size, register cap and remaining shared memory.
     """
-    staged = 2 * (readers + second) if streams < 6 else 0
-    shared = 4096 * ((2 if bf16 else 4) * streams + staged + 2) + 3000
-    per_sm = min(SM_SHARED_BYTES // shared, 4 if readers == 1 or streams == 1 else 3)
+    reader_grad_bytes = 2 * (readers + second) if streams < 6 else 0
+    # A CTA stages 16 rows by 256 features, including a two-byte branch update per feature.
+    # Six-stream tiles leave the reader gradients in global memory.
+    shared_bytes = 4096 * ((2 if bf16 else 4) * streams + reader_grad_bytes + 2) + 3000
+    ctas_per_sm = min(SM_SHARED_BYTES // shared_bytes, 4 if readers == 1 or streams == 1 else 3)
     if grid == "auto":
-        participants = _cdiv(h, 256)
-        grid = min(_cdiv(m, 16), max(1, per_sm * SMS // participants)) * participants
-    maxnreg = {4: 128, 3: 168}.get(per_sm, 255)
-    return _BackwardConfig(grid, maxnreg, SM_SHARED_BYTES // per_sm - shared)
+        ctas_per_group = _cdiv(h, 256)
+        grid = min(_cdiv(m, 16), max(1, ctas_per_sm * SMS // ctas_per_group)) * ctas_per_group
+    # Register caps preserve the target residency measured on GB300 for 2K–10K hidden features.
+    maxnreg = {4: 128, 3: 168}.get(ctas_per_sm, 255)
+    return _BackwardConfig(grid, maxnreg, SM_SHARED_BYTES // ctas_per_sm - shared_bytes)
 
 
 def choose_backward_layout(spare, h, readers, *, bf16, mxfp8, paired_shares):
-    """``(stash_shared, tma_store, paired)`` for a launch with ``spare`` shared bytes per CTA.
+    """Select the optional stages that fit in a backward CTA's shared memory.
 
-    MXFP8 du stashes an even row tile (8 KB per CTA) in shared memory where that keeps residency,
-    else in global memory. BF16 residuals whose extra shared bytes (beside the stash) keep
-    residency: two readers send dR and any BF16 du through an 8 KB ring and TMA bulk stores
-    (whole 256-column tiles); one reader pairs a tile's column halves, half zero leaving its
-    controller shares (``paired_shares`` bytes) for half one (FP32 measured ~1% slower).
+    spare [int]: Shared-memory budget in bytes per CTA after staging inputs.
+    h [int]: Hidden features per stream.
+    readers [int]: Number of RMSNorm readers, one or two.
+    bf16 [bool]: The residual gradient is stored in BF16.
+    mxfp8 [bool]: The kernel must emit an MXFP8 update gradient.
+    paired_shares [int]: Bytes needed to pass controller partials between column halves.
+
+    Returns:
+        (stash_shared, tma_store, paired). These flags select shared storage for an MXFP8
+        gradient tile, TMA stores for two readers, and paired column halves for one reader.
     """
     stash_shared = mxfp8 and spare >= 8192
     ring = 8192 if readers == 2 else paired_shares
@@ -278,7 +338,7 @@ def choose_backward_layout(spare, h, readers, *, bf16, mxfp8, paired_shares):
 
 # ---------------------------------------------------------------- replay
 
-# Column replay schedules per residual dtype: (VEC columns per thread, THREADS lanes across a
-# 32-row tile, WARPS warps down it, MAXNREG registers, AHEAD transitions of update prefetch),
-# from an 8K-token Nano/Super/Ultra sweep.
+# Column replay schedules from an 8K-token Nano/Super/Ultra sweep, indexed by residual dtype.
+# Each tuple gives columns per thread, lanes across a row, warps per CTA, registers per thread,
+# and the number of future writes whose updates to prefetch.
 _MX_SCHEDULES = {torch.float32: (4, 8, 2, 128, 1), torch.bfloat16: (4, 8, 2, 128, 1)}
