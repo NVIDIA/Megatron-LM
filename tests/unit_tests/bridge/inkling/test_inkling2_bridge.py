@@ -451,7 +451,7 @@ def test_plain_export_writes_only_dtypes_the_precision_config_lists(monkeypatch)
     """hf_quant_config.json lists plain tensors in BF16 or FP32 groups only, so another dtype fails first."""
     monkeypatch.setattr(MegatronModelBridge, "build_conversion_tasks", lambda *args, **kwargs: [])
 
-    for dtype in (None, torch.bfloat16, torch.float32):
+    for dtype in ("source", "megatron", torch.bfloat16, torch.float32):
         assert Inkling2Bridge().build_conversion_tasks(None, [], dtype) == []
     with pytest.raises(ValueError, match="BF16 or FP32"):
         Inkling2Bridge().build_conversion_tasks(None, [], torch.float16)
@@ -601,7 +601,7 @@ def test_plain_export_keeps_the_float32_tensors_in_float32(monkeypatch):
     ]
     cast = ["decoder.layers.1.mlp.router.weight", "decoder.layers.0.self_attention.linear_q.weight"]
 
-    def build(self, hf_pretrained, megatron_model, weight_dtype=None, **kwargs):
+    def build(self, hf_pretrained, megatron_model, weight_dtype="source", **kwargs):
         return [
             WeightConversionTask(
                 param_name=name, global_param_name=name, mapping=None, weight_dtype=weight_dtype
@@ -619,7 +619,7 @@ def test_plain_export_keeps_the_float32_tensors_in_float32(monkeypatch):
         **dict.fromkeys(cast, torch.bfloat16),
     }
     # The default export casts nothing.
-    assert {task.weight_dtype for task in default} == {None}
+    assert {task.weight_dtype for task in default} == {"source"}
 
 
 def test_float32_tensors_are_named_as_their_mappings(bridge):

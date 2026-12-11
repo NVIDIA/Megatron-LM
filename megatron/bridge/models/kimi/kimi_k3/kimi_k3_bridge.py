@@ -493,7 +493,7 @@ class KimiK3Bridge(MegatronModelBridge):
         self,
         hf_pretrained,
         megatron_model,
-        weight_dtype: ExportWeightDtype = None,
+        weight_dtype: ExportWeightDtype = "source",
         *,
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
@@ -506,8 +506,6 @@ class KimiK3Bridge(MegatronModelBridge):
                 expert weight has no source tensor to be saved under.
         """
         validate_export_weight_dtype(weight_dtype)
-        if weight_dtype == "source":
-            weight_dtype = None
         original_get_all_keys = hf_pretrained.state.source.get_all_keys
 
         def _virtual_expert_keys(keys: list[str]) -> list[str]:
@@ -558,7 +556,7 @@ class KimiK3Bridge(MegatronModelBridge):
         cpu: bool = True,
         show_progress: bool = True,
         conversion_tasks: list[WeightConversionTask] | None = None,
-        weight_dtype: ExportWeightDtype = None,
+        weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:

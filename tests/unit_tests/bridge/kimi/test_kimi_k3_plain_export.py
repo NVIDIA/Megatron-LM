@@ -78,7 +78,7 @@ def test_kimi_packed_source_saves_plain_expert_strictly(
     auto = AutoBridge(pretrained)
 
     class PlainKimi(KimiK3Bridge):
-        def build_conversion_tasks(self, hf_pretrained, models, weight_dtype=None):
+        def build_conversion_tasks(self, hf_pretrained, models, weight_dtype="source"):
             self.hf_pretrained = hf_pretrained
             self.hf_config = hf_pretrained.config
             tasks = []

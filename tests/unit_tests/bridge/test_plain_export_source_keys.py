@@ -85,13 +85,12 @@ def _ignored_source_key_suffixes(tmp_path, *, weight_dtype, model_bridge_cls=Moc
 
 def test_plain_export_ignores_scale_inv_by_default(tmp_path):
     assert MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES == ("_scale_inv",)
-    assert _ignored_source_key_suffixes(tmp_path, weight_dtype=None) is None
     assert _ignored_source_key_suffixes(tmp_path, weight_dtype="source") is None
     assert _ignored_source_key_suffixes(tmp_path, weight_dtype=torch.bfloat16) == ("_scale_inv",)
 
 
 @pytest.mark.parametrize(
-    ("weight_dtype", "expected"), [(None, None), (torch.bfloat16, ("_scale_inv", "_amax"))]
+    ("weight_dtype", "expected"), [("source", None), (torch.bfloat16, ("_scale_inv", "_amax"))]
 )
 def test_plain_export_ignores_the_bridge_suffixes(tmp_path, weight_dtype, expected):
     """A bridge that quantizes back on its default export names the scales a plain export leaves out."""
@@ -116,8 +115,8 @@ def test_plain_export_rejects_empty_suffixes(tmp_path):
         )
 
 
-@pytest.mark.parametrize("weight_dtype", [None, "source"])
-def test_default_export_accepts_legacy_task_builder(weight_dtype):
+@pytest.mark.parametrize("source_call", ["default", "explicit", "prebuilt"])
+def test_default_export_accepts_legacy_task_builder(source_call):
     class LegacyBridge(MegatronModelBridge):
         def provider_bridge(self, hf_pretrained):
             return None
@@ -144,10 +143,15 @@ def test_default_export_accepts_legacy_task_builder(weight_dtype):
     model.weight = torch.nn.Parameter(expected.clone())
     model.config = SimpleNamespace(share_embeddings_and_output_weights=False)
     model.pg_collection = SimpleNamespace(pp=SimpleNamespace(size=lambda: 1, rank=lambda: 0))
-    actual = dict(
-        LegacyBridge().stream_weights_megatron_to_hf(
-            [model], PretrainedConfig(), show_progress=False, weight_dtype=weight_dtype
+    bridge = LegacyBridge()
+    config = PretrainedConfig()
+    options = {"weight_dtype": "source"} if source_call == "explicit" else {}
+    if source_call == "prebuilt":
+        options["conversion_tasks"] = bridge.build_conversion_tasks(
+            config, [model], weight_dtype="source"
         )
+    actual = dict(
+        bridge.stream_weights_megatron_to_hf([model], config, show_progress=False, **options)
     )
     assert set(actual) == {"weight"}
     torch.testing.assert_close(actual["weight"], expected, rtol=0, atol=0)
@@ -185,12 +189,18 @@ class TestPreservedExportDtype:
             )
         assert captured.value is error and not (tmp_path / "output").exists()
 
-    @pytest.mark.parametrize("method", ["save_hf_pretrained", "save_hf_weights"])
-    def test_unknown_export_dtype_rejected_before_writing(self, tmp_path, method):
+    @pytest.mark.parametrize(
+        "method", ["save_hf_pretrained", "save_hf_weights", "export_hf_weights"]
+    )
+    @pytest.mark.parametrize("weight_dtype", [None, "invalid"])
+    def test_invalid_export_dtype_rejected_before_writing(self, tmp_path, method, weight_dtype):
         bridge = object.__new__(AutoBridge)
         output = tmp_path / "output"
         with pytest.raises(ValueError, match="weight_dtype"):
-            getattr(bridge, method)([], output, weight_dtype="invalid")
+            if method == "export_hf_weights":
+                bridge.export_hf_weights([], weight_dtype=weight_dtype)
+            else:
+                getattr(bridge, method)([], output, weight_dtype=weight_dtype)
         assert not output.exists()
 
     @pytest.mark.parametrize("weight_dtype", ["source", "megatron"])
@@ -309,7 +319,7 @@ class TestPreservedExportDtype:
             def mapping_registry(self):
                 return MegatronMappingRegistry()
 
-            def build_conversion_tasks(self, hf_pretrained, models, weight_dtype=None):
+            def build_conversion_tasks(self, hf_pretrained, models, weight_dtype="source"):
                 self.hf_pretrained = hf_pretrained
                 self.hf_config = hf_pretrained.config
                 group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)

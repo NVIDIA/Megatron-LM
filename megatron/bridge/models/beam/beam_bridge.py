@@ -20,7 +20,7 @@
 
 Beam uses grouped sigmoid routing, sandwich norms, depth-scaled residuals,
 full-width attention gates, SSMax on NoPE layers, and fp32 logit soft-capping.
-Router parameters remain fp32; export with ``weight_dtype=None`` preserves them.
+Router parameters remain fp32; export with ``weight_dtype="megatron"`` preserves them.
 The expert-bias update rate defaults to zero for checkpoint fine-tuning. The modules
 Megatron-Core lacks for these features live in :mod:`.modeling_beam`.
 

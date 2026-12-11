@@ -83,14 +83,12 @@ class MuseSparkBridge(MegatronModelBridge):
         cpu: bool = True,
         show_progress: bool = True,
         conversion_tasks: list[WeightConversionTask] | None = None,
-        weight_dtype: ExportWeightDtype = None,
+        weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
         """Emit small tensors first so interleaved HF shards can release expert weights."""
         validate_export_weight_dtype(weight_dtype)
-        if weight_dtype == "source":
-            weight_dtype = None
-        if conversion_tasks is not None and weight_dtype is not None:
+        if conversion_tasks is not None and weight_dtype != "source":
             raise ValueError(
                 "weight_dtype cannot be combined with caller-supplied conversion_tasks"
             )

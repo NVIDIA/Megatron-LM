@@ -918,7 +918,7 @@ class AutoBridge(Generic[MegatronModelT]):
         cpu: bool = False,
         show_progress: bool = True,
         conversion_tasks: Optional[List[WeightConversionTask]] = None,
-        weight_dtype: ExportWeightDtype = None,
+        weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
     ) -> Iterable["HFWeightTuple"]:
@@ -939,7 +939,7 @@ class AutoBridge(Generic[MegatronModelT]):
                 *Please note that this is an advanced feature and should be used with caution.
                 The tasks needs to be built with the `get_conversion_tasks` method first and
                 carefully adjust based on your needs.*
-            weight_dtype: ``"source"`` or ``None`` keeps the existing reference-based export;
+            weight_dtype: ``"source"`` keeps the existing reference-based export;
                 ``"megatron"`` keeps converted tensor values and dtypes; a ``torch.dtype``
                 requests a floating-weight cast.
             with_megatron_names: Yield ``HFSourcedWeightTuple`` (param_name, weight,
@@ -970,8 +970,6 @@ class AutoBridge(Generic[MegatronModelT]):
             ... ))
         """
         validate_export_weight_dtype(weight_dtype)
-        if weight_dtype == "source":
-            weight_dtype = None
         # Build conversion tasks based on export_weight_dtype configuration
         if conversion_tasks is None and self.export_weight_dtype == "fp8":
             if not isinstance(model, list):
@@ -1150,7 +1148,7 @@ class AutoBridge(Generic[MegatronModelT]):
         strict: bool = True,
         distributed_save: bool = False,
         save_every_n_ranks: int = 1,
-        weight_dtype: ExportWeightDtype = None,
+        weight_dtype: ExportWeightDtype = "source",
     ) -> None:
         """
         Save a Megatron model in HuggingFace format.
@@ -1160,8 +1158,8 @@ class AutoBridge(Generic[MegatronModelT]):
         from_pretrained methods.
 
         With ``weight_dtype="megatron"``, converted tensors retain their values and
-        dtypes without source-format requantization. ``"source"`` (also the default
-        ``None``) keeps the existing model-specific reference export behavior; a
+        dtypes without source-format requantization. The default ``"source"``
+        keeps the existing model-specific reference export behavior; a
         ``torch.dtype`` requests a cast.
 
         If the original model was loaded with trust_remote_code=True, any custom
@@ -1187,7 +1185,7 @@ class AutoBridge(Generic[MegatronModelT]):
                 For example, if set to 2, only ranks 0, 2, 4, ... will save weights.
                 This is useful for reducing I/O pressure when dealing with large-scale distributed
                 training. Only effective when distributed_save=True. Default is 1 (all ranks save).
-            weight_dtype: ``"source"`` or ``None`` keeps the existing reference-based export;
+            weight_dtype: ``"source"`` keeps the existing reference-based export;
                 ``"megatron"`` keeps converted tensor values and dtypes; a ``torch.dtype``
                 requests a floating-weight cast.
 
@@ -1205,8 +1203,6 @@ class AutoBridge(Generic[MegatronModelT]):
             across all ranks.
         """
         validate_export_weight_dtype(weight_dtype)
-        if weight_dtype == "source":
-            weight_dtype = None
         error = None
         model_bridge = None
         try:
@@ -1359,7 +1355,7 @@ class AutoBridge(Generic[MegatronModelT]):
         source_path: Optional[Union[str, Path]],
         *,
         model: list[MegatronModelT] | None = None,
-        weight_dtype: ExportWeightDtype = None,
+        weight_dtype: ExportWeightDtype = "source",
     ) -> Any:
         """Check the bridge supports HF export and save the config and tokenizer artifacts on rank 0.
 
@@ -1497,7 +1493,7 @@ class AutoBridge(Generic[MegatronModelT]):
         strict: bool = True,
         distributed_save: bool = False,
         save_every_n_ranks: int = 1,
-        weight_dtype: ExportWeightDtype = None,
+        weight_dtype: ExportWeightDtype = "source",
     ) -> None:
         """
         Save Megatron model weights in HuggingFace safetensors format.
@@ -1518,7 +1514,7 @@ class AutoBridge(Generic[MegatronModelT]):
                 part of weights independently.
             save_every_n_ranks: Interval for saving weights across ranks in distributed mode.
                 For example, if set to 2, only ranks 0, 2, 4, ... will save weights.
-            weight_dtype: ``"source"`` or ``None`` keeps the existing reference-based export;
+            weight_dtype: ``"source"`` keeps the existing reference-based export;
                 ``"megatron"`` keeps converted tensor values and dtypes; a ``torch.dtype``
                 requests a floating-weight cast.
 
@@ -1539,8 +1535,6 @@ class AutoBridge(Generic[MegatronModelT]):
             - The saved weights can be loaded with HuggingFace's from_pretrained
         """
         validate_export_weight_dtype(weight_dtype)
-        if weight_dtype == "source":
-            weight_dtype = None
         is_distributed = dist.is_initialized()
         rank = dist.get_rank() if is_distributed else 0
         output_path = Path(path).resolve()
@@ -1644,7 +1638,7 @@ class AutoBridge(Generic[MegatronModelT]):
                     )
                 ignored_source_key_suffixes = tuple(
                     dict.fromkeys(
-                        (plain_export_suffixes if weight_dtype is not None else ())
+                        (plain_export_suffixes if isinstance(weight_dtype, torch.dtype) else ())
                         + tuple(getattr(type(bridge), "DEQUANTIZED_SOURCE_KEY_SUFFIXES", ()))
                     )
                 )

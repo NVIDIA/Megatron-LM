@@ -237,7 +237,7 @@ def test_kda_a_log_export_restores_zero_padding() -> None:
     bridge = KimiK3Bridge()
     name = "language_model.model.layers.0.self_attn.A_log"
     active = torch.arange(96, dtype=torch.float32)
-    task = SimpleNamespace(weight_dtype=None)
+    task = SimpleNamespace(weight_dtype="source")
 
     result = bridge.maybe_modify_converted_hf_weight(task, {name: active}, {name: torch.zeros(128)})
 

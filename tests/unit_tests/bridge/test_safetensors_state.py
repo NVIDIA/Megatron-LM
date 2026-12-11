@@ -269,13 +269,15 @@ def test_plain_export_omits_only_encoded_scale_companions(tmp_path, distributed_
         assert actual[name].dtype == value.dtype
         torch.testing.assert_close(actual[name], value, rtol=0, atol=0)
     assert set(source.get_all_keys()) == set(weight_map)
-    with pytest.raises(RuntimeError):
-        source.save_generator(
-            ((key, value) for key, value in expected.items() if key != "standalone.scale"),
-            tmp_path / "missing-learned-scale",
-            distributed_save=distributed_save,
-            ignored_source_keys=ignored,
-        )
+    # Matching names alone must not make learned floating-point scales optional.
+    for missing in ("learned.scale", "inverse.weight_scale_inv", "standalone.scale"):
+        with pytest.raises(RuntimeError):
+            source.save_generator(
+                ((key, value) for key, value in expected.items() if key != missing),
+                tmp_path / ("missing-" + missing),
+                distributed_save=distributed_save,
+                ignored_source_keys=ignored,
+            )
 
 
 @pytest.mark.parametrize("layout", ["ambiguous", "unsupported-storage"])

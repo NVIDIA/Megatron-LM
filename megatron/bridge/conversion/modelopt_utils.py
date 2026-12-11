@@ -29,11 +29,7 @@ from typing import Any, NamedTuple
 import torch
 
 from megatron.bridge.conversion import model_bridge as model_bridge_utils
-from megatron.bridge.conversion._modelopt_kv import (
-    _attach_kv_hooks,
-    _KVExportHook,
-    _local_kv_hooks,
-)
+from megatron.bridge.conversion._modelopt_kv import _attach_kv_hooks, _KVExportHook, _local_kv_hooks
 from megatron.bridge.conversion.model_bridge import HFWeightTuple, WeightConversionTask
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
@@ -1126,7 +1122,7 @@ def build_modelopt_export_plan(
         # Keep source-checkpoint hooks for key/padding fixes, but opt out of their
         # requantization: ModelOpt packs the logical weight after HF conversion.
         weight_dtype = task.weight_dtype
-        if weight_dtype is None and source is not None:
+        if weight_dtype == "source" and source is not None:
             weight_dtype = source.weight_dtype
         export_tasks.append(
             replace(

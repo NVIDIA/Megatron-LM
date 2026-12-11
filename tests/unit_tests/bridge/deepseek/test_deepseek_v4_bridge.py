@@ -81,7 +81,7 @@ def _by_megatron(registry):
     return {m.megatron_param: m for m in registry.mappings}
 
 
-def _dummy_task(*, weight_dtype=None):
+def _dummy_task(*, weight_dtype="source"):
     from megatron.bridge.conversion.model_bridge import WeightConversionTask
 
     return WeightConversionTask(
@@ -241,7 +241,9 @@ class TestDeepSeekV4RouterExpertBias:
 
         assert result == {}
 
-    @pytest.mark.parametrize("weight_dtype", [None, torch.bfloat16], ids=["requantized", "bf16"])
+    @pytest.mark.parametrize(
+        "weight_dtype", ["source", torch.bfloat16], ids=["requantized", "bf16"]
+    )
     def test_export_keeps_trained_bias_absent_from_source_checkpoint(self, weight_dtype):
         """Training moves the synthesized zero bias, and dropping it would change expert selection."""
         bridge = DeepSeekV4Bridge()
@@ -947,9 +949,7 @@ class TestDeepSeekV4ExportWeightDtype:
 
         assert out is converted  # returned unchanged; generic path casts the dtype
 
-    @pytest.mark.parametrize(
-        "weight_dtype", [None, "source", "megatron", torch.bfloat16, torch.float32]
-    )
+    @pytest.mark.parametrize("weight_dtype", ["source", "megatron", torch.bfloat16, torch.float32])
     def test_generic_export_dtype_policy(self, weight_dtype):
         weights = {
             "layers.0.ffn.experts.0.w2.weight": torch.tensor([[0.25]], dtype=torch.bfloat16),
@@ -965,16 +965,20 @@ class TestDeepSeekV4ExportWeightDtype:
         else:
             assert out is weights
 
-    @pytest.mark.parametrize("weight_dtype", [None, "source"])
-    def test_source_weight_dtype_requantizes_by_default(self, monkeypatch, weight_dtype):
+    @pytest.mark.parametrize("explicit_source", [False, True])
+    def test_source_weight_dtype_requantizes_by_default(self, monkeypatch, explicit_source):
         from unittest.mock import MagicMock
 
         from megatron.bridge.conversion.model_bridge import WeightConversionTask
 
         bridge = DeepSeekV4Bridge.__new__(DeepSeekV4Bridge)
         task = WeightConversionTask(
-            param_name="w", global_param_name="w", mapping=MagicMock(), weight_dtype=weight_dtype
+            param_name="w",
+            global_param_name="w",
+            mapping=MagicMock(),
+            **({"weight_dtype": "source"} if explicit_source else {}),
         )
+        assert task.weight_dtype == "source" and not task.skip_requantize
         called = {}
 
         def fake_requantize(converted, hf_state, *, use_mxfp4=None, fp8_block_scales=False):

@@ -423,7 +423,7 @@ def export_checkpoint(
         strict=strict,
         distributed_save=distributed_save,
         save_every_n_ranks=save_every_n_ranks,
-        weight_dtype=parse_dtype(export_weight_dtype) if export_weight_dtype else None,
+        weight_dtype=parse_dtype(export_weight_dtype) if export_weight_dtype else "source",
     )
     print_rank_0(f"Distributed {device_label} export complete: {hf_path}")
 

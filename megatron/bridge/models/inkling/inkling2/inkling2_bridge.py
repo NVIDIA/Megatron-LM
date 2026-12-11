@@ -538,7 +538,7 @@ class Inkling2Bridge(MegatronModelBridge):
         self,
         hf_pretrained: Any,
         megatron_model: list[torch.nn.Module],
-        weight_dtype: ExportWeightDtype = None,
+        weight_dtype: ExportWeightDtype = "source",
         *,
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
@@ -554,8 +554,6 @@ class Inkling2Bridge(MegatronModelBridge):
                 ``hf_quant_config.json`` cannot list. The export then stops before writing any weight.
         """
         validate_export_weight_dtype(weight_dtype)
-        if weight_dtype == "source":
-            weight_dtype = None
         if (
             isinstance(weight_dtype, torch.dtype)
             and weight_dtype not in _PLAIN_EXPORT_WEIGHT_DTYPES
