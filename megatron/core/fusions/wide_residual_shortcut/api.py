@@ -59,7 +59,15 @@ class _Boundary(torch.autograd.Function):
         """Run the seam; ``ctx`` None is an inference call without autograd state."""
         from .forward_kernel import forward
 
-        replay, uses, slots, fuse, forward_options, backward_options = options
+        (
+            replay_interval,
+            previous_replay_interval,
+            uses,
+            mxfp8_columnwise_slots,
+            fuse,
+            forward_options,
+            backward_options,
+        ) = options
         streams = forward_options["wr_num_streams"]
         count = len(uses)
         reads, gammas = reader_params[:count], reader_params[count:]
@@ -80,25 +88,36 @@ class _Boundary(torch.autograd.Function):
             **forward_options,
         )
         result = [current.view_as(residual)]
-        for use, output, slot in zip(uses, outputs, slots):
+        for use, output, mxfp8_columnwise_slot in zip(uses, outputs, mxfp8_columnwise_slots):
             mx, plain = output if isinstance(output, tuple) else (output, output)
-            if ctx is not None and slot is not None:
+            if ctx is not None and mxfp8_columnwise_slot is not None:
                 # Detached views survive checkpointed GEMM recomputation. Pin the slot
                 # to the underlying rowwise data they all share.
                 data = mx._rowwise_data
                 base = data if data._base is None else data._base
-                base._shortcut_columns = slot
-                base._shortcut_replay = replay
+                base._shortcut_columns = mxfp8_columnwise_slot
             for fmt in use:
                 tensor = mx if fmt == "mxfp8" else plain
                 result.append(tensor.view(*leading, hidden))
         result = tuple(result)
         if ctx is None:
             return result
-        # The interval keeps or replays this seam's input residual (and fills its MXFP8 readers'
-        # column slots): the backward never reconstructs it from a rounded successor.
-        ctx._shortcut_replay, ctx.index = replay, replay.record(residual, current, saved, slots)
-        ctx.save_for_backward(saved.update, saved.coefficients, *saved.gammas, *saved.rstd)
+        ctx.replay_before_backward = (
+            previous_replay_interval.take() if previous_replay_interval is not None else None
+        )
+        # Without replay, let autograd save and release the BF16 reader's input residual.
+        ctx.predecessor = (
+            replay_interval.record(residual, current, saved, mxfp8_columnwise_slots)
+            if replay_interval is not None
+            else None
+        )
+        ctx.save_for_backward(
+            saved.update,
+            saved.coefficients,
+            *saved.gammas,
+            *saved.rstd,
+            residual if replay_interval is None else None,
+        )
         # Autograd owns the saved tensors. Keep only the other SavedWrite fields here.
         ctx.write_metadata = (
             saved.controller_sizes,
@@ -123,7 +142,12 @@ class _Boundary(torch.autograd.Function):
         from .backward_kernel import backward
         from .kernel_utils import SavedWrite
 
-        update, coefficients, *readers = ctx.saved_tensors
+        if not hasattr(ctx, "predecessor"):
+            raise RuntimeError("fused seams do not support a retained graph's second backward")
+        if ctx.replay_before_backward is not None:
+            ctx.replay_before_backward.materialize()
+            del ctx.replay_before_backward
+        update, coefficients, *readers, previous = ctx.saved_tensors
         count = ctx.reader_count
         saved = SavedWrite(
             update,
@@ -134,7 +158,12 @@ class _Boundary(torch.autograd.Function):
         )
         hidden = update.shape[1]
         streams, leading = saved.num_streams, ctx.leading
-        previous = ctx._shortcut_replay.take(ctx.index).view(-1, streams * hidden)
+        if ctx.predecessor is not None:
+            previous = ctx.predecessor.residual
+            if previous is None:
+                raise RuntimeError("seam backward ran before its closing residual write")
+        del ctx.predecessor
+        previous = previous.view(-1, streams * hidden)
         dy = [g.contiguous().view(-1, hidden) if g is not None else None for g in flat]
         # Only the last reader can have two outputs. The kernel adds their live gradients in FP32.
         if len(dy) > count:
@@ -150,18 +179,8 @@ class _Boundary(torch.autograd.Function):
         targets = tuple(
             _main_grad_target(p) if used else None for p, used in zip(ctx.parameters, active)
         )
-        # ReplayInterval.take() already prepared this seam's requested reader columns.
-        grads, _ = backward(
-            saved,
-            previous,
-            dy,
-            dc,
-            columns=None,
-            save_columns=False,
-            grid="auto",
-            on_columns_ready=None,
-            main_grads=targets,
-            **ctx.backward_options,
+        grads = backward(
+            saved, previous, dy, dc, grid="auto", main_grads=targets, **ctx.backward_options
         )
         routed = grads[1].view(*leading, hidden)
         shared = None
@@ -227,8 +246,9 @@ def fused_seam(
     compact_scales_for_tp=None,
     update_formats=None,
     compact_grad_scales_for_tp=False,
-    columns=None,
-    interval=None,
+    mxfp8_columnwise_slots=None,
+    replay_interval=None,
+    previous_replay_interval=None,
     epsilon=1.0e-5,
     batch_invariant=False,
     fuse_wgrad_accumulation=False,
@@ -240,9 +260,13 @@ def fused_seam(
     Its ``mxfp8_bf16`` output is (BF16, MXFP8). With a single format, ``return_two_outputs``
     returns the same tensor twice.
 
-    Training records the write in ``interval``. Replay fills each MXFP8 reader's column slot
-    for its consumers' weight-gradient GEMMs. ``update_formats`` selects the gradient formats
-    for the routed and shared updates, in that order. The two compact-scale options select
+    A training seam records its write and each reader's ``mxfp8_columnwise_slots`` entry in
+    ``replay_interval``. At a boundary, it takes the records from ``previous_replay_interval``
+    and replays them at backward entry to supply the preceding readers' weight-gradient GEMMs.
+    A loss using a replayed activation must backpropagate through that closing write.
+
+    ``update_formats`` selects the gradient formats for the routed and shared updates,
+    in that order. The two compact-scale options select
     TP all-gather layout for reader operands and update gradients, respectively.
     ``fuse_wgrad_accumulation`` lets eligible controller and norm parameters accumulate
     gradients in DDP's ``main_grad``. In inference, ``batch_invariant`` fixes the schedule
@@ -260,11 +284,14 @@ def fused_seam(
     count = len(reads)
     outputs = ("bf16",) * count if outputs is None else outputs
     uses = tuple(_consumer_formats(fmt, last=i == count - 1) for i, fmt in enumerate(outputs))
-    slots = (None,) * count if columns is None else tuple(columns)
-    if not 1 <= count == len(gammas) == len(uses) == len(slots) <= 2:
+    mxfp8_columnwise_slots = (
+        (None,) * count if mxfp8_columnwise_slots is None else tuple(mxfp8_columnwise_slots)
+    )
+    if not 1 <= count == len(gammas) == len(uses) == len(mxfp8_columnwise_slots) <= 2:
         raise ValueError(
             f"expected one or two readers with matching arguments, got {count} read logits, "
-            f"{len(gammas)} norm weights, {len(uses)} output formats and {len(slots)} column slots"
+            f"{len(gammas)} norm weights, {len(uses)} output formats and "
+            f"{len(mxfp8_columnwise_slots)} column slots"
         )
     if len(uses[-1]) == 2 and uses[-1][0] == uses[-1][1]:
         return_two_outputs = True
@@ -279,14 +306,25 @@ def fused_seam(
         wr_update_grad_formats=update_formats,
         output_fp8_compact_scales_for_tp=compact_grad_scales_for_tp,
     )
-    options = (interval, uses, slots, fuse_wgrad_accumulation, forward_options, backward_options)
+    options = (
+        replay_interval,
+        previous_replay_interval,
+        uses,
+        mxfp8_columnwise_slots,
+        fuse_wgrad_accumulation,
+        forward_options,
+        backward_options,
+    )
     write_inputs = (residual, pending.routed, pending.shared, pending.write, pending.retain)
     if with_grad:
-        if not isinstance(interval, ReplayInterval) or any(
-            ("mxfp8" in use) != (slot is not None) for use, slot in zip(uses, slots)
+        if replay_interval is not None and not isinstance(replay_interval, ReplayInterval):
+            raise ValueError("replay_interval must be a ReplayInterval or None")
+        if (any(mxfp8_columnwise_slots) and replay_interval is None) or any(
+            ("mxfp8" in use) != (slot is not None)
+            for use, slot in zip(uses, mxfp8_columnwise_slots)
         ):
             raise ValueError(
-                "training requires a ReplayInterval and a ColumnSlot for each MXFP8 reader only"
+                "each training MXFP8 reader requires a ReplayInterval and a ColumnSlot; BF16 needs no slot"
             )
         if residual.is_cuda and not _trains_on(residual.device.index):
             raise ValueError(

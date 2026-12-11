@@ -14,16 +14,17 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
 from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
-    WideResidualFusionMixin,
+    WideResidualFusionSubmoduleMixin,
     apply_combined_residual_keys,
     load_residual_state,
 )
 
 
 @dataclass
-class WideResidualTransformerLayerSubmodules(WideResidualFusionMixin, TransformerLayerSubmodules):
-    """TransformerLayerSubmodules plus the branches' wide-residual connections (a fused spec
-    selects WriteReadNorm reads and DeferredWrite writes)."""
+class WideResidualTransformerLayerSubmodules(
+    WideResidualFusionSubmoduleMixin, TransformerLayerSubmodules
+):
+    """Transformer layer submodules with wide-residual reads and writes for each branch."""
 
     residual_read_self_attn: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
     residual_write_self_attn: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection

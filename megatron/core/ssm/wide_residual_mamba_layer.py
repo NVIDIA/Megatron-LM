@@ -19,7 +19,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
-    WideResidualFusionMixin,
+    WideResidualFusionSubmoduleMixin,
     WriteReadNorm,
     apply_combined_residual_keys,
     load_residual_state,
@@ -28,9 +28,8 @@ from megatron.core.typed_torch import apply_module
 
 
 @dataclass
-class WideResidualMambaLayerSubmodules(WideResidualFusionMixin, MambaLayerSubmodules):
-    """MambaLayerSubmodules plus the mixer's wide-residual connections (a fused spec selects a
-    WriteReadNorm read and a DeferredWrite write)."""
+class WideResidualMambaLayerSubmodules(WideResidualFusionSubmoduleMixin, MambaLayerSubmodules):
+    """Mamba layer submodules with a wide-residual read and write around the mixer."""
 
     residual_read: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection
     residual_write: ModuleSpec | type = StreamwiseSigmoidWideResidualConnection

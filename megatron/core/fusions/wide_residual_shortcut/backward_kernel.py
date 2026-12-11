@@ -227,10 +227,7 @@ def backward(
     rmsnorm_output_grads,
     wr_output_residual_grad,
     *,
-    columns,
-    save_columns,
     grid,
-    on_columns_ready,
     main_grads,
     wr_update_grad_formats,
     output_fp8_compact_scales_for_tp,
@@ -252,14 +249,8 @@ def backward(
         gradients of the same dtype and shape [M, H]. The kernel sums them in FP32.
     wr_output_residual_grad [Tensor | None]: Incoming gradient of the updated residual
         [M, S * H], in the residual dtype. None contributes zero.
-    columns [Sequence[MXFP8Tensor | None] | None]: Existing columnwise reader activations
-        [M, H], or None per reader. None for the sequence means no columns have been prepared.
-    save_columns [bool | Sequence[bool]]: Replay the forward read for missing columns.
-        A single flag applies to reader zero. A sequence supplies one flag per reader.
     grid [int | str]: "auto" selects the grid. An explicit CTA count must be a positive
         multiple of the number of 256-column tiles spanning H.
-    on_columns_ready [Callable | None]: Receives the tuple of columns before the gradient
-        kernel launches, so consumers can schedule their weight-gradient GEMMs.
     main_grads [Sequence[tuple[Tensor, dtype] | None] | None]: Optional accumulation targets
         in parameter return order. A (buffer, parameter dtype) pair adds the gradient to the
         buffer after rounding to the parameter dtype. None returns the gradient directly.
@@ -270,11 +261,10 @@ def backward(
         MXFP8 update-gradient scales. False uses the GEMM layout.
 
     Returns:
-        (gradients, columns). Gradients are ordered by input residual [M, S * H], branch
+        Gradients are ordered by input residual [M, S * H], branch
         updates [M, H], write logits [P], retain logits [P], each reader's logits [P],
         then each RMSNorm weight [H]. A shortcut add shares its gradient between updates
         that request the same format. Absent or directly accumulated parameters return None.
-        The columns tuple holds one columnwise MXFP8 activation [M, H] or None per reader.
     """
     wr_output_residual_grad, rmsnorm_output_grads, wr_update_grad_formats = (
         _validate_backward_tensors(
@@ -308,30 +298,7 @@ def backward(
             f"The backward kernel uses signed 32-bit counters. A grid of {grid} blocks and "
             f"{m} token rows give a counter bound of {counter_bound}, which must be below 2^31."
         )
-    routes = (
-        (save_columns,) + (False,) * (n - 1)
-        if isinstance(save_columns, bool)
-        else tuple(save_columns)
-    )
-    columns = (None,) * n if columns is None else tuple(columns)
-    if len(routes) != n or len(columns) != n:
-        raise ValueError(
-            "Pass one save_columns flag and one columns entry (an existing columnwise MXFP8 "
-            f"operand or None) per reader. Got readers={n}, flags={len(routes)}, "
-            f"operands={len(columns)}."
-        )
     parameters, accumulate = _parameter_grad_buffers(saved_write_for_bwd, main_grads)
-    missing = tuple(needed and column is None for needed, column in zip(routes, columns))
-    if any(missing):
-        from .replay_kernel import replay_interval
-
-        # Replay materializes every missing reader together.
-        generated = replay_interval(
-            wr_input_residual, (saved_write_for_bwd,), prepare_columns=(missing,)
-        )[1][0]
-        columns = tuple(old if old is not None else new for old, new in zip(columns, generated))
-    if on_columns_ready is not None:
-        on_columns_ready(columns)
     has_retention = saved_write_for_bwd.has_retention
     planes = (1 + n + has_retention) * wr_num_streams
     shares = sum(_share_planes.fn(planes + n, k) for k in (0, 1)) * 512  # paired shares' bytes
@@ -469,7 +436,7 @@ def backward(
         for fmt in wr_update_grad_formats
     )
     returned = (None if mode else out for out, mode in zip(parameters, accumulate))
-    return (wr_input_residual_grad, *updates_out, *returned), columns
+    return (wr_input_residual_grad, *updates_out, *returned)
 
 
 # Fence-free cross-CTA handoff (projection partials, next row tile): each value travels in one
