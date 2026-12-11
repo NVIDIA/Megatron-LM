@@ -25,6 +25,7 @@ from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.peft.lora import LoRALinearSplitQKV
 from megatron.core.transformer.peft.utils import finalize_model_grads_with_expert_adapter_sync
+from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models import GPTModelConfig, HybridModelConfig
 from megatron.training.models.mimo import MimoBuildConfig
@@ -46,6 +47,53 @@ def test_validation_does_not_modify_recipe():
     with pytest.raises(ValueError, match="dropout"):
         config.validate()
     assert config == before
+
+
+def test_full_recompute_preserves_lora_gradients_with_frozen_inputs():
+    """Frozen embeddings must not disconnect adapters inside checkpointed layers."""
+    Utils.initialize_model_parallel()
+    try:
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=64,
+            num_attention_heads=4,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            gradient_accumulation_fusion=False,
+            recompute_granularity="full",
+            recompute_method="uniform",
+            recompute_num_layers=1,
+        )
+        block = TransformerBlock(
+            config, get_gpt_layer_with_transformer_engine_spec(), pg_collection=groups
+        ).cuda()
+        apply_lora(block, LoRAConfig(dim=4, lora_B_init_method="normal"), pg_collection=groups)
+        block.cuda()
+        # Like frozen embedding output, this is a leaf with no gradient history.
+        hidden = torch.randn(8, 1, 64, device="cuda")
+        output_grad = torch.randn_like(hidden)
+        adapters = {name: p for name, p in block.named_parameters() if p.requires_grad}
+        results = []
+        for recompute in (None, "full"):
+            config.recompute_granularity = recompute
+            block.zero_grad(set_to_none=True)
+            output = block(hidden_states=hidden, attention_mask=None)
+            assert output.requires_grad
+            output.backward(output_grad)
+            assert adapters and all(
+                p.grad is not None and p.grad.abs().sum() > 0 for p in adapters.values()
+            )
+            results.append(
+                (output.detach(), {name: p.grad.clone() for name, p in adapters.items()})
+            )
+            assert all(p.grad is None for p in block.parameters() if not p.requires_grad)
+            assert not hidden.requires_grad and hidden.grad is None
+        ordinary, checkpointed = results
+        torch.testing.assert_close(checkpointed, ordinary)
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize(
