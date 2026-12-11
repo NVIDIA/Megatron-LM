@@ -17,6 +17,9 @@
 
 """K-EXAONE 2.0 pretraining using MLM config types and MLM's training loop.
 
+Early recipe: not yet tuned for performance. It recomputes the activations of every layer in
+the backward pass (full recompute).
+
 The recipe follows Bridge's exaone_moe_2_0_750b_a37_pretrain_512gpu_h100_bf16_config at
 b690617f90af2419fcaf372dd31dda4a5712ce90, adapted to native MLM config ownership. No separate
 Bridge package is required. It is a from-scratch mock training preset: model weights are not
@@ -56,7 +59,10 @@ from megatron.training.config import PretrainConfigContainer
 
 
 def exaone_moe_2_0_750b_a37_pretrain_512gpu_h100_bf16_config() -> PretrainConfigContainer:
-    """Return the K-EXAONE 2.0 750B-A37B pretraining recipe for 512 H100 GPUs (TP4, PP16, EP32)."""
+    """Return the K-EXAONE 2.0 750B-A37B pretraining recipe for 512 H100 GPUs (TP4, PP16, EP32).
+
+    Early recipe: not yet tuned for performance (full recompute).
+    """
     cfg = _pretrain_common()
     cfg.model = AutoBridge.from_hf_pretrained(
         "LGAI-EXAONE/K-EXAONE-2.0-750B-A37B"
