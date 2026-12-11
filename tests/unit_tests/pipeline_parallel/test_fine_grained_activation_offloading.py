@@ -36,6 +36,19 @@ from megatron.core.transformer.transformer_config import MLATransformerConfig, T
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
 
+try:
+    import transformer_engine_torch as tex
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    HAVE_MXFP8_TENSOR = True
+except ImportError:
+    HAVE_MXFP8_TENSOR = False
+
+mxfp8_available = (
+    HAVE_MXFP8_TENSOR and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+)
+reason_for_no_mxfp8 = "MXFP8 requires Transformer Engine and device arch >= 10"
+
 # Tolerance for memory expectation check (GPU allocator jitter etc).
 EPSILON = 0.30
 # The EP-overlap schedule saves more than the recorded bytes of the requested groups (about
@@ -490,6 +503,90 @@ def test_chunk_offload_handler_gathers_low_coverage_views(capacity_bytes, use_cp
     if capacity_bytes:
         assert status["pools"] == {}
         assert status["fixed_buffer"]["capacity_bytes"] == capacity_bytes
+
+
+def _make_mxfp8_tensor(shape=(256, 512)):
+    quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    return quantizer(torch.randn(shape, device="cuda", dtype=torch.bfloat16))
+
+
+def _mxfp8_buffers(tensor):
+    return (
+        tensor._rowwise_data,
+        tensor._rowwise_scale_inv,
+        tensor._columnwise_data,
+        tensor._columnwise_scale_inv,
+    )
+
+
+def _assert_same_mxfp8(actual, expected_buffers, like):
+    assert type(actual) is type(like)
+    assert actual.shape == like.shape and actual.dtype == like.dtype
+    for got, want in zip(_mxfp8_buffers(actual), expected_buffers):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+@pytest.mark.parametrize("capacity_bytes", [0, 2**20])
+@pytest.mark.parametrize("use_cpu_pool", [False, True])
+@pytest.mark.parametrize("preallocate", [False, True])
+def test_chunk_offload_handler_round_trips_te_quantized_tensor(
+    capacity_bytes, use_cpu_pool, preallocate
+):
+    """A TE quantized tensor reloads as the same quantized type with identical buffers."""
+    handler = _make_chunk_handler_for_offload_reload(capacity_bytes)
+    tensor = _make_mxfp8_tensor()
+    expected = [buffer.clone() for buffer in _mxfp8_buffers(tensor)]
+
+    state = handler.offload(tensor, use_cpu_pool=use_cpu_pool)
+    torch.cuda.synchronize()
+    # Offloading must leave the caller's tensor intact.
+    _assert_same_mxfp8(tensor, expected, like=tensor)
+
+    # bulk_reload_group preallocates the destination on the consumer stream.
+    destination = handler._allocate_reload_buffer(state) if preallocate else None
+    reloaded = handler.reload(state, destination=destination)
+    torch.cuda.synchronize()
+    _assert_same_mxfp8(reloaded, expected, like=tensor)
+    assert handler.cpu_tensor_pool.get_pool_status()["global_stats"]["current_in_use"] == 0
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+def test_chunk_offload_handler_offloads_te_quantized_tensor_under_cuda_graph_capture():
+    """Offload and reload of a TE quantized tensor are legal inside a CUDA graph capture."""
+    handler = _make_chunk_handler_for_offload_reload()
+    tensor = _make_mxfp8_tensor()
+    expected = [buffer.clone() for buffer in _mxfp8_buffers(tensor)]
+    # As in a warmup iteration: populate the pinned pool so the capture reuses its buffers.
+    handler.reload(handler.offload(tensor))
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        reloaded = handler.reload(handler.offload(tensor))
+    graph.replay()
+    torch.cuda.synchronize()
+    _assert_same_mxfp8(reloaded, expected, like=tensor)
+
+
+@pytest.mark.skipif(not mxfp8_available, reason=reason_for_no_mxfp8)
+def test_bulk_offload_group_offloads_te_quantized_tensor_buffers():
+    """Warmup counts a quantized tensor's real buffer bytes, and the group reloads it intact."""
+    tensor = _make_mxfp8_tensor()
+    expected = [buffer.clone() for buffer in _mxfp8_buffers(tensor)]
+    group = OffloadTensorGroup("core_attn")
+    group.push_tensor((1, 0), tensor)
+    chunk = _make_warmup_chunk([group])
+
+    chunk.bulk_offload_group(group)
+    torch.cuda.synchronize()
+    assert group.total_offload_bytes == sum(b.numel() * b.element_size() for b in expected)
+    state = group._tensors[(1, 0)]
+    assert isinstance(state, tuple)
+
+    reloaded = chunk.reload(state)
+    torch.cuda.synchronize()
+    _assert_same_mxfp8(reloaded, expected, like=tensor)
 
 
 def _make_warmup_chunk(groups: List["OffloadTensorGroup"]) -> ChunkOffloadHandler:
