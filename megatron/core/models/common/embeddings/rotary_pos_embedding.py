@@ -11,11 +11,12 @@ if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
     from megatron.core.packed_seq_params import PackedSeqParams
 
+import functools
 import logging
 import math
 from collections import OrderedDict
 from dataclasses import dataclass
-from weakref import ReferenceType, WeakSet, ref
+from weakref import ReferenceType, WeakKeyDictionary, WeakSet, ref
 
 import torch
 from torch import Tensor, nn
@@ -90,16 +91,22 @@ def clear_all_rotary_caches() -> None:
         cache.clear()
 
 
+# Sentinel to represent missing scalar attributes in cache owner
+_MISSING = object()
+
+
 def _tensor_version(tensor: Tensor) -> int | None:
     return None if tensor.is_inference() else tensor._version
 
 
 class RotaryCacheOwner:
-    """Tracks a shared ``RotaryCacheSpec`` and arbitrary spec-backing tensor attributes.
+    """Tracks a shared ``RotaryCacheSpec`` and arbitrary spec-backing tensor/scalar attributes.
 
-    Stored on the owning module instance so it adds no strong references inside
-    ``RotaryEmbeddingCache``. If any tracked tensor attribute is replaced or mutated
-    in-place, ``resolve()`` falls back to an isolated per-instance weakref key.
+    Held inside ``RotaryEmbeddingCache._owners`` (a ``WeakKeyDictionary``) rather than on
+    the module instance so ``torch.save`` and ``copy.deepcopy`` never serialize weakrefs
+    or copy class-wide cache tensors. If any tracked attribute is replaced or mutated,
+    ``resolve()`` falls back to an isolated per-instance weakref key and invalidates stale
+    per-instance entries on subsequent mutations.
     """
 
     def __init__(
@@ -107,42 +114,79 @@ class RotaryCacheOwner:
         cache: RotaryEmbeddingCache,
         spec: RotaryCacheSpec,
         owner_ref: ReferenceType[object],
-        tracked: dict[str, tuple[Tensor, int | None]],
+        tracked_tensors: dict[str, tuple[Tensor, int | None]],
+        tracked_scalars: dict[str, Hashable],
     ) -> None:
         self._cache = cache
         self.spec = spec
         self._owner_ref = owner_ref
-        self._tracked = tracked
+        self._tracked_tensors = tracked_tensors
+        self._tracked_scalars = tracked_scalars
+        self._last_fallback_fingerprint: tuple[Any, ...] | None = None
 
     def is_attr_unmodified(self, instance: object, attr: str) -> bool:
-        """Return True iff ``attr`` on ``instance`` still holds its tracked unmodified tensor."""
-        entry = self._tracked.get(attr)
-        if entry is None:
-            return False
-        tracked_tensor, tracked_version = entry
-        current = getattr(instance, attr, None)
-        return (
-            isinstance(current, Tensor)
-            and tracked_version is not None
-            and not current.is_inference()
-            and current is tracked_tensor
-            and current._version == tracked_version
-        )
+        """Return True iff ``attr`` on ``instance`` still matches its tracked snapshot."""
+        if attr in self._tracked_tensors:
+            tracked_tensor, tracked_version = self._tracked_tensors[attr]
+            current = getattr(instance, attr, None)
+            return (
+                isinstance(current, Tensor)
+                and tracked_version is not None
+                and not current.is_inference()
+                and current is tracked_tensor
+                and current._version == tracked_version
+            )
+        if attr in self._tracked_scalars:
+            expected = self._tracked_scalars[attr]
+            current = getattr(instance, attr, _MISSING)
+            return (
+                current is not _MISSING
+                and (type(current) is bool) == (type(expected) is bool)
+                and current == expected
+            )
+        return False
 
     def is_valid(self, instance: object) -> bool:
-        """Return True iff every tracked tensor attribute on ``instance`` is unmodified."""
-        return all(self.is_attr_unmodified(instance, attr) for attr in self._tracked)
+        """Return True iff every tracked tensor and scalar attribute on ``instance`` matches."""
+        return all(
+            self.is_attr_unmodified(instance, attr) for attr in self._tracked_tensors
+        ) and all(self.is_attr_unmodified(instance, attr) for attr in self._tracked_scalars)
 
     def refresh_attr(self, attr: str, tensor: Tensor) -> None:
         """Update the tracked snapshot for ``attr`` after an intentional internal migration."""
-        if attr in self._tracked:
-            self._tracked[attr] = (tensor, _tensor_version(tensor))
+        if attr in self._tracked_tensors:
+            self._tracked_tensors[attr] = (tensor, _tensor_version(tensor))
+
+    def _current_fingerprint(self, instance: object) -> tuple[Any, ...]:
+        parts: list[Any] = []
+        for attr in self._tracked_tensors:
+            current = getattr(instance, attr, _MISSING)
+            if isinstance(current, Tensor):
+                parts.append((id(current), _tensor_version(current)))
+            else:
+                parts.append((type(current), current))
+        for attr in self._tracked_scalars:
+            current = getattr(instance, attr, _MISSING)
+            parts.append((type(current) is bool, current))
+        return tuple(parts)
 
     def resolve(self, instance: object) -> Hashable:
-        """Return the shared spec when valid, or fall back to a per-instance weakref key."""
+        """Return the shared spec when valid, or an isolated per-instance weakref key."""
         if self.is_valid(instance):
+            if self._last_fallback_fingerprint is not None:
+                self._cache.evict_owner(self._cache.instance_owner_key(instance))
+                self._last_fallback_fingerprint = None
             return self.spec
-        return self._cache.instance_owner_key(instance)
+
+        instance_key = self._cache.instance_owner_key(instance)
+        fingerprint = self._current_fingerprint(instance)
+        if (
+            self._last_fallback_fingerprint is not None
+            and fingerprint != self._last_fallback_fingerprint
+        ):
+            self._cache.evict_owner(instance_key)
+        self._last_fallback_fingerprint = fingerprint
+        return instance_key
 
 
 class RotaryEmbeddingCache:
@@ -159,6 +203,7 @@ class RotaryEmbeddingCache:
         self.capacity = capacity
         self.entries: OrderedDict[RotaryCacheKey, tuple[int, Any]] = OrderedDict()
         self._spec_owners: dict[Hashable, set[ReferenceType[object]]] = {}
+        self._owners: WeakKeyDictionary[object, RotaryCacheOwner] = WeakKeyDictionary()
         _REGISTERED_CACHES.add(self)
 
     def register_owner(
@@ -167,16 +212,19 @@ class RotaryEmbeddingCache:
         """Track a live instance sharing ``spec`` and evict entries when the last owner dies.
 
         Multiple instances (e.g., RotaryEmbedding in different model layers) with the same spec
-        should share the exact same cache and capacity. Any tensor attribute names listed in
-        ``tracked_attrs`` are guarded by identity and ``_version`` so mutating them falls back
-        to a per-instance cache key.
+        should share the exact same cache and capacity. Tensor attributes listed in
+        ``tracked_attrs`` are guarded by identity and ``_version``, and scalar attributes are
+        guarded by value equality, so mutating any of them falls back to an isolated per-instance
+        cache key.
         """
-        tracked: dict[str, tuple[Tensor, int | None]] = {}
+        tracked_tensors: dict[str, tuple[Tensor, int | None]] = {}
+        tracked_scalars: dict[str, Hashable] = {}
         for attr in tracked_attrs:
-            tensor = getattr(instance, attr)
-            if not isinstance(tensor, Tensor):
-                raise TypeError(f"Tracked cache attribute '{attr}' must be a Tensor.")
-            tracked[attr] = (tensor, _tensor_version(tensor))
+            value = getattr(instance, attr)
+            if isinstance(value, Tensor):
+                tracked_tensors[attr] = (value, _tensor_version(value))
+            else:
+                tracked_scalars[attr] = value
 
         def _on_owner_gc(expired_ref: ReferenceType[object]) -> None:
             owners = self._spec_owners.get(spec)
@@ -185,17 +233,24 @@ class RotaryEmbeddingCache:
             owners.discard(expired_ref)
             if not owners:
                 self._spec_owners.pop(spec, None)
-                self._evict_owner_entries(spec)
+                self.evict_owner(spec)
 
         owner_ref = ref(instance, _on_owner_gc)
         self._spec_owners.setdefault(spec, set()).add(owner_ref)
-        return RotaryCacheOwner(self, spec, owner_ref, tracked)
+        owner = RotaryCacheOwner(self, spec, owner_ref, tracked_tensors, tracked_scalars)
+        self._owners[instance] = owner
+        return owner
+
+    def get_owner(self, instance: object) -> RotaryCacheOwner | None:
+        """Return the registered ``RotaryCacheOwner`` for ``instance``, if any."""
+        return self._owners.get(instance)
 
     def instance_owner_key(self, instance: object) -> ReferenceType[object]:
         """Return a per-instance weakref key for unshared or mutated embedding modules."""
         return ref(instance, self._remove_expired_entries)
 
-    def _evict_owner_entries(self, owner: Hashable) -> None:
+    def evict_owner(self, owner: Hashable) -> None:
+        """Remove all ordinary cache entries owned by ``owner``."""
         for key in list(self.entries):
             if key.owner == owner:
                 self.entries.pop(key, None)
@@ -292,6 +347,16 @@ class RotaryEmbedding(nn.Module):
         # Give each subclass its own isolated RotaryEmbeddingCache unless it defines one.
         if "_cache" not in cls.__dict__:
             cls._cache = RotaryEmbeddingCache(cls.CACHE_CAPACITY_FOR_NON_CG_EMBS)
+        if "forward" not in cls.__dict__:
+            base_forward = cls.forward
+
+            @functools.wraps(base_forward)
+            def _subclass_forward(self, *args, **kwargs):
+                return base_forward(self, *args, **kwargs)
+
+            cls.forward = _subclass_forward
+        setattr(cls.forward, "cache_clear", cls.clear_cache)
+        setattr(cls.forward, "cache_parameters", cls.cache_parameters)
 
     def __init__(
         self,
@@ -346,20 +411,40 @@ class RotaryEmbedding(nn.Module):
                         "rope_scaling_factor": float(rope_scaling_factor) if rope_scaling else None,
                     },
                 ),
-                tracked_attrs=("inv_freq",),
+                tracked_attrs=("inv_freq", "rotary_interleaved", "seq_len_interpolation_factor"),
             )
 
     def _register_cache_spec(
         self, spec: RotaryCacheSpec, tracked_attrs: Sequence[str] = ()
     ) -> None:
-        self._cache_owner = type(self)._cache.register_owner(
-            self, spec, tracked_attrs=tracked_attrs
-        )
+        self._cache_spec = spec
+        self._cache_tracked_attrs = tuple(tracked_attrs)
+        type(self)._cache.register_owner(self, spec, tracked_attrs=self._cache_tracked_attrs)
+
+    def _ensure_cache_owner(self) -> RotaryCacheOwner | None:
+        owner = type(self)._cache.get_owner(self)
+        if owner is not None:
+            return owner
+        spec = getattr(self, "_cache_spec", None)
+        if spec is None:
+            return None
+        tracked_attrs = getattr(self, "_cache_tracked_attrs", ())
+        return type(self)._cache.register_owner(self, spec, tracked_attrs=tracked_attrs)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        owner = type(self)._cache.get_owner(self)
+        # If this instance already diverged from its registered spec, do not let a
+        # deserialized or deep-copied clone re-register under the original spec.
+        if owner is not None and not owner.is_valid(self):
+            state.pop("_cache_spec", None)
+            state.pop("_cache_tracked_attrs", None)
+        return state
 
     def _get_cache_owner(self) -> Hashable:
         # Only share across unmodified registered instances; subclasses or instances
-        # with mutated tracked tensors fall back to per-instance weakref keys.
-        owner = getattr(self, "_cache_owner", None)
+        # with mutated tracked attributes fall back to per-instance weakref keys.
+        owner = self._ensure_cache_owner()
         if owner is not None:
             return owner.resolve(self)
         return type(self)._cache.instance_owner_key(self)
@@ -479,10 +564,10 @@ class RotaryEmbedding(nn.Module):
         return freqs
 
     def _move_tracked_tensor_to_cuda(self, attr: str) -> None:
-        tensor = getattr(self, attr)
-        if tensor.device.type != 'cpu':
+        tensor = getattr(self, attr, None)
+        if not isinstance(tensor, Tensor) or tensor.device.type != 'cpu':
             return
-        owner = getattr(self, "_cache_owner", None)
+        owner = self._ensure_cache_owner()
         was_unmodified = owner is not None and owner.is_attr_unmodified(self, attr)
         with torch.inference_mode(False):
             moved = tensor.to(device=torch.cuda.current_device())
@@ -610,13 +695,24 @@ class RotaryEmbedding(nn.Module):
             },
         )
 
+        uses_default_forward = getattr(type(self).forward, "_is_default_rotary_forward", False)
+
         def _compute_cos_sin() -> tuple[Tensor, Tensor]:
-            cached_emb = self._cache.peek(emb_key)
-            if cached_emb is not None:
-                emb, scale = cached_emb
+            if not uses_default_forward:
+                # Preserve subclass forward() overrides (e.g. phase adjustments).
+                result = self.forward(seq_len, offset, packed_seq=packed_seq, cp_group=cp_group)
+                if isinstance(result, tuple):
+                    emb, scale = result
+                else:
+                    emb, scale = result, 1.0
                 register_capture_constant(emb)
             else:
-                emb, scale = self._compute_sharded_emb(seq_len, offset, packed_seq, cp_group)
+                cached_emb = self._cache.peek(emb_key)
+                if cached_emb is not None:
+                    emb, scale = cached_emb
+                    register_capture_constant(emb)
+                else:
+                    emb, scale = self._compute_sharded_emb(seq_len, offset, packed_seq, cp_group)
             return self._compute_cos_sin(emb, scale, dtype, mscale=normalized_mscale)
 
         slice_fn = None if cp_sharded else (lambda pair, n: (pair[0][:n, ...], pair[1][:n, ...]))
@@ -691,6 +787,7 @@ class RotaryEmbedding(nn.Module):
 # scope while protecting captured constants.
 setattr(RotaryEmbedding.forward, "cache_clear", RotaryEmbedding.clear_cache)
 setattr(RotaryEmbedding.forward, "cache_parameters", RotaryEmbedding.cache_parameters)
+setattr(RotaryEmbedding.forward, "_is_default_rotary_forward", True)
 
 
 class MultimodalRotaryEmbedding(nn.Module):

@@ -76,17 +76,24 @@ class YarnRotaryEmbedding(RotaryEmbedding):
         self.mscale_all_dim = mscale_all_dim
         self.correction_range_round_to_int = correction_range_round_to_int
 
-        device = 'cpu' if use_cpu_initialization else torch.cuda.current_device()
+        # Keep the tiny frequency vectors on GPU when CUDA is available (matching prior
+        # eager init) so zero-warmup CUDA-graph capture never hits a blocking H2D copy,
+        # while keeping cos/sin tables lazy.
+        freq_device = torch.cuda.current_device() if torch.cuda.is_available() else 'cpu'
 
-        with torch.inference_mode(False), torch.device(device):
+        with torch.inference_mode(False), torch.device(freq_device):
             self.inv_freq_extra = 1.0 / (
                 self.rotary_base
-                ** (torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim)
+                ** (
+                    torch.arange(0, self.dim, 2, dtype=torch.float32, device=freq_device) / self.dim
+                )
             )
             self.inv_freq_inter = 1.0 / (
                 self.scaling_factor
                 * self.rotary_base
-                ** (torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim)
+                ** (
+                    torch.arange(0, self.dim, 2, dtype=torch.float32, device=freq_device) / self.dim
+                )
             )
             super().__init__(
                 kv_channels=kv_channels,
@@ -115,7 +122,20 @@ class YarnRotaryEmbedding(RotaryEmbedding):
                         "correction_range_round_to_int": bool(correction_range_round_to_int),
                     },
                 ),
-                tracked_attrs=("inv_freq_extra", "inv_freq_inter"),
+                tracked_attrs=(
+                    "inv_freq_extra",
+                    "inv_freq_inter",
+                    "dim",
+                    "rotary_interleaved",
+                    "rotary_base",
+                    "scaling_factor",
+                    "original_max_position_embeddings",
+                    "beta_fast",
+                    "beta_slow",
+                    "mscale",
+                    "mscale_all_dim",
+                    "correction_range_round_to_int",
+                ),
             )
 
     def _cache_device_and_dtype(self) -> tuple[torch.device, torch.dtype]:
@@ -218,8 +238,7 @@ class YarnRotaryEmbedding(RotaryEmbedding):
         )
 
 
-setattr(YarnRotaryEmbedding.forward, "cache_clear", YarnRotaryEmbedding.clear_cache)
-setattr(YarnRotaryEmbedding.forward, "cache_parameters", YarnRotaryEmbedding.cache_parameters)
+setattr(YarnRotaryEmbedding.forward, "_is_default_rotary_forward", True)
 
 
 # Inverse dim formula to find dim based on number of rotations
