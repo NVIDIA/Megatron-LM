@@ -224,10 +224,11 @@ class TestApplyRotaryPosEmbTHD:
         reason="TE fused RoPE not available",
     )
     @pytest.mark.parametrize("cp_size", [1, 2])
-    def test_fused_rows_past_last_sequence_get_zero_grad(self, cp_size):
+    def test_fused_rows_past_last_sequence_are_zeroed(self, cp_size):
         """10 rows, sequence boundaries [0, 4, 8] per CP rank. TE's fused THD RoPE skips the last
-        two rows in backward and leaves their gradient uninitialized (NaN-filled here). Attention
-        gives those rows zero gradients, and with them unfused RoPE does too; so must fused RoPE."""
+        two rows and leaves their output and gradient uninitialized (NaN-filled here). Attention
+        gives those rows zero gradients, and with them unfused RoPE does too; so must fused RoPE.
+        Their output must be zero, since FP8 attention quantizes it with the real rows."""
         cp_group = FakeCPGroup(size=cp_size, rank=0)
         cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32, device="cuda") * cp_size
         t = torch.randn(10, 2, 8, device="cuda")
@@ -248,11 +249,12 @@ class TestApplyRotaryPosEmbTHD:
                     max_seqlen=4 * cp_size,
                 )
                 y.backward(grad)
-            # Fused RoPE leaves the last two output rows unwritten too; attention never reads them.
-            outputs.append((y[:8], x.grad))
+            outputs.append((y, x.grad))
 
         (ref_out, ref_grad), (out, x_grad) = outputs
-        torch.testing.assert_close(out, ref_out)
+        # Unfused RoPE rotates the last two rows like the rest; fused RoPE zeroes them.
+        torch.testing.assert_close(out[:8], ref_out[:8])
+        assert torch.equal(out[8:], torch.zeros_like(out[8:]))
         torch.testing.assert_close(x_grad, ref_grad)
         assert torch.equal(x_grad[8:], torch.zeros_like(x_grad[8:]))
 

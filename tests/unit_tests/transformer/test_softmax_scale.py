@@ -756,6 +756,37 @@ class TestYarnRopeFusionSoftmaxScale(_GpuTestFixtureBase):
         assert fused_rope.call_count == 0
         _assert_matches(got, ref)
 
+    @pytest.mark.parametrize("table", ["per_example", "trainable"])
+    def test_tables_te_rope_cannot_take_match_unfused(self, table):
+        """TE's fused RoPE takes only [s, 1, 1, d] tables and returns no gradient for them. A
+        per-example [s, b, 1, d] table, or one that needs a gradient, keeps the factor in the
+        unfused RoPE, so outputs and grads (fp32), the table's included, match the path without
+        RoPE fusion."""
+        unfused = _make_yarn_self_attention(False)
+        fused = _make_yarn_self_attention(True)
+        fused.load_state_dict(unfused.state_dict())
+        seq_len, batch, head_dim = 32, 2, unfused.config.kv_channels
+        x = torch.randn(seq_len, batch, unfused.config.hidden_size, device="cuda")
+        table_batch = batch if table == "per_example" else 1
+        values = torch.rand(seq_len, table_batch, 1, head_dim, device="cuda") * 8
+
+        def run(attn):
+            freqs = values.clone().requires_grad_(table == "trainable")
+            return _run(attn, x, rotary_pos_emb=freqs), freqs.grad
+
+        ref, ref_freqs_grad = run(unfused)
+        with patch.object(
+            rope_utils, "fused_apply_rotary_pos_emb", wraps=rope_utils.fused_apply_rotary_pos_emb
+        ) as fused_rope:
+            got, freqs_grad = run(fused)
+        assert fused_rope.call_count == 0
+        _assert_matches(got, ref)
+        if table == "trainable":
+            assert freqs_grad is not None
+            torch.testing.assert_close(
+                freqs_grad, ref_freqs_grad, rtol=0, atol=1e-3 * ref_freqs_grad.abs().max().item()
+            )
+
     @pytest.mark.skipif(not is_te_min_version("2.11.0"), reason="FP32 THD attention needs TE 2.11")
     @pytest.mark.parametrize(
         ("freq_rows", "max_seqlen", "fused_calls", "fused_thd_calls"),

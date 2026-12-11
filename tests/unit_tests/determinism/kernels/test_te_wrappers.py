@@ -1572,25 +1572,24 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
             )
 
         def fn(t):
-            out = rope_utils.apply_rotary_pos_emb(
+            return rope_utils.apply_rotary_pos_emb(
                 t, freqs, config, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
             )
-            # TE leaves the output rows past the last sequence undefined.
-            return out[:num_rows]
 
         outputs, gradients = assert_replays_bit_exact(
             fn,
             (t,),
             replays=3,
-            grad_outputs={"out": torch.randn_like(t[:num_rows])},
+            grad_outputs={"out": torch.randn_like(t)},
             contention=True,
             what=f"TE fused RoPE[{layout}, interleaved={rotary_interleaved}]",
         )
         expected_shape = (s, 1, h, d) if layout == "thd_per_token" else t.shape
         assert calls == [expected_shape] * 3
-        assert outputs["out"].shape == t[:num_rows].shape
+        assert outputs["out"].shape == t.shape
         assert gradients["in[0]"].shape == t.shape
         if layout == "thd_padded":
+            assert not outputs["out"][num_rows:].any()
             assert not gradients["in[0]"][num_rows:].any()
         if layout == "sbhd_strided_freqs":
             contiguous_out = rope_utils.apply_rotary_pos_emb(t.detach(), freqs.contiguous(), config)

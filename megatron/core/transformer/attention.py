@@ -1630,12 +1630,24 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 emb is not None and emb.shape[-1] != self.hidden_size_per_attention_head
                 for emb in rotary_pos_emb
             )
+            # TE's fused RoPE takes only [s, 1, 1, d] tables and returns no gradient for them.
+            yarn_table_unfusable = rotary_pos_emb is not None and any(
+                emb is not None
+                and (emb.dim() != 4 or emb.shape[1:3] != (1, 1) or emb.requires_grad)
+                for emb in rotary_pos_emb
+            )
             # Keep the factor in RoPE (as without RoPE fusion) and take the square back out of q
-            # when RoPE covers part of the head, keys may be cached after RoPE (inference), or
-            # packed THD lacks max_seqlen (unfused RoPE then reads one frequency row per token;
-            # TE's fused THD kernel restarts each sequence at row 0).
+            # when RoPE covers part of the head, TE's fused RoPE can't take the table, keys may be
+            # cached after RoPE (inference), or packed THD lacks max_seqlen (unfused RoPE then
+            # reads one frequency row per token; TE's fused THD kernel restarts each sequence at
+            # row 0).
             yarn_thd_without_max_seqlen = packed_thd and not thd_rope_max_seqlen_known
-            if yarn_partial_rope or inference_context is not None or yarn_thd_without_max_seqlen:
+            if (
+                yarn_partial_rope
+                or yarn_table_unfusable
+                or inference_context is not None
+                or yarn_thd_without_max_seqlen
+            ):
                 rope_mscale = self._yarn_concentration_factor
                 yarn_q_rescale = self._yarn_concentration_factor**-2
             else:

@@ -4444,6 +4444,13 @@ try:
 
             return apply_rotary_pos_emb(t, freqs, tensor_format="sbhd", fused=True)
 
+    def _rows_past_last_sequence(t, cu_seqlens, cp_size):
+        """Mask of t's rows at or past cu_seqlens[-1] // cp_size, broadcastable to t."""
+        # A device-side mask, so no host sync and CUDA graphs can capture it.
+        rows = torch.arange(t.shape[0], device=t.device)
+        past_last = rows >= cu_seqlens[-1] // cp_size
+        return past_last.view(-1, *([1] * (t.dim() - 1)))
+
     class _ZeroGradPastLastSequence(torch.autograd.Function):
         """Identity whose backward zeroes the rows at or past cu_seqlens[-1] // cp_size.
 
@@ -4461,10 +4468,7 @@ try:
         def backward(ctx, grad_output):
             """Zero the gradient of the rows past the last sequence."""
             (cu_seqlens,) = ctx.saved_tensors
-            # A device-side mask, so no host sync and CUDA graphs can capture it.
-            rows = torch.arange(grad_output.shape[0], device=grad_output.device)
-            past_last = rows >= cu_seqlens[-1] // ctx.cp_size
-            past_last = past_last.view(-1, *([1] * (grad_output.dim() - 1)))
+            past_last = _rows_past_last_sequence(grad_output, cu_seqlens, ctx.cp_size)
             return grad_output.masked_fill(past_last, 0), None, None
 
     def fused_apply_rotary_pos_emb_thd(
@@ -4489,7 +4493,7 @@ try:
             t = _ZeroGradPastLastSequence.apply(t, cu_seqlens, cp_size)
 
         if is_te_min_version("2.3.0", check_equality=True):
-            return apply_rotary_pos_emb(
+            out = apply_rotary_pos_emb(
                 t,
                 freqs,
                 tensor_format="thd",
@@ -4500,7 +4504,7 @@ try:
                 interleaved=interleaved,
             )
         elif is_te_min_version("1.12.0", check_equality=True):
-            return apply_rotary_pos_emb(
+            out = apply_rotary_pos_emb(
                 t,
                 freqs,
                 tensor_format="thd",
@@ -4511,9 +4515,12 @@ try:
             )
         else:
             assert cp_size == 1, "Only TE >= 1.12 supports RoPE fusion for THD format with CP."
-            return apply_rotary_pos_emb(
+            out = apply_rotary_pos_emb(
                 t, freqs, tensor_format="thd", fused=True, cu_seqlens=cu_seqlens
             )
+        # TE leaves the output rows past the last sequence unwritten as well. FP8 attention
+        # quantizes them along with the real rows, so zero them.
+        return out.masked_fill(_rows_past_last_sequence(out, cu_seqlens, cp_size), 0)
 
 except ImportError:
     pass
