@@ -30,7 +30,7 @@ from megatron.core.transformer.moe import moe_layer as moe_layer_module
 from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from megatron.training.argument_utils import pretrain_cfg_container_from_args
 from megatron.training.arguments import core_transformer_config_from_args, parse_args, validate_args
-from megatron.training.global_vars import destroy_global_vars, set_global_variables
+from megatron.training.global_vars import destroy_global_vars, get_run_config, set_global_variables
 from megatron.training.utils import get_device_arch_version
 from tests.unit_tests.test_utilities import Utils
 
@@ -146,7 +146,6 @@ class TestActivationRecomputeNumerics:
         sys.argv = ["test_activation_recompute_numerics.py"]
         args = parse_args()
         args.num_layers = 1
-        args.vocab_size = 1024
         args.hidden_size = 256
         args.ffn_hidden_size = 512
         args.num_attention_heads = 8
@@ -202,11 +201,15 @@ class TestActivationRecomputeNumerics:
             raise ValueError(f"Unknown precision test case: {precision}")
 
         validate_args(args)
-        set_global_variables(args, pretrain_cfg_container_from_args(args), build_tokenizer=False)
+        cfg = pretrain_cfg_container_from_args(args)
+        cfg.tokenizer.vocab_size = 1024
+        cfg.model.vocab_size = 1024
+        set_global_variables(args, cfg, build_tokenizer=False)
         return args
 
     @staticmethod
     def build_model(args):
+        cfg_container = get_run_config()
         config = core_transformer_config_from_args(args)
         model_parallel_cuda_manual_seed(_SEED)
         layer_spec = get_gpt_layer_with_transformer_engine_spec(
@@ -221,7 +224,7 @@ class TestActivationRecomputeNumerics:
             config=config,
             transformer_layer_spec=layer_spec,
             mtp_block_spec=mtp_block_spec,
-            vocab_size=args.vocab_size,
+            vocab_size=cfg_container.model.vocab_size,
             max_sequence_length=args.max_position_embeddings,
             parallel_output=True,
             share_embeddings_and_output_weights=not args.untie_embeddings_and_output_weights,
@@ -340,31 +343,55 @@ class TestActivationRecomputeNumerics:
             pytest.fail("At least one distributed rank failed this recompute parity case.")
         pytest.fail(f"Rank {rank} failed this recompute parity case:\n{local_error}")
 
-    def run_parity_case(self, precision: str, case: str, monkeypatch) -> None:
-        model_kind, recompute_args, expected_sites = _RECOMPUTE_CASES[case]
+    def run_on_all_ranks(self, phase, *args):
+        """Run one phase of a case, then fail on every rank if it failed on any rank.
+
+        Each phase ends with the same world-group all-reduce on every rank, so a failure on some
+        ranks only (for example NCCL running out of device memory while creating a group) fails
+        the case everywhere. Without this, the failed ranks would wait in the final all-reduce
+        while the others run the model's collectives on the new groups, and the job would hang.
+        """
         local_passed = True
         local_error = ""
+        result = None
         try:
-            baseline_args = self.create_test_args(precision, model_kind, recompute_args={})
-            Utils.initialize_model_parallel(tensor_model_parallel_size=_TP)
-            batch = self.get_batch()
-            calls, primitives = self.spy_on_checkpoint(monkeypatch)
+            result = phase(*args)
+        except Exception:
+            local_passed = False
+            local_error = traceback.format_exc()
+        self.assert_all_ranks_passed(local_passed, local_error)
+        return result
 
+    def run_parity_case(self, precision: str, case: str, monkeypatch) -> None:
+        model_kind, recompute_args, expected_sites = _RECOMPUTE_CASES[case]
+
+        def init_parallel(case_recompute_args):
+            # create_test_args tears down the previous groups (_cleanup), so create them again.
+            args = self.create_test_args(precision, model_kind, case_recompute_args)
+            Utils.initialize_model_parallel(tensor_model_parallel_size=_TP)
+            return args
+
+        baseline_args = self.run_on_all_ranks(init_parallel, {})
+        batch = self.get_batch()
+        calls, primitives = self.spy_on_checkpoint(monkeypatch)
+
+        def run_baseline():
             baseline_model = self.build_model(baseline_args)
             baseline_loss, baseline_grads = self.forward_backward(baseline_model, batch)
             assert (
                 not calls and not primitives
             ), f"baseline unexpectedly checkpointed: {calls} {primitives}"
-            baseline_state = baseline_model.state_dict()
-            del baseline_model
+            return baseline_loss, baseline_grads, baseline_model.state_dict()
 
-            # Same process groups; only the recompute configuration changes.
-            recompute_args_ns = self.create_test_args(precision, model_kind, recompute_args)
-            Utils.initialize_model_parallel(tensor_model_parallel_size=_TP)
+        baseline_loss, baseline_grads, baseline_state = self.run_on_all_ranks(run_baseline)
+
+        # Same parallel layout; only the recompute configuration changes.
+        recompute_args_ns = self.run_on_all_ranks(init_parallel, recompute_args)
+
+        def run_recompute_and_compare():
             recompute_model = self.build_model(recompute_args_ns)
             recompute_model.load_state_dict(baseline_state)
             recompute_loss, recompute_grads = self.forward_backward(recompute_model, batch)
-
             fired_sites = {call["site"] for call in calls}
             assert (
                 fired_sites == expected_sites
@@ -395,11 +422,8 @@ class TestActivationRecomputeNumerics:
                     rtol=0,
                     msg=lambda default, name=name: f"gradient mismatch for {name}: {default}",
                 )
-        except Exception:
-            local_passed = False
-            local_error = traceback.format_exc()
 
-        self.assert_all_ranks_passed(local_passed, local_error)
+        self.run_on_all_ranks(run_recompute_and_compare)
 
     @pytest.mark.parametrize("case", list(_RECOMPUTE_CASES))
     @pytest.mark.parametrize("precision", ["bf16", "mxfp8", "nvfp4"])
