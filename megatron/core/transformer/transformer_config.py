@@ -2662,30 +2662,6 @@ class TransformerConfig(ModelParallelConfig):
                     f"got '{self.inference_grouped_gemm_backend}'."
                 )
 
-            # The torch and vLLM backends implement squared ReLU (optionally tanh-clamped),
-            # gated squared ReLU and SwiGLU experts; InferenceGroupedMLP has no kernel for
-            # any other activation, nor for the tanh-clamped gated form (SiTU-GLU).
-            if self.inference_grouped_gemm_backend in (
-                InferenceGroupedGemmBackend.TORCH,
-                InferenceGroupedGemmBackend.VLLM,
-            ):
-                if self.activation_func not in (
-                    (squared_relu, F.silu) if self.gated_linear_unit else (squared_relu,)
-                ):
-                    raise ValueError(
-                        "--inference-grouped-gemm-backend "
-                        f"'{self.inference_grouped_gemm_backend.value}' supports only "
-                        "squared-ReLU experts (activation_func=squared_relu, with or without "
-                        "gated_linear_unit) and SwiGLU experts (activation_func=F.silu with "
-                        f"gated_linear_unit=True), got activation_func={self.activation_func} "
-                        f"with gated_linear_unit={self.gated_linear_unit}."
-                    )
-                if self.gated_linear_unit and self.activation_func_tanh_clamp_scale is not None:
-                    raise ValueError(
-                        "activation_func_tanh_clamp_scale with gated_linear_unit (SiTU-GLU) has "
-                        "no inference kernel in the torch and vllm grouped-GEMM backends."
-                    )
-
             if (
                 self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
                 and (mxfp8_enabled or self.activation_func_tanh_clamp_scale is not None)
@@ -2788,6 +2764,20 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(
                         "batch_invariant_mode with inference-optimized MoE and expert "
                         "parallelism requires inference_moe_token_dispatcher_type='nvls'."
+                    )
+                # Training has no fused SwiGLU with a linear offset: only its unfused GLU
+                # applies one, rounding each step to BF16, while the batch-invariant SwiGLU
+                # kernels round once, as the fused training SwiGLU does.
+                if (
+                    self.gated_linear_unit
+                    and self.activation_func == F.silu
+                    and self.glu_linear_offset != 0.0
+                ):
+                    raise ValueError(
+                        "batch_invariant_mode with inference-optimized SwiGLU experts does not "
+                        "support glu_linear_offset: training applies the offset only in its "
+                        "unfused GLU, whose per-step BF16 roundings the batch-invariant SwiGLU "
+                        "kernels do not reproduce, so inference would not match training."
                     )
 
         if self.moe_training_matches_inference:
@@ -4256,9 +4246,14 @@ class TransformerConfig(ModelParallelConfig):
                     "Transformer Engine GLU activations have no linear offset. Set "
                     "use_te_activation_func=False."
                 )
+            # The inference-optimized spec builds grouped experts (InferenceGroupedMLP, which
+            # trains as TEGroupedMLP) whatever moe_grouped_gemm says.
+            grouped_experts = self.moe_grouped_gemm or (
+                self.transformer_impl == "inference_optimized" and self.num_moe_experts is not None
+            )
             if (
                 self.use_transformer_engine_op_fuser
-                and self.moe_grouped_gemm
+                and grouped_experts
                 and self.activation_func == F.silu
             ):
                 raise ValueError(
