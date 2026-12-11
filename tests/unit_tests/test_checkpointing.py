@@ -38,6 +38,7 @@ from megatron.training.checkpointing import (
     get_checkpoint_version,
     load_args_from_checkpoint,
     load_checkpoint,
+    maybe_load_dataloader_state,
     maybe_save_dataloader_state,
     read_metadata,
     save_checkpoint,
@@ -636,7 +637,11 @@ def test_check_checkpoint_args_rejects_wide_residual_mismatch(run_config):
 
 
 @pytest.mark.parametrize("model_cls", [GPTModelConfig, BertModelConfig, MimoBuildConfig])
-def test_checkpoint_model_checks_use_config_not_stale_args(run_config, model_cls):
+@pytest.mark.parametrize("flat_model", [False, True], ids=["native", "bridge"])
+@pytest.mark.parametrize("has_checkpoint_args", [False, True])
+def test_checkpoint_model_checks_use_config_not_stale_args(
+    run_config, model_cls, flat_model, has_checkpoint_args
+):
     kwargs = {"position_embedding_type": "rope"} if model_cls is GPTModelConfig else {}
     run_config.model = model_cls(
         transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
@@ -651,40 +656,81 @@ def test_checkpoint_model_checks_use_config_not_stale_args(run_config, model_cls
         add_position_embedding=True,
     )
     saved = run_config.to_dict()
-    stale = SimpleNamespace(num_layers=99, hidden_size=99, num_attention_heads=99)
+    if flat_model:
+        saved['model'].update(saved['model'].pop('transformer'))
+    saved_transformer = saved['model'] if flat_model else saved['model']['transformer']
+    stale = (
+        SimpleNamespace(num_layers=99, hidden_size=99, num_attention_heads=99)
+        if has_checkpoint_args
+        else None
+    )
     with (
         mock.patch('megatron.training.checkpointing.get_args', return_value=args),
         mock.patch('megatron.training.checkpointing.get_checkpoint_version', return_value=3.0),
     ):
         check_checkpoint_args(stale, checkpoint_config=saved)
-        saved['model']['transformer']['hidden_size'] = 64
+        saved_transformer['hidden_size'] = 64
         with pytest.raises(AssertionError, match='hidden_size value from checkpoint'):
             check_checkpoint_args(stale, checkpoint_config=saved)
+        saved_transformer['hidden_size'] = 32
+        del saved_transformer['num_layers']
+        if has_checkpoint_args:
+            with pytest.raises(AssertionError, match='num_layers value from checkpoint'):
+                check_checkpoint_args(stale, checkpoint_config=saved)
+        elif flat_model:
+            # Old args-less conversion checkpoints may only describe part of the model.
+            check_checkpoint_args(None, checkpoint_config=saved)
+        else:
+            with pytest.raises(ValueError, match='model.transformer.num_layers'):
+                check_checkpoint_args(None, checkpoint_config=saved)
 
 
 @pytest.mark.parametrize("saved_config", [False, True])
-def test_checkpoint_allows_rope_to_yarn(run_config, saved_config):
+@pytest.mark.parametrize("position_embedding_type", ["learned_absolute", "rope", "yarn"])
+def test_checkpoint_position_capacity(run_config, saved_config, position_embedding_type):
     args = SimpleNamespace(
         num_layers=2,
         hidden_size=32,
         num_attention_heads=4,
         add_position_embedding=True,
-        vocab_file=None,
+        vocab_file="vocab",
         use_dist_ckpt=True,
         phase_transition_iterations=None,
     )
-    checkpoint_args = SimpleNamespace(**vars(args), position_embedding_type="rope")
-    run_config.model.position_embedding_type = "rope"
+    checkpoint_args = SimpleNamespace(
+        **vars(args),
+        max_position_embeddings=run_config.model.seq_length,
+        make_vocab_size_divisible_by=run_config.model.make_vocab_size_divisible_by,
+        tokenizer_type=run_config.tokenizer.tokenizer_type,
+    )
+    run_config.tokenizer.vocab_file = "vocab"
+    run_config.model.position_embedding_type = (
+        "rope" if position_embedding_type == "yarn" else position_embedding_type
+    )
     saved = run_config.to_dict() if saved_config else None
-    run_config.model.position_embedding_type = "yarn"
+    run_config.model.position_embedding_type = position_embedding_type
     with (
         mock.patch('megatron.training.checkpointing.get_args', return_value=args),
         mock.patch('megatron.training.checkpointing.get_checkpoint_version', return_value=3.0),
     ):
         check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
+        # Changing this metadata does not change RoPE/YaRN weight shapes.
+        run_config.model.seq_length *= 2
+        if position_embedding_type == "learned_absolute":
+            with pytest.raises(AssertionError, match="max_position_embeddings"):
+                check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
+            check_checkpoint_args(
+                checkpoint_args, skip_args={"max_position_embeddings"}, checkpoint_config=saved
+            )
+        else:
+            check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
+        run_config.model.seq_length = checkpoint_args.max_position_embeddings
         checkpoint_args.add_position_embedding = False
         with pytest.raises(AssertionError, match="add_position_embedding"):
             check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
+        # The deprecated False spelling remains valid for an identical CLI run.
+        args.add_position_embedding = False
+        check_checkpoint_args(checkpoint_args, checkpoint_config=saved)
 
 
 @pytest.mark.parametrize("saved_config", [False, True])
@@ -812,6 +858,8 @@ def test_check_checkpoint_args_uses_config_owner(
         **{name: other},
     )
     owner = getattr(run_config, section)
+    if section == "train":
+        run_config.train.phase_transition_iterations = [100]
     if section == "tokenizer":
         run_config.tokenizer.vocab_file = "vocab.json"
         args.max_position_embeddings = run_config.model.seq_length
@@ -832,7 +880,7 @@ def test_check_checkpoint_args_uses_config_owner(
     else:
         saved_owner = vars(checkpoint_args)
         saved_owner[name] = current
-    monkeypatch.setattr("megatron.training.checkpointing.get_args", lambda: args)
+    monkeypatch.setattr("megatron.training.global_vars._GLOBAL_ARGS", args)
     monkeypatch.setattr("megatron.training.checkpointing.get_checkpoint_version", lambda: 3.0)
 
     check_checkpoint_args(checkpoint_args, checkpoint_config=checkpoint_config)
@@ -897,6 +945,7 @@ def create_args(run_config):
         position_embedding_type='rope',
     )
 
+    set_args(args)
     yield args
 
 
@@ -1200,6 +1249,131 @@ def test_load_checkpoint(
             assert new_opt_param_scheduler.state_dict() == {"opt_param_scheduler": "dummy2"}
 
 
+@pytest.mark.parametrize("ckpt_format", ["torch", "torch_dcp"])
+def test_disabled_rng_is_not_collected_on_save_or_load(
+    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config, ckpt_format
+):
+    """With RNG saving and loading off, neither side collects RNG state (which needs CUDA), and a
+    checkpoint saved without it still loads, including through the torch_dcp template."""
+    if ckpt_format == "torch_dcp" and not is_torch_min_version("2.4.0"):
+        pytest.skip("torch_dcp requires torch >= 2.4.0")
+    args = create_ckpt_load_args
+    args.ckpt_format = ckpt_format
+    args.use_distributed_optimizer = ckpt_format != "torch_dcp"
+    args.use_dist_ckpt = ckpt_format != "torch"
+    args.fp16 = False
+    args.bf16 = False
+    args.no_save_rng = True
+    args.no_load_rng = True
+    args.save_tokenizer_assets = False
+    config = TransformerConfig(num_layers=1, kv_channels=1)
+
+    with TempNamedDir(tmp_path_dist_ckpt / "test_disabled_rng", sync=True) as ckpt_dir:
+        args.save = str(ckpt_dir)
+        args.load = str(ckpt_dir)
+        set_args(args)
+        sync_checkpoint_config(args)
+        optimizer = MockState({"optimizer": "optimizer_state"})
+        opt_param_scheduler = MockState({"opt_param_scheduler": "scheduler_state"})
+
+        with mock.patch("megatron.training.checkpointing.get_rng_state") as rng_state:
+            save_checkpoint(3, [MockModel(config)], optimizer, opt_param_scheduler, 0)
+            iteration, _ = load_checkpoint(
+                [MockModel(config)],
+                MockState({"optimizer": "dummy1"}),
+                MockState({"opt_param_scheduler": "dummy2"}),
+                strict=True,
+            )
+        rng_state.assert_not_called()
+        assert iteration == 3
+
+
+def test_adapter_only_save_and_resume(
+    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config
+):
+    """With an adapter filter, a save keeps only the adapter weights and a resume restores only
+    those, leaving the rest of the model untouched."""
+    args = create_ckpt_load_args
+    args.padded_vocab_size = None
+    run_config.tokenizer.padded_vocab_size = 128
+    args.ckpt_format = "torch"
+    args.use_distributed_optimizer = True
+    args.use_dist_ckpt = False
+    args.fp16 = False
+    args.bf16 = False
+
+    def is_adapter(key):
+        return key == "l.bias"
+
+    with TempNamedDir(
+        tmp_path_dist_ckpt / "test_adapter_only_save_and_resume", sync=True
+    ) as ckpt_dir:
+        args.load = str(ckpt_dir)
+        args.save = str(ckpt_dir)
+        args.save_tokenizer_assets = False
+        set_args(args)
+
+        config = TransformerConfig(num_layers=1, kv_channels=1)
+        model = MockModel(config)  # weight = ones, bias = zeros
+        with torch.no_grad():
+            model.l.bias.fill_(5)
+        optimizer = MockState({"optimizer": "optimizer_state"})
+        opt_param_scheduler = MockState({"opt_param_scheduler": "scheduler_state"})
+
+        sync_checkpoint_config(args)
+        save_checkpoint(
+            123, [model], optimizer, opt_param_scheduler, 456, adapter_key_filter=is_adapter
+        )
+
+        sync_checkpoint_config(args)
+        saved, _, _, _ = _load_base_checkpoint(args.save, args, rank0=True)
+        assert set(saved["model"]) == {"l.bias"}
+
+        # Resume into a model whose adapter and base weights both differ from the saved ones.
+        new_model = MockModel(config)
+        with torch.no_grad():
+            new_model.l.weight.zero_()
+            new_model.l.bias.zero_()
+        sync_checkpoint_config(args)
+        loaded_iter, loaded_flops = load_checkpoint(
+            [new_model],
+            MockState({"optimizer": "dummy1"}),
+            MockState({"opt_param_scheduler": "dummy2"}),
+            strict=True,
+            adapter_key_filter=is_adapter,
+        )
+
+        assert (loaded_iter, loaded_flops) == (123, 456)
+        assert torch.equal(new_model.l.bias, model.l.bias)  # the adapter weight is restored
+        assert torch.equal(new_model.l.weight, torch.zeros_like(new_model.l.weight))  # base is not
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_checkpoint_model_load_errors_propagate(
+    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, strict
+):
+    """Non-strict keys do not make checkpoint loading errors recoverable."""
+    args = create_ckpt_load_args
+    args.ckpt_format = "torch"
+    args.use_distributed_optimizer = False
+    args.use_dist_ckpt = False
+    args.fp16 = False
+    args.bf16 = False
+    with TempNamedDir(tmp_path_dist_ckpt / "load_error", sync=True) as ckpt_dir:
+        args.load = ckpt_dir
+        args.save = ckpt_dir
+        args.save_tokenizer_assets = False
+        set_args(args)
+        model = MockModel(TransformerConfig(num_layers=1, kv_channels=1))
+        sync_checkpoint_config(args)
+        save_checkpoint(0, [model], None, None, 0)
+        error = RuntimeError("checkpoint extra state could not be loaded")
+        with mock.patch.object(model, "load_state_dict", side_effect=error):
+            with pytest.raises(RuntimeError) as caught:
+                load_checkpoint([model], None, None, strict=strict, restore_training_state=False)
+        assert caught.value is error
+
+
 def test_load_checkpoint_stream_ckpt_dequant_refuses_optimizer(create_ckpt_load_args):
     """The streaming dequantize load is weights-only (inference): the loaded state dict holds
     the re-quantized params, so `load_checkpoint` must refuse any optimizer up front, before
@@ -1307,8 +1481,14 @@ def test_load_checkpoint_override_opt_param_scheduler(
 
 
 @pytest.mark.parametrize("load_rerun_mode", [RerunMode.DISABLED, RerunMode.VALIDATE_RESULTS])
+@pytest.mark.parametrize("native_config", [False, True])
 def test_strict_load_idle_rerun_checkpoint(
-    init_model_parallel, tmp_path_dist_ckpt, create_ckpt_load_args, load_rerun_mode
+    init_model_parallel,
+    tmp_path_dist_ckpt,
+    create_ckpt_load_args,
+    load_rerun_mode,
+    native_config,
+    monkeypatch,
 ):
     """Load an idle rerun shard without treating it as a pending rerun."""
     args = create_ckpt_load_args
@@ -1319,8 +1499,8 @@ def test_strict_load_idle_rerun_checkpoint(
     args.use_dist_ckpt = True
     args.use_distributed_optimizer = False
     args.dist_ckpt_strictness = "raise_all"
-    args.no_save_rng = True
-    args.no_load_rng = True
+    args.no_save_rng = False
+    args.no_load_rng = False
     args.no_save_optim = True
     args.no_load_optim = True
     args.fp16 = False
@@ -1335,6 +1515,12 @@ def test_strict_load_idle_rerun_checkpoint(
         args.save = ckpt_dir
         args.load = ckpt_dir
         set_args(args)
+        sync_checkpoint_config(args)
+        if native_config:
+            monkeypatch.setattr('megatron.training.global_vars._GLOBAL_ARGS', None)
+            assert get_args() is None
+        expected_cpu_rng = torch.get_rng_state().clone()
+        expected_cuda_rng = torch.cuda.get_rng_state().clone()
         with mock.patch(
             "megatron.training.checkpointing.get_rerun_state_machine", return_value=saved_machine
         ):
@@ -1342,6 +1528,8 @@ def test_strict_load_idle_rerun_checkpoint(
             save_checkpoint(123, [model], None, None, 456)
 
         loaded_model = MockModel(config)
+        torch.rand(17)
+        torch.rand(17, device='cuda')
         with torch.no_grad():
             loaded_model.l.weight.zero_()
         loaded_machine = RerunStateMachine(mode=load_rerun_mode)
@@ -1355,6 +1543,8 @@ def test_strict_load_idle_rerun_checkpoint(
 
         assert iteration == 123
         assert flops == 456
+        torch.testing.assert_close(torch.get_rng_state(), expected_cpu_rng, rtol=0, atol=0)
+        torch.testing.assert_close(torch.cuda.get_rng_state(), expected_cuda_rng, rtol=0, atol=0)
         torch.testing.assert_close(loaded_model.l.weight, model.l.weight, rtol=0, atol=0)
         assert loaded_machine.state == RerunState.NOT_RUNNING_YET
         assert loaded_machine.mode == load_rerun_mode
@@ -1545,6 +1735,8 @@ def test_checkpoint_load_without_microbatch_calculator(
                     args, model_cfg=run_config.model, build_model_config=False
                 ),
             )
+            # Runtime topology, not CLI metadata, supplies inference/conversion DP size.
+            del args.data_parallel_size
         if is_inference:
             with mock.patch(
                 "megatron.training.checkpointing.get_rerun_state_machine",
@@ -1668,20 +1860,29 @@ class TestBuildShardedStateDictMetadata:
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
         assert metadata['distrib_optim_sharding_type'] == 'fsdp_dtensor'
 
-    def test_layer_wise_only_still_sets_sharding_type(self, run_config):
-        # Arg parser flips ``use_distributed_optimizer`` off when Muon is in
-        # use, but the LayerWise + DistOpt split path still has a DistOpt
-        # sub-optimizer for non-Muon params, so the metadata is required.
-        _describe_metadata_run(run_config, use_layer_wise_distributed_optimizer=True)
+    @pytest.mark.parametrize("use_distributed_optimizer", [False, True])
+    def test_layer_wise_sets_sharding_type(self, run_config, use_distributed_optimizer):
+        # Both explicit LayerWise selection and distributed Muon own a DistOpt sibling.
+        _describe_metadata_run(
+            run_config,
+            use_distributed_optimizer=use_distributed_optimizer,
+            use_layer_wise_distributed_optimizer=True,
+        )
+        run_config.optimizer.optimizer = "muon"
+        run_config.optimizer.finalize_optimizer_config()
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
         assert metadata['distrib_optim_sharding_type'] == 'dp_reshardable'
 
-    def test_layer_wise_with_fully_reshardable(self, run_config):
+    @pytest.mark.parametrize("use_distributed_optimizer", [False, True])
+    def test_layer_wise_with_fully_reshardable(self, run_config, use_distributed_optimizer):
         _describe_metadata_run(
             run_config,
+            use_distributed_optimizer=use_distributed_optimizer,
             use_layer_wise_distributed_optimizer=True,
             dist_ckpt_optim_fully_reshardable=True,
         )
+        run_config.optimizer.optimizer = "muon"
+        run_config.optimizer.finalize_optimizer_config()
         metadata = _build_sharded_state_dict_metadata(dp_cp_group=self.DUMMY_GROUP)
         assert metadata['distrib_optim_sharding_type'] == 'fully_reshardable'
 
@@ -1834,7 +2035,7 @@ def test_the_glu_optimizer_guard_follows_the_saved_checkpoint_section(
     class StopAtTheGuard(Exception):
         pass
 
-    def guard(state_dict, run_args, *, loading_optimizer):
+    def guard(state_dict, run_args, *, loading_optimizer, checkpoint_config=None):
         decisions.append(loading_optimizer)
         raise StopAtTheGuard  # Before any tensor storage is read.
 
@@ -2013,13 +2214,57 @@ def _stub_loader_to_the_policy(monkeypatch, args, existing, loads):
             loads.append((load_dir, finetune))
         return None, "", False, None
 
-    monkeypatch.setattr(checkpointing, "get_args", lambda: args)
+    monkeypatch.setattr("megatron.training.global_vars._GLOBAL_ARGS", args)
     monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: path in existing)
     monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
     monkeypatch.setattr(
         checkpointing, "_otel_managed_span", lambda *a, **k: contextlib.nullcontext()
     )
     monkeypatch.setattr(checkpointing, "_load_base_checkpoint", base_load)
+
+
+@pytest.mark.parametrize("non_persistent_type", ["global", "local"])
+@pytest.mark.parametrize("selection", ["inherited", "cleared", "explicit"])
+def test_per_load_selectors_reach_both_checkpoint_reads(
+    monkeypatch, run_config, non_persistent_type, selection
+):
+    """Teacher selectors override both reads without changing the student's run section."""
+    checkpoint = run_config.checkpoint
+    checkpoint.load = "/student"
+    checkpoint.ckpt_format = "torch_dist"
+    checkpoint.ckpt_step = 50
+    checkpoint.pretrained_checkpoint = "/student-fallback"
+    checkpoint.non_persistent_ckpt_type = non_persistent_type
+    original = vars(checkpoint).copy()
+    overrides = {
+        "inherited": {},
+        "cleared": dict(ckpt_step=None, pretrained_checkpoint=None, non_persistent_ckpt_type=None),
+        "explicit": dict(
+            ckpt_step=7, pretrained_checkpoint="/teacher-fallback", non_persistent_ckpt_type=None
+        ),
+    }[selection]
+    args = _loader_args()
+    reads = []
+    _stub_loader_to_the_policy(monkeypatch, args, ("/teacher",), [])
+
+    def base_load(directory, run_args, *, rank0, checkpoint, finetune, **kwargs):
+        reads.append((directory, rank0, checkpoint))
+        assert finetune is True
+        for name in ("ckpt_step", "pretrained_checkpoint", "non_persistent_ckpt_type"):
+            assert getattr(checkpoint, name) == overrides.get(name, original[name])
+        return None, "", False, None
+
+    monkeypatch.setattr(checkpointing, "_load_base_checkpoint", base_load)
+    assert load_checkpoint(
+        [object()], None, None, load_dir="/teacher", finetune=True, **overrides
+    ) == (0, 0)
+    assert [(directory, rank0) for directory, rank0, _ in reads] == [
+        ("/teacher", True),
+        ("/teacher", False),
+    ]
+    assert reads[0][2] is reads[1][2]
+    assert vars(checkpoint) == original
+    assert vars(args) == vars(_loader_args())
 
 
 def test_only_the_primary_load_records_the_finetune_classification(
@@ -2061,7 +2306,8 @@ def test_the_frozen_layer_load_is_weights_only_at_any_data_position(
     """--freeze-all-layers loads the model weights-only and resumes the data position from the
     run's own progress tracker: the classification is recorded on the train state, the position
     stays the load's own business, and the namespace receives neither."""
-    args = _loader_args(freeze_all_layers=True)
+    args = _loader_args()
+    run_config.train.freeze_all_layers = True
     train_state = TrainState()
     monkeypatch.setattr(checkpointing, "get_train_state", lambda: train_state)
     run_config.checkpoint.load = "/frozen"
@@ -2167,3 +2413,117 @@ def test_the_fsdp_dtensor_reader_follows_the_train_state_tracker(
     with pytest.raises(StopAtTheReader):
         load_checkpoint([object()], None, None, restore_training_state=True)
     assert readers == [wanted]
+
+
+_LOAD_GROUPS = {"tp": SimpleNamespace(rank=0, size=1), "pp": SimpleNamespace(rank=0, size=1)}
+
+
+def _dp_group(rank):
+    return SimpleNamespace(rank=rank, size=4)
+
+
+def _save_loader_state(path, iteration, dp_rank, iterable):
+    with (
+        mock.patch(
+            "megatron.training.checkpointing.get_pg_rank", side_effect=lambda group: group.rank
+        ),
+        mock.patch(
+            "megatron.training.checkpointing.get_pg_size", side_effect=lambda group: group.size
+        ),
+        mock.patch(
+            "megatron.training.checkpointing.mpu.get_context_parallel_group", return_value=None
+        ),
+        mock.patch("megatron.training.checkpointing.torch.distributed.barrier"),
+    ):
+        maybe_save_dataloader_state(
+            SimpleNamespace(iterable=iterable),
+            iteration,
+            str(path),
+            tp_group=_LOAD_GROUPS["tp"],
+            pp_group=_LOAD_GROUPS["pp"],
+            dp_group=_dp_group(dp_rank),
+        )
+
+
+def _load_loader_state(path, iteration, dp_rank, iterable, **kwargs):
+    with (
+        mock.patch(
+            "megatron.training.checkpointing.get_pg_rank", side_effect=lambda group: group.rank
+        ),
+        mock.patch(
+            "megatron.training.checkpointing.get_pg_size", side_effect=lambda group: group.size
+        ),
+    ):
+        maybe_load_dataloader_state(
+            SimpleNamespace(iterable=iterable),
+            iteration,
+            None if path is None else str(path),
+            pp_group=_LOAD_GROUPS["pp"],
+            dp_group=_dp_group(dp_rank),
+            **kwargs,
+        )
+
+
+class _StatefulLoader:
+    def __init__(self, state=None, rank_independent=False):
+        self.state = state
+        self.restored = None
+        if rank_independent:
+            self.is_save_state_rank_independent = True
+
+    def save_state(self):
+        return self.state
+
+    def restore_state(self, state):
+        self.restored = state
+
+
+def test_maybe_load_dataloader_state_round_trips_per_rank_state(tmp_path):
+    for dp_rank in range(4):
+        _save_loader_state(tmp_path, 7, dp_rank, _StatefulLoader({"cursor": 10 + dp_rank}))
+
+    for dp_rank in range(4):
+        loader = _StatefulLoader()
+        _load_loader_state(tmp_path, 7, dp_rank, loader)
+        assert loader.restored == {"cursor": 10 + dp_rank}
+
+
+def test_maybe_load_dataloader_state_rank_independent_reads_single_file(tmp_path):
+    _save_loader_state(tmp_path, 3, 0, _StatefulLoader({"cursor": 99}, rank_independent=True))
+    assert [p.name for p in tmp_path.rglob("*.pt")] == ["train_dataloader_dprank000.pt"]
+
+    for dp_rank in range(4):
+        loader = _StatefulLoader(rank_independent=True)
+        _load_loader_state(tmp_path, 3, dp_rank, loader)
+        assert loader.restored == {"cursor": 99}
+
+
+def test_maybe_load_dataloader_state_missing_state(tmp_path):
+    loader = _StatefulLoader()
+    _load_loader_state(tmp_path, 5, 0, loader)
+    assert loader.restored is None
+
+    with pytest.raises(FileNotFoundError):
+        _load_loader_state(tmp_path, 5, 0, loader, strict=True)
+
+
+def test_maybe_load_dataloader_state_unreadable_state(tmp_path):
+    _save_loader_state(tmp_path, 5, 0, _StatefulLoader({"cursor": 1}))
+    loader = _StatefulLoader()
+    loader.restore_state = mock.Mock(side_effect=ValueError("bad state"))
+
+    _load_loader_state(tmp_path, 5, 0, loader)  # tolerated by default
+    with pytest.raises(RuntimeError, match="Failed to restore"):
+        _load_loader_state(tmp_path, 5, 0, loader, strict=True)
+
+
+def test_maybe_load_dataloader_state_disabled_cases(tmp_path):
+    loader = _StatefulLoader()
+    _load_loader_state(None, 5, 0, loader)  # no path
+    _load_loader_state("", 5, 0, loader)
+    maybe_load_dataloader_state(None, 5, str(tmp_path))  # no iterator
+    _load_loader_state(tmp_path, 5, 0, SimpleNamespace())  # loader cannot restore
+    assert loader.restored is None
+
+    with pytest.raises(RuntimeError, match="restore_state"):
+        _load_loader_state(tmp_path, 5, 0, SimpleNamespace(), strict=True)
