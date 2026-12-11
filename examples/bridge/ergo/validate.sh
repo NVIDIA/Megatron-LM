@@ -16,7 +16,15 @@ config=${ERGO_CONFIG_JSON:-$scratch/inputs/ergo-config.json}
 case "$stage" in
     tiny) cp=${3:-2}; ep=${4:-2}; [[ $nodes == 1 ]] ;;
     sizing) cp=${3:-8}; ep=${4:-8}; [[ $nodes -ge 2 ]] ;;
-    full) cp=${3:-32}; ep=${4:-32}; [[ $nodes -ge 2 ]] ;;
+    full)
+        cp=${3:-$world}
+        ep=${4:?provide the expert parallel size for the full run}
+        [[ $nodes -ge 2 ]]
+        if (( cp != world )); then
+            echo "The full run uses DP=1 and requires CP=$world on $nodes nodes (got CP=$cp)" >&2
+            exit 2
+        fi
+        ;;
     *) echo "Unknown stage: $stage" >&2; exit 2 ;;
 esac
 release=${5:-}
