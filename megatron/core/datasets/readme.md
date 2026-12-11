@@ -16,14 +16,15 @@ with no sequences is rejected on all ranks.
 Dynamic CP does not currently support `--deterministic-mode`, CUDA graphs, or
 router z-loss. Configuration validation rejects these combinations before training.
 Static sequence packing without dynamic CP retains its existing deterministic-mode
-support. Dynamic CP for Hybrid models follows in PR #7048.
+support. GPT and Hybrid models support dynamic CP. The batch fetch records each
+microbatch's selected CP group, size, and (under TP sequence parallelism) TP×CP
+group on `PackedSeqParams`; backend attention calls filter out these MCore-only fields.
 
-Batch helpers use `dynamic_cp` and `dynamic_cp_group_func`. The old `is_hybrid_cp`
-and `hybrid_cp_group_func` keyword arguments remain accepted with a deprecation
-warning for downstream callers. Positional arguments and the legacy
-`hybrid_cp_group` batch metadata are unchanged during this compatibility window.
-The deprecated keywords also remain visible to signature-based feature detection
-used by downstream consumers such as MBridge.
+Use `--dynamic-context-parallel` (or `dynamic_context_parallel=True` in Python
+configs) to enable dynamic CP. Batch helpers use `dynamic_cp` and
+`dynamic_cp_group_func`; scheduled batches carry their selected process group in
+`dynamic_cp_group`. Downstream callers should use these names for keyword
+arguments, configuration, batch metadata, and signature-based feature detection.
 
 The `gpt_packed_train_eval` functional test runs the real GPT entrypoint on eight
 GPUs with TP2/PP2, synthetic variable-length data, and static or dynamic packing.
@@ -232,7 +233,7 @@ To save time during initialization, each index is built/cached sequentially on o
 
 For GPT-style training, the dataset caches described above can be prepared ahead of time with `tools/prepare_cache.py` instead of waiting for rank 0 to build them during training startup.
 
-The script reuses the normal dataset construction path used by `pretrain_gpt.py` and `pretrain_mamba.py`, including `GPTDataset`, `BlendedDataset`, and `BlendedMegatronDatasetBuilder`. It accepts the usual dataset arguments, supports blends and per-split dataset definitions, and requires `--data-cache-path` so the generated cache can later be reused by training.
+The script reuses the normal dataset construction path used by `pretrain_gpt.py` and `pretrain_hybrid.py`, including `GPTDataset`, `BlendedDataset`, and `BlendedMegatronDatasetBuilder`. It accepts the usual dataset arguments, supports blends and per-split dataset definitions, and requires `--data-cache-path` so the generated cache can later be reused by training.
 
 This is especially useful for large blends or many file prefixes, where building the document, sample, and shuffle indices can take several minutes and leave all GPUs idle while rank 0 performs CPU-only work.
 
