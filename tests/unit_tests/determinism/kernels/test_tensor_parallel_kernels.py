@@ -35,6 +35,7 @@ from megatron.core.tensor_parallel.layers import (
     VocabParallelEmbedding,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import set_batch_invariant_mode
 from megatron.core.transformer.dot_product_attention import DotProductAttention
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -146,6 +147,7 @@ class TestTensorParallelLayers:
     @pytest.mark.parametrize(
         "deterministic_branch", [True, False], ids=["weight_index", "F.embedding"]
     )
+    @pytest.mark.single_rank
     def test_vocab_parallel_embedding_backward_replays(self, deterministic_branch):
         """64 distinct ids over 32k positions: ~500 duplicate rows accumulate per embedding row."""
         seeded()
@@ -162,6 +164,7 @@ class TestTensorParallelLayers:
                 what=f"VocabParallelEmbedding[det={deterministic_branch}]",
             )
 
+    @pytest.mark.single_rank
     def test_vocab_parallel_embedding_wgrad_fusion_replays(self):
         """gradient_accumulation_fusion: 64 distinct ids over 4096 positions accumulate into
         main_grad through the sorted partial sums of ``fused_embedding_wgrad``."""
@@ -182,6 +185,7 @@ class TestTensorParallelLayers:
         )
         assert module.weight.grad_added_to_main_grad
 
+    @pytest.mark.single_rank
     def test_accumulate_embedding_wgrad_replays(self):
         seeded()
         ids = torch.randint(0, 64, (1, 4096), device="cuda") * 100
@@ -202,19 +206,24 @@ class TestTensorParallelLayers:
         )
 
     @pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
-    def test_vocab_parallel_cross_entropy_replays(self, label_smoothing):
+    @pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
+    @pytest.mark.single_rank
+    def test_vocab_parallel_cross_entropy_replays(self, label_smoothing, batch_invariant):
+        """batch_invariant: the fixed-order vocab-shard sum and the ordered TP fold."""
         seeded()
         tp_group = parallel_state.get_tensor_model_parallel_group()
         logits = torch.randn(4096, 32768, device="cuda", dtype=torch.float32, requires_grad=True)
         target = torch.randint(0, 32768 * tp_group.size(), (4096,), device="cuda")
-        assert_replays_bit_exact(
-            lambda l, t: vocab_parallel_cross_entropy(l, t, label_smoothing, tp_group),
-            (logits, target),
-            replays=3,
-            what="vocab_parallel_cross_entropy",
-        )
+        with set_batch_invariant_mode(batch_invariant):
+            assert_replays_bit_exact(
+                lambda l, t: vocab_parallel_cross_entropy(l, t, label_smoothing, tp_group),
+                (logits, target),
+                replays=3,
+                what="vocab_parallel_cross_entropy",
+            )
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+    @pytest.mark.single_rank
     def test_vocab_parallel_cross_entropy_staged_helpers_match_composite(self, dtype):
         """The fused path calls the read-only gather, the in-place exp and the in-place gradient
         scaling as separate steps (each compiled on its own); they must produce exactly the
@@ -279,6 +288,7 @@ class TestTensorParallelLayers:
         ],
     )
     @pytest.mark.parametrize("layer", ["column", "row"])
+    @pytest.mark.single_rank
     def test_local_linear_layers_replay(self, layer, grad_accum_fusion):
         seeded()
         config = _config(gradient_accumulation_fusion=grad_accum_fusion)
@@ -313,6 +323,7 @@ class TestTensorParallelLayers:
         te_general_gemm is None, reason="Transformer Engine general_gemm is not available"
     )
     @pytest.mark.parametrize("bias", [False, True])
+    @pytest.mark.single_rank
     def test_column_parallel_linear_fp32_output_replays(self, bias):
         """Replay the mixed-output GEMM used by FP32 language-model logits."""
         seeded()
@@ -349,6 +360,7 @@ class TestTensorParallelLayers:
 )
 @pytest.mark.parametrize("hidden", [4096, 4000], ids=["persistent", "non-persistent"])
 @pytest.mark.parametrize("zero_centered_gamma", [False, True])
+@pytest.mark.single_rank
 def test_fused_layer_norm_replays(hidden, zero_centered_gamma):
     """dgamma/dbeta reduce over 8192 rows -- the cross-row reduction apex has to order."""
     seeded()
@@ -379,6 +391,7 @@ def test_fused_layer_norm_replays(hidden, zero_centered_gamma):
 
 @pytest.mark.skipif(not HAVE_SCALED_SOFTMAX_EXT, reason="apex scaled softmax extensions missing")
 @pytest.mark.parametrize("mask_type", [AttnMaskType.causal, AttnMaskType.padding])
+@pytest.mark.single_rank
 def test_fused_scale_mask_softmax_replays(mask_type):
     seeded()
     module = FusedScaleMaskSoftmax(
@@ -406,6 +419,7 @@ def test_fused_scale_mask_softmax_replays(mask_type):
 
 
 @pytest.mark.parametrize("with_caller_mask", [False, True], ids=["swa", "swa+padding"])
+@pytest.mark.single_rank
 def test_sliding_window_softmax_torch_path_replays(with_caller_mask):
     """The torch fallback path behind ``window_size``: the sliding-window mask alone, and
     composed with a caller-provided padding mask (which used to be silently discarded).
@@ -436,6 +450,7 @@ def test_sliding_window_softmax_torch_path_replays(with_caller_mask):
 
 @pytest.mark.skipif(not HAVE_SCALED_SOFTMAX_EXT, reason="apex scaled softmax extensions missing")
 @pytest.mark.parametrize("with_caller_mask", [False, True], ids=["swa", "swa+padding"])
+@pytest.mark.single_rank
 def test_windowed_config_with_fusion_uses_torch_path_replays(with_caller_mask):
     """A windowed config must not route to the apex fused kernels (issue #7847).
 
