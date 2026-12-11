@@ -181,6 +181,30 @@ class TestKVExportPlan:
         }
         assert scales == expected
 
+    @pytest.mark.parametrize("query", [False, True])
+    def test_checkpoint_plan_accepts_nvfp4_kv_read_as_fp8(self, query):
+        """ModelOpt's ``fp8_upcast`` (the NVFP4 KV default) only changes fake-quant numerics."""
+
+        def checkpoint_scales():
+            plan = modelopt_utils._checkpoint_export_plan(
+                modelopt_utils.build_modelopt_export_plan([task], model=[model])
+            )
+            prepared = modelopt_utils.prepare_modelopt_export_tasks(plan)[0]
+            return {
+                name: tensor.item()
+                for hf_name in task.mapping.hf_param.values()
+                for name, tensor in prepared.export_hook(hf_name, task.param_weight)
+                if name.endswith("_scale")
+            }
+
+        model, attention, task = _model_and_task("NVFP4", query)
+        expected = checkpoint_scales()
+        for axis in ("k", "v"):
+            quantizer = getattr(attention, f"{axis}_bmm_quantizer")
+            quantizer.block_sizes = {**quantizer.block_sizes, "fp8_upcast": True}
+
+        assert checkpoint_scales() == expected
+
     @pytest.mark.parametrize("custom_mapping", [False, True])
     def test_quantized_qkv_plan_reuses_weight_and_kv_companions(self, custom_mapping):
         model, attention, task = _model_and_task(query=True)
