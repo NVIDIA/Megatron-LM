@@ -117,6 +117,23 @@ class TestGTPWeightCacheSchedulingDomain:
         other_ticket = cache.reserve(other, torch.bfloat16, fwd=True)
         assert cache.get(other_ticket) is not first_buffer
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA event test")
+    def test_released_rs_output_is_not_reused_by_its_previous_owner(self):
+        """Releasing an eager RS output gives up the ticket's ownership: once another ticket
+        has acquired the buffer, the first ticket's next get() returns a different buffer.
+        """
+        cache = GTPWeightCache()
+        group = _FakeGroup(size=2)
+        a = self._make_param(group, GTPChain.UNGRAPHED.value)
+        b = self._make_param(group, GTPChain.UNGRAPHED.value)
+        a_ticket = cache.reserve(a, torch.float32, fwd=False, reduce_scatter=True)
+        b_ticket = cache.reserve(b, torch.float32, fwd=False, reduce_scatter=True)
+        a_buffer = cache.get(a_ticket)
+        cache.release(a_ticket)
+        assert cache.get(b_ticket) is a_buffer, "B should acquire the buffer A released"
+        assert cache.get(a_ticket) is not a_buffer, "A reused the buffer B now owns"
+        assert cache.get(b_ticket) is a_buffer, "B lost the buffer it owns"
+
 
 def _worker_sharding_aligned(rank, world_size, port):
     K, M = world_size * 32, 16  # K divisible by 16*world_size → no padding
@@ -449,12 +466,12 @@ def _worker_ops_grouped_linear(rank, world_size, port, num_gemms):
         w = getattr(op, f"weight{i}")
         w.main_grad = torch.zeros(w.shape, dtype=dtype, device="cuda")
         # DDP initializes this on every param; the backward wgrad-fusion path sets it True and
-        # returns a throwaway dummy .grad (real grad is reduce-scattered into main_grad).
+        # returns None to autograd (real grad is reduce-scattered into main_grad).
         w.grad_added_to_main_grad = False
     out.sum().backward()
     assert inp.grad is not None and inp.grad.shape == inp.shape
     # The wgrad reduce-scatter wrote each per-expert shard's gradient into main_grad (the gradient
-    # of record for GTP), and flagged it so DDP won't double-add the dummy .grad.
+    # of record for GTP), and flagged it as accumulated for DDP readiness.
     for i in range(num_gemms):
         w = getattr(op, f"weight{i}")
         assert w.grad_added_to_main_grad is True
@@ -782,7 +799,9 @@ def _worker_wgrad_shape(rank, world_size, port):
 
 
 def _worker_multilayer_deferred_rs(rank, world_size, port):
-    """Two-layer GTP: async RS deferred for layer0 (non-last), sync for layer1 (last in bwd)."""
+    """Two-layer GTP: async RS deferred for layer0 (non-last), sync for layer1 (last in bwd).
+    Then every deferred RS must land in main_grad exactly once (_check_inflight_rs_added_once).
+    """
     torch.manual_seed(0)
     in_f, out_f = 32, 64
     dtype = torch.bfloat16
@@ -805,6 +824,54 @@ def _worker_multilayer_deferred_rs(rank, world_size, port):
     for lyr in [l0, l1]:
         w = lyr.weight
         assert w.main_grad is not None, f"No main_grad on {lyr.__class__.__name__}.weight"
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+
+    _check_inflight_rs_added_once(rank, world_size)
+
+
+def _check_inflight_rs_added_once(rank, world_size):
+    """Every async wgrad RS lands in main_grad exactly once: drained by its chain's next RS, by
+    the same weight's next RS, or collected at the fence.
+
+    Three same-shape weights on one chain share an RS cache key. Round 1 leaves W in flight at
+    the fence. Round 2 re-issues W, then U while W is still in flight: U must get a buffer of its
+    own, not W's. Values are exact, so a lost, doubled or overwritten contribution changes the
+    result.
+    """
+    from collections import Counter
+
+    group = dist.new_group(list(range(world_size)))
+    v, w, u = (_make_gtp_linear(32, 16 * world_size, group).weight for _ in range(3))
+    fired = Counter()
+    for k, p in enumerate((v, w, u)):
+        assert p.pad_length == 0 and p.chain_id == v.chain_id
+        p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device="cuda")
+        p.register_grad_accum_hook(None, lambda k=k: fired.update([k]))
+
+    def issue(k, p):
+        # Rank r sends (k + 1) * (r + 1); the mean reduce-scatter yields (k + 1) * mean.
+        wgrad = torch.full(p._unsharded_shape, (k + 1) * (rank + 1.0), device="cuda")
+        p.wgrad_reduce_scatter(wgrad, async_op=True)
+
+    issue(0, v)
+    issue(1, w)  # drains v (lag 1)
+    issue(1, w)  # drains its own first RS
+    assert w._wgrad_rs_handle is not None, "test is vacuous: nothing in flight at the fence"
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+    issue(1, w)
+    cache = gtp_module.get_global_GTP_cache()
+    in_flight = cache.get(w._rs_ticket).data_ptr()
+    issue(2, u)
+    assert cache.get(u._rs_ticket).data_ptr() != in_flight, "U was given W's in-flight RS buffer"
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+    gtp_module.wait_for_gtp_grad_reduction_on_current_stream()  # a second fence adds nothing
+    torch.cuda.synchronize()
+
+    mean = (world_size + 1) / 2
+    for k, p, uses in ((0, v, 1), (1, w, 3), (2, u, 1)):
+        expected = torch.full_like(p.main_grad, (k + 1) * mean * uses)
+        torch.testing.assert_close(p.main_grad, expected, rtol=0, atol=0)
+        assert fired[k] == uses, f"weight {k}: grad-ready fired {fired[k]}x, not {uses}x"
 
 
 class TestGTPWgradRS:
@@ -847,6 +914,116 @@ class TestGTPMicrobatches:
     def test_consistent_across_microbatches(self):
         _requires_multi_gpu(4)
         _run_distributed(_worker_microbatches, 4)
+
+
+# ---------------------------------------------------------------------------
+# Residency: a consume reads the gather still in its buffer instead of gathering again
+# ---------------------------------------------------------------------------
+
+
+def _full_weight(weight):
+    shard = weight.detach().contiguous()
+    full = shard.new_empty((shard.shape[0] * weight.group.size(), *shard.shape[1:]))
+    dist.all_gather_into_tensor(full, shard, group=weight.group)
+    return full[: weight._unsharded_shape[0]]
+
+
+def _consume(model, order, x):
+    """Consume the layers in ``order``; each output must match its CURRENT full weight."""
+    for name in order:
+        layer = model[name]
+        expected = torch.nn.functional.linear(x, _full_weight(layer.weight))
+        torch.testing.assert_close(layer(x), expected)
+
+
+class TestGTPResidency:
+    """Each gather stamps its buffer with the weight it holds; the fence clears the stamps before
+    the optimizer changes the shards. A gather is reused only while its buffer holds it, and a
+    changed shard is never read from a stale buffer -- also in a loop that never calls the fence,
+    where nothing is reused.
+    """
+
+    @pytest.fixture
+    def layers(self, monkeypatch):
+        """Eager GTP linears a (64x64), b (128x64), c (64x64), consumed in that order: a and c
+        share one gather buffer (same shape, not neighbours), b has its own. Counts gathers per
+        layer. Prefetch is off, so every gather is a consume's own and residency alone decides
+        reuse.
+        """
+        _requires_multi_gpu(4)
+        gtp_module.set_cuda_graph_modules(None, cuda_graph_impl="none")
+        rows = {"a": 64, "b": 128, "c": 64}
+        model = nn.ModuleDict(
+            {n: _make_gtp_linear(64, r, dist.group.WORLD) for n, r in rows.items()}
+        )
+        for layer in model.values():
+            layer.weight._need_weight_prefetch = False
+        gtp_module.classify_gtp_remat_chains(model)
+        names = {id(layer.weight): name for name, layer in model.items()}
+        gathers = []
+        original = GTPShardedParam._all_gather_weight
+
+        def counted(self, *args, **kwargs):
+            gathers.append(names.get(id(self)))
+            return original(self, *args, **kwargs)
+
+        monkeypatch.setattr(GTPShardedParam, "_all_gather_weight", counted)
+        return model, gathers
+
+    @pytest.mark.parametrize("debug", [False, True], ids=["plain", "check_param_states"])
+    def test_reused_until_overwritten_and_cleared_at_fence(self, layers, monkeypatch, debug):
+        model, gathers = layers
+        monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", debug)
+        x = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16)
+        _consume(model, "abc", x)
+        gtp_module.wait_for_gtp_grad_reduction_on_current_stream()  # residency starts here
+        # Iterations: recording, planned (the second fence plans), planned.
+        for step in range(3):
+            _consume(model, "abc", x)
+            gathers.clear()
+            # b still holds its gather; a's buffer now holds c, so a gathers again, then c does.
+            _consume(model, "bac", x)
+            assert gathers == ["a", "c"], gathers
+            gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+            assert not any(model[n].weight._prefetch_available(True) for n in "abc")
+            with torch.no_grad():  # the optimizer step, after the fence
+                for n in "abc":
+                    model[n].weight.add_(1.0 + step)
+        chain = GTPShardedParam._chain_state[model["a"].weight.chain_id]
+        assert chain["fwd"].prefetches is not None, "the second fence did not plan the recording"
+
+    def test_without_the_fence_nothing_is_reused_or_recorded(self, layers):
+        """A loop that never calls the fence (inference, a bare SGD loop) re-gathers at every
+        consume, so it reads every shard update, and keeps no prefetch plans.
+        """
+        model, gathers = layers
+        x = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16)
+        for step in range(3):
+            _consume(model, "abc", x)
+            with torch.no_grad():  # an optimizer step, no fence
+                for n in "abc":
+                    model[n].weight.add_(1.0 + step)
+        assert gathers.count("b") == 3, gathers
+        for chain in GTPShardedParam._chain_state.values():
+            assert chain["fwd"].consumes is None and chain["bwd"].consumes is None
+
+    @pytest.mark.parametrize("clear", ["cache", "reset"])
+    def test_cache_clear_and_reset_clear_stamps(self, layers, clear):
+        model, _ = layers
+        x = torch.randn(8, 64, device="cuda", dtype=torch.bfloat16)
+        _consume(model, "b", x)
+        gtp_module.wait_for_gtp_grad_reduction_on_current_stream()
+        _consume(model, "b", x)
+        assert model["b"].weight._prefetch_available(True)
+        if clear == "cache":
+            gtp_module.get_global_GTP_cache().clear()
+        else:
+            gtp_module.reset_gtp_state()
+            gtp_module.classify_gtp_remat_chains(model)  # a reset is always followed by this
+        assert not model["b"].weight._prefetch_available(True)
+        with torch.no_grad():
+            model["b"].weight.add_(1.0)
+        _consume(model, "b", x)
 
 
 # ---------------------------------------------------------------------------
@@ -1015,6 +1192,39 @@ class TestGTPRematPgCollectionWithoutParallelState:
         for is_expert in (False, True):
             gtp_remat_group = pg_collection.expt_gtp_remat if is_expert else pg_collection.gtp_remat
             assert gtp_remat_group is None
+
+
+@pytest.mark.parametrize(
+    "flag", ["delay_wgrad_compute", "overlap_dispatch_backward_with_experts_wgrad"]
+)
+def test_te_grouped_linear_rejects_delayed_wgrad_with_gtp_sharding(flag):
+    """TE cannot defer the weight-gradient GEMM of GTP-sharded grouped expert weights."""
+    from megatron.core.extensions.transformer_engine import TEGroupedLinear
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.utils import init_method_normal
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_model_parallel(1, 1)
+    config = TransformerConfig(
+        num_attention_heads=1, num_layers=1, hidden_size=4, tensor_model_parallel_size=1
+    )
+    setattr(config, flag, True)
+    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+    pg_collection.expt_gtp_remat = _FakeGroup(size=2)
+
+    with pytest.raises(ValueError, match="GTP-sharded grouped expert weights"):
+        TEGroupedLinear(
+            2,
+            4,
+            4,
+            parallel_mode=None,
+            config=config,
+            init_method=init_method_normal(0.02),
+            bias=False,
+            skip_bias_add=False,
+            is_expert=True,
+            pg_collection=pg_collection,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1848,21 +2058,27 @@ class TestGTPGraphWgradRing:
 
 
 class TestActivationRecomputePhaseFlag:
-    """GTP's forward-only readiness gate rests on TE's recompute flag being dtype-agnostic."""
+    """Both MCore and TE checkpoint paths must report replay under BF16."""
 
-    def test_recompute_phase_flag_is_set_under_bf16(self):
-        """``in_activation_recompute_phase`` must be True for BF16 recompute, not just FP8.
-
-        GTP aliases TE's ``in_fp8_activation_recompute_phase`` under a name without ``fp8``
-        because TE assigns the underlying global unconditionally. ``_all_gather_weight`` uses it
-        to skip publishing during recompute (see
-        ``test_gtp_ddp_param_sync_race.py::test_recompute_forward_does_not_request_publication``).
-        If TE ever made it FP8-only, BF16 recompute would start asking DDP to publish inside
-        backward -- silently, since the failure is a wrong-buffer gather rather than an error.
-        """
+    @pytest.mark.parametrize(
+        "checkpoint_kind,nested",
+        [
+            ("native", False),
+            ("cwo", False),
+            ("cwo_no_te", False),
+            ("te", False),
+            ("te_raw", False),
+            ("te", True),
+        ],
+    )
+    def test_recompute_phase_flag_is_set_under_bf16(self, checkpoint_kind, nested):
+        """Replay must skip forward-only DDP publication and ordinary forward prefetch."""
         _requires_multi_gpu(1)
         import transformer_engine.pytorch as te
         from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
+
+        from megatron.core.extensions.transformer_engine import te_checkpoint
+        from megatron.core.tensor_parallel.random import CheckpointWithoutOutput, checkpoint
 
         assert not FP8GlobalStateManager.is_fp8_enabled(), "must run outside fp8_autocast"
 
@@ -1876,22 +2092,41 @@ class TestActivationRecomputePhaseFlag:
 
             def forward(self, x):
                 observed.append(gtp_module.in_activation_recompute_phase())
-                return self.lin(x)
+                if nested:
+                    # The inner checkpoint exits TE's forward context during outer replay.
+                    inner = CheckpointWithoutOutput()
+                    out = torch.nn.functional.gelu(inner.checkpoint(self.lin, x))
+                    inner.discard_output_and_register_recompute(out)
+                else:
+                    out = self.lin(x)
+                observed.append(gtp_module.in_activation_recompute_phase())
+                return out
 
         x = torch.randn(8, hidden, dtype=dtype, device="cuda", requires_grad=True)
-        out = te.checkpoint(
-            _Probe(),
-            x,
-            distribute_saved_activations=False,
-            get_rng_state_tracker=None,
-            tp_group=None,
-        )
-        out.sum().backward()  # replays the forward -> second observation
+        probe = _Probe()
+        if checkpoint_kind == "native":
+            out = checkpoint(probe, False, x)
+        elif checkpoint_kind in ("cwo", "cwo_no_te"):
+            ckpt = CheckpointWithoutOutput(fp8=None if checkpoint_kind == "cwo_no_te" else False)
+            out = torch.nn.functional.gelu(ckpt.checkpoint(probe, x))
+            ckpt.discard_output_and_register_recompute(out)
+        elif checkpoint_kind == "te":
+            out = te_checkpoint(probe, False, None, None, x)
+        else:
+            out = te.checkpoint(
+                probe,
+                x,
+                distribute_saved_activations=False,
+                get_rng_state_tracker=None,
+                tp_group=None,
+            )
+        out.sum().backward()  # Replays the forward for the second pair of observations.
 
-        assert observed == [False, True], (
-            f"expected [original fwd=False, recompute fwd=True], got {observed}: "
+        assert observed == [False, False, True, True], (
+            f"expected False throughout original forward and True throughout replay, got {observed}: "
             "in_activation_recompute_phase no longer tracks BF16 activation recompute"
         )
+        assert not gtp_module.in_activation_recompute_phase()
 
 
 class TestGTPCaptureParamReadiness:
@@ -1912,16 +2147,14 @@ class TestGTPCaptureParamReadiness:
                 self.rs_states.append(state)
 
         param = Param()
-        dummy_wgrad = object()
-        monkeypatch.setattr(gtp_module, "get_dummy_wgrad", lambda *args, **kwargs: dummy_wgrad)
 
         with gtp_cuda_graphs.track_gtp_capture_comms() as capture:
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
             param.chain_id = GTPChain.UNGRAPHED.value
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
             param._grad_accum_hook = None
-            assert GTPShardedParam._handle_megatron_grad_accum(param) is dummy_wgrad
+            assert GTPShardedParam._handle_megatron_grad_accum(param) is None
 
         assert capture.finalized_params == [param, param]
         assert hook_calls == [param, param, param]
@@ -2400,14 +2633,10 @@ class TestGTPReplicatedBias:
 _NO_CALCULATOR = object()
 
 
-class TestWgradAccumBatchScheduleGate:
-    """Pre-RS wgrad accumulation stays off when num_microbatches can change mid-run.
+class TestWgradAccumBatchSchedule:
+    """Accumulation requires PP1, regardless of the global batch calculator."""
 
-    A rising consume count double-fires DDP grad-ready and drops that iteration's last
-    consume (see _is_last_expected_consume). CPU-only: the gate is decided at tagging time.
-    """
-
-    def _tag_output_layer(self, monkeypatch, schedule):
+    def _tag_output_layer(self, monkeypatch, schedule, pipeline_size):
         """Enabled flag for one output_layer param, under the calculator production builds."""
         from types import SimpleNamespace
 
@@ -2422,22 +2651,24 @@ class TestWgradAccumBatchScheduleGate:
                 data_parallel_size=1,
                 step_batch_size_schedule=schedule,
             )
-        # The stub stands in for a GTPShardedParam; only the name drives the decision.
+        # Only the parameter name and pipeline size drive eligibility.
         monkeypatch.setattr(gtp_module, "is_gtp_param", lambda p: True)
         param = SimpleNamespace()
         try:
             gtp_module.tag_gtp_params_with_names(
-                SimpleNamespace(named_parameters=lambda: [("module.output_layer.weight", param)])
+                SimpleNamespace(
+                    config=SimpleNamespace(pipeline_model_parallel_size=pipeline_size),
+                    named_parameters=lambda: [("module.output_layer.weight", param)],
+                )
             )
         finally:
             nmb.destroy_num_microbatches_calculator()
         return param._wgrad_accum_enabled
 
     @pytest.mark.parametrize(
-        "schedule, enabled",
-        # "THRESHOLD:BS THRESHOLD:BS ..." is what --step-batch-size-schedule takes.
-        [(None, True), ("0:16 1000:32", False), (_NO_CALCULATOR, True)],
-        ids=["fixed-batch", "step-schedule", "no-calculator"],
+        "schedule, pipeline_size, enabled",
+        [(None, 1, True), ("0:16 1000:32", 1, True), (_NO_CALCULATOR, 1, True), (None, 2, False)],
+        ids=["fixed-batch", "step-schedule", "no-calculator", "pipeline"],
     )
-    def test_gate(self, monkeypatch, schedule, enabled):
-        assert self._tag_output_layer(monkeypatch, schedule) is enabled
+    def test_accumulation_enabled(self, monkeypatch, schedule, pipeline_size, enabled):
+        assert self._tag_output_layer(monkeypatch, schedule, pipeline_size) is enabled

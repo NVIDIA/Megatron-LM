@@ -14,6 +14,12 @@ import torch
 from megatron.core.inference.quantization.mxfp8_quantize import mxfp8_quantize, mxfp8_quantize_into
 from megatron.core.inference.quantization.mxfp8_tensor import HAVE_FLASHINFER, MXFP8Tensor
 
+# FlashInfer's MXFP8 quantization kernel requires Blackwell (SM 100+); on older GPUs its
+# ``backend="flashinfer"`` path raises, so the cases that run it are skipped there.
+FLASHINFER_MXFP8_QUANTIZE = (
+    HAVE_FLASHINFER and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+)
+
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
     pytest.mark.internal,
@@ -353,8 +359,8 @@ class TestMXFP8Tensor:
 
     @pytest.mark.parametrize("backend", ["triton", "flashinfer"])
     def test_copy_preserves_storage_and_logical_metadata(self, backend):
-        if backend == "flashinfer" and not HAVE_FLASHINFER:
-            pytest.skip("FlashInfer not available")
+        if backend == "flashinfer" and not FLASHINFER_MXFP8_QUANTIZE:
+            pytest.skip("FlashInfer MXFP8 quantization requires FlashInfer on SM 100+")
 
         source = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16)
         tensor = MXFP8Tensor.from_bf16(source, backend=backend)
@@ -536,10 +542,10 @@ class TestMXFP8Tensor:
     @pytest.mark.parametrize("M,K", [(16, 128), (64, 256), (128, 2688)])
     def test_from_bf16_flashinfer(self, M, K):
         """from_bf16 with flashinfer backend produces valid output."""
-        from megatron.core.inference.quantization.mxfp8_tensor import HAVE_FLASHINFER, MXFP8Tensor
+        from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 
-        if not HAVE_FLASHINFER:
-            pytest.skip("FlashInfer not available")
+        if not FLASHINFER_MXFP8_QUANTIZE:
+            pytest.skip("FlashInfer MXFP8 quantization requires FlashInfer on SM 100+")
 
         torch.manual_seed(42)
         x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
