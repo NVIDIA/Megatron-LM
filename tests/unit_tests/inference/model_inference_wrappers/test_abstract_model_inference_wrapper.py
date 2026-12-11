@@ -118,7 +118,9 @@ def test_wrapper_checks_the_dynamic_context_chunking(monkeypatch, context_chunk_
         ),
     )
     context = object.__new__(DynamicInferenceContext)
-    context.config = SimpleNamespace(pg_collection=pg_collection)
+    context.config = SimpleNamespace(
+        pg_collection=pg_collection, resolve_pg_collection=lambda: pg_collection
+    )
     context.is_hybrid_model = True
     context.mamba_chunk_size = context.ssm_chunk_alignment = context_chunk_size
     context.gdp_num_householder = 0
