@@ -918,6 +918,8 @@ def validate_args(args, defaults={}):
     )
 
     if args.use_torch_fsdp2:
+        if getattr(args, "fsdp_max_inflight_reduce_scatter_inputs", 0):
+            raise ValueError("--fsdp-max-inflight-reduce-scatter-inputs requires Megatron-FSDP v2.")
         assert is_torch_min_version("2.4.0"), \
             'FSDP2 requires PyTorch >= 2.4.0 with FSDP 2 support.'
         assert args.ckpt_format in ('torch_dist', 'torch_dcp'), \
@@ -3094,6 +3096,13 @@ def _add_distributed_args(parser):
                        help='Use distributed optimizer.')
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
+    group.add_argument(
+        "--fsdp-max-inflight-reduce-scatter-inputs",
+        type=int,
+        default=0,
+        help="Maximum number of preallocated MFSDP v2 reduce-scatter inputs awaiting use. "
+        "Zero disables prefetch. Positive values require recorded execution order.",
+    )
     group.add_argument('--overlap-outer-communication', action='store_true',
                        help="Overlap outer-DP and inner-DP gradient reductions "
                             "with Megatron-FSDP v2.")

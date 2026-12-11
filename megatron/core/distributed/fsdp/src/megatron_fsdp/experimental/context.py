@@ -14,9 +14,12 @@
 
 """Shared runtime state for Megatron-FSDP modules."""
 
+from __future__ import annotations
+
 import enum
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING, cast
 from weakref import WeakKeyDictionary
 
 import torch
@@ -24,6 +27,10 @@ from torch import nn
 
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .runtime_policy import PrefetchOrder, RuntimePolicy
+
+if TYPE_CHECKING:
+    from .module import FsdpModule
+    from .parameter_group import FsdpParameterGroup
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -120,6 +127,10 @@ class FsdpContext:
         self._module_names = WeakKeyDictionary()
         self.parameter_to_owner = parameter_to_owner
         self._is_finalized = False
+        self._partial_grad_prefetch_order: tuple[FsdpParameterGroup, ...] | None = None
+        self._partial_grad_prefetch_index = 0
+        self._num_prefetched_partial_grads = 0
+        self.max_inflight_reduce_scatter_inputs = runtime_policy.max_inflight_reduce_scatter_inputs
         # The two overlap options independently split streams from the inner
         # reduction stream. With (overlap_allgather_reduction,
         # overlap_outer_communication), the assignments are:
@@ -283,13 +294,66 @@ class FsdpContext:
             self.current_stream().wait_stream(self.outer_reduction_stream)
 
     def pre_backward(self) -> None:
-        """Fork the reduce-scatter stream into any active CUDA-graph capture.
+        """Fork the reduce-scatter stream into capture and prepare the first inputs.
 
         A stream joins a capture only via a wait_stream edge; without it, the first
         allocation on the reduce-scatter stream is illegal during capture. The DP-outer
         reduction stream needs no fork: it joins via its wait on the reduce-scatter stream.
         """
         self.inner_reduction_stream.wait_stream(self.current_stream())
+        if (
+            self.max_inflight_reduce_scatter_inputs > 0
+            and self.prefetch_order is PrefetchOrder.RECORDED
+            and not self.is_recording_execution_order
+            and self._partial_grad_prefetch_order is None
+        ):
+            self._partial_grad_prefetch_order = tuple(self._partial_grad_groups())
+            self._prefetch_partial_gradients()
+
+    def _partial_grad_groups(self) -> Iterator[FsdpParameterGroup]:
+        """Yield reduce-scatter inputs in the order their buffers are first needed."""
+        for event in self.execution_order:
+            if event.kind not in (
+                ExecutionEvent.Kind.PRE_BACKWARD,
+                ExecutionEvent.Kind.POST_ACCUMULATE_GRAD,
+            ):
+                continue
+            fused_wgrad = event.kind is ExecutionEvent.Kind.PRE_BACKWARD
+            for group in cast("FsdpModule", event.module).parameter_groups:
+                if (
+                    group.requires_grad
+                    and group.fuse_wgrad_accumulation == fused_wgrad
+                    and group.requires_inner_reduction
+                ):
+                    yield group
+
+    def _prefetch_partial_gradients(self) -> None:
+        """Prepare inputs in schedule order up to the context's prefetch depth."""
+        groups = self._partial_grad_prefetch_order
+        assert groups is not None
+        stream = self.inner_reduction_stream
+        with torch.cuda.stream(stream):
+            while (
+                self._num_prefetched_partial_grads < self.max_inflight_reduce_scatter_inputs
+                and self._partial_grad_prefetch_index < len(groups)
+            ):
+                group = groups[self._partial_grad_prefetch_index]
+                if group.partial_grad is None:
+                    group.allocate_partial_gradients()
+                    group.partial_grad_prefetch_event = stream.record_event()
+                    self._num_prefetched_partial_grads += 1
+                self._partial_grad_prefetch_index += 1
+
+    def use_prefetched_partial_gradients(
+        self, group: FsdpParameterGroup, stream: torch.cuda.Stream
+    ) -> None:
+        """Take this group's input and refill before the current reduction is submitted."""
+        event = group.partial_grad_prefetch_event
+        assert event is not None
+        stream.wait_event(event)
+        group.partial_grad_prefetch_event = None
+        self._num_prefetched_partial_grads -= 1
+        self._prefetch_partial_gradients()
 
     def _finish_execution_order(self) -> None:
         """Finish recording or validate replay at the execution-window boundary."""
@@ -297,8 +361,22 @@ class FsdpContext:
             raise RuntimeError("FSDP execution ended before the recorded order was complete.")
         self._recording_execution_order = False
 
+    def _release_partial_grads(self):
+        if self._num_prefetched_partial_grads:
+            groups = self._partial_grad_prefetch_order
+            assert groups is not None
+            with torch.cuda.stream(self.inner_reduction_stream):
+                for group in groups:
+                    if group.partial_grad_prefetch_event is not None:
+                        group.partial_grad = None
+                        group.partial_grad_prefetch_event = None
+        self._partial_grad_prefetch_order = None
+        self._partial_grad_prefetch_index = 0
+        self._num_prefetched_partial_grads = 0
+
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""
+        self._release_partial_grads()
         self._finish_execution_order()
 
     def post_microbatch(self) -> None:

@@ -15,6 +15,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp import MixedPrecisionPolic
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     Placements,
+    PrefetchOrder,
     RuntimePolicy,
     fully_shard,
     fully_shard_context,
@@ -49,9 +50,9 @@ def _default_placements() -> Placements:
     return Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
 
 
-@pytest.mark.parametrize("num_microbatches", [1, 3])
+@pytest.mark.parametrize(("num_microbatches", "prefetch_depth"), [(1, 0), (3, 0), (3, 2)])
 def test_fully_shard_symmetric_memory_matches_default_and_profiles_nccl(
-    distributed_setup, num_microbatches
+    distributed_setup, num_microbatches, prefetch_depth
 ):
     """NCCL symmetric-memory staging should preserve training parity and hit symmetric kernels."""
     world_size = distributed_setup.world_size
@@ -61,6 +62,7 @@ def test_fully_shard_symmetric_memory_matches_default_and_profiles_nccl(
 
     mesh = init_device_mesh(device.type, (world_size,))
     num_training_steps = 5
+    prefetch_order = PrefetchOrder.RECORDED if prefetch_depth else PrefetchOrder.REGISTRATION
 
     def train(use_symmetric_memory: bool) -> list[torch.Tensor]:
         torch.manual_seed(1234)
@@ -69,7 +71,13 @@ def test_fully_shard_symmetric_memory_matches_default_and_profiles_nccl(
         with fully_shard_context(
             FsdpContext(
                 device=device,
-                runtime_policy=RuntimePolicy(use_symmetric_memory=use_symmetric_memory),
+                runtime_policy=RuntimePolicy(
+                    use_symmetric_memory=use_symmetric_memory,
+                    prefetch_order=prefetch_order,
+                    max_inflight_reduce_scatter_inputs=(
+                        prefetch_depth if use_symmetric_memory else 0
+                    ),
+                ),
             )
         ):
             fully_shard(

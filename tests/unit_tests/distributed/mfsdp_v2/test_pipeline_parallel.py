@@ -56,29 +56,26 @@ class _VirtualPipelineChunk(nn.Module):
         return self.fc(x)
 
 
-def _mfsdp_v2_ddp_config() -> DistributedDataParallelConfig:
-    """A DistributedDataParallelConfig accepted by MFSDP v2 validation."""
-    return DistributedDataParallelConfig(
-        use_megatron_fsdp=True,
-        megatron_fsdp_version=2,
-        data_parallel_sharding_strategy="optim_grads_params",
-    )
-
-
 @pytest.fixture
 def process_group_collection(distributed_setup):
     """Reset model-parallel state before distributed_setup tears down the groups."""
+    if distributed_setup.world_size % 2:
+        pytest.skip("PP=2 requires an even world size.")
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=2)
     yield ProcessGroupCollection.use_mpu_process_groups()
     destroy_model_parallel()
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
-def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, process_group_collection):
+@pytest.mark.parametrize("prefetch_depth", [0, 1, 2], ids=["no-prefetch", "depth1", "depth2"])
+def test_shared_context_across_virtual_pipeline_chunks(
+    distributed_setup, process_group_collection, prefetch_depth
+):
     """Shared chunks record their complete execution across separate backward calls."""
+    if prefetch_depth and process_group_collection.dp_cp.size() == 1:
+        pytest.skip("Reduce-scatter prefetch requires more than one data-parallel rank.")
     device = distributed_setup.device
 
-    # The ambient context is shared for both ordinary PP and VPP wrapping.
     config = TransformerConfig(
         num_layers=4,
         hidden_size=16,
@@ -96,7 +93,12 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
     wrapped_chunks = wrap_model_chunks_with_ddp(
         chunks,
         config,
-        _mfsdp_v2_ddp_config(),
+        DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy="optim_grads_params",
+            fsdp_max_inflight_reduce_scatter_inputs=prefetch_depth,
+        ),
         DP=FullyShardedDataParallel,
         pg_collection=process_group_collection,
         disable_bucketing_per_chunk=[False] * len(chunks),
@@ -135,7 +137,8 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
         + backward_events
     ) * 2
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
-        for _ in range(2):
+        # Record once and replay twice to exercise successive prefetch schedules.
+        for _ in range(3):
             for chunk in wrapped_chunks:
                 chunk.zero_grad(set_to_none=True)
             for microbatch in range(2):

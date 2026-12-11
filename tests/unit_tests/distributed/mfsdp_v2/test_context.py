@@ -91,6 +91,13 @@ def _default_placements() -> Placements:
     return Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
 
 
+def test_reduce_scatter_input_prefetch_requires_recorded_order():
+    with pytest.raises(ValueError, match=r"requires PrefetchOrder\.RECORDED"):
+        RuntimePolicy(
+            prefetch_order=PrefetchOrder.REGISTRATION, max_inflight_reduce_scatter_inputs=2
+        )
+
+
 def test_recorded_execution_order(distributed_setup):
     """Recording and replay complete while HSDP outer reduction is deferred."""
     world_size = distributed_setup.world_size
