@@ -3544,7 +3544,7 @@ inference = [
 ]
 inference-disagg = [
     { name = "ai-dynamo", marker = "sys_platform == 'linux'" },
-    { name = "nixl-cu13", marker = "sys_platform == 'linux'" },
+    { name = "nixl", marker = "sys_platform == 'linux'" },
 ]
 mlm = [
     { name = "accelerate" },
@@ -3635,7 +3635,7 @@ requires-dist = [
     { name = "accelerate", marker = "extra == 'bridge'" },
     { name = "accelerate", marker = "extra == 'mlm'" },
     { name = "accelerate", marker = "extra == 'training'" },
-    { name = "ai-dynamo", marker = "sys_platform == 'linux' and extra == 'inference-disagg'", specifier = "==1.7.1" },
+    { name = "ai-dynamo", marker = "sys_platform == 'linux' and extra == 'inference-disagg'", specifier = ">=1.7.1" },
     { name = "av", marker = "extra == 'dev'" },
     { name = "causal-conv1d", marker = "extra == 'ssm'", specifier = "~=1.5" },
     { name = "cupy-cuda13x", marker = "sys_platform == 'linux' and extra == 'nvshmem'", specifier = ">=14.2.0" },
@@ -3673,7 +3673,7 @@ requires-dist = [
     { name = "multi-storage-client", marker = "sys_platform != 'win32' and extra == 'dev'", specifier = "~=1.1" },
     { name = "nemo-lens", marker = "extra == 'dev'", git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=b85578fc2b736a1804705e537001b5f45e9c715d" },
     { name = "nemo-lens", extras = ["sdk"], marker = "extra == 'otel'", git = "https://github.com/NVIDIA-NeMo/Lens.git?rev=b85578fc2b736a1804705e537001b5f45e9c715d" },
-    { name = "nixl-cu13", marker = "sys_platform == 'linux' and extra == 'inference-disagg'", specifier = "==1.5.0" },
+    { name = "nixl", marker = "sys_platform == 'linux' and extra == 'inference-disagg'", specifier = ">=1.5.2" },
     { name = "numpy" },
     { name = "nvidia-cudnn-frontend", extras = ["cutedsl"], marker = "extra == 'dev'", specifier = "==1.33.0" },
     { name = "nvidia-modelopt", extras = ["torch"], marker = "sys_platform != 'darwin' and extra == 'dev'", specifier = ">=0.49.0rc0" },
@@ -4369,19 +4369,47 @@ wheels = [
 ]
 
 [[package]]
-name = "nixl-cu13"
-version = "1.5.0"
+name = "nixl"
+version = "1.5.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nixl-cu12", marker = "sys_platform == 'linux'" },
+    { name = "nixl-cu13", marker = "sys_platform == 'linux'" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/07/25/670a0913285e12d3682520ecb10e50fb4fc01cbbb107e192a6666b6f5731/nixl-1.5.2-py3-none-any.whl", hash = "sha256:e4ef5e16f60be11622030e23333387bd73101102fc9f62efa1c99021d51550a6", size = 11806, upload-time = "2026-10-29T19:48:26.861Z" },
+]
+
+[[package]]
+name = "nixl-cu12"
+version = "1.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", marker = "sys_platform == 'linux'" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1a/0a/8613ed87db02018596ac01f3f45a06a4db25eb571f9059a7ad5b04e5fb51/nixl_cu13-1.5.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:0a3f11e247122c6a3425d1b0f9da282bc1306329535a1d665a0f820b67dbc962", size = 57035701, upload-time = "2026-09-30T07:27:03.574Z" },
-    { url = "https://files.pythonhosted.org/packages/1d/6f/0d2920d5e138ce94ba9106f97e82555d43f4c89cef9ca77fec2e9ef08cb7/nixl_cu13-1.5.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:5d8d2d56439bdc91ed415098c05a74e4f577621104f940269bdcbf5411690d2b", size = 58770022, upload-time = "2026-09-30T07:25:03.262Z" },
-    { url = "https://files.pythonhosted.org/packages/38/73/dfe0c013dd66934037247e10e6edd058362010d3be2a19788158567c6ed8/nixl_cu13-1.5.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:5d18281123cc726a6d3d81c84af472d4475741f772d0d1d4b49d0910d7b7bbee", size = 57037112, upload-time = "2026-09-30T07:27:24.477Z" },
-    { url = "https://files.pythonhosted.org/packages/9e/5f/011149d991dc48f8ed0e432250057dbd380bc6705aa75538b2b3cd9546c6/nixl_cu13-1.5.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:7cbdb075065fddcd7f107455f2326de337c921ce5c176f1af6b51e32f419379d", size = 58772255, upload-time = "2026-09-30T07:25:35.798Z" },
-    { url = "https://files.pythonhosted.org/packages/74/fb/551d50190799938dc8737102bff0922885e12b683593dbc52410aa358d40/nixl_cu13-1.5.0-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:64fe246d0abb3aedd052bb909e59cceebd057cf5de920f40df3208d07345f090", size = 57038709, upload-time = "2026-09-30T07:27:50.859Z" },
-    { url = "https://files.pythonhosted.org/packages/c1/ae/ccc3442fd9f83e03507af6737dd48c58a76f66a365ea48b95f15d6625a21/nixl_cu13-1.5.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:9acc865b35b20556ee9a78508eba64fbb2e77e9794eb90bc7c4e9c94a93a45ef", size = 58773039, upload-time = "2026-09-30T07:25:58.506Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/1c/270a953ae0727d2730c44ca9c1ae53f7b4f8a938e2bb3b35db8dbdcffd1c/nixl_cu12-1.5.2-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:7d5f46dc1a2006b58d8a6a5eb9ec975b4d34773f4fccb72b8bbbf0bd5d72054f", size = 66931302, upload-time = "2026-10-29T19:46:29.874Z" },
+    { url = "https://files.pythonhosted.org/packages/09/a3/661d1a95aa7a02d855076282c650f66d803e9360364a3f69f7ef357047f8/nixl_cu12-1.5.2-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:cf3ce43cb305730e4fbdb79d1c07a6648881e71e4aea61e51e7a7bfb852adae7", size = 68654512, upload-time = "2026-10-29T19:43:29.275Z" },
+    { url = "https://files.pythonhosted.org/packages/de/59/b2b4776d3e3b879b403d51bc312cba7f7bbda47ca3764675f646171fad73/nixl_cu12-1.5.2-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:deb477622a1e82326030d658563340c1e36102d6c6241f9689912ef540028aa4", size = 66932281, upload-time = "2026-10-29T19:47:12.454Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/d0/530d7357df5c4fa664bb417d83a08c4f0658e60f07b235bd866f822295a2/nixl_cu12-1.5.2-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:dd9301bc09038d543c14e8dc77f915d7c57294e4f722febc03ff56643611db2e", size = 68655754, upload-time = "2026-10-29T19:44:14.509Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/e2/4ac2df269b3cf4b0d289bf70daf372227d1e03293854da8984b1cce33ebd/nixl_cu12-1.5.2-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:78867bd316eebbb7a417dc50a40d49cef9abbdb0affb16ea9abb982a054b659d", size = 66934020, upload-time = "2026-10-29T19:47:37.854Z" },
+    { url = "https://files.pythonhosted.org/packages/7d/74/9af8de4e45e4f243d098c12eda211195da5395f346fdc3b0c32a138a5f94/nixl_cu12-1.5.2-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:fd26dd0701166debb0ffc49ea4831f572956fff0a9565e14aa74be85a5eda870", size = 68656236, upload-time = "2026-10-29T19:44:47.661Z" },
+]
+
+[[package]]
+name = "nixl-cu13"
+version = "1.5.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy", marker = "sys_platform == 'linux'" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/16/d2/66739397843f8f60590be14513b4dbe2c382ffb4c2daa6aeb9156c64a29d/nixl_cu13-1.5.2-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:c7b3f604f6ace597e0a806926699de12cbc464c50610af75f696136a6fbad273", size = 75539693, upload-time = "2026-10-29T19:46:24.865Z" },
+    { url = "https://files.pythonhosted.org/packages/31/90/cfcad1475c05c759a47f14f8edd30ebe77db2b7fae31bcdfa098fa2cfa46/nixl_cu13-1.5.2-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:591eda3f14b72769590cd71b6b46fc5e483ef1b5a90a29a8ff464310c9cf6af2", size = 77371407, upload-time = "2026-10-29T19:43:08.287Z" },
+    { url = "https://files.pythonhosted.org/packages/00/d9/1ba9016611e3f9d773ed55fbf37fc6bb92c0d0dac6386f37e7228c76cdd1/nixl_cu13-1.5.2-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:ac83c16b59aa0027c0604ad636bd5b8a172512db09af73038be8fefdb3eca16c", size = 75548014, upload-time = "2026-10-29T19:46:56.288Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/be/e398acacfbd26dba4c720215942681746418b2999013f8a7116744f6a4b8/nixl_cu13-1.5.2-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:f1137c583df7f98997e411f386286c045b7e5c251c08198ce4f55e3f2b464fc5", size = 77375091, upload-time = "2026-10-29T19:43:42.902Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/c7/3611e8a0b59a32a02d6184f257885af6e0f1f8d3e3d71d3282ed25e0adb7/nixl_cu13-1.5.2-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:2a81b811c90dd2d462e49401f88ff3f4f8efff2e210fd2bcaba94b58302cd7a2", size = 75543556, upload-time = "2026-10-29T19:47:28.336Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/1f/38b52f1c84c1c366e60e9b7e335f7e175f22c05a4d650f400f84d01fd7f5/nixl_cu13-1.5.2-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:f0d6abd7ebb7a48650617fa65fd02cb44bf82c5e407a731764adb754fc0d16cf", size = 77376896, upload-time = "2026-10-29T19:44:24.201Z" },
 ]
 
 [[package]]
