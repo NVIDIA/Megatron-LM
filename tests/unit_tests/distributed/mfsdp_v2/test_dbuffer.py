@@ -54,8 +54,9 @@ def _init_symmetric_memory(distributed_setup, mesh, symmetric_memory: bool = Tru
         return
     if distributed_setup.device.type != "cuda":
         pytest.skip("Symmetric memory requires CUDA.")
-    # Symmetric-memory rendezvous requires an initialized NCCL communicator.
-    dist.barrier(group=mesh.get_group(0), device_ids=[distributed_setup.device.index])
+    # Symmetric-memory rendezvous requires an initialized NCCL communicator on each axis.
+    for axis in range(mesh.ndim):
+        dist.barrier(group=mesh.get_group(axis), device_ids=[distributed_setup.device.index])
 
 
 def _allocation_context(distributed_setup, mesh, symmetric_memory: bool):
@@ -841,6 +842,42 @@ def test_2d_mesh_partial_row_atomic_reduce_scatter_to_row_atomic_row_atomic(
         ),
     ]
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected)
+
+
+def test_2d_mesh_symmetric_reduce_scatter_over_both_axes(distributed_setup):
+    """Uneven reduce-scatters over both axes of a 2D mesh, in place in one symmetric buffer,
+    sum every rank's partial."""
+    if distributed_setup.world_size < 4 or distributed_setup.world_size % 2 != 0:
+        pytest.skip("2D DBuffer test requires an even world size of at least 4.")
+
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (2, distributed_setup.world_size // 2))
+    _init_symmetric_memory(distributed_setup, mesh)
+    # 38 elements do not split evenly over the ranks, so the shards are uneven.
+    shapes = [(7, 3), (2, 5), (7,)]
+    rank_scale = float(distributed_setup.rank + 1)
+    tensors = [
+        torch.full(shape, rank_scale * 10**i, device=device) for i, shape in enumerate(shapes)
+    ]
+    layout = _row_atomic_layout(tensors, mesh, ShardLayout.UNPADDED)
+    assert not layout.has_equal_shard_sizes
+    with _allocation_context(distributed_setup, mesh, True):
+        partial = DBuffer.distribute_tensors(tensors, mesh, [Partial(), Partial()], layout=layout)
+
+    # Shard placements must be a suffix, so reduce the inner axis first.
+    inner_sharded = partial.reduce_scatter(
+        1, RowAtomic(), out=partial.view([Partial(), RowAtomic()])
+    )
+    sharded = inner_sharded.reduce_scatter(
+        0, RowAtomic(), out=inner_sharded.view([RowAtomic(), RowAtomic()])
+    )
+
+    assert sharded.is_alias_of(partial)
+    scale_sum = float(distributed_setup.world_size * (distributed_setup.world_size + 1) // 2)
+    expected = [
+        torch.full(shape, scale_sum * 10**i, device=device) for i, shape in enumerate(shapes)
+    ]
+    _assert_dbuffer_local_tensors_close(sharded.allgather((0, 1)), expected)
 
 
 @pytest.mark.parametrize("destination", ["allocated", "separate", "aliased"])

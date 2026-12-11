@@ -50,16 +50,23 @@ def _multimem_from_peers(handle, src: torch.Tensor, out: torch.Tensor, start: in
 
 
 def symmetric_reduce_scatter(
-    src: torch.Tensor, out: torch.Tensor, start: int, group: dist.ProcessGroup
+    src: torch.Tensor, out: torch.Tensor, start: int, group: dist.ProcessGroup, channel: int
 ) -> None:
     """Sum ``src[start:start + out.numel()]`` over every peer of ``group`` into ``out``.
 
-    ``src`` is a symmetric-memory buffer holding each peer's partial at the same range, and
-    ``out`` may alias this rank's range of it. Uses one of:
+    Uses one of:
 
     - ``_multimem_from_peers``: NVSwitch sums the peers' partials, one 16-byte vector per
       ``multimem.ld_reduce``. Needs Triton and NVLS multicast.
     - ``_pull_from_peers``: copy every peer's partial of ``out``'s range, then sum locally.
+
+    Args:
+        src: Symmetric-memory buffer holding each peer's partial at the same range.
+        out: This rank's reduced range; may alias it in ``src``.
+        start: Element offset of ``out``'s range in ``src``.
+        group: Process group to reduce over.
+        channel: Barrier channel. Handles of one allocation share its signal pad across
+            groups, so groups that reduce from the same allocation need different channels.
     """
     handle = symm_mem.rendezvous(src, group=group.group_name)
     if not has_full_lsa_coverage(handle):
@@ -67,7 +74,7 @@ def symmetric_reduce_scatter(
             "Symmetric-memory uneven reduce_scatter() requires all peers in the process group "
             "to be LSA-accessible (within one NVLink domain)."
         )
-    handle.barrier(channel=0)
+    handle.barrier(channel=channel)
     # Each rank reads every peer's partial of its own range and writes only that range,
     # so out may alias src. The second barrier keeps peers from overwriting src while
     # others still read it.
@@ -75,4 +82,4 @@ def symmetric_reduce_scatter(
         _multimem_from_peers(handle, src, out, start)
     else:
         _pull_from_peers(handle, src, out, start)
-    handle.barrier(channel=0)
+    handle.barrier(channel=channel)
