@@ -45,11 +45,20 @@ LARGE_VOCAB = 152064
 
 def _context(temperature, top_k, top_p):
     """Stand-in dynamic context: the GPU sampling view and the real filter-flag gate."""
+    is_greedy = torch.zeros(temperature.numel(), dtype=torch.bool)
     context = SimpleNamespace(
         gpu_view=SimpleNamespace(
-            temperature=temperature.cuda(), top_k=top_k.cuda(), top_p=top_p.cuda()
+            temperature=temperature.cuda(),
+            top_k=top_k.cuda(),
+            top_p=top_p.cuda(),
+            is_greedy=is_greedy.cuda(),
         ),
-        active_request_metadata={"temperature": temperature, "top_k": top_k, "top_p": top_p},
+        active_request_metadata={
+            "temperature": temperature,
+            "top_k": top_k,
+            "top_p": top_p,
+            "is_greedy": is_greedy,
+        },
         total_request_count=temperature.numel(),
         paused_request_count=0,
     )

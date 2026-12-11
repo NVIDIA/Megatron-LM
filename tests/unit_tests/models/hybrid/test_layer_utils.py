@@ -4,6 +4,7 @@ import pytest
 
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
+from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
 from megatron.core.transformer import TransformerConfig
@@ -18,6 +19,7 @@ from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 _EXPECTED_LAYER_CONFIG_TYPES = [
     (layer_utils.Symbols.MAMBA, MambaLayerConfig),
     (layer_utils.Symbols.GDN, GDNLayerConfig),
+    (layer_utils.Symbols.KDA, KDALayerConfig),
     (layer_utils.Symbols.ATTENTION, AttentionLayerConfig),
     (layer_utils.Symbols.DS_ATTENTION, DSALayerConfig),
     (layer_utils.Symbols.CSA, CSALayerConfig),
@@ -66,6 +68,7 @@ class TestSymbols:
             layer_utils.Symbols.DS_ATTENTION,
             layer_utils.Symbols.GDN,
             layer_utils.Symbols.HCA,
+            layer_utils.Symbols.KDA,
             layer_utils.Symbols.MAMBA,
             layer_utils.Symbols.MLA,
             layer_utils.Symbols.MLP,
@@ -84,6 +87,26 @@ class TestSymbols:
     def test_dsv4_symbols_map_to_fixed_compress_ratios(self):
         assert layer_utils.Symbols.DSV4_COMPRESS_RATIO_MAP == _DSV4_COMPRESS_RATIOS
 
+    def test_every_layer_symbol_has_one_inference_cache_class(self):
+        """Each layer type keeps its dynamic-inference state in the KV cache or the
+        recurrent-state cache, keeps none, or does not support inference yet.
+
+        A new layer symbol fails this test until it is placed in exactly one class, so that
+        `DynamicInferenceContext` gives it cache space only by decision.
+        """
+        symbols = layer_utils.Symbols
+        cache_classes = [
+            symbols.KV_CACHE_LAYERS,
+            symbols.RECURRENT_STATE_LAYERS,
+            # MLP and MoE layers keep no per-request state.
+            {symbols.MLP, symbols.MOE},
+            # KimiDeltaAttention raises on any inference context, and DSv4HybridAttention
+            # (CSA, HCA, WINDOW) asserts it gets none.
+            {symbols.KDA, symbols.CSA, symbols.HCA, symbols.WINDOW},
+        ]
+        classified = [symbol for cache_class in cache_classes for symbol in cache_class]
+        assert sorted(classified) == sorted(symbols.name_sorted_valid_layer_symbols())
+
 
 @pytest.mark.internal
 class TestCreateLayerConfig:
@@ -97,8 +120,8 @@ class TestCreateLayerConfig:
 
         assert type(layer_config) is config_type
         assert layer_config is not config
-        expected_extra_keys = {"compress_ratio"} if config_type is CSALayerConfig else set()
-        assert set(layer_config.__dict__) == set(config.__dict__) | expected_extra_keys
+        # Layer-specific defaults can add fields beyond the copied source config.
+        assert vars(config).keys() <= vars(layer_config).keys()
         assert layer_config.num_layers == config.num_layers
         assert layer_config.hidden_size == config.hidden_size
         assert layer_config.num_attention_heads == config.num_attention_heads
