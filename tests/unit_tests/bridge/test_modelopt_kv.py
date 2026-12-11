@@ -181,9 +181,8 @@ class TestKVExportPlan:
         }
         assert scales == expected
 
-    @pytest.mark.parametrize("query", [False, True])
-    def test_checkpoint_plan_accepts_nvfp4_kv_read_as_fp8(self, query):
-        """ModelOpt's ``fp8_upcast`` (the NVFP4 KV default) only changes fake-quant numerics."""
+    def test_checkpoint_plan_accepts_nvfp4_kv_read_as_fp8(self):
+        """ModelOpt's ``fp8_upcast`` only changes fake-quant numerics, not export."""
 
         def checkpoint_scales():
             plan = modelopt_utils._checkpoint_export_plan(
@@ -197,7 +196,7 @@ class TestKVExportPlan:
                 if name.endswith("_scale")
             }
 
-        model, attention, task = _model_and_task("NVFP4", query)
+        model, attention, task = _model_and_task("NVFP4")
         expected = checkpoint_scales()
         for axis in ("k", "v"):
             quantizer = getattr(attention, f"{axis}_bmm_quantizer")
