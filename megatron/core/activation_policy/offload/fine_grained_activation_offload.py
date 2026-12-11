@@ -2,9 +2,11 @@
 
 import logging
 import math
+import weakref
 from collections import defaultdict, deque
 from contextlib import nullcontext
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
+from weakref import WeakKeyDictionary
 
 import torch
 from torch.autograd.graph import saved_tensors_hooks
@@ -51,6 +53,35 @@ def _te_do_not_offload(tensor):
         data_tensor is not None and getattr(data_tensor, "_TE_do_not_offload", False)
         for data_tensor in data_tensors
     )
+
+
+def _collect_cuda_storage_ids(obj: Any, storage_ids: Optional[Set[int]] = None) -> Set[int]:
+    """Collect underlying CUDA storage identifiers from a tensor or nested container."""
+    if storage_ids is None:
+        storage_ids = set()
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
+            try:
+                storage = obj.untyped_storage()
+            except (RuntimeError, NotImplementedError):
+                storage = None
+            if storage is not None and storage.nbytes() > 0:
+                storage_ids.add(storage._cdata)
+            if hasattr(obj, "get_data_tensors"):
+                try:
+                    data_tensors = obj.get_data_tensors()
+                except Exception:  # pragma: no cover - best effort for third-party tensor wrappers
+                    data_tensors = ()
+                for data_tensor in data_tensors:
+                    if isinstance(data_tensor, torch.Tensor) and data_tensor is not obj:
+                        _collect_cuda_storage_ids(data_tensor, storage_ids)
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            _collect_cuda_storage_ids(item, storage_ids)
+    elif isinstance(obj, dict):
+        for item in obj.values():
+            _collect_cuda_storage_ids(item, storage_ids)
+    return storage_ids
 
 
 def print_offload_summary_table(
@@ -533,6 +564,11 @@ class PipelineOffloadManager:
         return cls.OFFLOAD_MGR
 
     @classmethod
+    def get_existing_instance(cls):
+        """Return the singleton instance if initialized, else None."""
+        return cls.OFFLOAD_MGR
+
+    @classmethod
     def reset_instance(cls):
         """Reset the singleton instance of PipelineOffloadManager."""
         cls.OFFLOAD_MGR = None
@@ -550,6 +586,11 @@ class PipelineOffloadManager:
         # Shared CPU tensor pool for all chunks to improve reuse efficiency
         self._cpu_tensor_pool = OffloadTensorPool(device="cpu", pin_memory=True)
         self._offload_buffer_size_gib = None
+
+        # Storage identifiers (UntypedStorage._cdata) owned by active CUDA graphs that
+        # must never be force-released via untyped_storage().resize_(0).
+        self._non_releasable_storage_counts: Dict[int, int] = defaultdict(int)
+        self._non_releasable_storages_by_owner: WeakKeyDictionary = WeakKeyDictionary()
 
         # Whether the manager is in warmup phase.
         self._is_warmup = True
@@ -609,6 +650,51 @@ class PipelineOffloadManager:
         for group_hook, name, forced_released_tensors in self._delayed_offload_groups:
             group_hook(name, forced_released_tensors)
         self._delayed_offload_groups = []
+
+    def register_non_releasable_outputs(self, owner: Any, outputs: Any) -> None:
+        """Protect CUDA storages returned by ``owner`` (e.g. a CUDA graph) from force-release."""
+        storage_ids = _collect_cuda_storage_ids(outputs)
+        if not storage_ids:
+            return
+        tracked = self._non_releasable_storages_by_owner.get(owner)
+        if tracked is None:
+            tracked = set()
+            self._non_releasable_storages_by_owner[owner] = tracked
+            counts = self._non_releasable_storage_counts
+
+            def _cleanup(tracked_set=tracked, count_map=counts):
+                for sid in tracked_set:
+                    remaining = count_map.get(sid, 0) - 1
+                    if remaining <= 0:
+                        count_map.pop(sid, None)
+                    else:
+                        count_map[sid] = remaining
+                tracked_set.clear()
+
+            weakref.finalize(owner, _cleanup)
+
+        new_ids = storage_ids - tracked
+        if new_ids:
+            tracked.update(new_ids)
+            for sid in new_ids:
+                self._non_releasable_storage_counts[sid] += 1
+
+    def unregister_non_releasable_outputs(self, owner: Any) -> None:
+        """Release non-releasable storage protection previously registered for ``owner``."""
+        tracked = self._non_releasable_storages_by_owner.pop(owner, None)
+        if not tracked:
+            return
+        for sid in tracked:
+            remaining = self._non_releasable_storage_counts.get(sid, 0) - 1
+            if remaining <= 0:
+                self._non_releasable_storage_counts.pop(sid, None)
+            else:
+                self._non_releasable_storage_counts[sid] = remaining
+        tracked.clear()
+
+    def is_storage_non_releasable(self, storage: torch.UntypedStorage) -> bool:
+        """Return whether ``storage`` is owned by an active CUDA graph and must not be resized."""
+        return storage._cdata in self._non_releasable_storage_counts
 
     def reset(self, process_group: Optional[torch.distributed.ProcessGroup] = None):
         """Reset manager state for a new training iteration."""
@@ -1361,6 +1447,27 @@ class ChunkOffloadHandler:
 
         return True
 
+    def _can_force_release_tensor(self, tensor: torch.Tensor) -> bool:
+        """Return whether ``tensor``'s storage can be safely released via ``resize_(0)``.
+
+        Non-resizable storages (such as PyTorch/TE CUDA-graph private-pool outputs or
+        externally owned buffers) raise ``RuntimeError`` on ``resize_(0)``. Even when a
+        CUDA-graph static output storage reports ``resizable() == True``, resizing it to 0
+        frees the graph's persistent output buffer and breaks subsequent graph replays.
+        """
+        if not self.tensor_need_offloading_checker(tensor):
+            return False
+        try:
+            storage = tensor.untyped_storage()
+        except (RuntimeError, NotImplementedError):
+            return False
+        if not storage.resizable() or storage.nbytes() == 0:
+            return False
+        manager = PipelineOffloadManager.get_existing_instance()
+        if manager is not None and manager.is_storage_non_releasable(storage):
+            return False
+        return True
+
     def bulk_offload(self, name, forced_released_tensors):
         """Offload a group of tensors and optionally release their GPU memory."""
         debug_rank("----bulk_offload")
@@ -1380,7 +1487,7 @@ class ChunkOffloadHandler:
             if len(forced_released_tensors) > 0:
                 cur_stream = torch.cuda.current_stream()
                 for release_tensor in forced_released_tensors:
-                    if self.tensor_need_offloading_checker(release_tensor):
+                    if self._can_force_release_tensor(release_tensor):
                         # Ensure tensor is not in use before freeing
                         release_tensor.record_stream(cur_stream)
                         release_tensor.untyped_storage().resize_(0)

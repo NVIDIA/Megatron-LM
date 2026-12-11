@@ -2054,3 +2054,264 @@ def test_offload_resident_groups_preserve_forward_chunks(monkeypatch, fraction):
         torch.cuda.synchronize()
         off_interface.reset_instance()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+def test_bulk_offload_skips_non_resizable_forced_released_tensor():
+    """Force-releasing a non-resizable storage (CUDA-graph static pool / DLPack) must not crash.
+
+    Regression test for #7009: bulk_offload() must skip untyped_storage().resize_(0) when a
+    forced_released_tensors entry has non-resizable storage, while still offloading the saved
+    activation to CPU for exact backward gradients and still force-releasing normal resizable
+    tensors in the same call.
+    """
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    off_interface.reset_instance()
+    try:
+        torch.manual_seed(42)
+        backing = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+        non_resizable = torch.from_dlpack(backing).requires_grad_(True)
+        assert not non_resizable.untyped_storage().resizable()
+        resizable_aux = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+        assert resizable_aux.untyped_storage().resizable()
+
+        weight = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        ref_in = backing.detach().clone().requires_grad_(True)
+        ref_w = weight.detach().clone().requires_grad_(True)
+        (ref_in @ ref_w).float().sum().backward()
+
+        off_interface.init_chunk_handler(
+            pp_rank=0,
+            vp_size=None,
+            vp_stage=None,
+            min_offloaded_tensor_size=1,
+            delta_offload_bytes_across_pp_ranks=0,
+            activation_offload_fraction=1.0,
+        )
+        scope = off_interface(True, non_resizable, "expert_fc1")
+        with scope as x:
+            fc1_out = x @ weight
+        fc1_out = scope.group_offload(fc1_out, forced_released_tensors=[x, resizable_aux])
+
+        # Non-resizable tensor stays intact; normal resizable tensor is still freed.
+        assert non_resizable.untyped_storage().nbytes() == backing.untyped_storage().nbytes()
+        assert resizable_aux.untyped_storage().nbytes() == 0
+
+        fc1_out.float().sum().backward()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(weight.grad, ref_w.grad, rtol=0, atol=0)
+        torch.testing.assert_close(non_resizable.grad, ref_in.grad, rtol=0, atol=0)
+    finally:
+        torch.cuda.synchronize()
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+def test_bulk_offload_preserves_te_cuda_graph_static_output_across_replays(monkeypatch):
+    """Force-releasing a TE CUDA-graph static output must preserve the graph buffer across replays.
+
+    Even when a CUDA-graph static output reports untyped_storage().resizable() == True, calling
+    untyped_storage().resize_(0) frees the graph's persistent output buffer and crashes subsequent
+    replays (unallocated data / CUDA illegal memory access). Tracking graph output storages by
+    storage._cdata survives view and autograd wrapper rebinding while keeping CPU offload exact
+    across multiple microbatches.
+    """
+    import inspect
+    import types
+
+    import transformer_engine.pytorch as te
+
+    from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
+
+    # Older PyTorch builds (< 2.9) do not accept external=True on torch.cuda.Event.
+    if "external" not in inspect.signature(torch.cuda.Event).parameters:
+        orig_event = torch.cuda.Event
+
+        def _compat_event(*args, external=False, **kwargs):
+            del external
+            return orig_event(*args, **kwargs)
+
+        monkeypatch.setattr(torch.cuda, "Event", _compat_event)
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    off_interface.reset_instance()
+
+    class _ProjWithMicrobatchArg(torch.nn.Module):
+        def __init__(self, hidden_size: int):
+            super().__init__()
+            self.linear = torch.nn.Linear(
+                hidden_size, hidden_size, device="cuda", dtype=torch.bfloat16
+            )
+
+        def forward(self, hidden_states: torch.Tensor, is_first_microbatch: bool = True):
+            del is_first_microbatch
+            return self.linear(hidden_states)
+
+    class _GraphedPreprocess(TECudaGraphMixin, torch.nn.Module):
+        def __init__(self, hidden_size: int):
+            self.config = types.SimpleNamespace(
+                cuda_graph_impl="transformer_engine",
+                fine_grained_activation_offloading=True,
+                delay_offload_until_cuda_graph=False,
+                sequence_packing_scheduler="none",
+                pipeline_model_parallel_size=1,
+            )
+            super().__init__()
+            self.proj = _ProjWithMicrobatchArg(hidden_size)
+
+        def forward(self, hidden_states: torch.Tensor, **kwargs):
+            return self.proj(hidden_states)
+
+    try:
+        torch.manual_seed(7)
+        hidden = 128
+        pre = _GraphedPreprocess(hidden).train()
+        fc1 = torch.nn.Linear(hidden, hidden * 2, device="cuda", dtype=torch.bfloat16)
+
+        # Reference TE-graphed baseline (offloading disabled) with identical weights.
+        ref_pre = _ProjWithMicrobatchArg(hidden).train()
+        ref_pre.load_state_dict(pre.proj.state_dict())
+        ref_fc1 = torch.nn.Linear(hidden, hidden * 2, device="cuda", dtype=torch.bfloat16)
+        ref_fc1.load_state_dict(fc1.state_dict())
+
+        # Capture 1 TE CUDA graph slot (reused across consecutive steps and microbatches).
+        sample = torch.randn(64, hidden, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        pre.te_cuda_graphs = [te.make_graphed_callables(pre.proj, (sample,))]
+        ref_graphed_pre = te.make_graphed_callables(ref_pre, (sample,))
+
+        # Run 3 iterations, each with 2 sequential microbatches reusing the same graph slot.
+        for _step in range(3):
+            off_interface.reset()
+            pre.zero_grad(set_to_none=False)
+            fc1.zero_grad(set_to_none=False)
+            ref_pre.zero_grad(set_to_none=False)
+            ref_fc1.zero_grad(set_to_none=False)
+
+            mb_inputs = [
+                torch.randn(64, hidden, device="cuda", dtype=torch.bfloat16) for _ in range(2)
+            ]
+            # Graphed baseline (no offloading).
+            ref_outs = []
+            for x in mb_inputs:
+                x_ref = x.detach().clone().requires_grad_(True)
+                y_ref = ref_fc1(ref_graphed_pre(x_ref).view(-1, hidden))
+                ref_outs.append(y_ref)
+                y_ref.float().sum().backward()
+
+            # Graphed preprocess + expert_fc1 fine-grained offload with forced release.
+            off_outs = []
+            for mb_idx, x in enumerate(mb_inputs):
+                off_interface.init_chunk_handler(
+                    pp_rank=0,
+                    vp_size=None,
+                    vp_stage=None,
+                    min_offloaded_tensor_size=1,
+                    delta_offload_bytes_across_pp_ranks=0,
+                    activation_offload_fraction=1.0,
+                )
+                pre.te_cuda_graph_current_microbatch = mb_idx
+                x_in = x.detach().clone().requires_grad_(True)
+                # Replay goes through TECudaGraphMixin._te_cuda_graph_replay; pass a .view()
+                # to ensure storage-level tracking survives fresh Python Tensor wrappers.
+                permuted = pre(x_in).view(-1, hidden)
+                expected_nbytes = permuted.untyped_storage().nbytes()
+                assert expected_nbytes > 0 and permuted.data_ptr() != 0
+
+                scope = off_interface(True, permuted, "expert_fc1")
+                with scope as h:
+                    fc1_out = fc1(h)
+                fc1_out = scope.group_offload(fc1_out, forced_released_tensors=[h])
+
+                # Static CUDA-graph buffer must remain allocated after forced release.
+                assert permuted.untyped_storage().nbytes() == expected_nbytes
+                assert permuted.data_ptr() != 0
+                off_outs.append(fc1_out)
+                fc1_out.float().sum().backward()
+
+            torch.cuda.synchronize()
+
+            for o_off, o_ref in zip(off_outs, ref_outs):
+                torch.testing.assert_close(o_off, o_ref, rtol=0, atol=0)
+            torch.testing.assert_close(fc1.weight.grad, ref_fc1.weight.grad, rtol=0, atol=0)
+            torch.testing.assert_close(
+                pre.proj.linear.weight.grad, ref_pre.linear.weight.grad, rtol=0, atol=0
+            )
+
+        # Deleting CUDA graphs must unregister protected storage IDs cleanly.
+        mgr = PipelineOffloadManager.get_instance()
+        assert len(mgr._non_releasable_storage_counts) > 0
+        pre.te_cuda_graphs = []
+        pre._after_te_cuda_graphs_deleted()
+        assert len(mgr._non_releasable_storage_counts) == 0
+    finally:
+        torch.cuda.synchronize()
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+def test_non_releasable_storage_refcount_and_gc_cleanup():
+    """Non-releasable storage protection refcounts shared owners and cleans up on unregister/GC."""
+    import gc
+
+    off_interface.reset_instance()
+    try:
+        mgr = PipelineOffloadManager.get_instance()
+        t = torch.randn(32, 32, device="cuda", dtype=torch.bfloat16)
+        storage = t.untyped_storage()
+
+        class _Owner:
+            pass
+
+        owner1 = _Owner()
+        owner2 = _Owner()
+
+        # Idempotent duplicate registration for same owner + refcounting across two owners.
+        mgr.register_non_releasable_outputs(owner1, (t, t.view(-1)))
+        mgr.register_non_releasable_outputs(owner1, [t])
+        mgr.register_non_releasable_outputs(owner2, {"out": t})
+        assert mgr.is_storage_non_releasable(storage)
+        assert mgr._non_releasable_storage_counts[storage._cdata] == 2
+
+        mgr.unregister_non_releasable_outputs(owner1)
+        assert mgr.is_storage_non_releasable(storage)
+        assert mgr._non_releasable_storage_counts[storage._cdata] == 1
+
+        # Dropping the last owner without explicit unregister triggers weakref.finalize cleanup.
+        del owner2
+        gc.collect()
+        assert not mgr.is_storage_non_releasable(storage)
+        assert storage._cdata not in mgr._non_releasable_storage_counts
+    finally:
+        off_interface.reset_instance()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+def test_bulk_offload_handles_already_released_forced_tensor():
+    """Passing duplicate or already-resized forced_released_tensors entries must be idempotent."""
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    off_interface.reset_instance()
+    try:
+        off_interface.init_chunk_handler(
+            pp_rank=0,
+            vp_size=None,
+            vp_stage=None,
+            min_offloaded_tensor_size=1,
+            delta_offload_bytes_across_pp_ranks=0,
+            activation_offload_fraction=1.0,
+        )
+        x = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        w = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        scope = off_interface(True, x, "expert_fc1")
+        with scope as h:
+            out = h @ w
+        # Pass the same underlying storage twice (original + view).
+        out = scope.group_offload(out, forced_released_tensors=[h, h.view(-1)])
+        assert h.untyped_storage().nbytes() == 0
+        out.float().sum().backward()
+        torch.cuda.synchronize()
+    finally:
+        torch.cuda.synchronize()
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()

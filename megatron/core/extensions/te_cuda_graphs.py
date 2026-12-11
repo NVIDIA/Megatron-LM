@@ -104,6 +104,14 @@ class TECudaGraphOffloadingInterface:
         """Exit CUDA graph replay mode."""
         self._manager.defer_group_commits = False
 
+    def register_non_releasable_outputs(self, owner, outputs) -> None:
+        """Mark CUDA-graph static outputs owned by ``owner`` as non-releasable."""
+        self._manager.register_non_releasable_outputs(owner, outputs)
+
+    def unregister_non_releasable_outputs(self, owner) -> None:
+        """Clear non-releasable output protection previously registered for ``owner``."""
+        self._manager.unregister_non_releasable_outputs(owner)
+
 
 class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
     """Synchronize TE CUDA graph backward with activation reloads.
@@ -354,6 +362,8 @@ class TECudaGraphMixin:
 
         try:
             cuda_graph_output = replay_graph()
+            if off_interface is not None:
+                off_interface.register_non_releasable_outputs(self, cuda_graph_output)
             # Flush delayed offload groups from previous layers after graph replay.
             # The CPU is idle during the sync between graph replay and a2a comm,
             # so we use that time to execute the delayed offload operations.
@@ -399,8 +409,14 @@ class TECudaGraphMixin:
         graph replay on the current stream. No-op by default."""
 
     def _after_te_cuda_graphs_deleted(self):
-        """Release state that this module's TE CUDA graphs pinned, after the graphs were deleted.
-        No-op by default."""
+        """Release state that this module's TE CUDA graphs pinned, after the graphs were deleted."""
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+            PipelineOffloadManager,
+        )
+
+        manager = PipelineOffloadManager.get_existing_instance()
+        if manager is not None:
+            manager.unregister_non_releasable_outputs(self)
 
     def _get_te_cuda_graph_replay_args(self, hidden_states: torch.Tensor, *args, **kwargs):
         """Validate the module's tensor inputs and add TE execution metadata."""

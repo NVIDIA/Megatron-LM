@@ -948,6 +948,11 @@ def delete_cuda_graphs():
     if runners:
         # Replay can still be using external constants when graph destruction is requested.
         torch.cuda.synchronize()
+    from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+        PipelineOffloadManager,
+    )
+
+    offload_manager = PipelineOffloadManager.get_existing_instance()
     for runner in runners:
         assert isinstance(runner, _CudaGraphRunner)
 
@@ -968,6 +973,8 @@ def delete_cuda_graphs():
         runner.fwd_graph_output_surface = None
         runner.mempool = None
         runner._gtp_fwd_params_to_ensure_ready = ()
+        if offload_manager is not None:
+            offload_manager.unregister_non_releasable_outputs(runner)
 
     # Reset global tracking state
     _CudagraphGlobalRecord.cudagraph_created = False
@@ -2001,6 +2008,14 @@ class _CudaGraphRunner(torch.nn.Module):
         out = _CudagraphReplayNode.apply(self, is_first_microbatch, *func_args)
         # The replay node has the same custom-autograd output-view behavior as the record node.
         out = self._make_pipeline_output_viewless(out)
+
+        from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+            PipelineOffloadManager,
+        )
+
+        offload_manager = PipelineOffloadManager.get_existing_instance()
+        if offload_manager is not None:
+            offload_manager.register_non_releasable_outputs(self, out)
 
         out_iter = iter(self.to_list(out))
         fwd_outputs = self.to_list(self.fwd_graph_outputs)
