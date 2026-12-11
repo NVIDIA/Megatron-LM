@@ -1786,6 +1786,8 @@ def validate_args(args, defaults={}):
         tensor_model_parallel_size=args.tensor_model_parallel_size,
         expert_model_parallel_size=args.expert_model_parallel_size,
         expert_tensor_parallel_size=args.expert_tensor_parallel_size,
+        batch_invariant_peer_tp_size=args.batch_invariant_peer_tp_size,
+        moe_ep_invariant_combine=args.moe_ep_invariant_combine,
         inference_shards=args.inference_shards,
         world_size=args.world_size,
     )

@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import argparse
+import math
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -330,6 +331,8 @@ class RLConfig:
         tensor_model_parallel_size: int,
         expert_model_parallel_size: int,
         expert_tensor_parallel_size: int,
+        batch_invariant_peer_tp_size: int | None,
+        moe_ep_invariant_combine: bool,
         inference_shards: str | None,
         world_size: int,
     ) -> int | None:
@@ -337,15 +340,21 @@ class RLConfig:
         and return the EP size of the MoE combine that training reproduces
         (TransformerConfig.batch_invariant_moe_combine_ep_size).
 
-        Returns None outside batch-invariant RL with MoE. Raises ValueError for a rollout layout
-        whose reductions training cannot reproduce bit for bit:
+        Rollout models copy training's config, batch_invariant_peer_tp_size and
+        moe_ep_invariant_combine included. Returns None outside batch-invariant RL with MoE, and
+        with moe_ep_invariant_combine, whose combine does not depend on the EP size. Raises
+        ValueError for a rollout layout whose reductions training cannot reproduce bit for bit:
 
-        * A TP or expert-TP size other than training's: it sets how each row-parallel GEMM
-          splits its reduction.
-        * Inference-optimized MoE rollouts with expert TP > 1: their combine adds the expert-TP
-          partials and the EP partials in one rank-order sum.
-        * Inference-optimized MoE rollouts at several EP sizes: each rollout EP rank rounds the
-          sum over its experts to one partial, and training can reproduce one such partition.
+        * A TP size whose row-parallel GEMMs split their reduction differently from training's:
+          into TP partials, or with batch_invariant_peer_tp_size (TE and inference-optimized
+          linears) into lcm(TP, peer TP) shards.
+        * An expert-TP size other than training's: it sets how each expert's output projection
+          splits its reduction, and neither option covers expert linears.
+        * Without moe_ep_invariant_combine, inference-optimized MoE rollouts with expert TP > 1,
+          whose combine adds the expert-TP partials and the EP partials in one rank-order sum,
+          or at several EP sizes, since each rollout EP rank rounds the sum over its experts to
+          one partial and training can reproduce one such partition.
+        * With moe_ep_invariant_combine, a rollout EP size its combine tree does not support.
 
         TE and local rollout models combine with the same batch-invariant unpermute as
         training, on the partition this returns, so their EP sizes are free.
@@ -359,13 +368,39 @@ class RLConfig:
             inference_shards=inference_shards,
             world_size=world_size,
         )
+        # TE and inference-optimized row-parallel linears reduce over
+        # TransformerConfig.batch_invariant_tp_shards, lcm(TP, peer TP); local linears reduce one
+        # partial per rank.
+        peer_tp = batch_invariant_peer_tp_size if transformer_impl != "local" else None
+
+        def tp_partition(tp: int) -> int:
+            return tp if peer_tp is None else math.lcm(tp, peer_tp)
+
         rollout_tp = sorted({tp for tp, _, _ in layouts})
-        if rollout_tp != [tensor_model_parallel_size]:
+        if {tp_partition(tp) for tp in rollout_tp} != {tp_partition(tensor_model_parallel_size)}:
+            common_tp = math.lcm(tensor_model_parallel_size, *rollout_tp)
+            if transformer_impl == "local":
+                remedy = (
+                    "--batch-invariant-peer-tp-size needs --transformer-impl transformer_engine or "
+                    "inference_optimized: local linears reduce one partial per rank."
+                )
+            else:
+                remedy = (
+                    f"Set --batch-invariant-peer-tp-size {common_tp}; rollout models copy it, so "
+                    f"every model then reduces over {common_tp} shards."
+                )
+            peer_note = (
+                f" with --batch-invariant-peer-tp-size {batch_invariant_peer_tp_size}"
+                if batch_invariant_peer_tp_size is not None
+                else ""
+            )
             raise ValueError(
-                "Batch-invariant RL requires rollouts at the training tensor-parallel size "
-                f"({tensor_model_parallel_size}); the rollout models use {rollout_tp}. The TP size "
-                "sets how each row-parallel GEMM splits its reduction, so rollouts at another TP "
-                "cannot reproduce training's log-probs bit for bit."
+                "Batch-invariant RL requires rollouts whose row-parallel GEMMs split their "
+                "reductions as training's do: at the training tensor-parallel size "
+                f"({tensor_model_parallel_size}), or on the common partition that "
+                "--batch-invariant-peer-tp-size gives every model. The rollout models use TP "
+                f"{rollout_tp}{peer_note}, so they cannot reproduce training's log-probs bit for "
+                f"bit. {remedy}"
             )
         if not num_moe_experts:
             return None
@@ -375,8 +410,18 @@ class RLConfig:
                 "Batch-invariant RL with MoE requires rollouts at the training expert "
                 f"tensor-parallel size ({expert_tensor_parallel_size}; it defaults to the TP "
                 f"size); the rollout models use {rollout_expt_tp}. It sets how each expert's "
-                "output projection splits its reduction."
+                "output projection splits its reduction, which neither "
+                "--batch-invariant-peer-tp-size (non-expert linears) nor "
+                "--moe-ep-invariant-combine changes."
             )
+        if moe_ep_invariant_combine:
+            # The combine tree gives the same bits at every EP size it supports. TransformerConfig
+            # checks training's EP; rollout models copy its config without that check.
+            from megatron.core.transformer.moe.ep_invariant_combine import check_ep_size
+
+            for ep in sorted({ep for _, ep, _ in layouts}):
+                check_ep_size(num_moe_experts, ep)
+            return None
         if transformer_impl != "inference_optimized":
             # Rollout models build their configs from training's, so they combine on this
             # partition too, whatever their own EP size.
@@ -385,17 +430,20 @@ class RLConfig:
             raise ValueError(
                 "Batch-invariant RL with inference-optimized MoE requires "
                 f"expert_tensor_parallel_size 1 (got {expert_tensor_parallel_size}; it defaults "
-                "to the TP size): the rollouts' combine adds the expert-TP partials and the "
-                "expert-parallel partials in one rank-order sum, which training's combine cannot "
-                "reproduce."
+                "to the TP size) or --moe-ep-invariant-combine: the rollouts' default combine adds "
+                "the expert-TP partials and the expert-parallel partials in one rank-order sum, "
+                "which training's combine cannot reproduce. --moe-ep-invariant-combine sums over "
+                "expert TP before its combine, as training does."
             )
         rollout_ep = sorted({ep for _, ep, _ in layouts})
         if len(rollout_ep) != 1:
             raise ValueError(
                 "Batch-invariant RL with inference-optimized MoE requires one expert-parallel "
-                f"size across the rollout models; they use {rollout_ep}. Each rollout EP rank "
-                "rounds the sum over its experts to one partial, and training's combine can "
-                "reproduce only one such partition."
+                "size across the rollout models, or --moe-ep-invariant-combine; they use "
+                f"{rollout_ep}. Each rollout EP rank rounds the sum over its experts to one "
+                "partial, and training's combine can reproduce only one such partition. "
+                "--moe-ep-invariant-combine gives the same bits at every power-of-two EP size "
+                "that divides the expert count."
             )
         return rollout_ep[0]
 

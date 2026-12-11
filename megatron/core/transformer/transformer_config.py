@@ -1663,7 +1663,9 @@ class TransformerConfig(ModelParallelConfig):
     experts to one fp32 partial before the cross-rank reduction, so the bits depend on
     the EP size. RL derives it from its rollout layout when the config is built
     (RLConfig.batch_invariant_moe_combine_ep_size), so every config copied from this one
-    (rollout models, per-layer configs) carries it. None uses the layer's own EP size."""
+    (rollout models, per-layer configs) carries it. None uses the layer's own EP size.
+    moe_ep_invariant_combine does not use it: its combine gives the same bits at every EP
+    size, so RL leaves it None."""
 
     use_te_activation_func: bool = False
     """Whether to use ffn activation functions implemented by TransformerEngine"""
