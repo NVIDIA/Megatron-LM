@@ -20,9 +20,11 @@ class TrainState(Stateful):
     consumed_train_samples: int = 0
     skipped_train_samples: int = 0
     consumed_valid_samples: int = 0
-    num_floating_point_operations_so_far: int = 0
+    # NaN records that some training steps have no FLOP estimate. Preserve it on
+    # resume rather than presenting a partial total as the full run's compute.
+    num_floating_point_operations_so_far: float = 0.0
     # FLOPs at the start of this run; derived on resume, not checkpointed.
-    resume_num_floating_point_operations: int = 0
+    resume_num_floating_point_operations: float = 0.0
     do_train: bool = False
     do_valid: bool = False
     do_test: bool = False
@@ -69,7 +71,7 @@ class TrainState(Stateful):
         self.consumed_train_samples = state_dict["consumed_train_samples"].item()
         self.skipped_train_samples = state_dict["skipped_train_samples"].item()
         self.consumed_valid_samples = state_dict["consumed_valid_samples"].item()
-        self.num_floating_point_operations_so_far = int(
+        self.num_floating_point_operations_so_far = float(
             state_dict["floating_point_operations_so_far"].item()
         )
         self.release = state_dict.get("release", torch.tensor(False, dtype=torch.bool)).item()
