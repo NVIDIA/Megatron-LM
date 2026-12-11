@@ -13,19 +13,25 @@ from torch import nn
 
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelGroupedLinear,
+    TEFusedMLP,
+    TEFusedMLPWithGroupedLinear,
+    TELayerNormColumnParallelLinear,
     TELinear,
     TEQuantizationParams,
     TEQuantizationRecipe,
+    TERowParallelLinear,
 )
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.peft.adapters import ParallelLinearAdapter
 from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
 from megatron.core.transformer.peft.fused_lora import TEFusedLoRALinear, TEFusedLoRAMergeLinear
 from megatron.core.transformer.peft.lora import LoRALinear
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.utils import is_te_min_version
 from megatron.training.peft import LoRAConfig
 from megatron.training.peft.transform import apply_lora
 from tests.unit_tests.test_utilities import Utils
@@ -98,6 +104,83 @@ def make_fused_layer(groups, merge_only=False, dtype=torch.bfloat16, deferred_bi
     if merge_only:
         layer = TEFusedLoRAMergeLinear(layer.to_wrap, layer.adapter, pg_collection=groups)
     return layer
+
+
+def make_fused_lora_mlp(groups, grouped=False):
+    """Build the actual fused dense MLP selected by native recipes, then attach LoRA."""
+    if grouped and not is_te_min_version("2.14.0"):
+        pytest.skip("Grouped dense MLP fusion requires Transformer Engine >= 2.14")
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=4,
+        ffn_hidden_size=128,
+        gated_linear_unit=True,
+        activation_func=torch.nn.functional.silu,
+        add_bias_linear=False,
+        bias_activation_fusion=False,
+        gradient_accumulation_fusion=False,
+        use_transformer_engine_op_fuser=True,
+    )
+    cls = TEFusedMLPWithGroupedLinear if grouped else TEFusedMLP
+    model = cls(
+        config,
+        MLPSubmodules(linear_fc1=TELayerNormColumnParallelLinear, linear_fc2=TERowParallelLinear),
+        tp_group=groups.tp,
+    ).cuda()
+    apply_lora(
+        model, LoRAConfig(dim=16, alpha=32, lora_B_init_method="normal"), pg_collection=groups
+    )
+    return model
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_fused_dense_mlp_lora_forward_backward(groups, grouped):
+    mlp = make_fused_lora_mlp(groups, grouped)
+    x = torch.randn(256, 1, 64, device="cuda", requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_()
+    actual, bias = mlp(x)
+    assert bias is None
+
+    # Independent reference: norm -> (FC1 + LoRA) -> SwiGLU -> (FC2 + LoRA).
+    fc1, fc2 = mlp.linear_fc1, mlp.linear_fc2
+    normalized = torch.nn.functional.layer_norm(
+        ref_x,
+        (64,),
+        fc1.to_wrap.layer_norm_weight,
+        fc1.to_wrap.layer_norm_bias,
+        mlp.config.layernorm_epsilon,
+    )
+
+    def projection(value, layer):
+        adapter = layer.adapter
+        return torch.nn.functional.linear(value, layer.to_wrap.weight) + (
+            torch.nn.functional.linear(
+                torch.nn.functional.linear(value, adapter.linear_in.weight),
+                adapter.linear_out.weight,
+            )
+            * (adapter.alpha / adapter.dim)
+        )
+
+    gate, up = projection(normalized, fc1).chunk(2, dim=-1)
+    expected = projection(torch.nn.functional.silu(gate) * up, fc2)
+
+    def compare(actual, expected):
+        # TE can use TF32 independently of PyTorch's precision setting. Compare
+        # normalized error through the composed MLP, including cancellation near zero.
+        error = torch.linalg.vector_norm(actual - expected)
+        norm = torch.linalg.vector_norm(expected)
+        assert error <= 0.003 * norm + 1e-6, (error.item(), norm.item())
+
+    compare(actual, expected)
+    parameters = [p for p in mlp.parameters() if p.requires_grad]
+    grad = torch.randn_like(actual)
+    expected_grads = torch.autograd.grad(expected, [ref_x, *parameters], grad)
+    actual.backward(grad)
+    for actual_grad, expected_grad in zip([x.grad, *(p.grad for p in parameters)], expected_grads):
+        compare(actual_grad, expected_grad)
+    assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in parameters)
+    assert all(p.grad is None for p in mlp.parameters() if not p.requires_grad)
 
 
 @pytest.mark.parametrize("feature", ["mlp_fusion", "per_expert_capacity", "shared_outer_capacity"])
