@@ -219,7 +219,7 @@ def test_dynamic_controller_hands_off_bounded_mxfp8_policy(decode_only, capacity
     logits = torch.empty(1, 2, 8)
     context = SimpleNamespace(
         max_requests=8,
-        is_decode_only=lambda: decode_only,
+        is_ep_decode_only=lambda: decode_only,
         config=SimpleNamespace(materialize_only_last_token_logits=False),
         padded_active_token_count=2,
         has_vlm_data=False,
