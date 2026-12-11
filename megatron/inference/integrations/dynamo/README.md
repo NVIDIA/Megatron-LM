@@ -192,6 +192,22 @@ both full and chunked prefill admissions. Decode workers automatically disable
 this admission gate so eviction recovery need not wait for a matching graph;
 their captured CUDA graphs remain usable.
 
+## Embedding the adapter
+
+A host that serves its own engine through this adapter (for example an RL
+framework) can subclass `MegatronLLMEngine` and override
+`build_sampling_params(request)` to build each request's `SamplingParams` from
+its own request metadata instead of Dynamo's sampling options. The adapter
+keeps owning admission, streaming, cancellation and the KV handoff. Role
+fields are applied after the hook, so a prefill engine always runs a
+prefill-only handoff request, and `Config.streaming_interval` is applied after
+it too.
+
+Dynamo's health probes also reach the hook and carry none of the host's
+metadata. An override that only understands the host's requests passes probes
+(`is_probe(request)` from `dynamo.common.backend.health_check`) to `super()`;
+alternatively, return `None` from `health_check_payload()` to disable probing.
+
 ## Tests
 
 Adapter tests require an environment containing both Megatron and Dynamo:
@@ -237,6 +253,13 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 -m pytest -q \
   requests and pending cleanup before stopping all ranks.
 - Decode health probes wait up to five seconds for fresh progress from the
   engine's scheduling loop, without scheduling prompt prefill on a decode engine.
+- When a generation epoch is set, a completed generation's final chunk carries
+  `engine_data.policy_epoch`: the `[token_index, epoch]` boundaries of the
+  weights that generated it (one at admission, one more per
+  `set_generation_epoch` while it ran). Clients receive it in
+  `nvext.engine_data` by requesting `nvext.extra_fields: ["engine_data"]`.
+  Without an epoch, and on partial or cancelled chunks, there is no
+  `engine_data`.
 - Engine failures are returned as errors, including failures received through
   the normal final-result channel. Selected-token logprobs and
   `sampling_options.include_stop_str_in_output` are supported; nonzero
