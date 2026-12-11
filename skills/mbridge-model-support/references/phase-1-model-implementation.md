@@ -28,8 +28,10 @@ after these steps. Completing this guide completes Phase 1 only.
   it. Verify the *combination* of features on the actual runtime: for example,
   asymmetric QK/V dimensions, GQA, sinks, sliding windows, CP, and backward.
   Support for each feature separately does not establish their joint support.
-- Establish complete logical checkpoint size, destination, free space, and peak
-  temporary space before downloading, converting, exporting, or saving. Follow
+- Establish complete logical checkpoint size, destination, filesystem free space,
+  effective user/group/project quota headroom, and peak temporary space before
+  downloading, converting, exporting, or saving. Include tokenizer/configuration
+  files as well as weight shards in directory-size checks. Follow
   the user's storage and cluster policies. Metadata inspection must not silently
   download weights. Do not start a cluster job without task authorization.
 - For models over 100B parameters, iterate on a proxy before full-model checks.

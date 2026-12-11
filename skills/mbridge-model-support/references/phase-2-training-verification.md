@@ -96,7 +96,10 @@ not evidence of useful long-context training.
   Do not freeze an unsupported module merely to make a correctness check pass.
 - Estimate full model/optimizer/activation memory and checkpoint size before
   choosing resources or staging weights. Follow the user's cluster/storage
-  policies. Ramp sequence length only as a diagnostic; finish at the requested
+  policies. Check effective user/group/project quotas as well as filesystem free
+  space. Budget the peak set of simultaneously retained control, interrupted, and
+  resumed checkpoints, including temporary files and headroom for other work.
+  Ramp sequence length only as a diagnostic; finish at the requested
   128k length before claiming that recipe verified.
 - Check finite loss/gradients, valid optimizer updates, ordinary routing, actual
   supervised data, and absence of skipped/NaN steps. Define workload-specific
@@ -119,6 +122,13 @@ first resumed step and several following steps. Report numerical differences
 and the declared spike criterion; a checkpoint file or successful load alone does
 not establish continuity. Verify all ranks exit successfully and the final saved
 checkpoint is complete.
+
+A storage failure after successful training does not establish checkpoint or
+resume correctness. Preserve the completed step records, mark the checkpoint
+incomplete, and resolve storage capacity before retrying. Respect the user's
+approval policy before deleting or migrating retained artifacts. Check scheduler
+status and per-rank launch errors when progress stops: quota failures can also
+prevent the main log from recording the error.
 
 Do not use Phase 1 `verify_training.py run` for this resume test: it intentionally
 starts a fresh optimizer and iteration counter. Use the native recipe runner with
