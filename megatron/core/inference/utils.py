@@ -2,11 +2,13 @@
 
 import asyncio
 import contextlib
+import gc
 import logging
 import multiprocessing
 import sys
+import weakref
 from importlib.metadata import PackageNotFoundError, version
-from typing import Any
+from typing import Any, Optional
 
 import torch
 
@@ -147,6 +149,61 @@ class InferenceMode:
             cls.unset_active()
 
 
+class DeferredFullGC:
+    """Process-wide switch that stops CPython's automatic full garbage collections.
+
+    `defer_full` keeps CPython's automatic collection of young objects and stops its full
+    collections for as long as the engine serves. A full collection walks every live
+    container object of the process - that is to say, every request in flight, every record,
+    etcetera. This is on the host's critical path and takes a very long time.
+    Nothing is lost by skipping full garbage collection: young-object garbage collection
+    has been observed to be sufficient to avoid memory leaks.
+
+    An engine with `gc_mode="defer_full"` sets it at start and on `resume()`, and unsets it on
+    `suspend()` and `shutdown()`. The collector's thresholds are process-wide, so is this state.
+    """
+
+    # CPython's generation-2 threshold while full collections are deferred.
+    # This is meant to represent a very high-water mark.
+    DEFERRED_THRESHOLD: int = 2**31 - 1
+    # The generation-2 threshold that `set_active` replaced; None while inactive.
+    _replaced_threshold: Optional[int] = None
+
+    @classmethod
+    def is_active(cls) -> bool:
+        """Return True while automatic full collections are deferred."""
+        return cls._replaced_threshold is not None
+
+    @classmethod
+    def set_active(cls) -> None:
+        """Stop CPython's automatic full collections. Idempotent."""
+        if cls.is_active():
+            return
+        threshold0, threshold1, cls._replaced_threshold = gc.get_threshold()
+        gc.set_threshold(threshold0, threshold1, cls.DEFERRED_THRESHOLD)
+
+    @classmethod
+    def collect_if_due(cls) -> None:
+        """Run the deferred full collection, if one is due, while the engine is idle."""
+        if cls.is_active() and gc.get_count()[2] > cls._replaced_threshold:
+            gc.collect()
+
+    @classmethod
+    def unset_active(cls) -> int:
+        """Restore CPython's automatic full collections and run the deferred one. Idempotent.
+
+        Returns:
+            int: The number of unreachable objects the collection found; 0 when inactive.
+        """
+        if not cls.is_active():
+            return 0
+        threshold0, threshold1, _ = gc.get_threshold()
+        gc.set_threshold(threshold0, threshold1, cls._replaced_threshold)
+        cls._replaced_threshold = None
+        # Reference cycles that outlived the young generations have waited for this collection.
+        return gc.collect()
+
+
 def device_memory_summary() -> str:
     """One-line GPU memory summary for torch_memory_saver logging."""
     dev = torch.cuda.current_device()
@@ -204,6 +261,7 @@ def get_attention_mask(seq_length: int) -> torch.Tensor:
 # Initialize cache for sequence parallel modules
 moe_layer_cache = None
 _moe_metadata_sync_initialized = False
+_moe_layer_cache_owner = None
 
 
 def _init_moe_expert_cache(model):
@@ -212,8 +270,9 @@ def _init_moe_expert_cache(model):
     """
     from megatron.core.transformer.moe.moe_layer import MoELayer
 
-    global moe_layer_cache
-    if moe_layer_cache is not None:
+    global moe_layer_cache, _moe_layer_cache_owner, _moe_metadata_sync_initialized
+    cached_owner = _moe_layer_cache_owner() if _moe_layer_cache_owner is not None else None
+    if moe_layer_cache is not None and (_moe_layer_cache_owner is None or cached_owner is model):
         return  # already initialized
 
     # Cache for moe layers.
@@ -226,11 +285,14 @@ def _init_moe_expert_cache(model):
             oid = id(module)
             if oid not in seen_modules:
                 moe_layer_cache.append(module)
+                seen_modules.add(oid)
 
         for child in module.children():
             walk(child)
 
     walk(model)
+    _moe_layer_cache_owner = weakref.ref(model)
+    _moe_metadata_sync_initialized = False
 
 
 def set_moe_metadata_sync(model) -> None:
@@ -247,6 +309,7 @@ def set_moe_metadata_sync(model) -> None:
     from megatron.core.transformer.multi_token_prediction import MultiTokenPredictionLayer
 
     global moe_layer_cache, _moe_metadata_sync_initialized
+    _init_moe_expert_cache(model)
     if _moe_metadata_sync_initialized:
         return
     if moe_layer_cache is None:
@@ -282,8 +345,7 @@ def set_decode_expert_padding(model, set_to: bool = False, capacity_factor: int 
     - capacity_factor: Capacity scaling shared by router and dispatchers.
     """
     global moe_layer_cache
-    if moe_layer_cache is None:
-        _init_moe_expert_cache(model)
+    _init_moe_expert_cache(model)
 
     cfg = get_model_config(model)
 
@@ -356,7 +418,8 @@ def check_flashinfer_jit_cache_installed(log_version: bool = False):
         )
     elif cuda_major == "13":
         install_cmd = (
-            "Install it with:\n\npip install flashinfer-jit-cache "
+            "Install the 'inference' extra (e.g. `uv sync --extra inference`), or install "
+            "it with:\n\npip install flashinfer-jit-cache "
             "--index-url https://flashinfer.ai/whl/cu130\n"
         )
     else:

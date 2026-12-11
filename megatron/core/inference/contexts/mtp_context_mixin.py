@@ -14,6 +14,7 @@ from typing import List, Optional, Tuple
 import torch
 from torch import Tensor
 
+from megatron.core.inference.config import PrefixCachingEvictionPolicy
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.transformer.enums import InferenceCudaGraphScope
@@ -40,28 +41,40 @@ class MTPContextMixin:
         Returns:
             (bool): True when the draft KV plane should be reserved.
         """
-        # The draft plane reserves exactly one attention slot, so the head must be one layer.
-        # `mtp_use_repeated_layer` is what guarantees that: it builds a single layer and applies
-        # it at every depth, where the non-repeated path builds `mtp_num_layers` of them.
+        if not (num_speculative_tokens > 0 and getattr(model_config, "mtp_num_layers", None)):
+            return False
+
+        # The draft plane reserves exactly one attention slot, so one MTP layer must draft every
+        # depth. `mtp_use_repeated_layer` guarantees that: it builds a single layer and applies it
+        # at every depth, where the non-repeated path builds `mtp_num_layers` of them. A
+        # non-repeated head of one layer drafts a single depth, so it fits too. MLA heads of that
+        # shape take the plane, since MLA cannot draft without one (`TextGenerationController`
+        # rejects MLA heads that get none); other heads of that shape draft without it.
+        multi_latent_attention = getattr(model_config, "multi_latent_attention", False)
         if not (
-            num_speculative_tokens > 0
-            and getattr(model_config, "mtp_num_layers", None)
-            and getattr(model_config, "mtp_use_repeated_layer", False)
+            getattr(model_config, "mtp_use_repeated_layer", False)
+            or (multi_latent_attention and model_config.mtp_num_layers == 1)
         ):
             return False
 
         if mtp_layer_type_list is None:
             # Non-hybrid model -- `HybridModel` builds a head only when the pattern has an MTP
             # section, so a hybrid head always exposes one. That layer is cloned from the last
-            # decoder layer spec, so it is attention by construction.
-            return True
+            # decoder layer spec, so it is attention by construction. With MLA the plane holds
+            # only the latent cache, so a head with an experimental attention variant (such as
+            # DSA, which also caches indexer keys) gets none.
+            return not (
+                multi_latent_attention
+                and getattr(model_config, "experimental_attention_variant", None) is not None
+            )
 
         # The reserved slot holds one layer's KV, so a head with a second attention layer would
         # have both depths read and write the same plane.
-        attention_symbols = (Symbols.ATTENTION, Symbols.DS_ATTENTION, Symbols.MLA)
-        num_attention = sum(t in attention_symbols for t in mtp_layer_type_list)
-        has_recurrent = any(t in (Symbols.MAMBA, Symbols.GDN) for t in mtp_layer_type_list)
-        return num_attention == 1 and not has_recurrent
+        num_attention = sum(t in Symbols.KV_CACHE_LAYERS for t in mtp_layer_type_list)
+        has_recurrent = any(t in Symbols.RECURRENT_STATE_LAYERS for t in mtp_layer_type_list)
+        # With MLA, that layer must be plain MLA (not DSA), for the same reason.
+        is_plain_attention = not multi_latent_attention or Symbols.MLA in mtp_layer_type_list
+        return num_attention == 1 and not has_recurrent and is_plain_attention
 
     def _mtp_initialize_kv_cache(
         self, model_config, mtp_layer_type_list: Optional[List[str]]
@@ -152,8 +165,14 @@ class MTPContextMixin:
         req: DynamicInferenceRequest,
         matched_block_ids: List[int],
         already_allocated_blocks: int,
-    ) -> Tuple[List[int], int]:
-        """Return the inheritable prefix and the number of blocks declined for MTP."""
+    ) -> Tuple[List[int], int, Optional[int]]:
+        """Return the inheritable prefix and what was declined for MTP.
+
+        Returns:
+            (Tuple): the inheritable matched block ids; how many matched blocks were declined;
+            and the first declined block's id when a per-block successor check declined it
+            against a successor this request has, else None.
+        """
         # MTP draft KV: give up matched blocks we cannot inherit correctly. A block's FINAL draft
         # slot consumes one token past the block, so it is not determined by the block's hash and
         # the block is ref-counted, meaning it cannot be corrected in place. Keep a block only
@@ -161,17 +180,24 @@ class MTPContextMixin:
         # truncate at the first disagreement, since everything after it is unreachable anyway.
         # This covers both the last matched block (whose successor is past the match, so the
         # producer's choice rarely agrees) and a branch point mid-chain, where an earlier block
-        # was registered by a request that continued differently. A continuation chunk still
-        # holding a boundary carry gives up the WHOLE match instead: the carry is only consumable
-        # at `finished - 1`, and any skip (block granular) moves past it, orphaning that entry
-        # permanently. A request with a private suffix also declines later matches: it cannot
-        # inherit descendants without owning their canonical ancestors. Trim the list rather
-        # than the skip so the two stay consistent.
+        # was registered by a request that continued differently.
+        #
+        # A continuation chunk still holding a boundary carry takes no prefix SKIP (see
+        # `_compute_prefix_match`): the carry is only consumable at `finished - 1`, and any skip
+        # (block granular) would move past it. It may still INHERIT its matched blocks when they
+        # extend the request's leading run of inherited blocks, since that run is exactly what
+        # the draft commit pass keeps its writes out of. A match after a gap gives up the WHOLE
+        # match, because the commit pass would write into those shared blocks.
+        #
+        # A request with a private suffix also declines later matches: it cannot inherit
+        # descendants without owning their canonical ancestors. Trim the list rather than the
+        # skip so the two stay consistent.
         backed_off_blocks = 0
+        declined_block_id = None
         if self.enable_mtp_kv_cache and matched_block_ids:
-            if (
-                self.mtp_metadata.chunk_boundary_req_id == req.request_id
-                or req.mtp_private_suffix_start is not None
+            holds_carry = self.mtp_metadata.chunk_boundary_req_id == req.request_id
+            if req.mtp_private_suffix_start is not None or (
+                holds_carry and req.num_matched_prefix_blocks < already_allocated_blocks
             ):
                 backed_off_blocks = len(matched_block_ids)
                 matched_block_ids = []
@@ -196,10 +222,44 @@ class MTPContextMixin:
                     # against, so equality there is not agreement -- neither is inheritable.
                     if producer_next < 0 or producer_next != our_next:
                         keep = k
+                        if our_next >= 0:
+                            declined_block_id = block_id
                         break
                 backed_off_blocks = len(matched_block_ids) - keep
                 matched_block_ids = matched_block_ids[:keep]
-        return matched_block_ids, backed_off_blocks
+        return matched_block_ids, backed_off_blocks, declined_block_id
+
+    def _mtp_try_replace_declined_block(self, match) -> bool:
+        """Take over a declined cached block whose draft slot this request can supersede.
+
+        A request that declines a block recomputes it privately. Its copy cannot be registered
+        while the producer's copy holds the hash, so without this it would keep its whole
+        suffix private -- and every later turn of the same session, which extends this prompt,
+        would decline the same block again and re-prefill everything after it. When the
+        declined block is a cached leaf nobody holds (the usual case: the previous turn's last
+        complete prompt block), evict it instead, so this request registers its own copy, whose
+        final draft slot pairs with the token later turns continue with.
+
+        Returns:
+            (bool): True if the declined block was evicted and this request may register its
+            recomputed copy and the rest of its prompt.
+        """
+        block_id = match.mtp_declined_block_id
+        alloc = self.kv_block_allocator
+        if (
+            block_id is None
+            or match.backed_off_blocks != 1
+            or self.prefix_caching_eviction_policy != PrefixCachingEvictionPolicy.LRU
+            or int(alloc.pc_state.block_ref_counts[block_id]) != 0
+            or int(alloc.pc_state.block_child_count[block_id]) != 0
+            or int(alloc.pc_state.block_hashes[block_id]) == -1
+        ):
+            return False
+        victims = torch.tensor([block_id], dtype=torch.int32)
+        hashes = alloc.pc_state.deregister_blocks(victims)
+        alloc._push_to_pool(victims)
+        alloc._notify_deregistered(victims, hashes)
+        return True
 
     @property
     def _decode_kv_lookahead_tokens(self) -> int:
@@ -231,7 +291,7 @@ class MTPContextMixin:
             return
         block_ids = self.kv_block_allocator.allocate_memory_blocks(total)
         assert block_ids is not None and block_ids.numel() == total
-        self._initialize_mha_value_pages(block_ids)
+        self._queue_kv_page_zeroing(block_ids)
         rows = torch.repeat_interleave(
             torch.arange(request_slice.start, request_slice.stop), counts
         )
@@ -262,7 +322,10 @@ class MTPContextMixin:
     # The draft attention reuses this context's KV `memory_buffer` (slot `mtp_kv_layer_slot`)
     # and main's block table. Each draft depth is a decode-style forward: one token per active
     # request, written at its own draft position and attending over its own history
-    # (write-then-attend). RoPE is assumed absent.
+    # (write-then-attend). The draft forwards give attention no rotary embeddings: a head without
+    # MLA runs without RoPE (`TextGenerationController` requires position_embedding_type='none'),
+    # and MLA applies its own RoPE at the token positions the write maps publish, which are the
+    # draft write positions.
     #
     # There is NO persistent per-request draft length. Depth 0's write position is DERIVED each
     # step as `base_position - 1` (roll-by-one). Because the main KV offsets it comes from are
@@ -397,29 +460,13 @@ class MTPContextMixin:
         n = mtp.active_request_count
         padded = mtp.padded_count
 
-        positions = mtp.active_offsets  # [n] int, MTP write position P_r for this depth
+        # Token write maps (one token per active request at its MTP write position P_r, padded
+        # rows sent to the dummy block) and MHA read metadata (query_length=1 per request,
+        # kv_length = P_r + 1, write-then-attend), in one sync-free launch.
+        kv_len = mtp.write_draft_step_metadata(self.gpu_view)
 
-        # Token write maps (one token per active request), padded rows sent to the dummy block.
-        mtp.write_token_maps(
-            gpu_view=self.gpu_view,
-            rows=mtp.row_ids[:n],
-            positions=positions,
-            block_table=mtp.active_block_table,
-            padded_token_count=padded,
-        )
-
-        # MHA read metadata: query_length=1 per request, kv_length = P_r + 1 (write-then-attend).
-        query_lengths, kv_len = mtp.stage_decode_lengths()
-        mtp.write_mha_metadata(
-            gpu_view=self.gpu_view,
-            query_lengths=query_lengths,
-            kv_lengths=kv_len,
-            block_table=mtp.active_block_table,
-            padded_request_count=padded,
-        )
-
-        # The staged buffers above are read only by these writes; the graph reads `gpu_view`
-        # alone, whose addresses are fixed, so replaying against them is graph-safe.
+        # Outside the eager max below, the graph reads `gpu_view` alone, whose addresses are
+        # fixed, so replaying against them is graph-safe.
         if mtp.graphed:
             # Graphed: route to the graph metadata and use the FIXED capture-time sequence-length
             # bound (baked into the flash-attn kernel launch at capture) rather than a per-step
@@ -436,6 +483,53 @@ class MTPContextMixin:
             max_seqlen_k=max_seqlen_k,
             token_count=n,
             padded_token_count=padded,
+        )
+
+    def _mtp_setup_commit_graphed(
+        self,
+        active_request_count: int,
+        padded_count: int,
+        accepted_counts: Optional[Tensor] = None,
+        base_positions: Optional[Tensor] = None,
+        block_table_src: Optional[Tensor] = None,
+    ) -> None:
+        """Publish the metadata for a CUDA-graphed (fixed-shape) commit pass.
+
+        Every request contributes `num_speculative_tokens` rows, so the forward's shape depends
+        only on `padded_count` and one graph per request count serves every step. With no
+        `accepted_counts` (CUDA-graph capture and EP dummy forwards), every row writes the dummy
+        block and attends over the dummy block's first `num_speculative_tokens` positions.
+
+        Args:
+            active_request_count (int): Decode requests whose accepted drafts are refreshed.
+            padded_count (int): Request slots the forward launches over.
+            accepted_counts (Optional[Tensor]): [>=active_request_count] accepted drafts.
+            base_positions (Optional[Tensor]): [>=active_request_count] position of each
+                request's next draft, one past its last committed token.
+            block_table_src (Optional[Tensor]): [>=active_request_count, max_kv_block_count]
+                block ids per request.
+        """
+        assert self.enable_mtp_kv_cache
+        mtp = self.mtp_metadata
+        num_slots = self.num_speculative_tokens
+        if accepted_counts is None:
+            accepted_counts = mtp.capture_accepted_counts
+            base_positions = mtp.capture_base_positions
+            block_table_src = None
+            active_request_count = padded_count
+        mtp.begin_commit_graphed(active_request_count, padded_count, block_table_src)
+        mtp.write_commit_step_metadata(
+            self.gpu_view, accepted_counts, base_positions, num_slots=num_slots
+        )
+        # Fixed capture-time KV bound, as in the graphed draft loop: kv_length = start + slots
+        # never exceeds the draft loop's own last kv_length.
+        self._mtp_activate_attn_metadata(
+            graphed=True,
+            padded_request_count=padded_count,
+            max_seqlen_q=num_slots,
+            max_seqlen_k=self.graph_attn_metadata["mha_metadata"].max_seqlen,
+            token_count=active_request_count * num_slots,
+            padded_token_count=padded_count * num_slots,
         )
 
     def _mtp_setup_prefill_step(
