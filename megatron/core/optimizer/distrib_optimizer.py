@@ -1026,6 +1026,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             return None
         return self._param_norm_plan.consume_stats()
 
+    def consume_zero_norm_skip_count(self) -> Optional[torch.Tensor]:
+        """Return and clear this rank's zero-norm skip count without a collective."""
+        if self._param_norm_plan is None:
+            return None
+        return self._param_norm_plan.consume_zero_norm_skip_count()
+
     def get_grad_stats_parallel_group(self) -> torch.distributed.ProcessGroup:
         """
         With the distributed optimizer, gradient statistics (num_zeros & norm) are reduced over
