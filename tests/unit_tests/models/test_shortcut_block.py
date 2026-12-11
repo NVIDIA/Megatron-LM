@@ -905,9 +905,9 @@ def test_nested_stacks_keep_separate_replay_intervals(model_parallel, monkeypatc
 
 
 @seam.REQUIRES_FUSED_BACKWARD
-def test_last_linear_replays_without_stack_output(model_parallel, monkeypatch):
-    """Two live forwards can backpropagate from the last FC1 without visiting the final write."""
-    model = _hybrid_model("---", hidden=2048, **MXFP8, **_residual_replay())
+def test_last_linear_requires_closing_write_for_replay(model_parallel, monkeypatch):
+    """Only a downstream closing write may trigger replay, even with two live forwards."""
+    model = _hybrid_model("----", hidden=2048, **MXFP8, **_residual_replay(2))
     fc1 = model.decoder.layers[-1].mlp.linear_fc1
     activations, replays = [], []
     fc1.register_forward_hook(lambda _, args, output: activations.append(output[0]))
@@ -915,13 +915,56 @@ def test_last_linear_replays_without_stack_output(model_parallel, monkeypatch):
         monkeypatch, replay_kernel, "replay_interval", lambda *a, **k: replays.append(len(a[1]))
     )
     positions = torch.arange(2048, device="cuda")[None]
-    for offset in (0, 1):
-        model((positions + offset) % 128, positions, None)
+    weights = (model.decoder.layers[0].mlp.linear_fc1.weight, fc1.weight)
+    inputs = [((positions + offset) % 128, positions, None) for offset in (0, 1)]
+
+    def gradients(output):
+        return torch.autograd.grad(output.float().square().mean(), weights)
+
+    expected = [gradients(model(*args)) for args in inputs]
+    assert replays == [1, 2, 1, 2]
+    assert not torch.equal(expected[0][-1], expected[1][-1])
+    activations.clear()
+    replays.clear()
+    logits = [model(*args) for args in inputs]
     assert not replays
-    for activation in reversed(activations):
-        (gradient,) = torch.autograd.grad(activation.float().square().mean(), fc1.weight)
-        assert torch.isfinite(gradient).all() and gradient.count_nonzero()
-    assert replays == [2, 2]
+    with pytest.raises(RuntimeError, match="before the closing residual write"):
+        torch.autograd.grad(activations[-1].float().square().mean(), fc1.weight, retain_graph=True)
+    assert not replays
+    for output, reference in reversed(list(zip(logits, expected, strict=True))):
+        for gradient, want in zip(gradients(output), reference, strict=True):
+            torch.testing.assert_close(gradient, want, rtol=0, atol=0)
+    assert replays == [1, 2, 1, 2]
+
+
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
+@seam.REQUIRES_FUSED_BACKWARD
+def test_evaluation_skips_replay_with_training_backward_pending(model_parallel, monkeypatch, mxfp8):
+    model = _hybrid_model(
+        "----", hidden=2048 if mxfp8 else 256, **_residual_replay(2), **(MXFP8 if mxfp8 else {})
+    )
+    last_layer = model.decoder.layers[-1]
+    positions = torch.arange(2048, device="cuda")[None]
+    weights = (model.decoder.layers[0].mlp.linear_fc1.weight, last_layer.mlp.linear_fc1.weight)
+
+    def loss():
+        return model(positions % 128, positions, None).float().square().mean()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("evaluation touched replay state")
+
+    reference = torch.autograd.grad(loss(), weights)
+    last_layer.eval()
+    training_loss = loss()
+    model.eval()
+    with torch.no_grad(), monkeypatch.context() as patch:
+        patch.setattr(seam.ReplayInterval, "record", unexpected)
+        patch.setattr(seam.ReplayInterval, "take", unexpected)
+        assert not loss().requires_grad
+    for actual, expected in zip(
+        torch.autograd.grad(training_loss, weights), reference, strict=True
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_disabled_fusion_skips_seam_setup(model_parallel, monkeypatch):
@@ -1222,8 +1265,8 @@ def test_fused_seams_training_matches_unfused(
         return logits, grads
 
     fused = step(model)
-    # Without checkpoint replay every seam is a one-write interval: nothing is rebuilt.
-    assert epsilons == {1e-6} and hooked == set(norms) and set(replays) == {1}
+    # BF16 training keeps the predecessor directly when residual recompute is disabled.
+    assert epsilons == {1e-6} and hooked == set(norms) and not replays
     replays.clear()
     replay_model = _hybrid_model(pattern, mixer, **_residual_replay(interval), **options).train()
     replay_model.load_state_dict(model.state_dict())
@@ -1792,7 +1835,7 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
     assert not isinstance(reads[0], WriteReadNorm)
     assert all(isinstance(read, WriteReadNorm) for read in reads[1:])
     assert all(write.handoff is read.handoff for write, read in zip(writes, reads[1:]))
-    assert type(writes[-1]) is StreamwiseSigmoidWideResidualConnection
+    assert isinstance(writes[-1], wide_residual.FinalWideResidualWrite)
 
     with pytest.raises(ValueError, match="at least two layers"):
         _hybrid_model("M", hidden=256)

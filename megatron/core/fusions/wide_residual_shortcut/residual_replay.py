@@ -1,9 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Reconstruct the inputs that fused wide-residual writes and their consumers need in backward.
 
-An interval keeps the first residual and each write's forward state. The first seam backward
-or GEMM weight gradient that needs an activation triggers replay of the entire interval.
-The training schedule uses a single stream for these operations.
+An interval keeps its first residual and each write's forward state. In backward, the write
+that consumes the interval's final branch update replays the interval before returning any
+gradients to that branch. Seam and GEMM backwards then read their own prepared activations.
 """
 
 from dataclasses import dataclass
@@ -22,72 +22,85 @@ class ColumnSlot:
     columns: object = None
 
 
+@dataclass(eq=False)
+class _ResidualSlot:
+    """One seam's input residual, consumed once in backward."""
+
+    residual: torch.Tensor | None = None
+
+
 class ReplayInterval:
-    """Consecutive fused writes replayed together from their first input residual."""
+    """Collect consecutive writes until the closing write takes this forward's records."""
 
-    def __init__(self):
-        self.checkpoint = None
+    def __init__(self, *, checkpoint_residuals=True):
+        self.checkpoint_residuals = checkpoint_residuals
+        self.pending = None
         self._last_output_ptr = None
-        self.predecessors = None
-        self.tapes, self.slots = [], []
 
-    def record(self, previous, current, saved, slots) -> int:
-        """Append one connected write to this interval.
-
-        previous [Tensor]: Input residual [..., S * H]. Only the first input is kept.
-        current [Tensor]: Output residual of the same shape. Its address identifies the input
-            expected by the next write without keeping the output alive.
-        saved [SavedWrite]: Forward operands and reader statistics for this write.
-        slots [Sequence[ColumnSlot | None]]: One slot per reader that needs MXFP8 columns,
-            with None for the other readers.
-
-        Returns:
-            The write's index, used to retrieve its input during backward.
-        """
-        if self.checkpoint is None:
-            self.checkpoint = previous
+    def record(self, previous, current, saved, mxfp8_columnwise_slots):
+        """Keep one checkpoint and record where to deliver this write's backward operands."""
+        if self.pending is None:
+            self.pending = _ReplayRecords(previous.detach(), [])
         elif previous.data_ptr() != self._last_output_ptr:
             raise ValueError("replayed writes must form one connected chain")
-        self.tapes.append(saved)
-        self.slots.append(tuple(slots))
+        predecessor = _ResidualSlot()
+        self.pending.writes.append((saved, predecessor, mxfp8_columnwise_slots))
         self._last_output_ptr = current.data_ptr()
-        return len(self.tapes) - 1
+        return predecessor
+
+    def take(self):
+        """Transfer this forward's records to its closing write, freeing the interval for reuse."""
+        records, self.pending = self.pending, None
+        self._last_output_ptr = None
+        return records
+
+    def close_on(self, output):
+        """The ordinary final write has no fused backward, so replay at its autograd entry."""
+        if self.pending is None:
+            return
+        records = self.take()
+        if output.grad_fn is not None:
+            output.grad_fn.register_prehook(records.materialize)
+
+
+def link_replay_intervals(seams, final_write, block_ends):
+    """Assign each seam the interval it records into and the interval its backward closes."""
+    current = None
+    for index, seam in enumerate(seams):
+        closing = None
+        if block_ends is None or index == 0 or block_ends[index - 1]:
+            closing, current = current, ReplayInterval(checkpoint_residuals=block_ends is not None)
+        seam.replay_intervals = current, closing
+    final_write.replay_intervals = None, current
+
+
+@dataclass(eq=False)
+class _ReplayRecords:
+    """Checkpoint and destinations for a single microbatch."""
+
+    checkpoint: torch.Tensor | None
+    writes: list
 
     @torch.no_grad()
-    def replay(self):
-        """Rebuild every write's input residual and fill the requested reader columns once.
-
-        The first caller launches the replay. Later callers reuse the same residuals and
-        column slots, even when several GEMMs consume one reader.
-        """
-        if self.predecessors is not None:
-            return
+    def materialize(self, _grad_outputs=None):
+        """Publish this microbatch's backward operands and release its forward records."""
         from .replay_kernel import replay_interval
 
-        tapes = tuple(self.tapes)
-        checkpoint = self.checkpoint.view(-1, tapes[0].num_streams * tapes[0].update.shape[-1])
-        requested = tuple(tuple(slot is not None for slot in slots) for slots in self.slots)
-        predecessors, columns = replay_interval(checkpoint, tapes, prepare_columns=requested)
-        for reader_slots, reader_columns in zip(self.slots, columns):
-            for slot, column in zip(reader_slots, reader_columns):
-                if slot is not None:
-                    slot.columns = column
-        self.predecessors = list(predecessors)
-        self.checkpoint, self.tapes, self.slots = None, (), ()
-
-    def take(self, index):
-        """Hand a write its input residual and release the interval's reference to it.
-
-        index [int]: Write index returned by record() during forward.
-
-        Returns:
-            The reconstructed residual [M, S * H]. Each write can take its input once.
-        """
-        self.replay()
-        previous, self.predecessors[index] = self.predecessors[index], None
-        if previous is None:
+        if not self.writes:
             raise RuntimeError("fused seams do not support a retained graph's second backward")
-        return previous
+        tapes, destinations, readers = zip(*self.writes)
+        checkpoint = self.checkpoint.view(-1, tapes[0].num_streams * tapes[0].update.shape[-1])
+        requested = tuple(tuple(slot is not None for slot in slots) for slots in readers)
+        predecessors, columns = replay_interval(checkpoint, tapes, prepare_columns=requested)
+        for destination, residual, slots, operands in zip(
+            destinations, predecessors, readers, columns, strict=True
+        ):
+            destination.residual = residual
+            for slot, operand in zip(slots, operands, strict=True):
+                if slot is not None:
+                    slot.columns = operand
+        self.checkpoint = None
+        self.writes.clear()
 
 
 def column_slot(operand):
@@ -112,13 +125,12 @@ def install_columns(output, operand, slot) -> None:
     """
 
     row_data = operand._rowwise_data
-    interval = (row_data if row_data._base is None else row_data._base)._shortcut_replay
 
-    # The usual LM loss backpropagates through the final residual write first. A loss on this
-    # projection can bypass that write, so replay here if its columns are still missing.
     def unpack(size):
         if slot.columns is None:
-            interval.replay()
+            raise RuntimeError(
+                "MXFP8 activation unpacked before the closing residual write's backward"
+            )
         return slot.columns.view(size)
 
     node = (output[0] if isinstance(output, tuple) else output).grad_fn

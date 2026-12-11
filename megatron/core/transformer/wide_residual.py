@@ -19,12 +19,14 @@ from megatron.core.enums import Fp8Recipe
 from megatron.core.fusions.wide_residual_shortcut import (
     ColumnSlot,
     PendingWideResidualWrites,
-    ReplayInterval,
     fused_seam,
     install_columns,
 )
 from megatron.core.fusions.wide_residual_shortcut.api import resolve_handoff_formats
-from megatron.core.fusions.wide_residual_shortcut.residual_replay import column_slot
+from megatron.core.fusions.wide_residual_shortcut.residual_replay import (
+    column_slot,
+    link_replay_intervals,
+)
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.residual_connection import (
@@ -226,13 +228,6 @@ class StreamwiseSigmoidWideResidualConnection(ResidualConnection):
         operation: ResidualConnectionOperation,
     ) -> None:
         del pg_collection, name
-        if (
-            isinstance(self, (WriteReadNorm, DeferredWrite))
-            and not config.moe_shortcut_wide_residual_norm_fusion
-        ):
-            raise ValueError(
-                "a fused residual spec requires moe_shortcut_wide_residual_norm_fusion"
-            )
         if config.wide_residual is None:
             raise ValueError(
                 "StreamwiseSigmoidWideResidualConnection requires wide_residual config."
@@ -564,7 +559,6 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         self.return_two_outputs = False
         self.handoff = handoff
         self._producer_binding = self._consumer_binding = None
-        self.starts_replay = True
 
     def finish_init(self, quantization_config=None):
         """Bind formats after the producer and consumer GEMMs received their precision recipes."""
@@ -733,16 +727,15 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         with torch.no_grad() if InferenceMode.is_active() else nullcontext():
             outputs, compact = resolve_handoff_formats(pending.routed, reads)
             if torch.is_grad_enabled():
-                # The pending residual is the preceding seam's output. Its autograd node
-                # owns the interval for this forward, including when other graphs are live.
-                interval = None
-                if self.training and not self.starts_replay:
-                    interval = getattr(pending.residual.grad_fn, "_shortcut_replay", None)
-                if interval is None or interval.predecessors is not None:
-                    interval = ReplayInterval()
-                slots = tuple(ColumnSlot() if "mxfp8" in formats else None for formats in outputs)
+                mxfp8_columnwise_slots = tuple(
+                    ColumnSlot() if "mxfp8" in formats else None for formats in outputs
+                )
+                replay_interval, previous_replay_interval = self.replay_intervals
+                if not replay_interval.checkpoint_residuals and not any(mxfp8_columnwise_slots):
+                    replay_interval = None
             else:
-                interval, slots = None, (None,) * len(reads)
+                replay_interval = previous_replay_interval = None
+                mxfp8_columnwise_slots = (None,) * len(reads)
             if shortcut is not None:
                 # The shortcut reads this weight before the compute read's DDP pre-hook.
                 ensure_params_ready((self.weight,))
@@ -756,8 +749,9 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
                 update_formats=self.update_formats,
                 compact_grad_scales_for_tp=self.compact_grad_scales_for_tp,
                 compact_scales_for_tp=compact,
-                columns=slots,
-                interval=interval,
+                mxfp8_columnwise_slots=mxfp8_columnwise_slots,
+                replay_interval=replay_interval,
+                previous_replay_interval=previous_replay_interval,
                 num_streams=self.num_streams,
                 epsilon=self.eps,
                 batch_invariant=is_batch_invariant_mode_enabled(),
@@ -845,7 +839,17 @@ class DeferredWrite(StreamwiseSigmoidWideResidualConnection):
         return state[0]
 
 
-class WideResidualFusionMixin:
+class FinalWideResidualWrite(StreamwiseSigmoidWideResidualConnection):
+    """Apply the ordinary write and trigger the last interval's replay at backward entry."""
+
+    def forward(self, value, *, state, **kwargs):  # pylint: disable=arguments-differ
+        output = super().forward(value, state=state, **kwargs)
+        _, previous_replay_interval = self.replay_intervals
+        previous_replay_interval.close_on(output)
+        return output
+
+
+class WideResidualFusionSubmoduleMixin:
     """Shared spec rewrite for wide-residual transformer and Mamba submodules."""
 
     def with_residual_fusion(self, layer_number, *, has_incoming, has_outgoing):
@@ -875,7 +879,7 @@ class WideResidualFusionMixin:
             ) from exc
         if len(location) == 1:
             (norm,) = location
-            without_norm = {norm: IdentityOp}
+            overrides = {norm: IdentityOp}
             norm_key = f"{norm}.weight"
         else:
             branch_name, projection = location
@@ -894,12 +898,14 @@ class WideResidualFusionMixin:
                     f"cannot fuse layer {layer_number}: unsupported input RMSNorm at {branch_name}.{projection}"
                 )
             modules = replace(modules, **{projection: linear})
-            without_norm = {branch_name: rebuild(branch, submodules=modules)}
+            overrides = {branch_name: rebuild(branch, submodules=modules)}
             norm_key = f"{branch_name}.{projection}.layer_norm_weight"
 
+        if not has_outgoing:
+            overrides[write] = FinalWideResidualWrite
         submodules = replace(
             self,
-            **without_norm,
+            **overrides,
             sharded_state_dict_keys_map={
                 **self.sharded_state_dict_keys_map,
                 f"{read}.weight": norm_key,
@@ -911,15 +917,16 @@ class WideResidualFusionMixin:
 def _wide_residual_endpoints(layer, is_first, is_last):
     """Yield a physical layer's wide-residual read and write pair."""
     try:
+        if not layer.config.moe_shortcut_wide_residual_norm_fusion:
+            raise ValueError("the layer disables shortcut fusion but its stack enables it")
         if not hasattr(getattr(layer, "submodules_config", None), "residual_endpoint_fields"):
             raise ValueError("missing wide-residual connections")
         ((read, write),) = residual_endpoints(layer)
         if not is_first and not isinstance(read, WriteReadNorm):
             raise ValueError("expected a WriteReadNorm read")
-        if not is_last and not isinstance(write, DeferredWrite):
-            raise ValueError("expected a DeferredWrite write")
-        if is_last and isinstance(write, DeferredWrite):
-            raise ValueError("the deferred write has no following read")
+        write_type = FinalWideResidualWrite if is_last else DeferredWrite
+        if not isinstance(write, write_type):
+            raise ValueError(f"expected {write_type.__name__} for the residual write")
     except ValueError as error:
         raise ValueError(
             f"cannot fuse layer {layer.layer_number} ({type(layer).__name__}): {error}"
@@ -928,19 +935,19 @@ def _wide_residual_endpoints(layer, is_first, is_last):
 
 
 def _make_wide_residual_binder(stack):
-    """Record producer and consumer modules for precision setup and mark replay starts."""
+    """Link the replay intervals and record producer and consumer modules for precision setup."""
     from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
     from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 
     config = stack.config
-    replay_starts = None
+    seams = []
+    block_ends = None
     if "residual_stream" in config.recompute_modules:
-        ends = build_recompute_block_end_plan(
+        block_ends = build_recompute_block_end_plan(
             len(stack.layer_config_list),
             config.residual_stream_recompute_num_layers,
             atomic_layer_pairs=stack._residual_stream_atomic_layer_pairs,
         )
-        replay_starts = iter((True, *ends[:-1]))
 
     # Shortcut blocks own the routed/shared GEMMs for their MoE layer.
     shortcut_blocks = {
@@ -948,7 +955,10 @@ def _make_wide_residual_binder(stack):
     }
 
     def bind(source, _write, target, read):
-        read.starts_replay = next(replay_starts) if replay_starts is not None else True
+        seams.append(read)
+        if len(seams) == len(stack.layer_config_list) - 1:
+            ((_, final_write),) = residual_endpoints(target)
+            link_replay_intervals(seams, final_write, block_ends)
         if source in shortcut_blocks:
             mlp = source.mlp
             shared = mlp.shared_experts

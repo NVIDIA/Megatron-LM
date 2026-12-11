@@ -13,7 +13,8 @@ listed in the `moe_shortcut_wide_residual_norm_fusion` docstring.
 
 Use the existing wide-residual stack spec and enable the fusion flag. Its build hook
 calls `apply_residual_fusion_specs` on the local schedule before constructing the decoder layers.
-Each adjacent write/read pair gets its own handoff.
+Each adjacent write/read pair gets its own handoff. The spec selects `FinalWideResidualWrite`
+for the last layer. It runs the ordinary residual write and arms replay for backward.
 HybridModel finalizes seam formats through the normal module precision initialization.
 RL rollout/training mode switching and weight refits are outside the supported scope.
 
@@ -42,12 +43,21 @@ themselves, unlike a block's MoE read, which goes to the shared expert's first L
 Training saves each seam's input residual by default. To checkpoint residuals, select
 `--recompute-granularity selective --recompute-modules residual_stream`. The local stack
 forms one replay block unless `--residual-stream-recompute-num-layers N` sets a block size.
-Shortcut layer pairs stay together. Each block retains its first input residual and each
-write's tape. Backward reconstructs intermediate residuals within the block. With or without
-residual checkpointing, MXFP8 weight gradients need columnwise operands prepared from the tape.
-A second kernel swizzles scales for operands that need Transformer Engine's GEMM layout.
-The first seam backward or weight-gradient GEMM that needs an interval triggers its replay.
-Replay hands out each predecessor once, so a second backward on a retained graph raises.
+Shortcut layer pairs stay together. At construction the linker assigns each seam its interval
+and the write that closes it. Grad-enabled forwards record the block's first input residual
+and its writes. Megatron evaluation runs under `torch.no_grad()` and skips replay entirely.
+Without residual checkpointing, a seam with an MXFP8 reader
+uses a one-write interval to prepare the columnwise activation for its weight gradient.
+
+The write that consumes the interval's final branch update triggers replay at the start
+of its backward. This is the first write of the next interval or the stack's final residual
+write. During forward the closing write takes that microbatch's records, freeing the interval
+for the next forward even while backward is pending. Forwards through the same stack must
+reach the closing write before another forward enters that interval.
+Replay fills all intermediate residuals and requested MXFP8 columns, then releases
+its records. An additional kernel swizzles scales for operands that need TE's GEMM layout.
+A loss that uses a replayed activation must backpropagate through the closing write.
+Each seam consumes its predecessor once, so a second backward on a retained graph raises.
 
 Residual writes are bit-identical across schedules and to replay; reader outputs differ by at
 most one BF16 ulp between schedules. Tests: `tests/unit_tests/fusions/test_wide_residual_shortcut.py`

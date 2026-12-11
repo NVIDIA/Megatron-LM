@@ -524,7 +524,7 @@ def test_interval_replay_matches_emulated_writes(value, depth, retain, readers, 
             dys = tuple(torch.randn(m, h, device="cuda", dtype=BF16) for _ in range(readers))
             raw = (previous, (tape.update,), (), tape.gammas)
             expected, bounds = seam.fp64_backward(raw, streams, dys, carry, tape=tape)
-            actual, _ = seam.bwd(tape, previous, dys, carry)
+            actual = seam.bwd(tape, previous, dys, carry)
             seam.assert_matches_fp64(actual, expected, bounds, streams, first=(5e-4, 2e-4))
             carry = actual[0]
 
@@ -541,11 +541,11 @@ def test_unpacked_columns_weight_gradient_is_deterministic(readers):
     for _ in range(3):
         raw = seam.mx_inputs(2048, 2048, readers)
         layer = seam.linear(2048, mcore=True)
-        out = seam.boundary(raw)
+        out, interval = seam.boundary(raw)
         y = seam.consume(layer, out[1])
         observed = seam.observe_weight_grad(layer.weight)
         outputs = (y, out[0], *out[2:])
-        torch.autograd.backward(outputs, tuple(torch.ones_like(t) for t in outputs))
+        seam.backward_at_exit(interval, outputs, tuple(torch.ones_like(t) for t in outputs))
         assert len(observed) == 1 and torch.equal(observed[0], layer.weight.main_grad)
         assert torch.count_nonzero(observed[0]) > 0
         actual = seam.leaf_grads(raw, layer.weight.main_grad)

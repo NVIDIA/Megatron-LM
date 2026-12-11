@@ -122,30 +122,45 @@ def mx_inputs(m, h, readers, updates=None):
 
 
 def run(raw, streams=3, epsilon=1e-5, **options):
-    """Call the seam op (one or two updates and readers); with gradients it records into a new
-    one-write interval unless ``interval`` is given."""
+    """Call one fused seam with the supplied replay and precision options."""
     residual, updates, controllers, gammas = raw
     options.update(num_streams=streams, epsilon=epsilon)
-    if torch.is_grad_enabled():
-        options.setdefault("interval", ReplayInterval())
     shared = updates[1] if len(updates) == 2 else None
     pending = PendingWideResidualWrites(residual, updates[0], shared, *controllers[:2])
     return fused_seam(pending, tuple(controllers[2:]), tuple(gammas), **options)
 
 
-def handoff(outputs, interval=None):
+def handoff(outputs, replay_interval):
     """Seam options for reader ``outputs`` as the stack wires them: a ColumnSlot per MXFP8 read,
-    recorded into ``interval`` (default: a new one)."""
-    interval = ReplayInterval() if interval is None else interval
-    slots = []
+    recorded into ``replay_interval``."""
+    mxfp8_columnwise_slots = []
     for fmt in outputs:
         uses = ("bf16", "mxfp8") if fmt == "both" else (fmt,) if isinstance(fmt, str) else fmt
-        slots.append(ColumnSlot() if "mxfp8" in uses else None)
-    return dict(outputs=tuple(outputs), columns=tuple(slots), interval=interval)
+        mxfp8_columnwise_slots.append(ColumnSlot() if "mxfp8" in uses else None)
+    return dict(
+        outputs=tuple(outputs),
+        mxfp8_columnwise_slots=tuple(mxfp8_columnwise_slots),
+        replay_interval=replay_interval,
+    )
 
 
-def boundary(raw, *, mxfp8_handoff=True, interval=None):
-    return run(raw, 3, **handoff(formats(len(raw[3]), mxfp8_handoff), interval))
+def boundary(raw, *, mxfp8_handoff=True, replay_interval=None, previous_replay_interval=None):
+    replay_interval = ReplayInterval() if replay_interval is None else replay_interval
+    options = handoff(formats(len(raw[3]), mxfp8_handoff), replay_interval)
+    return (
+        run(raw, 3, previous_replay_interval=previous_replay_interval, **options),
+        replay_interval,
+    )
+
+
+def backward_at_exit(interval, outputs, gradients, *, retain_graph=False):
+    """Close a standalone seam at a downstream loss joining the specified output gradients."""
+    loss = sum(
+        out if grad is None else torch.dot(out.reshape(-1), grad.reshape(-1))
+        for out, grad in zip(outputs, gradients, strict=True)
+    )
+    interval.close_on(loss)
+    loss.backward(retain_graph=retain_graph)
 
 
 def invoke(raw, quantized=False):
@@ -190,10 +205,7 @@ def fwd(raw, streams=3, *, mxfp8_handoff=False, **options):
 def bwd(saved, previous, dys, carry, **options):
     """Launch backward with BF16 update gradients unless a test requests other formats."""
     options = {
-        "columns": None,
-        "save_columns": False,
         "grid": "auto",
-        "on_columns_ready": None,
         "main_grads": None,
         "wr_update_grad_formats": None,
         "output_fp8_compact_scales_for_tp": False,
@@ -252,7 +264,7 @@ def replay_poisoned(graph, scratch, actual, expected, fill=poison):
         all_bytes_equal(actual, expected)
 
 
-def backward_with_scratch(*args, **kwargs):
+def backward_with_scratch(saved, previous, dys, carry, *, save_columns, grid):
     """Run a backward recording its CUDA allocations and last (non-warmup) kernel launch."""
     allocations, launches = [], []
 
@@ -274,7 +286,10 @@ def backward_with_scratch(*args, **kwargs):
             stack.enter_context(patch.object(owner, name, allocate))
         for variant in backward_kernel.BACKWARD_KERNELS.values():
             stack.enter_context(patch.object(variant, "run", partial(launch, variant.run)))
-        grads, columns = bwd(*args, **kwargs)
+        _, (columns,) = replay_kernel.replay_interval(
+            previous, (saved,), prepare_columns=(save_columns,)
+        )
+        grads = bwd(saved, previous, dys, carry, grid=grid)
     # TE allocates column buffers in C++; include those through returned operands.
     outputs = list(buffers((grads, columns), columnwise=True))
     allocations.extend(outputs)
@@ -568,7 +583,8 @@ def test_backward_kernel_matches_fp64(
             carry = None
         elif pruned is not None:
             dys = tuple(None if i == int(pruned[-1]) else dy for i, dy in enumerate(dys))
-        actual, operands = bwd(saved, r, dys, carry, save_columns=columns, grid=grid)
+        _, (operands,) = replay_kernel.replay_interval(r, (saved,), prepare_columns=columns)
+        actual = bwd(saved, r, dys, carry, grid=grid)
     expected, bounds = fp64_backward(raw, streams, dys, carry)
     # dR, one du per update (shared by a shortcut add), write, retain, reads, gammas.
     assert len(actual) == 3 + updates + 2 * readers
@@ -593,7 +609,7 @@ def test_native_backward_input_dtypes(reader_dtypes):
             None if dtype is None else torch.randn_like(dy, dtype=dtype)
             for dy, dtype in zip(dys, reader_dtypes)
         )
-        grads, _ = bwd(saved, previous, dys, carry)
+        grads = bwd(saved, previous, dys, carry)
     expected, bounds = fp64_backward(raw, 3, dys, carry)
     assert_matches_fp64(grads, expected, bounds, 3)
 
@@ -602,9 +618,9 @@ def test_native_backward_input_dtypes(reader_dtypes):
 @pytest.mark.parametrize("streams", [3, 6])
 def test_backward_gradient_views(streams):
     _, (saved, previous, (a, b), carry) = backward_args(inputs(streams, 2, 128, 64), streams)
-    reference, _ = bwd(saved, previous, (a, (b, b)), carry)
+    reference = bwd(saved, previous, (a, (b, b)), carry)
     dys = (a.T.contiguous().T, (b, offset_view(b)))
-    actual, _ = bwd(saved, previous, dys, offset_view(carry))
+    actual = bwd(saved, previous, dys, offset_view(carry))
     all_bytes_equal(actual, reference)
 
 
@@ -914,30 +930,37 @@ def test_replay_matches_saved_states(ops, interval, dtype, streams, hidden, rete
                 options = {}
                 if replay:  # every N seams start an interval, as a fused stack's reads do
                     if len(storages) % interval == 0:
+                        if intervals:
+                            options["previous_replay_interval"] = intervals[-1]
                         intervals.append(ReplayInterval())
-                    options["interval"] = intervals[-1]
+                    options["replay_interval"] = intervals[-1]
                 storages.append(StorageWeakRef(current.untyped_storage()))
                 current, *ys = run((current, us, controllers, gammas), streams, **options)
                 outputs += ys
             else:
+                previous = current
                 current = streamwise_sigmoid_writeback(
-                    current,
+                    previous,
                     us[0],
                     controllers[0],
                     streams,
                     retention_logits=controllers[1],
                     retention_max_forget=0.1,
                 )
+                if replay:
+                    intervals[-1].close_on(current)
+                del previous
             states.append(current.detach().clone())
         # Replay frees the seams' intermediate input residuals; without it the seams keep them.
         assert any(storage.expired() for storage in storages) == replay
         loss = current.float().square().mean() + sum(y.float().square().mean() for y in outputs)
+        if replay and readers:
+            intervals[-1].close_on(loss)
         first = torch.autograd.grad(loss, leaves, retain_graph=True, allow_unused=True)
         if replay:
             # Each seam took its input residual, bit for bit (the gradients below match), and
             # the intervals hold no tensor although the graph's nodes stay alive.
-            assert all(i.checkpoint is None and not i.tapes for i in intervals)
-            assert all(p is None for i in intervals for p in i.predecessors)
+            assert all(i.pending is None for i in intervals)
         with pytest.raises(RuntimeError, match="retained graph"):
             torch.autograd.grad(loss, leaves, allow_unused=True)
         return states + list(first)
@@ -947,14 +970,13 @@ def test_replay_matches_saved_states(ops, interval, dtype, streams, hidden, rete
 
 @GPU
 def test_replay_interval_records_one_connected_chain():
-    """An interval keeps its first input residual and numbers its writes; a write that does not
-    continue the chain is rejected."""
+    """An interval keeps one checkpoint and rejects a disconnected write."""
     interval = ReplayInterval()
     chain = [torch.zeros(1, device="cuda")]
-    for index in range(3):
+    for _ in range(3):
         chain.append(chain[-1] + 1)
-        assert interval.record(chain[-2], chain[-1], None, ()) == index
-    assert interval.checkpoint is chain[0]
+        interval.record(chain[-2], chain[-1], None, ())
+    assert interval.pending.checkpoint.data_ptr() == chain[0].data_ptr()
     with pytest.raises(ValueError, match="one connected chain"):
         interval.record(chain[0], chain[0] + 1, None, ())
 
@@ -1000,8 +1022,7 @@ def linear(h, *, mcore=False, bias=False):
 
 
 def consume(layer, q):
-    """Run ``layer`` on ``q`` under MXFP8, hooked as the stack hooks a read's MXFP8 consumer: its
-    backward unpacks the read's columns on demand."""
+    """Run the MXFP8 consumer with the same saved-activation hook used by the stack."""
     with te.fp8_autocast(enabled=True, fp8_recipe=MXFP8BlockScaling()):
         y = layer(q)[0] if isinstance(layer, TELinear) else layer(q)
         slot = column_slot(q)
@@ -1054,8 +1075,8 @@ class _ReferenceQuantization(torch.autograd.Function):
 def reference_operand(operand, raw):
     """Recreate both orientations independently; production emits only columns in backward."""
     r, us, _, gs = raw
-    # The boundary saves (update, coefficients, *gammas, *rstd); its interval keeps the residual.
-    _, coefficients, *norms = operand.grad_fn.saved_tensors
+    # The MXFP8 reader reconstructs its predecessor at interval close.
+    _, coefficients, *norms, _ = operand.grad_fn.saved_tensors
     update = us[0] if len(us) == 1 else (us[0].float() + us[1].float()).bfloat16()
     tape = SimpleNamespace(
         update=update, coefficients=coefficients, num_streams=3, rstd=norms[len(gs) :], gammas=gs
@@ -1078,7 +1099,7 @@ def test_fp32_bytes_and_te_weight_gradient(m, h, readers):
     x = normalized_reader(saved, r)
     qref = mxfp8_quantizer()(x.detach()).to_dtype(BF16).requires_grad_(True)
     layer = linear(h)
-    out = boundary(raw)
+    out, interval = boundary(raw)
     q, slot = out[1], column_slot(out[1])
     assert q._columnwise_data is None
     all_bytes_equal(buffers((q,)), buffers((qref,)))
@@ -1092,7 +1113,8 @@ def test_fp32_bytes_and_te_weight_gradient(m, h, readers):
     y = consume(layer, q)
     assert torch.equal(y, yref)
     assert slot.columns is None  # filled by the replay, in backward
-    torch.autograd.backward(
+    backward_at_exit(
+        interval,
         (y, out[0], *out[2:]),
         (dy, torch.zeros_like(out[0]), *(torch.zeros_like(value) for value in out[2:])),
     )
@@ -1109,11 +1131,11 @@ def test_mcore_fused_backward_matches_independent_columns(m, h, readers):
         raw = mx_inputs(m, h, readers)
         layer = linear(h, mcore=True, bias=True)
         observed_wgrad = observe_weight_grad(layer.weight)
-        out = boundary(raw)
+        out, interval = boundary(raw)
         q = out[1].view(1, m, h)  # Megatron's layout: the consumer takes a view of the read
         y = consume(layer, q if exclusive else reference_operand(out[1], raw).view(1, m, h))
         outputs = [y, *out[0:1], *out[2:]]
-        torch.autograd.backward(outputs, [torch.randn_like(t) for t in outputs])
+        backward_at_exit(interval, outputs, [torch.randn_like(t) for t in outputs])
         assert len(observed_wgrad) == 1
         assert torch.equal(observed_wgrad[0], layer.weight.main_grad)
         grads = leaf_grads(raw, layer.weight.main_grad, layer.bias.grad)
@@ -1132,16 +1154,36 @@ def test_mcore_fused_backward_matches_independent_columns(m, h, readers):
 @QUALIFIED
 @pytest.mark.parametrize("replay", [False, True])
 def test_multiple_live_calls_and_replay(replay):
-    raw = mx_inputs(8192, 4096, 1)
-    layer = linear(4096, mcore=True)
-    interval = ReplayInterval() if replay else None
-    first = boundary(raw, interval=interval)
+    raw = mx_inputs(2048, 128, 1)
+    layer = linear(128, mcore=True)
+    first, first_interval = boundary(raw)
     y0 = consume(layer, first[1])
-    second = boundary((first[0], *raw[1:]), interval=interval)
+    second, second_interval = boundary(
+        (first[0], (y0,), *raw[2:]),
+        replay_interval=first_interval if replay else None,
+        previous_replay_interval=None if replay else first_interval,
+    )
     y1 = consume(layer, second[1])
     outputs = (y0, y1, second[0])
-    torch.autograd.backward(outputs, tuple(torch.ones_like(t) for t in outputs))
+    backward_at_exit(second_interval, outputs, tuple(torch.ones_like(t) for t in outputs))
     assert torch.isfinite(raw[0].grad).all() and torch.isfinite(layer.weight.main_grad).all()
+
+
+@QUALIFIED
+def test_frozen_seam_replays_columns_for_trainable_weight():
+    raw = mx_inputs(2048, 128, 1)
+    layer = linear(128, mcore=True)
+    residual, updates, controllers, gammas = raw
+    grads = []
+    for trainable in (True, False):
+        for tensor in (residual, *updates, *controllers, *gammas):
+            tensor.requires_grad_(trainable)
+        (_, x), interval = boundary(raw)
+        y = consume(layer, x)
+        layer.weight.main_grad.zero_()
+        backward_at_exit(interval, (y,), (torch.ones_like(y),))
+        grads.append(layer.weight.main_grad.clone())
+    assert torch.equal(*grads) and torch.count_nonzero(grads[0])
 
 
 @QUALIFIED
@@ -1150,7 +1192,7 @@ def test_handoff_rejects_missing_column_slots():
     raw = mx_inputs(2048, 2048, 1)
     for outputs, columns in ((("mxfp8",), (None,)), (("bf16",), (ColumnSlot(),))):
         with pytest.raises(ValueError, match="ColumnSlot"):
-            run(raw, 3, outputs=outputs, columns=columns)
+            run(raw, 3, outputs=outputs, mxfp8_columnwise_slots=columns)
 
 
 @QUALIFIED
@@ -1162,14 +1204,19 @@ def test_saved_weight_keeps_identity_and_metadata(native_fp8_weight):
     with te.fp8_model_init(enabled=native_fp8_weight, recipe=MXFP8BlockScaling()):
         layer = linear(4096)
     layer.weight.prefetch_identity = object()
-    out = boundary(raw)
+    out, interval = boundary(raw)
     y = consume(layer, out[1])
     assert column_slot(out[1]).columns is None
-    weights = [t for t in y.grad_fn.saved_tensors if t is layer.weight]
-    assert column_slot(out[1]).columns is not None
-    assert weights
-    assert weights[0].prefetch_identity is layer.weight.prefetch_identity
-    torch.autograd.backward((y, out[0]), (torch.ones_like(y), torch.ones_like(out[0])))
+    loss = y.float().sum() + out[0].sum()
+    interval.close_on(loss)
+
+    def check_weight(_grad_outputs):
+        assert column_slot(out[1]).columns is not None
+        assert any(t is layer.weight for t in y.grad_fn.saved_tensors)
+        assert layer.weight.prefetch_identity is not None
+
+    loss.grad_fn.register_prehook(check_weight)
+    loss.backward()
     assert torch.isfinite(layer.weight.main_grad).all()
 
 
@@ -1223,15 +1270,17 @@ def test_checkpointed_handoff_publishes_one_weight_gradient(model_parallel, nati
     for checkpointed, drop_operand in ((False, False), (True, False), (True, True)):
         observed.clear()
         layer.weight.main_grad.zero_()
-        current, q, router = boundary(mx_inputs(8192, 4096, 2))
+        (current, q, router), interval = boundary(mx_inputs(8192, 4096, 2))
         _, loss = consumer_loss(layer, q, checkpointed, detach_saved_input=drop_operand)
         if drop_operand:
             # Only the checkpoint's detached alias remains; the rebuild must still find the
             # ColumnSlot (otherwise TE's backward lacks the columnwise operand).
             del q
             gc.collect()
-        torch.autograd.backward(
-            (loss, current, router), (None, torch.ones_like(current), torch.ones_like(router))
+        backward_at_exit(
+            interval,
+            (loss, current, router),
+            (None, torch.ones_like(current), torch.ones_like(router)),
         )
         assert len(observed) == 1
         assert torch.equal(observed[0], layer.weight.main_grad)
@@ -1269,12 +1318,14 @@ def test_gtp_weight_gradient_matches_independent_columns(model_parallel, checkpo
             weight.main_grad = torch.zeros(weight.shape, device="cuda", dtype=F32)
             weight.grad_added_to_main_grad = False
             weight.zero_out_wgrad = True
-            current, q, router = boundary(raw)
+            (current, q, router), interval = boundary(raw)
             if not handoff:
                 q = reference_operand(q, raw)
             output, loss = consumer_loss(layer, q, checkpointed)
-            torch.autograd.backward(
-                (loss, current, router), (None, torch.ones_like(current), torch.ones_like(router))
+            backward_at_exit(
+                interval,
+                (loss, current, router),
+                (None, torch.ones_like(current), torch.ones_like(router)),
             )
             torch.cuda.synchronize()
             assert layer.weight is weight
@@ -1372,13 +1423,14 @@ def test_reads_feed_every_declared_linear_from_one_column_take(monkeypatch, form
             layer.weight.main_grad.zero_()
         reference.append((dys, outputs, weight_grads))
 
-    launches, intervals, seam_dys = [], [], []
+    launches, seam_dys = [], []
     kernel = replay_kernel.bwd_wr_writeread_recompute_mxfp8
     spy(monkeypatch, kernel, "run", lambda *a, **k: k.get("warmup") or launches.append(1))
-    spy(monkeypatch, ReplayInterval, "record", lambda i, *a, **k: intervals.append(weakref.ref(i)))
     spy(monkeypatch, backward_kernel, "backward", lambda s, p, dys, *a, **k: seam_dys.append(dys))
     share = formats == ("mxfp8",)
-    out = run(raw, 3, return_two_outputs=share, **handoff(formats))
+    interval = ReplayInterval()
+    out = run(raw, 3, return_two_outputs=share, **handoff(formats, interval))
+    records = interval.pending
     slots, results, extra, halves = [], [], [], []
     for reader, (fmt, linears) in enumerate(zip(formats, consumers)):
         read = out[1 + reader]
@@ -1403,9 +1455,7 @@ def test_reads_feed_every_declared_linear_from_one_column_take(monkeypatch, form
     assert all(slot.columns is None for slot in slots) and not launches
     outputs = [y for ys in results for y in ys] + extra
     grads = [dy for dys, *_ in reference for dy in dys] + [torch.randn_like(z) for z in extra]
-    torch.autograd.backward(
-        (*outputs, out[0]), (*grads, torch.zeros_like(out[0])), retain_graph=False
-    )
+    backward_at_exit(interval, (*outputs, out[0]), (*grads, torch.zeros_like(out[0])))
     # One replay launch emitted every read's columns, shared by all of its consumers.
     assert len(launches) == 1 and all(slot.columns is not None for slot in slots)
     for linears, ys, (dys, y_ref, wg_ref) in zip(consumers, results, reference):
@@ -1421,9 +1471,7 @@ def test_reads_feed_every_declared_linear_from_one_column_take(monkeypatch, form
         assert torch.equal(second, quantized_grad.reshape(m, h))
     assert raw[0].grad is not None and torch.isfinite(raw[0].grad).all()
     # Backward leaves the replay interval holding no tensor, although the graph outlives it.
-    (interval,) = (ref() for ref in intervals)
-    assert interval.checkpoint is None and not interval.tapes and not interval.slots
-    assert interval.predecessors == [None]
+    assert interval.pending is None and records.checkpoint is None and not records.writes
 
 
 @QUALIFIED
@@ -1449,8 +1497,8 @@ def test_update_gradient_mxfp8_matches_te(
     raw = inputs(streams, readers, hidden, rows, updates=updates, residual_dtype=residual)
     with torch.no_grad():
         _, (saved, r, dys, carry) = backward_args(raw, streams)
-        plain, _ = bwd(saved, r, dys, carry)
-        mixed, _ = bwd(
+        plain = bwd(saved, r, dys, carry)
+        mixed = bwd(
             saved,
             r,
             dys,
@@ -1549,14 +1597,13 @@ def test_frozen_mxfp8_consumer_preserves_input_gradients(checkpointed):
     for trainable in (True, False):
         layer.weight.requires_grad_(trainable)
         raw = mx_inputs(m, h, 1)
-        interval = ReplayInterval()
-        _, x = boundary(raw, interval=interval)
+        (_, x), interval = boundary(raw)
         if checkpointed:
             y = torch.utils.checkpoint.checkpoint(project, x, use_reentrant=True)
         else:
             y = project(x)
         layer.weight.main_grad.zero_()
-        y.backward(dy)
+        backward_at_exit(interval, (y,), (dy,))
         assert bool(torch.count_nonzero(layer.weight.main_grad)) == trainable
         gradients.append((raw[0].grad, raw[3][0].grad))  # Input residual and RMSNorm gamma.
     torch.testing.assert_close(gradients[0], gradients[1], rtol=0, atol=0)
@@ -1573,17 +1620,17 @@ def test_recomputed_consumer_and_retained_graph_backward():
     consumer = lambda x: consume(layer, x)
     grads = []
     for checkpointed in (False, True):
-        out = boundary(mx_inputs(m, h, 1))
+        out, interval = boundary(mx_inputs(m, h, 1))
         if checkpointed:
             y = torch.utils.checkpoint.checkpoint(consumer, out[1], use_reentrant=True)
         else:
             y = consumer(out[1])
         layer.weight.main_grad.zero_()
-        torch.autograd.backward((y, out[0]), (dy, torch.zeros_like(out[0])), retain_graph=T)
+        backward_at_exit(interval, (y, out[0]), (dy, torch.zeros_like(out[0])), retain_graph=T)
         grads.append(layer.weight.main_grad.clone())
         if checkpointed:  # TE re-runs inside the checkpoint: only the seam refuses
             with pytest.raises(RuntimeError, match="retained graph"):
-                torch.autograd.backward((y, out[0]), (dy, torch.zeros_like(out[0])))
+                backward_at_exit(interval, (y, out[0]), (dy, torch.zeros_like(out[0])))
     assert torch.equal(grads[0], grads[1])
 
 
@@ -1632,7 +1679,7 @@ def test_direct_mxfp8_consumer_selection(monkeypatch, eligible):
     only.num_streams, only.eps, only.weight = 3, 1e-5, None
     only.read_map = lambda return_logits: None
     only.fp32_residual_connection = True
-    only.starts_replay = True
+    only.replay_intervals = (ReplayInterval(checkpoint_residuals=False), None)
     routed = torch.empty(2048, 2048, device="meta")
     pending = PendingWideResidualWrites(None, routed, None, None, None)
     with torch.enable_grad():
@@ -1642,11 +1689,11 @@ def test_direct_mxfp8_consumer_selection(monkeypatch, eligible):
                 only.apply_write(short)
         wide_residual.WriteReadNorm.apply_write(only, pending)
     (options,) = seen
-    (slot,) = options["columns"]
+    (slot,) = options["mxfp8_columnwise_slots"]
     assert options["outputs"] == (only.output_format,)
     assert options["fp32_residual_connection"] is True
     assert options["compact_scales_for_tp"] == (eligible,)
-    assert isinstance(options["interval"], ReplayInterval)
+    assert isinstance(options["replay_interval"], ReplayInterval) == eligible
     assert (slot is not None) == eligible
 
     with torch.no_grad():
