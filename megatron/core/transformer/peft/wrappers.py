@@ -28,6 +28,13 @@ from megatron.core.tensor_parallel.mappings import (
 )
 from megatron.core.utils import make_sharded_tensor_for_checkpoint
 
+try:
+    from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
+
+    _COLUMN_PARALLEL_TYPES = (ColumnParallelLinear, TELMHeadColumnParallelLinear)
+except ImportError:
+    _COLUMN_PARALLEL_TYPES = (ColumnParallelLinear,)
+
 if TYPE_CHECKING:
     from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 
@@ -204,7 +211,7 @@ class AdapterWrapper(nn.Module):
 
     def gather_adapter_output(self, output: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         """Match a column-parallel base's static or runtime output gathering."""
-        if isinstance(self.to_wrap, ColumnParallelLinear):
+        if isinstance(self.to_wrap, _COLUMN_PARALLEL_TYPES):
             runtime_gather = kwargs.get("runtime_gather_output", args[1] if len(args) > 1 else None)
             gather = self.to_wrap.gather_output if runtime_gather is None else runtime_gather
             if gather:

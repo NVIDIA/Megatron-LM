@@ -5,6 +5,7 @@
 import subprocess
 import sys
 import textwrap
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -13,10 +14,12 @@ from torch import nn
 
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelGroupedLinear,
+    TEColumnParallelLinear,
     TEFusedMLP,
     TEFusedMLPWithGroupedLinear,
     TELayerNormColumnParallelLinear,
     TELinear,
+    TELMHeadColumnParallelLinear,
     TEQuantizationParams,
     TEQuantizationRecipe,
     TERowParallelLinear,
@@ -183,7 +186,9 @@ def test_fused_dense_mlp_lora_forward_backward(groups, grouped):
     assert all(p.grad is None for p in mlp.parameters() if not p.requires_grad)
 
 
-@pytest.mark.parametrize("feature", ["mlp_fusion", "per_expert_capacity", "shared_outer_capacity"])
+@pytest.mark.parametrize(
+    "feature", ["mlp_fusion", "te_megakernel", "per_expert_capacity", "shared_outer_capacity"]
+)
 def test_grouped_lora_rejects_unsupported_execution(groups, feature):
     config = TransformerConfig(
         num_layers=1,
@@ -193,6 +198,7 @@ def test_grouped_lora_rejects_unsupported_execution(groups, feature):
         gradient_accumulation_fusion=False,
     )
     model = nn.Module()
+    model.config = config
     model.mlp = nn.Module()
     model.mlp.experts = nn.Module()
     model.mlp.experts.linear_fc1 = TEColumnParallelGroupedLinear(
@@ -210,6 +216,17 @@ def test_grouped_lora_rejects_unsupported_execution(groups, feature):
     if feature == "mlp_fusion":
         config.use_transformer_engine_op_fuser = True
         message = "Transformer Engine MLP fusion"
+    elif feature == "te_megakernel":
+        config.moe_megakernel_backend = "te"
+        config.moe_grouped_gemm = True
+        config.expert_model_parallel_size = 2
+        config.bf16 = True
+        config.params_dtype = torch.bfloat16
+        config.gated_linear_unit = True
+        config.activation_func = torch.nn.functional.silu
+        config.add_bias_linear = False
+        config._validate_te_fused_moe_op()
+        message = "moe_megakernel_backend"
     else:
         config.moe_expert_rank_capacity_factor = 1.0
         peft.share_expert_adapters = feature != "per_expert_capacity"
@@ -217,6 +234,111 @@ def test_grouped_lora_rejects_unsupported_execution(groups, feature):
         message = "static expert rank capacity"
     with pytest.raises(NotImplementedError, match=message):
         apply_lora(model, peft, pg_collection=groups)
+
+
+def test_shared_expert_lora_rejects_grouped_fusion(groups):
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=4,
+        gradient_accumulation_fusion=False,
+        gated_linear_unit=True,
+        activation_func=torch.nn.functional.silu,
+        add_bias_linear=False,
+        use_grouped_gemm_for_shared_expert=True,
+    )
+    model = nn.Module()
+    model.mlp = nn.Module()
+    model.mlp.shared_experts = nn.Module()
+    model.mlp.shared_experts.linear_fc1 = TEColumnParallelLinear(
+        64,
+        128,
+        config=config,
+        init_method=config.init_method,
+        bias=False,
+        gather_output=False,
+        skip_bias_add=True,
+        is_expert=False,
+        tp_group=groups.tp,
+    )
+    with pytest.raises(NotImplementedError, match="use_grouped_gemm_for_shared_expert"):
+        apply_lora(model, LoRAConfig(target_modules=["linear_fc1"]), pg_collection=groups)
+
+
+def make_te_lora_output_head(groups, gather_output=True):
+    """Build the real TE output-head wrapper; callers choose its compute context."""
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=4,
+        tensor_model_parallel_size=groups.tp.size(),
+        gradient_accumulation_fusion=False,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        fp8_output_proj=True,
+    )
+    model = nn.Module()
+    model.output_layer = TELMHeadColumnParallelLinear(
+        64,
+        128,
+        config=config,
+        init_method=config.init_method,
+        bias=False,
+        gather_output=gather_output,
+        tp_group=groups.tp,
+    )
+    with torch.no_grad():
+        model.output_layer.weight.zero_()
+    apply_lora(
+        model, LoRAConfig(target_modules=["output_layer"], dim=2, alpha=2), pg_collection=groups
+    )
+    layer = model.output_layer.cuda()
+    with torch.no_grad():
+        layer.adapter.linear_in.weight.fill_(0.125)
+        layer.adapter.linear_out.weight.fill_(0.25 * (groups.tp.rank() + 1))
+    return layer
+
+
+@pytest.mark.parametrize("gather,runtime_gather", [(True, None), (False, True), (True, False)])
+def test_te_output_head_adapter_gathers_with_base(monkeypatch, gather, runtime_gather):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two TP ranks")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        # Exercise real TE head/TP communication on Ada too, without MXFP8 quantization.
+        monkeypatch.setattr(
+            "megatron.core.fp8_utils.get_fp8_context", lambda *a, **k: nullcontext()
+        )
+        layer = make_te_lora_output_head(groups, gather)
+        x = (torch.arange(128, device="cuda", dtype=torch.float32) / 128).reshape(2, 1, 64)
+        x.requires_grad_()
+        if runtime_gather is True:
+            output, _ = layer(x, None, runtime_gather)  # Positional runtime override.
+        else:
+            output, _ = layer(x, runtime_gather_output=runtime_gather)
+        delta = (x.sum(dim=-1, keepdim=True) * 0.0625).expand(2, 1, 64)
+        if runtime_gather is False:
+            expected = delta * (groups.tp.rank() + 1)
+        else:
+            expected = torch.cat((delta, delta * 2), dim=-1)
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        output.sum().backward()
+        # TP backward sums the two output shards, regardless of output gathering.
+        torch.testing.assert_close(x.grad, torch.full_like(x, 12), rtol=0, atol=0)
+        torch.testing.assert_close(
+            layer.adapter.linear_in.weight.grad, x.detach().sum((0, 1))[None] * 48, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            layer.adapter.linear_out.weight.grad,
+            torch.full_like(layer.adapter.linear_out.weight, x.detach().sum().item() * 0.125),
+            rtol=0,
+            atol=0,
+        )
+        assert layer.weight.grad is None
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("fused", [False, True])

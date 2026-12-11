@@ -56,6 +56,16 @@ def _wrap(module, path, components, config, pg_collection):
         )(adapter.linear_out.weight)
         return LoRALinear(module, adapter, pg_collection=pg_collection)
     expert = is_expert_linear(path)
+    if expert and module.config.moe_megakernel_backend is not None:
+        raise NotImplementedError(
+            "Routed expert LoRA does not support moe_megakernel_backend; "
+            "disable it or exclude routed expert projections"
+        )
+    if ".shared_experts." in f".{path}" and module.config.use_grouped_gemm_for_shared_expert:
+        raise NotImplementedError(
+            "Shared expert LoRA does not support use_grouped_gemm_for_shared_expert; "
+            "disable it or exclude shared expert projections"
+        )
     if path.rsplit(".", 1)[-1] == "linear_q_up_proj" and getattr(
         module.config, "use_fused_mla_q_uproj", False
     ):

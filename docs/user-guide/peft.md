@@ -121,7 +121,11 @@ across local experts on each expert-parallel rank. Set it to `False` to create
 separate adapters for each local expert. All expert adapters currently require
 expert tensor parallelism of one; expert parallelism greater than one is supported.
 Grouped expert LoRA requires `transformer.use_transformer_engine_op_fuser=False`,
-because whole-MLP fusion bypasses adapter forwards. Per-expert and shared-outer
+because whole-MLP fusion bypasses adapter forwards. Routed expert adapters also
+require `moe_megakernel_backend=None`; shared expert adapters require
+`use_grouped_gemm_for_shared_expert=False`. These fused paths access base weights
+directly and bypass adapter forwards. Attention-only LoRA is not restricted by
+these two settings. Per-expert and shared-outer
 adapters do not yet support static expert rank-capacity buffers
 (`moe_expert_rank_capacity_factor`). MoonEP (`moe_virtual_expert_load_balance`)
 is unsupported for all native PEFT runs, including attention-only LoRA, because
@@ -195,6 +199,8 @@ adapter-only checkpoint does not save. Deferred weight-gradient computation
 is also not supported by the adapter wrappers. Set
 `defer_embedding_wgrad_compute=False`: the frozen output head and shared-outer
 adapters do not support embedding-gradient deferral.
+Set `freeze_base_model_for_mtp=False`: its no-gradient backbone execution would
+also disable gradients for newly attached backbone adapters.
 For shared-expert adapters with TP greater than one, disable
 `moe_shared_expert_overlap` or exclude the shared-expert projections. Explicitly
 targeting `output_layer` is not supported with `mtp_detach_heads=True`.

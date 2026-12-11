@@ -50,6 +50,7 @@ def test_validation_does_not_modify_recipe():
         ("moe_virtual_expert_load_balance", "MoonEP"),
         ("delay_wgrad_compute", "deferred weight-gradient"),
         ("overlap_dispatch_backward_with_experts_wgrad", "deferred weight-gradient"),
+        ("freeze_base_model_for_mtp", "freeze_base_model_for_mtp"),
     ],
 )
 def test_peft_rejects_operations_that_bypass_adapters(run_config, feature, message):
@@ -57,6 +58,8 @@ def test_peft_rejects_operations_that_bypass_adapters(run_config, feature, messa
     run_config.checkpoint.pretrained_checkpoint = "/unused/base"
     run_config.checkpoint.ckpt_format = "torch_dist"
     setattr(run_config.model.transformer, feature, True)
+    if feature == "freeze_base_model_for_mtp":
+        run_config.model.transformer.mtp_num_layers = 1
     with pytest.raises(ValueError, match=message):
         run_config.validate()
 

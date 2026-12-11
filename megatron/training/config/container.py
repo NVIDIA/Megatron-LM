@@ -622,6 +622,11 @@ class PretrainConfigContainer(ConfigContainerBase):
                     "Native PEFT does not support embedding-gradient deferral; "
                     "set defer_embedding_wgrad_compute=False"
                 )
+            if transformer.freeze_base_model_for_mtp:
+                raise ValueError(
+                    "Native PEFT does not support freeze_base_model_for_mtp; "
+                    "the backbone would run without adapter gradients"
+                )
             model_dtype = (
                 torch.float16 if transformer.fp16
                 else torch.bfloat16 if transformer.bf16
