@@ -4432,6 +4432,8 @@ try:
             warnings.warn(
                 "transpose_output_memory is not supported by TE's fused RoPE and will be ignored."
             )
+        # TE's fused RoPE reads freqs rows from the data pointer and ignores strides.
+        freqs = freqs.contiguous()
         if is_te_min_version("2.3.0"):
             return apply_rotary_pos_emb(
                 t, freqs, tensor_format="sbhd", interleaved=interleaved, fused=True
@@ -4441,6 +4443,50 @@ try:
                 raise ValueError("Only TE >= 2.3.0 supports interleaved fused RoPE.")
 
             return apply_rotary_pos_emb(t, freqs, tensor_format="sbhd", fused=True)
+
+    def _rows_past_last_sequence(t, cu_seqlens, cp_size):
+        """Mask of t's rows at or past cu_seqlens[-1] // cp_size, broadcastable to t."""
+        # A device-side mask, so no host sync and CUDA graphs can capture it.
+        rows = torch.arange(t.shape[0], device=t.device)
+        past_last = rows >= cu_seqlens[-1] // cp_size
+        return past_last.view(-1, *([1] * (t.dim() - 1)))
+
+    class _ZeroGradPastLastSequence(torch.autograd.Function):
+        """Identity whose backward zeroes the rows at or past cu_seqlens[-1] // cp_size.
+
+        TE's fused THD RoPE backward skips those rows of its torch.empty gradient.
+        """
+
+        @staticmethod
+        def forward(ctx, t, cu_seqlens, cp_size):
+            """Return t unchanged."""
+            ctx.save_for_backward(cu_seqlens)
+            ctx.cp_size = cp_size
+            return t
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            """Zero the gradient of the rows past the last sequence."""
+            (cu_seqlens,) = ctx.saved_tensors
+            past_last = _rows_past_last_sequence(grad_output, cu_seqlens, ctx.cp_size)
+            return grad_output.masked_fill(past_last, 0), None, None
+
+    class _ZeroRowsPastLastSequence(torch.autograd.Function):
+        """Zeroes the rows at or past cu_seqlens[-1] // cp_size, with a pass-through backward.
+
+        TE's fused THD RoPE leaves those output rows unwritten. Its backward never reads their
+        gradient, so passing it through equals zeroing it and saves a pass.
+        """
+
+        @staticmethod
+        def forward(ctx, out, cu_seqlens, cp_size):
+            """Return out with the rows past the last sequence zeroed."""
+            return out.masked_fill(_rows_past_last_sequence(out, cu_seqlens, cp_size), 0)
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            """Pass the gradient through."""
+            return grad_output, None, None
 
     def fused_apply_rotary_pos_emb_thd(
         t: torch.Tensor,
@@ -4455,9 +4501,16 @@ try:
         """
         if interleaved:
             assert is_te_min_version("2.3.0"), "Only TE >= 2.3.0 supports interleaved fused RoPE."
+        # TE's fused RoPE reads freqs rows from the data pointer and ignores strides.
+        freqs = freqs.contiguous()
+
+        if torch.is_grad_enabled() and t.requires_grad:
+            # TE leaves the gradient of rows past the last sequence (tail padding) unwritten. Give
+            # them zero gradient, as attention and unfused RoPE do.
+            t = _ZeroGradPastLastSequence.apply(t, cu_seqlens, cp_size)
 
         if is_te_min_version("2.3.0", check_equality=True):
-            return apply_rotary_pos_emb(
+            out = apply_rotary_pos_emb(
                 t,
                 freqs,
                 tensor_format="thd",
@@ -4468,7 +4521,7 @@ try:
                 interleaved=interleaved,
             )
         elif is_te_min_version("1.12.0", check_equality=True):
-            return apply_rotary_pos_emb(
+            out = apply_rotary_pos_emb(
                 t,
                 freqs,
                 tensor_format="thd",
@@ -4479,9 +4532,12 @@ try:
             )
         else:
             assert cp_size == 1, "Only TE >= 1.12 supports RoPE fusion for THD format with CP."
-            return apply_rotary_pos_emb(
+            out = apply_rotary_pos_emb(
                 t, freqs, tensor_format="thd", fused=True, cu_seqlens=cu_seqlens
             )
+        # TE leaves the output rows past the last sequence unwritten as well. FP8 attention
+        # quantizes them along with the real rows, so zero them.
+        return _ZeroRowsPastLastSequence.apply(out, cu_seqlens, cp_size)
 
 except ImportError:
     pass
