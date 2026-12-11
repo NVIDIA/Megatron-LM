@@ -170,11 +170,6 @@ inference = [
     "tilelang>=0.1.12; sys_platform == 'linux'",
 ]
 
-# Disaggregated serving through the Dynamo adapter (megatron.inference.integrations.dynamo) and
-# NIXL KV transfer. Kept separate from `inference` because ai-dynamo pulls a larger dependency
-# tree. Use the `nixl` meta-package (it provides `import nixl` and loads the matching
-# nixl-cu12/nixl-cu13 backend). Lower bounds only, so downstream users such as NeMo-RL can
-# move to newer ai-dynamo/nixl releases; uv.lock pins the exact versions for CI.
 inference-disagg = [
     "ai-dynamo>=1.7.1; sys_platform == 'linux'",
     "nixl>=1.5.2; sys_platform == 'linux'",
