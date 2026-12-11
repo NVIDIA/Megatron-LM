@@ -20,6 +20,7 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.ssm.causal_conv1d import causal_conv1d_fn
 from megatron.core.ssm.gated_delta_net.common import (
     _GDNBase,
     a2a_cp_to_hp,
@@ -43,6 +44,7 @@ from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
 from megatron.core.utils import (
     deprecate_inference_params,
     get_pg_size,
+    is_causal_conv1d_min_version,
     nvtx_range_pop,
     nvtx_range_push,
 )
@@ -602,6 +604,29 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             )
             qkv = self.act_fn(conv_out[..., :seq_len])
             qkv = qkv.transpose(1, 2)  # b, d, s -> b, s, d
+        elif (
+            self.training
+            and causal_conv1d_fn is not None
+            and qkv.is_cuda
+            and qkv.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and qkv.size(-1) % 8 == 0
+            and 2 <= conv1d_weight.size(-1) <= 4
+            and is_causal_conv1d_min_version("1.4.0")
+        ):
+            # Headwise CP has already gathered the sequence before the convolution.
+            seq_idx = None
+            if cu_seqlens_q is not None:
+                positions = torch.arange(seq_len, device=qkv.device, dtype=cu_seqlens_q.dtype)
+                seq_idx = torch.bucketize(
+                    positions, cu_seqlens_q[1:], right=True, out_int32=True
+                ).unsqueeze(0)
+            qkv = causal_conv1d_fn(
+                qkv.contiguous().transpose(1, 2),
+                conv1d_weight.squeeze(1),
+                conv1d_bias,
+                seq_idx=seq_idx,
+                activation=self.activation,
+            ).transpose(1, 2)
         else:
             assert self.activation in ["silu", "swish"]
             qkv, _ = causal_conv1d(
