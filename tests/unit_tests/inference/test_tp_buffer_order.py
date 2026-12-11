@@ -12,6 +12,8 @@ import pytest
 import torch
 
 from megatron.core.inference import tp_buffer_order
+from megatron.core.tensor_parallel import inference_layers
+from megatron.core.tensor_parallel import layers as tensor_parallel_layers
 from megatron.core.transformer.identity_op import IdentityOp
 
 
@@ -44,16 +46,14 @@ class TestDeclarationRules:
 
     @pytest.fixture(autouse=True)
     def stand_ins(self, monkeypatch):
-        inference_layers = tp_buffer_order.inference_layers
+        # tp_buffer_order reads these classes from their modules when its rules run.
         monkeypatch.setattr(inference_layers, "HAVE_TE", True)
         monkeypatch.setattr(inference_layers, "InferenceColumnParallelLinear", _ColumnParallel)
         monkeypatch.setattr(
             inference_layers, "InferenceLayerNormColumnParallelLinear", _LayerNormColumnParallel
         )
         monkeypatch.setattr(inference_layers, "InferenceRowParallelLinear", _RowParallel)
-        monkeypatch.setattr(
-            tp_buffer_order.tensor_parallel_layers, "VocabParallelEmbedding", _Embedding
-        )
+        monkeypatch.setattr(tensor_parallel_layers, "VocabParallelEmbedding", _Embedding)
 
     def _all_gather(self, cls=_LayerNormColumnParallel, in_features=256, fp32_residual=False):
         return cls(

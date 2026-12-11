@@ -23,15 +23,18 @@ from typing import Optional
 
 import torch
 
-# Modules rather than names: megatron.core.tensor_parallel imports this module, through
-# megatron.core.transformer, before it defines these classes.
-from megatron.core.tensor_parallel import inference_layers
-from megatron.core.tensor_parallel import layers as tensor_parallel_layers
 from megatron.core.transformer.identity_op import IdentityOp
+
+# The tensor-parallel layers are imported inside the functions that use them, which run once
+# modules are built. Importing them here would be circular: megatron.core.tensor_parallel imports
+# this module through megatron.core.transformer, and its inference layers import Transformer
+# Engine's extension, which imports megatron.core.transformer.mlp, which imports this module.
 
 
 def _is_all_gathering_linear(module) -> bool:
     """Whether module is an inference linear that all-gathers its input into the buffer."""
+    from megatron.core.tensor_parallel import inference_layers
+
     # Without Transformer Engine, which they build on, the inference linears are not classes.
     return inference_layers.HAVE_TE and isinstance(
         module,
@@ -44,9 +47,12 @@ def _is_all_gathering_linear(module) -> bool:
 
 def _reduce_scatter_width(module) -> Optional[int]:
     """Width of the rows that module reduce-scatters across its TP group, or None."""
+    from megatron.core.tensor_parallel import inference_layers
+    from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
+
     if inference_layers.HAVE_TE and isinstance(module, inference_layers.InferenceRowParallelLinear):
         return module.out_features
-    if isinstance(module, tensor_parallel_layers.VocabParallelEmbedding):
+    if isinstance(module, VocabParallelEmbedding):
         # Without sequence parallelism it all-reduces with NCCL instead, which synchronizes the
         # group: an all-gather of any width is then safe.
         return module.embedding_dim
