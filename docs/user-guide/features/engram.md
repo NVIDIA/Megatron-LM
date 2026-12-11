@@ -121,6 +121,7 @@ Engram is enabled by `--engram-vocab-sizes`.
 | `--engram-parallel-size` | – | Use the DP x CP layout with row groups of this many ranks |
 | `--engram-max-parallel-size` | – | Use the DP x CP layout with row groups of at most this many ranks (see [Choosing the number of row shards](#choosing-the-number-of-row-shards)) |
 | `--engram-communication-backend` | see below | `symmetric` or `nccl` |
+| `--engram-table-storage` | `model` | Table storage dtype, either `model` or `mxfp8` |
 | `--engram-symmetric-workspace-mb` | 64 | Workspace of the symmetric transport, per rank |
 
 Layer IDs follow `--hybrid-layer-pattern` with the pipeline separators (`|`) removed, so the
@@ -433,7 +434,7 @@ Rejected at startup, unless noted:
 - ModelOpt model building, including ModelOpt distillation (rejected when the hybrid model is
   built). Offline logits distillation (`--logits-save-dir`, `--logits-load-dir`) is not
   rejected and has not been validated with Engram;
-- whole-layer and full-iteration CUDA graphs;
+- whole-layer CUDA graphs, and full-iteration CUDA graphs with MXFP8 table storage;
 - sequence-packing schedulers (including the one `--use-varlen-dataset` selects) and dynamic
   context parallelism;
 - packed sequences under context parallelism with the memory on a zigzag layer of a stack whose
@@ -442,9 +443,16 @@ Rejected at startup, unless noted:
   `--moe-expert-rank-capacity-factor`, wide residuals and muP;
 - hash-routed MoE layers together with sequence parallelism.
 
-Engram tables are plain PyTorch parameters in the model's parameter dtype. Request
-deduplication across microbatches, prefetching the rows of a later microbatch and FP8 table
-storage are not supported.
+Engram tables use the model parameter dtype by default. Set
+`--engram-table-storage mxfp8 --fp8-format e4m3 --fp8-recipe mxfp8 --fp8-param-gather`
+with BF16 training to store table weights as E4M3 with one E8M0 scale per block of 32 values.
+The width per hash head must be a multiple of 32.
+The NCCL and symmetric backends fetch the requested quantized rows and their scales.
+The lookup returns embeddings in the model parameter dtype for the variant's projection and
+gate. Layers selected by `--first-last-layers-bf16` keep their original table dtype.
+MXFP8 tables currently use eager lookup. CUDA Graph lookup requires model-dtype tables.
+
+Cross-microbatch request deduplication and prefetching remain unsupported.
 
 ## Credits
 

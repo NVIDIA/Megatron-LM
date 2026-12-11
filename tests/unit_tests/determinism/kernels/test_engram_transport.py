@@ -91,7 +91,7 @@ def test_engram_device_exchange_replays():
 class _Lookup(torch.nn.Module):
     """Tables plus their symmetric lookup, the unit the replay harness runs."""
 
-    def __init__(self, group, table_sizes, dim) -> None:
+    def __init__(self, group, table_sizes, dim, fp8_storage) -> None:
         super().__init__()
         config = SimpleNamespace(
             use_cpu_initialization=False,
@@ -106,6 +106,7 @@ class _Lookup(torch.nn.Module):
             dim,
             lambda tensor: torch.nn.init.normal_(tensor, std=0.02),
             ep_group=group,
+            fp8_storage=fp8_storage,
         )
         self.lookup = symmetric_lookup.SymmetricEngramLookup(self.embedding)
 
@@ -116,14 +117,17 @@ class _Lookup(torch.nn.Module):
 @pytest.mark.internal
 @pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not _IS_BLACKWELL, reason="NCCL device transport needs Blackwell")
-def test_engram_symmetric_lookup_and_gradient_replay(monkeypatch):
+@pytest.mark.parametrize("fp8_storage", [False, True], ids=["bf16", "mxfp8"])
+def test_engram_symmetric_lookup_and_gradient_replay(monkeypatch, fp8_storage):
     """Deduplicated lookup and owner-side main_grad accumulation replay bit for bit."""
     if "expandable_segments:True" not in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
         pytest.skip("Engram table windows need PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True")
     group = _row_group_or_skip()
     rank, size = torch.distributed.get_rank(group), torch.distributed.get_world_size(group)
     dim = 160
-    module = _Lookup(group, (100003 * size, max(1, size - 1), 1009), dim)
+    if fp8_storage:
+        pytest.importorskip("transformer_engine.pytorch")
+    module = _Lookup(group, (100003 * size, max(1, size - 1), 1009), dim, fp8_storage)
     weights = [table.weight for table in module.embedding.tables]
     for weight in weights:
         weight.main_grad = torch.zeros(weight.shape, dtype=torch.float32, device=weight.device)

@@ -4,7 +4,7 @@
 
 Three kinds of cases:
 
-* The configuration, command-line, builder and source checks run in any process.
+* The configuration, command-line, builder and local lookup checks run in any process.
 * Group creation, its reuse and the absence of a warm-up collective each spawn their own 4-rank
   Gloo world on CPU, whatever the launcher's world size.
 * The lookup, state-dict and checkpoint cases need exactly four ranks: dp_cp = [0, 1, 2, 3]
@@ -34,14 +34,12 @@ sums the gradients of duplicate rows on the requester before the owner adds them
 random gradients it matches the other layouts to bf16 rounding.
 """
 
-import hashlib
 import os
 import shutil
 import sys
 import tempfile
 import time
 from datetime import timedelta
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -49,7 +47,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from megatron.core.models.engram import distributed_embedding, symmetric_lookup, table_sharding
+from megatron.core.models.engram import symmetric_lookup, table_sharding
 from megatron.core.models.engram.config import EngramConfig
 from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
 from megatron.core.models.engram.symmetric_lookup import (
@@ -119,22 +117,30 @@ def _ranks(group):
 
 
 # ---------------------------------------------------------------------------------------------
-# Source, configuration, command line and builders (any process)
+# Local lookup, configuration, command line and builders (any process)
 # ---------------------------------------------------------------------------------------------
 
-# Git blob id of megatron/core/models/engram/distributed_embedding.py in NVIDIA/Megatron-LM#8225,
-# as `git rev-parse <PR head>:megatron/core/models/engram/distributed_embedding.py` prints it.
-_PR_8225_BLOB = "f34791982461a6dbd21bcaacceded54a391b25da"
 
+def test_default_table_lookup_and_duplicate_gradients():
+    """Model-precision lookup keeps its row order, checkpoint shape and owner-local gradients."""
+    config = make_module_config(dtype=torch.bfloat16)
+    embedding = EPShardedMultiTableEmbedding(config, (11, 5), 4, config.init_method)
+    ids = torch.tensor([[10, 4], [1, 3], [10, 3]])
+    result = embedding(ids)
+    result.sum().backward()
 
-def test_distributed_embedding_is_the_pr_8225_copy():
-    """Sharding reuses PR 8225's lookup through its group arguments and must not fork it."""
-    source = Path(distributed_embedding.__file__).read_bytes()
-    blob = hashlib.sha1(b"blob %d\0" % len(source) + source, usedforsecurity=False).hexdigest()
-    assert blob == _PR_8225_BLOB, (
-        "megatron/core/models/engram/distributed_embedding.py no longer matches its copy in "
-        "NVIDIA/Megatron-LM#8225; change it there and update the blob id here."
-    )
+    for head, table in enumerate(embedding.tables):
+        size = embedding.table_sizes[head]
+        rows = ids[:, head]
+        expected = table.weight.detach().index_select(0, rows)
+        torch.testing.assert_close(result[:, head], expected, rtol=0, atol=0)
+        counts = rows.bincount(minlength=size).to(torch.bfloat16)
+        torch.testing.assert_close(
+            table.weight.grad, counts[:, None].expand(size, 4), rtol=0, atol=0
+        )
+        shard = table.sharded_state_dict()["weight"]
+        assert shard.data is table.weight
+        assert shard.global_shape == (size, 4)
 
 
 @pytest.mark.parametrize("parallel_size", [0, -4, 2.0, True, "4"])

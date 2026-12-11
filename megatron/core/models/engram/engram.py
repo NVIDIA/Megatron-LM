@@ -27,6 +27,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from megatron.core.fp8_utils import is_first_last_bf16_layer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
@@ -417,6 +418,19 @@ class Engram(MegatronModule):
         )
         # The lookup is chosen once, before any table is allocated: the symmetric backend
         # checks its libraries here, so a missing one fails before a parameter exists.
+        fp8_storage = engram_config.table_storage == "mxfp8"
+        if fp8_storage:
+            if not (
+                getattr(config, "fp8", None)
+                and getattr(config, "fp8_recipe", None) == "mxfp8"
+                and getattr(config, "fp8_param", False)
+            ):
+                raise ValueError(
+                    "MXFP8 Engram tables require an MXFP8 recipe with FP8 primary parameters "
+                    "(--fp8-format e4m3 --fp8-recipe mxfp8 --fp8-param-gather)."
+                )
+            if getattr(config, "first_last_layers_bf16", False):
+                fp8_storage = not is_first_last_bf16_layer(config, layer_number - 1)
         make_lookup = select_engram_lookup(
             engram_config,
             row_group,
@@ -430,6 +444,7 @@ class Engram(MegatronModule):
             ep_group=row_group,
             tp_group=pg_collection.tp,
             expt_dp_group=replica_group,
+            fp8_storage=fp8_storage,
         )
         if parameter_domain == ENGRAM_PARAMETER_DOMAIN:
             tag_engram_tables(self.embedding)

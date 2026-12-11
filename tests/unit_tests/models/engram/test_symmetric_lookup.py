@@ -36,6 +36,7 @@ import torch.multiprocessing as mp
 
 from megatron.core import tensor_parallel
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.fp8_utils import copy_tensor_to_quantized_param, is_mxfp8tensor
 from megatron.core.models.engram import symmetric_lookup
 from megatron.core.models.engram.distributed_embedding import (
     EPShardedMultiTableEmbedding,
@@ -1199,6 +1200,95 @@ def test_symmetric_lookup_matches_reference_bitwise(monkeypatch, dtype):
         ok = True
     finally:
         _close(symmetric, ok)
+
+
+@pytest.mark.internal
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize(
+    "backend, dim", [("local", 160), ("nccl", 160), ("symmetric", 128), ("symmetric", 160)]
+)
+def test_mxfp8_lookup_rows_and_owner_gradients(monkeypatch, backend, dim):
+    if not torch.cuda.is_available():
+        pytest.skip("Engram MXFP8 primary storage requires CUDA")
+    Utils.initialize_distributed()
+    te = pytest.importorskip("transformer_engine.pytorch")
+    supported, reason = te.is_mxfp8_available(return_reason=True)
+    if not supported:
+        pytest.skip(reason)
+    group = None if backend == "local" else dist.group.WORLD
+    if group is not None and group.size() < 2:
+        pytest.skip("Sharded lookup requires two or more ranks")
+    if backend == "symmetric":
+        _symmetric_or_skip()
+
+    config = make_module_config(dtype=torch.bfloat16)
+    config.use_cpu_initialization = False
+    # Four and five scales exercise aligned and byte-wide transport reads, respectively.
+    sizes = (137, 3)
+    embedding = EPShardedMultiTableEmbedding(
+        config, sizes, dim, config.init_method, ep_group=group, fp8_storage=True
+    )
+    positions = torch.tensor([0, 0, 1, 17, 47, 89, 123], device="cuda") + dist.get_rank()
+    ids = torch.stack([positions % n for n in sizes], dim=-1)
+    columns = torch.arange(dim, device="cuda")
+    gradients = ((positions[:, None, None] + columns) % 5 - 2).expand(-1, len(sizes), -1)
+    gradients = gradients.to(config.params_dtype)
+    params = [table.weight for table in embedding.tables]
+    lookup = embedding
+    transport, passed = None, False
+    try:
+        if backend == "symmetric":
+            _attach_main_grad(params)
+            transport = _start_transport(monkeypatch, [embedding], group)
+            lookup = symmetric_lookup.SymmetricEngramLookup(embedding)
+        for step in range(2):
+            expected_rows = []
+            for table, weight, size in zip(embedding.tables, params, sizes):
+                assert is_mxfp8tensor(weight) and weight._columnwise_data is None
+                assert weight._rowwise_data.dtype == weight._rowwise_scale_inv.dtype == torch.uint8
+                rows = torch.arange(weight.shape[0], device="cuda") + table.row_start
+                values = (rows[:, None] * 5 + columns + step * 7) % 73 - 36
+                values = (values * (2.0 ** (columns // 32 - 2))).to(config.params_dtype)
+                with torch.no_grad():
+                    copy_tensor_to_quantized_param(weight, values)
+                    full = values.new_zeros((size, dim))
+                    full[table.row_start : table.row_end] = weight.dequantize()[
+                        : table.local_num_embeddings
+                    ]
+                    if group is not None:
+                        dist.all_reduce(full, group=group)
+                expected_rows.append(full)
+
+            output = lookup(ids)
+            assert output.dtype == config.params_dtype
+            assert torch.equal(output, _expected_rows(expected_rows, ids))
+            output.backward(gradients)
+            for i, (table, weight) in enumerate(zip(embedding.tables, params)):
+                expected = torch.zeros_like(expected_rows[i])
+                expected.index_add_(0, ids[:, i], gradients[:, i])
+                if group is not None:
+                    dist.all_reduce(expected, group=group)
+                actual = weight.main_grad if backend == "symmetric" else weight.grad
+                n = table.local_num_embeddings
+                assert torch.equal(actual[:n], expected[table.row_start : table.row_end])
+                assert actual[n:].count_nonzero() == 0
+                weight.grad = None
+                if backend == "symmetric":
+                    weight.main_grad.zero_()
+        if backend == "local":
+            state = embedding.state_dict()
+            with torch.no_grad():
+                for i, weight in enumerate(params):
+                    saved = state[f"tables.{i}.weight"]
+                    assert saved.shape == (sizes[i], dim) and saved.dtype == config.params_dtype
+                    assert torch.equal(saved, expected_rows[i])
+                    copy_tensor_to_quantized_param(weight, saved.new_zeros(weight.shape))
+            embedding.load_state_dict(state)
+            assert torch.equal(lookup(ids), _expected_rows(expected_rows, ids))
+        passed = True
+    finally:
+        if backend == "symmetric":
+            _close(transport, passed)
 
 
 class _TableModule(MegatronModule):

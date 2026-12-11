@@ -147,6 +147,7 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         embedding_weight_decay=args.engram_embedding_weight_decay,
         freeze_embedding=getattr(args, "engram_freeze_embedding", False),
         parallel_size=getattr(args, "engram_parallel_size", None),
+        table_storage=getattr(args, "engram_table_storage", "model"),
         communication_backend=getattr(args, "engram_communication_backend", None),
         symmetric_workspace_mb=getattr(args, "engram_symmetric_workspace_mb", 64),
     )
@@ -273,8 +274,6 @@ def _validate_unsupported_features(transformer_config: Any, use_fsdp: bool) -> N
         raise ValueError("Engram does not support FP16 parameters; use BF16 or FP32.")
     if transformer_config.fp4 is not None:
         raise ValueError("Engram does not yet support FP4 training.")
-    # FP8/MXFP8 recipes are permitted: Engram modules are plain torch modules outside the
-    # Transformer Engine autocast regions, so tables and projections stay in BF16.
     # Multi-token prediction is permitted: layer_ids name main-decoder layers, and MTP
     # layers, which number their layers locally, never build an Engram module.
     if transformer_config.transformer_impl == "inference_optimized":
