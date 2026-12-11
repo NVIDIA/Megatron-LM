@@ -6,7 +6,6 @@
 
 from functools import lru_cache
 from itertools import product
-from typing import NamedTuple
 
 import torch
 import triton
@@ -24,30 +23,11 @@ from .kernel_utils import (
     _swizzled_scale_index,
     _tensor,
     allocate_operand,
+    cdiv,
     named_jit,
+    next_power_of_2,
     validate_num_streams,
 )
-
-
-class _WriteArgs(NamedTuple):
-    """Residual write; ``other_update``/``summed_update`` belong to a shortcut add (else None)."""
-
-    residual: object
-    update: object
-    other_update: object
-    output: object
-    summed_update: object
-
-
-class _ReadArgs(NamedTuple):
-    """Per reader: gamma, saved rstd (None in inference), BF16 output, rowwise MXFP8 data and
-    scales (each None when that format is not emitted)."""
-
-    gammas: tuple
-    rstd: tuple
-    outputs: tuple
-    quantized: tuple
-    scales: tuple
 
 
 @lru_cache
@@ -56,178 +36,290 @@ def _programmatic_launch(device):
     return torch.cuda.get_device_capability(device)[0] >= 9
 
 
-@torch.no_grad()
-def forward(
+def _validate_forward_tensors(
     residual,
-    updates,
-    write,
-    retain,
-    reads,
-    gammas,
-    *,
-    outputs=None,
-    compact_scales_for_tp=None,
-    num_streams=3,
-    epsilon=1.0e-5,
-    inference=False,
-    batch_invariant=False,
+    wr_updates,
+    wr_write_logits,
+    wr_retain_logits,
+    wr_read_logits,
+    rmsnorm_gammas,
+    outputs,
+    wr_num_streams,
+    inference,
 ):
-    """Write the current residual and one or two RMSNorm readers of it.
+    """Validate the forward operands and return the row count, width, formats and MXFP8 usage."""
+    validate_num_streams(wr_num_streams)
+    n = len(wr_read_logits)
+    if n not in (1, 2) or len(rmsnorm_gammas) != n or len(wr_updates) not in (1, 2):
+        raise ValueError(
+            "expected one or two updates, one or two readers, and one RMSNorm weight per reader "
+            f"(got wr_updates={len(wr_updates)}, readers={n}, weights={len(rmsnorm_gammas)})"
+        )
 
-    ``updates`` is one BF16 ``[M, H]`` update or a shortcut add of two (its BF16 sum is rounded
-    before the write); the ``[M, S * H]`` residual keeps its dtype. All arithmetic is FP32 and
-    readers fold unrounded values. ``retain`` None is a static identity retention (not zero
-    logits). ``outputs`` gives each reader's format (``OUTPUT_FORMATS``, default BF16), whatever
-    the residual dtype: ``"mxfp8"`` is rowwise MXFP8 and ``"both"`` emits BF16 and MXFP8 from the
-    same normalized values. In inference, any positive row count is valid for a rowwise cast.
-    A true entry in compact_scales_for_tp selects the scale layout for a TE
-    sequence-parallel all-gather and records it for backward replay.
-
-    ``batch_invariant`` (inference) schedules every batch size like the smallest one.
-
-    Returns ``(current residual, SavedWrite or None in inference, reader operands)``: per reader a
-    BF16 tensor, an MXFP8 tensor, or with ``"both"`` an ``(MXFP8, BF16)`` pair.
-    """
-    validate_num_streams(num_streams)
-    n = len(reads)
-    if n not in (1, 2) or len(gammas) != n or len(updates) not in (1, 2):
-        raise ValueError("one or two readers write one update or a shortcut add of two")
-    outputs = ("bf16",) * n if outputs is None else tuple(outputs)
+    bf16_outputs = ("bf16",) * n
+    outputs = bf16_outputs if outputs is None else tuple(outputs)
     if len(outputs) != n or any(f not in OUTPUT_FORMATS for f in outputs):
         raise ValueError(f"each reader's output format must be one of {OUTPUT_FORMATS}")
-    mxfp8 = any(f != "bf16" for f in outputs)
-    shortcut_add = len(updates) == 2
-    if not residual.is_cuda or updates[0].ndim != 2:
-        raise ValueError("expected CUDA [M,H] updates")
-    m, h = updates[0].shape
-    device = residual.device
-    _tensor(residual, (m, num_streams * h), residual.dtype, device, "residual")
-    for u in updates:
-        _tensor(u, (m, h), torch.bfloat16, device, "update")
-    for controller in (write, *((retain,) if retain is not None else ()), *reads):
-        logits = controller.dtype in (torch.float32, torch.bfloat16)
-        if not logits or controller.ndim != 1 or controller.numel() < num_streams:
-            raise ValueError(f"controllers require at least {num_streams} FP32 or BF16 logits")
-        _tensor(controller, controller.shape, controller.dtype, device, "controller")
-    for gamma in gammas:
-        _tensor(gamma, (h,), torch.bfloat16, device, "gamma")
-    rows = _BATCH_INVARIANT_ROWS if inference and batch_invariant else m
-    config = choose_forward_config(
-        rows,
-        h,
-        num_streams,
-        n,
-        outputs=outputs,
-        inference=inference,
-        updates=len(updates),
-        bf16_residual=residual.dtype == torch.bfloat16,
-    )
-    c = None if inference else torch.empty((8 * num_streams,), device=device, dtype=torch.float32)
+    mxfp8 = outputs != bf16_outputs
 
+    if (
+        not isinstance(residual, torch.Tensor)
+        or not residual.is_cuda
+        or residual.dtype not in (torch.float32, torch.bfloat16)
+    ):
+        raise ValueError("expected a BF16 or FP32 CUDA residual")
+    if not isinstance(wr_updates[0], torch.Tensor) or wr_updates[0].ndim != 2:
+        raise ValueError("expected [M, H] tensors in wr_updates")
+    m, h = wr_updates[0].shape
+    if m == 0 or h == 0:
+        raise ValueError(f"row count and hidden width must be positive, got update shape {(m, h)}")
+    device = residual.device
+    if residual.shape != (m, wr_num_streams * h) or not residual.is_contiguous():
+        raise ValueError(f"residual must be contiguous with shape {(m, wr_num_streams * h)}")
+    for wr_update in wr_updates:
+        _tensor(wr_update, (m, h), torch.bfloat16, device, "wr_updates entry")
+    wr_logits = (
+        (wr_write_logits, *wr_read_logits)
+        if wr_retain_logits is None
+        else (wr_write_logits, wr_retain_logits, *wr_read_logits)
+    )
+    for logits in wr_logits:
+        if (
+            not isinstance(logits, torch.Tensor)
+            or logits.ndim != 1
+            or logits.numel() < wr_num_streams
+            or logits.dtype not in (torch.float32, torch.bfloat16)
+            or logits.device != device
+            or not logits.is_contiguous()
+        ):
+            raise ValueError(
+                f"wide-residual controllers require a contiguous FP32 or BF16 vector on {device} "
+                f"with at least {wr_num_streams} logits"
+            )
+    for rmsnorm_gamma in rmsnorm_gammas:
+        _tensor(rmsnorm_gamma, (h,), torch.bfloat16, device, "rmsnorm_gammas entry")
     if type(residual).__name__ not in ("FakeTensor", "FunctionalTensor"):
-        # FP32 residuals use 16-byte packet loads; the backward reads the saved residual and
-        # updates through TMA (rows and H divisible by 32).
+        # Packet loads need an aligned FP32 residual. Backward TMA also reads the updates.
         packets = h % 4 == 0 and residual.dtype == torch.float32
         tma = not inference and m % 32 == 0 and h % 32 == 0
-        aligned = ((residual,) if packets or tma else ()) + (tuple(updates) if tma else ())
+        aligned = ((residual,) if packets or tma else ()) + (tuple(wr_updates) if tma else ())
         if any(t.data_ptr() % 16 for t in aligned):
             raise ValueError("FP32 packet or training TMA operands must be 16-byte aligned")
     if mxfp8 and (h % 32 or (not inference and m % 32)):
         raise ValueError("MXFP8 requires aligned hidden width and, for training, aligned rows")
+    return m, h, outputs, mxfp8
 
-    current = torch.empty_like(residual)
-    summed = torch.empty_like(updates[0]) if shortcut_add and not inference else None
-    stats = tuple(
-        None if inference else torch.empty(m, dtype=torch.float32, device=device) for _ in range(n)
+
+@torch.no_grad()
+def forward(
+    residual,
+    wr_updates,
+    wr_write_logits,
+    wr_retain_logits,
+    wr_read_logits,
+    rmsnorm_gammas,
+    *,
+    outputs,
+    output_fp8_compact_scales_for_tp,
+    wr_num_streams,
+    rmsnorm_epsilon,
+    inference,
+    batch_invariant,
+):
+    """Update the residual streams and compute the normalized input for each consuming branch.
+
+    Each stream keeps a fraction of its previous value and adds a weighted branch update.
+    Each reader mixes the updated streams in FP32 and applies RMSNorm across the hidden
+    dimension, before any rounding to the stored residual dtype.
+
+    M is the number of token rows, S the number of residual streams, and H the hidden width
+    of one stream. Each wide-residual logit vector has its own length P >= S. The kernel
+    uses the first S entries and ignores any trailing padding.
+
+    residual [Tensor]: Incoming BF16 or FP32 residual activations of shape [M, S * H].
+    wr_updates [Sequence[Tensor]]: One or two BF16 branch activations, each of shape [M, H].
+        A shortcut add sums two activations and rounds the sum to BF16 before the write.
+    wr_write_logits [Tensor]: BF16 or FP32 vector of shape [P]. Each stream adds the
+        branch update multiplied by ``2 * sigmoid(logit)``.
+    wr_retain_logits [Tensor | None]: BF16 or FP32 vector of shape [P]. Each stream keeps
+        its previous activation scaled by ``1 - 0.1 * sigmoid(-logit)``. None keeps it in full.
+    wr_read_logits [Sequence[Tensor]]: One BF16 or FP32 vector of shape [P] per reader
+        (one or two readers). Each reader sums the streams with weights ``sigmoid(logit)``.
+    rmsnorm_gammas [Sequence[Tensor]]: One BF16 weight vector of shape [H] per reader,
+        in wr_read_logits order. It scales the normalized activation feature by feature.
+    outputs [Sequence[str] | None]: One format per reader. Use "bf16", "mxfp8" for rowwise
+        MXFP8, or "both" for an (MXFP8, BF16) pair. None selects BF16 for every reader.
+    output_fp8_compact_scales_for_tp [Sequence[bool] | None]: One flag per reader. True uses
+        tensor-parallel all-gather order for its MXFP8 output scales, including during replay.
+        None selects the GEMM layout for every reader.
+    wr_num_streams [int]: Number of residual streams S packed side by side in each row (1 to 6).
+    rmsnorm_epsilon [float]: Constant added to the mean square before the reciprocal square root.
+    inference [bool]: True skips saving replay and backward state. MXFP8 needs H divisible by
+        32 in both modes. Training also needs M divisible by 32.
+    batch_invariant [bool]: During inference, use the same kernel schedule for every row count.
+
+    Returns:
+        (wr_output_residual, saved_write_for_bwd, reader_operands). The output residual has
+        shape [M, S * H] and the input residual's dtype. In training, saved_write_for_bwd holds
+        the update [M, H], the coefficient and derivative table [8 * S], and each reader's RMSNorm
+        weight [H] and inverse RMS [M]. In inference it is None. Each reader operand has shape
+        [M, H] and uses the requested formats.
+    """
+    m, h, outputs, mxfp8 = _validate_forward_tensors(
+        residual,
+        wr_updates,
+        wr_write_logits,
+        wr_retain_logits,
+        wr_read_logits,
+        rmsnorm_gammas,
+        outputs,
+        wr_num_streams,
+        inference,
     )
-    buffers, operands = [], []
-    compact_scales_for_tp = (
-        (False,) * n if compact_scales_for_tp is None else tuple(compact_scales_for_tp)
+    wr_input_residual = residual
+    wr_branch_update = wr_updates[0]
+    wr_shortcut_addend = wr_updates[1] if len(wr_updates) == 2 else None
+    wr_read_logits = tuple(wr_read_logits)
+    rmsnorm_gammas = tuple(rmsnorm_gammas)
+    n = len(wr_read_logits)
+    device = wr_input_residual.device
+    rows = _BATCH_INVARIANT_ROWS if inference and batch_invariant else m
+    config = choose_forward_config(
+        rows,
+        h,
+        wr_num_streams,
+        n,
+        outputs=outputs,
+        inference=inference,
+        bf16_residual=wr_input_residual.dtype == torch.bfloat16,
     )
-    for fmt, compact in zip(outputs, compact_scales_for_tp, strict=True):
-        bf16 = None if fmt == "mxfp8" else torch.empty_like(updates[0])
-        mx = (
-            None
-            if fmt == "bf16"
-            else allocate_operand((m, h), device, compact_scales_for_tp=compact)
-        )
+    wr_output_residual = torch.empty_like(wr_input_residual)
+    rmsnorm_output_buffers, reader_operands = [], []
+    output_fp8_compact_scales_for_tp = (
+        (False,) * n
+        if output_fp8_compact_scales_for_tp is None
+        else tuple(output_fp8_compact_scales_for_tp)
+    )
+    for fmt, compact in zip(outputs, output_fp8_compact_scales_for_tp, strict=True):
+        rmsnorm_bf16_output = None if fmt == "mxfp8" else torch.empty_like(wr_branch_update)
+        if fmt == "bf16":
+            rmsnorm_output_buffers.append((rmsnorm_bf16_output, None, None))
+            reader_operands.append(rmsnorm_bf16_output)
+            continue
+        rmsnorm_mxfp8_output = allocate_operand((m, h), device, compact_scales_for_tp=compact)
         # Inference initializes the full scale tile in the forward launch.
-        if mx is not None and not inference and m % 128:
-            mx._rowwise_scale_inv.zero_()
-        buffers.append(
-            (bf16, getattr(mx, "_rowwise_data", None), getattr(mx, "_rowwise_scale_inv", None))
+        if not inference and m % 128:
+            rmsnorm_mxfp8_output._rowwise_scale_inv.zero_()
+        rmsnorm_output_buffers.append(
+            (
+                rmsnorm_bf16_output,
+                rmsnorm_mxfp8_output._rowwise_data,
+                rmsnorm_mxfp8_output._rowwise_scale_inv,
+            )
         )
-        operands.append(bf16 if mx is None else mx if bf16 is None else (mx, bf16))
-
-    saved = None
-    if not inference:
-        saved = SavedWrite(
-            summed if summed is not None else updates[0].detach(),
-            c,
-            tuple(gamma.detach() for gamma in gammas),
-            stats,
-            tuple(0 if v is None else v.numel() for v in (write, retain, *reads)),
-            num_streams,
-            retain is not None,
-            len(updates),
-            compact_scales_for_tp,
+        reader_operands.append(
+            rmsnorm_mxfp8_output
+            if rmsnorm_bf16_output is None
+            else (rmsnorm_mxfp8_output, rmsnorm_bf16_output)
         )
-    # Inference is a programmatic dependent launch: it reads only parameters and prefetches
-    # into L2 before waiting on the previous kernel (griddepcontrol.wait).
-    dependent = inference and _programmatic_launch(device)
-    grid = (m, 2 if config.SPLIT else 1, config.PARTS)
-    write_args = _WriteArgs(
-        residual, updates[0], updates[1] if shortcut_add else None, current, summed
+    rmsnorm_bf16_outputs, rmsnorm_mxfp8_output_data, rmsnorm_mxfp8_output_scales = zip(
+        *rmsnorm_output_buffers
     )
-    tile_words = 128 * triton.cdiv(h, 128) if inference and mxfp8 and m % 128 else 0
+
+    if inference:
+        saved_write_for_bwd = wr_shortcut_sum_for_bwd = wr_coefficients_for_bwd = None
+        rmsnorm_inv_rms_for_bwd = (None,) * n
+    else:
+        wr_shortcut_sum_for_bwd = (
+            torch.empty_like(wr_branch_update) if wr_shortcut_addend is not None else None
+        )
+        wr_coefficients_for_bwd = torch.empty(
+            8 * wr_num_streams, device=device, dtype=torch.float32
+        )
+        rmsnorm_inv_rms_for_bwd = tuple(
+            torch.empty(m, device=device, dtype=torch.float32) for _ in wr_read_logits
+        )
+        saved_write_for_bwd = SavedWrite(
+            (
+                wr_shortcut_sum_for_bwd
+                if wr_shortcut_sum_for_bwd is not None
+                else wr_branch_update.detach()
+            ),
+            wr_coefficients_for_bwd,
+            tuple(rmsnorm_gamma.detach() for rmsnorm_gamma in rmsnorm_gammas),
+            rmsnorm_inv_rms_for_bwd,
+            tuple(
+                0 if v is None else v.numel()
+                for v in (wr_write_logits, wr_retain_logits, *wr_read_logits)
+            ),
+            wr_num_streams,
+            wr_retain_logits is not None,
+            len(wr_updates),
+            output_fp8_compact_scales_for_tp,
+        )
+
+    # For short decode batches, blocks in a cluster split a row and exchange partial sums of squares.
+    # Clusters and dependent launches both require SM90+. Unclustered training skips this check.
+    clustered = config.CLUSTER > 1
+    supports_pdl = (inference or clustered) and _programmatic_launch(device)
+    # A dependent inference launch can prefetch the residual and RMSNorm weights into L2 while
+    # the producer runs. The kernel calls gdc_wait() before consuming the producer's activations.
+    dependent = inference and supports_pdl
+    # Grid axes are token rows, reader groups, and column partitions. Training uses (m, 1, 1).
+    grid = (m, 2 if config.SPLIT else 1, config.PARTS)
+    # Spread the last scale tile over rows and parts, then over the CTAs in each cluster.
+    pad_words = cdiv(128 * cdiv(h, 128), m * config.PARTS) if inference and mxfp8 and m % 128 else 0
     kwargs = dict(
-        read_tensors=_ReadArgs(gammas, stats, *zip(*buffers)),
-        H=h,
-        STREAMS=num_streams,
-        # A runtime unit retention coefficient preserves Ultra register occupancy.
-        HAS_RETENTION=retain is not None or h == 10240,
-        EPSILON=epsilon,
-        # Logits (write, retain, read_a, read_b); read_b repeats read_a with one reader.
-        controllers=(write, retain, reads[0], reads[-1]),
-        saved_coefficients=c,
-        COMPACT_SCALES_FOR_TP=compact_scales_for_tp,
-        PAD_BLOCK=(
-            triton.next_power_of_2(triton.cdiv(tile_words, m * config.PARTS * config.CLUSTER))
-            if tile_words
-            else 0
-        ),
-        DEPENDENT=dependent,
-        EXCHANGE=None,
+        # Tensors read by the kernel.
+        wr_input_residual=wr_input_residual,
+        wr_branch_update=wr_branch_update,
+        wr_shortcut_addend=wr_shortcut_addend,
+        wr_write_logits=wr_write_logits,
+        wr_retain_logits=wr_retain_logits,
+        wr_read_logits=wr_read_logits,
+        rmsnorm_gammas=rmsnorm_gammas,
+        # Tensors written by the kernel.
+        wr_output_residual=wr_output_residual,
+        rmsnorm_bf16_outputs=rmsnorm_bf16_outputs,
+        rmsnorm_mxfp8_output_data=rmsnorm_mxfp8_output_data,
+        rmsnorm_mxfp8_output_scales=rmsnorm_mxfp8_output_scales,
+        wr_shortcut_sum_for_bwd=wr_shortcut_sum_for_bwd,
+        wr_coefficients_for_bwd=wr_coefficients_for_bwd,
+        rmsnorm_inv_rms_for_bwd=rmsnorm_inv_rms_for_bwd,
+        # Triton launch options.
         enable_fp_fusion=False,
         launch_pdl=dependent,
-        CONFIG=config,
         num_warps=config.NUM_WARPS,
         maxnreg=config.MAXNREG,
+        # Kernel constexpr arguments in _forward_body signature order.
+        H=h,
+        WR_NUM_STREAMS=wr_num_streams,
+        CONFIG=config,
+        RMSNORM_EPSILON=rmsnorm_epsilon,
+        OUTPUT_FP8_COMPACT_SCALES_FOR_TP=output_fp8_compact_scales_for_tp,
+        PAD_BLOCK=next_power_of_2(cdiv(pad_words, config.CLUSTER)) if pad_words else 0,
+        DEPENDENT=dependent,
+        EXCHANGE=_exchange_asm(config.CLUSTER, 1 if config.SPLIT else n) if clustered else None,
     )
     kernel = FORWARD_KERNELS[outputs]
-    if config.CLUSTER > 1:
-        kwargs["EXCHANGE"] = _exchange_asm(config.CLUSTER, 1 if config.SPLIT else n)
-        # Warmup and launch share the ordered kwargs so Triton reuses the patched metadata.
-        if not (
-            _programmatic_launch(device)
-            and _as_cluster(kernel, write_args, grid, config.CLUSTER, kwargs)
-        ):
-            kwargs.update(CONFIG=config._replace(CLUSTER=1), EXCHANGE=None)
-            if tile_words:
-                kwargs["PAD_BLOCK"] = triton.next_power_of_2(
-                    triton.cdiv(tile_words, m * config.PARTS)
-                )
-    kernel[grid](write_args, **kwargs)
-    return current, saved, tuple(operands)
+    # Warmup and launch share the ordered kwargs so Triton reuses the patched metadata.
+    if clustered and not (supports_pdl and _as_cluster(kernel, grid, config.CLUSTER, kwargs)):
+        # If the device or Triton's launch metadata cannot support the cluster, each CTA
+        # computes its own RMSNorm sum. Waiting for peer CTAs here would hang.
+        kwargs.update(CONFIG=config._replace(CLUSTER=1), EXCHANGE=None)
+        if pad_words:
+            # This CTA now clears the MXFP8 scale padding its cluster would have shared.
+            kwargs["PAD_BLOCK"] = next_power_of_2(pad_words)
+    kernel[grid](**kwargs)
+    return wr_output_residual, saved_write_for_bwd, tuple(reader_operands)
 
 
-def _as_cluster(kernel, write_args, grid, ctas, kwargs):
-    """Launch the forward ``kernel`` as ``ctas``-CTA clusters via Triton 3.7's private packed
-    metadata.
+def _as_cluster(kernel, grid, ctas, kwargs):
+    """Set the cluster size in Triton 3.7's private packed metadata during warmup.
 
     An exchange without its peers would hang, so an unexpected form returns False (unclustered).
     """
-    kernel = kernel.warmup(write_args, grid=grid, **kwargs)
+    kernel = kernel.warmup(grid=grid, **kwargs)
     meta = kernel.packed_metadata
     if not (isinstance(meta, tuple) and len(meta) == 3 and meta[1] in (1, ctas)):
         return False
@@ -305,7 +397,13 @@ def _exchange_asm(ctas, partials):
 
 @g.jit
 def _load_residual(
-    write_tensors, row, stream, cols, H: gl.constexpr, STREAMS: gl.constexpr, CONFIG: gl.constexpr
+    wr_input_residual,
+    row,
+    stream,
+    cols,
+    H: gl.constexpr,
+    WR_NUM_STREAMS: gl.constexpr,
+    CONFIG: gl.constexpr,
 ):
     """One stream's residual fragment: FP32 4-wide packets when H allows, else plain loads.
 
@@ -314,8 +412,8 @@ def _load_residual(
     ``.nc``), which measured up to 22% slower in the training forward (hidden 3072, 16384 rows:
     197 -> 241 us).
     """
-    residual = write_tensors.residual + row * (STREAMS * H) + stream * H + cols
-    if write_tensors.residual.dtype.element_ty != gl.float32 or H % 4:
+    residual = wr_input_residual + row * (WR_NUM_STREAMS * H) + stream * H + cols
+    if wr_input_residual.dtype.element_ty != gl.float32 or H % 4:
         old = gl.load(residual, cols < H, 0)  # BF16 stays packed until _mix_fragment widens it
     else:
         # Packets are wholly valid or wholly masked; whole tiles pass a constant-true predicate.
@@ -346,30 +444,43 @@ def _load_residual(
 
 @g.jit
 def _load_fragment(
-    write_tensors, row, cols, H: gl.constexpr, STREAMS: gl.constexpr, CONFIG: gl.constexpr
+    wr_input_residual,
+    wr_branch_update,
+    wr_shortcut_addend,
+    row,
+    cols,
+    H: gl.constexpr,
+    WR_NUM_STREAMS: gl.constexpr,
+    CONFIG: gl.constexpr,
 ):
-    """``(update, other update or update again, per-stream residuals with LOADS_FIRST)``."""
+    """Load the branch update, optional shortcut addend and any prefetched residual streams."""
     mask = cols < H
-    update = gl.load(write_tensors.update + (row * H + cols), mask, 0)
-    other = update  # unused without a shortcut add
-    if write_tensors.other_update is not None:
-        other = gl.load(write_tensors.other_update + (row * H + cols), mask, 0)
+    update = gl.load(wr_branch_update + (row * H + cols), mask, 0)
+    addend = update  # unused without a shortcut add
+    if wr_shortcut_addend is not None:
+        addend = gl.load(wr_shortcut_addend + (row * H + cols), mask, 0)
     olds = ()
     if CONFIG.LOADS_FIRST:
-        for stream in gl.static_range(STREAMS):
-            olds += (_load_residual(write_tensors, row, stream, cols, H, STREAMS, CONFIG),)
-    return update, other, olds
+        for stream in gl.static_range(WR_NUM_STREAMS):
+            olds += (
+                _load_residual(wr_input_residual, row, stream, cols, H, WR_NUM_STREAMS, CONFIG),
+            )
+    return update, addend, olds
 
 
 @g.jit
 def _mix_fragment(
-    write_tensors,
-    coefficients,
+    wr_input_residual,
+    wr_branch_update,
+    wr_shortcut_addend,
+    wr_output_residual,
+    wr_shortcut_sum_for_bwd,
+    wr_coefficients,
     row,
     cols,
     H: gl.constexpr,
-    STREAMS: gl.constexpr,
-    HAS_RETENTION: gl.constexpr,
+    WR_NUM_STREAMS: gl.constexpr,
+    LEARNED_RETENTION: gl.constexpr,
     TWO_READERS: gl.constexpr,
     CONFIG: gl.constexpr,
     OWNER,
@@ -379,47 +490,62 @@ def _mix_fragment(
     pre-norm inputs (zero outside the row; the second is zero with one reader)."""
     mask = cols < H
     if LOADED is None:
-        LOADED = _load_fragment(write_tensors, row, cols, H, STREAMS, CONFIG)
-    update, other, olds = LOADED
+        LOADED = _load_fragment(
+            wr_input_residual,
+            wr_branch_update,
+            wr_shortcut_addend,
+            row,
+            cols,
+            H,
+            WR_NUM_STREAMS,
+            CONFIG,
+        )
+    update, addend, olds = LOADED
     update = update.to(gl.float32)
-    if write_tensors.other_update is not None:  # shortcut add
-        other = other.to(gl.float32)
-        update = (update + other).to(gl.bfloat16).to(gl.float32)
-        if write_tensors.summed_update is not None:
-            gl.store(write_tensors.summed_update + row * H + cols, update, mask)
+    if wr_shortcut_addend is not None:
+        addend = addend.to(gl.float32)
+        update = (update + addend).to(gl.bfloat16).to(gl.float32)
+        if wr_shortcut_sum_for_bwd is not None:
+            gl.store(wr_shortcut_sum_for_bwd + row * H + cols, update, mask)
     x0 = gl.full(mask.shape, 0, gl.float32, mask.type.layout)
     x1 = gl.full(mask.shape, 0, gl.float32, mask.type.layout)
     update_mix0 = 0.0
     update_mix1 = 0.0
-    for stream in gl.static_range(STREAMS):
-        owner = OWNER & (not CONFIG.SPLIT or gl.program_id(1) == (stream == STREAMS - 1))
+    for stream in gl.static_range(WR_NUM_STREAMS):
+        owner = OWNER & (not CONFIG.SPLIT or gl.program_id(1) == (stream == WR_NUM_STREAMS - 1))
         if CONFIG.LOADS_FIRST:
             old = olds[stream]
         else:
-            old = _load_residual(write_tensors, row, stream, cols, H, STREAMS, CONFIG)
+            old = _load_residual(wr_input_residual, row, stream, cols, H, WR_NUM_STREAMS, CONFIG)
         old = old.to(gl.float32)  # exact for BF16
 
-        write = _coefficient(coefficients, stream)
-        retain = _coefficient(coefficients, STREAMS + stream) if HAS_RETENTION else 1.0
+        wr_write_coeff = _coefficient(wr_coefficients, stream)
+        wr_retain_coeff = (
+            _coefficient(wr_coefficients, WR_NUM_STREAMS + stream) if LEARNED_RETENTION else 1.0
+        )
 
         # One rounded retain product, then a fused write: the rounding replay reproduces.
-        value = gl.fma(write, update, retain * old)
+        value = gl.fma(wr_write_coeff, update, wr_retain_coeff * old)
 
-        stored = value.to(write_tensors.output.dtype.element_ty)  # RN for a BF16 residual
+        stored = value.to(wr_output_residual.dtype.element_ty)  # RN for a BF16 residual
         if not CONFIG.STORE_LATE:
             gl.store(
-                write_tensors.output + row * (STREAMS * H) + stream * H + cols, stored, mask & owner
+                wr_output_residual + row * (WR_NUM_STREAMS * H) + stream * H + cols,
+                stored,
+                mask & owner,
             )
-        beta0 = _coefficient(coefficients, 2 * STREAMS + stream)
-        x0 = gl.fma(beta0 * retain, old, x0)
-        update_mix0 = gl.fma(beta0, write, update_mix0)
+        wr_read_coeff0 = _coefficient(wr_coefficients, 2 * WR_NUM_STREAMS + stream)
+        x0 = gl.fma(wr_read_coeff0 * wr_retain_coeff, old, x0)
+        update_mix0 = gl.fma(wr_read_coeff0, wr_write_coeff, update_mix0)
         if TWO_READERS:
-            beta1 = _coefficient(coefficients, 3 * STREAMS + stream)
-            x1 = gl.fma(beta1 * retain, old, x1)
-            update_mix1 = gl.fma(beta1, write, update_mix1)
+            wr_read_coeff1 = _coefficient(wr_coefficients, 3 * WR_NUM_STREAMS + stream)
+            x1 = gl.fma(wr_read_coeff1 * wr_retain_coeff, old, x1)
+            update_mix1 = gl.fma(wr_read_coeff1, wr_write_coeff, update_mix1)
         if CONFIG.STORE_LATE:
             gl.store(
-                write_tensors.output + row * (STREAMS * H) + stream * H + cols, stored, mask & owner
+                wr_output_residual + row * (WR_NUM_STREAMS * H) + stream * H + cols,
+                stored,
+                mask & owner,
             )
     x0 = gl.fma(update_mix0, update, x0)
     if TWO_READERS:
@@ -441,11 +567,17 @@ def _owns_columns(cols, H: gl.constexpr, CONFIG: gl.constexpr):
 
 
 @g.jit
-def _emit_mxfp8(y, data, scale, row, group, H: gl.constexpr, COMPACT: gl.constexpr):
+def _emit_mxfp8(
+    y, data, scale, row, group, H: gl.constexpr, OUTPUT_FP8_COMPACT_SCALES_FOR_TP: gl.constexpr
+):
     """Store rowwise E4M3 data and E8M0 scales, including the unused scale columns."""
     exponent, bits = _e8m0_scale(gl.max(gl.abs(y), 1))
     stride: gl.constexpr = gl.cdiv(H, 128) * 4
-    index = row * stride + group if COMPACT else _swizzled_scale_index(row, group, H)
+    index = (
+        row * stride + group
+        if OUTPUT_FP8_COMPACT_SCALES_FOR_TP
+        else _swizzled_scale_index(row, group, H)
+    )
     scale_pointer, scale_mask = scale
     data_pointer, data_mask = data
     q = y * gl.expand_dims(bits.to(gl.float32, bitcast=True), 1)
@@ -459,32 +591,35 @@ def _emit_mxfp8(y, data, scale, row, group, H: gl.constexpr, COMPACT: gl.constex
 @g.jit
 def _emit(
     fragment,
-    reads,
-    target: gl.constexpr,
+    rmsnorm_bf16_output,
+    rmsnorm_mxfp8_output_data,
+    rmsnorm_mxfp8_output_scales,
     row,
     cols,
     H: gl.constexpr,
     CONFIG: gl.constexpr,
-    COMPACT_SCALES_FOR_TP: gl.constexpr,
+    OUTPUT_FP8_COMPACT_SCALES_FOR_TP: gl.constexpr,
 ):
     """Normalize a queued fragment and emit its reader's requested formats."""
-    x, weight, rstd = fragment
-    output, quantized, scales = reads.outputs[target], reads.quantized[target], reads.scales[target]
+    x, rmsnorm_gamma, rstd = fragment
     mask = (cols < H) & _owns_columns(cols, H, CONFIG)
-    y = (x * rstd) * weight
-    if output is not None:
-        gl.store(output + row * H + cols, y.to(gl.bfloat16), mask)
-    if quantized is not None:
+    y = (x * rstd) * rmsnorm_gamma
+    if rmsnorm_bf16_output is not None:
+        gl.store(rmsnorm_bf16_output + row * H + cols, y.to(gl.bfloat16), mask)
+    if rmsnorm_mxfp8_output_data is not None:
         grouped = gl.reshape(y, (x.numel // 32, 32))
         group = gl.min(gl.reshape(cols, (x.numel // 32, 32)), 1) // 32
         _emit_mxfp8(
             grouped,
-            (quantized + row * H + cols, mask),
-            (scales, (group < H // 32) & _owns_columns(group, H // 32, CONFIG)),
+            (rmsnorm_mxfp8_output_data + row * H + cols, mask),
+            (
+                rmsnorm_mxfp8_output_scales,
+                (group < H // 32) & _owns_columns(group, H // 32, CONFIG),
+            ),
             row,
             group,
             H,
-            COMPACT_SCALES_FOR_TP,
+            OUTPUT_FP8_COMPACT_SCALES_FOR_TP,
         )
 
 
@@ -517,38 +652,51 @@ def _prefetch_l2(pointers, cols, H: gl.constexpr):
 
 @g.jit
 def _prepare_coefficients(
-    controllers, C, row, TWO_READERS: gl.constexpr, STREAMS: gl.constexpr, RETENTION: gl.constexpr
+    wr_logits, wr_coefficients_for_bwd, row, WR_NUM_STREAMS: gl.constexpr, SPLIT: gl.constexpr
 ):
-    """Return [write, retain, read_a, read_b] x STREAMS coefficients from the logits.
+    """Turn the write, retention and read logits into per-stream coefficients.
 
-    Row zero also saves them and their sigmoid derivative terms to ``C`` (None in inference).
+    Fixed retention has coefficient 1.0 and derivative zero. During training, row zero
+    saves four rows of coefficients followed by four rows of their logit derivatives.
     """
+    RETENTION: gl.constexpr = wr_logits[1] is not None
     L: gl.constexpr = BlockedLayout([1], [32], [gl.num_warps()], [0])
-    i = gl.arange(0, triton.next_power_of_2(4 * STREAMS), layout=L)
-    controller, stream = i // STREAMS, i % STREAMS
-    # One masked load per controller: each may be FP32 or BF16 and is widened exactly.
+    i = gl.arange(0, triton.next_power_of_2(4 * WR_NUM_STREAMS), layout=L)
+    controller, stream = i // WR_NUM_STREAMS, i % WR_NUM_STREAMS
+    # Each controller can have its own dtype. Widen before combining its logits.
     logit = gl.zeros(i.shape, gl.float32, layout=L)
-    for index in gl.static_range(4):
+    for index in gl.static_range(len(wr_logits)):
         if index != 1 or RETENTION:
-            selected = (controller == index) & (i < 4 * STREAMS)
-            logit += gl.load(controllers[index] + stream, selected, 0).to(gl.float32)
-    value = 1.0 / (1.0 + gl.exp(gl.where(controller == 1, logit, -logit)))
-    value = gl.where(
-        ((controller != 1) | RETENTION) & ((controller != 3) | TWO_READERS), value, 0.0
+            slot = controller == index
+            if SPLIT and index >= 2:
+                # Each inference CTA computes one read using coefficient slot 2.
+                slot = (controller == 2) & (gl.program_id(1) == index - 2)
+            logit += gl.load(wr_logits[index] + stream, slot, 0).to(gl.float32)
+    sigmoid = 1.0 / (1.0 + gl.exp(gl.where(controller == 1, logit, -logit)))
+    sigmoid = gl.where(
+        ((controller != 1) | RETENTION) & ((controller != 3) | (len(wr_logits) == 4 and not SPLIT)),
+        sigmoid,
+        0.0,
     )
     factor = gl.where(controller == 0, 2.0, gl.where(controller == 1, 0.1, 1.0))
-    coefficient = gl.where(controller == 1, gl.fma(-0.1, value, 1.0), factor * value)
-    if C is not None:
-        gl.store(C + i, coefficient, (row == 0) & (i < 4 * STREAMS))
+    wr_coefficient = gl.where(controller == 1, gl.fma(-0.1, sigmoid, 1.0), factor * sigmoid)
+    if wr_coefficients_for_bwd is not None:
+        gl.store(wr_coefficients_for_bwd + i, wr_coefficient, (row == 0) & (i < 4 * WR_NUM_STREAMS))
         gl.store(
-            C + i + 4 * STREAMS, (factor * value) * (1 - value), (row == 0) & (i < 4 * STREAMS)
+            wr_coefficients_for_bwd + i + 4 * WR_NUM_STREAMS,
+            (factor * sigmoid) * (1 - sigmoid),
+            (row == 0) & (i < 4 * WR_NUM_STREAMS),
         )
-    return coefficient
+    return wr_coefficient
 
 
 @g.jit
 def _clear_scale_rows(
-    scales, compact: gl.constexpr, H: gl.constexpr, CONFIG: gl.constexpr, BLOCK: gl.constexpr
+    rmsnorm_mxfp8_output_scales,
+    OUTPUT_FP8_COMPACT_SCALES_FOR_TP: gl.constexpr,
+    H: gl.constexpr,
+    CONFIG: gl.constexpr,
+    BLOCK: gl.constexpr,
 ):
     """Zero the unused rows of the final scale tile in disjoint four-byte stores."""
     rows = gl.num_programs(0) // CONFIG.CLUSTER
@@ -557,54 +705,70 @@ def _clear_scale_rows(
     if pid * BLOCK < tile_words:
         layout: gl.constexpr = BlockedLayout([1], [32], [gl.num_warps()], [0])
         word = pid * BLOCK + gl.arange(0, BLOCK, layout=layout)
-        for target in gl.static_range(len(scales)):
-            if scales[target] is not None:
+        for target in gl.static_range(len(rmsnorm_mxfp8_output_scales)):
+            if rmsnorm_mxfp8_output_scales[target] is not None:
                 if not CONFIG.SPLIT or target == gl.program_id(1):
                     # In a swizzled tile, four consecutive words belong to rows 32 apart.
                     tile_row = (
                         word // gl.cdiv(H, 128)
-                        if compact[target]
+                        if OUTPUT_FP8_COMPACT_SCALES_FOR_TP[target]
                         else word % 128 // 4 + word % 4 * 32
                     )
-                    ptr = scales[target].to(gl.pointer_type(gl.uint32)) + rows // 128 * tile_words
+                    ptr = (
+                        rmsnorm_mxfp8_output_scales[target].to(gl.pointer_type(gl.uint32))
+                        + rows // 128 * tile_words
+                    )
                     gl.store(ptr + word, 0, (word < tile_words) & (tile_row >= rows % 128))
 
 
 def _forward_body(
-    write_tensors,
-    saved_coefficients,
-    read_tensors,
-    controllers,
+    wr_input_residual,
+    wr_branch_update,
+    wr_shortcut_addend,
+    wr_write_logits,
+    wr_retain_logits,
+    wr_read_logits,
+    rmsnorm_gammas,
+    wr_output_residual,
+    rmsnorm_bf16_outputs,
+    rmsnorm_mxfp8_output_data,
+    rmsnorm_mxfp8_output_scales,
+    wr_shortcut_sum_for_bwd,
+    wr_coefficients_for_bwd,
+    rmsnorm_inv_rms_for_bwd,
     H: gl.constexpr,
-    STREAMS: gl.constexpr,
-    HAS_RETENTION: gl.constexpr,
+    WR_NUM_STREAMS: gl.constexpr,
     CONFIG: gl.constexpr,
-    EPSILON: gl.constexpr = 1.0e-5,
-    COMPACT_SCALES_FOR_TP: gl.constexpr = (False, False),
+    RMSNORM_EPSILON: gl.constexpr = 1.0e-5,
+    OUTPUT_FP8_COMPACT_SCALES_FOR_TP: gl.constexpr = (False, False),
     PAD_BLOCK: gl.constexpr = 0,
     DEPENDENT: gl.constexpr = False,
     EXCHANGE: gl.constexpr = None,
 ):
-    """One row (or slice) per CTA. DEPENDENT (inference PDL) prefetches the row into L2 from
-    parameters only before ``gdc_wait``; EXCHANGE is ``_exchange_asm``'s PTX, or None."""
-    gammas = read_tensors.gammas
-    TWO_READERS: gl.constexpr = len(gammas) == 2  # Split CTAs still mix both updates.
+    """Write the residual and compute each reader's RMSNorm activation for one row or row slice.
+
+    The write and retention logits determine how much of the branch update and previous
+    residual each stream keeps. The read logits weight the streams for each reader. RMSNorm
+    scales that reader's normalized features with its [H] weight from rmsnorm_gammas.
+
+    DEPENDENT lets inference prefetch the residual and RMSNorm weights into L2 before gdc_wait().
+    EXCHANGE supplies the PTX for sharing partial sums of squares across a CTA cluster.
+    """
+    NUM_READERS: gl.constexpr = len(rmsnorm_gammas)  # A split CTA computes one reader.
+    TWO_READERS: gl.constexpr = NUM_READERS == 2
     K: gl.constexpr = CONFIG.CLUSTER
     if CONFIG.SPLIT:
         reader = gl.program_id(1)
-        gammas = (gl.where(reader == 0, gammas[0], gammas[1]),)
-        read = gl.where(reader == 0, controllers[2], controllers[3])
-        controllers = (controllers[0], controllers[1], read, controllers[3])
+        rmsnorm_gammas = (gl.where(reader == 0, rmsnorm_gammas[0], rmsnorm_gammas[1]),)
     row = gl.program_id(0) // K
     lead = gl.program_id(0) % K == 0  # one owner of per-row statistics
     # Only row zero saves coefficients (in a cluster, only its lead CTA).
-    coefficients = _prepare_coefficients(
-        controllers,
-        saved_coefficients,
+    wr_coefficients = _prepare_coefficients(
+        (wr_write_logits, wr_retain_logits) + wr_read_logits,
+        wr_coefficients_for_bwd,
         gl.where(lead, row, 1),
-        TWO_READERS,
-        STREAMS,
-        controllers[1] is not None,
+        WR_NUM_STREAMS,
+        CONFIG.SPLIT,
     )
     width: gl.constexpr = CONFIG.WIDTH
     warps: gl.constexpr = gl.num_warps()
@@ -623,25 +787,36 @@ def _forward_body(
         # L2 is coherent, so it never observes a stale value; the real loads follow the wait.
         for segment in gl.static_range(NUM_SEGMENTS):
             cc = cols + segment * width
-            for stream in gl.static_range(STREAMS):
-                _prefetch_l2(write_tensors.residual + row * (STREAMS * H) + stream * H + cc, cc, H)
-            for reader in gl.static_range(len(gammas)):
-                _prefetch_l2(gammas[reader] + cc, cc, H)
+            for stream in gl.static_range(WR_NUM_STREAMS):
+                _prefetch_l2(
+                    wr_input_residual + row * (WR_NUM_STREAMS * H) + stream * H + cc, cc, H
+                )
+            for reader in gl.static_range(len(rmsnorm_gammas)):
+                _prefetch_l2(rmsnorm_gammas[reader] + cc, cc, H)
         gdc_wait()
     mixed = ()
-    totals = (0.0,) * len(gammas)
+    totals = (0.0,) * len(rmsnorm_gammas)
     loaded = ()
     if CONFIG.LOADS_FIRST:
         for segment in gl.static_range(NUM_SEGMENTS):
             loaded += (
-                _load_fragment(write_tensors, row, cols + segment * width, H, STREAMS, CONFIG),
+                _load_fragment(
+                    wr_input_residual,
+                    wr_branch_update,
+                    wr_shortcut_addend,
+                    row,
+                    cols + segment * width,
+                    H,
+                    WR_NUM_STREAMS,
+                    CONFIG,
+                ),
             )
-    early_weight = None
+    early_rmsnorm_gamma = None
     if EXCHANGE is not None:
-        # A single segment tiles this CTA's slice exactly. Overlap one gamma load
-        # with the residual loads. Holding two gammas here costs occupancy on wide rows.
-        if NUM_SEGMENTS == 1 and len(gammas) == 1:
-            early_weight = gl.load(gammas[0] + cols).to(gl.float32)
+        # A single segment tiles this CTA's slice exactly. Overlap one RMSNorm weight load
+        # with the residual loads. Holding both readers' weights here costs occupancy on wide rows.
+        if NUM_SEGMENTS == 1 and len(rmsnorm_gammas) == 1:
+            early_rmsnorm_gamma = gl.load(rmsnorm_gammas[0] + cols).to(gl.float32)
         # With the loads in flight, arm this CTA's exchange barrier and signal the cluster
         # (``_exchange_asm``'s PTX: Gluon cannot address peer shared memory).
         zero = gl.full([1], 0, gl.int32, layout=lane_layout)
@@ -650,28 +825,34 @@ def _forward_body(
         )
 
     # Wide six-stream rows use the registers for the residual loads before clearing scales.
-    pad_late: gl.constexpr = STREAMS == 6 and H >= 8192
+    pad_late: gl.constexpr = WR_NUM_STREAMS == 6 and H >= 8192
     if PAD_BLOCK and not pad_late:
-        _clear_scale_rows(read_tensors.scales, COMPACT_SCALES_FOR_TP, H, CONFIG, PAD_BLOCK)
+        _clear_scale_rows(
+            rmsnorm_mxfp8_output_scales, OUTPUT_FP8_COMPACT_SCALES_FOR_TP, H, CONFIG, PAD_BLOCK
+        )
 
     for segment in gl.static_range(NUM_SEGMENTS):
         cc = cols + segment * width
         owner = _owns_columns(cc, H, CONFIG)
         fragments = _mix_fragment(
-            write_tensors,
-            coefficients,
+            wr_input_residual,
+            wr_branch_update,
+            wr_shortcut_addend,
+            wr_output_residual,
+            wr_shortcut_sum_for_bwd,
+            wr_coefficients,
             row,
             cc,
             H,
-            STREAMS,
-            HAS_RETENTION,
-            TWO_READERS,
+            WR_NUM_STREAMS,
+            wr_retain_logits is not None,
+            TWO_READERS and not CONFIG.SPLIT,
             CONFIG,
             OWNER=owner,
             LOADED=loaded[segment] if CONFIG.LOADS_FIRST else None,
         )
         next_totals = ()
-        for reader in gl.static_range(len(gammas)):
+        for reader in gl.static_range(len(rmsnorm_gammas)):
             x = fragments[reader]
             fragment = x
             if segment < CONFIG.OFFLOAD_SEGMENTS:
@@ -687,7 +868,7 @@ def _forward_body(
     if EXCHANGE is not None:
         # Exchange the partial sums of squares across the cluster (``_exchange_asm``'s PTX).
         partials = ()
-        for reader in gl.static_range(len(gammas)):
+        for reader in gl.static_range(len(rmsnorm_gammas)):
             partials += (gl.zeros([1], gl.float32, layout=lane_layout) + gl.sum(totals[reader], 0),)
         totals = gl.inline_asm_elementwise(
             EXCHANGE[1],
@@ -699,25 +880,25 @@ def _forward_body(
         )
     queue = ()
     # The final reader also drains the queued stages.
-    for reader in gl.static_range(len(gammas)):
+    for reader in gl.static_range(len(rmsnorm_gammas)):
         for segment in gl.static_range(
-            NUM_SEGMENTS + (CONFIG.PIPELINE_DEPTH if reader == len(gammas) - 1 else 0)
+            NUM_SEGMENTS + (CONFIG.PIPELINE_DEPTH if reader == len(rmsnorm_gammas) - 1 else 0)
         ):
             if segment < NUM_SEGMENTS:
                 cc = cols + segment * width
-                if early_weight is not None:
-                    weight = early_weight
+                if early_rmsnorm_gamma is not None:
+                    rmsnorm_gamma = early_rmsnorm_gamma
                 else:
                     # Keep the segment as a load immediate after forming the base pointer.
-                    weight = gl.load(
-                        gammas[reader] + cols + segment * width,
+                    rmsnorm_gamma = gl.load(
+                        rmsnorm_gammas[reader] + cols + segment * width,
                         (cc < H) & _owns_columns(cc, H, CONFIG),
                         0,
                     ).to(gl.float32)
 
                 if segment == 0 and (not paired or reader == 0):
                     if paired:
-                        if read_tensors.scales[0] is not None:
+                        if rmsnorm_mxfp8_output_scales[0] is not None:
                             totals = (
                                 gl.convert_layout(totals[0], lane_layout),
                                 gl.convert_layout(totals[1], lane_layout),
@@ -730,40 +911,43 @@ def _forward_body(
                         norm_total = totals[reader]
                         if CONFIG.REDUCE_VECTOR and K == 1:
                             norm_total = gl.convert_layout(norm_total, vector_layout)
-                    rstd = gl.rsqrt(gl.sum(norm_total, 0) / H + EPSILON)
+                    rstd = gl.rsqrt(gl.sum(norm_total, 0) / H + RMSNORM_EPSILON)
                     norms = gl.split(rstd) if paired else (rstd,)
-                    if read_tensors.rstd[0] is not None:
+                    if rmsnorm_inv_rms_for_bwd[0] is not None:
                         for i in gl.static_range(len(norms)):
                             gl.store(
-                                read_tensors.rstd[i if paired else reader] + row,
+                                rmsnorm_inv_rms_for_bwd[i if paired else reader] + row,
                                 norms[i],
                                 mask=lead,
                             )
                 prefetch_rstd = norms[reader if paired else 0]
-                x = mixed[segment * len(gammas) + reader]
+                x = mixed[segment * len(rmsnorm_gammas) + reader]
                 if segment < CONFIG.OFFLOAD_SEGMENTS:
                     x = x.load(cols.type.layout)
-                queue += ((x, weight, prefetch_rstd),)
+                queue += ((x, rmsnorm_gamma, prefetch_rstd),)
 
             if reader * NUM_SEGMENTS + segment >= CONFIG.PIPELINE_DEPTH:
                 stage = reader * NUM_SEGMENTS + segment - CONFIG.PIPELINE_DEPTH
-                for target in gl.static_range(len(read_tensors.gammas)):
+                for target in gl.static_range(NUM_READERS):
                     if target == (gl.program_id(1) if CONFIG.SPLIT else stage // NUM_SEGMENTS):
                         output_cols = cols + (stage % NUM_SEGMENTS) * width
                         _emit(
                             queue[0],
-                            read_tensors,
-                            target,
+                            rmsnorm_bf16_outputs[target],
+                            rmsnorm_mxfp8_output_data[target],
+                            rmsnorm_mxfp8_output_scales[target],
                             row,
                             output_cols,
                             H,
                             CONFIG,
-                            COMPACT_SCALES_FOR_TP[target],
+                            OUTPUT_FP8_COMPACT_SCALES_FOR_TP[target],
                         )
                 queue = queue[1:]
 
     if PAD_BLOCK and pad_late:
-        _clear_scale_rows(read_tensors.scales, COMPACT_SCALES_FOR_TP, H, CONFIG, PAD_BLOCK)
+        _clear_scale_rows(
+            rmsnorm_mxfp8_output_scales, OUTPUT_FP8_COMPACT_SCALES_FOR_TP, H, CONFIG, PAD_BLOCK
+        )
 
 
 def _forward_kernel_name(outputs):

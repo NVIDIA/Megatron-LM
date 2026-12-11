@@ -168,10 +168,38 @@ def fwd(raw, streams=3, *, mxfp8_handoff=False, **options):
     """Launch the forward kernel directly: (current, saved tape, reader operands).
     ``mxfp8_handoff`` is ``formats``' ``quantized``; ``outputs`` sets every format instead."""
     residual, updates, controllers, gammas = raw
-    options.setdefault("outputs", formats(len(gammas), mxfp8_handoff))
+    options = {
+        "outputs": formats(len(gammas), mxfp8_handoff),
+        "output_fp8_compact_scales_for_tp": None,
+        "rmsnorm_epsilon": 1e-5,
+        "inference": False,
+        "batch_invariant": False,
+        **options,
+    }
     return forward_kernel.forward(
-        residual, updates, *controllers[:2], controllers[2:], gammas, num_streams=streams, **options
+        residual,
+        updates,
+        *controllers[:2],
+        controllers[2:],
+        gammas,
+        wr_num_streams=streams,
+        **options,
     )
+
+
+def bwd(saved, previous, dys, carry, **options):
+    """Launch backward with BF16 update gradients unless a test requests other formats."""
+    options = {
+        "columns": None,
+        "save_columns": False,
+        "grid": "auto",
+        "on_columns_ready": None,
+        "main_grads": None,
+        "wr_update_grad_formats": None,
+        "output_fp8_compact_scales_for_tp": False,
+        **options,
+    }
+    return backward_kernel.backward(saved, previous, dys, carry, **options)
 
 
 def backward_args(raw, streams=3, **options):
@@ -246,7 +274,7 @@ def backward_with_scratch(*args, **kwargs):
             stack.enter_context(patch.object(owner, name, allocate))
         for variant in backward_kernel.BACKWARD_KERNELS.values():
             stack.enter_context(patch.object(variant, "run", partial(launch, variant.run)))
-        grads, columns = backward_kernel.backward(*args, **kwargs)
+        grads, columns = bwd(*args, **kwargs)
     # TE allocates column buffers in C++; include those through returned operands.
     outputs = list(buffers((grads, columns), columnwise=True))
     allocations.extend(outputs)
@@ -540,9 +568,7 @@ def test_backward_kernel_matches_fp64(
             carry = None
         elif pruned is not None:
             dys = tuple(None if i == int(pruned[-1]) else dy for i, dy in enumerate(dys))
-        actual, operands = backward_kernel.backward(
-            saved, r, dys, carry, save_columns=columns, config=grid
-        )
+        actual, operands = bwd(saved, r, dys, carry, save_columns=columns, grid=grid)
     expected, bounds = fp64_backward(raw, streams, dys, carry)
     # dR, one du per update (shared by a shortcut add), write, retain, reads, gammas.
     assert len(actual) == 3 + updates + 2 * readers
@@ -567,9 +593,19 @@ def test_native_backward_input_dtypes(reader_dtypes):
             None if dtype is None else torch.randn_like(dy, dtype=dtype)
             for dy, dtype in zip(dys, reader_dtypes)
         )
-        grads, _ = backward_kernel.backward(saved, previous, dys, carry)
+        grads, _ = bwd(saved, previous, dys, carry)
     expected, bounds = fp64_backward(raw, 3, dys, carry)
     assert_matches_fp64(grads, expected, bounds, 3)
+
+
+@REQUIRES_FUSED_BACKWARD
+@pytest.mark.parametrize("streams", [3, 6])
+def test_backward_gradient_views(streams):
+    _, (saved, previous, (a, b), carry) = backward_args(inputs(streams, 2, 128, 64), streams)
+    reference, _ = bwd(saved, previous, (a, (b, b)), carry)
+    dys = (a.T.contiguous().T, (b, offset_view(b)))
+    actual, _ = bwd(saved, previous, dys, offset_view(carry))
+    all_bytes_equal(actual, reference)
 
 
 # ---------------------------------------------------------------- schedules
@@ -680,11 +716,25 @@ def test_two_decode_outputs(fmt):
         assert isinstance(projection, MXFP8Tensor) == (fmt == "mxfp8")
 
 
+@GPU
+@torch.no_grad()
+def test_split_inference_with_mixed_read_logit_dtypes():
+    residual, updates, (write, retain, read0, read1), gammas = inputs(3, 2, 4096, 32)
+    raw = residual, updates, (write, retain, read0, read1.bfloat16()), gammas
+    actual = run(raw)
+    expected, _ = reference(raw, 3)
+    torch.testing.assert_close(actual[0], expected[0], rtol=2e-5, atol=2e-5)
+    for reader, ref in zip(actual[1:], expected[1:], strict=True):
+        torch.testing.assert_close(reader, ref, rtol=1 / 128, atol=1e-6)
+
+
 @QUALIFIED
 def test_rejects_invalid_inputs():
     """Inputs, shapes, alignment, grids and counter capacity are checked before any compile or
     launch."""
     r, us, cs, gs = inputs(3, 1, 128)
+    with pytest.raises(ValueError, match="BF16 or FP32 CUDA residual"):
+        fwd((r.half(), us, cs, gs), inference=True)
     for message, raw in [
         ("FP32 or BF16 residuals", (r.half(), us, cs, gs)),
         ("contiguous", (r.t().contiguous().t(), us, cs, gs)),
@@ -707,15 +757,18 @@ def test_rejects_invalid_inputs():
             torch.empty((m, h), device="cuda", dtype=BF16), None, (None,), (None,), (3,) * 3
         )
         with pytest.raises(ValueError, match=match):
-            backward_kernel.backward(saved, None, (None,))
+            bwd(saved, None, (None,), None)
     _, args = backward_args(inputs(3, 1, 4096, 128))
+    strided = torch.zeros(8192, device=r.device)[::2]
+    with pytest.raises(ValueError, match="main_grad must be contiguous"):
+        bwd(*args, main_grads=(None, None, None, (strided, F32)))
     single_reader = backward_kernel.BACKWARD_KERNELS[1, False, "bf16"]
     with patch.object(single_reader, "run", side_effect=AssertionError("launch")):
         for grid in (None, 0, -32, 31, True):
             with pytest.raises(ValueError, match="grid"):
-                backward_kernel.backward(*args, config=grid)
+                bwd(*args, grid=grid)
         with pytest.raises(ValueError, match="counter"):
-            backward_kernel.backward(*args, config=2**31)
+            bwd(*args, grid=2**31)
 
     # Inference accepts offset views except for the FP32 residual's packet loads; training also
     # needs aligned updates and residuals, which the backward reads through TMA descriptors.
@@ -1128,7 +1181,7 @@ def test_native_update_rebinding_and_captured_descriptors(m, h):
     _, (saved, r, dys, carry) = backward_args(mx_inputs(m, h, 1))
     changed = replace(saved, update=-saved.update)
     grid = configs.get_backward_knobs(m, h, 3, 1).TARGET_CTAS
-    options = dict(config=grid, save_columns=(True,))
+    options = dict(grid=grid, save_columns=(True,))
 
     def outputs(ws):
         column = ws.columns[0]
@@ -1249,24 +1302,31 @@ def test_generic_norm_matches_unfused_oracle(hidden, compact):
     # One identity-retained stream with zero update and a half-strength reader turns
     # residual=2*x into exactly x, isolating the production norm arithmetic.
     update = torch.zeros_like(x, dtype=BF16)
-    coefficients = torch.empty(8, device=x.device)
-    controller = torch.zeros(1, device=x.device)
-    actual_rs = torch.empty(rows, device=x.device, dtype=F32)
+    wr_coefficients_for_bwd = torch.empty(8, device=x.device)
+    zero_logits = torch.zeros(1, device=x.device)
+    rmsnorm_inv_rms_for_bwd = torch.empty(rows, device=x.device, dtype=F32)
     actual = quantizer.make_empty(x.shape, dtype=BF16, device=x.device)
     actual._rowwise_scale_inv.zero_()
     if compact:
         actual._rowwise_scale_inv[rows:, : hidden // 32].fill_(0xA5)
     forward_kernel.FORWARD_KERNELS["mxfp8",][(rows,)](
-        forward_kernel._WriteArgs(2 * x, update, update, torch.empty_like(x), None),
-        read_tensors=forward_kernel._ReadArgs(
-            (gamma,), (actual_rs,), (None,), (actual._rowwise_data,), (actual._rowwise_scale_inv,)
-        ),
-        controllers=(controller, None, controller, controller),
-        saved_coefficients=coefficients,
+        wr_input_residual=2 * x,
+        wr_branch_update=update,
+        wr_shortcut_addend=update,
+        wr_write_logits=zero_logits,
+        wr_retain_logits=None,
+        wr_read_logits=(zero_logits,),
+        rmsnorm_gammas=(gamma,),
+        wr_output_residual=torch.empty_like(x),
+        rmsnorm_bf16_outputs=(None,),
+        rmsnorm_mxfp8_output_data=(actual._rowwise_data,),
+        rmsnorm_mxfp8_output_scales=(actual._rowwise_scale_inv,),
+        wr_shortcut_sum_for_bwd=None,
+        wr_coefficients_for_bwd=wr_coefficients_for_bwd,
+        rmsnorm_inv_rms_for_bwd=(rmsnorm_inv_rms_for_bwd,),
         H=hidden,
-        STREAMS=1,
-        HAS_RETENTION=False,
-        COMPACT_SCALES_FOR_TP=(compact,),
+        WR_NUM_STREAMS=1,
+        OUTPUT_FP8_COMPACT_SCALES_FOR_TP=(compact,),
         PAD_BLOCK=(
             triton.next_power_of_2(triton.cdiv(128 * triton.cdiv(hidden, 128), rows))
             if compact
@@ -1277,10 +1337,10 @@ def test_generic_norm_matches_unfused_oracle(hidden, compact):
         enable_fp_fusion=False,
     )
     # Reduction order may change, but statistics must stay accurate against FP64.
-    torch.testing.assert_close(actual_rs.double(), expected_rs, rtol=2e-6, atol=0)
+    torch.testing.assert_close(rmsnorm_inv_rms_for_bwd.double(), expected_rs, rtol=2e-6, atol=0)
     # Isolate encoding: TE must receive the same FP32 prequantization values.
     expected = reference_mxfp8(
-        (x * actual_rs[:, None]) * gamma.float(), columnwise=False, compact=compact
+        (x * rmsnorm_inv_rms_for_bwd[:, None]) * gamma.float(), columnwise=False, compact=compact
     )
     all_bytes_equal(buffers((actual,)), buffers((expected,)))
 
@@ -1389,9 +1449,14 @@ def test_update_gradient_mxfp8_matches_te(
     raw = inputs(streams, readers, hidden, rows, updates=updates, residual_dtype=residual)
     with torch.no_grad():
         _, (saved, r, dys, carry) = backward_args(raw, streams)
-        plain, _ = backward_kernel.backward(saved, r, dys, carry)
-        mixed, _ = backward_kernel.backward(
-            saved, r, dys, carry, update_formats=formats, compact_scales_for_tp=compact
+        plain, _ = bwd(saved, r, dys, carry)
+        mixed, _ = bwd(
+            saved,
+            r,
+            dys,
+            carry,
+            wr_update_grad_formats=formats,
+            output_fp8_compact_scales_for_tp=compact,
         )
     expected = reference_mxfp8(plain[1], compact=compact)
     for grad, fmt in zip(mixed[1 : 1 + updates], formats):
