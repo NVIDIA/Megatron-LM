@@ -297,8 +297,20 @@ class FsdpContext:
             raise RuntimeError("FSDP execution ended before the recorded order was complete.")
         self._recording_execution_order = False
 
+    def _release_unused_prefetched_partial_grads(self) -> None:
+        """Release prefetched reduce-scatter inputs that no backward consumed.
+
+        Skips groups whose partial_grad aliases main_grad.
+        """
+        with torch.cuda.stream(self.inner_reduction_stream):
+            for module in self._module_names:
+                for group in module.parameter_groups:
+                    if group.partial_grad is not group.main_grad:
+                        group.partial_grad = None
+
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""
+        self._release_unused_prefetched_partial_grads()
         self._finish_execution_order()
 
     def post_microbatch(self) -> None:
