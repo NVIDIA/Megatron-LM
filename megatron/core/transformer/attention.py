@@ -47,7 +47,7 @@ from megatron.core.transformer.utils import (
     causal_window_max_keys,
     is_layer_window_attention,
 )
-from megatron.core.typed_torch import apply_module, copy_signature, not_none
+from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import (
     deprecate_inference_params,
     divide,
@@ -1938,26 +1938,69 @@ class Attention(MegatronModule, TwoStageAttentionLayer, LayerInterface, ABC):
 
         return output, bias
 
-    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Map shared inputs to this core's forward call."""
-        output, bias = self(
+    def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Select the self-attention inputs shared by full and split execution."""
+        return forward(
             hidden_states,
             attention_mask=aux_inputs.attention_mask,
             inference_context=aux_inputs.inference_context,
-            rotary_pos_emb=aux_inputs.rotary_pos_emb,
-            rotary_pos_cos=aux_inputs.rotary_pos_cos,
-            rotary_pos_sin=aux_inputs.rotary_pos_sin,
-            rotary_pos_cos_sin=aux_inputs.rotary_pos_cos_sin,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            rotary_pos_cos=aux_inputs.rotary.cos,
+            rotary_pos_sin=aux_inputs.rotary.sin,
+            rotary_pos_cos_sin=aux_inputs.rotary.cos_sin,
             attention_bias=aux_inputs.attention_bias,
             packed_seq_params=aux_inputs.packed_seq_params,
             sequence_len_offset=aux_inputs.sequence_len_offset,
         )
+
+    def forward_pre_attn_and_core_attn_layer_interface(
+        self, hidden_states: Tensor, aux_inputs: AuxInputs
+    ) -> Tensor:
+        """Return the attention intermediate before its output projection."""
+        return self._call_with_aux_inputs(
+            self.forward_pre_attn_and_core_attn, hidden_states, aux_inputs
+        )
+
+    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run full attention through the module call so forward hooks execute."""
+        output, bias = self._call_with_aux_inputs(self, hidden_states, aux_inputs)
         return output, LayerAuxOutputs(bias=bias)
 
-    @copy_signature(forward_pre_attn_and_core_attn)
-    def forward(self, *args, **kwargs):
+    def forward(
+        self,
+        hidden_states: Tensor,
+        attention_mask: Tensor,
+        key_value_states: Optional[Tensor] = None,
+        inference_context: Optional[BaseInferenceContext] = None,
+        rotary_pos_emb: Optional[Union[Tensor, Tuple[Tensor, Tensor]]] = None,
+        rotary_pos_cos: Optional[Tensor] = None,
+        rotary_pos_sin: Optional[Tensor] = None,
+        rotary_pos_cos_sin: Optional[Tensor] = None,
+        attention_bias: Optional[Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+        sequence_len_offset: Optional[int] = None,
+        *,
+        inference_params: Optional[BaseInferenceContext] = None,
+        packed_sequence_cp_metadata=None,
+    ) -> tuple[Tensor, Tensor | None]:
         """Run core attention followed by the output projection."""
-        return self.forward_post_core_attn(self.forward_pre_attn_and_core_attn(*args, **kwargs))
+        return self.forward_post_core_attn(
+            self.forward_pre_attn_and_core_attn(
+                hidden_states,
+                attention_mask=attention_mask,
+                key_value_states=key_value_states,
+                inference_context=inference_context,
+                rotary_pos_emb=rotary_pos_emb,
+                rotary_pos_cos=rotary_pos_cos,
+                rotary_pos_sin=rotary_pos_sin,
+                rotary_pos_cos_sin=rotary_pos_cos_sin,
+                attention_bias=attention_bias,
+                packed_seq_params=packed_seq_params,
+                sequence_len_offset=sequence_len_offset,
+                inference_params=inference_params,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            )
+        )
 
     @jit_fuser
     def _apply_output_gate(self, x, gate):
@@ -2492,6 +2535,15 @@ class CrossAttention(Attention):
     Cross-attention layer takes input with size [s, b, h] and context with size
     [s, b, h] and returns output of the same size.
     """
+
+    def _call_with_aux_inputs(self, forward, hidden_states: Tensor, aux_inputs: AuxInputs):
+        """Use the encoder context as keys and values for decoder cross-attention."""
+        return forward(
+            hidden_states,
+            attention_mask=aux_inputs.context_mask,
+            key_value_states=aux_inputs.context,
+            inference_context=aux_inputs.inference_context,
+        )
 
     def __init__(
         self,

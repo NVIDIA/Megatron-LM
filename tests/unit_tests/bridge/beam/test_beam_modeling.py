@@ -46,6 +46,7 @@ from megatron.bridge.models.beam.modeling.model import (
     ssmax_packed_positions,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
 from megatron.core.transformer.module import Float16Module
 
 
@@ -505,6 +506,10 @@ class _Branch(torch.nn.Module):
 
     def forward(self, x, **kwargs):
         return torch.nn.functional.linear(x, self.weight), self.bias
+
+    def layer_interface(self, hidden_states, aux_inputs):
+        output, bias = self(hidden_states)
+        return output, LayerAuxOutputs(bias=bias)
 
 
 class _PostNorm(torch.nn.RMSNorm):

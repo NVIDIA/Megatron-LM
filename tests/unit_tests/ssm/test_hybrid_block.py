@@ -37,6 +37,7 @@ from megatron.core.transformer.experimental_attention_variant.absorbed_mla impor
     AbsorbedMLASelfAttention,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAttention
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
@@ -1107,35 +1108,28 @@ class TestHybridBlock:
         layer.train()
         assert layer.supports_two_stage_attention()
 
-        hidden_states = torch.randn(16, 2, block.config.hidden_size, device="cuda")
+        hidden_states = torch.randn(
+            16, 2, block.config.hidden_size, device="cuda", dtype=block.config.params_dtype
+        )
         attention_mask = None
         if compute_symbol == Symbols.ATTENTION:
             attention_mask = torch.triu(
                 torch.ones(1, 1, 16, 16, dtype=torch.bool, device="cuda"), diagonal=1
             )
 
+        inputs = AuxInputs(attention_mask=attention_mask)
         with torch.no_grad():
             model_parallel_cuda_manual_seed(123)
-            atomic_output = layer(hidden_states, attention_mask=attention_mask)
+            atomic_output, _ = layer.layer_interface(hidden_states, inputs)
 
             model_parallel_cuda_manual_seed(123)
-            stage_one_state = layer.forward_pre_attn_and_core_attn(
-                hidden_states, attention_mask=attention_mask, packed_sequence_cp_metadata=None
-            )
+            stage_one_state = layer.forward_pre_attn_and_core_attn_layer_interface(hidden_states, inputs)
             two_stage_output = layer.forward_post_core_attn(*stage_one_state)
 
-        def assert_bitwise_equal(actual, expected):
-            assert type(actual) is type(expected)
-            if isinstance(actual, tuple):
-                assert len(actual) == len(expected)
-                for actual_item, expected_item in zip(actual, expected):
-                    assert_bitwise_equal(actual_item, expected_item)
-            elif actual is None:
-                assert expected is None
-            else:
-                assert torch.equal(actual, expected)
-
-        assert_bitwise_equal(two_stage_output, atomic_output)
+        if isinstance(two_stage_output, tuple):
+            two_stage_output, context = two_stage_output
+            assert context is None
+        assert torch.equal(two_stage_output, atomic_output)
 
     @pytest.mark.parametrize(
         ("compute_symbol", "stack_spec", "compute_config"), TWO_STAGE_ATTENTION_CASES

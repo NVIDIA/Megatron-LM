@@ -40,7 +40,7 @@ from megatron.core.tensor_parallel.random import checkpoint as tensor_parallel_c
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import multi_token_prediction as mtp_module
 from megatron.core.transformer.hyper_connection import learned_output_contract
-from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, RotaryInputs
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.multi_token_prediction import (
     MTPLossAutoScaler,
@@ -167,15 +167,15 @@ def test_checkpointed_forward_uses_layer_tp_group_not_global(precision, monkeypa
     metadata = object()
 
     def project(hidden_states, aux_inputs, *, decoder_input):
-        assert aux_inputs.rotary_pos_emb[0] is not rotary
-        assert aux_inputs.rotary_pos_emb[1] is None
+        assert aux_inputs.rotary.pos_emb[0] is not rotary
+        assert aux_inputs.rotary.pos_emb[1] is None
         assert aux_inputs.packed_seq_params is metadata
-        return hidden_states + decoder_input + aux_inputs.rotary_pos_emb[0]
+        return hidden_states + decoder_input + aux_inputs.rotary.pos_emb[0]
 
     object.__setattr__(layer, "_proj_and_transformer_layer", project)
     output = layer._checkpointed_forward(
         torch.ones(2, 1, 4),
-        AuxInputs(rotary_pos_emb=(rotary, None), packed_seq_params=metadata),
+        AuxInputs(rotary=RotaryInputs(pos_emb=(rotary, None)), packed_seq_params=metadata),
         decoder_input=torch.full((2, 1, 4), 2.0),
     )
 

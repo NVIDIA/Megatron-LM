@@ -28,7 +28,12 @@ from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.tensor_parallel.random import initialize_rng_tracker
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerInterface
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    RecomputeInputs,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
@@ -254,7 +259,7 @@ class _MambaMixer(_TransformerBranch):
 class _RecordingTransformerLayer(WideResidualTransformerLayer):
     def __call__(self, *args, **kwargs):
         self.received_residual_recompute_kwarg = (
-            kwargs["aux_inputs"].residual_stream_recompute_context is not None
+            kwargs.get("residual_stream_recompute_context") is not None
         )
         return super().__call__(*args, **kwargs)
 
@@ -262,7 +267,7 @@ class _RecordingTransformerLayer(WideResidualTransformerLayer):
 class _RecordingOrdinaryTransformerLayer(TransformerLayer):
     def __call__(self, *args, **kwargs):
         self.received_residual_recompute_kwarg = (
-            kwargs["aux_inputs"].residual_stream_recompute_context is not None
+            kwargs.get("residual_stream_recompute_context") is not None
         )
         return super().__call__(*args, **kwargs)
 
@@ -270,9 +275,8 @@ class _RecordingOrdinaryTransformerLayer(TransformerLayer):
 class _RecordingMambaLayer(WideResidualMambaLayer):
     def forward(self, *args, **kwargs):
         self.event_log.append("mamba_forward")
-        inputs = kwargs["aux_inputs"]
-        self.received_packed_seq_params = inputs.packed_seq_params
-        self.received_residual_recompute_context = inputs.residual_stream_recompute_context
+        self.received_packed_seq_params = kwargs.get("packed_seq_params")
+        self.received_residual_recompute_context = kwargs.get("residual_stream_recompute_context")
         return super().forward(*args, **kwargs)
 
 
@@ -799,16 +803,14 @@ class TestResidualStreamRecomputeIntegration:
         context = build_residual_stream_recompute_plan(1, 1)[0]
         if bundled:
             inputs = AuxInputs(
-                context=torch.randn_like(hidden_states),
+                attention_mask=torch.zeros(4, 4, dtype=torch.bool, device="cuda"),
                 padding_mask=torch.zeros(3, 4, dtype=torch.bool, device="cuda"),
                 input_ids=torch.arange(12, device="cuda").reshape(3, 4),
-                residual_stream_recompute_context=context,
+                recompute=RecomputeInputs(residual_stream_context=context),
             )
-            output, cross_context = layer(hidden_states, aux_inputs=inputs)
-            assert cross_context is inputs.context
-            assert layer.self_attention.received_inputs is inputs
+            output, _ = layer.layer_interface(hidden_states, inputs)
+            assert layer.self_attention.received_inputs.attention_mask is inputs.attention_mask
             assert layer.mlp.received_inputs.padding_mask is inputs.padding_mask
-            assert layer.mlp.received_inputs.input_ids is inputs.input_ids
         else:
             output, _ = layer(
                 hidden_states, attention_mask=None, residual_stream_recompute_context=context
@@ -934,9 +936,8 @@ class TestResidualStreamRecomputeIntegration:
 
         context = build_residual_stream_recompute_plan(1, 1)[0]
         if bundled:
-            inputs = AuxInputs(residual_stream_recompute_context=context)
-            recomputed_output = recomputed(recomputed_input, aux_inputs=inputs)
-            assert recomputed.mixer.received_inputs is inputs
+            inputs = AuxInputs(recompute=RecomputeInputs(residual_stream_context=context))
+            recomputed_output, _ = recomputed.layer_interface(recomputed_input, inputs)
         else:
             recomputed_output = recomputed(
                 recomputed_input, residual_stream_recompute_context=context

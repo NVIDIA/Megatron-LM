@@ -533,11 +533,11 @@ class ShortcutMoEBlock(MegatronModule):
         quant_context_factory = aux_inputs.quant_context_factory
         if quant_context_factory is None:
             raise ValueError("ShortcutMoEBlock requires a quantization context factory")
-        if aux_inputs.residual_stream_recompute_plan:
+        if aux_inputs.recompute.residual_stream_plan:
             if self.attn_local_idx is None or self.moe_local_idx is None:
                 raise ValueError("Shortcut replay requires both physical layer indices.")
-            attn_recompute_context = aux_inputs.residual_stream_recompute_plan[self.attn_local_idx]
-            moe_recompute_context = aux_inputs.residual_stream_recompute_plan[self.moe_local_idx]
+            attn_recompute_context = aux_inputs.recompute.residual_stream_plan[self.attn_local_idx]
+            moe_recompute_context = aux_inputs.recompute.residual_stream_plan[self.moe_local_idx]
         else:
             attn_recompute_context = moe_recompute_context = None
 
@@ -546,7 +546,7 @@ class ShortcutMoEBlock(MegatronModule):
             select_token_dispatcher()
         inference = InferenceMode.is_active()
         if inference:
-            if aux_inputs.cp_layout_state is not None:
+            if aux_inputs.cp_layout.state is not None:
                 raise RuntimeError("Shortcut-MoE inference does not support context parallelism.")
         else:
             assert aux_inputs.inference_context is None, (
@@ -566,9 +566,9 @@ class ShortcutMoEBlock(MegatronModule):
 
         attn_config = self.compute_layer.config
         moe_config = self.moe_layer.config
-        if aux_inputs.cp_layout_state is not None:
+        if aux_inputs.cp_layout.state is not None:
             assert self.attn_local_idx is not None and self.moe_local_idx is not None
-            hidden_states, compute_packed_seq_params = aux_inputs.cp_layout_state.prepare_layer(
+            hidden_states, compute_packed_seq_params = aux_inputs.cp_layout.state.prepare_layer(
                 self.attn_local_idx, hidden_states
             )
         else:
@@ -576,10 +576,13 @@ class ShortcutMoEBlock(MegatronModule):
         compute_inputs = replace(
             aux_inputs,
             packed_seq_params=compute_packed_seq_params,
-            residual_stream_recompute_context=attn_recompute_context,
-            cp_layout_state=None,
+            recompute=replace(
+                aux_inputs.recompute,
+                residual_stream_context=attn_recompute_context,
+                residual_stream_plan=(),
+            ),
+            cp_layout=replace(aux_inputs.cp_layout, state=None),
             quant_context_factory=None,
-            residual_stream_recompute_plan=(),
         )
         if (
             inference
@@ -596,12 +599,14 @@ class ShortcutMoEBlock(MegatronModule):
         moe_hidden_states = hidden_states
         moe_packed_seq_params = compute_inputs.packed_seq_params
         moe_padding_mask = aux_inputs.padding_mask
-        if aux_inputs.cp_layout_state is not None:
-            moe_hidden_states, moe_packed_seq_params = aux_inputs.cp_layout_state.prepare_layer(
+        if aux_inputs.cp_layout.state is not None:
+            moe_hidden_states, moe_packed_seq_params = aux_inputs.cp_layout.state.prepare_layer(
                 self.moe_local_idx, moe_hidden_states
             )
-            moe_padding_mask = aux_inputs.cp_layout_state.get_layer_padding_mask(
-                self.moe_local_idx, aux_inputs.padding_mask, aux_inputs.padding_mask_by_layout
+            moe_padding_mask = aux_inputs.cp_layout.state.get_layer_padding_mask(
+                self.moe_local_idx,
+                aux_inputs.padding_mask,
+                aux_inputs.cp_layout.padding_mask_by_layout,
             )
 
         # Launch the moe_router
@@ -624,8 +629,8 @@ class ShortcutMoEBlock(MegatronModule):
             if inference:
                 attn_layer_output = self._forward_compute_atomic(hidden_states, compute_inputs)
             else:
-                paired_state = self.compute_layer.forward_pre_attn_and_core_attn(
-                    hidden_states, aux_inputs=compute_inputs
+                paired_state = self.compute_layer.forward_pre_attn_and_core_attn_layer_interface(
+                    hidden_states, compute_inputs
                 )
 
         # Launch the dispatch, experts, and combine
@@ -648,9 +653,11 @@ class ShortcutMoEBlock(MegatronModule):
                     attn_layer_output = self.compute_layer.forward_post_core_attn(
                         *paired_state, residual_stream_recompute_context=attn_recompute_context
                     )
+                if isinstance(attn_layer_output, tuple):
+                    attn_layer_output = attn_layer_output[0]
 
-        if aux_inputs.cp_layout_state is not None:
-            attn_layer_output, moe_packed_seq_params = aux_inputs.cp_layout_state.prepare_layer(
+        if aux_inputs.cp_layout.state is not None:
+            attn_layer_output, moe_packed_seq_params = aux_inputs.cp_layout.state.prepare_layer(
                 self.moe_local_idx, attn_layer_output
             )
 
@@ -678,8 +685,8 @@ class ShortcutMoEBlock(MegatronModule):
                 mlp_state=mlp_state,
                 recompute_context=moe_recompute_context,
             )
-        if aux_inputs.cp_layout_state is not None:
-            output = aux_inputs.cp_layout_state.finalize_layer(self.moe_local_idx, output)
+        if aux_inputs.cp_layout.state is not None:
+            output = aux_inputs.cp_layout.state.finalize_layer(self.moe_local_idx, output)
         if (
             moe_recompute_context is not None
             and self.config.residual_stream_recompute_num_layers == 1

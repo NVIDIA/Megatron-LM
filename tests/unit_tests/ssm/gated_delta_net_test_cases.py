@@ -49,9 +49,8 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
             device=torch.cuda.current_device(),
             dtype=torch.bfloat16,
         )
-        attention_mask = None
 
-        output, bias = gdn(hidden_states, attention_mask)
+        output, bias = gdn(hidden_states)
 
         assert output.dim() == 3, f"Output too many dimensions ({output.shape=})"
         assert output.shape[0] == seq_length // self.sp_size // self.cp_size, (
@@ -89,20 +88,16 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
         hidden_states_sbhd = torch.rand(
             (sub_sequence_length, micro_batch_size, self.gdn.config.hidden_size)
         )
-        attention_mask_sbhd = None
         hidden_states_sbhd = hidden_states_sbhd.cuda().bfloat16()
         # thd input shape: [sequence length * batch size, 1, hidden size]
         hidden_states_thd = hidden_states_sbhd.transpose(0, 1).contiguous()
         hidden_states_thd = hidden_states_thd.view(-1, 1, self.gdn.config.hidden_size)
-        attention_mask_thd = None
         packed_seq_params = make_test_packed_seq_params(cu_seqlens=cu_seqlens)
 
         # THD format
-        output_thd, _ = self.gdn(
-            hidden_states_thd, attention_mask_thd, packed_seq_params=packed_seq_params
-        )
+        output_thd, _ = self.gdn(hidden_states_thd, packed_seq_params=packed_seq_params)
         # SBHD format
-        output_sbhd, _ = self.gdn(hidden_states_sbhd, attention_mask_sbhd)
+        output_sbhd, _ = self.gdn(hidden_states_sbhd)
         output_sbhd_T = output_sbhd.transpose(0, 1).contiguous().view(*output_thd.shape)
 
         rank = torch.distributed.get_rank()
@@ -140,7 +135,7 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
             device=torch.cuda.current_device(),
             dtype=torch.bfloat16,
         )
-        output_sbhd, _ = self.gdn(hidden_states_sbhd, None)
+        output_sbhd, _ = self.gdn(hidden_states_sbhd)
 
         # thd input shape: [sequence length * batch size, 1, hidden size]
         hidden_states_thd = hidden_states_sbhd.transpose(0, 1).contiguous()
@@ -153,7 +148,7 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
         padded_params = make_test_packed_seq_params_with_padding(
             cu_seqlens=[0, 30, 60, 90, 120], cu_seqlens_padded=[0, 32, 64, 96, 128]
         )
-        output_thd_padded, _ = self.gdn(hidden_states_thd, None, packed_seq_params=padded_params)
+        output_thd_padded, _ = self.gdn(hidden_states_thd, packed_seq_params=padded_params)
         output_thd2bshd = output_thd_padded.view(*output_bshd.shape)
         torch.testing.assert_close(
             output_bshd[:, :30, :],
@@ -165,9 +160,7 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
 
         # B) no-padded branch: use actual cu_seqlens when it matches total_sequence_length.
         no_padding_params = make_test_packed_seq_params(cu_seqlens=[0, 32, 64, 96, 128])
-        output_thd_no_padding, _ = self.gdn(
-            hidden_states_thd, None, packed_seq_params=no_padding_params
-        )
+        output_thd_no_padding, _ = self.gdn(hidden_states_thd, packed_seq_params=no_padding_params)
         assert output_thd_no_padding.shape == output_thd_padded.shape
 
         # C) padded mismatch branch: if *_padded[-1] mismatches total_sequence_length, should raise.
@@ -175,12 +168,12 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
             cu_seqlens=[0, 30, 60, 90, 120], cu_seqlens_padded=[0, 32, 64, 96, 126]
         )
         with pytest.raises(ValueError, match="does not match"):
-            self.gdn(hidden_states_thd, None, packed_seq_params=padded_mismatch_params)
+            self.gdn(hidden_states_thd, packed_seq_params=padded_mismatch_params)
 
         # D) actual mismatch branch without *_padded: should raise.
         actual_mismatch_params = make_test_packed_seq_params(cu_seqlens=[0, 32, 64, 96, 129])
         with pytest.raises(ValueError, match="does not match"):
-            self.gdn(hidden_states_thd, None, packed_seq_params=actual_mismatch_params)
+            self.gdn(hidden_states_thd, packed_seq_params=actual_mismatch_params)
 
     def test_selective_recompute_norm_out(self):
         tp_group = parallel_state.get_tensor_model_parallel_group()
@@ -203,7 +196,7 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
             return gdn.cuda().bfloat16()
 
         def run(gdn, hidden_states):
-            output, _ = gdn(hidden_states, None)
+            output, _ = gdn(hidden_states)
             output.float().sum().backward()
             grads = {
                 name: param.grad.detach()
@@ -316,7 +309,7 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
 
         def run(module):
             hidden_states = base_input.clone().requires_grad_(True)
-            output, _ = module(hidden_states, None)
+            output, _ = module(hidden_states)
             output.float().sum().backward()
             grads = {
                 name: param.grad.detach().clone()

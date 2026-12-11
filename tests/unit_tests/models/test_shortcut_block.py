@@ -13,7 +13,12 @@ from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
 )
-from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    CPLayoutInputs,
+    LayerAuxOutputs,
+    RecomputeInputs,
+)
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -59,7 +64,7 @@ class _FakeCompute(torch.nn.Module, TwoStageAttentionLayer):
     def supports_two_stage_attention(self) -> bool:
         return self.supports_two_stage
 
-    def forward_pre_attn_and_core_attn(self, hidden_states, aux_inputs, **kwargs):
+    def forward_pre_attn_and_core_attn_layer_interface(self, hidden_states, aux_inputs, **kwargs):
         return (hidden_states,)
 
     def forward_post_core_attn(self, hidden_states, **kwargs):
@@ -267,10 +272,10 @@ def test_shortcut_owns_cp_layout_transitions(monkeypatch, residual_replay):
         observed["attn_packed"] = aux_inputs.packed_seq_params
         observed["cp_metadata"] = aux_inputs.packed_sequence_cp_metadata
         assert aux_inputs.quant_context_factory is None
-        assert aux_inputs.cp_layout_state is None
-        assert aux_inputs.residual_stream_recompute_plan == ()
+        assert aux_inputs.cp_layout.state is None
+        assert aux_inputs.recompute.residual_stream_plan == ()
         assert aux_inputs.attention_mask is attention_mask
-        assert aux_inputs.residual_stream_recompute_context is attn_context
+        assert aux_inputs.recompute.residual_stream_context is attn_context
         return (hidden_states,)
 
     def attn_post(hidden_states, **kwargs):
@@ -306,7 +311,7 @@ def test_shortcut_owns_cp_layout_transitions(monkeypatch, residual_replay):
     def quant_context_factory(*_args):
         yield
 
-    monkeypatch.setattr(attn_layer, "forward_pre_attn_and_core_attn", attn_forward)
+    monkeypatch.setattr(attn_layer, "forward_pre_attn_and_core_attn_layer_interface", attn_forward)
     monkeypatch.setattr(attn_layer, "forward_post_core_attn", attn_post)
     monkeypatch.setattr(block, "_moe_router_preprocess", route)
     monkeypatch.setattr(block, "_launch_dispatch", lambda hidden, probs, **_: (hidden, probs))
@@ -327,10 +332,13 @@ def test_shortcut_owns_cp_layout_transitions(monkeypatch, residual_replay):
             packed_seq_params="packed-input",
             packed_sequence_cp_metadata=cp_metadata,
             quant_context_factory=quant_context_factory,
-            cp_layout_state=RecordingCPLayoutState(),
-            residual_stream_recompute_plan=[None] * 4 + [attn_context, moe_context],
+            cp_layout=CPLayoutInputs(
+                state=RecordingCPLayoutState(), padding_mask_by_layout=masks_by_layout
+            ),
+            recompute=RecomputeInputs(
+                residual_stream_plan=[None] * 4 + [attn_context, moe_context]
+            ),
             padding_mask=input_padding_mask,
-            padding_mask_by_layout=masks_by_layout,
         ),
     )
 
@@ -385,7 +393,7 @@ def test_inference_runs_paired_layer_atomically(monkeypatch):
         yield
 
     monkeypatch.setattr(compute_layer, "layer_interface", compute_forward, raising=False)
-    monkeypatch.setattr(compute_layer, "forward_pre_attn_and_core_attn", two_stage)
+    monkeypatch.setattr(compute_layer, "forward_pre_attn_and_core_attn_layer_interface", two_stage)
     monkeypatch.setattr(
         moe_layer.mlp,
         "select_token_dispatcher",
@@ -536,7 +544,7 @@ def test_eager_overlap_matches_serial_output_and_gradients(monkeypatch):
             self.input_scale = torch.nn.Parameter(torch.tensor(2.0))
             self.output_scale = torch.nn.Parameter(torch.tensor(3.0))
 
-        def forward_pre_attn_and_core_attn(self, hidden_states, aux_inputs, **kwargs):
+        def forward_pre_attn_and_core_attn_layer_interface(self, hidden_states, aux_inputs, **kwargs):
             assert_quant_layer(0)
             return hidden_states * self.input_scale, hidden_states
 

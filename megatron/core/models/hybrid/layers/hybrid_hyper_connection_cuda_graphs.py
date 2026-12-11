@@ -10,7 +10,7 @@ from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.layer_interface import AuxInputs
+from megatron.core.transformer.layer_interface import AuxInputs, pack_layer_kwargs
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.transformer_layer_mixins import (
     _uses_mhc_attention_cuda_graph_split,
@@ -141,7 +141,7 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
             # The residual must cross the graph boundary as an output so that
             # its gradient participates in the captured backward graph.
             return (*outputs, h_res, h_post, residual)
-        hidden_states, context = self.forward(hidden_states, AuxInputs(**kwargs))
+        hidden_states, context = self.forward(hidden_states, AuxInputs(**pack_layer_kwargs(kwargs)))
         if context is not None:
             raise NotImplementedError("Hybrid mHC TE graphs do not support cross-attention.")
         return (hidden_states,)
@@ -151,13 +151,13 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
         kwargs = dict(
             attention_mask=aux_inputs.attention_mask,
             inference_context=aux_inputs.inference_context,
-            rotary_pos_emb=aux_inputs.rotary_pos_emb,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
             sequence_len_offset=aux_inputs.sequence_len_offset,
             packed_seq_params=aux_inputs.packed_seq_params,
             padding_mask=aux_inputs.padding_mask,
             packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
             input_ids=aux_inputs.input_ids,
-            mhc_recompute_manager=aux_inputs.mhc_recompute_manager,
+            mhc_recompute_manager=aux_inputs.recompute.mhc_manager,
         )
         if self._is_attention_graph_split():
             return self._prepare_attention_graph_split_replay(hidden_states, **kwargs)

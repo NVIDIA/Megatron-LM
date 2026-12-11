@@ -44,7 +44,14 @@ from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
     learned_output_contract,
 )
-from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerOutput
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    CPLayoutInputs,
+    LayerAuxOutputs,
+    LayerOutput,
+    RecomputeInputs,
+    RotaryInputs,
+)
 from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
 from megatron.core.transformer.residual_recompute import (
     build_recompute_block_end_plan,
@@ -607,11 +614,11 @@ class HybridStack(MegatronModule):
             hidden_states=hidden_states,
             attention_mask=aux_inputs.attention_mask,
             inference_context=aux_inputs.inference_context,
-            rotary_pos_emb=aux_inputs.rotary_pos_emb,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
             packed_seq_params=aux_inputs.packed_seq_params,
             padding_mask=aux_inputs.padding_mask,
-            packed_seq_params_by_layout=aux_inputs.packed_seq_params_by_layout,
-            cp_layout_plan=aux_inputs.cp_layout_plan,
+            packed_seq_params_by_layout=aux_inputs.cp_layout.packed_seq_params_by_layout,
+            cp_layout_plan=aux_inputs.cp_layout.plan,
         )
         assert isinstance(output, Tensor), "An MTP depth requires a single hidden state"
         return output, LayerAuxOutputs()
@@ -768,12 +775,14 @@ class HybridStack(MegatronModule):
         aux_inputs = AuxInputs(
             attention_mask=attention_mask,
             inference_context=inference_context,
-            rotary_pos_emb=rotary_pos_emb,
+            rotary=RotaryInputs(pos_emb=rotary_pos_emb),
             packed_seq_params=packed_seq_params,
             padding_mask=padding_mask,
-            padding_mask_by_layout=padding_mask_by_layout,
-            packed_seq_params_by_layout=packed_seq_params_by_layout,
-            cp_layout_plan=cp_layout_plan,
+            cp_layout=CPLayoutInputs(
+                padding_mask_by_layout=padding_mask_by_layout,
+                packed_seq_params_by_layout=packed_seq_params_by_layout,
+                plan=cp_layout_plan,
+            ),
             input_ids=input_ids,
             sequence_len_offset=sequence_len_offset,
             packed_sequence_cp_metadata=packed_sequence_cp_metadata,
@@ -791,12 +800,12 @@ class HybridStack(MegatronModule):
                     attention_mask=aux_inputs.attention_mask,
                     context=aux_inputs.context,
                     context_mask=aux_inputs.context_mask,
-                    rotary_pos_emb=aux_inputs.rotary_pos_emb,
+                    rotary_pos_emb=aux_inputs.rotary.pos_emb,
                     attention_bias=aux_inputs.attention_bias,
                     packed_seq_params=aux_inputs.packed_seq_params,
                     padding_mask=aux_inputs.padding_mask,
                     input_ids=aux_inputs.input_ids,
-                    padding_mask_by_layout=aux_inputs.padding_mask_by_layout,
+                    padding_mask_by_layout=aux_inputs.cp_layout.padding_mask_by_layout,
                     use_inner_quantization_context=(use_inner_fp8_context or use_fp4_context),
                     cp_layout_state=cp_layout_state,
                     packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
@@ -833,9 +842,8 @@ class HybridStack(MegatronModule):
                         # Composite layers enter a quantization context for each physical layer.
                         layer_inputs = replace(
                             aux_inputs,
-                            cp_layout_state=cp_layout_state,
+                            cp_layout=replace(aux_inputs.cp_layout, state=cp_layout_state),
                             quant_context_factory=get_inner_quant_context,
-                            residual_stream_recompute_plan=residual_stream_recompute_plan,
                         )
                     else:
                         if cp_layout_state is not None:
@@ -866,8 +874,13 @@ class HybridStack(MegatronModule):
                         packed_seq_params=layer_packed_seq_params,
                         padding_mask=layer_padding_mask,
                         packed_sequence_cp_metadata=layer_cp_metadata,
-                        residual_stream_recompute_context=residual_stream_recompute_context,
-                        mhc_recompute_manager=mhc_manager,
+                        recompute=RecomputeInputs(
+                            residual_stream_context=residual_stream_recompute_context,
+                            mhc_manager=mhc_manager,
+                            residual_stream_plan=(
+                                residual_stream_recompute_plan if is_shortcut else ()
+                            ),
+                        ),
                     )
                     if is_shortcut:
                         hidden_states = layer(hidden_states, aux_inputs=layer_inputs)

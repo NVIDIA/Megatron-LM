@@ -40,12 +40,7 @@ from megatron.core.ssm.ops.gdp import (
     fused_recurrent_gated_delta_rule_update,
 )
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
-from megatron.core.utils import (
-    deprecate_inference_params,
-    get_pg_size,
-    nvtx_range_pop,
-    nvtx_range_push,
-)
+from megatron.core.utils import get_pg_size, nvtx_range_pop, nvtx_range_push
 
 
 def get_parameter_local_cp_headwise(
@@ -211,13 +206,9 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        *,
         inference_context: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[int] = None,
-        *,
-        inference_params: Optional[BaseInferenceContext] = None,
-        **kwargs,
     ) -> torch.Tensor:
         """
         Run GDN through its normalized recurrence output, before output projection.
@@ -225,7 +216,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         Return:
             torch.Tensor: Normalized recurrence output.
         """
-        inference_context = deprecate_inference_params(inference_context, inference_params)
         # Training-only. Inference is dispatched by forward() before this stage, because
         # ssm_dynamic_inference already applies the output projection while this method must
         # return the tensor before it. Both conditions are checked: a stray context would be
@@ -353,13 +343,9 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        *,
         inference_context: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[int] = None,
-        *,
-        inference_params: Optional[BaseInferenceContext] = None,
-        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Dispatch inference, then fall through to the training two-stage path.
 
@@ -371,7 +357,6 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         Return:
             tuple[torch.Tensor, torch.Tensor | None]: GDN output and bias.
         """
-        inference_context = deprecate_inference_params(inference_context, inference_params)
 
         if inference_context is not None:
             if inference_context.is_dynamic_batching():
@@ -397,13 +382,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             assert not self.config.sequence_parallel
             raise NotImplementedError("GDN static-batching inference is not supported.")
 
-        return super().forward(
-            hidden_states,
-            attention_mask,
-            packed_seq_params=packed_seq_params,
-            sequence_len_offset=sequence_len_offset,
-            **kwargs,
-        )
+        return super().forward(hidden_states, packed_seq_params=packed_seq_params)
 
     def _split_projection(
         self, projected: torch.Tensor, batch: int, seq_len: int, cp_size: int

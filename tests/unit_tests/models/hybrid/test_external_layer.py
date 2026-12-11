@@ -26,7 +26,7 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.layer_interface import AuxInputs
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -197,6 +197,39 @@ def test_external_forward_receives_packing():
     packed = PackedSeqParams(qkv_format="thd")
     layer_utils.invoke_custom_layer(layer, hidden, packed_seq_params=packed)
     assert layer.last_forward_inputs[2] is packed
+
+
+@pytest.mark.parametrize("full_recompute", [False, True])
+def test_custom_layer_interface_eager_and_recompute(gpu_model_parallel, full_recompute):
+    class TokenScaleLayer(ExternalGainLayer):
+        def layer_interface(self, hidden_states, aux_inputs):
+            return self(hidden_states, aux_inputs.input_ids), LayerAuxOutputs()
+
+        def forward(self, hidden_states, token_ids):
+            return hidden_states * token_ids.T.unsqueeze(-1) * self.gain
+
+    class TokenScaleConfig(ExternalGainConfig):
+        layer_type = TokenScaleLayer
+
+    root = _root_config(num_layers=1)
+    if full_recompute:
+        root.recompute_granularity = "full"
+        root.recompute_method = "uniform"
+        root.recompute_num_layers = 1
+    stack = HybridStack(
+        config=root,
+        submodules=HybridStackSubmodules(),
+        layer_config_list=[TokenScaleConfig.from_config(root)],
+        pg_collection=gpu_model_parallel,
+        post_layer_norm=False,
+    ).cuda()
+    hidden = torch.randn(4, 2, root.hidden_size, device="cuda", requires_grad=True)
+    ids = torch.arange(8, device="cuda").reshape(2, 4)
+    scale = ids.T.unsqueeze(-1) * stack.layers[0].config.gain_init
+    output = stack(hidden, attention_mask=None, input_ids=ids)
+    torch.testing.assert_close(output, hidden * scale)
+    output.sum().backward()
+    torch.testing.assert_close(hidden.grad, scale.expand_as(hidden))
 
 
 @pytest.mark.parametrize("recompute", [False, True])

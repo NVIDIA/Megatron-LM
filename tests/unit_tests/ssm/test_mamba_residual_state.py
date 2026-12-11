@@ -12,6 +12,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.ssm.mamba_layer import MambaLayer
+from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.transformer.residual_connection import ResidualBranchInput
 from megatron.core.transformer.wide_residual import (
@@ -22,6 +23,11 @@ from megatron.core.transformer.wide_residual_config import WideResidualConfig
 
 
 class _Mixer(nn.Module):
+    layer_interface = MambaMixer.layer_interface
+    forward_pre_attn_and_core_attn_layer_interface = (
+        MambaMixer.forward_pre_attn_and_core_attn_layer_interface
+    )
+
     def __init__(self, dtype) -> None:
         super().__init__()
         self.projection = nn.Linear(8, 8, dtype=dtype)

@@ -302,7 +302,11 @@ class MLP(MegatronModule, LayerInterface):
         return output, LayerAuxOutputs(bias=bias)
 
     def forward(
-        self, hidden_states: torch.Tensor, per_token_scale: torch.Tensor | None = None, **kwargs
+        self,
+        hidden_states: torch.Tensor,
+        per_token_scale: torch.Tensor | None = None,
+        *,
+        padding_mask: torch.Tensor | None = None,
     ):
         """Perform the forward pass through the MLP block."""
         # [s, b, 4 * h/p]

@@ -47,7 +47,7 @@ from megatron.core.tensor_parallel.inference_layers import (
 )
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.hyper_connection import learned_output_contract
-from megatron.core.transformer.layer_interface import AuxInputs
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs, pack_layer_kwargs
 from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
@@ -2149,9 +2149,7 @@ class MultiTokenPredictionLayer(MegatronModule):
         aux_inputs = AuxInputs(
             attention_mask=attention_mask,
             inference_context=inference_context,
-            rotary_pos_emb=rotary_pos_emb,
-            rotary_pos_cos=rotary_pos_cos,
-            rotary_pos_sin=rotary_pos_sin,
+            rotary=RotaryInputs(pos_emb=rotary_pos_emb, cos=rotary_pos_cos, sin=rotary_pos_sin),
             packed_seq_params=packed_seq_params,
             sequence_len_offset=sequence_len_offset,
         )
@@ -2710,8 +2708,9 @@ class MultiTokenPredictionBlock(MegatronModule):
                 padding_mask=padding_mask,
                 inference_context=inference_context,
                 packed_seq_params=packed_seq_params,
-                **model_inputs,
+                **pack_layer_kwargs(model_inputs),
             )
+        extra_block_kwargs = pack_layer_kwargs(extra_block_kwargs or {}, aux_inputs)
         packed_seq_params = aux_inputs.packed_seq_params
         padding_mask = aux_inputs.padding_mask
         context = aux_inputs.context
@@ -2812,7 +2811,7 @@ class MultiTokenPredictionBlock(MegatronModule):
             # In particular, attention retains its legacy position_ids=None behavior.
             hidden_states = layer(
                 hidden_states_input,
-                replace(aux_inputs, padding_mask=padding_mask, **(extra_block_kwargs or {})),
+                replace(aux_inputs, padding_mask=padding_mask, **extra_block_kwargs),
                 decoder_input=layer_decoder_input,
             )
 

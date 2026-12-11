@@ -1,6 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Packed calls preserve real core outputs and gradients."""
 
+from inspect import signature
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -8,8 +11,12 @@ from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_allocation import validate_segment_layers
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.gated_delta_net import GatedDeltaNet, GatedDeltaNet2
+from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
+from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.layer_interface import AuxInputs
+from megatron.core.transformer.attention import CrossAttention, SelfAttention
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.determinism.utils import (
     assert_bit_exact,
@@ -17,6 +24,39 @@ from tests.unit_tests.determinism.utils import (
     restore_rng_state,
 )
 from tests.unit_tests.test_utilities import Utils
+
+
+@pytest.mark.parametrize(
+    "core_type",
+    [
+        SelfAttention,
+        CrossAttention,
+        GatedDeltaNet,
+        GatedDeltaNet2,
+        MambaMixer,
+        GatedDeltaProductMixer,
+    ],
+)
+def test_split_core_uses_forward_inputs(core_type):
+    assert tuple(signature(core_type.forward).parameters.values()) == tuple(
+        signature(core_type.forward_pre_attn_and_core_attn).parameters.values()
+    )
+
+    core = core_type.__new__(core_type)
+    torch.nn.Module.__init__(core)
+    hidden = torch.ones(1)
+    inputs = AuxInputs(
+        attention_mask=hidden,
+        context=hidden + 1,
+        context_mask=hidden + 2,
+        rotary=RotaryInputs(cos_sin=hidden + 3),
+        input_ids=hidden + 4,
+    )
+    core.forward = Mock(return_value=(hidden, None))
+    core.forward_pre_attn_and_core_attn = Mock(return_value=hidden)
+    core.layer_interface(hidden, inputs)
+    assert core.forward_pre_attn_and_core_attn_layer_interface(hidden, inputs) is hidden
+    assert core.forward_pre_attn_and_core_attn.call_args == core.forward.call_args
 
 
 class TestAuxInputsEquivalence:

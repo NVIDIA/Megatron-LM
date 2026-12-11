@@ -15,7 +15,12 @@ from megatron.core.pipeline_parallel.schedules import custom_backward, deallocat
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerInterface
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    RecomputeInputs,
+)
 from megatron.core.transformer.module import (
     MegatronModule,
     convert_module_to_dtype_except_fp32_marked,
@@ -367,7 +372,7 @@ class TestHybridStackMHC:
 
         def record_input_ids(layer, hidden_states, aux_inputs):
             seen_input_ids.append(aux_inputs.input_ids)
-            assert aux_inputs.mhc_recompute_manager is None
+            assert aux_inputs.recompute.mhc_manager is None
             return original(layer, hidden_states, aux_inputs)
 
         monkeypatch.setattr(_DummyHybridLayer, "layer_interface", record_input_ids)
@@ -702,10 +707,10 @@ class TestHybridStackMHC:
         monkeypatch.setattr(layer.hyper_connection, "forward", fake_hyper_connection_forward)
         monkeypatch.setattr(layer.hyper_connection, "fused_h_res_h_post_bda", fake_bda)
 
-        output, _ = layer(hidden_states, AuxInputs(mhc_recompute_manager=manager))
+        output, _ = layer(hidden_states, AuxInputs(recompute=RecomputeInputs(mhc_manager=manager)))
         assert output is hidden_states
         assert seen_managers == [None]
 
         manager.is_last_layer_in_recompute_block = False
-        layer(hidden_states, AuxInputs(mhc_recompute_manager=manager))
+        layer(hidden_states, AuxInputs(recompute=RecomputeInputs(mhc_manager=manager)))
         assert seen_managers[-1] is manager

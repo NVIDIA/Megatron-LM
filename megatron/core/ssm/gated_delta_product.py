@@ -548,11 +548,15 @@ class GatedDeltaProductMixer(
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states,
+        inference_context=None,
         *,
+        inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params=None,
         packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
     ):
         """Run the training pre-attention and core-attention stage."""
+        inference_context = deprecate_inference_params(inference_context, inference_params)
+        assert inference_context is None, "Two-stage mixer execution does not support inference."
         return self._gdp_chunk_forward(
             hidden_states,
             packed_seq_params=packed_seq_params,
@@ -617,6 +621,17 @@ class GatedDeltaProductMixer(
     def gdp_backend(self) -> str:
         """Resolve the training backend when first used, independently of inference."""
         return _select_gdp_backend(self.config)
+
+    def forward_pre_attn_and_core_attn_layer_interface(
+        self, hidden_states: torch.Tensor, aux_inputs: AuxInputs
+    ) -> torch.Tensor:
+        """Run the core stage with its named inputs and return its intermediate tensor."""
+        return self.forward_pre_attn_and_core_attn(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+        )
 
     def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Map shared inputs to this core's forward call."""

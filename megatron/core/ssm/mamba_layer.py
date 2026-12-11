@@ -244,35 +244,47 @@ class MambaLayer(
 
         return ssm_output, state
 
+    def forward_pre_attn_and_core_attn_layer_interface(
+        self, hidden_states: Tensor, aux_inputs: AuxInputs
+    ):
+        """Run the split mixer stage through its native entry point."""
+        return self.forward_pre_attn_and_core_attn(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
+        )
+
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states: Tensor,
+        attention_mask: Optional[Tensor] = None,  # Not used in MambaLayer
         inference_context: Optional[BaseInferenceContext] = None,
+        rotary_pos_emb: Optional[Tensor] = None,  # Not used in MambaLayer
+        sequence_len_offset: Optional[int] = None,  # Not used in MambaLayer
+        padding_mask: Optional[Tensor] = None,  # Not used in MambaLayer
         *,
         inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
         residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None,
-        aux_inputs: AuxInputs | None = None,
     ) -> tuple[Tensor, Tensor] | tuple[Tensor, Tensor, tuple[Tensor, ...]]:
         """Run normalization, input projection, and the selective SSM/SSD.
 
         Args:
             hidden_states (Tensor): Input tensor of shape [s, b, h] where s is sequence length,
                 b is batch size, and h is hidden size.
+            attention_mask (Tensor): Mask tensor for self-attention. Not used by this layer.
             inference_context (BaseInferenceContext, optional): Must be ``None`` because two-stage
                 mixer execution is training-only.
+            rotary_pos_emb (Tensor, optional): Rotary positional embeddings.
 
         Returns:
             Core SSM result and residual, followed by connection state for a connected layer.
             Pass the entire tuple to the layer's ``forward_post_core_attn`` method.
         """
 
-        if aux_inputs is not None:
-            inference_context = aux_inputs.inference_context
-            packed_seq_params = aux_inputs.packed_seq_params
-            packed_sequence_cp_metadata = aux_inputs.packed_sequence_cp_metadata
-            residual_stream_recompute_context = aux_inputs.residual_stream_recompute_context
         inference_context = deprecate_inference_params(inference_context, inference_params)
         assert inference_context is None, "Two-stage mixer execution does not support inference."
 
@@ -280,13 +292,11 @@ class MambaLayer(
             hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
         )
 
-        ssm_output = self.mixer.forward_pre_attn_and_core_attn(
+        ssm_output = self.mixer.forward_pre_attn_and_core_attn_layer_interface(
             prepared.branch_input,
-            packed_seq_params=packed_seq_params,
-            packed_sequence_cp_metadata=(
-                packed_sequence_cp_metadata
-                if getattr(self.mixer, "chunkwise_context_parallel", False)
-                else None
+            AuxInputs(
+                packed_seq_params=packed_seq_params,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
             ),
         )
         return self._pack_two_stage_output(ssm_output, prepared.state)
@@ -310,18 +320,14 @@ class MambaLayer(
         return None
 
     def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
-        """Run the complete residual layer through its normal module call."""
-        if self.config.cuda_graph_impl in ("local", "transformer_engine"):
-            # Graph capture and replay use named inputs.
-            output = self(
-                hidden_states,
-                inference_context=aux_inputs.inference_context,
-                packed_seq_params=aux_inputs.packed_seq_params,
-                packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
-                residual_stream_recompute_context=aux_inputs.residual_stream_recompute_context,
-            )
-        else:
-            output = self(hidden_states, aux_inputs=aux_inputs)
+        """Run the complete residual layer through its native entry point."""
+        output = self(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
+        )
         return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
     def forward(
@@ -338,7 +344,6 @@ class MambaLayer(
         inference_params: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None,
-        aux_inputs: AuxInputs | None = None,
     ):
         """
         Perform a forward pass through the Mamba layer.
@@ -349,22 +354,20 @@ class MambaLayer(
         Args:
             hidden_states (Tensor): Input tensor of shape [s, b, h] where s is sequence length,
                 b is batch size, and h is hidden size.
+            attention_mask (Tensor): Mask tensor for self-attention. Not used by this layer.
             inference_context (BaseInferenceContext, optional): Parameters for inference-time
                 optimizations.
+            rotary_pos_emb (Tensor, optional): Rotary positional embeddings.
             packed_sequence_cp_metadata (PackedSequenceCPMetadata, optional): Rank-local
                 packed-sequence metadata for chunkwise CP.
             residual_stream_recompute_context (ResidualStreamRecomputeContext, optional):
                 Call-local ordered replay state for a configured residual connection.
-            aux_inputs (AuxInputs, optional): Shared inputs to pass to the mixer's layer interface.
 
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
         """
 
         inference_context = deprecate_inference_params(inference_context, inference_params)
-
-        if aux_inputs is not None:
-            residual_stream_recompute_context = aux_inputs.residual_stream_recompute_context
 
         # Whole-layer + mixer lens spans, mirroring transformer_layer.py so the hybrid
         # model's Mamba layers aren't a blind spot in the per-layer breakdown (they were
@@ -381,21 +384,17 @@ class MambaLayer(
             # transformer layer's self_attention/mlp (this is where the SSD kernel autotune
             # lands on the first pass).
             with _otel_managed_span('layer', 'megatron.layer.mamba'):
-                if aux_inputs is not None:
-                    output, aux_outputs = self.mixer.layer_interface(
-                        prepared.branch_input, aux_inputs
-                    )
-                    mixer_out_with_bias = output, aux_outputs.bias
-                else:
-                    mixer_kwargs = {}
-                    if getattr(self.mixer, "chunkwise_context_parallel", False):
-                        mixer_kwargs["packed_sequence_cp_metadata"] = packed_sequence_cp_metadata
-                    mixer_out_with_bias = self.mixer(
-                        prepared.branch_input,
+                output, aux_outputs = self.mixer.layer_interface(
+                    prepared.branch_input,
+                    AuxInputs(
                         inference_context=inference_context,
                         packed_seq_params=packed_seq_params,
-                        **mixer_kwargs,
-                    )
+                        packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+                    ),
+                )
+                mixer_out_with_bias = (
+                    output if isinstance(self.mixer, IdentityOp) else (output, aux_outputs.bias)
+                )
 
             hidden_states = self._apply_mixer_update(
                 mixer_out_with_bias, prepared.state, recompute_context=recompute_context

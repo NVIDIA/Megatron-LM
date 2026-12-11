@@ -44,7 +44,7 @@ class TestGatedDeltaNet(GatedDeltaNetTestBase):
             return gdn.cuda().bfloat16()
 
         def run(gdn, hidden_states):
-            output, _ = gdn(hidden_states, None)
+            output, _ = gdn(hidden_states)
             output.float().sum().backward()
             grads = {
                 name: param.grad.detach()

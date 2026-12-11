@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -21,7 +21,7 @@ from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConn
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, RecomputeInputs
 from megatron.core.transformer.moe import router as router_module
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.moe.router import TopKRouter
@@ -83,13 +83,21 @@ class RecordingHashMlpTransformerLayer(TransformerLayer):
         self.mhc_checkpoint_pre_mlp_layernorm = False
         self.calls = []
 
-    def _forward_mlp_output_with_bias(self, hidden_states, aux_inputs, mhc_recompute_manager=None):
+    def _forward_mlp_output_with_bias(
+        self,
+        hidden_states,
+        inference_context=None,
+        padding_mask=None,
+        packed_seq_params=None,
+        input_ids=None,
+        mhc_recompute_manager=None,
+    ):
         self.calls.append(
             {
-                'inference_context': aux_inputs.inference_context,
-                'padding_mask': aux_inputs.padding_mask,
-                'packed_seq_params': aux_inputs.packed_seq_params,
-                'input_ids': aux_inputs.input_ids,
+                'inference_context': inference_context,
+                'padding_mask': padding_mask,
+                'packed_seq_params': packed_seq_params,
+                'input_ids': input_ids,
                 'mhc_recompute_manager': mhc_recompute_manager,
             }
         )
@@ -134,9 +142,9 @@ class RecordingMoE(torch.nn.Module):
         super().__init__()
         self.calls = []
 
-    def forward(self, hidden_states, padding_mask=None, input_ids=None, packed_seq_params=None):
-        self.calls.append((padding_mask, input_ids))
-        return hidden_states, None
+    def layer_interface(self, hidden_states, aux_inputs):
+        self.calls.append((aux_inputs.padding_mask, aux_inputs.input_ids))
+        return hidden_states, LayerAuxOutputs()
 
 
 class SizeOneGroup:
@@ -215,8 +223,8 @@ def test_hybrid_stack_passes_shared_ids_and_non_transformer_ignores_them():
 
     run_stack(stack, input_ids)
 
-    assert transformer_layer.calls[0]['aux_inputs'].input_ids is input_ids
-    assert learned_transformer_layer.calls[0]['aux_inputs'].input_ids is input_ids
+    assert transformer_layer.calls[0]['input_ids'] is input_ids
+    assert learned_transformer_layer.calls[0]['input_ids'] is input_ids
     assert non_transformer_layer.num_calls == 1
 
 
@@ -226,7 +234,7 @@ def test_hybrid_stack_preserves_absent_ids_as_none():
 
     run_stack(stack, input_ids=None)
 
-    assert transformer_layer.calls[0]['aux_inputs'].input_ids is None
+    assert transformer_layer.calls[0]['input_ids'] is None
 
 
 @pytest.mark.parametrize("recompute_method", [None, "uniform", "block"])
@@ -318,7 +326,8 @@ def test_hybrid_mhc_wrapper_passes_ids_and_recompute_manager_to_mlp_branch():
     input_ids = torch.arange(8).reshape(2, 4)
 
     output, _ = wrapped_layer.layer_interface(
-        hidden_states, AuxInputs(input_ids=input_ids, mhc_recompute_manager=manager)
+        hidden_states,
+        AuxInputs(input_ids=input_ids, recompute=RecomputeInputs(mhc_manager=manager)),
     )
 
     assert output.shape == hidden_states.shape
@@ -336,7 +345,9 @@ def test_hybrid_mhc_wrapper_discards_managed_pre_mlp_norm_checkpoint():
 
     wrapped_layer.layer_interface(
         hidden_states,
-        AuxInputs(mhc_recompute_manager=manager, input_ids=torch.arange(8).reshape(2, 4)),
+        AuxInputs(
+            recompute=RecomputeInputs(mhc_manager=manager), input_ids=torch.arange(8).reshape(2, 4)
+        ),
     )
 
     inner_layer.pre_mlp_norm_checkpoint.discard_output_and_register_recompute.assert_called_once()
@@ -594,34 +605,36 @@ def test_hybrid_model_shards_each_layout_padding_mask(
         assert cp_batch.get_batch(layout)["padding_mask"] is mask
 
 
-def test_chunked_hash_moe_keeps_ids_and_padding_aligned():
+@pytest.mark.parametrize("packed", [False, True])
+def test_chunked_hash_moe_keeps_ids_and_padding_aligned(packed):
     moe = RecordingMoE()
-    layer = SimpleNamespace(
-        config=SimpleNamespace(
-            mlp_chunks_for_prefill=1,
-            mlp_chunks_for_training=2,
-            transformer_impl="local",
-            inference_fuse_tp_communication=False,
-        ),
-        training=True,
-        mlp=moe,
-        is_moe_layer=True,
-        recompute_mlp=False,
+    layer = TransformerLayer.__new__(TransformerLayer)
+    torch.nn.Module.__init__(layer)
+    layer.config = SimpleNamespace(
+        mlp_chunks_for_prefill=1,
+        mlp_chunks_for_training=2,
+        transformer_impl="local",
+        inference_fuse_tp_communication=False,
     )
-    layer._run_mlp_in_chunks = MethodType(TransformerLayer._run_mlp_in_chunks, layer)
+    layer.mlp = moe
+    layer.is_moe_layer = True
+    layer.recompute_mlp = False
     hidden_states = torch.randn(4, 2, 8)
     input_ids = torch.arange(8).reshape(2, 4)
     padding_mask = torch.tensor(
         [[False, False, True, True], [False, True, False, True]], dtype=torch.bool
     )
 
-    output, bias = TransformerLayer._run_mlp(
-        layer,
+    if packed:
+        hidden_states = hidden_states.transpose(0, 1).reshape(8, 1, 8)
+    layer._pre_mlp_layernorm_and_residual = mock.Mock(
+        return_value=(hidden_states, hidden_states, ())
+    )
+    (output, bias), _ = layer._forward_mlp_output_with_bias(
         hidden_states,
-        hidden_states,
-        padding_mask,
-        inference_context=None,
-        input_ids=input_ids,
+        padding_mask=padding_mask.reshape(1, 8) if packed else padding_mask,
+        input_ids=input_ids.reshape(1, 8) if packed else input_ids,
+        packed_seq_params=PackedSeqParams(tokens_per_sample=4) if packed else None,
     )
 
     assert bias is None

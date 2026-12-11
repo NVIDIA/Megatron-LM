@@ -10,7 +10,7 @@ import torch
 
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.transformer.layer_interface import AuxInputs
+from megatron.core.transformer.layer_interface import AuxInputs, CPLayoutInputs
 
 pytestmark = pytest.mark.launch_on_gb200
 
@@ -86,7 +86,7 @@ def test_shortcut_uses_moe_layout_mask_for_routed_and_shared_paths(with_layout):
     block = SimpleNamespace(
         compute_layer=SimpleNamespace(
             config=object(),
-            forward_pre_attn_and_core_attn=attention,
+            forward_pre_attn_and_core_attn_layer_interface=attention,
             forward_post_core_attn=lambda value: value,
         ),
         moe_layer=SimpleNamespace(
@@ -122,8 +122,9 @@ def test_shortcut_uses_moe_layout_mask_for_routed_and_shared_paths(with_layout):
             packed_seq_params=input_packed,
             padding_mask=input_mask,
             quant_context_factory=lambda *args: nullcontext(),
-            cp_layout_state=layout if with_layout else None,
-            padding_mask_by_layout=masks_by_layout,
+            cp_layout=CPLayoutInputs(
+                state=layout if with_layout else None, padding_mask_by_layout=masks_by_layout
+            ),
         ),
     )
     torch.testing.assert_close(output, hidden)

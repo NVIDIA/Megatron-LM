@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from torch import Tensor
@@ -25,15 +25,46 @@ if TYPE_CHECKING:
 
 @experimental_api
 @dataclass(frozen=True, kw_only=True, eq=False)
+class RotaryInputs:
+    """Rotary position embeddings and their inference cache representations."""
+
+    pos_emb: Tensor | tuple[Tensor | None, Tensor | None] | None = None
+    cos: Tensor | None = None
+    sin: Tensor | None = None
+    cos_sin: Tensor | None = None
+
+
+@experimental_api
+@dataclass(frozen=True, kw_only=True, eq=False)
+class CPLayoutInputs:
+    """Per-layout inputs and transitions for context-parallel execution."""
+
+    plan: THDCPLayoutPlan | None = None
+    state: ContextParallelLayoutState | None = None
+    padding_mask_by_layout: dict[CPLayout, Tensor | None] | None = None
+    packed_seq_params_by_layout: dict[CPLayout, PackedSeqParams | None] | None = None
+
+
+@experimental_api
+@dataclass(frozen=True, kw_only=True, eq=False)
+class RecomputeInputs:
+    """Residual-stream replay plan and the current layer's recompute state."""
+
+    residual_stream_context: ResidualStreamRecomputeContext | None = None
+    mhc_manager: CheckpointWithoutOutputManager | None = None
+    residual_stream_plan: Sequence[ResidualStreamRecomputeContext | None] = ()
+
+
+@experimental_api
+@dataclass(frozen=True, kw_only=True, eq=False)
 class AuxInputs:
     """Invocation data shared between a model, its blocks and their compute layers."""
 
     attention_mask: Tensor | None = None
     inference_context: BaseInferenceContext | None = None
-    rotary_pos_emb: Tensor | tuple[Tensor | None, Tensor | None] | None = None
-    rotary_pos_cos: Tensor | None = None
-    rotary_pos_sin: Tensor | None = None
-    rotary_pos_cos_sin: Tensor | None = None
+    rotary: RotaryInputs = RotaryInputs()
+    cp_layout: CPLayoutInputs = CPLayoutInputs()
+    recompute: RecomputeInputs = RecomputeInputs()
     attention_bias: Tensor | None = None
     sequence_len_offset: Tensor | int | None = None
     context: Tensor | None = None
@@ -42,16 +73,48 @@ class AuxInputs:
     replay_topk_idx: Tensor | None = None
     padding_mask: Tensor | None = None
     packed_seq_params: PackedSeqParams | None = None
-    padding_mask_by_layout: dict[CPLayout, Tensor | None] | None = None
-    packed_seq_params_by_layout: dict[CPLayout, PackedSeqParams | None] | None = None
-    cp_layout_plan: THDCPLayoutPlan | None = None
     packed_sequence_cp_metadata: PackedSequenceCPMetadata | None = None
-    residual_stream_recompute_context: ResidualStreamRecomputeContext | None = None
-    mhc_recompute_manager: CheckpointWithoutOutputManager | None = None
-    # Shortcut pairs schedule two physical layers inside one stack iteration.
-    cp_layout_state: ContextParallelLayoutState | None = None
     quant_context_factory: Callable[[TransformerConfig, int], AbstractContextManager] | None = None
-    residual_stream_recompute_plan: Sequence[ResidualStreamRecomputeContext | None] = ()
+
+
+def pack_layer_kwargs(kwargs: dict, default: AuxInputs = AuxInputs()) -> dict:
+    """Translate flat forward and checkpoint keywords at the layer boundary."""
+    if not kwargs:
+        return kwargs
+    rest = kwargs.copy()
+    missing = object()
+
+    def pack(name, group, **updates):
+        supplied = {key: value for key, value in updates.items() if value is not missing}
+        if supplied:
+            if name in kwargs:
+                raise TypeError(f"Pass either {name} or flat {name} arguments.")
+            rest[name] = replace(group, **supplied)
+
+    pack(
+        "rotary",
+        default.rotary,
+        pos_emb=rest.pop("rotary_pos_emb", missing),
+        cos=rest.pop("rotary_pos_cos", missing),
+        sin=rest.pop("rotary_pos_sin", missing),
+        cos_sin=rest.pop("rotary_pos_cos_sin", missing),
+    )
+    pack(
+        "cp_layout",
+        default.cp_layout,
+        plan=rest.pop("cp_layout_plan", missing),
+        state=rest.pop("cp_layout_state", missing),
+        padding_mask_by_layout=rest.pop("padding_mask_by_layout", missing),
+        packed_seq_params_by_layout=rest.pop("packed_seq_params_by_layout", missing),
+    )
+    pack(
+        "recompute",
+        default.recompute,
+        residual_stream_plan=rest.pop("residual_stream_recompute_plan", missing),
+        residual_stream_context=rest.pop("residual_stream_recompute_context", missing),
+        mhc_manager=rest.pop("mhc_recompute_manager", missing),
+    )
+    return rest
 
 
 @experimental_api
@@ -62,6 +125,9 @@ class LayerAuxOutputs:
     bias: Tensor | None = None
 
 
+register_dataclass(RotaryInputs)
+register_dataclass(CPLayoutInputs)
+register_dataclass(RecomputeInputs)
 register_dataclass(AuxInputs)
 register_dataclass(LayerAuxOutputs)
 

@@ -18,6 +18,7 @@ from megatron.core.transformer.layer_interface import (
     LayerAuxOutputs,
     LayerInterface,
     LayerOutput,
+    pack_layer_kwargs,
 )
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
@@ -103,12 +104,20 @@ class HyperConnectionHybridLayer(
         if has_cross_attention or has_attention == has_mlp:
             return None
 
-        mhc_recompute_manager = aux_inputs.mhc_recompute_manager
+        mhc_recompute_manager = aux_inputs.recompute.mhc_manager
         if has_attention:
             output_with_bias, attn_norm_manager, residual = (
                 layer._forward_self_attention_output_with_bias(
                     hidden_states,
-                    aux_inputs=aux_inputs,
+                    attention_mask=aux_inputs.attention_mask,
+                    rotary_pos_emb=aux_inputs.rotary.pos_emb,
+                    rotary_pos_cos=aux_inputs.rotary.cos,
+                    rotary_pos_sin=aux_inputs.rotary.sin,
+                    rotary_pos_cos_sin=aux_inputs.rotary.cos_sin,
+                    attention_bias=aux_inputs.attention_bias,
+                    inference_context=aux_inputs.inference_context,
+                    packed_seq_params=aux_inputs.packed_seq_params,
+                    sequence_len_offset=aux_inputs.sequence_len_offset,
                     mhc_recompute_manager=mhc_recompute_manager,
                 )
             )
@@ -118,7 +127,12 @@ class HyperConnectionHybridLayer(
             return output_with_bias, layer.hidden_dropout, layer.config.bias_dropout_fusion
 
         output_with_bias, residual = layer._forward_mlp_output_with_bias(
-            hidden_states, aux_inputs=aux_inputs, mhc_recompute_manager=mhc_recompute_manager
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            padding_mask=aux_inputs.padding_mask,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            input_ids=aux_inputs.input_ids,
+            mhc_recompute_manager=mhc_recompute_manager,
         )
         if layer.recompute_pre_mlp_layernorm or (
             mhc_recompute_manager is not None and layer.mhc_checkpoint_pre_mlp_layernorm
@@ -133,7 +147,7 @@ class HyperConnectionHybridLayer(
 
     def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
         """Run the wrapped layer under its mHC residual connection."""
-        if aux_inputs.residual_stream_recompute_context is not None:
+        if aux_inputs.recompute.residual_stream_context is not None:
             raise TypeError("Hybrid mHC uses mhc_recompute_manager for recomputation.")
         output, _ = self(hidden_states, aux_inputs)
         return output, LayerAuxOutputs()
@@ -149,10 +163,10 @@ class HyperConnectionHybridLayer(
                 and self.config.linear_cp_mode == "chunkwise"
             ):
                 checkpoint_inputs.pop("packed_sequence_cp_metadata", None)
-            aux_inputs = AuxInputs(**checkpoint_inputs)
+            aux_inputs = AuxInputs(**pack_layer_kwargs(checkpoint_inputs))
         elif checkpoint_inputs:
             raise TypeError("Pass either aux_inputs or named checkpoint inputs.")
-        mhc_recompute_manager = aux_inputs.mhc_recompute_manager
+        mhc_recompute_manager = aux_inputs.recompute.mhc_manager
         aggregated, h_res, h_post, residual = self.hyper_connection(
             hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True
         )
@@ -163,7 +177,9 @@ class HyperConnectionHybridLayer(
         if fast_path_result is None:
             if mhc_recompute_manager is not None:
                 # A complete inner layer owns its residual and checkpoint boundaries.
-                aux_inputs = replace(aux_inputs, mhc_recompute_manager=None)
+                aux_inputs = replace(
+                    aux_inputs, recompute=replace(aux_inputs.recompute, mhc_manager=None)
+                )
             layer_output, aux_outputs = layer_utils.call_hybrid_layer(
                 self.inner_layer, aggregated, aux_inputs
             )
