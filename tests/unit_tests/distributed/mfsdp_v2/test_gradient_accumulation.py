@@ -7,23 +7,26 @@ main-gradient dtype when it is unset, independently of the compute-gradient dtyp
 training must still track an unsharded baseline in either reduction dtype.
 """
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 import torch.distributed as dist
 import transformer_engine.pytorch as te
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Partial, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from transformer_engine.common.recipe import MXFP8BlockScaling
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
+    GradientFinalizationMode,
     Placements,
     RuntimePolicy,
+    SchedulePolicy,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
-    microbatch,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     FsdpParameterGroup,
@@ -32,6 +35,8 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.quantized_dbu
     QuantizedDBuffer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
+from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import complete_fsdp_unit_backward
+from tests.unit_tests.distributed.mfsdp_v2.training_utils import train_model
 
 
 class TinyModel(nn.Module):
@@ -81,14 +86,14 @@ def test_partial_grad_buffer_follows_grad_comm_dtype(
 
     # Observe the dtype of the partial-grad buffer FSDP allocates during backward.
     allocated_dtypes: list[torch.dtype] = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    original = FsdpParameterGroup.allocate_partial_gradients
 
     def spy(self: FsdpParameterGroup):
-        buffer = original(self)
-        allocated_dtypes.append(buffer.dtype)
-        return buffer
+        original(self)
+        assert self.partial_grad is not None
+        allocated_dtypes.append(self.partial_grad.dtype)
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", spy)
 
     x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
     model(x).float().sum().backward()
@@ -97,6 +102,48 @@ def test_partial_grad_buffer_follows_grad_comm_dtype(
     assert allocated_dtypes == expected_dtypes, allocated_dtypes
     for name, parameter in model.named_parameters():
         assert parameter.grad.dtype == (main_grads_dtype or torch.bfloat16), name
+
+
+@pytest.mark.parametrize("dp_inner_size", [1, 2])
+def test_fused_wgrad_destination_dtype(distributed_setup, dp_inner_size):
+    """TE accumulates in FP32 locally or writes BF16 for an inner reduce-scatter."""
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    if world_size % dp_inner_size:
+        pytest.skip(f"Cannot form DP-inner groups of {dp_inner_size} from {world_size} ranks.")
+    mesh = init_device_mesh(device.type, (world_size // dp_inner_size, dp_inner_size))
+    placements = Placements(
+        dp_axes=[0, 1],
+        parameter=[Replicate(), Shard(0)],
+        gradient=[Partial("avg"), Shard(0)],
+        optimizer=[Replicate(), Shard(0)],
+    )
+    model = te.Linear(
+        16, 16, bias=False, params_dtype=torch.bfloat16, device=device, fuse_wgrad_accumulation=True
+    )
+    policy = MixedPrecisionPolicy(
+        main_params_dtype=torch.float32,
+        main_grads_dtype=torch.float32,
+        grad_comm_dtype=torch.bfloat16,
+    )
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
+
+    def check_te_wgrad_destination(module, _grad_output):
+        # With one inner rank, TE accumulates directly into FP32 main_grad.
+        # With two, it writes into the BF16 reduce-scatter input.
+        expected = torch.float32 if dp_inner_size == 1 else torch.bfloat16
+        assert module.weight.main_grad.dtype == expected
+        if dp_inner_size == 1:
+            (group,) = module.parameter_groups
+            assert (
+                module.weight.main_grad.data_ptr() == group.main_grad.get_tensor_view(0).data_ptr()
+            )
+
+    model.register_full_backward_pre_hook(check_te_wgrad_destination)
+    x = torch.randn(4, 16, device=device, dtype=torch.bfloat16)
+    model(x).float().sum().backward()
+    assert model.weight.grad.dtype == torch.float32
 
 
 @pytest.mark.launch_on_gb200
@@ -143,14 +190,14 @@ def test_mxfp8_partial_grad_buffer_follows_grad_comm_dtype(
         assert group.main_grad.dtype == (main_grads_dtype or torch.bfloat16)
 
     allocated_dtypes: list[torch.dtype] = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    original = FsdpParameterGroup.allocate_partial_gradients
 
     def spy(self: FsdpParameterGroup):
-        buffer = original(self)
-        allocated_dtypes.append(buffer.dtype)
-        return buffer
+        original(self)
+        assert self.partial_grad is not None
+        allocated_dtypes.append(self.partial_grad.dtype)
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", spy)
 
     # FP8 GEMMs need the token count divisible by 8 and the feature dim by 16.
     x = torch.randn(32, 64, device=device, dtype=torch.bfloat16)
@@ -241,8 +288,15 @@ def test_grad_comm_dtype_losses_match_baseline(distributed_setup, grad_comm_dtyp
 
 @pytest.mark.parametrize("sharding", ["replicated", "hsdp", "hfsdp"])
 @pytest.mark.parametrize("set_to_none", [False, True])
-def test_local_accumulation_matches_reference(distributed_setup, sharding, set_to_none):
-    """Singleton-inner DP matches dense training, with replicated DP as a reduction control."""
+@pytest.mark.parametrize("grad_scale", [1.0, 0.5, 1 / 3])
+@pytest.mark.parametrize(
+    "gradient_finalization_mode",
+    [GradientFinalizationMode.REDUCE_OUTER_AND_WAIT, GradientFinalizationMode.REDUCE_OUTER],
+)
+def test_local_accumulation_matches_reference(
+    distributed_setup, sharding, set_to_none, grad_scale, gradient_finalization_mode
+):
+    """Scaled singleton-inner accumulation matches dense training, with replicated DP as a control."""
     setup = distributed_setup
     if setup.world_size < 2:
         pytest.skip("Requires different contributions from at least two ranks.")
@@ -265,6 +319,7 @@ def test_local_accumulation_matches_reference(distributed_setup, sharding, set_t
     model = nn.Linear(8, 8 * setup.world_size, bias=False, device=setup.device)
     reference = nn.Linear(8, 8 * setup.world_size, bias=False, device=setup.device)
     reference.load_state_dict(model.state_dict())
+    reference.weight.register_hook(lambda grad: grad * grad_scale)
     context = FsdpContext(
         device=setup.device, runtime_policy=RuntimePolicy(overlap_outer_communication=True)
     )
@@ -276,6 +331,7 @@ def test_local_accumulation_matches_reference(distributed_setup, sharding, set_t
             mixed_precision_policy=MixedPrecisionPolicy(
                 main_grads_dtype=torch.float32, grad_comm_dtype=grad_comm_dtype
             ),
+            grad_scale=grad_scale,
         )
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
     fully_shard_optimizer(optimizer)
@@ -288,21 +344,186 @@ def test_local_accumulation_matches_reference(distributed_setup, sharding, set_t
     )
     microbatches = tuple(zip(inputs.unbind(), targets.unbind()))
 
-    def train(model, optimizer, *, reduce_grads: bool) -> list[torch.Tensor]:
-        losses = []
-        for _ in range(5):
-            optimizer.zero_grad(set_to_none=set_to_none)
-            for index, (inputs, targets) in enumerate(microbatches):
-                with microbatch(context, is_last=index == num_microbatches - 1):
-                    loss = torch.nn.functional.mse_loss(model(inputs), targets)
-                    losses.append(loss.detach())
-                    (loss / num_microbatches).backward()
-            if reduce_grads:
-                for parameter in model.parameters():
-                    dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG)
-            optimizer.step()
-        return losses
-
-    actual_losses = train(model, optimizer, reduce_grads=False)
-    expected_losses = train(reference, reference_optimizer, reduce_grads=True)
+    actual_losses = train_model(
+        model,
+        optimizer,
+        microbatches,
+        fsdp_context=context,
+        set_to_none=set_to_none,
+        finalization_mode=gradient_finalization_mode,
+    )
+    expected_losses = train_model(
+        reference, reference_optimizer, microbatches, set_to_none=set_to_none
+    )
     torch.testing.assert_close(torch.stack(actual_losses), torch.stack(expected_losses))
+
+
+@pytest.mark.parametrize("grad_comm_dtype", [None, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("scale", [1.0, 0.5, 1 / 64, 4.0])
+def test_local_accumulation_scaling_matches_reference(distributed_setup, grad_comm_dtype, scale):
+    """Local accumulation matches separate FP32 scaling and addition, regardless of comm dtype.
+
+    Power-of-two scales are exact, so averaging identical contributions on every rank is too.
+    test_local_accumulation_matches_reference covers other scales with a tolerance.
+    """
+    setup = distributed_setup
+    if setup.world_size < 2 or setup.world_size & (setup.world_size - 1):
+        pytest.skip(
+            "Averaging identical contributions is exact only for a power-of-two world size."
+        )
+    mesh = init_device_mesh(setup.device.type, (setup.world_size, 1))
+    model = nn.Linear(4096, 8, bias=False, device=setup.device, dtype=torch.bfloat16)
+    context = FsdpContext(device=setup.device)
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh,
+            Placements(
+                [0, 1], [Replicate(), Shard(0)], [Partial("avg"), Shard(0)], [Replicate(), Shard(0)]
+            ),
+            mixed_precision_policy=MixedPrecisionPolicy(
+                main_grads_dtype=torch.float32, grad_comm_dtype=grad_comm_dtype
+            ),
+            grad_scale=scale,
+        )
+    # Every rank sees the same inputs, and a weight's gradient equals its input element.
+    generator = torch.Generator(device=setup.device).manual_seed(0)
+    inputs = torch.randn(3, 1, 4096, device=setup.device, dtype=torch.bfloat16, generator=generator)
+    expected = torch.zeros(8, 4096, device=setup.device)
+    for index, x in enumerate(inputs):
+        with context.finalize_gradients(
+            mode=(
+                GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                if index == len(inputs) - 1
+                else GradientFinalizationMode.REDUCE_INNER_ONLY
+            )
+        ):
+            model(x).float().sum().backward()
+        context.finish_grad_sync()
+        expected = expected + x.float() * scale
+
+    actual = model.weight.grad.to_local().reshape(8, 4096)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _shard_unit(setup, model) -> None:
+    """Shard one unit with caller-managed execution and gradient synchronization."""
+    mesh = init_device_mesh(setup.device.type, (setup.world_size,))
+    with fully_shard_context(FsdpContext(device=setup.device)):
+        fully_shard(
+            model,
+            mesh=mesh,
+            placements=_default_placements(),
+            schedule_policy=SchedulePolicy(register_hooks=False),
+        )
+
+
+def _forward_backward(model, inputs, node, *, sharded: bool) -> torch.Tensor:
+    """Run one node, explicitly unsharding and resharding for the sharded model."""
+    if sharded:
+        model.context.allgather_stream.wait_stream(model.context.current_stream())
+        model.unshard()
+    loss = model[node](inputs).square().mean()
+    loss.backward()
+    if sharded:
+        model.reshard()
+    return loss.detach()
+
+
+def _full_tensor(tensor: DTensor) -> torch.Tensor:
+    # DTensor.full_tensor() assumes the standard Shard(0) sizes.
+    local = tensor.to_local().detach()
+    group = tensor.device_mesh.get_group()
+    local_rows = local.new_tensor([local.shape[0]], dtype=torch.int64)
+    rows_per_rank = local.new_empty((group.size(),), dtype=torch.int64)
+    dist.all_gather_into_tensor(rows_per_rank, local_rows, group=group)
+    shards = [local.new_empty((rows, *local.shape[1:])) for rows in rows_per_rank.tolist()]
+    dist.all_gather(shards, local, group=group)
+    return torch.cat(shards, dim=0)
+
+
+def test_multiple_backward_calls_match_baseline(distributed_setup):
+    """Match dense losses, gradients, and updates with multiple backward calls per microbatch."""
+    setup = distributed_setup
+    torch.manual_seed(0)
+    baseline = nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)).to(
+        setup.device
+    )
+    model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)).to(
+        setup.device
+    )
+    model.load_state_dict(baseline.state_dict())
+    _shard_unit(setup, model)
+
+    # One layer contributes twice and the other once, in separate backward calls.
+    nodes = (0, 1, 0)
+    modes = (GradientFinalizationMode.REDUCE_INNER_ONLY, GradientFinalizationMode.REDUCE_OUTER)
+    torch.manual_seed(123 + setup.rank)
+    steps = torch.randn(2, len(modes), len(nodes), 4, 16, device=setup.device)
+
+    def train(module, *, sharded: bool):
+        optimizer = torch.optim.SGD(module.parameters(), lr=0.1)
+        context = module.context if sharded else None
+        if sharded:
+            fully_shard_optimizer(optimizer)
+        losses, gradients = [], []
+        weights: list[torch.Tensor] = []
+        for microbatches in steps:
+            optimizer.zero_grad()
+            for mode, inputs in zip(modes, microbatches):
+                with context.finalize_gradients(mode) if context is not None else nullcontext():
+                    for node, node_inputs in zip(nodes, inputs):
+                        losses.append(_forward_backward(module, node_inputs, node, sharded=sharded))
+                    if sharded:
+                        complete_fsdp_unit_backward(module)
+            if context is not None:
+                context.finish_grad_sync()
+            for parameter in module.parameters():
+                if sharded:
+                    gradients.append(_full_tensor(parameter.grad))
+                else:
+                    dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG)
+                    gradients.append(parameter.grad.detach().clone())
+            optimizer.step()
+            weights.extend(
+                _full_tensor(parameter) if sharded else parameter.detach().clone()
+                for parameter in module.parameters()
+            )
+        return losses, gradients, weights
+
+    baseline_losses, baseline_gradients, baseline_weights = train(baseline, sharded=False)
+    sharded_losses, sharded_gradients, sharded_weights = train(model, sharded=True)
+    torch.testing.assert_close(sharded_losses, baseline_losses)
+    torch.testing.assert_close(sharded_gradients, baseline_gradients)
+    torch.testing.assert_close(sharded_weights, baseline_weights)
+
+
+@pytest.mark.parametrize("set_to_none", [False, True])
+def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_none):
+    setup = distributed_setup
+    if setup.world_size < 2:
+        pytest.skip("Requires a distinct optimizer view after outer reduction.")
+    mesh = init_device_mesh(setup.device.type, (setup.world_size, 1))
+    model = nn.Linear(1, 8, bias=False, device=setup.device, dtype=torch.bfloat16)
+    context = FsdpContext(device=setup.device)
+    with fully_shard_context(context):
+        fully_shard(
+            model,
+            mesh,
+            Placements(
+                [0, 1], [Replicate(), Shard(0)], [Partial("avg"), Shard(0)], [Replicate(), Shard(0)]
+            ),
+            mixed_precision_policy=MixedPrecisionPolicy(main_grads_dtype=torch.float16),
+            grad_scale=0.5,
+        )
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    x = torch.ones(1, 1, device=setup.device, dtype=torch.bfloat16)
+    model(x).float().sum().backward()
+    optimizer.zero_grad(set_to_none=set_to_none)
+
+    # 99840 overflows FP16 before scaling. The accumulated gradient is 49920 + 32.
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+        model(x.fill_(99840)).sum().backward()
+    model(x.fill_(64)).sum().backward()
+    actual = model.weight.grad.to_local()
+    torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)

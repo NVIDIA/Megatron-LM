@@ -18,7 +18,7 @@ from megatron.core.datasets.data_schedule_utils import (
     get_global_real_seqlen_stats,
     get_packed_sequence_alignment,
     get_packed_sequence_length,
-    next_hdp_group_packing_aware,
+    next_dynamic_cp_group_packing_aware,
     pad_packed_batch_before_cp_slice,
     reroute_samples_to_dcp_ranks,
 )
@@ -321,6 +321,15 @@ class DpBalancedScheduler(BasePackingScheduler):
         if data_iterator is not None:
             assert tp_group.rank() == 0, "Only TP rank 0 should have a packed data iterator"
 
+            # Read FLOPs metadata before unpacking discards the original SFT pack.
+            samples = (
+                sample
+                for item in batch_list
+                for sample in (item if isinstance(item, list) else [item])
+            )
+            seqlen_sum_this_global_batch, seqlen_squared_sum_this_global_batch = (
+                get_global_real_seqlen_stats(samples, dp_group, dev)
+            )
             # Step 1: Gather global sequence lengths for the fetched batches
             batch, global_id_seqlens, global_ids_this_rank, offsets, _ = (
                 get_batch_and_global_seqlens(iter(batch_list), num_microbatches, dp_group)
@@ -380,11 +389,6 @@ class DpBalancedScheduler(BasePackingScheduler):
                 is_dynamic_cp=self.is_dynamic_cp,
             )
 
-            # Step 6: Calculate FLOPs info from real tokens. Padded lengths only size
-            # the schedule and the packed buffers.
-            seqlen_sum_this_global_batch, seqlen_squared_sum_this_global_batch = (
-                get_global_real_seqlen_stats(batch, dp_group, dev)
-            )
         else:
             (
                 new_samples,
@@ -463,7 +467,7 @@ class DefaultDynamicCPScheduler(DpBalancedScheduler):
         sample_id_groups = []
 
         while sample_id_seqlens:
-            _, sample_id_seqlens, _, sample_ids = next_hdp_group_packing_aware(
+            _, sample_id_seqlens, _, sample_ids = next_dynamic_cp_group_packing_aware(
                 sample_id_seqlens,
                 self.total_dpxcp_ranks,
                 max_seq_len_per_rank=self.max_seqlen_per_dp_cp_rank,
@@ -837,7 +841,7 @@ def get_batch_on_this_rank_for_sequence_packing(
             if dynamic_cp
             else cp_group
         )
-        batch['hybrid_cp_group'] = runtime_cp_group if dynamic_cp else None
+        batch['dynamic_cp_group'] = runtime_cp_group if dynamic_cp else None
         # The CP batch sharders expect (1, num_seqs + 1) cu_seqlens, as returned by
         # flatten_batch_for_packed_sequences; the per-document sharder reads row 0.
         batch['cu_seqlens'] = batch['cu_seqlens'].unsqueeze(0)

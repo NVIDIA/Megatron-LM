@@ -17,6 +17,7 @@
 from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 from weakref import ReferenceType, ref
 
 import torch
@@ -35,7 +36,10 @@ from .module_utils import copy_parameter_attributes, get_parameter_owner
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout, TensorAtomic
 
-if HAVE_TE:
+# HAVE_TE is a runtime flag, so mypy considers both branches and rejects their
+# different class definitions and function signatures. TYPE_CHECKING selects
+# the quantized definitions for mypy; the no-TE fallback remains unchecked.
+if TYPE_CHECKING or HAVE_TE:
     from .quantized_dbuffer import QuantizedDBuffer, effective_dtype, update_mxfp8_tensor
 else:
     QuantizedDBuffer = DBuffer
@@ -108,18 +112,19 @@ class FsdpParameterGroup:
     # view; the remaining model_weight slices must be all-gathered before compute.
     _model_weight_is_stale: bool
     main_grad: DBuffer | None
+    # When allocated for inner reduction, partial_grad holds unscaled gradients.
+    # For fused local accumulation, it aliases main_grad.
+    partial_grad: DBuffer | None
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
     pre_optimizer_main_grad: DBuffer | None
-    # Final reduction ends accumulation and exposes the optimizer's gradient view.
-    # Before accumulating the next step, main_grad must be zeroed or overwritten:
-    # zero_grad(False) may zero only the optimizer's smaller view of this buffer.
-    _main_grad_is_stale: bool
+    # Whether the last installed .grad views use a distinct optimizer layout.
+    _optimizer_grad_view_installed: bool
     # dtype of the reduce-scatter input (partial_grad): MixedPrecisionPolicy.grad_comm_dtype,
     # or main_grad's dtype when unset.
     grad_comm_dtype: torch.dtype
-    # Full compute storage: persistent model_weight when replicated, otherwise a
-    # temporary buffer populated by all-gather.
+    # Replicated compute-weight view: shares persistent model_weight storage when local,
+    # otherwise owns temporary storage populated by all-gather.
     _unsharded_model_weight: DBuffer | QuantizedDBuffer
     # BF16 shares one event across phases; sharded MXFP8 has independent rowwise
     # (forward) and columnwise (backward) events. Releasing storage clears its event.
@@ -128,6 +133,9 @@ class FsdpParameterGroup:
     grad_scale: float
     # Padded (equal) or unpadded (unequal) segments for RowAtomic/BlockAtomic layouts.
     shard_layout: ShardLayout
+    # Whether any parameter owner has fuse_wgrad_accumulation=True, independent of requires_grad.
+    # See bind_partial_gradients() for how gradient buffers are exposed to Transformer Engine.
+    fuse_wgrad_accumulation: bool
 
     def __init__(
         self,
@@ -178,6 +186,12 @@ class FsdpParameterGroup:
                 "ShardLayout.UNPADDED is incompatible with use_symmetric_memory: NCCL "
                 "symmetric-memory collectives require equal shard sizes."
             )
+        # An FsdpModule can own parameters from nested modules with different wgrad fusion
+        # settings, so check the parameter owners in each group.
+        self.fuse_wgrad_accumulation = any(
+            getattr(get_parameter_owner(owning_module, fqn)[0], "fuse_wgrad_accumulation", False)
+            for fqn in fqn_to_parameter
+        )
         parameters = tuple(parameter_to_fqns)
 
         if parameter_to_owner is not None and _contains_any_placement_type(
@@ -350,26 +364,31 @@ class FsdpParameterGroup:
         self.post_optimizer_model_weight = self.model_weight.view(main_weight_placements)
         self.sync_model_weight_from_main_weight()
         unsharded_placements = (Replicate(),) * self.mesh.ndim
-        if self.model_weight.placements == unsharded_placements:
-            self._unsharded_model_weight = self.model_weight
+        if self.model_weight.can_redistribute_locally(unsharded_placements):
+            self._unsharded_model_weight = self.model_weight.view(unsharded_placements)
         else:
-            with self._symmetric_memory_context():
-                if isinstance(self.model_weight, DBuffer):
-                    self._unsharded_model_weight = DBuffer(
-                        mesh=self.mesh,
-                        placements=unsharded_placements,
-                        layout=layout,
-                        dtype=self.dtype,
-                        device=self.main_weight.device,
-                    )
-                else:
-                    self._unsharded_model_weight = QuantizedDBuffer(
-                        self.mesh, unsharded_placements, layout, self.main_weight.device
-                    )
+            # We don't need _symmetric_memory_context here because this allocation
+            # only sets up parameter views. We free it before the first all-gather
+            # and allocate from the symmetric pool when all-gather needs it.
+            # Skipping the pool here saves memory because it can't split blocks:
+            # a small, long-lived shard could reuse this entire block after we free it.
+            if isinstance(self.model_weight, DBuffer):
+                self._unsharded_model_weight = DBuffer(
+                    mesh=self.mesh,
+                    placements=unsharded_placements,
+                    layout=layout,
+                    dtype=self.dtype,
+                    device=self.main_weight.device,
+                )
+            else:
+                self._unsharded_model_weight = QuantizedDBuffer(
+                    self.mesh, unsharded_placements, layout, self.main_weight.device
+                )
 
         self.main_grad = None
+        self.partial_grad = None
         self.pre_optimizer_main_grad = None
-        self._main_grad_is_stale = False
+        self._optimizer_grad_view_installed = False
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -465,7 +484,7 @@ class FsdpParameterGroup:
     def is_rowwise_unsharded(self) -> bool:
         """Whether MXFP8 rowwise planes occupy temporary gathered storage."""
         buffer = self._unsharded_model_weight
-        if buffer is self.model_weight:
+        if buffer.is_alias_of(self.model_weight):
             return False
         # QuantizedDBuffer aliases DBuffer when TE is unavailable.
         if isinstance(buffer, DBuffer):
@@ -487,12 +506,16 @@ class FsdpParameterGroup:
             return
 
         if self._model_weight_is_stale:
+            # post_optimizer_model_weight and model_weight always have the same
+            # concrete type (DBuffer or QuantizedDBuffer). Mypy does not track this
+            # relationship across union-typed attributes, hence the arg-type ignore.
             self.post_optimizer_model_weight.redistribute(
-                self.model_weight.placements, out=self.model_weight
+                self.model_weight.placements, out=self.model_weight  # type: ignore[arg-type]
             )
             self._model_weight_is_stale = False
 
-        if self._unsharded_model_weight is self.model_weight:
+        ready_phases: tuple[Phase, ...]
+        if self._unsharded_model_weight.is_alias_of(self.model_weight):
             ready_phases = (Phase.FORWARD, Phase.BACKWARD)
         elif isinstance(self._unsharded_model_weight, DBuffer):
             self._allgather_model_weight()
@@ -547,6 +570,7 @@ class FsdpParameterGroup:
         compute weights ignore them and gather their whole buffer.
         """
         unsharded_model_weight = self._unsharded_model_weight
+        buffers: tuple[DBuffer, ...]
         if isinstance(unsharded_model_weight, DBuffer):
             buffers = (unsharded_model_weight,)
         else:
@@ -564,11 +588,12 @@ class FsdpParameterGroup:
             tuple(buffer.local_buffer for buffer in buffers)
         ):
             if isinstance(unsharded_model_weight, DBuffer):
-                self.model_weight.redistribute(
+                # Sharded and unsharded compute weights share a representation.
+                cast(DBuffer, self.model_weight).redistribute(
                     unsharded_model_weight.placements, out=unsharded_model_weight
                 )
             else:
-                self.model_weight.redistribute(
+                cast(QuantizedDBuffer, self.model_weight).redistribute(
                     unsharded_model_weight.placements,
                     out=unsharded_model_weight,
                     rowwise=rowwise,
@@ -592,7 +617,7 @@ class FsdpParameterGroup:
 
         # Clear readiness so the next unshard refreshes Parameter data/scales,
         # but never free persistent compute weights or their padded scale copies.
-        if unsharded_model_weight is self.model_weight:
+        if unsharded_model_weight.is_alias_of(self.model_weight):
             return
         if isinstance(unsharded_model_weight, DBuffer):
             assert not rowwise_only
@@ -622,29 +647,68 @@ class FsdpParameterGroup:
             for axis, placement in enumerate(self.main_grad.placements)
         )
 
-    def allocate_partial_grad_buffer(self) -> DBuffer:
-        """Allocate the unreduced reduce-scatter input buffer."""
+    def allocate_partial_gradients(self) -> None:
+        """Allocate and retain the reduce-scatter input, zeroing it for fused accumulation."""
         assert self.main_grad is not None
-
-        grads: list[torch.Tensor] = []
-        for fsdp_parameter in self.fsdp_parameters:
-            if fsdp_parameter.unsharded.grad is None:
-                raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
-            grads.append(fsdp_parameter.unsharded.grad)
+        assert self.partial_grad is None
         with self._symmetric_memory_context():
-            return DBuffer(
+            self.partial_grad = DBuffer(
                 mesh=self.mesh,
                 placements=[Partial("avg")] * self.mesh.ndim,
                 layout=self.main_weight.layout,
                 dtype=self.grad_comm_dtype,
-                device=grads[0].device,
+                device=self.main_weight.device,
             )
+        if self.fuse_wgrad_accumulation:
+            # TE adds fused weight gradients into this buffer, so it must start at zero.
+            self.partial_grad.local_buffer.zero_()
 
-    def copy_gradients_to_partial_buffer(self, partial_grad: DBuffer) -> None:
-        """Pack full local gradients on compute into the reduce-scatter input buffer."""
+    def bind_partial_gradients(self) -> None:
+        """Bind TE's fused wgrad output views through each parameter's ``main_grad`` attribute.
+
+        Like Megatron's DDP, every parameter gets one; TE uses it only for fused weights. They are
+        partial_grad's views when the group needs a DP-inner reduction. Otherwise temporarily
+        undo main_grad's scaling so TE can accumulate raw gradients directly into it.
+        accumulate_local_gradients() restores scaling after this backward's contributions.
+        """
+        buffer = self.partial_grad
+        assert buffer is not None
+        # Bindings stay until the group finishes accumulating gradients. If this layer
+        # runs backward again before then, TE can keep using the existing views.
+        if hasattr(self.fsdp_parameters[0].unsharded, "main_grad"):
+            return
+        if buffer is self.main_grad:
+            if self._main_grad_is_stale():
+                # The step's first backward. Once .grad is installed, later ones accumulate.
+                buffer.local_buffer.zero_()
+                self._install_sharded_grads(buffer)
+            elif self.grad_scale != 1:
+                # main_grad holds the scaled sum after each accumulation. Undo the scale
+                # before TE adds raw gradients, then rescale in accumulate_local_gradients().
+                # Scaling only on the last microbatch would require keeping main_grad
+                # unscaled across earlier REDUCE_INNER_ONLY microbatches.
+                buffer.local_buffer.div_(self.grad_scale)
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            partial_grad.get_tensor_view(index).copy_(fsdp_parameter.unsharded.grad)
-            fsdp_parameter.unsharded.grad = None
+            fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
+
+    def copy_partial_gradients(self) -> None:
+        """Collect autograd gradients into the reduce-scatter input alongside fused wgrads."""
+        partial_grad = self.partial_grad
+        assert partial_grad is not None
+        for index, fsdp_parameter in enumerate(self.fsdp_parameters):
+            parameter = fsdp_parameter.unsharded
+            if self.fuse_wgrad_accumulation:
+                if parameter.grad is not None:
+                    # A tied weight can receive an autograd gradient in addition to its fused wgrad.
+                    parameter.main_grad.add_(parameter.grad)
+                del parameter.main_grad
+            else:
+                if parameter.grad is None:
+                    raise RuntimeError(
+                        f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
+                    )
+                partial_grad.get_tensor_view(index).copy_(parameter.grad)
+            parameter.grad = None
 
     def accumulate_local_gradients(self) -> None:
         """Accumulate on compute, retaining source gradients for caller cleanup.
@@ -653,32 +717,51 @@ class FsdpParameterGroup:
         this call and orders any outer reduction after the accumulation.
         """
         assert self.main_grad is not None
+        if self.fuse_wgrad_accumulation:
+            # Include ordinary gradients before restoring the scaled accumulator.
+            for fsdp_parameter in self.fsdp_parameters:
+                parameter = fsdp_parameter.unsharded
+                if parameter.grad is not None:
+                    parameter.main_grad.add_(parameter.grad)
+                del parameter.main_grad
+            if self.grad_scale != 1:
+                self.main_grad.local_buffer.mul_(self.grad_scale)
+            return
         for fsdp_parameter in self.fsdp_parameters:
             if fsdp_parameter.unsharded.grad is None:
                 raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
 
-        has_sharded_grads = self._has_sharded_grads()
-        self._clear_stale_main_grad()
+        stale = self._main_grad_is_stale()
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             grad = fsdp_parameter.unsharded.grad
             destination = self.main_grad.get_tensor_view(index)
-            if has_sharded_grads:
-                if self.grad_scale != 1:
-                    # Scale in the accumulation dtype, independently of grad_comm_dtype.
-                    grad = grad.to(destination.dtype) * self.grad_scale
-                destination.add_(grad)
-            else:
+            if not stale:
+                # Scale and accumulate in one pass, rounding once in the accumulation dtype,
+                # independently of grad_comm_dtype.
+                destination.add_(grad, alpha=self.grad_scale)
+            elif self.grad_scale == 1:
                 destination.copy_(grad)
-                if self.grad_scale != 1:
-                    destination.mul_(self.grad_scale)
-        self._install_sharded_grads(self.main_grad)
+            else:
+                # A Python float scale leaves a BF16 product in BF16 even with an FP32
+                # destination. Promote the input so scaling uses the wider precision.
+                scale_dtype = torch.promote_types(grad.dtype, destination.dtype)
+                if grad.dtype != destination.dtype and scale_dtype == destination.dtype:
+                    # Widen directly into the destination to avoid a temporary gradient buffer.
+                    destination.copy_(grad).mul_(self.grad_scale)
+                else:
+                    torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
+        if stale:
+            self._install_sharded_grads(self.main_grad)
 
-    def _has_sharded_grads(self) -> bool:
-        """Whether installed .grad views select accumulation instead of overwrite.
+    def _main_grad_is_stale(self) -> bool:
+        """Whether the next contribution must overwrite main_grad before accumulation."""
+        # Final reduction left .grad pointing at the optimizer's view of main_grad.
+        # In ZeRO-1/HFSDP that view can cover only part of the buffer. For example,
+        # zero_grad(False) might leave main_grad as [0, 0, old, old]. Overwrite it
+        # with the first contribution so the old values do not enter the new sum.
+        if self._optimizer_grad_view_installed:
+            return True
 
-        zero_grad(True) removes those views; zero_grad(False) keeps them. After
-        the first contribution, both paths install views for later accumulation.
-        """
         has_any_grad = False
         has_any_missing_grad = False
         for fsdp_parameter in self.fsdp_parameters:
@@ -686,29 +769,13 @@ class FsdpParameterGroup:
                 has_any_missing_grad = True
             else:
                 has_any_grad = True
-        if has_any_grad and has_any_missing_grad:
-            raise RuntimeError("FSDP sharded gradients must be either all set or all None.")
-        return has_any_grad
+            if has_any_grad and has_any_missing_grad:
+                raise RuntimeError("FSDP sharded gradients must be either all set or all None.")
+        # zero_grad(True) drops the views but leaves the old values in main_grad.
+        return not has_any_grad
 
-    def _clear_stale_main_grad(self) -> None:
-        """Clear stale values before adding a new step's first contribution."""
-        assert self.main_grad is not None
-        if not self._main_grad_is_stale:
-            return
-
-        # Final reduction left .grad pointing at the optimizer's view of main_grad.
-        # In ZeRO-1/HFSDP that view can cover only part of the buffer. For example,
-        # zero_grad(False) might leave main_grad as [0, 0, old, old]. Adding the
-        # next step's first contribution would include those old values, so clear
-        # the whole buffer first. If .grad is None, the caller instead overwrites
-        # every parameter's gradient and no clearing is needed.
-        if self._has_sharded_grads():
-            self.main_grad.local_buffer.zero_()
-        # Later microbatches must preserve the contributions already accumulated.
-        self._main_grad_is_stale = False
-
-    def reduce_inner_gradients(self, partial_grad: DBuffer) -> None:
-        """Reduce a packed partial gradient across DP-inner and accumulate into main_grad.
+    def reduce_inner_gradients(self) -> None:
+        """Reduce and release partial_grad across DP-inner, accumulating into main_grad.
 
         main_grad rests at the DP-outer-Partial accumulation placement, accumulating
         each backward through the standard zero_grad contract, and ``.grad`` binds to
@@ -718,12 +785,11 @@ class FsdpParameterGroup:
         reduction overlap the next group's DP-inner reduction.
         """
         assert self.main_grad is not None
+        partial_grad = self.partial_grad
+        assert partial_grad is not None
 
-        has_sharded_grads = self._has_sharded_grads()
-        self._clear_stale_main_grad()
-        if can_reduce_into_main_grad := (
-            not has_sharded_grads and partial_grad.dtype == self.main_grad.dtype
-        ):
+        stale = self._main_grad_is_stale()
+        if stale and partial_grad.dtype == self.main_grad.dtype:
             partial_grad.redistribute(self.main_grad.placements, out=self.main_grad)
             reduced_grad = self.main_grad
         else:
@@ -735,12 +801,14 @@ class FsdpParameterGroup:
             reduced_grad.local_buffer.mul_(self.grad_scale)
 
         if reduced_grad is not self.main_grad:
-            if has_sharded_grads:
+            if not stale:
                 self.main_grad.local_buffer.add_(reduced_grad.local_buffer)
             else:
                 self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
 
-        self._install_sharded_grads(self.main_grad)
+        if stale:
+            self._install_sharded_grads(self.main_grad)
+        self.partial_grad = None
 
     def reduce_outer_gradients(self) -> None:
         """Finalize the deferred DP-outer reduction into the optimizer-layout view.
@@ -761,13 +829,13 @@ class FsdpParameterGroup:
             self._install_sharded_grads(self.main_grad)
             return
         self.main_grad.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
-        self._main_grad_is_stale = True
         self._install_sharded_grads(self.pre_optimizer_main_grad)
 
     def _install_sharded_grads(self, grad_buffer: DBuffer) -> None:
         """Bind each sharded parameter's ``.grad`` to the given reduced gradient buffer."""
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.sharded.grad = grad_buffer.get_dtensor(index)
+        self._optimizer_grad_view_installed = grad_buffer is not self.main_grad
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:
