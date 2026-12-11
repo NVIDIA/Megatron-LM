@@ -285,30 +285,71 @@ class DiffusionGemmaDataConfig:
     """DiffusionGemma SFT data: JSONL split files, or synthetic examples without ``train_path``."""
 
     train_path: str | None = None
+    """JSONL file of training rows; without it, training uses synthetic examples."""
+
     validation_path: str | None = None
+    """JSONL file of validation rows, distinct from the training file."""
+
     test_path: str | None = None
+    """JSONL file of test rows, distinct from the training and validation files."""
+
     hf_processor_path: str | None = None
+    """Hugging Face processor whose chat template and tokenizer encode the JSONL rows."""
+
     canvas_length: int = 256
+    """Target tokens per denoised block; each completion is split into blocks of this length."""
+
     max_encoder_length: int = 8192
+    """Longest encoder context (prompt plus earlier clean blocks) a JSONL example may have; longer
+    examples raise instead of being truncated."""
+
     pad_to_multiple_of: int = 8
     """Keeps the attention length a multiple of 8, which TE's fused masked softmax needs; otherwise
     the unfused attention falls back to a slower fp32 softmax."""
 
     # Synthetic examples.
     prompt_length: int = 32
+    """Random text tokens in each synthetic prompt, after its BOS token."""
+
     completion_length: int = 64
+    """Tokens in each synthetic target, including its EOS token; at most ``canvas_length``."""
+
     num_distinct_answers: int = 4
+    """Distinct synthetic targets, cycled over the examples so that overfitting is measurable."""
+
     token_range: tuple[int, int] = (1_000, 20_000)
+    """Half-open range of token ids the synthetic prompts and targets draw from."""
+
     pad_token_id: int = 0
+    """Token id that pads synthetic prompts and canvases."""
+
     eos_token_id: int = 1
+    """Token id that ends each synthetic target."""
+
     bos_token_id: int = 2
+    """Token id that starts each synthetic prompt."""
+
     image_token_id: int | None = None
+    """Placeholder token id of the synthetic image's soft tokens; required with images."""
+
     boi_token_id: int | None = None
+    """Token id that opens the synthetic image; required with images."""
+
     eoi_token_id: int | None = None
+    """Token id that closes the synthetic image; required with images."""
+
     image_patches_per_side: int = 0
+    """Patches along each side of the synthetic image; 0 gives text-only examples."""
+
     patch_size: int = 16
+    """Pixels along each side of a synthetic image patch."""
+
     pooling_kernel_size: int = 3
+    """Patches pooled into one soft token along each side; divides ``image_patches_per_side``."""
+
     seed: int = 1234
+    """Seed of the synthetic examples and of the order in which a repeated JSONL split is reshuffled
+    on each pass."""
 
     def validate(self) -> None:
         """Check lengths, and that real data names a processor and distinct split files."""

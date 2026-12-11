@@ -97,8 +97,11 @@ class DiffusionGemmaModelConfig(Gemma4VLModelConfig):
     """Denoising objective: base-sft, reweighted-ce, loo-ce or reweighted-loo-ce (see loss.py)."""
 
     diffusion_noise_min: float = 1e-3
+    """Lower bound of the per-example diffusion time t, drawn uniformly; each target token is
+    replaced with a random token with probability t."""
+
     diffusion_noise_max: float = 1.0 - 1e-3
-    """Range of the per-example diffusion time t; each target token is replaced with probability t."""
+    """Upper bound of the per-example diffusion time t."""
 
     diffusion_weight_clip: float | None = None
     """Upper bound on the reweighted variants' time weight, which grows as 1 / (1 - t)."""
@@ -110,8 +113,11 @@ class DiffusionGemmaModelConfig(Gemma4VLModelConfig):
     the same forwards."""
 
     diffusion_decoder_loss_weight: float = 1.0
+    """Weight of the denoising loss on the noisy canvas."""
+
     diffusion_encoder_loss_weight: float = 1.0
-    """Weights of the denoising loss and of the encoder's next-token loss on the clean target."""
+    """Weight of the encoder's next-token loss on the clean target; 0 leaves the clean target out of
+    the forward."""
 
 
 __all__ = ["DiffusionGemmaModelConfig", "DiffusionGemmaTransformerConfig"]
