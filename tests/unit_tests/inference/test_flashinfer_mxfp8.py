@@ -339,8 +339,25 @@ def test_flashinfer_clamped_relu2_rejects_unsupported_options(overrides, message
         _make_bounded_mxfp8_config(**kwargs)
 
 
-@pytest.mark.parametrize("mxfp8", [False, True])
-def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion(mxfp8):
+def test_flashinfer_auto_selects_cutlass_for_two_experts():
+    config = _make_bounded_mxfp8_config(
+        num_moe_experts=2,
+        moe_router_topk=1,
+        moe_router_pre_softmax=True,
+        inference_flashinfer_backend="auto",
+        inference_flashinfer_mxfp8_token_capacity=None,
+        activation_func_tanh_clamp_scale=16.0,
+    )
+    assert config.inference_flashinfer_backend == "cutlass"
+
+
+@pytest.mark.parametrize(
+    ("mxfp8", "backend", "expected_shape"),
+    [(False, "trtllm", (1,)), (True, "trtllm", (2,)), (True, "cutlass", (1,))],
+)
+def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion(
+    mxfp8, backend, expected_shape
+):
     from megatron.core.inference.moe import InferenceGroupedGemmBackend
     from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 
@@ -349,7 +366,7 @@ def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion(mxfp8):
     module._activation_clamp_scale = 16.0
     module._flashinfer_clamp_limit = None
     module._uses_mxfp8_weights = mxfp8
-    module.config = SimpleNamespace(inference_flashinfer_backend="trtllm")
+    module.config = SimpleNamespace(inference_flashinfer_backend=backend)
     module.num_local_experts = 2
     module.bfloat16()
     InferenceGroupedMLP._build_flashinfer_clamp_limit(module, torch.device("cpu"))
@@ -357,7 +374,7 @@ def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion(mxfp8):
     module.bfloat16()
     assert module._flashinfer_clamp_limit is limit
     assert limit.dtype == torch.float32
-    assert limit.shape == ((2,) if mxfp8 else (1,))
+    assert limit.shape == expected_shape
     assert torch.all(limit == 16.0)
     assert "_flashinfer_clamp_limit" not in module.state_dict()
 
