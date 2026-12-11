@@ -18,6 +18,7 @@ from transformers.activations import XIELUActivation
 from megatron.bridge import AutoBridge
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.apertus.apertus_bridge import ApertusBridge
+from megatron.bridge.models.apertus.apertus_builder import ApertusModelBuilder
 from megatron.bridge.models.apertus.model_config import ApertusModelConfig
 from megatron.bridge.models.apertus.modeling.mlp import ApertusMLP
 from megatron.bridge.models.apertus.modeling.xielu import XIELU, _FusedXIELU, xielu
@@ -294,6 +295,7 @@ def test_config_round_trip_and_hybrid_mapping(pad_token_id):
     config.finalize()
     restored = ApertusModelConfig.from_dict(config.as_dict())
     restored.finalize()
+    assert restored.get_builder_cls() is ApertusModelBuilder
     assert restored.hybrid_layer_pattern == "*-*-"
     exported = ApertusBridge.megatron_to_hf_config(restored)
     assert exported["num_hidden_layers"] == 2

@@ -1,9 +1,10 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Dense Apertus attention/MLP composition using the standard Hybrid builder."""
+"""Dense Apertus attention/MLP composition using an Apertus-specific Hybrid builder."""
 
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
+from typing import ClassVar
 
 from megatron.bridge.models.apertus.modeling.mlp import ApertusMLP
 from megatron.bridge.models.apertus.modeling.xielu import xielu
@@ -36,6 +37,15 @@ def apertus_hybrid_stack_spec() -> ModuleSpec:
 @dataclass(kw_only=True)
 class ApertusModelConfig(BridgeHybridModelConfig):
     """Apertus config with one attention/MLP pair per HF decoder block."""
+
+    builder: ClassVar[str] = "megatron.bridge.models.apertus.apertus_builder.ApertusModelBuilder"
+
+    rope_scaling: bool = False
+    """Apply Apertus llama3 rotary frequency scaling."""
+    rope_scaling_factor: float = 8.0
+    """Scale factor for llama3 RoPE when enabled."""
+    output_vocab_size: int | None = None
+    """Logical output width; None preserves the input width and existing padding behavior."""
 
     pad_token_id: int | None = 3
     """HF export metadata; sequence padding follows the standard Megatron data path."""
