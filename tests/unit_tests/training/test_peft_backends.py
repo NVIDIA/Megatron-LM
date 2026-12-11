@@ -30,7 +30,7 @@ from megatron.core.transformer.peft.adapters import ParallelLinearAdapter
 from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
 from megatron.core.transformer.peft.fused_lora import TEFusedLoRALinear, TEFusedLoRAMergeLinear
 from megatron.core.transformer.peft.lora import LoRALinear
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.utils import is_te_min_version
 from megatron.training.peft import LoRAConfig
 from megatron.training.peft.transform import apply_lora
@@ -217,6 +217,76 @@ def test_grouped_lora_rejects_unsupported_execution(groups, feature):
         message = "static expert rank capacity"
     with pytest.raises(NotImplementedError, match=message):
         apply_lora(model, peft, pg_collection=groups)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_mla_q_up_lora_requires_unfused_projection(groups, fused):
+    config = MLATransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=4,
+        gradient_accumulation_fusion=False,
+        fp8="e4m3" if fused else None,
+        fp8_recipe="mxfp8",
+        fp8_dot_product_attention=fused,
+        attention_dropout=0.0,
+        use_fused_mla_q_uproj=fused,
+    )
+    model = nn.Module()
+    model.linear_q_up_proj = TELayerNormColumnParallelLinear(
+        64,
+        64,
+        config=config,
+        init_method=config.init_method,
+        bias=False,
+        gather_output=False,
+        skip_bias_add=False,
+        is_expert=False,
+        tp_group=groups.tp,
+    )
+    # Only the projection is built here; the fused attention path itself needs Blackwell.
+    peft = LoRAConfig(target_modules=["linear_q_up_proj"], dim=16)
+    if fused:
+        with pytest.raises(NotImplementedError, match="use_fused_mla_q_uproj=False"):
+            apply_lora(model, peft, pg_collection=groups)
+    else:
+        apply_lora(model, peft, pg_collection=groups)
+        x = torch.randn(16, 1, 64, device="cuda", requires_grad=True)
+        output, _ = model.linear_q_up_proj(x)
+        output.square().sum().backward()
+        assert model.linear_q_up_proj.adapter.linear_out.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("input_is_parallel", [False, True])
+def test_adapter_does_not_defer_embedding_gradients(groups, input_is_parallel):
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.float32,
+        gradient_accumulation_fusion=True,
+        defer_embedding_wgrad_compute=True,
+    )
+    adapter = ParallelLinearAdapter(
+        32,
+        32,
+        16,
+        input_is_parallel=input_is_parallel,
+        base_linear_name="linear_fc2" if input_is_parallel else "linear_fc1",
+        activation="identity",
+        row_init_method="normal",
+        model_parallel_config=config,
+        pg_collection=groups,
+    ).cuda()
+    # Fused gradient accumulation writes to the optimizer's main_grad buffers.
+    for parameter in adapter.parameters():
+        parameter.main_grad = torch.zeros_like(parameter)
+    x = torch.randn(16, 1, 32, device="cuda", requires_grad=True)
+    adapter(x).square().sum().backward()
+    assert x.grad.abs().sum() > 0
+    assert all(parameter.main_grad.abs().sum() > 0 for parameter in adapter.parameters())
+    assert config.defer_embedding_wgrad_compute  # The model's embedding policy is unchanged.
 
 
 def test_fused_lora_preserves_deferred_bias_for_gelu(groups):

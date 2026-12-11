@@ -313,7 +313,11 @@ class GroupedExpertLinearAdapter(nn.Module):
         fp8_grouped_dimensions = (
             self.linear_in.weight.shape[-2:] + self.linear_out.weight.shape[-2:]
         )
-        return all(dimension % 16 == 0 for dimension in fp8_grouped_dimensions)
+        # MXFP8 quantizes both orientations in blocks of 32. Token padding
+        # cannot fix an unaligned adapter rank or projection width.
+        recipe = TEFP8GlobalStateManager.get_fp8_recipe()
+        alignment = 32 if recipe.mxfp8() else 16
+        return all(dimension % alignment == 0 for dimension in fp8_grouped_dimensions)
 
     def _get_te_grouped_linear_helper(
         self,

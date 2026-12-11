@@ -66,13 +66,13 @@ def _recipe(name):
     return result
 
 
-def _adapter(zero_init):
+def _adapter(zero_init, dim=32):
     adapter = GroupedExpertLinearAdapter(
         pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         in_features=32,
         out_features=64,
-        dim=32,
-        alpha=48,
+        dim=dim,
+        alpha=dim * 1.5,
         num_local_experts=3,
         base_linear_name="decoder.layers.0.mlp.experts.linear_fc2",
         activation="swish",
@@ -97,6 +97,37 @@ def _reference(x, weight_in, weight_out, splits):
         hidden = torch.nn.functional.silu(torch.nn.functional.linear(tokens, weight_in[expert]))
         outputs.append(torch.nn.functional.linear(hidden * 1.5, weight_out[expert]))
     return torch.cat(outputs)
+
+
+def test_mxfp8_rank16_uses_unquantized_fallback(monkeypatch):
+    """Check MXFP8 shape selection and fallback math even on pre-Blackwell GPUs."""
+    from transformer_engine.common.recipe import MXFP8BlockScaling
+
+    adapter = _adapter(zero_init=False, dim=16)
+    reference = _adapter(zero_init=False, dim=16)
+    reference.load_state_dict(adapter.state_dict())
+    x = torch.randn(13, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    ref_x = x.detach().clone().requires_grad_()
+    monkeypatch.setattr(adapter, "_is_te_fp8_enabled", lambda: True)
+    monkeypatch.setattr(
+        peft_utils.TEFP8GlobalStateManager, "get_fp8_recipe", lambda: MXFP8BlockScaling()
+    )
+    # No quantizer is mocked: unsupported widths must never reach TE at all.
+    with patch.object(adapter, "_get_te_grouped_linear_helper") as te_helper:
+        assert not adapter._can_use_te_grouped_linear_fp8(x)
+        assert _adapter(zero_init=False, dim=32)._can_use_te_grouped_linear_fp8(x)
+        actual = adapter(x, [5, 0, 8])
+        expected = _reference(
+            ref_x, reference.linear_in.weight, reference.linear_out.weight, [5, 0, 8]
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        grad = torch.randn_like(actual)
+        actual.backward(grad)
+        expected.backward(grad)
+        te_helper.assert_not_called()
+    torch.testing.assert_close(x.grad, ref_x.grad, rtol=0, atol=0)
+    for parameter, ref_parameter in zip(adapter.parameters(), reference.parameters()):
+        torch.testing.assert_close(parameter.grad, ref_parameter.grad, rtol=0, atol=0)
 
 
 def _assert_fp8_close(actual, expected):

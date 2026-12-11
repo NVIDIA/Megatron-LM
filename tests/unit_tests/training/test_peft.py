@@ -22,6 +22,7 @@ from megatron.core.transformer.peft.lora import LoRALinearSplitQKV
 from megatron.core.transformer.peft.utils import finalize_model_grads_with_expert_adapter_sync
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models import GPTModelConfig, HybridModelConfig
+from megatron.training.models.mimo import MimoBuildConfig
 from megatron.training.peft import LoRAConfig
 from megatron.training.peft.transform import apply_lora
 from megatron.training.peft.utils import checkpoint_kwargs
@@ -77,6 +78,22 @@ def test_lora_freezes_base_and_updates_only_adapter():
     assert not torch.equal(model(x), expected)
     model[0].disable_adapter_layers()
     torch.testing.assert_close(model(x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("use_peft", [False, True])
+def test_mimo_peft_rejected_before_building(run_config, use_peft):
+    run_config.model = MimoBuildConfig(
+        transformer=run_config.model.transformer,
+        seq_length=128,
+        peft=LoRAConfig() if use_peft else None,
+    )
+    run_config.checkpoint.pretrained_checkpoint = "/unused/base"
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    if use_peft:
+        with pytest.raises(ValueError, match="PEFT does not support MIMO"):
+            run_config.validate()
+    else:
+        run_config.validate()
 
 
 @pytest.mark.parametrize("shared_experts", [False, True])

@@ -209,7 +209,14 @@ class DefaultCheckpointManager:
 
             # Only the native manager can interpret native checkpoint trackers.
             # Custom managers decide whether their own storage contains adapter state.
-            if not adapter_checkpoint_exists(self.checkpoint_config, ctx.checkpointing_context):
+            # Explicit resume requests go through the native loader's error policy.
+            require_checkpoint = (
+                self.checkpoint_config.load is not None
+                and self.checkpoint_config.exit_on_missing_checkpoint
+            )
+            if not require_checkpoint and not adapter_checkpoint_exists(
+                self.checkpoint_config, ctx.checkpointing_context
+            ):
                 if ctx.record_finetune and ctx.train_state is not None:
                     ctx.train_state.effective_finetune = True
                 return 0, 0

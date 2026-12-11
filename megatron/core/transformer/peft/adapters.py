@@ -179,7 +179,11 @@ class ParallelLinearAdapter(nn.Module):
 
         # Ensure adapter parameters are initialized when creating adapter layers.
         # After import, perform_initialization may be False to skip heavy init.
-        model_parallel_config = replace(model_parallel_config, perform_initialization=True)
+        # Adapter linears are not embedding projections and have no deferred
+        # embedding activation/gradient buffers.
+        model_parallel_config = replace(
+            model_parallel_config, perform_initialization=True, defer_embedding_wgrad_compute=False
+        )
 
         if replicate_adapter:
             if is_expert:

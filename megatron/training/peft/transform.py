@@ -56,6 +56,13 @@ def _wrap(module, path, components, config, pg_collection):
         )(adapter.linear_out.weight)
         return LoRALinear(module, adapter, pg_collection=pg_collection)
     expert = is_expert_linear(path)
+    if path.rsplit(".", 1)[-1] == "linear_q_up_proj" and getattr(
+        module.config, "use_fused_mla_q_uproj", False
+    ):
+        raise NotImplementedError(
+            "LoRA on linear_q_up_proj requires use_fused_mla_q_uproj=False; "
+            "the fused kernel bypasses the adapter"
+        )
     use_fuser = getattr(module.config, "use_transformer_engine_op_fuser", False)
     if is_grouped_expert_linear(path):
         if use_fuser:

@@ -95,7 +95,9 @@ def custom_module(monkeypatch):
 
 
 def _config(custom_manager_class=None):
-    return SimpleNamespace(custom_manager_class=custom_manager_class)
+    return SimpleNamespace(
+        custom_manager_class=custom_manager_class, load=None, exit_on_missing_checkpoint=False
+    )
 
 
 class TestCreateCheckpointManager:
@@ -250,8 +252,15 @@ class TestDefaultCheckpointManager:
         else:
             assert "pretrained_checkpoint" not in load_checkpoint.call_args.kwargs
 
-    def test_new_adapter_run_does_not_reload_the_base(self):
+    @pytest.mark.parametrize(
+        "load,exit_on_missing",
+        [(None, True), ("/missing/adapters", False), ("/missing/adapters", True)],
+        ids=["new-run", "allow-fresh-adapters", "require-resume"],
+    )
+    def test_missing_adapter_checkpoint_honors_resume_policy(self, load, exit_on_missing):
         config = _config()
+        config.load = load
+        config.exit_on_missing_checkpoint = exit_on_missing
         config.pretrained_checkpoint = "/base/already-loaded-by-pre-wrap-hook"
         state = SimpleNamespace(effective_finetune=False)
         ctx = cm.CheckpointLoadContext(
@@ -264,11 +273,22 @@ class TestDefaultCheckpointManager:
         )
         with (
             patch("megatron.training.peft.utils.adapter_checkpoint_exists", return_value=False),
-            patch("megatron.training.checkpointing.load_checkpoint") as load_checkpoint,
+            patch(
+                "megatron.training.checkpointing.load_checkpoint", side_effect=SystemExit(1)
+            ) as load_checkpoint,
         ):
-            assert cm.DefaultCheckpointManager(config).load(ctx) == (0, 0)
-        load_checkpoint.assert_not_called()
-        assert state.effective_finetune
+            if load is not None and exit_on_missing:
+                # The native loader owns the error, including its rank synchronization.
+                with pytest.raises(SystemExit) as error:
+                    cm.DefaultCheckpointManager(config).load(ctx)
+                assert error.value.code == 1
+                load_checkpoint.assert_called_once()
+                assert load_checkpoint.call_args.kwargs["pretrained_checkpoint"] is None
+                assert not state.effective_finetune
+            else:
+                assert cm.DefaultCheckpointManager(config).load(ctx) == (0, 0)
+                load_checkpoint.assert_not_called()
+                assert state.effective_finetune
 
     def test_contexts_carry_full_train_state_and_config(self):
         train_state, config = Mock(), Mock()

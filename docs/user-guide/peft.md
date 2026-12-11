@@ -155,6 +155,8 @@ The FP8 path supports current and delayed scaling, and MXFP8 on compatible
 Blackwell hardware. Token batches are padded separately for each expert; empty
 experts retain their FP8 slot so changing routing does not mix scaling history.
 Shared-outer grouped adapter projections retain their non-FP8 computation.
+MXFP8 requires both dimensions of each adapter weight matrix to be divisible
+by 32. Smaller or unaligned ranks use the ordinary per-expert computation.
 
 Delayed-scaling checkpoints also retain FP8 history for the frozen base and
 the adapter helpers. Keep the same expert-parallel layout when resuming grouped
@@ -184,13 +186,16 @@ if you need a complete training resume.
 
 Use a builder-backed model configuration and `torch_dist` checkpoints. Native
 LoRA training does not support FSDP, meta-device initialization, FP4 compute,
-GTP weight rematerialization, or ModelOpt transformations. DoRA and MultiLoRA
+GTP weight rematerialization, MIMO, or ModelOpt transformations. DoRA and MultiLoRA
 are not supported. Adapter checkpoint import/export to Hugging Face and a
 checkpoint merge workflow are not provided.
 
 QK clipping is incompatible with a frozen base: it changes weights that an
 adapter-only checkpoint does not save. Deferred weight-gradient computation
-is also not supported by the adapter wrappers.
+is also not supported by the adapter wrappers. Embedding-gradient deferral may
+remain enabled on the model; adapter linears always compute their gradients normally.
 For shared-expert adapters with TP greater than one, disable
 `moe_shared_expert_overlap` or exclude the shared-expert projections. Explicitly
 targeting `output_layer` is not supported with `mtp_detach_heads=True`.
+Adapting MLA's `linear_q_up_proj` requires `use_fused_mla_q_uproj=False`, because
+that fused kernel reads the base weights directly and bypasses adapters.

@@ -15,7 +15,7 @@ from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.training.test_peft_backends import make_fused_layer
 
 
-@pytest.mark.parametrize("backend", ["input_regather", "row_a2a"])
+@pytest.mark.parametrize("backend", ["ordinary", "input_regather", "row_a2a"])
 def test_parallel_lora_replay(backend):
     if Utils.world_size < 2:
         pytest.skip("Requires two tensor-parallel ranks")
@@ -35,6 +35,9 @@ def test_parallel_lora_replay(backend):
             params_dtype=torch.bfloat16,
             gradient_accumulation_fusion=False,
         )
+        # Exercise adapter-local isolation from the embedding's deferred-gradient
+        # policy without building the pipeline's embedding/output stages.
+        config.defer_embedding_wgrad_compute = True
         adapter = ParallelLinearAdapter(
             64,
             64,
@@ -45,7 +48,7 @@ def test_parallel_lora_replay(backend):
             row_init_method="normal",
             model_parallel_config=config,
             pg_collection=groups,
-            sequence_parallel_input_regather=not row_parallel,
+            sequence_parallel_input_regather=backend == "input_regather",
             a2a_experimental=row_parallel,
             disable_sequence_parallel_comm=False,
         ).cuda()
@@ -57,7 +60,7 @@ def test_parallel_lora_replay(backend):
             dtype=torch.bfloat16,
             requires_grad=True,
         )
-        if not row_parallel:
+        if backend == "input_regather":
             assert adapter._sequence_parallel_input_regather_eligibility(x) == (True, None)
         assert_module_replays_bit_exact(adapter, (x,), contention=True, what=backend)
     finally:
