@@ -353,12 +353,11 @@ def build_data_parallel_buffer_index(
         if item.numel() < chunk_size_factor:
             fragment_items.append((item_id, item))
         else:
-            item[1:].numel()
             regular_items.append((item_id, item))
 
     # Sort the fragments so that items with larger sizes come first.
     # When filling the remaining space, prioritize placing the larger fragments first.
-    sorted(fragment_items, key=lambda id_item: -id_item[1].numel())
+    fragment_items.sort(key=lambda id_item: -id_item[1].numel())
 
     # For all bucket parameters, add information on the parameter to the item index map,
     # and add the size of the parameter to the bucket.
@@ -1838,7 +1837,7 @@ def _get_parameter_groups(
         for m in module.modules():
             # Skip nested FSDP module, i.e. FSDP modules already have their
             # sub-module parameters registered.
-            if any(is_submodule(module, fsdp_module) for fsdp_module in fsdp_modules):
+            if any(is_submodule(m, fsdp_module) for fsdp_module in fsdp_modules):
                 continue
             # If the sub-module is a FSDP unit module, add its parameter (names)
             # to the list of FSDP units.
@@ -4475,6 +4474,18 @@ class GradReducePipeline:
         # DP-Shard Gradient Reduction
         dp_group = self.get_fsdp_buffer(bucket_group[0]).data_parallel_group
         with torch.cuda.stream(reduce_scatter_stream):
+            unreduced_grad_buckets = None
+            if self.check_nans:
+                # Run NaN/Inf checks before entering _coalescing_manager to avoid host-device
+                # synchronization inside an NCCL coalesced collective group.
+                unreduced_grad_buckets = {}
+                for bucket_id in bucket_group:
+                    gbuf = self.get_fsdp_buffer(bucket_id)
+                    unreduced_grad_bucket = gbuf.fetch_bucket(
+                        dtype=mp_policy.grad_comm_dtype if gbuf.is_data_distributed else None
+                    )
+                    unreduced_grad_buckets[bucket_id] = unreduced_grad_bucket
+                    _check_nan_in_bucket_grad(gbuf, unreduced_grad_bucket)
             with _coalescing_manager(dp_group):
                 # List of gradient accumulation closure tasks.
                 # (grad_buffer, reduced_grad)
@@ -4486,9 +4497,12 @@ class GradReducePipeline:
                     gbuf = self.get_fsdp_buffer(bucket_id)
 
                     # Get the unreduced gradients associated with the gradient buffer.
-                    unreduced_grad_bucket = gbuf.fetch_bucket(
-                        dtype=mp_policy.grad_comm_dtype if gbuf.is_data_distributed else None
-                    )
+                    if unreduced_grad_buckets is not None:
+                        unreduced_grad_bucket = unreduced_grad_buckets[bucket_id]
+                    else:
+                        unreduced_grad_bucket = gbuf.fetch_bucket(
+                            dtype=mp_policy.grad_comm_dtype if gbuf.is_data_distributed else None
+                        )
                     # NOTE(@cspades): `no_shard` or `optim`
                     # Un-sharded gradient buffers accumulate un-reduced gradients locally
                     # without allocating an un-sharded buffer. For custom communication
@@ -5373,6 +5387,30 @@ def _check_nan_in_grad(grad: torch.Tensor):
         raise ValueError(
             f"[Megatron-FSDP](check_for_nan_in_grad=True) Detected NaN or Inf in wgrad: {grad}"
         )
+
+
+def _check_nan_in_bucket_grad(gbuf: DataParallelBuffer, bucket: Bucket):
+    """
+    Check if there are any NaN or Inf in the gradient items of a bucket.
+
+    For sharded buffers, temporary communication buckets are allocated uninitialized, so
+    any padding slots outside the active parameter slices are skipped.
+    """
+    if gbuf.is_data_distributed:
+        total_item_numel = sum(item_index.size for item_index in gbuf.item_index_map.values())
+        if total_item_numel < bucket.data.numel():
+            item_grads = [
+                gbuf.get_item_from_bucket(bucket, item_id) for item_id in gbuf.item_index_map
+            ]
+            if len(item_grads) == 1:
+                _check_nan_in_grad(item_grads[0])
+            elif item_grads:
+                item_norms = torch.stack(torch._foreach_norm(item_grads))
+                if not torch.isfinite(item_norms).all():
+                    for item_grad in item_grads:
+                        _check_nan_in_grad(item_grad)
+            return
+    _check_nan_in_grad(bucket.data)
 
 
 def check_gpu_memory(threshold=0.9):
