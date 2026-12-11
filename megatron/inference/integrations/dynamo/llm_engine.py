@@ -108,6 +108,10 @@ class MegatronLLMEngine(LLMEngine):
         self._request_waiters: dict[str, set[asyncio.Future]] = {}
         self._engine_progress = 0
         self._request_ids: dict[str, set[int]] = {}
+        # Prefill results and handoff claims not yet delivered or handed to a release task.
+        # abort() unregisters an attempt's waiter at once, so drain() waits on these until
+        # the attempt schedules its release.
+        self._unreleased_handoffs: set[asyncio.Task] = set()
         self.worker_id: Optional[int] = None
 
     @classmethod
@@ -351,6 +355,7 @@ class MegatronLLMEngine(LLMEngine):
             # prefill finish and retain an owner that can release its KV/SSM state.
             # The engine request is therefore never aborted; abort() cancels the waiter.
             result_task = asyncio.create_task(self._collect_prefill_result(stream))
+            self._unreleased_handoffs.add(result_task)
             waiter = asyncio.shield(result_task)
             _add_attempt(self._request_waiters, context_id, waiter)
             delivered = False
@@ -373,6 +378,8 @@ class MegatronLLMEngine(LLMEngine):
                     ),
                 }
                 delivered = True
+                # Decode now owns the release.
+                self._unreleased_handoffs.discard(result_task)
                 yield {
                     "token_ids": [],
                     "index": 0,
@@ -390,6 +397,7 @@ class MegatronLLMEngine(LLMEngine):
                 _remove_attempt(self._request_waiters, context_id, waiter)
                 if not delivered:
                     self._schedule_cleanup(self._release_cancelled_prefill(result_task))
+                self._unreleased_handoffs.discard(result_task)
             return
 
         release: dict[str, Any] = {}
@@ -400,6 +408,7 @@ class MegatronLLMEngine(LLMEngine):
             # The source keeps ownership independently of this adapter. Claim it
             # before submitting reads; cancellation must not discard the claim ACK.
             claim_task = asyncio.create_task(self._claim_remote_handoff(release))
+            self._unreleased_handoffs.add(claim_task)
             waiter = asyncio.shield(claim_task)
             _add_attempt(self._request_waiters, context_id, waiter)
             try:
@@ -413,6 +422,7 @@ class MegatronLLMEngine(LLMEngine):
                 raise
             finally:
                 _remove_attempt(self._request_waiters, context_id, waiter)
+                self._unreleased_handoffs.discard(claim_task)
             stream = self.client.add_request_with_kv_handoff_streaming(
                 token_ids, params, disagg.get("kv_meta") or {}, list(disagg.get("block_ids") or [])
             )
@@ -780,7 +790,12 @@ class MegatronLLMEngine(LLMEngine):
 
     async def drain(self) -> None:
         deadline = asyncio.get_running_loop().time() + self.config.drain_timeout
-        while self._request_ids or self._request_waiters or self._cleanup_tasks:
+        while (
+            self._request_ids
+            or self._request_waiters
+            or self._unreleased_handoffs
+            or self._cleanup_tasks
+        ):
             if asyncio.get_running_loop().time() >= deadline:
                 logger.warning("Timed out draining Megatron requests")
                 return

@@ -1010,13 +1010,15 @@ async def test_unreachable_release_source_does_not_block_other_sources():
 
 
 @pytest.mark.asyncio
-async def test_shutdown_drains_cancelled_prefill_before_stopping_engine():
+@pytest.mark.parametrize("aborted", [False, True], ids=["shutdown", "abort-then-shutdown"])
+async def test_shutdown_drains_cancelled_prefill_before_stopping_engine(aborted):
     stream = AsyncStream(1, MagicMock())
     engine = MegatronLLMEngine(_config("prefill"))
     engine._engine_endpoint = _endpoint()
     client = MagicMock(add_request_streaming=MagicMock(return_value=stream))
     engine.client = client
-    generation = engine.generate({"token_ids": [1]}, _Context())
+    context = _Context()
+    generation = engine.generate({"token_ids": [1]}, context)
     consumer = asyncio.create_task(anext(generation))
     await asyncio.sleep(0)
 
@@ -1026,6 +1028,9 @@ async def test_shutdown_drains_cancelled_prefill_before_stopping_engine():
         stream.finish()
 
     completion = asyncio.create_task(finish_prefill())
+    if aborted:
+        # The abort unregisters the attempt's waiter before its release task exists.
+        await engine.abort(context)
     await engine.cleanup()
     await completion
     with pytest.raises(asyncio.CancelledError):
@@ -1033,6 +1038,42 @@ async def test_shutdown_drains_cancelled_prefill_before_stopping_engine():
     names = [call[0] for call in client.mock_calls]
     assert names.index("release_handoff") < names.index("stop_engines")
     client.release_handoff.assert_called_once_with(99)
+    assert not engine._cleanup_tasks
+
+
+@pytest.mark.asyncio
+async def test_shutdown_drains_aborted_claim_before_stopping_engine():
+    # A decode attempt aborted while its claim is in flight, just before shutdown: its
+    # unsubmitted handoff is released before the engines stop.
+    claimed = asyncio.get_running_loop().create_future()
+    engine = MegatronLLMEngine(_config("decode"))
+    client = MagicMock()
+    engine.client = client
+
+    async def claim(_release):
+        await claimed
+
+    async def release_unsubmitted(claim_task, _release):
+        await claim_task
+        client.release_unsubmitted()
+
+    engine._claim_remote_handoff = claim
+    engine._release_unsubmitted_handoff = release_unsubmitted
+    context = _Context()
+    with patch(
+        "megatron.inference.integrations.dynamo.llm_engine.require_prefill_result", return_value={}
+    ):
+        generation = engine.generate({"token_ids": [1]}, context)
+        consumer = asyncio.create_task(anext(generation))
+        await asyncio.sleep(0)
+        asyncio.get_running_loop().call_later(0.01, claimed.set_result, None)
+        await engine.abort(context)
+        await engine.cleanup()
+    with pytest.raises(asyncio.CancelledError):
+        await consumer
+    names = [call[0] for call in client.mock_calls]
+    assert names.index("release_unsubmitted") < names.index("stop_engines")
+    client.add_request_with_kv_handoff_streaming.assert_not_called()
     assert not engine._cleanup_tasks
 
 
