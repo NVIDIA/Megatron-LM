@@ -33,7 +33,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     save_checkpoint,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
-    attach_uneven_dtensor_metadata,
+    checkpointable_state_dicts,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
     preprocess_state_dict_for_uneven_dtensor,
@@ -482,15 +482,15 @@ def test_metadata_attach_issues_no_collectives(
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
 
     def _fail(*args, **kwargs):
-        raise AssertionError("Attaching chunk metadata must not issue a collective.")
+        raise AssertionError("Deriving checkpoint coordinates must not issue a collective.")
 
     # Collectives the chunk metadata must not need. Megatron-FSDP's stable helper recovers each
     # shard's offset with one all_gather_object per DTensor; this path derives it from the layout.
     for name in ("all_gather", "all_gather_object", "all_gather_into_tensor", "all_reduce"):
         monkeypatch.setattr(dist, name, _fail)
-    attach_uneven_dtensor_metadata(model, model_state_dict, optimizer_state_dict)
+    model_view, _ = checkpointable_state_dicts(model, model_state_dict, optimizer_state_dict)
 
-    assert model_state_dict.keys() == dict(model.named_parameters()).keys()
+    assert model_view.keys() == dict(model.named_parameters()).keys()
 
 
 @pytest.mark.parametrize("ep_size", [1, 2, 4])

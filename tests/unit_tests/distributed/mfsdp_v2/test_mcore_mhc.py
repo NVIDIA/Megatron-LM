@@ -11,7 +11,7 @@ from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
-    chunk_metadata_by_fqn,
+    checkpointable_tensors_by_fqn,
 )
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -202,9 +202,12 @@ def test_mhc_training_matches_reference(process_group_collection, recompute_mhc,
     # chunks with the corresponding reference slices, including empty shards.
     reference_slices = {
         name: tuple(
-            slice(offset, offset + size) for offset, size in zip(chunk.offsets, chunk.sizes)
+            slice(offset, offset + size)
+            for offset, size in zip(
+                shard.global_offsets[0] if shard.numel() else (0,) * shard.ndim, shard.shape
+            )
         )
-        for name, chunk in chunk_metadata_by_fqn(model.module).items()
+        for name, shard in checkpointable_tensors_by_fqn(model.module).items()
     }
     # Identical inputs across ranks make averaged FSDP gradients match the reference.
     for _ in range(3):

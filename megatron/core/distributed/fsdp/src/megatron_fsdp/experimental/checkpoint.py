@@ -21,9 +21,10 @@ on the same device mesh. The standard DCP state-dict helpers
 :func:`~torch.distributed.checkpoint.state_dict.get_optimizer_state_dict`) expose those as FQN-keyed
 DTensors and initialize the (empty) optimizer state on load, so we do not reimplement that here.
 
-The one Megatron-FSDP-specific step is :func:`attach_uneven_dtensor_metadata`, which describes each
-parameter's true position inside its packed parameter-group buffer. Without it the default planner
-assumes canonical ``Shard(0)`` offsets and silently corrupts the checkpoint.
+The one Megatron-FSDP-specific step is :func:`checkpointable_state_dicts`, which exposes each
+parameter's shard as a ``CheckpointableTensor`` carrying its true position inside its packed
+parameter-group buffer. Without it the default planner assumes canonical ``Shard(0)`` offsets and
+silently corrupts the checkpoint.
 """
 
 import os
@@ -39,7 +40,7 @@ from torch.distributed.checkpoint.state_dict import (
 
 from .optimizer import init_optimizer_state
 from .parameter_group import sync_model_weights_from_main_weights
-from .uneven_dtensor import attach_uneven_dtensor_metadata
+from .uneven_dtensor import checkpointable_state_dicts
 
 __all__ = ["save_checkpoint", "load_checkpoint"]
 
@@ -56,10 +57,10 @@ def save_checkpoint(
     """
     model_state_dict = get_model_state_dict(model)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    attach_uneven_dtensor_metadata(model, model_state_dict, optimizer_state_dict)
-    dcp.save(
-        {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
+    model_view, optimizer_view = checkpointable_state_dicts(
+        model, model_state_dict, optimizer_state_dict
     )
+    dcp.save({"model": model_view, "optimizer": optimizer_view}, checkpoint_id=checkpoint_dir)
 
 
 def load_checkpoint(
@@ -81,10 +82,10 @@ def load_checkpoint(
     init_optimizer_state(optimizer)
     model_state_dict = get_model_state_dict(model)
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    attach_uneven_dtensor_metadata(model, model_state_dict, optimizer_state_dict)
-    dcp.load(
-        {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
+    model_view, optimizer_view = checkpointable_state_dicts(
+        model, model_state_dict, optimizer_state_dict
     )
+    dcp.load({"model": model_view, "optimizer": optimizer_view}, checkpoint_id=checkpoint_dir)
     set_model_state_dict(model, model_state_dict)
     set_optimizer_state_dict(model, optimizer, optimizer_state_dict)
     sync_model_weights_from_main_weights(model.parameters())

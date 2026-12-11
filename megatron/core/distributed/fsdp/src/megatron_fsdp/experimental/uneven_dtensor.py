@@ -23,9 +23,8 @@ mis-place every packed shard and silently corrupt the checkpoint.
 
 This module derives each shard's true position from the :class:`~.layout.GlobalLayout`.
 The layout records each tensor's offset in the packed buffer, and the buffer records the rank's
-owned range. The coordinate calculation is local. Training checkpoints pass the resulting
-coordinates to DCP through ``CheckpointableTensor``; the standalone checkpoint API can attach them
-through DTensor's DCP hooks.
+owned range. The coordinate calculation is local. Checkpoints pass the resulting
+coordinates to DCP through ``CheckpointableTensor``.
 
 The same packing means a sharded parameter cannot be gathered with ``DTensor.full_tensor()``.
 :func:`uneven_dtensor_to_full_tensor` gathers it through the buffer that backs it instead.
@@ -36,12 +35,6 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.distributed.checkpoint.metadata import (
-    ChunkStorageMetadata,
-    MetadataIndex,
-    TensorProperties,
-)
-from torch.distributed.checkpoint.planner import TensorWriteData, WriteItem, WriteItemType
 from torch.distributed.tensor import DTensor, Replicate
 
 from .dbuffer import DBuffer
@@ -50,8 +43,8 @@ from .module import FsdpModule
 from .parameter_group import get_containing_parameter_group
 
 __all__ = [
-    "attach_uneven_dtensor_metadata",
-    "chunk_metadata_by_fqn",
+    "checkpointable_state_dicts",
+    "checkpointable_tensors_by_fqn",
     "uneven_dtensor_to_full_tensor",
 ]
 
@@ -83,47 +76,6 @@ def _dbuffer_row_range(buffer: DBuffer, index: int) -> tuple[int, int]:
         rows = shape.numel() // row_size
         return (0 if buffer.offset < buffer.layout.tensor_to_offset[index] else rows), 0
     return (owned_range.tensor_relative_offset // row_size, owned_range.numel // row_size)
-
-
-def _dbuffer_chunk_metadata(buffer: DBuffer, index: int) -> ChunkStorageMetadata:
-    """Return the chunk of logical tensor ``index`` this rank holds in ``buffer``."""
-    row_offset, rows = _dbuffer_row_range(buffer, index)
-    return _build_chunk_metadata(
-        row_offset=row_offset, rows=rows, shape=buffer.layout.tensor_shapes[index]
-    )
-
-
-def chunk_metadata_by_fqn(model: nn.Module) -> dict[str, ChunkStorageMetadata]:
-    """Return this rank's chunk of every Megatron-FSDP parameter in ``model``, keyed by FQN.
-
-    The keys are the parameter FQNs that torch's DCP state-dict helpers use for both the model
-    state dict and the per-parameter entries of the optimizer state dict.
-
-    Args:
-        model: A module tree that has been sharded with :func:`~.fully_shard.fully_shard`.
-
-    Returns:
-        Chunk metadata for each sharded parameter, and nothing for parameters FSDP does not own.
-        Tied parameters appear once per FQN, all sharing the one chunk of the buffer entry that
-        backs them.
-    """
-    # Keyed by tensor, which hashes and compares by identity, as torch.optim keys its state.
-    metadata_by_parameter: dict[torch.Tensor, ChunkStorageMetadata] = {}
-    for module in model.modules():
-        if not isinstance(module, FsdpModule):
-            continue
-        for parameter_group in module.parameter_groups:
-            for index, fsdp_parameter in enumerate(parameter_group.fsdp_parameters):
-                metadata_by_parameter[fsdp_parameter.sharded] = _dbuffer_chunk_metadata(
-                    parameter_group.main_weight, index
-                )
-    # Tied parameters share one nn.Parameter under several FQNs, and the state dict carries an
-    # entry for each of them, so iterate without deduplicating.
-    return {
-        fqn: metadata_by_parameter[parameter]
-        for fqn, parameter in model.named_parameters(remove_duplicate=False)
-        if parameter in metadata_by_parameter
-    }
 
 
 def _annotate_checkpointable_tensor(
@@ -204,24 +156,50 @@ def split_checkpointable_tensor(
     return sections
 
 
-def attach_uneven_dtensor_metadata(
-    model: nn.Module, model_state_dict: dict[str, Any], optimizer_state_dict: dict[str, Any]
-) -> None:
-    """Attach Megatron-FSDP chunk metadata to the sharded DTensors DCP will save or load.
+def checkpointable_tensors_by_fqn(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Return each Megatron-FSDP parameter's CheckpointableTensor, keyed by parameter FQN.
 
-    Optimizer state is allocated as ``zeros_like`` of a sharded parameter, so it shares that
-    parameter's chunk.
-
-    Args:
-        model: The sharded module tree the state dicts were taken from.
-        model_state_dict: Model state dict from
-            :func:`~torch.distributed.checkpoint.state_dict.get_model_state_dict`.
-        optimizer_state_dict: Optimizer state dict from
-            :func:`~torch.distributed.checkpoint.state_dict.get_optimizer_state_dict`.
+    These are the FQNs that torch's DCP state-dict helpers use for the model state dict and the
+    per-parameter entries of the optimizer state dict. Tied parameters appear once per FQN.
     """
-    metadata_by_fqn = chunk_metadata_by_fqn(model)
-    _attach_by_fqn(model_state_dict, metadata_by_fqn)
-    _attach_by_fqn(optimizer_state_dict[_OPTIMIZER_STATE_KEY], metadata_by_fqn)
+    shards = checkpointable_tensors_by_parameter(model)
+    return {
+        fqn: shards[parameter]
+        for fqn, parameter in model.named_parameters(remove_duplicate=False)
+        if parameter in shards
+    }
+
+
+def checkpointable_state_dicts(
+    model: nn.Module, model_state_dict: dict[str, Any], optimizer_state_dict: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the model and optimizer state dicts with DTensors replaced by CheckpointableTensors.
+
+    The returned tensors share storage with the DTensors' local shards, so a DCP load into them
+    updates the originals in place. The inputs are not modified.
+    """
+    shards = checkpointable_tensors_by_fqn(model)
+
+    def convert(fqn: str, tensor: Any) -> Any:
+        if not isinstance(tensor, DTensor):
+            return tensor
+        if fqn not in shards:
+            raise KeyError(
+                f"[Megatron-FSDP] No buffer layout for DTensor {fqn!r}. Distributed "
+                "checkpointing supports DTensors sharded by Megatron-FSDP only."
+            )
+        return checkpointable_like(tensor, shards[fqn])
+
+    return (
+        {fqn: convert(fqn, tensor) for fqn, tensor in model_state_dict.items()},
+        {
+            **optimizer_state_dict,
+            _OPTIMIZER_STATE_KEY: {
+                fqn: {key: convert(fqn, tensor) for key, tensor in state.items()}
+                for fqn, state in optimizer_state_dict[_OPTIMIZER_STATE_KEY].items()
+            },
+        },
+    )
 
 
 def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
@@ -274,65 +252,3 @@ def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
     # when gathering every parameter of a group.
     replicated = main_weight.redistribute((Replicate(),) * main_weight.mesh.ndim)
     return replicated.get_tensor_view(index).clone()
-
-
-def _build_chunk_metadata(row_offset: int, rows: int, shape: torch.Size) -> ChunkStorageMetadata:
-    """Build chunk metadata for a dim-0 row range of a tensor of shape ``shape``."""
-    # RowAtomic placements only shard dim 0, so every other dimension is fully owned from offset 0.
-    return ChunkStorageMetadata(
-        offsets=(row_offset, *(0,) * (len(shape) - 1)), sizes=(rows, *shape[1:])
-    )
-
-
-def _attach_by_fqn(
-    state_dict: dict[str, Any], metadata_by_fqn: dict[str, ChunkStorageMetadata]
-) -> None:
-    """Attach chunk metadata to the DTensors of a parameter-FQN-keyed state dict.
-
-    Each value is either a parameter's tensor, as in a model state dict, or a mapping of that
-    parameter's state tensors, as in the per-parameter entries of an optimizer state dict.
-    """
-    for fqn, value in state_dict.items():
-        tensors = value.values() if isinstance(value, dict) else (value,)
-        for tensor in tensors:
-            if not isinstance(tensor, DTensor):
-                continue
-            if fqn not in metadata_by_fqn:
-                raise KeyError(
-                    f"[Megatron-FSDP] No chunk metadata for DTensor {fqn!r}. Distributed "
-                    "checkpointing supports DTensors sharded by Megatron-FSDP only."
-                )
-            _attach_dcp_hooks(tensor, metadata_by_fqn[fqn])
-
-
-def _attach_dcp_hooks(dtensor: DTensor, chunk: ChunkStorageMetadata) -> None:
-    """Override a DTensor's DCP placement with ``chunk``."""
-    local_shape = tuple(dtensor.to_local().shape)
-    if tuple(chunk.sizes) != local_shape:
-        raise RuntimeError(
-            f"[Megatron-FSDP] Chunk size {tuple(chunk.sizes)} does not match the local shard "
-            f"shape {local_shape} of a DTensor with global shape {tuple(dtensor.shape)}."
-        )
-
-    def create_chunk_list() -> list[ChunkStorageMetadata]:
-        return [chunk]
-
-    def create_write_items(fqn: str, tensor: DTensor) -> list[WriteItem]:
-        local_tensor = tensor.to_local()
-        if local_tensor.numel() == 0:
-            # This rank holds none of the tensor, so it writes nothing.
-            return []
-        return [
-            WriteItem(
-                type=WriteItemType.SHARD,
-                index=MetadataIndex(fqn, chunk.offsets),
-                tensor_data=TensorWriteData(
-                    chunk=chunk,
-                    properties=TensorProperties.create_from_tensor(local_tensor),
-                    size=tensor.size(),
-                ),
-            )
-        ]
-
-    dtensor._local_tensor.__create_chunk_list__ = create_chunk_list
-    dtensor._local_tensor.__create_write_items__ = create_write_items
