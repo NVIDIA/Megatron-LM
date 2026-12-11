@@ -955,8 +955,10 @@ def test_router_gating_linear_grad_fanin_replays():
         fanin = GradFanIn(i)
         with moe_utils.router_input_grad_fanin(fanin):
             logits = moe_utils.router_gating_linear(i, w, None, torch.bfloat16)
-        # The tap is created last, so its gradient seeds the sum and the GEMM accumulates.
-        return logits, grad_fanin_tap(i, fanin) * 2.0
+            logits2 = moe_utils.router_gating_linear(i, w, None, torch.bfloat16)
+        # The tap is created last, so its read-only gradient arrives first. The second GEMM
+        # adds it into its own output; the first GEMM then accumulates in its epilogue.
+        return logits, logits2, grad_fanin_tap(i, fanin) * 2.0
 
     assert_replays_bit_exact(
         fn, (inp, weight), replays=3, contention=True, what="router_gating_linear[grad fan-in]"

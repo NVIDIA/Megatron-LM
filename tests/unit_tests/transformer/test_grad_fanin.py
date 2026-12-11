@@ -12,6 +12,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.grad_fanin import GradFanIn, attach_grad_fanin, grad_fanin_tap
+from megatron.core.transformer.moe import moe_utils
 from megatron.core.transformer.moe.moe_utils import router_gating_linear, router_input_grad_fanin
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -49,8 +50,8 @@ class _FinishSpy:
     def __enter__(self):
         spy = self
 
-        def finish(fanin, grad, accumulated):
-            out = spy._orig(fanin, grad, accumulated)
+        def finish(fanin, grad, accumulated, owned=False):
+            out = spy._orig(fanin, grad, accumulated, owned=owned)
             spy.calls.append((accumulated, out is not None))
             return out
 
@@ -77,49 +78,78 @@ class TestGradFanIn:
         torch.testing.assert_close(out, (grads[2] + grads[0]) + grads[1], rtol=0, atol=0)
         assert not fanin.matches(x)  # backward started: no new consumers
 
-    def test_shared_gradient_is_not_written_in_place(self):
-        """A contribution whose storage is shared is never handed out as an in-place target."""
-        x = torch.zeros(8, 4, device="cuda")
-        shared = torch.randn(8, 4, device="cuda")
-        alias = shared.view(-1)  # keeps the storage shared
-        snapshot = shared.clone()
+    def test_unowned_contribution_is_never_written(self):
+        """A contribution without ``owned`` or ``accumulated`` is only read."""
+        x = torch.zeros(8, 4)
+        first, second, third = (torch.randn(8, 4) for _ in range(3))
+        snapshots = [t.clone() for t in (first, second, third)]
+        fanin = GradFanIn(x)
+        for _ in range(3):
+            fanin.add_consumer()
+        assert fanin.finish(first, accumulated=False) is None
+        assert fanin.accum_target() is None
+        assert fanin.partial_sum() is first
+        assert fanin.finish(second, accumulated=False) is None
+        out = fanin.finish(third, accumulated=False)
+        for t, snapshot in zip((first, second, third), snapshots):
+            torch.testing.assert_close(t, snapshot, rtol=0, atol=0)
+        assert all(out is not t for t in (first, second, third))
+        torch.testing.assert_close(out, (first + second) + third, rtol=0, atol=0)
+
+    def test_owned_contribution_is_written_in_place(self):
+        """An owned first contribution becomes the writable running sum."""
+        x = torch.zeros(8, 4)
+        owned, other = torch.randn(8, 4), torch.randn(8, 4)
+        expected, other_snapshot = owned + other, other.clone()
         fanin = GradFanIn(x)
         fanin.add_consumer()
         fanin.add_consumer()
-        fanin.finish(shared, accumulated=False)
-        assert fanin.accum_target() is None
-        assert fanin.partial_sum() is shared
-        other = torch.randn(8, 4, device="cuda")
+        fanin.finish(owned, accumulated=False, owned=True)
+        assert fanin.accum_target() is owned
         out = fanin.finish(other, accumulated=False)
-        torch.testing.assert_close(shared, snapshot, rtol=0, atol=0)
-        torch.testing.assert_close(out, snapshot + other, rtol=0, atol=0)
-        del alias
+        assert out is owned
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        torch.testing.assert_close(other, other_snapshot, rtol=0, atol=0)
 
-    def test_exclusive_gradient_is_writable(self):
-        x = torch.zeros(8, 4, device="cuda")
+    def test_owned_contribution_absorbs_read_only_sum(self):
+        """A read-only sum is added into a later owned contribution, with no new buffer."""
+        x = torch.zeros(8, 4)
+        shared, owned = torch.randn(8, 4), torch.randn(8, 4)
+        expected, shared_snapshot = owned + shared, shared.clone()
+        fanin = GradFanIn(x)
+        for _ in range(3):
+            fanin.add_consumer()
+        fanin.finish(shared, accumulated=False)
+        fanin.finish(owned, accumulated=False, owned=True)
+        assert fanin.accum_target() is owned
+        torch.testing.assert_close(owned, expected, rtol=0, atol=0)
+        torch.testing.assert_close(shared, shared_snapshot, rtol=0, atol=0)
+        out = fanin.finish(None, accumulated=False)
+        assert out is owned
+
+    def test_accumulated_contribution_is_writable(self):
+        x = torch.zeros(8, 4)
+        shared = torch.randn(8, 4)
+        fanin = GradFanIn(x)
+        for _ in range(3):
+            fanin.add_consumer()
+        fanin.finish(shared, accumulated=False)
+        summed = fanin.partial_sum() + torch.randn(8, 4)  # e.g. rmsnorm_bwd_add output
+        fanin.finish(summed, accumulated=True)
+        assert fanin.accum_target() is summed
+
+    def test_finish_accepts_positional_and_keyword_accumulated(self):
+        """Callers that do not pass ``owned`` (e.g. Transformer Engine) keep working."""
+        x = torch.zeros(4)
         fanin = GradFanIn(x)
         fanin.add_consumer()
         fanin.add_consumer()
-        fanin.finish(torch.randn(8, 4, device="cuda"), accumulated=False)
-        assert fanin.accum_target() is not None
-
-    def test_reshaped_gradient_is_writable(self):
-        """The gradient of a reshape is a view; with no other user of its base it is writable."""
-        x = torch.zeros(8, 4, device="cuda")
-        fanin = GradFanIn(x)
-        fanin.add_consumer()
-        fanin.add_consumer()
-        fanin.finish(torch.randn(32, device="cuda").view(8, 4), accumulated=False)
-        assert fanin.accum_target() is not None
-
-    def test_slice_of_larger_buffer_is_not_writable(self):
-        x = torch.zeros(8, 4, device="cuda")
-        buffer = torch.randn(64, 4, device="cuda")
-        fanin = GradFanIn(x)
-        fanin.add_consumer()
-        fanin.add_consumer()
-        fanin.finish(buffer[:8], accumulated=False)
+        a, b = torch.ones(4), torch.ones(4)
+        assert fanin.finish(a, False) is None
         assert fanin.accum_target() is None
+        out = fanin.finish(b, accumulated=False)
+        torch.testing.assert_close(out, torch.full((4,), 2.0), rtol=0, atol=0)
+        torch.testing.assert_close(a, torch.ones(4), rtol=0, atol=0)
 
     def test_matches_requires_same_tensor(self):
         x = torch.zeros(4, device="cuda")
@@ -165,6 +195,64 @@ class TestGradFanIn:
         assert not attach.joined and fanin.num_consumers == 0
 
 
+class _AccumulatingLinear(torch.autograd.Function):
+    """``x @ w.t()`` whose input gradient joins a fan-in like a GEMM with ``accumulate=True``."""
+
+    @staticmethod
+    def forward(ctx, x, w, fanin, log):
+        fanin.add_consumer()
+        ctx.save_for_backward(w)
+        ctx.fanin, ctx.log = fanin, log
+        return x @ w.t()
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (w,) = ctx.saved_tensors
+        fanin, ctx.fanin = ctx.fanin, None
+        dx = grad_out @ w
+        acc = fanin.accum_target()
+        ctx.log.append(acc is not None)
+        if acc is not None:
+            acc.add_(dx)  # In place, like a GEMM epilogue with accumulate=True.
+            return fanin.finish(acc, accumulated=True), None, None, None
+        return fanin.finish(dx, accumulated=False, owned=True), None, None, None
+
+
+class TestSharedGradientRegression:
+    """Autograd can give the same gradient tensor to a tap and to another branch (CPU test)."""
+
+    @pytest.mark.parametrize("extra_consumer", [False, True])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_fanin_does_not_modify_gradient_of_other_branch(self, dtype, extra_consumer):
+        rows, hidden = 4, 8
+        x = torch.randn(rows, hidden, dtype=dtype, requires_grad=True)
+        z = torch.randn(rows, hidden, dtype=dtype, requires_grad=True)
+        weight = torch.full((1, hidden), 2.0, dtype=dtype)
+        seen_by_z = []
+        z.register_hook(seen_by_z.append)
+        accumulated_log = []
+        fanin = GradFanIn(x)
+        outputs = []
+        if extra_consumer:
+            # Created first, so it reports last and gets a writable sum: dx = 3 * 4 = 12.
+            outputs.append(_AccumulatingLinear.apply(x, weight * 2, fanin, accumulated_log))
+        # Router gating GEMM on its torch.mm path (runs on CPU): dx = 3 * 2 = 6.
+        with mock.patch.object(moe_utils, "te_general_gemm", None):
+            with router_input_grad_fanin(fanin):
+                outputs.append(router_gating_linear(x, weight, None, dtype))
+            # Created last, so the tap reports first. AddBackward gives the same gradient
+            # tensor (all 3) to the tap and to z.
+            outputs.append(grad_fanin_tap(x, fanin) + z)
+            torch.autograd.backward(outputs, [torch.full_like(t, 3.0) for t in outputs])
+
+        torch.testing.assert_close(seen_by_z[0], torch.full_like(z, 3.0), rtol=0, atol=0)
+        torch.testing.assert_close(z.grad, torch.full_like(z, 3.0), rtol=0, atol=0)
+        expected_dx = 3.0 + 6.0 + (12.0 if extra_consumer else 0.0)
+        torch.testing.assert_close(x.grad, torch.full_like(x, expected_dx), rtol=0, atol=0)
+        # The router output (owned) made the sum writable for the last consumer.
+        assert accumulated_log == ([True] if extra_consumer else [])
+
+
 @requires_te
 class TestRouterGatingFanIn:
     """The router gating input-gradient GEMM accumulates into the fan-in."""
@@ -194,15 +282,38 @@ class TestRouterGatingFanIn:
         with _FinishSpy() as spy:
             got = self._run(x, weight, dy_branch, dy_logits, router_dtype, fused=True)
         torch.testing.assert_close(weight.grad, ref_wgrad, rtol=0, atol=0)
-        if router_dtype == torch.bfloat16:
-            # Tap first, then the GEMM accumulates in its epilogue (one rounding instead of two).
-            assert spy.calls == [(False, False), (True, True)]
-            torch.testing.assert_close(got.float(), ref.float(), rtol=1.6e-2, atol=1e-2)
-            assert _rel_err(got, ref) < 4e-3
-        else:
-            # FP32 router output: no epilogue accumulation; same bf16 add as autograd.
-            assert spy.calls == [(False, False), (False, True)]
-            torch.testing.assert_close(got, ref, rtol=0, atol=0)
+        # The tap reports first and its gradient is read only, so the GEMM does not accumulate
+        # in its epilogue; it adds the partial sum into its own output, the same bf16 add as
+        # autograd.
+        assert spy.calls == [(False, False), (False, True)]
+        torch.testing.assert_close(got, ref, rtol=0, atol=0)
+
+    def test_second_gemm_accumulates_in_epilogue(self):
+        """After an owned contribution the sum is writable; the next GEMM accumulates."""
+        torch.manual_seed(0)
+        x = torch.randn(self.S, 2, self.H, device="cuda", dtype=torch.bfloat16)
+        weights = [
+            torch.randn(self.E, self.H, device="cuda", dtype=torch.bfloat16) for _ in range(2)
+        ]
+        dy_branch = torch.randn_like(x)
+        dy_logits = [torch.randn(self.S, 2, self.E, device="cuda", dtype=torch.bfloat16)] * 2
+
+        def run(fused):
+            inp = x.detach().requires_grad_()
+            fanin = GradFanIn(inp) if fused else None
+            with router_input_grad_fanin(fanin):
+                logits = [router_gating_linear(inp, w, None, torch.bfloat16) for w in weights]
+            branch = grad_fanin_tap(inp, fanin) if fused else inp
+            torch.autograd.backward([branch * 2.0] + logits, [dy_branch] + dy_logits)
+            return inp.grad
+
+        ref = run(fused=False)
+        with _FinishSpy() as spy:
+            got = run(fused=True)
+        # Tap (read only), second GEMM (owned output), first GEMM accumulates in its epilogue.
+        assert spy.calls == [(False, False), (False, False), (True, True)]
+        torch.testing.assert_close(got.float(), ref.float(), rtol=1.6e-2, atol=1e-2)
+        assert _rel_err(got, ref) < 4e-3
 
     def test_other_input_does_not_join(self):
         x = torch.randn(16, self.H, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -306,7 +417,9 @@ class TestTransformerLayerFanIn:
         expected = 3 if TE_HAS_GRAD_FANIN else 2
         assert len(calls) == expected
         assert sum(returned for _, returned in calls) == 1
-        assert any(accumulated for accumulated, _ in calls), calls
+        # The tap reports first and is read only. Only a third consumer (the shared-expert fc1
+        # or the router, whichever reports last) finds a writable sum and accumulates.
+        assert any(accumulated for accumulated, _ in calls) == bool(TE_HAS_GRAD_FANIN), calls
 
     @requires_te_fanin
     def test_attn_residual_fanin(self):

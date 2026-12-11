@@ -1752,8 +1752,9 @@ def router_input_grad_fanin(fanin: Optional[GradFanIn]):
     """Let the router gating GEMMs run in this block join ``fanin``.
 
     A gating GEMM joins only if its input is the fan-in's source tensor. Its input-gradient
-    GEMM then accumulates into the fan-in's running sum (``accumulate=True``) when the router
-    dtype equals the input dtype, instead of autograd adding it with a separate kernel.
+    GEMM then accumulates into the fan-in's running sum (``accumulate=True``) when the sum is
+    writable and the router dtype equals the input dtype. Otherwise it adds a read-only sum
+    into its own GEMM output, instead of autograd adding it into a new buffer.
     """
     global _ROUTER_INPUT_GRAD_FANIN
     prev, _ROUTER_INPUT_GRAD_FANIN = _ROUTER_INPUT_GRAD_FANIN, fanin
@@ -1878,7 +1879,9 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
         grad_input = grad_input.view(*inp_shape)
         if grad_fanin is not None:
-            grad_input = grad_fanin.finish(grad_input, accumulated=accumulated)
+            # Without accumulation, grad_input is the new output of the GEMM above (or a cast
+            # or view of it) that nothing else references, so the fan-in may write into it.
+            grad_input = grad_fanin.finish(grad_input, accumulated=accumulated, owned=True)
         return grad_input, grad_weight, grad_bias, None, None
 
 

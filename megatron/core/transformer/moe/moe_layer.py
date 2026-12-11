@@ -585,8 +585,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         ``shared_experts_compute``, ``route`` and ``preprocess`` receive the same layer input
         (in an order that depends on the schedule); the first of them creates the fan-in and
         the others find it again by tensor identity. The dispatch path joins through an
-        identity tap, the router gating GEMM and the shared-expert fc1 join directly so their
-        input-gradient GEMMs accumulate into the running sum.
+        identity tap (read only), the router gating GEMM and the shared-expert fc1 join
+        directly so their input-gradient GEMMs can add into the running sum.
         """
         if not (
             self.config.moe_fuse_input_grad
@@ -685,7 +685,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
         fanin = self._input_grad_fanin(hidden_states)
         if fanin is not None:
-            # The dispatch-path gradient usually arrives first in backward and seeds the sum.
+            # The dispatch-path gradient usually arrives first in backward. Autograd owns it,
+            # so the fan-in only reads it.
             hidden_states = grad_fanin_tap(hidden_states, fanin)
         # Project the hidden_states from hidden dimension down to latent dimension.
         if self.config.moe_latent_size:

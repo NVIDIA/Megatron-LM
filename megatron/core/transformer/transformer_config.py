@@ -952,10 +952,12 @@ class TransformerConfig(ModelParallelConfig):
     The MoE input feeds the token dispatch, the router gating GEMM and (without
     moe_shared_expert_overlap) the shared-expert fc1. With this option the router gating
     input-gradient GEMM, and the shared-expert fc1 dgrad GEMM when Transformer Engine supports
-    gradient fan-in (``supports_grad_fanin``), add their result into the running sum in the
-    GEMM epilogue. This removes up to two [tokens, hidden] elementwise adds per MoE layer in
-    backward. The sum is rounded once in the epilogue instead of once per add, so the input
-    gradient is not bitwise identical to the default path.
+    gradient fan-in (``supports_grad_fanin``), join one running sum. The dispatch-path
+    gradient is only read, because autograd can give it to other branches too. The router
+    GEMM adds a read-only sum into its own output; a GEMM that runs when the sum is writable
+    adds into it in the GEMM epilogue. With both GEMMs this removes one [tokens, hidden]
+    elementwise add per MoE layer in backward. The epilogue rounds the sum once instead of
+    once per add, so the input gradient is not bitwise identical to the default path.
 
     The router gating GEMM joins only when the router runs in the input dtype. That is,
     moe_router_dtype is None, or moe_router_dtype is 'fp32' and params_dtype is fp32.

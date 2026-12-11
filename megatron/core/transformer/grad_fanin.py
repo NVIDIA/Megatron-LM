@@ -17,50 +17,22 @@ Engine modules that advertise ``supports_grad_fanin``):
   input gradient. Before computing that gradient it may ask for :meth:`accum_target` (a
   buffer it may add into in place, for example as GEMM output with ``accumulate=True``) or
   :meth:`partial_sum` (read only, for example the extra input of ``rmsnorm_bwd_add``); it then
-  passes ``accumulated=True`` to :meth:`finish`.
+  passes ``accumulated=True`` to :meth:`finish`. A consumer whose gradient is a new buffer
+  that nothing else references passes ``owned=True``.
 * :meth:`finish` returns ``None`` to all joined consumers but the last one, which receives the
   complete sum to hand back to autograd.
 
-Contributions may arrive in any order; the result is the same sum. The fused paths are taken
-when the first contribution comes from an identity tap (:class:`GradFanInTap`) placed on a
-branch whose gradient arrives first in backward.
+The fan-in writes in place only into buffers it owns: an ``accumulated`` or ``owned``
+contribution. Every other contribution is read only, because autograd can give the same
+gradient tensor to other branches. A tap (:class:`GradFanInTap`) contribution is thus read
+only; the first owned or accumulated contribution makes the running sum writable.
+Contributions may arrive in any order; the result is the same sum.
 """
 
 import weakref
 from typing import Optional
 
 import torch
-
-
-def _storage_use_count(tensor: torch.Tensor) -> int:
-    # The temporary Python storage object holds a reference of its own.
-    return torch._C._storage_Use_Count(tensor.untyped_storage()._cdata)
-
-
-_EXCLUSIVE_STORAGE_USE_COUNT: Optional[int] = None
-
-
-def _storage_is_exclusive(tensor: torch.Tensor) -> bool:
-    """Whether ``tensor`` is safe to update in place as a running gradient sum.
-
-    True if ``tensor`` spans its whole storage and no tensor other than itself (and, for a
-    view such as the gradient of a reshape, its base) references that storage. A gradient that
-    shares its storage with another live tensor, e.g. the same gradient object routed to
-    another branch or a slice of a persistent communication buffer, is not written in place.
-    """
-    global _EXCLUSIVE_STORAGE_USE_COUNT
-    try:
-        if _EXCLUSIVE_STORAGE_USE_COUNT is None:
-            _EXCLUSIVE_STORAGE_USE_COUNT = _storage_use_count(torch.empty(1))
-        if (
-            tensor.storage_offset() != 0
-            or tensor.numel() * tensor.element_size() != tensor.untyped_storage().nbytes()
-        ):
-            return False
-        expected = _EXCLUSIVE_STORAGE_USE_COUNT + (1 if tensor._is_view() else 0)
-        return _storage_use_count(tensor) == expected
-    except (AttributeError, RuntimeError):  # pragma: no cover - older PyTorch
-        return False
 
 
 class GradFanIn:
@@ -89,34 +61,44 @@ class GradFanIn:
         self.num_consumers += 1
 
     def accum_target(self) -> Optional[torch.Tensor]:
-        """Running sum a consumer may add into in place, or ``None``."""
+        """Running sum a consumer may add into in place, or ``None`` if it is read only."""
         return self._acc if self._acc_writable else None
 
     def partial_sum(self) -> Optional[torch.Tensor]:
-        """Running sum for read-only use, or ``None`` before the first contribution."""
+        """Running sum for read-only use, or ``None`` before the first contribution.
+
+        The fan-in may not own this tensor: do not write into it.
+        """
         return self._acc
 
-    def finish(self, grad: Optional[torch.Tensor], accumulated: bool) -> Optional[torch.Tensor]:
+    def finish(
+        self, grad: Optional[torch.Tensor], accumulated: bool, owned: bool = False
+    ) -> Optional[torch.Tensor]:
         """Record one consumer's input gradient (backward).
 
         Args:
             grad (torch.Tensor, optional): the consumer's input gradient, ``None`` if it has
                 none.
             accumulated (bool): ``grad`` already contains the running sum (the consumer used
-                :meth:`accum_target` or :meth:`partial_sum`).
+                :meth:`accum_target` or :meth:`partial_sum`). The fan-in then owns ``grad``.
+            owned (bool): ``grad`` is a new buffer of the consumer that nothing else
+                references, so the fan-in may write into it. Without ``accumulated`` or
+                ``owned``, ``grad`` is never written.
 
         Returns:
             The summed gradient for the last consumer, ``None`` for all others.
         """
         if grad is not None:
+            writable = accumulated or owned
             if accumulated or self._acc is None:
                 self._acc = grad
-                # A consumer that accumulated wrote a buffer of its own. A plain contribution
-                # may still be referenced elsewhere (e.g. the same tensor is the gradient of
-                # another branch), so it is only written in place if nothing else shares it.
-                self._acc_writable = accumulated or _storage_is_exclusive(grad)
+                self._acc_writable = writable
             elif self._acc_writable:
                 self._acc.add_(grad)
+            elif writable:
+                # The running sum is read only: add it into the owned buffer.
+                self._acc = grad.add_(self._acc)
+                self._acc_writable = True
             else:
                 self._acc = self._acc + grad
                 self._acc_writable = True
@@ -126,6 +108,7 @@ class GradFanIn:
         ), "More gradient fan-in contributions than registered consumers."
         if self.num_finished == self.num_consumers:
             out, self._acc = self._acc, None
+            self._acc_writable = False
             return out
         return None
 
@@ -142,9 +125,13 @@ class GradFanInTap(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
-        """Report ``grad``; return the sum if this is the last contribution."""
+        """Report ``grad``; return the sum if this is the last contribution.
+
+        Autograd owns ``grad`` and may give the same tensor to other branches, so the fan-in
+        only reads it.
+        """
         fanin, ctx.fanin = ctx.fanin, None
-        return fanin.finish(grad, accumulated=False), None
+        return fanin.finish(grad, accumulated=False, owned=False), None
 
 
 def grad_fanin_tap(inp: torch.Tensor, fanin: GradFanIn) -> torch.Tensor:
