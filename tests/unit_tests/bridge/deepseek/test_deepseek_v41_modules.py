@@ -8,6 +8,7 @@ bridge builds its mappings from. Megatron Core's MoE is not built here: both sid
 same dense feed-forward stand-in.
 """
 
+import math
 import threading
 from types import SimpleNamespace
 
@@ -20,6 +21,8 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
     ops,
     sparse_attention,
 )
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.layout import DocumentLayout
+from tests.unit_tests.bridge.deepseek import deepseek_v41_ranks as ranks
 from tests.unit_tests.bridge.deepseek import deepseek_v41_reference as reference
 
 VOCAB = 40
@@ -137,17 +140,33 @@ class _LocalStack(torch.nn.Module):
             self.final_norm.weight.copy_(sd["norm.weight"])
 
     def forward(self, input_ids):
+        output, self.last_state = self.run(input_ids)
+        return output
+
+    def run(self, input_ids, layout=None):
+        """``[batch, sequence]`` token IDs to ``[batch, sequence, hidden]`` and the CSA2 state.
+
+        With a layout, ``input_ids`` is what one rank holds: all of a plain or packed
+        microbatch, or its context-parallel slice of one.
+        """
         config, sd = self.config, self.sd
         n = config.mhc_num_residual_streams
-        streams = sd["embed.weight"][input_ids].repeat(1, 1, n)
-        state, pre_mix = sparse_attention.CSA2State(), None
-        self.last_state = state
+        # Sequence-major, as Megatron hands activations to the layers.
+        streams = sd["embed.weight"][input_ids].repeat(1, 1, n).transpose(0, 1)
+        if layout is None:
+            layout = DocumentLayout(streams, None)
+        state = sparse_attention.CSA2State(valid_tokens=layout.valid_tokens(), layout=layout)
+        token_ids, pre_mix = layout.document_ids(input_ids), None
         for block in range(reference.depth(config)):
             prefix = f"layers.{block}."
             if str(block) in self.engrams:
-                streams = self.engrams[str(block)](streams, input_ids)
+                streams = layout.sequence(
+                    self.engrams[str(block)](layout.documents(streams), token_ids)
+                )
             streams, pre_mix = self.attention_hc[block](
-                streams, pre_mix, lambda x, b=block: self.attention[b](x, state)
+                streams,
+                pre_mix,
+                lambda x, b=block: layout.sequence(self.attention[b](layout.with_halo(x), state)),
             )
             streams, pre_mix = self.ffn_hc[block](
                 streams,
@@ -159,7 +178,8 @@ class _LocalStack(torch.nn.Module):
                     reference.rms_norm(x, sd[p + "ffn_norm.weight"], config.layernorm_epsilon),
                 ),
             )
-        return self.final_norm(ops.aggregate_streams(streams, pre_mix, n))
+        output = self.final_norm(ops.aggregate_streams(streams, pre_mix, n))
+        return output.transpose(0, 1), state
 
 
 @pytest.fixture
@@ -240,6 +260,95 @@ def test_indexer_loss_trains_the_indexer_and_nothing_else(sparse):
     with torch.no_grad():
         trained(input_ids)
     assert trained.last_state.indexer_loss is None
+
+
+# Packed microbatches as (document boundaries, ends of the real tokens, positions).
+_PACKED = {
+    # Documents of 11, 6 and 17 positions, the last two ending in a padded position, then 2
+    # positions of padding.
+    "thd": ([0, 11, 17, 34], [0, 11, 16, 32], 36),
+    # With two ranks, the second one holds one-token documents only: nothing to compress.
+    "thd-single-tokens": ([0, 8, *range(9, 17)], [0, 8, *range(9, 17)], 16),
+}
+
+
+@pytest.mark.parametrize(
+    "case,size",
+    [("plain", 2), ("plain", 3), ("thd", 2), ("thd", 3), ("thd-single-tokens", 2)],
+    ids=lambda value: str(value),
+)
+def test_context_parallel_ranks_reproduce_the_whole_sequence(case, size):
+    """Each rank runs a contiguous slice; together they give the outputs, loss and gradients."""
+    packed = case in _PACKED
+    torch.manual_seed(7)
+    config = _config()
+    config.dsa_indexer_loss_coeff, config.calculate_per_token_loss = 0.5, True
+    constants = reference.engram_constants(config, torch.randint(0, VOCAB // 2, (VOCAB,)))
+    sd = reference.released_state(config, VOCAB, constants, dense_ffn_width=64)
+    local = _LocalStack(config, constants, sd)
+    parameters = list(local.parameters())
+    bounds, real_ends, total = _PACKED.get(case, (None, None, 36))
+    batch = 1 if packed else 2
+    input_ids = torch.randint(0, VOCAB, (batch, total))
+    params = (
+        SimpleNamespace(
+            qkv_format="thd",
+            cu_seqlens_q=torch.tensor(real_ends),
+            cu_seqlens_q_padded=torch.tensor(bounds),
+        )
+        if packed
+        else None
+    )
+    weights = torch.randn(batch, total, config.hidden_size)
+
+    def run(layout, ids, weight):
+        output, state = local.run(ids, layout)
+        loss = state.indexer_loss
+        objective = (output * weight).sum() + loss
+        grads = torch.autograd.grad(objective, parameters, allow_unused=True)
+        return output.detach(), loss.detach(), grads
+
+    whole = DocumentLayout(torch.zeros(total, batch, 1), params)
+    expected, expected_loss, expected_grads = run(whole, input_ids, weights)
+    if packed:
+        # Without context parallelism, a packed document is a document on its own.
+        for start, end in zip(bounds, bounds[1:] + [total] * (bounds[-1] < total)):
+            alone = reference.forward(
+                sd, config, constants, input_ids[:, start:end], ffn=reference.dense_ffn
+            )
+            torch.testing.assert_close(expected[:, start:end], alone, rtol=2e-4, atol=2e-4)
+
+    length = total // size
+    rank_links = ranks.links(size)
+    layouts = [
+        DocumentLayout(
+            torch.zeros(length, batch, 1),
+            params,
+            link=link,
+            reach=max(config.csa_window_size, config.engram_max_ngram_size) - 1,
+            alignment=math.lcm(*(ratio for ratio in config.csa_compress_ratios if ratio)),
+        )
+        for link in rank_links
+    ]
+    results = ranks.run_ranks(
+        rank_links,
+        lambda rank: run(
+            layouts[rank],
+            input_ids[:, rank * length : (rank + 1) * length],
+            weights[:, rank * length : (rank + 1) * length],
+        ),
+    )
+    outputs, losses, grads = zip(*results)
+    torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-4, atol=1e-5)
+    assert float(expected_loss) > 0
+    torch.testing.assert_close(sum(losses), expected_loss, rtol=1e-4, atol=1e-6)
+    for (name, _), want, *got in zip(local.named_parameters(), expected_grads, *grads):
+        assert want is not None and bool(want.abs().sum() > 0), name
+        # A rank without compressed positions has no gradient for its indexer. FP32 sums
+        # come in another order, so compare on the scale of the whole tensor.
+        total_grad = sum(grad for grad in got if grad is not None)
+        scale = float(want.abs().max())
+        assert float((total_grad - want).abs().max()) <= 2e-3 * scale + 1e-6, name
 
 
 def test_reuse_layer_requires_a_published_source():

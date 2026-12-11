@@ -266,20 +266,6 @@ def test_engram_gated_residual_matches_formula_and_mask():
     torch.testing.assert_close(output[0, 3], hidden[0, 3])
 
 
-def test_document_layout_round_trips_packed_positions():
-    cu_seqlens = torch.tensor([0, 3, 4, 9])
-    packed = torch.arange(9 * 2, dtype=torch.float32).view(9, 2)
-    rows, columns, documents, max_length = ops.document_layout(cu_seqlens, 9)
-    assert (documents, max_length) == (3, 5)
-    batch = ops.unpack_documents(packed, rows, columns, (documents, max_length))
-    assert batch.shape == (3, 5, 2)
-    torch.testing.assert_close(batch[1, 0], packed[3])
-    assert not batch[1, 1:].any()
-    torch.testing.assert_close(ops.pack_documents(batch, rows, columns), packed)
-    with pytest.raises(ValueError, match="cu_seqlens"):
-        ops.document_layout(torch.tensor([0, 3]), 9)
-
-
 def test_engram_table_sizes_reproduce_the_released_row_counts():
     sizes = engram_hash.engram_table_sizes(2, 4, 8, 16_000_000)
     assert [sum(sum(order) for order in layer) for layer in sizes] == [384006168, 384016682]

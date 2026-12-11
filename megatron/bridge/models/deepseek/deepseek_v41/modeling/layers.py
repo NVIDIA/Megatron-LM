@@ -26,13 +26,13 @@ from megatron.bridge.models.deepseek.deepseek_v41.deepseek_v41_config import (
 )
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import engram_hash, ops
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.engram import V41Engram
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.layout import DocumentLayout
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.sparse_attention import (
     V41AttentionBranch,
     V41HyperConnection,
     csa2_layer_role,
 )
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.state import (
-    DocumentLayout,
     V41State,
     csa2_state,
     with_csa2,
@@ -197,17 +197,20 @@ class V41AttentionLayer(_V41HybridLayer):
         """Update the ``[sequence, batch, streams * hidden]`` residual streams and the state.
 
         The attention is causal within each document; ``padding_mask`` is not consulted, so
-        padding must follow the real tokens of its document.
+        padding must follow the real tokens of its document. With context parallelism the
+        layer reads the last tokens of the previous rank and, when it compresses its input,
+        shares the result with every rank (see :mod:`.layout`).
         """
         del packed_seq_params, padding_mask  # the layout already describes the documents
         if self.engram is not None:
             if not state.token_ids.size(1):
                 raise ValueError("DeepSeek-V4.1 Engram layers need the token IDs of the batch.")
+            # A token's memory depends on token IDs only, and those carry their halo already.
             streams = layout.sequence(self.engram(layout.documents(streams), state.token_ids))
         csa2 = csa2_state(state, layout)
 
         def attention(collapsed: Tensor) -> Tensor:
-            return layout.sequence(self.inner_layer(layout.documents(collapsed), csa2))
+            return layout.sequence(self.inner_layer(layout.with_halo(collapsed), csa2))
 
         streams, pre_mix = self.hyper_connection(streams, state.pre_mix, attention)
         return streams, with_csa2(state, csa2)._replace(pre_mix=pre_mix)

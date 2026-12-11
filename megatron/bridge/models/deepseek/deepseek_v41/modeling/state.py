@@ -12,7 +12,12 @@ Megatron sends exactly one activation tensor between pipeline stages, so at a st
 the state is packed into extra channels of the residual streams. Activations travel unchanged.
 Integers, and the FP32 collapse weights and their gradients, travel one byte per channel:
 every byte value is exact in BF16, survives the zero-padded additions of autograd, and so
-arrives bit for bit.
+arrives bit for bit. A compressed position travels in the row of its group's last token, so
+with context parallelism every rank sends the positions it computed and the receiving stage
+shares them among its ranks again.
+
+The fields that hold one entry per document row follow :class:`~.layout.DocumentLayout`: a
+row is a whole document, or with context parallelism the stretch of it on this rank.
 
 This module is torch-only.
 """
@@ -23,66 +28,13 @@ import torch
 from torch import Tensor
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import ops
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.layout import DocumentLayout
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.sparse_attention import CSA2State
 
 _HEADER = ("ratio", "has_kv", "has_keys", "has_topk", "has_candidates", "positions", "slots")
 _HEADER_BYTES = 4
 _INDEX_BYTES = 3
 """Selected rows, candidate blocks and token IDs stay below 2**24 - 1."""
-
-
-class DocumentLayout:
-    """Convert Megatron's sequence-major activations to batch-major documents and back.
-
-    Ordinary ``[sequence, batch, ...]`` activations hold one document per batch entry. Packed
-    (``thd``) activations hold all documents of the microbatch back to back in one row; they are
-    spread over a zero-padded ``[documents, max_length, ...]`` batch. Padding inside a document's
-    span stays at its end, where causal attention and n-gram lookback never read it.
-
-    Args:
-        hidden_states: ``[sequence, batch, ...]`` activations of the forward pass.
-        packed_seq_params: Megatron's packed-sequence description, or None.
-    """
-
-    def __init__(self, hidden_states: Tensor, packed_seq_params: Any | None) -> None:
-        self.packed = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
-        if not self.packed:
-            self.shape = (hidden_states.size(1), hidden_states.size(0))
-            return
-        if hidden_states.size(1) != 1:
-            raise ValueError("Packed DeepSeek-V4.1 inputs must hold all documents in one row.")
-        cu_seqlens = packed_seq_params.cu_seqlens_q_padded
-        if cu_seqlens is None:
-            cu_seqlens = packed_seq_params.cu_seqlens_q
-        self.rows, self.columns, documents, max_length = ops.document_layout(
-            cu_seqlens.to(hidden_states.device), hidden_states.size(0)
-        )
-        self.shape = (documents, max_length)
-
-    def documents(self, hidden_states: Tensor) -> Tensor:
-        """``[sequence, batch, ...]`` to ``[documents, length, ...]``."""
-        if not self.packed:
-            return hidden_states.transpose(0, 1)
-        return ops.unpack_documents(hidden_states[:, 0], self.rows, self.columns, self.shape)
-
-    def sequence(self, documents: Tensor) -> Tensor:
-        """``[documents, length, ...]`` to ``[sequence, batch, ...]``."""
-        if not self.packed:
-            return documents.transpose(0, 1)
-        return ops.pack_documents(documents, self.rows, self.columns).unsqueeze(1)
-
-    def document_ids(self, input_ids: Tensor) -> Tensor:
-        """``[batch, sequence]`` token IDs to ``[documents, length]``."""
-        if not self.packed:
-            return input_ids
-        return ops.unpack_documents(input_ids[0], self.rows, self.columns, self.shape)
-
-    def real_tokens(self) -> Tensor | None:
-        """``[documents, length]`` bool of the real tokens; None when there is no padding."""
-        if not self.packed:
-            return None
-        ones = torch.ones(self.rows.numel(), dtype=torch.bool, device=self.rows.device)
-        return ops.unpack_documents(ones, self.rows, self.columns, self.shape)
 
 
 class V41State(NamedTuple):
@@ -96,19 +48,19 @@ class V41State(NamedTuple):
     """``[sequence, batch, streams]`` FP32 collapse weights left by the previous sublayer."""
 
     compressed_kv: Tensor
-    """``[documents, positions, head_dim]`` rotated compressed keys/values."""
+    """``[rows, positions, head_dim]`` rotated compressed keys/values of each row's document."""
 
     index_keys: Tensor
-    """``[documents, positions, index_head_dim]`` rotated index keys."""
+    """``[rows, positions, index_head_dim]`` rotated index keys of each row's document."""
 
     topk_indices: Tensor
-    """``[documents, length, slots]`` int64 selection of the last index source."""
+    """``[rows, length, slots]`` int64 selection of the last index source."""
 
     candidates: Tensor
-    """``[documents, length, positions]`` bool candidate mask of the candidate source."""
+    """``[rows, length, positions]`` bool candidate mask of the candidate source."""
 
     token_ids: Tensor
-    """``[documents, length]`` int64 token IDs, or ``[documents, 0]`` when no layer needs them."""
+    """``[rows, length]`` int64 token IDs, or ``[rows, 0]`` when no layer needs them."""
 
     meta: Tensor
     """int64 ``[ratio, has_kv, has_keys, has_topk, has_candidates]``."""
@@ -167,7 +119,8 @@ def csa2_state(state: V41State, layout: DocumentLayout | None = None) -> CSA2Sta
         topk_indices=state.topk_indices if has_topk else None,
         candidates=state.candidates if has_candidates else None,
         compress_ratio=ratio,
-        valid_tokens=layout.real_tokens() if layout is not None else None,
+        valid_tokens=layout.valid_tokens() if layout is not None else None,
+        layout=layout,
     )
 
 
@@ -299,16 +252,17 @@ def pack_boundary(
         ``[sequence, batch, width]`` in the dtype of ``streams``.
     """
     dtype = streams.dtype
-    documents, length = layout.shape
     positions, slots = state.compressed_kv.size(1), state.topk_indices.size(-1)
+    ratio = int(state.meta[0])
 
     def per_token(tensor: Tensor) -> Tensor:
         return layout.sequence(tensor)
 
     def per_position(tensor: Tensor) -> Tensor:
-        padded = tensor.new_zeros(documents, length, tensor.size(-1))
-        padded[:, : tensor.size(1)] = tensor
-        return layout.sequence(padded)
+        if not tensor.size(1):
+            return tensor.new_zeros(*streams.shape[:2], tensor.size(-1))
+        # Each position rides with the last token of its group, which this rank owns.
+        return layout.sequence(layout.tokens_from_positions(tensor, ratio))
 
     header = torch.cat([state.meta, state.meta.new_tensor([positions, slots])])
     parts = [
@@ -361,14 +315,21 @@ def unpack_boundary(
         cursor += width
         return chunk
 
+    def per_position(width: int, present: int) -> Tensor:
+        tokens = layout.documents(take(width))
+        # Whether a field is present is the same on every context-parallel rank, so all of
+        # them share it again, including a rank whose documents have no position yet.
+        return layout.positions_from_tokens(tokens, ratio) if present else tokens[:, :0]
+
     streams = take(stream_width)
     header = decode_integers(
         take(len(_HEADER) * _HEADER_BYTES)[0, 0].unflatten(-1, (-1, _HEADER_BYTES))
     )
     *meta, positions, slots = header.tolist()
+    ratio = meta[0]
     pre_mix = _ReceiveExact.apply(take(4 * num_streams))
-    compressed_kv = layout.documents(take(head_dim))[:, :positions]
-    index_keys = layout.documents(take(index_head_dim))[:, :positions]
+    compressed_kv = per_position(head_dim, meta[1])
+    index_keys = per_position(index_head_dim, meta[2])
     topk = decode_integers(
         layout.documents(take(slots * _INDEX_BYTES)).unflatten(-1, (slots, _INDEX_BYTES))
     )
@@ -382,9 +343,7 @@ def unpack_boundary(
     else:
         candidates = torch.empty(documents, length, 0, dtype=torch.bool, device=packed.device)
     if cursor < packed.size(-1):
-        # Padding of a packed layout has no row on the wire; it reads as token 0, as on the
-        # first stage.
-        token_ids = decode_integers(layout.documents(take(_INDEX_BYTES))).clamp_min(0)
+        token_ids = layout.document_ids(decode_integers(take(_INDEX_BYTES)).transpose(0, 1))
     else:
         token_ids = torch.empty(documents, 0, dtype=torch.long, device=packed.device)
     if cursor != packed.size(-1):

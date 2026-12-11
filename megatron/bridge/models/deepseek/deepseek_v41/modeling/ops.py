@@ -76,7 +76,9 @@ def rotate_tail(x: Tensor, freqs_cis: Tensor, rope_dim: int, inverse: bool = Fal
 
     Args:
         x: ``[batch, sequence, dim]`` or ``[batch, sequence, heads, dim]``.
-        freqs_cis: ``[sequence, rope_dim // 2]`` complex rotations, one row per position of ``x``.
+        freqs_cis: ``[sequence, rope_dim // 2]`` complex rotations, one row per position of
+            ``x``, or ``[batch, sequence, rope_dim // 2]`` when the rows of ``x`` start at
+            different positions.
         rope_dim: Number of trailing channels that carry the rotary position.
         inverse: Apply the conjugate rotation, which removes a rotation applied earlier.
     """
@@ -84,7 +86,9 @@ def rotate_tail(x: Tensor, freqs_cis: Tensor, rope_dim: int, inverse: bool = Fal
     pairs = torch.view_as_complex(tail.float().unflatten(-1, (-1, 2)).contiguous())
     if inverse:
         freqs_cis = freqs_cis.conj()
-    freqs_cis = freqs_cis.view(1, x.size(1), *([1] * (x.ndim - 3)), rope_dim // 2)
+    freqs_cis = freqs_cis.view(
+        -1 if freqs_cis.ndim == 3 else 1, x.size(1), *([1] * (x.ndim - 3)), rope_dim // 2
+    )
     tail = torch.view_as_real(pairs * freqs_cis).flatten(-2).to(x.dtype)
     return torch.cat([head, tail], dim=-1)
 
@@ -140,7 +144,8 @@ def indexer_scores(
         query: ``[batch, sequence, heads, dim]`` rotated indexer queries.
         keys: ``[batch, positions, dim]`` rotated indexer keys, one shared head.
         head_weights: ``[batch, sequence, heads]``, already scaled.
-        visible_lengths: ``[sequence, 1]`` from :func:`visible_compressed_lengths`.
+        visible_lengths: ``[sequence, 1]`` from :func:`visible_compressed_lengths`, or
+            ``[batch, sequence, 1]`` when the rows start at different positions.
 
     Returns:
         ``[batch, sequence, positions]`` in the dtype of ``query``.
@@ -194,7 +199,8 @@ def select_candidate_blocks(
 
     Args:
         scores: ``[..., sequence, positions]`` with unreachable positions at ``-inf``.
-        visible_lengths: ``[sequence, 1]`` from :func:`visible_compressed_lengths`.
+        visible_lengths: ``[sequence, 1]`` from :func:`visible_compressed_lengths`, or
+            ``[batch, sequence, 1]``.
         topk_blocks: Number of blocks to keep per query.
         block_size: Positions per block.
 
@@ -428,44 +434,6 @@ def engram_gated_residual(
     if token_mask is not None:
         gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
     return (hidden + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(streams.dtype)
-
-
-def document_layout(cu_seqlens: Tensor, total: int) -> tuple[Tensor, Tensor, int, int]:
-    """Row and column of every packed position in a ``[documents, max_length]`` batch.
-
-    Args:
-        cu_seqlens: ``[documents + 1]`` cumulative document boundaries, starting at 0.
-        total: Number of packed positions; positions past the last boundary are rejected.
-
-    Returns:
-        ``(rows, columns, documents, max_length)``.
-    """
-    cu_seqlens = cu_seqlens.reshape(-1).long()
-    if cu_seqlens.numel() < 2 or int(cu_seqlens[0]) != 0 or int(cu_seqlens[-1]) != total:
-        raise ValueError(
-            f"cu_seqlens must run from 0 to the packed length {total}, got {cu_seqlens.tolist()}."
-        )
-    lengths = cu_seqlens.diff()
-    if int(lengths.min()) <= 0:
-        raise ValueError("Every packed document must hold at least one position.")
-    positions = torch.arange(total, device=cu_seqlens.device)
-    rows = torch.bucketize(positions, cu_seqlens[1:], right=True)
-    columns = positions - cu_seqlens[rows]
-    return rows, columns, lengths.numel(), int(lengths.max())
-
-
-def unpack_documents(
-    packed: Tensor, rows: Tensor, columns: Tensor, shape: tuple[int, int]
-) -> Tensor:
-    """Spread ``[total, ...]`` packed positions into a zero-padded ``[documents, max_length, ...]``."""
-    batch = packed.new_zeros(*shape, *packed.shape[1:])
-    batch[rows, columns] = packed
-    return batch
-
-
-def pack_documents(batch: Tensor, rows: Tensor, columns: Tensor) -> Tensor:
-    """Inverse of :func:`unpack_documents`: ``[documents, max_length, ...]`` to ``[total, ...]``."""
-    return batch[rows, columns]
 
 
 def hyper_connection_mixes(

@@ -17,7 +17,10 @@ share that compressed sequence and the selection through a :class:`CSA2State`:
 * every other layer with a compression ratio reuses the last published selection ("Reuse").
 
 The parameter names match Megatron Core's DeepSeek-V4 attention and hyper-connection modules.
-All modules take batch-major tensors and treat every row as one causal document.
+All modules take batch-major tensors and treat every row as one causal document. With context
+parallelism a row is the stretch of a document that one rank holds; the layout in the
+:class:`CSA2State` then says where the row sits in its document and shares what a KV source
+compresses with the ranks that hold the rest.
 """
 
 from collections.abc import Callable
@@ -97,6 +100,33 @@ class CSA2State:
 
     indexer_loss: Tensor | None = None
     """Sum of the indexer supervision losses of the layers run so far, already scaled."""
+
+    layout: Any | None = None
+    """Where the rows sit in their documents (:class:`~.layout.DocumentLayout`); None when
+    every row is a whole document."""
+
+    def publish(self, values: Tensor, ratio: int) -> Tensor:
+        """Give every row all compressed positions of its document, from whichever rank.
+
+        Args:
+            values: ``[batch, sequence // ratio, dim]`` compressed positions computed here.
+            ratio: Tokens per compressed position.
+
+        Returns:
+            ``[batch, positions, dim]``; ``values`` itself when the rows are whole documents.
+        """
+        return values if self.layout is None else self.layout.publish(values, ratio)
+
+    def token_positions(self) -> Tensor | None:
+        """``[batch, sequence]`` position of every column in its document; None if its own."""
+        return None if self.layout is None else self.layout.token_positions
+
+    def visible_lengths(self, seq_len: int, ratio: int, device: torch.device) -> Tensor:
+        """Number of compressed positions each query can attend to (see :mod:`.ops`)."""
+        positions = self.token_positions()
+        if positions is None:
+            return ops.visible_compressed_lengths(seq_len, ratio, device)
+        return ((positions + 1) // ratio).unsqueeze(-1)
 
 
 class V41RMSNorm(nn.Module):
@@ -197,7 +227,8 @@ class V41Indexer(nn.Module):
             x: ``[batch, sequence, hidden]`` attention input.
             query_latent: ``[batch, sequence, q_lora_rank]`` normalized query latent.
             kv_latent: This layer's compressed latent before RoPE; required on a KV source.
-            freqs: ``[sequence, rope_dim // 2]`` rotations of the token positions.
+            freqs: Rotations of the token positions, ``[sequence, rope_dim // 2]`` or one set
+                per row.
             group_freqs: Rotations of the first token of every compressed group.
             state: Shared CSA2 state; a KV source publishes its index keys and a candidate
                 source its candidate blocks.
@@ -210,7 +241,6 @@ class V41Indexer(nn.Module):
         """
         ratio = self.role.compress_ratio
         seq_len = x.size(1)
-        positions = seq_len // ratio
         supervised = self.loss_coeff > 0 and torch.is_grad_enabled()
         with torch.set_grad_enabled(supervised):
             # The loss trains the index keys but must not reach the compressor or the trunk.
@@ -218,9 +248,22 @@ class V41Indexer(nn.Module):
                 if kv_latent is None:
                     raise ValueError("A CSA2 KV source must compress its input before indexing.")
                 keys = self.k_norm(self.linear_wk(kv_latent.detach()))
-                state.index_keys = ops.rotate_tail(keys, group_freqs, self.rope_dim)
+                state.index_keys = state.publish(
+                    ops.rotate_tail(keys, group_freqs, self.rope_dim), ratio
+                )
             if state.index_keys is None:
                 raise ValueError("A CSA2 index source needs index keys from an earlier KV source.")
+            positions = state.index_keys.size(1)
+            if not positions:
+                # No document here is long enough to have a compressed position yet.
+                selected = torch.empty(x.size(0), seq_len, 0, dtype=torch.long, device=x.device)
+                if not supervised:
+                    return selected, None, None
+                # The other ranks of a context-parallel group may hold positions. Every rank
+                # returns its share of the index keys' gradient, so this rank's (zero) loss
+                # must depend on them too.
+                scores = state.index_keys.new_zeros(x.size(0), seq_len, 0) + state.index_keys.sum()
+                return selected, scores, selected.bool()
             query = self.linear_wq_b(query_latent.detach())
             query = ops.rotate_tail(
                 query.unflatten(-1, (self.n_heads, self.head_dim)), freqs, self.rope_dim
@@ -228,10 +271,8 @@ class V41Indexer(nn.Module):
             head_weights = self.linear_weights_proj(x.detach()) * (
                 self.head_dim**-0.5 * self.n_heads**-0.5
             )
-            visible = ops.visible_compressed_lengths(seq_len, ratio, x.device)
-            scores = ops.indexer_scores(
-                query, state.index_keys[:, :positions], head_weights, visible
-            )
+            visible = state.visible_lengths(seq_len, ratio, x.device)
+            scores = ops.indexer_scores(query, state.index_keys, head_weights, visible)
 
         with torch.no_grad():
             ranking = scores.detach()
@@ -277,36 +318,35 @@ class V41CoreAttention(nn.Module):
         Args:
             x: ``[batch, sequence, hidden]`` attention input.
             query_latent: ``[batch, sequence, q_lora_rank]`` normalized query latent.
-            freqs: ``[sequence, rope_dim // 2]`` rotations of the token positions.
+            freqs: Rotations of the token positions, ``[sequence, rope_dim // 2]`` or one set
+                per row.
             state: Shared CSA2 state, read and updated according to the layer's role.
             offset: Row of the first compressed position in the attention's key/value tensor.
 
         Returns:
-            ``[batch, sequence // ratio, head_dim]`` keys/values,
+            ``[batch, positions, head_dim]`` keys/values of the rows' documents,
             ``[batch, sequence, slots]`` selected rows, and, on an index source whose indexer
             trains, its scores and supervised positions (see :class:`V41Indexer`).
         """
         ratio = self.role.compress_ratio
-        batch, seq_len, _ = x.shape
-        positions = seq_len // ratio
+        seq_len = x.size(1)
         # A latent stands for the first token of its group.
-        group_freqs = freqs[: seq_len - seq_len % ratio : ratio]
+        group_freqs = freqs[..., : seq_len - seq_len % ratio : ratio, :]
 
         latent = self.compressor(x) if self.compressor is not None else None
         # The indexer reads the latent before RoPE, so it runs before the latent is published.
         supervision = None
         if self.indexer is not None:
-            if positions:
-                selected, scores, target_set = self.indexer(
-                    x, query_latent, latent, freqs, group_freqs, state, offset
-                )
-                if scores is not None:
-                    supervision = (scores, target_set)
-            else:
-                selected = torch.empty(batch, seq_len, 0, dtype=torch.long, device=x.device)
+            selected, scores, target_set = self.indexer(
+                x, query_latent, latent, freqs, group_freqs, state, offset
+            )
+            if scores is not None:
+                supervision = (scores, target_set)
             state.topk_indices = selected
         if latent is not None:
-            state.compressed_kv = ops.rotate_tail(latent, group_freqs, self.rope_dim)
+            state.compressed_kv = state.publish(
+                ops.rotate_tail(latent, group_freqs, self.rope_dim), ratio
+            )
             state.compress_ratio = ratio
 
         if state.compressed_kv is None or state.topk_indices is None:
@@ -319,7 +359,7 @@ class V41CoreAttention(nn.Module):
                 f"A CSA2 layer with ratio {ratio} cannot read keys/values compressed with ratio "
                 f"{state.compress_ratio}."
             )
-        return state.compressed_kv[:, :positions], state.topk_indices, supervision
+        return state.compressed_kv, state.topk_indices, supervision
 
 
 class V41SelfAttention(nn.Module):
@@ -385,7 +425,15 @@ class V41SelfAttention(nn.Module):
             ``[batch, sequence, hidden]``.
         """
         batch, seq_len, _ = x.shape
-        freqs = ops.rope_frequencies(self.rope_dim, seq_len, device=x.device, **self._rope)
+        positions = state.token_positions()
+        if positions is None:
+            freqs = ops.rope_frequencies(self.rope_dim, seq_len, device=x.device, **self._rope)
+        else:
+            # Rows that start inside their documents: one set of rotations per row.
+            table = ops.rope_frequencies(
+                self.rope_dim, int(positions.max()) + 1, device=x.device, **self._rope
+            )
+            freqs = table[positions]
 
         query_latent = self.q_layernorm(self.linear_q_down_proj(x))
         query = self.linear_q_up_proj(query_latent).unflatten(-1, (self.n_heads, self.head_dim))
@@ -434,7 +482,9 @@ class V41SelfAttention(nn.Module):
         )
         if not self.per_token_loss:
             tokens = (
-                scores[..., 0].numel() if state.valid_tokens is None else state.valid_tokens.sum()
+                scores.size(0) * scores.size(1)
+                if state.valid_tokens is None
+                else state.valid_tokens.sum().clamp_min(1)
             )
             loss = loss / tokens
         loss = loss * self.core_attention.indexer.loss_coeff

@@ -25,7 +25,9 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
     engram_hash,
     released_config,
 )
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.layout import ContextParallelLink
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.model import DeepSeekV41HybridModel
+from megatron.core import parallel_state
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -255,7 +257,8 @@ class TestDeepSeekV41Config:
         [
             ("tensor_model_parallel_size", 2, NotImplementedError),
             ("pipeline_model_parallel_size", 8, ValueError),
-            ("context_parallel_size", 2, NotImplementedError),
+            # Context parallelism needs the contiguous layouts; the default is zigzag.
+            ("context_parallel_size", 2, ValueError),
             ("recompute_granularity", "selective", NotImplementedError),
             ("enable_mhc_connections", True, ValueError),
             ("csa2_kv_source_layers", [2, 8], ValueError),
@@ -582,19 +585,32 @@ class TestDeepSeekV41ToyConversion:
             if name not in indexer:
                 assert _relative_max_diff(trained[name].float(), gradient.float()) < 1e-3, name
 
-    @pytest.mark.parametrize(("pp_size", "vpp_size"), [(2, None), (2, 2)], ids=["pp2", "pp2-vpp2"])
+    @pytest.mark.parametrize(
+        ("pp_size", "vpp_size", "cp_size"),
+        [(2, None, 1), (2, 2, 1), (2, None, 2)],
+        ids=["pp2", "pp2-vpp2", "pp2-cp2"],
+    )
     def test_pipeline_stages_match_the_reference(
-        self, tmp_path_dist_ckpt, monkeypatch, pp_size, vpp_size
+        self, tmp_path_dist_ckpt, monkeypatch, pp_size, vpp_size, cp_size
     ):
-        """The state crosses real pipeline stages: losses and gradients match one stage."""
+        """The state crosses real pipeline stages: losses and gradients match one stage.
+
+        With context parallelism every stage is split over ranks as well, so a stage
+        boundary also has to share the compressed positions among the next stage's ranks.
+        """
         # The schedule publishes the indexer loss scale; start from Core's unset state.
         monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
         world_size, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
-        if world_size % pp_size:
-            pytest.skip(f"needs a world size that is a multiple of {pp_size}, got {world_size}")
-        Utils.initialize_model_parallel(1, pp_size, virtual_pipeline_model_parallel_size=vpp_size)
+        if world_size % (pp_size * cp_size):
+            pytest.skip(
+                f"needs a world size that is a multiple of {pp_size * cp_size}, got {world_size}"
+            )
+        Utils.initialize_model_parallel(
+            1, pp_size, virtual_pipeline_model_parallel_size=vpp_size, context_parallel_size=cp_size
+        )
         model_parallel_cuda_manual_seed(123)
-        with TempNamedDir(tmp_path_dist_ckpt / f"deepseek_v41_pp{pp_size}_{vpp_size}") as directory:
+        name = f"deepseek_v41_pp{pp_size}_{vpp_size}_{cp_size}"
+        with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
             if rank == 0:
                 _toy_checkpoint(directory)
             torch.distributed.barrier()
@@ -607,6 +623,8 @@ class TestDeepSeekV41ToyConversion:
             config.gradient_accumulation_fusion = False
             config.pipeline_model_parallel_size = pp_size
             config.virtual_pipeline_model_parallel_size = vpp_size
+            config.context_parallel_size = cp_size
+            config.linear_cp_layout = config.attention_cp_layout = "contiguous"
             # Every stage also trains its indexers; that must not disturb the trunk.
             config.dsa_indexer_loss_coeff = 0.1
             models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
@@ -616,16 +634,20 @@ class TestDeepSeekV41ToyConversion:
         monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
 
-        batch, seq, microbatches = 2, 21, 2
+        batch, total, microbatches = 2, 24, 2
+        # A context-parallel rank holds its contiguous share of every sequence.
+        cp_group = parallel_state.get_context_parallel_group()
+        seq = total // cp_size
+        mine = slice(cp_group.rank() * seq, (cp_group.rank() + 1) * seq)
         position_ids = torch.arange(seq, device="cuda").unsqueeze(0).expand(batch, -1)
         # Every rank of a pipeline must see the same data.
         generator = torch.Generator().manual_seed(11)
-        tokens = torch.randint(0, VOCAB, (microbatches, batch, seq), generator=generator).cuda()
+        tokens = torch.randint(0, VOCAB, (microbatches, batch, total), generator=generator).cuda()
         labels = torch.roll(tokens, -1, dims=-1)
 
         def batches():
             for index in range(microbatches):
-                yield tokens[index], labels[index]
+                yield tokens[index][:, mine], labels[index][:, mine]
 
         def forward_step(iterator, model):
             input_ids, targets = next(iterator)
@@ -656,21 +678,158 @@ class TestDeepSeekV41ToyConversion:
             logits = self._reference_logits(
                 dict(cuda_source, **{"embed.weight": embedding}), tokens[index]
             )
-            loss = torch.nn.functional.cross_entropy(
-                logits.reshape(-1, VOCAB), labels[index].reshape(-1)
-            )
-            (loss / microbatches).backward()
-            expected_losses.append(loss.item())
+            # Each context-parallel rank averages over its own tokens.
+            shares = [
+                torch.nn.functional.cross_entropy(
+                    logits[:, part].reshape(-1, VOCAB), labels[index][:, part].reshape(-1)
+                )
+                for part in (slice(r * seq, (r + 1) * seq) for r in range(cp_size))
+            ]
+            (sum(shares) / microbatches).backward()
+            expected_losses.append(shares[cp_group.rank()].item())
         if losses:  # the last stage reports the losses
             for got, expected in zip(losses, expected_losses):
                 assert abs(got["loss"].item() - expected) < TOLERANCE
         for model in models:
             if model.pre_process:  # the first stage holds the embedding
-                gradient = model.embedding.word_embeddings.weight.grad.float()
+                gradient = model.embedding.word_embeddings.weight.grad.float().clone()
+                # A token's gradient is spread over the ranks that read it.
+                torch.distributed.all_reduce(gradient, group=cp_group)
                 assert _relative_max_diff(gradient, embedding.grad) < GRADIENT_TOLERANCE
             # Every trainable parameter of every stage took part in the backward pass.
             for name, parameter in model.named_parameters():
                 assert (parameter.grad is not None) == parameter.requires_grad, name
+
+    def test_context_parallel_link_passes_tensors_between_real_ranks(self):
+        """The CPU tests replace these collectives with threads; this runs the real ones."""
+        world_size, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
+        if world_size < 2:
+            pytest.skip("needs at least two ranks")
+        link = ContextParallelLink(torch.distributed.group.WORLD)
+        # A transposed view, as token IDs are: its memory order is not its index order.
+        base = torch.arange(12, device="cuda").view(3, 4).t()
+        for payload in (base + 100 * rank, (base + 100 * rank).float()):
+            for towards_end in (True, False):
+                source = rank - 1 if towards_end else rank + 1
+                expected = (
+                    (base + 100 * source).to(payload.dtype)
+                    if 0 <= source < world_size
+                    else torch.zeros_like(payload)
+                )
+                assert torch.equal(link.shift(payload, towards_end), expected)
+        total = base * world_size + 100 * sum(range(world_size))
+        assert torch.equal(link.sum((base + 100 * rank).float()), total.float())
+
+    @pytest.mark.parametrize(
+        ("packed", "recompute"),
+        [(False, False), (True, False), (True, True)],
+        ids=["plain", "thd", "thd-recompute"],
+    )
+    def test_context_parallel_ranks_match_the_reference(
+        self, tmp_path_dist_ckpt, monkeypatch, packed, recompute
+    ):
+        """Every rank holds a contiguous slice: logits, loss and gradients match one rank."""
+        monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
+        cp_size = 2
+        world_size, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
+        if world_size % cp_size:
+            pytest.skip(f"needs a world size that is a multiple of {cp_size}, got {world_size}")
+        Utils.initialize_model_parallel(1, 1, context_parallel_size=cp_size)
+        model_parallel_cuda_manual_seed(123)
+        name = f"deepseek_v41_cp_{int(packed)}{int(recompute)}"
+        with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
+            if rank == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            source = load_file(directory / "checkpoint" / "model.safetensors")
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            config = bridge.get_model_config()
+            config.params_dtype = torch.float32
+            config.bf16 = config.fp16 = False
+            config.pipeline_dtype = config.autocast_dtype = torch.float32
+            config.gradient_accumulation_fusion = False
+            config.context_parallel_size = cp_size
+            config.linear_cp_layout = config.attention_cp_layout = "contiguous"
+            # The index keys' gradient crosses the ranks as well.
+            config.dsa_indexer_loss_coeff = 0.1
+            if recompute:
+                config.recompute_granularity, config.recompute_method = "full", "uniform"
+                config.recompute_num_layers = 3
+            model = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)[
+                0
+            ].train()
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+
+        total = 24
+        cp_group = parallel_state.get_context_parallel_group()
+        length = total // cp_size
+        mine = slice(cp_group.rank() * length, (cp_group.rank() + 1) * length)
+        # Every rank of the group must see the same microbatch.
+        generator = torch.Generator().manual_seed(13)
+        if packed:
+            # Documents of 13 and 9 positions, the second ending in a padded position, then 2
+            # positions of padding.
+            tokens = torch.randint(0, VOCAB, (1, total), generator=generator).cuda()
+            documents = [(0, 13), (13, 22), (22, total)]
+            real_ends = torch.tensor([0, 13, 21], device="cuda", dtype=torch.int32)
+            bounds = torch.tensor([0, 13, 22], device="cuda", dtype=torch.int32)
+            packed_seq_params = PackedSeqParams(
+                qkv_format="thd",
+                cu_seqlens_q=real_ends,
+                cu_seqlens_kv=real_ends,
+                cu_seqlens_q_padded=bounds,
+                cu_seqlens_kv_padded=bounds,
+                max_seqlen_q=13,
+                max_seqlen_kv=13,
+            )
+        else:
+            tokens = torch.randint(0, VOCAB, (2, total), generator=generator).cuda()
+            documents, packed_seq_params = [(0, total)], None
+        labels = torch.roll(tokens, -1, dims=-1)
+        position_ids = torch.arange(length, device="cuda").unsqueeze(0).expand(len(tokens), -1)
+
+        def loss_of(logits, targets):
+            return (
+                torch.nn.functional.cross_entropy(
+                    logits.reshape(-1, VOCAB), targets.reshape(-1), reduction="sum"
+                )
+                / tokens.numel()
+            )
+
+        logits = model(
+            tokens[:, mine],
+            position_ids,
+            None,
+            packed_seq_params=packed_seq_params,
+            runtime_gather_output=True,
+        ).float()
+        loss = loss_of(logits, labels[:, mine])
+        loss.backward()
+
+        cuda_source = {name: tensor.cuda() for name, tensor in source.items()}
+        embedding = cuda_source["embed.weight"].clone().requires_grad_(True)
+        reference_source = dict(cuda_source, **{"embed.weight": embedding})
+        expected = torch.cat(
+            [self._reference_logits(reference_source, tokens[:, a:b]) for a, b in documents], dim=1
+        )
+        expected_loss = loss_of(expected, labels)
+        expected_loss.backward()
+
+        assert _relative_max_diff(logits.detach(), expected[:, mine].detach()) < TOLERANCE
+        # The loss and a token's gradient are spread over the ranks.
+        total_loss = loss.detach().clone()
+        gradient = model.embedding.word_embeddings.weight.grad.float().clone()
+        torch.distributed.all_reduce(total_loss, group=cp_group)
+        torch.distributed.all_reduce(gradient, group=cp_group)
+        assert abs(total_loss.item() - expected_loss.item()) < TOLERANCE
+        assert _relative_max_diff(gradient, embedding.grad) < GRADIENT_TOLERANCE
+        for name, parameter in model.named_parameters():
+            assert parameter.grad is not None and torch.isfinite(parameter.grad).all(), name
+            if ".indexer." in name:
+                gradient = parameter.grad.float().clone()
+                torch.distributed.all_reduce(gradient, group=cp_group)
+                assert bool(gradient.abs().sum() > 0), name
 
     def test_fp32_checkpoint_round_trips_exactly(self, tmp_path_dist_ckpt):
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_round_trip") as directory:

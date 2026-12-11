@@ -2,6 +2,7 @@
 
 """The DeepSeek-V4.1 layer loop: explicit state through recomputation and pipeline stages."""
 
+import math
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -9,8 +10,11 @@ from typing import Any
 from torch import Tensor
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.layers import V41OutputNorm
-from megatron.bridge.models.deepseek.deepseek_v41.modeling.state import (
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.layout import (
+    ContextParallelLink,
     DocumentLayout,
+)
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.state import (
     V41State,
     initial_state,
     pack_boundary,
@@ -42,7 +46,34 @@ class DeepSeekV41Stack(HybridStack):
       layers from it;
     * a stage that is not the last one packs the tuple into the tensor it sends on, and the next
       stage unpacks it (see :mod:`.state`).
+
+    With context parallelism every rank runs the loop on its contiguous slice of the sequence;
+    the layers fetch what they read from other ranks through the layout (see :mod:`.layout`).
     """
+
+    def _document_layout(
+        self, hidden_states: Tensor, packed_seq_params: PackedSeqParams | None
+    ) -> DocumentLayout:
+        """Lay this rank's tokens out as document rows, with the halo the layers read."""
+        config = self.config
+        group = self.cp_group
+        link = None
+        if group is not None and group.size() > 1:
+            runtime = packed_seq_params.local_cp_size if packed_seq_params is not None else None
+            if runtime not in (None, group.size()):
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 context parallelism is static; a microbatch cannot change "
+                    "the context-parallel size."
+                )
+            link = ContextParallelLink(group)
+        ngram = config.engram_max_ngram_size if config.engram_layers else 1
+        return DocumentLayout(
+            hidden_states,
+            packed_seq_params,
+            link=link,
+            reach=max(config.csa_window_size, ngram) - 1,
+            alignment=math.lcm(*(ratio for ratio in config.csa_compress_ratios if ratio)),
+        )
 
     def _token_ids_needed_from(self, layer_index: int) -> bool:
         """Whether a layer at or after the zero-based physical ``layer_index`` hashes tokens."""
@@ -116,7 +147,7 @@ class DeepSeekV41Stack(HybridStack):
 
         config = self.config
         streams_count = config.mhc_num_residual_streams
-        layout = DocumentLayout(hidden_states, packed_seq_params)
+        layout = self._document_layout(hidden_states, packed_seq_params)
         packing = dict(
             candidate_block_size=max(config.csa2_candidate_block_size, 1),
             candidate_capacity=config.csa2_candidate_topk_blocks,

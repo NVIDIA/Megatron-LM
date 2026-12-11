@@ -141,7 +141,18 @@ class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
         if self.tensor_model_parallel_size != 1 or self.sequence_parallel:
             raise NotImplementedError("DeepSeek-V4.1 currently requires TP=1.")
         if self.context_parallel_size != 1:
-            raise NotImplementedError("DeepSeek-V4.1 currently requires CP=1.")
+            # A rank reads the last tokens of the rank before it, so the ranks must hold
+            # consecutive slices of the sequence, and the same slices in every layer.
+            if self.linear_cp_layout != "contiguous" or self.attention_cp_layout != "contiguous":
+                raise ValueError(
+                    "DeepSeek-V4.1 context parallelism splits the sequence into contiguous "
+                    "slices; set linear_cp_layout and attention_cp_layout to 'contiguous'."
+                )
+            if self.dynamic_context_parallel or self.hierarchical_context_parallel_sizes:
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 context parallelism uses one static group; dynamic and "
+                    "hierarchical context parallelism are not supported."
+                )
         stages = self.pipeline_model_parallel_size * (
             self.virtual_pipeline_model_parallel_size or 1
         )
