@@ -22,7 +22,12 @@ BATCH_SIZES:
   - 8
   - 32
   - 128
-TOLERANCE_PCT: 10
+# Baselines are the mean of the nightly ci-mr runs since 2026-10-10 (H100, GB200) and
+# 2026-10-31 (GB300). Run-to-run stddev is ~1.5% on H100 but ~8-9% on GB200/GB300 (bimodal
+# nodes, up to -21%/+25% from the mean). The tolerance is global, so it is set to ~3 sigma of
+# the noisiest platform: 25% regression, 30% upper (throughput only).
+TOLERANCE_PCT: 25
+UPPER_TOLERANCE_PCT: 30
 # p99 omitted on purpose: with few timed iters it is not a reliable percentile,
 # so it produces flaky regressions even when throughput / avg / p50 are stable.
 METRICS:
