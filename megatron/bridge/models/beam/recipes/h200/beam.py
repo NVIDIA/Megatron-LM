@@ -58,7 +58,10 @@ BEAM_HF_MODEL_REVISION = "06641076793dad51b8907f7eb2a14f4e08fd3ec8"  # pragma: a
 
 
 def beam_pretrain_128gpu_h200_bf16_config() -> PretrainConfigContainer:
-    """Return the Beam BF16 pretraining recipe for 128 H200 GPUs (TP2, EP128)."""
+    """Return the Beam BF16 pretraining recipe for 128 H200 GPUs (TP2, EP128).
+
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+    """
     cfg = _pretrain_common()
     cfg.model = AutoBridge.from_hf_pretrained(
         BEAM_HF_MODEL_ID, revision=BEAM_HF_MODEL_REVISION
