@@ -511,27 +511,23 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
             model,
             mesh,
             Placements(
-                [0, 1], [Replicate(), Shard(0)], [Partial("avg"), Shard(0)], [Replicate(), Shard(0)]
+                [0, 1], [Replicate(), Shard(0)], [Partial("avg"), Shard(0)], [Shard(0), Shard(0)]
             ),
             mixed_precision_policy=MixedPrecisionPolicy(main_grads_dtype=torch.float16),
             grad_scale=0.5,
         )
     optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-    fully_shard_optimizer(optimizer)
     x = torch.ones(1, 1, device=setup.device, dtype=torch.bfloat16)
     model(x).float().sum().backward()
-    optimizer.zero_grad(set_to_none=set_to_none)
-
-    # An unfinished sum is private, and zero_grad discards it in either mode.
-    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
-        model(x.fill_(8192)).sum().backward()
-    assert model.weight.grad is None
     optimizer.zero_grad(set_to_none=set_to_none)
 
     # 99840 overflows FP16 before scaling. The accumulated gradient is 49920 + 32.
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(x.fill_(99840)).sum().backward()
-    assert model.weight.grad is None
+    grad_view = model.weight.grad
+    assert grad_view.placements == model.weight.placements
+    assert grad_view.to_local().shape == model.weight.to_local().shape
     model(x.fill_(64)).sum().backward()
+    assert model.weight.grad is grad_view
     actual = model.weight.grad.to_local()
     torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)

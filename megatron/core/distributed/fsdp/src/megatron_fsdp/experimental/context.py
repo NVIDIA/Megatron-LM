@@ -36,10 +36,9 @@ class GradientFinalizationMode(enum.Enum):
     | REDUCE_OUTER | Launch as gradients become ready | No |
     | REDUCE_OUTER_AND_WAIT (default) | Launch as gradients become ready | Yes |
 
-    Inner reduction or local accumulation runs in every mode. REDUCE_INNER_ONLY keeps
-    the running sum internal and leaves the sharded parameters' gradients unset until
-    a finalizing backward. The automatic wait covers both inner and outer reductions.
-    The default applies outside a ``finalize_gradients()`` scope.
+    Inner reduction or local accumulation runs in every mode. The automatic wait
+    covers both inner and outer reductions. The default applies outside a
+    ``finalize_gradients()`` scope.
     """
 
     REDUCE_INNER_ONLY = enum.auto()

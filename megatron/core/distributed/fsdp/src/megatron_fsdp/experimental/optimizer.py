@@ -16,16 +16,11 @@
 
 from itertools import chain
 from typing import Any, NamedTuple
-from weakref import ref
 
 import torch
 from torch import nn
 
-from .parameter_group import (
-    discard_pending_gradients,
-    get_containing_parameter_group,
-    sync_model_weights_from_main_weights,
-)
+from .parameter_group import get_containing_parameter_group, sync_model_weights_from_main_weights
 
 __all__ = ["fully_shard_optimizer", "init_optimizer_state"]
 
@@ -62,15 +57,16 @@ def init_optimizer_state(optimizer: torch.optim.Optimizer) -> None:
 def fully_shard_optimizer(
     optimizer: torch.optim.Optimizer, *, precision_aware: bool = False
 ) -> None:
-    """Adapt an optimizer instance's gradient reset and step for FSDP.
+    """Attach FSDP-aware step hooks to an optimizer instance.
 
     The adapted optimizer preserves its existing parameter groups, temporarily
     casts gradients around optimizer steps for FSDP sharded parameters whose
     data dtype differs from their grad dtype unless the optimizer is precision
     aware, and refreshes compute weights after each optimizer step.
-    Its ``zero_grad()`` also discards MFSDP gradients still being accumulated.
 
     Alternatives considered:
+        - Monkey-patching optimizer methods directly on the instance. This is
+          more invasive and harder to compose than hooks.
         - Generating an FSDP-specific subclass per ``torch.optim.Optimizer``.
           This adds extra class-generation machinery, but would let us
           instrument ``zero_grad`` and ``__init__`` as well as ``step`` if needed.
@@ -151,17 +147,3 @@ def fully_shard_optimizer(
 
     optimizer.register_step_pre_hook(step_pre_hook)
     optimizer.register_step_post_hook(step_post_hook)
-
-    # PyTorch has step hooks but no zero_grad hook. Avoid retaining the optimizer
-    # through its own wrapper, which would delay releasing parameter storage.
-    optimizer_ref = ref(optimizer)
-    optimizer_zero_grad = type(optimizer).zero_grad
-
-    def zero_grad(set_to_none: bool = True) -> None:
-        hooked_optimizer = optimizer_ref()
-        optimizer_zero_grad(hooked_optimizer, set_to_none=set_to_none)
-        discard_pending_gradients(
-            chain.from_iterable(group["params"] for group in hooked_optimizer.param_groups)
-        )
-
-    optimizer.zero_grad = zero_grad

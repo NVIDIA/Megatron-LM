@@ -12,7 +12,6 @@ from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..dist_checkpointing.mapping import ShardedStateDict
 from ..distributed.fsdp.src.megatron_fsdp.experimental import init_optimizer_state
 from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
-    discard_pending_gradients,
     sync_model_weights_from_main_weights,
 )
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
@@ -397,7 +396,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
     @override
     def zero_grad(self, set_to_none: bool = True) -> None:
         """Clear optimizer-visible sharded grads."""
-        # Backward binds .grad to a persistent main_grad view from
+        # install_sharded_grads() binds .grad to a persistent main_grad view from
         # Python during backward, and graph replay re-executes only GPU kernels. So
         # unbinding here is never undone on a replayed step: .grad stays None, the
         # optimizer skips every parameter, and the run silently stops training with
@@ -418,9 +417,6 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             # Older TE omits empty local shards, so clear their gradients through the model.
             for model_chunk in self.model_chunks:
                 model_chunk.zero_grad(set_to_none=set_to_none)
-        discard_pending_gradients(
-            parameter for model_chunk in self.model_chunks for parameter in model_chunk.parameters()
-        )
 
     def _copy_model_grads_to_main_grads(self) -> None:
         """Install optimizer-compatible gradients for non-precision-aware optimizers."""
