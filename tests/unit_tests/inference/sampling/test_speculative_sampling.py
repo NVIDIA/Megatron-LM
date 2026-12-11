@@ -205,15 +205,23 @@ def _make_sampling(backend, vocab, seed):
     return FlashInferSampling(vocab, rng)
 
 
+# Greedy requests are stored as the context stores them: neutral sampling metadata
+# (`_GREEDY_SAMPLING_METADATA`) plus the `is_greedy` flag.
+GREEDY = "greedy"
+
+
 def _context(rows):
-    """Stand-in dynamic context for `(temperature, top_k, top_p)` rows, none of them greedy: the
-    CPU sampling metadata, its GPU view and the batch filter flags."""
-    temperature, top_k, top_p = zip(*rows)
+    """Stand-in dynamic context for `(temperature, top_k, top_p)` or `GREEDY` rows: the CPU
+    sampling metadata, its GPU view and the batch filter flags."""
+    greedy = [row == GREEDY for row in rows]
+    temperature, top_k, top_p = zip(
+        *((1.0, 0, 0.0) if is_greedy else row for row, is_greedy in zip(rows, greedy))
+    )
     metadata = {
         "temperature": torch.tensor(temperature, dtype=torch.float32),
         "top_k": torch.tensor(top_k, dtype=torch.int32),
         "top_p": torch.tensor(top_p, dtype=torch.float32),
-        "is_greedy": torch.zeros(len(rows), dtype=torch.bool),
+        "is_greedy": torch.tensor(greedy, dtype=torch.bool),
     }
     no_top_k = bool((metadata["top_k"] <= 0).all())
     no_top_p = bool(((metadata["top_p"] <= 0) | (metadata["top_p"] >= 1)).all())
@@ -278,6 +286,47 @@ class TestBackendPrimitives:
             expected = reference_probs(logits[row], *rows[request])
             assert torch.equal(probs[row].cpu() > 0, expected > 0), (backend, row, rows[request])
             torch.testing.assert_close(probs[row].double().cpu(), expected, atol=1e-5, rtol=1e-4)
+
+    @pytest.mark.parametrize("backend", BACKENDS)
+    @pytest.mark.parametrize("with_index", [False, True])
+    def test_probs_kernel_greedy_rows_are_one_hot(self, backend, with_index):
+        """Greedy requests in a mixed batch get a one-hot distribution on the lowest-index
+        argmax of their logits (ties included), directly or through `token_to_request_index`;
+        the sampled requests' distributions are unchanged, and `sample_from_probs` draws the
+        argmax for the greedy rows."""
+        vocab = 64
+        params = [GREEDY, (0.7, 5, 0.0), (1.3, 0, 0.8), GREEDY, (0.9, 6, 0.9), (1.0, 0, 0.0)]
+        rows = [params[i % len(params)] for i in range(12)]
+        context = _context(rows)
+        index = torch.arange(len(rows)).flip(0).repeat_interleave(2) if with_index else None
+        request_of_row = index.tolist() if with_index else list(range(len(rows)))
+        gen = torch.Generator(device=DEVICE).manual_seed(71)
+        logits = torch.randn(len(request_of_row), vocab, device=DEVICE, generator=gen) * 3
+        # Tied maxima: the lowest tied index is the greedy token.
+        tied = torch.arange(len(request_of_row), device=DEVICE) % 3 != 2
+        top = logits.max(dim=-1).values + 1.0
+        lo = torch.arange(len(request_of_row), device=DEVICE) % 7 + 10
+        logits[tied, lo[tied]] = top[tied]
+        logits[tied, lo[tied] + 20] = top[tied]
+
+        sampling = _make_sampling(backend, vocab, 72)
+        probs = sampling.probs_kernel(logits, context, token_to_request_index=index)
+        greedy_rows = torch.tensor([rows[r] == GREEDY for r in request_of_row])
+        assert greedy_rows.any() and not greedy_rows.all()
+        argmax = torch.where(tied, lo, logits.argmax(dim=-1)).cpu()
+        for row, request in enumerate(request_of_row):
+            if greedy_rows[row]:
+                one_hot = torch.zeros(vocab, dtype=torch.float32)
+                one_hot[argmax[row]] = 1.0
+                assert torch.equal(probs[row].cpu(), one_hot), (backend, row)
+            else:
+                expected = reference_probs(logits[row], *rows[request])
+                assert torch.equal(probs[row].cpu() > 0, expected > 0), (backend, row)
+                torch.testing.assert_close(
+                    probs[row].double().cpu(), expected, atol=1e-5, rtol=1e-4
+                )
+        tokens = sampling.sample_from_probs(probs).cpu()
+        assert torch.equal(tokens[greedy_rows], argmax[greedy_rows])
 
     @pytest.mark.parametrize("backend", BACKENDS)
     def test_sample_from_probs_follows_the_distribution(self, backend):

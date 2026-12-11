@@ -1243,10 +1243,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="dispatch",
         training_path=False,
         notes="FlashInfer sampling kernels driven by an explicit torch.Generator with "
-        "deterministic=True. Replayed under side-stream contention: chain_speculative_sampling "
-        "with p != q (rejection and residual rows) and q == p (bonus rows), and probs_kernel "
-        "(top_k_mask_logits, temperature softmax, deterministic top_p_renorm_probs) on a mixed "
-        "top-k / top-p batch at a 131072-token vocabulary. Skipped without flashinfer.",
+        "deterministic=True. Replayed under side-stream contention at a 131072-token "
+        "vocabulary: chain_speculative_sampling with p != q (rejection and residual rows) and "
+        "q == p (bonus rows); probs_kernel (top_k_mask_logits, temperature softmax, "
+        "deterministic top_p_renorm_probs) on a mixed top-k / top-p batch; and "
+        "sample_from_probs (sampling_from_probs) on full and top-k-supported rows, with a "
+        "fresh seeded generator per replay. Skipped without flashinfer.",
     ),
     KernelEntry(
         name="inference_tp_layers",

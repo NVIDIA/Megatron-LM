@@ -93,6 +93,9 @@ def test_probs_kernel_replays_for_mixed_filters():
             top_p=top_p.float(),
             is_greedy=torch.zeros(num_rows, dtype=torch.bool, device="cuda"),
         ),
+        total_request_count=num_rows,
+        paused_request_count=0,
+        active_request_metadata={"is_greedy": torch.zeros(num_rows, dtype=torch.bool)},
         active_sampling_filter_flags=lambda: (False, False),
     )
     gen = torch.Generator(device="cuda").manual_seed(9)
@@ -118,3 +121,27 @@ def test_probs_kernel_replays_for_mixed_filters():
     unfiltered = torch.softmax(logits[3::4].float(), dim=-1)
     torch.testing.assert_close(probs[3::4], unfiltered, atol=1e-6, rtol=1e-4)
     torch.testing.assert_close(probs.sum(dim=-1), torch.ones(num_rows, device="cuda"))
+
+
+def test_sample_from_probs_replays():
+    """Seeded `sample_from_probs` (FlashInfer `sampling_from_probs`, deterministic) replays
+    bit-exact. Half the rows carry the full softmax, half a top-50 support, so the per-row
+    prefix scan crosses CTAs and the draws must land inside each row's support."""
+    num_rows = 64
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    probs = torch.softmax(4 * torch.randn(num_rows, VOCAB, device="cuda", generator=gen), dim=-1)
+    top = probs[1::2].topk(50, dim=-1).indices
+    probs[1::2] = torch.zeros_like(probs[1::2]).scatter_(1, top, probs[1::2].gather(1, top))
+    probs[1::2] /= probs[1::2].sum(dim=-1, keepdim=True)
+
+    def draw(probs):
+        # A fresh generator per replay: the kernel advances the sampler's philox offset.
+        return _sampling(17).sample_from_probs(probs)
+
+    reference, _ = assert_replays_bit_exact(
+        draw, (probs,), backward=False, contention=True, what="flashinfer sampling_from_probs"
+    )
+    tokens = reference["out"]
+    assert tokens.dtype == torch.int64 and tokens.shape == (num_rows,)
+    assert bool((probs[torch.arange(num_rows, device="cuda"), tokens] > 0).all())
+    assert tokens.unique().numel() > num_rows // 2
