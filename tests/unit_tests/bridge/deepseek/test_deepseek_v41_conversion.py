@@ -27,6 +27,7 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
 )
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.model import DeepSeekV41HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.bridge.deepseek import deepseek_v41_reference as reference
 from tests.unit_tests.dist_checkpointing import TempNamedDir
@@ -252,9 +253,9 @@ class TestDeepSeekV41Config:
         ("field", "value", "error"),
         [
             ("tensor_model_parallel_size", 2, NotImplementedError),
-            ("pipeline_model_parallel_size", 2, NotImplementedError),
+            ("pipeline_model_parallel_size", 8, ValueError),
             ("context_parallel_size", 2, NotImplementedError),
-            ("recompute_granularity", "full", NotImplementedError),
+            ("recompute_granularity", "selective", NotImplementedError),
             ("enable_mhc_connections", True, ValueError),
             ("csa2_kv_source_layers", [2, 8], ValueError),
             ("csa2_index_source_layers", [6, 10], ValueError),
@@ -492,6 +493,132 @@ class TestDeepSeekV41ToyConversion:
                     _relative_max_diff(table.weight.grad.float(), expected_grad)
                     < GRADIENT_TOLERANCE
                 )
+
+    @pytest.mark.parametrize("method", ["uniform", "block"])
+    def test_full_recompute_reproduces_the_gradients(self, tmp_path_dist_ckpt, method):
+        """Replaying the layers from the saved state gives the gradients of a plain backward."""
+        with TempNamedDir(tmp_path_dist_ckpt / f"deepseek_v41_recompute_{method}") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            _, models = self._import(directory)
+        model = models[0].train()
+        torch.manual_seed(7)
+        batch, seq = 2, 21
+        input_ids = torch.randint(0, VOCAB, (batch, seq), device="cuda")
+        position_ids = torch.arange(seq, device="cuda").unsqueeze(0).expand(batch, -1)
+
+        def gradients() -> dict[str, torch.Tensor]:
+            model.zero_grad(set_to_none=True)
+            logits = model(input_ids, position_ids, None, runtime_gather_output=True)
+            logits.float().square().mean().backward()
+            return {
+                name: parameter.grad.clone()
+                for name, parameter in model.named_parameters()
+                if parameter.grad is not None
+            }
+
+        plain = gradients()
+        config = model.decoder.config
+        config.recompute_granularity, config.recompute_method = "full", method
+        # Three layers per region: a region boundary falls inside a block, between a block's
+        # attention and its MoE, and between blocks.
+        config.recompute_num_layers = 3
+        try:
+            recomputed = gradients()
+        finally:
+            config.recompute_granularity = config.recompute_method = None
+            config.recompute_num_layers = None
+        assert set(recomputed) == set(plain) and len(plain) > 50
+        for name, gradient in plain.items():
+            # The replay repeats the same operations, up to Transformer Engine's GEMM noise.
+            assert _relative_max_diff(recomputed[name].float(), gradient.float()) < 1e-3, name
+
+    @pytest.mark.parametrize(("pp_size", "vpp_size"), [(2, None), (2, 2)], ids=["pp2", "pp2-vpp2"])
+    def test_pipeline_stages_match_the_reference(
+        self, tmp_path_dist_ckpt, monkeypatch, pp_size, vpp_size
+    ):
+        """The state crosses real pipeline stages: losses and gradients match one stage."""
+        world_size, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
+        if world_size % pp_size:
+            pytest.skip(f"needs a world size that is a multiple of {pp_size}, got {world_size}")
+        Utils.initialize_model_parallel(1, pp_size, virtual_pipeline_model_parallel_size=vpp_size)
+        model_parallel_cuda_manual_seed(123)
+        with TempNamedDir(tmp_path_dist_ckpt / f"deepseek_v41_pp{pp_size}_{vpp_size}") as directory:
+            if rank == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            source = load_file(directory / "checkpoint" / "model.safetensors")
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            config = bridge.get_model_config()
+            config.params_dtype = torch.float32
+            config.bf16 = config.fp16 = False
+            config.pipeline_dtype = config.autocast_dtype = torch.float32
+            config.gradient_accumulation_fusion = False
+            config.pipeline_model_parallel_size = pp_size
+            config.virtual_pipeline_model_parallel_size = vpp_size
+            models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
+        assert len(models) == (vpp_size or 1)
+        for model in models:
+            model.train()
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+
+        batch, seq, microbatches = 2, 21, 2
+        position_ids = torch.arange(seq, device="cuda").unsqueeze(0).expand(batch, -1)
+        # Every rank of a pipeline must see the same data.
+        generator = torch.Generator().manual_seed(11)
+        tokens = torch.randint(0, VOCAB, (microbatches, batch, seq), generator=generator).cuda()
+        labels = torch.roll(tokens, -1, dims=-1)
+
+        def batches():
+            for index in range(microbatches):
+                yield tokens[index], labels[index]
+
+        def forward_step(iterator, model):
+            input_ids, targets = next(iterator)
+            output = model(input_ids, position_ids, None, labels=targets)
+
+            def loss_func(losses):
+                total = losses.float().sum()
+                count = torch.tensor(losses.numel(), dtype=torch.int, device=losses.device)
+                return total, count, {"loss": total.detach() / count}
+
+            return output, loss_func
+
+        iterators = [batches() for _ in models]
+        losses = get_forward_backward_func()(
+            forward_step_func=forward_step,
+            data_iterator=iterators if len(models) > 1 else iterators[0],
+            model=models if len(models) > 1 else models[0],
+            num_microbatches=microbatches,
+            seq_length=seq,
+            micro_batch_size=batch,
+            forward_only=False,
+        )
+
+        cuda_source = {name: tensor.cuda() for name, tensor in source.items()}
+        embedding = cuda_source["embed.weight"].clone().requires_grad_(True)
+        expected_losses = []
+        for index in range(microbatches):
+            logits = self._reference_logits(
+                dict(cuda_source, **{"embed.weight": embedding}), tokens[index]
+            )
+            loss = torch.nn.functional.cross_entropy(
+                logits.reshape(-1, VOCAB), labels[index].reshape(-1)
+            )
+            (loss / microbatches).backward()
+            expected_losses.append(loss.item())
+        if losses:  # the last stage reports the losses
+            for got, expected in zip(losses, expected_losses):
+                assert abs(got["loss"].item() - expected) < TOLERANCE
+        for model in models:
+            if model.pre_process:  # the first stage holds the embedding
+                gradient = model.embedding.word_embeddings.weight.grad.float()
+                assert _relative_max_diff(gradient, embedding.grad) < GRADIENT_TOLERANCE
+            # Every trainable parameter of every stage took part in the backward pass.
+            for name, parameter in model.named_parameters():
+                assert (parameter.grad is not None) == parameter.requires_grad, name
 
     def test_fp32_checkpoint_round_trips_exactly(self, tmp_path_dist_ckpt):
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_round_trip") as directory:

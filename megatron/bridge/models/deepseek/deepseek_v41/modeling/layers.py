@@ -9,14 +9,13 @@ nest it under ``inner_layer``, so parameter names match Core's DeepSeek layout
 ``decoder.layers.<n>.hyper_connection...``). The MoE sublayer is Core's own MoE transformer
 layer.
 
-The layers exchange per-forward tensors through a :class:`V41ForwardState` that the model
-binds before running the stack: the hyper-connection collapse weights that every sublayer
-leaves for the next one, and the CSA2 keys/values and selections that attention layers share.
-That state does not cross pipeline stages, checkpointed regions or captured graphs, which is
-why the model requires PP=CP=1 without activation recomputation or CUDA graphs.
+A layer reads what earlier layers computed: the hyper-connection collapse weights that every
+sublayer leaves for the next one, and the CSA2 keys/values and selections that attention layers
+share. The layers therefore take that state as an argument and return it updated; the stack
+(:mod:`.stack`) threads it through recomputation and pipeline stages.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import ClassVar
 
 import torch
@@ -28,11 +27,17 @@ from megatron.bridge.models.deepseek.deepseek_v41.deepseek_v41_config import (
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import engram_hash, ops
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.engram import V41Engram
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.sparse_attention import (
-    CSA2State,
     V41AttentionBranch,
     V41HyperConnection,
     csa2_layer_role,
 )
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.state import (
+    DocumentLayout,
+    V41State,
+    csa2_state,
+    with_csa2,
+)
+from megatron.core.models.hybrid.hybrid_layer_allocation import PipelineSplit
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
 )
@@ -44,78 +49,15 @@ from megatron.core.transformer.module import (
     estimate_layer_flops,
     mark_keep_in_fp32,
 )
-from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-
-
-class _DocumentLayout:
-    """Convert Megatron's sequence-major activations to batch-major documents and back.
-
-    Ordinary ``[sequence, batch, ...]`` activations hold one document per batch entry. Packed
-    (``thd``) activations hold all documents of the microbatch back to back in one row; they are
-    spread over a zero-padded ``[documents, max_length, ...]`` batch. Padding inside a document's
-    span stays at its end, where causal attention and n-gram lookback never read it.
-    """
-
-    def __init__(self, hidden_states: Tensor, packed_seq_params: PackedSeqParams | None) -> None:
-        self.packed = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
-        if not self.packed:
-            return
-        if hidden_states.size(1) != 1:
-            raise ValueError("Packed DeepSeek-V4.1 inputs must hold all documents in one row.")
-        cu_seqlens = packed_seq_params.cu_seqlens_q_padded
-        if cu_seqlens is None:
-            cu_seqlens = packed_seq_params.cu_seqlens_q
-        self.rows, self.columns, documents, max_length = ops.document_layout(
-            cu_seqlens.to(hidden_states.device), hidden_states.size(0)
-        )
-        self.shape = (documents, max_length)
-
-    def documents(self, hidden_states: Tensor) -> Tensor:
-        """``[sequence, batch, ...]`` to ``[documents, length, ...]``."""
-        if not self.packed:
-            return hidden_states.transpose(0, 1)
-        return ops.unpack_documents(hidden_states[:, 0], self.rows, self.columns, self.shape)
-
-    def sequence(self, documents: Tensor) -> Tensor:
-        """``[documents, length, ...]`` to ``[sequence, batch, ...]``."""
-        if not self.packed:
-            return documents.transpose(0, 1)
-        return ops.pack_documents(documents, self.rows, self.columns).unsqueeze(1)
-
-    def document_ids(self, input_ids: Tensor) -> Tensor:
-        """``[batch, sequence]`` token IDs to ``[documents, length]``."""
-        if not self.packed:
-            return input_ids
-        return ops.unpack_documents(input_ids[0], self.rows, self.columns, self.shape)
-
-
-@dataclass
-class V41ForwardState:
-    """Tensors the hybrid layers of one model hand to each other during one forward pass."""
-
-    pre_mix: Tensor | None = None
-    """Hyper-connection collapse weights left by the previous sublayer; None before the first."""
-
-    csa2: CSA2State = field(default_factory=CSA2State)
-    """Compressed keys/values and selections shared by the attention layers."""
-
-    layout: _DocumentLayout | None = None
-    """Document layout of this forward pass, built by the first layer that needs it."""
-
-    def documents(
-        self, hidden_states: Tensor, packed_seq_params: PackedSeqParams | None
-    ) -> _DocumentLayout:
-        """Return the document layout of this forward pass."""
-        if self.layout is None:
-            self.layout = _DocumentLayout(hidden_states, packed_seq_params)
-        return self.layout
+from megatron.core.transformer.spec_utils import build_module
 
 
 class _V41HybridLayer(MegatronModule):
-    """Shared construction of the attention and MoE layers."""
+    """Shared construction of the attention and MoE layers.
 
-    forward_state: V41ForwardState | None = None
-    """Bound by the model around every forward pass; never a module or a buffer."""
+    The layers are called by :class:`~.stack.DeepSeekV41Stack`, which passes the state of the
+    forward pass in and takes the updated state back.
+    """
 
     def __init__(
         self,
@@ -131,21 +73,12 @@ class _V41HybridLayer(MegatronModule):
         super().__init__(config)
         if is_mtp_layer or mtp_layer_number is not None:
             raise NotImplementedError("DeepSeek-V4.1 layers do not build MTP or DSpark stacks.")
-        if pp_layer_offset:
-            raise NotImplementedError("DeepSeek-V4.1 layers require a single pipeline stage.")
+        del pp_layer_offset  # layer_number is already global
         self.layer_number = layer_number
         self.tp_group = pg_collection.tp
         self.hyper_connection = V41HyperConnection(config)
         for parameter in self.hyper_connection.parameters():
             mark_keep_in_fp32(parameter)
-
-    def _state(self) -> V41ForwardState:
-        if self.forward_state is None:
-            raise RuntimeError(
-                "DeepSeek-V4.1 layers run inside DeepSeekV41HybridModel.forward, which binds "
-                "their shared forward state."
-            )
-        return self.forward_state
 
     def _hyper_connection_flops(self, tokens: float) -> float:
         n, hidden = self.config.mhc_num_residual_streams, self.config.hidden_size
@@ -254,35 +187,30 @@ class V41AttentionLayer(_V41HybridLayer):
 
     def forward(
         self,
-        hidden_states: Tensor,
+        streams: Tensor,
+        state: V41State,
+        layout: DocumentLayout,
         *,
-        attention_mask: Tensor | None = None,
-        rotary_pos_emb: Tensor | tuple[Tensor, Tensor] | None = None,
         packed_seq_params: PackedSeqParams | None = None,
         padding_mask: Tensor | None = None,
-        input_ids: Tensor | None = None,
-    ) -> Tensor:
-        """Update the ``[sequence, batch, streams * hidden]`` residual streams.
+    ) -> tuple[Tensor, V41State]:
+        """Update the ``[sequence, batch, streams * hidden]`` residual streams and the state.
 
-        The attention is causal within each document; ``attention_mask`` and ``padding_mask``
-        are not consulted, so padding must follow the real tokens of its document.
+        The attention is causal within each document; ``padding_mask`` is not consulted, so
+        padding must follow the real tokens of its document.
         """
-        state = self._state()
-        layout = state.documents(hidden_states, packed_seq_params)
+        del packed_seq_params, padding_mask  # the layout already describes the documents
         if self.engram is not None:
-            if input_ids is None:
+            if not state.token_ids.size(1):
                 raise ValueError("DeepSeek-V4.1 Engram layers need the token IDs of the batch.")
-            hidden_states = layout.sequence(
-                self.engram(layout.documents(hidden_states), layout.document_ids(input_ids))
-            )
+            streams = layout.sequence(self.engram(layout.documents(streams), state.token_ids))
+        csa2 = csa2_state(state)
 
         def attention(collapsed: Tensor) -> Tensor:
-            return layout.sequence(self.inner_layer(layout.documents(collapsed), state.csa2))
+            return layout.sequence(self.inner_layer(layout.documents(collapsed), csa2))
 
-        hidden_states, state.pre_mix = self.hyper_connection(
-            hidden_states, state.pre_mix, attention
-        )
-        return hidden_states
+        streams, pre_mix = self.hyper_connection(streams, state.pre_mix, attention)
+        return streams, with_csa2(state, csa2)._replace(pre_mix=pre_mix)
 
 
 class V41MoELayer(_V41HybridLayer):
@@ -330,16 +258,15 @@ class V41MoELayer(_V41HybridLayer):
 
     def forward(
         self,
-        hidden_states: Tensor,
+        streams: Tensor,
+        state: V41State,
+        layout: DocumentLayout,
         *,
-        attention_mask: Tensor | None = None,
-        rotary_pos_emb: Tensor | tuple[Tensor, Tensor] | None = None,
         packed_seq_params: PackedSeqParams | None = None,
         padding_mask: Tensor | None = None,
-        input_ids: Tensor | None = None,
-    ) -> Tensor:
-        """Update the ``[sequence, batch, streams * hidden]`` residual streams."""
-        state = self._state()
+    ) -> tuple[Tensor, V41State]:
+        """Update the ``[sequence, batch, streams * hidden]`` residual streams and the state."""
+        del layout
 
         def moe(collapsed: Tensor) -> Tensor:
             # The raw branch output: Core's layer would otherwise add its own residual.
@@ -348,8 +275,8 @@ class V41MoELayer(_V41HybridLayer):
             )
             return output if bias is None else output + bias
 
-        hidden_states, state.pre_mix = self.hyper_connection(hidden_states, state.pre_mix, moe)
-        return hidden_states
+        streams, pre_mix = self.hyper_connection(streams, state.pre_mix, moe)
+        return streams, state._replace(pre_mix=pre_mix)
 
 
 class V41OutputNorm(nn.Module):
@@ -359,8 +286,6 @@ class V41OutputNorm(nn.Module):
     sublayer leaves behind select the stream mix that the prediction head reads.
     """
 
-    forward_state: V41ForwardState | None = None
-
     def __init__(
         self, config: DeepSeekV41TransformerConfig, hidden_size: int, eps: float = 1e-5
     ) -> None:
@@ -369,16 +294,9 @@ class V41OutputNorm(nn.Module):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=config.params_dtype))
 
-    def forward(self, hidden_states: Tensor) -> Tensor:
+    def forward(self, streams: Tensor, pre_mix: Tensor) -> Tensor:
         """``[sequence, batch, streams * hidden]`` to ``[sequence, batch, hidden]``."""
-        state = self.forward_state
-        if state is None or state.pre_mix is None:
-            raise RuntimeError(
-                "The DeepSeek-V4.1 output norm runs after the hybrid layers of "
-                "DeepSeekV41HybridModel.forward."
-            )
-        collapsed = ops.aggregate_streams(hidden_states, state.pre_mix, self.n)
-        return ops.rms_norm(collapsed, self.weight, self.eps)
+        return ops.rms_norm(ops.aggregate_streams(streams, pre_mix, self.n), self.weight, self.eps)
 
 
 @dataclass
@@ -395,24 +313,35 @@ class V41MoELayerConfig(DeepSeekV41TransformerConfig):
     layer_type: ClassVar[type[MegatronModule]] = V41MoELayer
 
 
+def pipeline_block_counts(num_blocks: int, num_stages: int) -> list[int]:
+    """Blocks of every pipeline stage (virtual stages included), as even as possible."""
+    if num_stages < 1 or num_blocks < num_stages:
+        raise ValueError(
+            f"{num_blocks} DeepSeek-V4.1 blocks cannot fill {num_stages} pipeline stages; every "
+            "stage needs at least one block."
+        )
+    base, extra = divmod(num_blocks, num_stages)
+    return [base + (stage < extra) for stage in range(num_stages)]
+
+
 def get_deepseek_v41_layer_config_list(
     config: DeepSeekV41TransformerConfig,
-) -> list[DeepSeekV41TransformerConfig]:
-    """One attention and one MoE layer config per released block, in execution order."""
+) -> list[DeepSeekV41TransformerConfig | type[PipelineSplit]]:
+    """One attention and one MoE layer config per released block, in execution order.
+
+    With pipeline parallelism the list carries a ``PipelineSplit`` between stages. A block's
+    attention and MoE layers always share a stage.
+    """
     if config.num_layers % 2:
         raise ValueError("DeepSeek-V4.1 uses an attention/MoE layer pair for every block.")
-    layers: list[DeepSeekV41TransformerConfig] = []
-    for _ in range(config.num_layers // 2):
-        layers.append(V41AttentionLayerConfig.from_config(config))
-        layers.append(V41MoELayerConfig.from_config(config))
-    return layers
-
-
-def get_deepseek_v41_hybrid_stack_spec() -> ModuleSpec:
-    """Core's hybrid stack with the stream-collapsing DeepSeek-V4.1 output norm."""
-    from dataclasses import replace
-
-    return replace(
-        default_hybrid_stack_spec,
-        submodules=replace(default_hybrid_stack_spec.submodules, final_norm=V41OutputNorm),
+    stages = config.pipeline_model_parallel_size * (
+        config.virtual_pipeline_model_parallel_size or 1
     )
+    layers: list[DeepSeekV41TransformerConfig | type[PipelineSplit]] = []
+    for stage, blocks in enumerate(pipeline_block_counts(config.num_layers // 2, stages)):
+        if stage:
+            layers.append(PipelineSplit)
+        for _ in range(blocks):
+            layers.append(V41AttentionLayerConfig.from_config(config))
+            layers.append(V41MoELayerConfig.from_config(config))
+    return layers

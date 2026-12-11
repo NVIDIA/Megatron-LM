@@ -98,6 +98,10 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     engram_freeze_tables: bool = False
     """Exclude the Engram tables from training."""
 
+    variable_seq_lengths: bool = True
+    """A pipeline stage sends its state inside the activation tensor, whose width therefore
+    varies with the state; the stages exchange the tensor's shape with every send."""
+
 
 @dataclass(kw_only=True)
 class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
@@ -136,14 +140,32 @@ class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
             raise ValueError("DeepSeek-V4.1 does not tie its embedding and output weights.")
         if self.tensor_model_parallel_size != 1 or self.sequence_parallel:
             raise NotImplementedError("DeepSeek-V4.1 currently requires TP=1.")
-        if self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1:
-            raise NotImplementedError("DeepSeek-V4.1 currently requires PP=CP=1.")
-        if self.virtual_pipeline_model_parallel_size is not None:
-            raise NotImplementedError("DeepSeek-V4.1 virtual pipeline stages are not supported.")
-        if self.cuda_graph_impl != "none" or self.recompute_granularity is not None:
-            raise NotImplementedError(
-                "DeepSeek-V4.1 CUDA graphs and activation recomputation are not supported yet."
-            )
+        if self.context_parallel_size != 1:
+            raise NotImplementedError("DeepSeek-V4.1 currently requires CP=1.")
+        stages = self.pipeline_model_parallel_size * (
+            self.virtual_pipeline_model_parallel_size or 1
+        )
+        if stages > 1:
+            if (self.num_layers or 0) // 2 < stages:
+                raise ValueError(
+                    f"{(self.num_layers or 0) // 2} DeepSeek-V4.1 blocks cannot fill {stages} "
+                    "pipeline stages; every stage needs at least one block."
+                )
+            if not self.variable_seq_lengths:
+                # A stage sends its state along with the residual streams, in a tensor whose
+                # width depends on the state; the stages exchange its shape with every send.
+                raise ValueError(
+                    "DeepSeek-V4.1 pipeline parallelism requires variable_seq_lengths=True."
+                )
+            if self.pipeline_dtype not in (None, self.params_dtype):
+                raise ValueError(
+                    "DeepSeek-V4.1 sends its activations between pipeline stages unchanged; "
+                    "pipeline_dtype must equal params_dtype."
+                )
+        if self.cuda_graph_impl != "none":
+            raise NotImplementedError("DeepSeek-V4.1 CUDA graphs are not supported yet.")
+        if self.recompute_granularity not in (None, "full"):
+            raise NotImplementedError("DeepSeek-V4.1 supports full activation recomputation only.")
         if self.mtp_num_layers or self.fp8 or self.fp4:
             raise NotImplementedError("DeepSeek-V4.1 MTP, FP8 and FP4 are not supported yet.")
         if self.enable_mhc_connections:
