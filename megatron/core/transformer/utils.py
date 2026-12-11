@@ -2,22 +2,25 @@
 
 """Utilities for transformer layers."""
 
-import functools
 import gc
 import logging
 import os
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Tuple, Union
 
 import torch
+from packaging.version import Version as PkgVersion
 
-from megatron.core import parallel_state, tensor_parallel
+from megatron.core import parallel_state, tensor_parallel  # pylint: disable=unused-import
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict, StateDict
 from megatron.core.jit import jit_fuser
-from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.utils import (
+    get_fa_version,
     get_pg_rank,
+    get_te_version,
     get_tensor_model_parallel_group_if_none,
+    is_fa_min_version,
     make_sharded_tensor_for_checkpoint,
     make_tp_sharded_tensor_for_checkpoint,
 )
@@ -26,6 +29,59 @@ if TYPE_CHECKING:
     from megatron.core.transformer import TransformerConfig
 
 logger = logging.getLogger(__name__)
+
+# Transformer Engine before 2.21 hands FlashAttention-4 the window (-1, 0) for every causal mask,
+# with -1 meaning unbounded. flash-attn-4 4.0.0b30 and later read -1 as a literal offset, so that
+# window is empty and causal attention on TE's FlashAttention-4 backend returns zeros. TE 2.21
+# passes FlashAttention-4 None instead (TransformerEngine PRs #3532 and #3540).
+_TE_FA4_WINDOW_FIXED_VERSION = "2.21.0"
+_FA4_LITERAL_WINDOW_VERSION = "4.0.0b30"
+
+
+def check_te_flash_attention_4_window(
+    config: 'TransformerConfig', attn_mask_type: AttnMaskType, layer_number: int
+) -> None:
+    """Refuse a TE attention layer whose causal attention TE would run on an FA4 it cannot drive.
+
+    TEDotProductAttention calls this as it is built, after set_attention_backend has set TE's
+    attention environment for the model. TE can select its FlashAttention-4 backend when
+    FlashAttention and its version 4 are enabled, on SM90 or newer. TE passes FlashAttention-4
+    the -1 left bound for a causal mask unless the layer has a sliding window with a bounded left
+    edge; other masks get (-1, -1), which FA4 reads as no window. A no_mask layer counts as
+    causal when config.window_size is set, because TEDotProductAttention._forward runs it as
+    causal_bottom_right for single-token decode.
+    """
+    causal = "causal" in attn_mask_type.name or (
+        attn_mask_type == AttnMaskType.no_mask and config.window_size is not None
+    )
+    if not causal:
+        return
+    if (
+        is_layer_window_attention(config.window_size, config.window_attn_skip_freq, layer_number)
+        and config.window_size[0] >= 0
+    ):
+        return
+    if not int(os.getenv("NVTE_FLASH_ATTN", "1")) or not int(os.getenv("NVTE_FLASH_ATTN_V4", "1")):
+        return
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9:
+        return
+    if get_te_version() >= PkgVersion(_TE_FA4_WINDOW_FIXED_VERSION):
+        return
+    if not is_fa_min_version(_FA4_LITERAL_WINDOW_VERSION, family=4):
+        return
+    raise RuntimeError(
+        f"Transformer Engine {get_te_version()} cannot run causal attention on flash-attn-4 "
+        f"{get_fa_version(family=4)}: Transformer Engine before "
+        f"{_TE_FA4_WINDOW_FIXED_VERSION} passes FlashAttention-4 -1 for an unbounded window, "
+        "which flash-attn-4 "
+        f"{_FA4_LITERAL_WINDOW_VERSION} and later read as a literal offset, so causal attention "
+        f"on its FlashAttention-4 backend would return zeros (layer {layer_number}, "
+        f"{attn_mask_type.name} mask). Install Transformer Engine >= "
+        f"{_TE_FA4_WINDOW_FIXED_VERSION} (as Megatron's lock does) or flash-attn-4 "
+        f"<{_FA4_LITERAL_WINDOW_VERSION}, or choose an attention backend that keeps Transformer "
+        "Engine off FlashAttention-4 (attention_backend fused or unfused, or another "
+        "flash_attention_version)."
+    )
 
 
 def set_attention_backend(config: 'TransformerConfig') -> None:
@@ -585,6 +641,32 @@ def transition_moe_cudagraphs(model, scope: str):
             module.transition_cudagraph_scope(scope)
 
 
+def capped_causal_attention_fraction(
+    total_real_tokens: float, seqlen_squared_sum: float, max_keys: Optional[int]
+) -> float:
+    """Fraction of causal pairs retained when each query attends to at most max_keys.
+
+    Integrate min(position, max_keys) using the same continuous L²/2 convention
+    as dense attention. For packed batches, individual lengths are unavailable,
+    so evaluate the fraction at the token-weighted mean length, sum(L²) / sum(L).
+    """
+    if not max_keys or total_real_tokens <= 0 or seqlen_squared_sum <= 0:
+        return 1.0
+    mean_length = seqlen_squared_sum / total_real_tokens
+    effective_keys = min(max_keys, mean_length)
+    attended = effective_keys * (1 - effective_keys / (2 * mean_length))
+    return attended / (mean_length / 2)
+
+
+def causal_window_max_keys(config, layer_number: Optional[int]) -> Optional[int]:
+    """Maximum past keys plus the current key for a constructed layer's causal window."""
+    window = getattr(config, "window_size", None)
+    if layer_number is not None and window and window[0] >= 0:
+        if is_layer_window_attention(window, config.window_attn_skip_freq, layer_number):
+            return window[0] + 1
+    return None
+
+
 def is_layer_window_attention(
     window_size: Optional[Tuple[int, int]], window_attn_skip_freq: int | list, layer_number: int
 ) -> bool:
@@ -604,44 +686,7 @@ def is_layer_window_attention(
     )
 
 
-def precision_aware_checkpoint(
-    function: Callable[..., Any],
-    config: 'TransformerConfig',
-    tp_group: Optional[torch.distributed.ProcessGroup],
-    /,
-    *args: Any,
-    distribute_saved_activations: bool = False,
-    **kwargs: Any,
-) -> Any:
-    """Activation-checkpoint ``function`` with the implementation its precision requires.
-
-    FP8 and FP4 recompute must go through Transformer Engine's checkpoint, because FP4 is
-    also implemented with TE's ``fp8_autocast`` (see ``fp4_utils.get_fp4_context``). Other
-    precisions use ``tensor_parallel.checkpoint``.
-
-    Args:
-        function: Callable to checkpoint.
-        config: Transformer config whose ``fp8`` and ``fp4`` fields select the implementation.
-        tp_group: Tensor-parallel group for Transformer Engine's checkpoint.
-        *args: Positional arguments for ``function``.
-        distribute_saved_activations: Passed through to the checkpoint implementation.
-        **kwargs: Keyword arguments for ``function``.
-
-    Returns:
-        The output of ``function``.
-    """
-    if config.fp8 or config.fp4:
-        # Imported lazily to avoid a circular import.
-        from megatron.core.extensions.transformer_engine import te_checkpoint
-
-        return te_checkpoint(
-            function,
-            distribute_saved_activations,
-            tensor_parallel.random.get_cuda_rng_tracker,
-            tp_group,
-            *args,
-            **kwargs,
-        )
-    if kwargs:
-        function = functools.partial(function, **kwargs)
-    return tensor_parallel.checkpoint(function, distribute_saved_activations, *args)
+# Moved to megatron.core.activation_policy.recompute.checkpointing.
+from megatron.core.activation_policy.recompute.checkpointing import (  # pylint: disable=unused-import
+    precision_aware_checkpoint,
+)
