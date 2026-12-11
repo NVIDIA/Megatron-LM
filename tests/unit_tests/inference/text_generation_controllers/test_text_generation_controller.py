@@ -55,6 +55,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec,
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend, InferenceCudaGraphScope
 from megatron.core.transformer.module import Float16Module
@@ -170,6 +171,7 @@ class TextGenerationControllerTestBase:
                 hybrid_layer_pattern=hybrid_layer_pattern,
                 pre_process=parallel_state.is_pipeline_first_stage(),
                 post_process=parallel_state.is_pipeline_last_stage(),
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
             mamba_inference_state_config = MambaInferenceStateConfig.from_model(model)
         else:
@@ -197,6 +199,7 @@ class TextGenerationControllerTestBase:
                 post_process=parallel_state.is_pipeline_last_stage(),
                 mtp_block_spec=mtp_block_spec,
                 position_embedding_type=position_embedding_type,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
 
         model.eval()
@@ -251,6 +254,60 @@ class TextGenerationControllerTestBase:
         # the model is being driven by an inference workload, so InferenceMode is active.
         InferenceMode.set_active()
 
+    def _generate_dynamic(self, num_tokens_to_generate=8, prompt_seed=1234):
+        """Run `batch_size` seeded prompts through dynamic generation to completion;
+        returns the sampled tokens of every step."""
+        self.mock_tokenizer.vocab_size = self.vocab_size
+        self.mock_tokenizer.eod = self.vocab_size - 1
+        self.mock_tokenizer.detokenize.side_effect = lambda x, skip_special_tokens=False: ' '.join(
+            [
+                ''.join(random.choices(string.ascii_letters, k=random.randint(4, 10)))
+                for _ in range(len(x))
+            ]
+        )
+        self.mock_tokenizer.offsets.side_effect = lambda _, s: [
+            i for i, c in enumerate(s) if c == ' '
+        ] + [len(s)]
+        context = self.text_generation_controller.inference_wrapped_model.inference_context
+        for request_id in range(self.batch_size):
+            generator = torch.Generator().manual_seed(prompt_seed + request_id)
+            context.add_request(
+                DynamicInferenceRequest(
+                    request_id=request_id,
+                    prompt_tokens=torch.randint(
+                        0, self.vocab_size - 1, (7 + request_id,), generator=generator
+                    ).to(torch.cuda.current_device()),
+                    sampling_params=SamplingParams(
+                        top_k=10, num_tokens_to_generate=num_tokens_to_generate
+                    ),
+                )
+            )
+        sampled_per_step = []
+        while context.has_unfinished_requests():
+            result = self.text_generation_controller.generate_output_tokens_dynamic_batch()
+            sampled_per_step.append(result["sample"].tolist())
+        return sampled_per_step
+
+
+def _tracked_sampling_columns(params):
+    """The sampling metadata columns a dynamic context tracks for requests with these params."""
+    rows = []
+    for sampling_params in params:
+        request = DynamicInferenceRequest(
+            request_id=0,
+            prompt="",
+            prompt_tokens=torch.tensor([1]),
+            sampling_params=copy.copy(sampling_params),
+        )
+        request.sampling_params.termination_id = -1
+        names = [name for name, _ in request.get_metadata_types()]
+        rows.append(dict(zip(names, request.tracked_metadata)))
+    dtypes = dict(DynamicInferenceRequest.get_metadata_types())
+    return {
+        label: torch.tensor([row[label] for row in rows], dtype=dtypes[label])
+        for label in ("temperature", "top_k", "top_p", "is_greedy")
+    }
+
 
 def _make_async_sched_context(total_request_count=2, paused_request_count=0):
     metadata_len = max(total_request_count, 1)
@@ -262,6 +319,7 @@ def _make_async_sched_context(total_request_count=2, paused_request_count=0):
         "top_n_logprobs": torch.zeros(metadata_len, dtype=torch.int64),
         "skip_prompt_log_probs": torch.zeros(metadata_len, dtype=torch.bool),
         "termination_id": torch.full((metadata_len,), 99, dtype=torch.int64),
+        "is_greedy": torch.ones(metadata_len, dtype=torch.bool),
     }
     context = SimpleNamespace(
         config=SimpleNamespace(
@@ -287,6 +345,7 @@ def _make_async_sched_context(total_request_count=2, paused_request_count=0):
             temperature=request_metadata["temperature"].clone(),
             top_k=request_metadata["top_k"].to(torch.int32).clone(),
             top_p=request_metadata["top_p"].clone(),
+            is_greedy=request_metadata["is_greedy"].to(torch.int32).clone(),
             active_request_last_token_idxs=torch.arange(metadata_len, dtype=torch.int32),
             request_query_lengths=torch.ones(metadata_len, dtype=torch.int32),
             token_to_input_ids=torch.arange(32, dtype=torch.int64),
@@ -319,7 +378,10 @@ def _make_async_sched_context(total_request_count=2, paused_request_count=0):
         max_tokens=32,
         request_query_lengths=torch.ones(metadata_len, dtype=torch.int32),
         kv_block_allocator=SimpleNamespace(
-            enable_handoff_pinning=False, block_routing={}, store_routing_per_block=mock.Mock()
+            enable_handoff_pinning=False,
+            routing_replay=SimpleNamespace(
+                has_data=mock.Mock(return_value=False), scatter_routing_to_blocks=mock.Mock()
+            ),
         ),
         block_size_tokens=2,
         request_kv_length_offsets=torch.full((metadata_len,), 2, dtype=torch.int32),
@@ -445,7 +507,9 @@ def test_legacy_step_reports_matching_decode_only_state(num_prefill_requests, ex
     context.config.async_sched_mode = AsyncScheduleMode.LEGACY
     context.num_prefill_requests = num_prefill_requests
     context.num_decode_requests = 1 - num_prefill_requests
-    context.kv_block_allocator = SimpleNamespace(store_routing_per_block=mock.Mock())
+    context.kv_block_allocator = SimpleNamespace(
+        routing_replay=SimpleNamespace(scatter_routing_to_blocks=mock.Mock())
+    )
     controller = _make_async_sched_controller(context)
     controller._dynamic_step_context_init = mock.Mock(
         return_value=(torch.tensor([1]), torch.tensor([0]), None)
@@ -558,18 +622,16 @@ def test_async_sched_forward_compaction(enable_cuda_graph, survivor_idxs, expect
     context.active_request_metadata["temperature"].copy_(torch.tensor([0.1, 0.2, 0.3, 0.4]))
     context.active_request_metadata["top_k"].copy_(torch.tensor([1, 2, 3, 4]))
     context.active_request_metadata["top_p"].copy_(torch.tensor([0.5, 0.6, 0.7, 0.8]))
+    context.active_request_metadata["is_greedy"].copy_(torch.tensor([True, False, False, True]))
     context.gpu_view.temperature.copy_(context.active_request_metadata["temperature"])
     context.gpu_view.top_k.copy_(context.active_request_metadata["top_k"])
     context.gpu_view.top_p.copy_(context.active_request_metadata["top_p"])
+    context.gpu_view.is_greedy.copy_(context.active_request_metadata["is_greedy"])
+    sampling_labels = ("temperature", "top_k", "top_p", "is_greedy")
     original_cpu_metadata = {
-        label: context.active_request_metadata[label].clone()
-        for label in ("temperature", "top_k", "top_p")
+        label: context.active_request_metadata[label].clone() for label in sampling_labels
     }
-    gpu_metadata = {
-        "temperature": context.gpu_view.temperature,
-        "top_k": context.gpu_view.top_k,
-        "top_p": context.gpu_view.top_p,
-    }
+    gpu_metadata = {label: getattr(context.gpu_view, label) for label in sampling_labels}
     original_gpu_metadata = {label: metadata.clone() for label, metadata in gpu_metadata.items()}
     controller = _make_async_sched_controller(context)
     controller._enable_cuda_graph = enable_cuda_graph
@@ -589,7 +651,7 @@ def test_async_sched_forward_compaction(enable_cuda_graph, survivor_idxs, expect
 
     if not expected_compaction:
         assert torch.equal(controller._all_logits_cuda, logits)
-        for label in ("temperature", "top_k", "top_p"):
+        for label in sampling_labels:
             assert torch.equal(context.active_request_metadata[label], original_cpu_metadata[label])
             assert torch.equal(gpu_metadata[label], original_gpu_metadata[label])
         return
@@ -603,7 +665,7 @@ def test_async_sched_forward_compaction(enable_cuda_graph, survivor_idxs, expect
     else:
         assert torch.equal(controller._all_logits_cuda, expected_logits)
     survivor_count = survivor_idxs.numel()
-    for label in ("temperature", "top_k", "top_p"):
+    for label in sampling_labels:
         assert torch.equal(
             context.active_request_metadata[label][:survivor_count],
             original_cpu_metadata[label][survivor_idxs],
@@ -1335,7 +1397,10 @@ def test_legacy_bookkeeping_keeps_partial_chunk_active():
     context.get_index_of_chunked_prefill_request = mock.Mock(return_value=0)
     context.get_active_sequence_lengths.return_value = torch.tensor([3])
     context.get_max_sequence_lengths.return_value = torch.tensor([4])
-    context.kv_block_allocator = SimpleNamespace(block_routing=False, enable_handoff_pinning=True)
+    context.kv_block_allocator = SimpleNamespace(
+        routing_replay=SimpleNamespace(has_data=mock.Mock(return_value=False)),
+        enable_handoff_pinning=True,
+    )
     context.request_to_kv_block_ids = torch.tensor([[1, 2, -1]], dtype=torch.int32)
     controller = _make_async_sched_controller(context)
     controller._sampled_tokens_cuda[0] = 7
@@ -1351,7 +1416,9 @@ def test_async_bookkeeping_retains_finished_handoff_state():
     context = _make_async_sched_context(total_request_count=3, paused_request_count=1)
     context.get_max_sequence_lengths.return_value = torch.tensor([10, 10])
     context.kv_block_allocator = SimpleNamespace(
-        enable_handoff_pinning=True, retain_memory_blocks=mock.Mock(), block_routing={}
+        enable_handoff_pinning=True,
+        retain_memory_blocks=mock.Mock(),
+        routing_replay=SimpleNamespace(has_data=mock.Mock(return_value=False)),
     )
     context.request_to_kv_block_ids = torch.tensor(
         [[8, 9, -1], [10, 11, -1], [12, 13, -1]], dtype=torch.int32
@@ -1435,7 +1502,10 @@ def test_finished_routing_blocks_drop_the_speculative_reserve(reserve_blocks):
     drops `moe_topk_indices` from the response.
     """
     context = _make_async_sched_context(total_request_count=2)
-    context.kv_block_allocator = SimpleNamespace(block_routing=True, enable_handoff_pinning=False)
+    context.kv_block_allocator = SimpleNamespace(
+        routing_replay=SimpleNamespace(has_data=mock.Mock(return_value=True)),
+        enable_handoff_pinning=False,
+    )
     context.request_to_kv_block_ids = torch.tensor(
         [[10, 11] + [-1] * (reserve_blocks - 1), list(range(12, 13 + reserve_blocks))],
         dtype=torch.int32,
@@ -1463,7 +1533,7 @@ def test_run_async_sched_resolve_compacts_without_forward_sync(
     context = _make_async_sched_context(total_request_count=3)
     context.request_metadata["termination_id"] = torch.tensor(termination_ids)
     controller = _make_async_sched_controller(context)
-    context.kv_block_allocator.block_routing = {40: np.zeros((1, 1, 1))}
+    context.kv_block_allocator.routing_replay.has_data.return_value = True
     context.request_to_kv_block_ids = torch.tensor([[40], [41], [42]])
     controller._synchronize_async_sched_event = mock.Mock()
     controller._get_stop_word_finished_ids_callback = mock.Mock(return_value=stop_word_finished_ids)
@@ -1668,6 +1738,7 @@ def test_async_sched_step_wires_sampling_through_resolution(
     assert context.async_sched_compaction_step_count == expected_compaction_count
 
 
+@pytest.mark.single_rank
 @pytest.mark.internal
 def test_async_overlap_seed_uses_pending_logits_positions():
     """Preparing the next forward must not change the pending token's RNG draw."""
@@ -1675,6 +1746,8 @@ def test_async_overlap_seed_uses_pending_logits_positions():
     context.config.num_speculative_tokens = 0
     context.active_request_metadata["seed"] = torch.tensor([91, 92, 93])
     context.active_request_metadata["top_k"].zero_()
+    context.active_request_metadata["is_greedy"].zero_()
+    context.gpu_view.is_greedy.zero_()
     context.get_active_sequence_lengths = lambda: (
         context.request_kv_length_offsets + context.request_query_lengths
     )
@@ -2323,7 +2396,14 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
             )
 
     @pytest.mark.internal
-    def test_mtp_kv_cache_rejects_mla_rotary_embeddings(self):
+    @pytest.mark.parametrize(
+        "position_embedding_type,accepted",
+        [("none", True), ("rope", True), ("learned_absolute", False)],
+    )
+    def test_mtp_kv_cache_position_embeddings_with_mla(self, position_embedding_type, accepted):
+        """MLA applies its own RoPE from the token positions the draft KV plane publishes, and
+        the model builds no other position embedding for it under 'rope'. Learned positions stay
+        unsupported: the commit pass gives the embedding no real positions."""
         self.setup_model(
             torch.float32,
             static=False,
@@ -2334,9 +2414,43 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
         )
         controller = self.text_generation_controller
         assert controller.inference_wrapped_model.inference_context.enable_mtp_kv_cache
-        # MLA's position type is internal: the top-level "none" must not bypass the guard.
-        with mock.patch.object(controller.model_config, "multi_latent_attention", True):
-            with pytest.raises(ValueError, match="MTP KV caching does not support MLA"):
+        language_model = controller._language_model
+        with (
+            mock.patch.object(language_model.config, "multi_latent_attention", True),
+            mock.patch.object(language_model, "position_embedding_type", position_embedding_type),
+        ):
+            if accepted:
+                TextGenerationController(
+                    inference_wrapped_model=controller.inference_wrapped_model,
+                    tokenizer=self.mock_tokenizer,
+                )
+            else:
+                with pytest.raises(
+                    ValueError, match="MTP KV caching requires position_embedding_type='none'"
+                ):
+                    TextGenerationController(
+                        inference_wrapped_model=controller.inference_wrapped_model,
+                        tokenizer=self.mock_tokenizer,
+                    )
+
+    @pytest.mark.internal
+    def test_mla_mtp_head_without_draft_kv_cache_is_rejected(self):
+        """A head with a layer per depth gets no draft KV plane. Without one an MLA head has no
+        cached history to draft from, so the controller refuses it."""
+        self.setup_model(
+            torch.float32,
+            static=False,
+            num_speculative_tokens=2,
+            mtp_num_layers=2,
+            mtp_use_repeated_layer=False,
+            position_embedding_type="none",
+        )
+        controller = self.text_generation_controller
+        assert not controller.inference_wrapped_model.inference_context.enable_mtp_kv_cache
+        # Without MLA, such a head drafts without the plane.
+        assert controller.num_mtp_depths == 2
+        with mock.patch.object(controller._language_model.config, "multi_latent_attention", True):
+            with pytest.raises(ValueError, match="MLA MTP heads need the MTP draft KV cache"):
                 TextGenerationController(
                     inference_wrapped_model=controller.inference_wrapped_model,
                     tokenizer=self.mock_tokenizer,
@@ -2518,13 +2632,12 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
     def test_sample_from_logits(self):
         self.setup_model(torch.float32)
 
-        with pytest.raises(AssertionError) as aerror:
-            self.text_generation_controller.sample_from_logits(
-                last_token_logits=None,
-                sampling_params=SamplingParams(top_k=2, top_p=0.4),
-                vocab_size=self.vocab_size,
-            )
-        assert str(aerror.value) == 'Cannot have top-p and top-k both active'
+        # Top-k and top-p together: top-p over the renormalized top-2 set {V-1: 0.73, V-2: 0.27}.
+        arange_logits = torch.arange(self.vocab_size).repeat(self.batch_size, 1).float().cuda()
+        sampled_logits = self.text_generation_controller.sample_from_logits(
+            arange_logits, SamplingParams(top_k=2, top_p=0.4), self.vocab_size
+        )
+        assert torch.all(sampled_logits == self.vocab_size - 1)
 
         with pytest.raises(AssertionError) as aerror:
             self.text_generation_controller.sample_from_logits(
@@ -2534,19 +2647,22 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
             )
         assert str(aerror.value) == 'top-k is larger than logit size.'
 
-        # top_p >= 1.0 is a no-op filter: identity on logits, legal alongside top-k;
-        # temperature=0 sharpens toward argmax instead of dividing into inf/NaN.
+        # top_p >= 1.0 is a no-op filter: identity on logits, legal alongside top-k.
         cpu_logits = torch.randn(4, 32)
         assert torch.equal(
             TorchSampling.filter_logits(cpu_logits, temperature=1.0, top_k=0, top_p=1.0), cpu_logits
         )
+        # Greedy decoding takes no temperature, so none divides by zero: the filter rejects a
+        # zero temperature, and a temperature-0 request is greedy and samples the argmax.
         for top_k, top_p in ((4, 0.0), (0, 0.9)):
-            filtered = TorchSampling.filter_logits(
-                cpu_logits, temperature=0.0, top_k=top_k, top_p=top_p
+            with pytest.raises(AssertionError, match="temperature must be positive"):
+                TorchSampling.filter_logits(cpu_logits, temperature=0.0, top_k=top_k, top_p=top_p)
+            greedy_params = SamplingParams(temperature=0.0, top_k=top_k, top_p=top_p)
+            assert greedy_params.is_greedy
+            greedy = self.text_generation_controller.sample_from_logits(
+                cpu_logits, greedy_params, self.vocab_size
             )
-            kept = filtered[filtered != float('-inf')]
-            assert torch.isfinite(kept).all()
-            assert torch.equal(filtered.argmax(dim=-1), cpu_logits.argmax(dim=-1))
+            assert torch.equal(greedy, cpu_logits.argmax(dim=-1))
         sampled = TorchSampling.sample_from_logits(
             cpu_logits, temperature=1.0, top_k=8, top_p=1.0, generator=torch.Generator()
         )
@@ -2633,8 +2749,8 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
         context = self.text_generation_controller.inference_wrapped_model.inference_context
 
         # Prepare sampling params in human-readable format, to aid with test maintenance.
-        # The temperature=0 / top_k=1 bucket exercises the greedy path: torch short-circuits
-        # to argmax, flashinfer relies on its temperature clamp to avoid divide-by-zero.
+        # The temperature=0 / top_k=1 bucket exercises the greedy path: both backends take the
+        # lowest-index argmax.
         sampling_test_cases: List[Tuple[SamplingParams, List[int]]] = [
             (SamplingParams(temperature=0.1, top_p=0.01), [9, 6, 10]),
             (SamplingParams(temperature=5.0, top_k=15), [0, 3, 2]),
@@ -2643,9 +2759,8 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
             (SamplingParams(temperature=0.0, top_k=1), [12, 13, 14]),
             (SamplingParams(temperature=1.2), [15, 16, 17]),
         ]
-        # For non-torch backends, test simultaneous top_k and top_p sampling.
-        if backend != "torch":
-            sampling_test_cases[3][0].top_p = 0.8
+        # Simultaneous top_k and top_p sampling.
+        sampling_test_cases[3][0].top_p = 0.8
 
         # Convert sampling params to non-readable format.
         rev_sampling_dict: List[SamplingParams] = [None] * batch_size
@@ -2653,13 +2768,15 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
             for idx in indices:
                 rev_sampling_dict[idx] = sampling_params
 
-        # Prepare metadata for sample bookkeeping.
+        # Prepare metadata for sample bookkeeping, as the context tracks it: a greedy request's
+        # sampling columns are neutral, with `is_greedy` set. FlashInfer reads the GPU view,
+        # which an engine step stages from the CPU metadata; this test samples directly.
+        for label, values in _tracked_sampling_columns(rev_sampling_dict).items():
+            context.active_request_metadata[label][:batch_size].copy_(values)
+            getattr(context.gpu_view, label)[:batch_size].copy_(values)
         temp_values = torch.Tensor([s.temperature for s in rev_sampling_dict])
         top_k_values = torch.Tensor([s.top_k for s in rev_sampling_dict]).to(torch.int32)
         top_p_values = torch.Tensor([s.top_p for s in rev_sampling_dict])
-        context.active_request_metadata["temperature"][:batch_size].copy_(temp_values)
-        context.active_request_metadata["top_k"][:batch_size].copy_(top_k_values)
-        context.active_request_metadata["top_p"][:batch_size].copy_(top_p_values)
 
         context.padded_active_token_count = batch_size
         context.request_query_lengths = torch.ones(batch_size, dtype=torch.int32, device='cuda')
@@ -2728,11 +2845,12 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
         small_count, large_count = 2, 5
         assert large_count < capacity
 
-        # Non-speculative sample over a small active batch. top_k == 1 makes the torch
+        # Non-speculative sample over a small active batch. Greedy requests make the torch
         # backend short-circuit to argmax, so the sampled token is deterministic.
         context.active_request_metadata["temperature"][:small_count].fill_(1.0)
         context.active_request_metadata["top_k"][:small_count].fill_(1)
         context.active_request_metadata["top_p"][:small_count].fill_(0.0)
+        context.active_request_metadata["is_greedy"][:small_count].fill_(True)
         context.padded_active_token_count = small_count
         context.request_query_lengths = torch.ones(small_count, dtype=torch.int32, device="cuda")
         context.paused_request_count = 0
@@ -2757,6 +2875,7 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
         context.active_request_metadata["temperature"][:large_count].fill_(1.0)
         context.active_request_metadata["top_k"][:large_count].fill_(1)
         context.active_request_metadata["top_p"][:large_count].fill_(0.0)
+        context.active_request_metadata["is_greedy"][:large_count].fill_(True)
         large_expected = torch.tensor([0, 1, 2, 3, 4], device="cuda")
         large_logits = torch.zeros(1, large_count, self.vocab_size, device="cuda")
         for row, col in enumerate(large_expected.tolist()):
@@ -3710,8 +3829,8 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
         )
 
         # Set ref counts: block 20 is shared (ref=2), block 10 is exclusive (ref=1).
-        ctx.kv_block_allocator.block_ref_counts[20] = 2
-        ctx.kv_block_allocator.block_ref_counts[10] = 1
+        ctx.kv_block_allocator.pc_state.block_ref_counts[20] = 2
+        ctx.kv_block_allocator.pc_state.block_ref_counts[10] = 1
 
         initial_avail = ctx.kv_block_allocator.pool_avail
 
@@ -3725,9 +3844,9 @@ class TestTextGenerationController(TextGenerationControllerTestBase):
         ctx.kv_block_allocator.release_memory_blocks(blocks_to_release[remove_mask])
 
         # Req 1 should have released block 20 (ref count decremented).
-        assert ctx.kv_block_allocator.block_ref_counts[20].item() == 1
+        assert ctx.kv_block_allocator.pc_state.block_ref_counts[20].item() == 1
         # Block 10 should be untouched.
-        assert ctx.kv_block_allocator.block_ref_counts[10].item() == 1
+        assert ctx.kv_block_allocator.pc_state.block_ref_counts[10].item() == 1
 
     @pytest.mark.internal
     def test_rewind_kv_cache_does_not_release_shared_prefix_blocks(self):
@@ -4251,52 +4370,52 @@ class TestTextGenerationControllerParallel(TextGenerationControllerTestBase):
         InferenceMode.unset_active()
         Utils.destroy_model_parallel()
 
-    def setup_model(
-        self,
-        dtype,
-        symmetric_ar_type=None,
-        fp8: bool = False,
-        tensor_model_parallel_size: int = 2,
-        pipeline_model_parallel_size: int = 1,
-        batch_size: int = 4,
-        static: bool = True,
-        use_training_random_init: bool = False,
-        materialize_only_last_token_logits: bool = False,
-        num_speculative_tokens: int = 0,
-        block_size_tokens: int = 256,
-        enable_prefix_caching: bool = False,
-        max_requests: int = None,
-        mtp_num_layers: int = 0,
-        sequence_parallel: bool = False,
-        expert_model_parallel_size: int = 1,
-        num_moe_experts: int = None,
-        hybrid_layer_pattern: str = None,
-    ):
+    def setup_model(self, dtype, **kwargs):
         Utils.initialize_model_parallel(
-            tensor_model_parallel_size=tensor_model_parallel_size,
-            pipeline_model_parallel_size=pipeline_model_parallel_size,
-            expert_model_parallel_size=expert_model_parallel_size,
+            tensor_model_parallel_size=kwargs.get("tensor_model_parallel_size", 2),
+            pipeline_model_parallel_size=kwargs.get("pipeline_model_parallel_size", 1),
+            expert_model_parallel_size=kwargs.get("expert_model_parallel_size", 1),
         )
-        super().setup_model(
-            dtype,
-            symmetric_ar_type=symmetric_ar_type,
-            fp8=fp8,
-            tensor_model_parallel_size=tensor_model_parallel_size,
-            pipeline_model_parallel_size=pipeline_model_parallel_size,
-            batch_size=batch_size,
-            static=static,
-            use_training_random_init=use_training_random_init,
-            materialize_only_last_token_logits=materialize_only_last_token_logits,
-            num_speculative_tokens=num_speculative_tokens,
-            block_size_tokens=block_size_tokens,
-            enable_prefix_caching=enable_prefix_caching,
-            max_requests=max_requests,
-            mtp_num_layers=mtp_num_layers,
-            sequence_parallel=sequence_parallel,
-            expert_model_parallel_size=expert_model_parallel_size,
-            num_moe_experts=num_moe_experts,
-            hybrid_layer_pattern=hybrid_layer_pattern,
-        )
+        super().setup_model(dtype, **kwargs)
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        "tp_size, pp_size", [(1, 1), (1, 2), (2, 1)], ids=["tp1-pp1", "tp1-pp2", "tp2-pp1"]
+    )
+    def test_logits_are_fp32(self, tp_size, pp_size):
+        """Inference holds logits in fp32: the CUDA-graph buffer is allocated in it and at PP 2
+        the first stage receives the broadcast in it. The bf16 head emits fp32 directly when TE
+        general_gemm is available and upcasts otherwise. With the buffer the model writes each
+        step's logits into it inside the forward and the controller asserts the identity every
+        step; without it there is none. Generation with and without the buffer samples the same
+        tokens (both run the same eager kernels here).
+        """
+        generated = {}
+        for cuda_graph_impl in ("none", "local"):
+            if generated:
+                self.teardown_method(None)
+            self.setup_model(
+                torch.bfloat16,
+                tensor_model_parallel_size=tp_size,
+                pipeline_model_parallel_size=pp_size,
+                static=False,
+                use_training_random_init=True,
+                cuda_graph_impl=cuda_graph_impl,
+            )
+            controller = self.text_generation_controller
+            context = controller.inference_wrapped_model.inference_context
+            if cuda_graph_impl == "local":
+                assert context.logits_output_buffer is controller._all_logits_cuda
+                assert controller._all_logits_cuda.shape[-1] == self.vocab_size
+            else:
+                assert context.logits_output_buffer is None
+                assert controller._all_logits_cuda is None
+            generated[cuda_graph_impl] = self._generate_dynamic()
+            assert controller._all_logits_cuda.dtype is torch.float32
+        assert generated["none"] == generated["local"]
 
     @pytest.mark.parametrize("static", [True, False])
     @pytest.mark.parametrize("tp_size", [1, 2])
