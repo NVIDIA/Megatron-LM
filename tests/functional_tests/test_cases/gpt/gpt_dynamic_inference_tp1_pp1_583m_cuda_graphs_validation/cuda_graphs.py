@@ -134,7 +134,18 @@ def validate_cuda_graph_request_counts(result_map: dict) -> None:
         # (identical on H100, GB200 and GB300).
         1: {2132: 505},
         4: {532: 57, 1066: 199, 2132: 249},
-        8: {132: 8, 266: 17, 532: 32, 1066: 67, 2132: 160, 1780: 44, 1424: 45, 1068: 44, 712: 45, 356: 43},
+        8: {
+            132: 8,
+            266: 17,
+            532: 32,
+            1066: 67,
+            2132: 160,
+            1780: 44,
+            1424: 45,
+            1068: 44,
+            712: 45,
+            356: 43,
+        },
         16: {
             132: 8,
             266: 17,
@@ -157,26 +168,11 @@ def validate_cuda_graph_request_counts(result_map: dict) -> None:
         },
     }
 
-    # Validate each test. (Debug logging: report every mismatch before asserting.)
-    mismatched = []
+    # Validate each test.
     for n in NUM_CUDA_GRAPHS_LIST:
         expected_cuda_graph_request_count_map = expected_cuda_graph_request_count_maps[n]
         actual_cuda_graph_request_count_map = result_map[n]["cuda_graph_request_count_map"]
-        matches = expected_cuda_graph_request_count_map == actual_cuda_graph_request_count_map
-        print(
-            "[debug] cuda_graph_request_count_map | num_cuda_graphs %d | match %s\n"
-            "[debug]   expected: %s\n"
-            "[debug]   actual:   %s"
-            % (
-                n,
-                matches,
-                expected_cuda_graph_request_count_map,
-                actual_cuda_graph_request_count_map,
-            )
-        )
-        if not matches:
-            mismatched.append(n)
-    assert not mismatched, f"cuda graph request count maps differ for num_cuda_graphs {mismatched}"
+        assert expected_cuda_graph_request_count_map == actual_cuda_graph_request_count_map
 
 
 def validate_step_counts(result_map: dict) -> None:
@@ -189,10 +185,6 @@ def validate_step_counts(result_map: dict) -> None:
         result_map (dict): Map of `num_cuda_graphs` to test results.
     """
     gold_step_count = result_map[0]["step_count"]
-    print(
-        "[debug] step_count per num_cuda_graphs: %s"
-        % {n: result_map[n]["step_count"] for n in NUM_CUDA_GRAPHS_LIST}
-    )
     for n in NUM_CUDA_GRAPHS_LIST:
         assert result_map[n]["step_count"] == gold_step_count
 
@@ -222,10 +214,6 @@ def validate_latency_proxies(result_map: dict) -> None:
     Args:
         result_map (dict): Map of `num_cuda_graphs` to test results.
     """
-    print(
-        "[debug] latency_proxy per num_cuda_graphs: %s"
-        % {n: result_map[n]["latency_proxy"] for n in NUM_CUDA_GRAPHS_LIST}
-    )
     prev_latency_proxy = None
     for n in NUM_CUDA_GRAPHS_LIST:
         crnt_latency_proxy = result_map[n]["latency_proxy"]
@@ -246,47 +234,12 @@ def validate_logprobs(result_map: dict) -> None:
         result_map (dict): Map of `num_cuda_graphs` to test results.
     """
     gold_logprobs = result_map[0]["logprobs"]
-    gold = result_map[0]
-    print(
-        "[debug] logprobs layout (request used for comparison): total %d | prompt_logprobs %d | "
-        "generated_logprobs %d | generated_tokens %d"
-        % (
-            len(gold_logprobs),
-            len(gold.get("prompt_logprobs") or []),
-            len(gold.get("generated_logprobs") or []),
-            len(gold.get("generated_tokens") or []),
-        )
-    )
-    unequal = []
     for n in NUM_CUDA_GRAPHS_LIST:
         logprobs = result_map[n]["logprobs"]
-        diffs = [(i, a, b) for i, (a, b) in enumerate(zip(logprobs, gold_logprobs)) if a != b]
-        print(
-            "[debug] logprobs | num_cuda_graphs %d | equal %s | len %d vs %d (n=0) | "
-            "%d differing positions | max abs diff %s"
-            % (
-                n,
-                logprobs == gold_logprobs,
-                len(logprobs),
-                len(gold_logprobs),
-                len(diffs),
-                max((abs(a - b) for _, a, b in diffs), default=0.0),
-            )
-        )
-        for i, a, b in diffs[:20]:
-            print("[debug]   idx %d: %r (n=%d) vs %r (n=0)" % (i, a, n, b))
-        within_tol = len(logprobs) == len(gold_logprobs) and all(
+        assert len(logprobs) == len(gold_logprobs)
+        assert all(
             math.isclose(a, b, abs_tol=LOGPROB_ABS_TOL) for a, b in zip(logprobs, gold_logprobs)
         )
-        print(
-            "[debug] logprobs | num_cuda_graphs %d | within abs_tol %g: %s"
-            % (n, LOGPROB_ABS_TOL, within_tol)
-        )
-        if not within_tol:
-            unequal.append(n)
-    assert (
-        not unequal
-    ), f"logprobs differ from num_cuda_graphs=0 by more than {LOGPROB_ABS_TOL} for num_cuda_graphs {unequal}"
 
 
 def validate_results() -> None:
@@ -295,24 +248,12 @@ def validate_results() -> None:
     # Load results.
     result_map = {n: load_results(n) for n in NUM_CUDA_GRAPHS_LIST}
 
-    # Validate. (Debug logging: run every check and report each outcome, then fail
-    # if any failed, so one run shows all failures rather than only the first.)
-    validators = [
-        validate_cuda_graph_request_counts,
-        validate_step_counts,
-        # validate_latencies, # disabled for now due to noisy timing.
-        validate_latency_proxies,
-        validate_logprobs,
-    ]
-    failures = []
-    for validator in validators:
-        try:
-            validator(result_map)
-            print("[debug] %s: PASSED" % validator.__name__)
-        except AssertionError as e:
-            print("[debug] %s: FAILED (%s)" % (validator.__name__, e))
-            failures.append(validator.__name__)
-    assert not failures, f"cuda graph validation failed: {failures}"
+    # Validate.
+    validate_cuda_graph_request_counts(result_map)
+    validate_step_counts(result_map)
+    # validate_latencies(result_map) # disabled for now due to noisy timing.
+    validate_latency_proxies(result_map)
+    validate_logprobs(result_map)
 
     # Success.
     print("~~~")
