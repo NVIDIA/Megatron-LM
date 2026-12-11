@@ -276,6 +276,21 @@ def test_quantized_codes_and_scales_are_reported_separately():
     )
 
 
+def test_quantized_codes_and_scales_compare_bytes_across_dtypes():
+    # The same bytes in int8, uint8 and FP8 storage, including 0x80 and above, are bit-exact.
+    codes = torch.tensor([[-128, -1, 0, 127]], dtype=torch.int8)
+    scales = torch.tensor([[-127]], dtype=torch.int8)  # E8M0 byte 0x81
+    ref_codes, ref_scales = codes.view(torch.uint8), scales.view(torch.uint8)
+    ou.assert_quantized_bit_exact(codes, scales, ref_codes, ref_scales, elems_per_scale=4)
+    ou.assert_quantized_bit_exact(
+        codes.view(torch.float8_e4m3fn), scales, ref_codes, ref_scales, elems_per_scale=4
+    )
+    flipped = ref_codes.clone()
+    flipped[0, 0] ^= 1
+    with pytest.raises(AssertionError, match=r"codes: 1 of 4 differ \(0 in blocks whose scale"):
+        ou.assert_quantized_bit_exact(codes, scales, flipped, ref_scales, elems_per_scale=4)
+
+
 # ---------------------------------------------------------------------------------------------
 # Structure-derived sizes
 # ---------------------------------------------------------------------------------------------
@@ -571,6 +586,20 @@ def test_false_failure_rate_matches_alpha():
             failures += 1
     lo, hi = ou.binomial_bounds(400, 0.05, 1e-6)
     assert lo <= failures <= hi, failures
+
+
+def test_two_bin_false_failure_rate_is_at_most_default_alpha():
+    # Exact over every count of 100 draws from [0.05, 0.95]: the chi-square approximation rejects
+    # 16 or more, which a correct sampler draws with probability 3.7e-5; the binomial test is exact.
+    n, p = 100, 0.05
+    rate = 0.0
+    for k in range(n + 1):
+        try:
+            ou.assert_matches_distribution(torch.tensor([k, n - k]), torch.tensor([p, 1 - p]))
+        except AssertionError as error:
+            assert "1 dof, exact binomial p" in str(error)
+            rate += math.comb(n, k) * p**k * (1 - p) ** (n - k)
+    assert 0 < rate <= ou.DEFAULT_ALPHA, rate
 
 
 @pytest.mark.parametrize("n, p, alpha", [(50, 0.3, 0.01), (200, 0.02, 1e-3), (30, 0.9, 0.1)])

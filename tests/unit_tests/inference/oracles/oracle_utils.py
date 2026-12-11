@@ -362,12 +362,14 @@ _INT_OF_SIZE = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
-    """The tensor's raw bit patterns as an integer tensor of the same element size."""
+    """The tensor's raw bit patterns as an integer tensor of the same element size.
+
+    Every dtype of one element size maps to the same integer type, so tensors of equal element
+    size compare by their bytes whatever their dtypes (e.g. int8 against uint8 codes).
+    """
     if t.dtype == torch.bool:
         return t.to(torch.uint8)
-    if t.is_floating_point():
-        return t.view(_INT_OF_SIZE[t.dtype.itemsize])
-    return t
+    return t.view(_INT_OF_SIZE[t.dtype.itemsize])
 
 
 def _show(t: torch.Tensor, index: Tuple[int, ...]) -> str:
@@ -1067,7 +1069,7 @@ def chi_square_sf(statistic: float, dof: int) -> float:
 
 @dataclass
 class ChiSquareResult:
-    """Outcome of a chi-square goodness-of-fit test."""
+    """Outcome of a chi-square goodness-of-fit test (``p_value`` is exact when ``dof == 1``)."""
 
     statistic: float
     dof: int
@@ -1080,7 +1082,9 @@ def chi_square_gof(counts: torch.Tensor, probs: torch.Tensor) -> ChiSquareResult
     """Pearson chi-square test of 1-D ``counts`` against category probabilities ``probs``.
 
     Categories with zero probability are left out (``assert_matches_distribution`` checks that
-    they are empty); categories with expected counts below ``MIN_EXPECTED`` are pooled.
+    they are empty); categories with expected counts below ``MIN_EXPECTED`` are pooled. If two
+    bins remain, one bin's count is exactly binomial and ``p_value`` is the exact binomial
+    p-value: the chi-square approximation understates a sparse bin's tail at small levels.
     """
     counts = counts.detach().to("cpu", torch.float64).reshape(-1)
     probs = probs.detach().to("cpu", torch.float64).reshape(-1)
@@ -1108,7 +1112,11 @@ def chi_square_gof(counts: torch.Tensor, probs: torch.Tensor) -> ChiSquareResult
         )
     statistic = float(((observed - expected) ** 2 / expected).sum())
     dof = expected.numel() - 1
-    return ChiSquareResult(statistic, dof, chi_square_sf(statistic, dof), observed, expected)
+    if dof == 1:
+        p_value = _binomial_p_value(int(observed[0]), int(n), float(expected[0] / n))
+    else:
+        p_value = chi_square_sf(statistic, dof)
+    return ChiSquareResult(statistic, dof, p_value, observed, expected)
 
 
 def _rows(counts: torch.Tensor, probs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1150,7 +1158,10 @@ def assert_matches_distribution(
             (Bonferroni).
 
     Any sample on a zero-probability category fails exactly (no false failures). The rest is a
-    chi-square goodness-of-fit test per row at level ``alpha / B``.
+    chi-square goodness-of-fit test per row at level ``alpha / B``. A row left with two bins
+    after pooling gets the exact binomial test, so its false-failure rate is at most the level.
+    With more bins the rate is the chi-square approximation's, which bins with small expected
+    counts can exceed at small levels; ``assert_counts_within_binomial_bounds`` is exact.
     """
     counts, probs = _rows(counts, probs)
     _check_support(counts, probs, what)
@@ -1165,8 +1176,9 @@ def assert_matches_distribution(
             bins = ", ".join(
                 f"observed {int(r.observed[b])} vs expected {float(r.expected[b]):.1f}" for b in top
             )
+            exact = " exact binomial" if r.dof == 1 else ""
             lines.append(
-                f"  row {row}: chi2 {r.statistic:.1f} on {r.dof} dof, p = {r.p_value:.3e};"
+                f"  row {row}: chi2 {r.statistic:.1f} on {r.dof} dof,{exact} p = {r.p_value:.3e};"
                 f" largest deviations: {bins}"
             )
         raise AssertionError(
@@ -1175,6 +1187,35 @@ def assert_matches_distribution(
             f" fails with probability {alpha:.1e})\n" + "\n".join(lines)
         )
     return results
+
+
+def _binomial_pmf(n: int, p: float) -> Tuple[int, torch.Tensor]:
+    """``(lo_k, pmf)``: the ``Bin(n, p)`` pmf in fp64 at ``lo_k, lo_k + 1, ...`` for 0 < p < 1."""
+    mean, sd = n * p, math.sqrt(n * p * (1 - p))
+    # The pmf outside this window is far below any alpha used in tests (Chernoff bound).
+    lo_k = max(0, int(mean - 40 * sd - 100))
+    hi_k = min(n, int(mean + 40 * sd + 100))
+    k = torch.arange(lo_k, hi_k + 1, dtype=torch.float64)
+    log_pmf = (
+        math.lgamma(n + 1)
+        - torch.lgamma(k + 1)
+        - torch.lgamma(n - k + 1)
+        + k * math.log(p)
+        + (n - k) * math.log1p(-p)
+    )
+    return lo_k, log_pmf.exp()
+
+
+def _binomial_p_value(k: int, n: int, p: float) -> float:
+    """Exact two-sided p-value of ``k`` for ``X ~ Bin(n, p)``, 0 < p < 1: twice the smaller tail.
+
+    Rejecting below a level fails a correct sampler with probability at most that level.
+    """
+    lo_k, pmf = _binomial_pmf(n, p)
+    i = k - lo_k
+    if not 0 <= i < pmf.numel():
+        return 0.0
+    return min(1.0, 2.0 * min(float(pmf[: i + 1].sum()), float(pmf[i:].sum())))
 
 
 def binomial_bounds(n: int, p: float, alpha: float = DEFAULT_ALPHA) -> Tuple[int, int]:
@@ -1188,19 +1229,7 @@ def binomial_bounds(n: int, p: float, alpha: float = DEFAULT_ALPHA) -> Tuple[int
         return 0, 0
     if p == 1.0:
         return n, n
-    mean, sd = n * p, math.sqrt(n * p * (1 - p))
-    # The pmf outside this window is far below any alpha used in tests (Chernoff bound).
-    lo_k = max(0, int(mean - 40 * sd - 100))
-    hi_k = min(n, int(mean + 40 * sd + 100))
-    k = torch.arange(lo_k, hi_k + 1, dtype=torch.float64)
-    log_pmf = (
-        math.lgamma(n + 1)
-        - torch.lgamma(k + 1)
-        - torch.lgamma(n - k + 1)
-        + k * math.log(p)
-        + (n - k) * math.log1p(-p)
-    )
-    pmf = log_pmf.exp()
+    lo_k, pmf = _binomial_pmf(n, p)
     below = torch.cumsum(pmf, 0)  # P(X <= k)
     above = torch.flip(torch.cumsum(torch.flip(pmf, [0]), 0), [0])  # P(X >= k)
     lo = lo_k + int((below > alpha / 2).nonzero()[0])  # P(X < lo) <= alpha / 2
