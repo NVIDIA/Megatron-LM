@@ -96,6 +96,63 @@ def test_chunked_optimizer_state_offload_fraction_zero_is_a_noop():
 
 
 @pytest.mark.parametrize(
+    ("config_remainders", "opt_remainders", "expected_bf16_remainders"),
+    [(True, True, True), (False, False, False), (True, False, False)],
+)
+def test_precision_aware_init_state_fn_gates_param_remainders_on_bf16(
+    monkeypatch, config_remainders, opt_remainders, expected_bf16_remainders
+):
+    """init_state_fn requests param remainders only for BF16 params when enabled on the optimizer."""
+
+    import megatron.core.optimizer as optimizer_module
+
+    bf16_param = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    fp32_param = nn.Parameter(torch.zeros(4, dtype=torch.float32))
+    captured = {}
+
+    class FakeAdam:
+        def __init__(self, params, **kwargs):
+            self.param_groups = params
+            self.state = {p: {} for group in params for p in group["params"]}
+            self.store_param_remainders = opt_remainders
+            self.calls = []
+
+        def initialize_state(self, param, store_param_remainders=False):
+            self.calls.append((param, store_param_remainders))
+            self.state[param]["initialized"] = True
+
+    class DummyWrapper:
+        def __init__(self, opt, cfg, init_fn):
+            captured["optimizer"] = opt
+            captured["init_state_fn"] = init_fn
+
+    monkeypatch.setattr(optimizer_module, "USING_PYTORCH_OPTIMIZER", False)
+    monkeypatch.setattr(optimizer_module, "Adam", FakeAdam)
+    monkeypatch.setattr(optimizer_module, "FP32Optimizer", DummyWrapper)
+    monkeypatch.setattr(optimizer_module, "is_te_min_version", lambda _: True)
+
+    config = OptimizerConfig(
+        optimizer="adam",
+        use_distributed_optimizer=False,
+        bf16=False,
+        use_precision_aware_optimizer=True,
+        store_param_remainders=config_remainders,
+    )
+    optimizer_module._get_megatron_optimizer_based_on_param_groups(
+        config,
+        [nn.Linear(2, 2)],
+        [{"params": [bf16_param, fp32_param]}],
+        pg_collection=SimpleNamespace(tp=None),
+    )
+
+    captured["init_state_fn"](captured["optimizer"], config)
+    assert captured["optimizer"].calls == [
+        (bf16_param, expected_bf16_remainders),
+        (fp32_param, False),
+    ]
+
+
+@pytest.mark.parametrize(
     ('overrides', 'error'),
     [
         ({'optimizer': 'sgd'}, 'currently supports Adam and Muon'),

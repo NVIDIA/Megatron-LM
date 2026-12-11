@@ -622,6 +622,69 @@ class TestDistributedOptimizer:
             save(optimizer_B.sharded_state_dict(model_sharded_sd_B, metadata=metadata), ckpt_dir_B)
 
     @pytest.mark.skipif(
+        not is_te_min_version("2.1.0.dev0"),
+        reason="Precision-aware FusedAdam requires TE 2.1.0.dev0",
+    )
+    def test_chunked_offload_fp32_precision_aware_checkpoint_roundtrip(self, tmp_path_dist_ckpt):
+        """FP32 precision-aware models with default store_param_remainders round-trip cleanly."""
+
+        Utils.initialize_model_parallel(1, 1)
+        with (
+            TempNamedDir(tmp_path_dist_ckpt / 'chunked_offload_fp32_A', sync=True) as ckpt_dir_A,
+            TempNamedDir(tmp_path_dist_ckpt / 'chunked_offload_fp32_B', sync=True) as ckpt_dir_B,
+        ):
+            metadata = {'distrib_optim_sharding_type': 'dp_reshardable'}
+            model_A, optimizer_A = setup_model_and_optimizer(
+                seed=2,
+                tp=1,
+                pp=1,
+                bf16=False,
+                chunked_optimizer_state_offload=True,
+                optimizer_state_offload_chunk_size_mb=1,
+                use_precision_aware_optimizer=True,
+            )
+            model_sharded_sd_A = model_A[0].sharded_state_dict()
+            save(optimizer_A.sharded_state_dict(model_sharded_sd_A, metadata=metadata), ckpt_dir_A)
+
+            dist_optimizer_A = optimizer_A.chained_optimizers[0]
+            source_states = {}
+            for model_param in dist_optimizer_A.model_param_group_index_map:
+                tensors = dist_optimizer_A._get_main_param_and_optimizer_states(model_param)
+                source_states[dist_optimizer_A._param_name(model_param)] = {
+                    key: tensor.detach().cpu().clone()
+                    for key, tensor in tensors.items()
+                    if key != 'step'
+                }
+
+            model_B, optimizer_B = setup_model_and_optimizer(
+                seed=3,
+                tp=1,
+                pp=1,
+                bf16=False,
+                chunked_optimizer_state_offload=True,
+                optimizer_state_offload_chunk_size_mb=1,
+                use_precision_aware_optimizer=True,
+                initialize_optimizer_state=False,
+            )
+            model_sharded_sd_B = model_B[0].sharded_state_dict()
+            load_template = optimizer_B.sharded_state_dict(
+                model_sharded_sd_B, is_loading=True, metadata=metadata
+            )
+            optimizer_B.load_state_dict(load(load_template, ckpt_dir_A))
+
+            dist_optimizer_B = optimizer_B.chained_optimizers[0]
+            for model_param in dist_optimizer_B.model_param_group_index_map:
+                param_name = dist_optimizer_B._param_name(model_param)
+                restored = dist_optimizer_B._get_main_param_and_optimizer_states(model_param)
+                for key, expected in source_states[param_name].items():
+                    assert torch.equal(restored[key].detach().cpu(), expected), (
+                        f"optimizer state '{key}' of parameter '{param_name}' "
+                        "was not restored from the checkpoint"
+                    )
+
+            save(optimizer_B.sharded_state_dict(model_sharded_sd_B, metadata=metadata), ckpt_dir_B)
+
+    @pytest.mark.skipif(
         not is_torch_min_version("2.6a0"),
         reason="distributed optimizer torch_dist formats require PyTorch 2.6a0 or later",
     )

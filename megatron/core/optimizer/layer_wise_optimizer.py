@@ -678,6 +678,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
 
         self.pg_collection = pg_collection
         self.grad_stats_parallel_group = getattr(pg_collection, 'intra_dist_opt', None)
+        self._requires_pre_forward_param_sync_for_offload = False
 
         # DDP owns the parameter-gather schedule. Heterogeneous modules can carry different
         # overlap policies, so use the wrapped chunks' DDP config just like DistributedOptimizer.
@@ -972,6 +973,13 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             for owned in params_list or []
             for param in owned
         )
+        # Whole-parameter sharding can leave a rank without any locally owned Muon params even
+        # when peers in the same DP group own quantized weights. Record the group-wide policy on
+        # this wrapper so empty owner ranks still join the forced pre-forward gather and pin the
+        # same bucket groups as owners.
+        self._requires_pre_forward_param_sync_for_offload = (
+            gathers_quantized_params and self.overlap_param_gather
+        )
         for optimizer, master_params in offload_children:
             optimizer.enable_chunked_optimizer_state_offload(
                 master_params=master_params, state_dtypes=(torch.float32,)
@@ -986,6 +994,13 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     and self.overlap_param_gather
                 ),
             )
+
+    def optimizer_state_offload_requires_pre_forward_param_sync(self) -> bool:
+        """Return whether the DP group must gather quantized LayerWise params before offload."""
+        return (
+            getattr(self, '_requires_pre_forward_param_sync_for_offload', False)
+            or super().optimizer_state_offload_requires_pre_forward_param_sync()
+        )
 
     def _managed_optimizer_state_offload_child_indices(self) -> tuple:
         """Return child indices that execute through a chunked state offloader."""

@@ -371,6 +371,123 @@ def test_outer_chain_only_syncs_children_requiring_master_before_offload():
     assert calls == [("layerwise", True)]
 
 
+def test_layerwise_offload_empty_owner_rank_joins_pre_forward_param_sync(monkeypatch):
+    """Empty Muon owner ranks must still join the forced pre-forward FP8 all-gather.
+
+    When fewer quantized Muon weights exist than DP ranks, an empty rank has no local
+    offloader child; the DP-group sync policy lives on LayerWiseDistributedOptimizer so
+    every rank participates in the blocking pre-forward gather and pins the same buckets.
+    """
+    from megatron.core.optimizer.emerging_optimizers import TensorParallelMuon
+    from megatron.core.optimizer.optimizer import MegatronOptimizer
+
+    class FakeWrappedOptimizer:
+        def __init__(self, optimizer, config, grad_scaler, init_state_fn):
+            self.optimizer = optimizer
+            self.config = config
+            self.fp32_from_float16_groups = [[]]
+            self._optimizer_state_offloader = None
+            self.restore_calls = 0
+
+        def optimizer_state_offload_requires_pre_forward_param_sync(self):
+            return False
+
+        def ensure_master_weights_for_param_sync(self):
+            self.restore_calls += 1
+
+        ensure_master_weights_for_pre_forward_param_sync = (
+            MegatronOptimizer.ensure_master_weights_for_pre_forward_param_sync
+        )
+
+    quantized_peer_param = SimpleNamespace(
+        is_managed_by_layer_wise_optimizer=True, requantized_by_layer_wise_gather=True
+    )
+    distopt_param = SimpleNamespace(is_managed_by_layer_wise_optimizer=False)
+    layerwise_group = SimpleNamespace(
+        buckets=[SimpleNamespace(params_list=[quantized_peer_param])],
+        param_gather_pinned_before_master_offload=False,
+    )
+    distopt_group = SimpleNamespace(
+        buckets=[SimpleNamespace(params_list=[distopt_param])],
+        param_gather_pinned_before_master_offload=False,
+    )
+    gather_calls = []
+    model_chunk = SimpleNamespace(
+        ddp_config=SimpleNamespace(
+            use_distributed_optimizer=True,
+            overlap_param_gather=True,
+            reuse_grad_buf_for_mxfp8_param_ag=False,
+        ),
+        full_param_layout=None,
+        config=SimpleNamespace(cuda_graph_impl="none"),
+        bucket_groups=[layerwise_group, distopt_group],
+        expert_parallel_bucket_groups=[],
+        _start_bucket_group_param_sync=lambda group, force_sync: gather_calls.append(
+            (group, force_sync)
+        ),
+    )
+
+    def fake_shard_params(self, optimizers, full_param_layouts=None, param_sort_keys=None):
+        # Peer rank 0 owns the sole quantized Muon param; this local rank owns none.
+        self.dp_cp_params_list = [[quantized_peer_param], []]
+        self.expt_dp_params_list = None
+
+    raw_empty_muon = object.__new__(TensorParallelMuon)
+    raw_empty_muon.param_groups = [{"params": []}]
+
+    monkeypatch.setattr(
+        "megatron.core.optimizer.layer_wise_optimizer.Float16OptimizerWithFloat16Params",
+        FakeWrappedOptimizer,
+    )
+    monkeypatch.setattr(LayerWiseDistributedOptimizer, "shard_params", fake_shard_params)
+    monkeypatch.setattr(
+        LayerWiseDistributedOptimizer,
+        "_check_whole_param_gather_storage",
+        lambda self, optimizers, config: None,
+    )
+    monkeypatch.setattr(
+        LayerWiseDistributedOptimizer,
+        "set_bucket_layerwise_params_list",
+        lambda self, model_chunks: None,
+    )
+    config = OptimizerConfig(
+        optimizer="muon",
+        use_layer_wise_distributed_optimizer=True,
+        bf16=True,
+        chunked_optimizer_state_offload=True,
+        optimizer_state_offload_fraction=1.0,
+        overlap_param_gather=True,
+        layer_wise_param_layout="compact",
+    )
+
+    layerwise = LayerWiseDistributedOptimizer([raw_empty_muon], config, model_chunks=[model_chunk])
+    distopt_restore_calls = []
+    sibling_distopt = SimpleNamespace(
+        optimizer_state_offload_requires_pre_forward_param_sync=lambda: False,
+        ensure_master_weights_for_param_sync=lambda: distopt_restore_calls.append(True),
+        start_param_sync_for_bucket_group_subset=lambda force_sync: gather_calls.append(
+            ("distopt", force_sync)
+        ),
+    )
+    sibling_distopt.ensure_master_weights_for_pre_forward_param_sync = (
+        lambda: MegatronOptimizer.ensure_master_weights_for_pre_forward_param_sync(sibling_distopt)
+    )
+    outer = SimpleNamespace(chained_optimizers=[layerwise, sibling_distopt])
+
+    assert layerwise._managed_optimizer_state_offload_child_indices() == ()
+    assert layerwise.optimizer_state_offload_requires_pre_forward_param_sync() is True
+    assert ChainedOptimizer.optimizer_state_offload_requires_pre_forward_param_sync(outer) is True
+
+    ChainedOptimizer.ensure_master_weights_for_pre_forward_param_sync(outer)
+    ChainedOptimizer.start_param_sync_for_bucket_group_subset(outer, force_sync=True)
+
+    assert layerwise.chained_optimizers[0].restore_calls == 0
+    assert distopt_restore_calls == []
+    assert gather_calls == [(layerwise_group, True)]
+    assert layerwise_group.param_gather_pinned_before_master_offload is True
+    assert distopt_group.param_gather_pinned_before_master_offload is False
+
+
 def test_layerwise_prefetches_single_managed_child_state():
     """LayerWise prefetches its single managed child before the chained step."""
 
@@ -689,6 +806,119 @@ class TestLayerWiseOptimizer:
         if len(managers) >= 2:
             assert len({id(manager.transfer_streams[0]) for manager in managers}) == 1
             assert len({id(manager.transfer_streams[1]) for manager in managers}) == 1
+
+    def test_compact_muon_chunked_offload_empty_rank_fp8_overlap_sync(self):
+        """Empty Muon owner ranks must join the forced pre-forward FP8 gather on iteration 0."""
+        try:
+            import transformer_engine.pytorch as te
+            from transformer_engine.common.recipe import Float8BlockScaling, MXFP8BlockScaling
+            from transformer_engine.pytorch import fp8_autocast, fp8_model_init
+        except ImportError:
+            pytest.skip("requires Transformer Engine FP8 recipes")
+
+        from megatron.core.fp8_utils import dequantize_fp8_tensor
+        from megatron.core.utils import is_te_min_version
+        from megatron.training.training import wrap_model_chunks_with_ddp
+        from megatron.training.utils import get_device_arch_version
+
+        if not is_te_min_version("2.3.0.dev0"):
+            pytest.skip("requires Transformer Engine >= 2.3.0.dev0")
+
+        arch = get_device_arch_version()
+        if arch >= 10:
+            recipe, fp8_recipe_name = MXFP8BlockScaling(), "mxfp8"
+        elif arch == 9:
+            recipe, fp8_recipe_name = Float8BlockScaling(), "blockwise"
+        else:
+            pytest.skip("requires Hopper (blockwise FP8) or Blackwell (MXFP8)")
+
+        # Single quantized 2D weight matrix guarantees at least one empty Muon owner rank
+        # whenever WORLD_SIZE >= 2 (enforced by @multi_rank on this test class).
+        torch.manual_seed(1234)
+        with fp8_model_init(enabled=True, recipe=recipe, preserve_high_precision_init_val=True):
+            raw_model = te.Linear(128, 128, bias=True, params_dtype=torch.bfloat16, device='cuda')
+
+        transformer_config = TransformerConfig(
+            num_attention_heads=1,
+            num_layers=1,
+            bf16=True,
+            fp8='e4m3',
+            fp8_recipe=fp8_recipe_name,
+            fp8_param=True,
+        )
+        ddp_config = DistributedDataParallelConfig(
+            overlap_param_gather=True, overlap_grad_reduce=True, fp8_param_gather=True
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        model = wrap_model_chunks_with_ddp(
+            [raw_model],
+            transformer_config,
+            ddp_config,
+            use_layer_wise_distributed_optimizer=True,
+            layer_wise_param_layout='compact',
+            pg_collection=pg_collection,
+        )[0]
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                optimizer='muon',
+                lr=0.01,
+                weight_decay=0.01,
+                bf16=True,
+                use_distributed_optimizer=False,
+                clip_grad=1.0,
+                overlap_param_gather=True,
+                fp8_recipe=fp8_recipe_name,
+                muon_tp_mode="duplicated",
+                use_layer_wise_distributed_optimizer=True,
+                chunked_optimizer_state_offload=True,
+                optimizer_state_offload_chunk_size_mb=1,
+                optimizer_state_offload_fraction=1.0,
+                layer_wise_param_layout='compact',
+            ),
+            [model],
+            pg_collection=pg_collection,
+            use_gloo_process_groups=False,
+        )
+
+        layerwise = _layer_wise(optimizer)
+        has_local_offloader = int(bool(layerwise._managed_optimizer_state_offload_child_indices()))
+        owner_count = torch.tensor(has_local_offloader, dtype=torch.int, device='cuda')
+        torch.distributed.all_reduce(owner_count, op=torch.distributed.ReduceOp.SUM)
+        dp_size = get_pg_size(pg_collection.dp_cp)
+        assert (
+            0 < owner_count.item() < dp_size
+        ), f"expected both owner and empty ranks across dp_size={dp_size}, got {owner_count.item()}"
+        assert optimizer.optimizer_state_offload_requires_pre_forward_param_sync() is True
+
+        # Iteration 0: forward pre-hooks disabled (matching the training loop's first step).
+        # Every rank (including empty Muon owners) must join the forced pre-forward gather.
+        model.disable_forward_pre_hook(param_sync=False)
+        dp_rank = parallel_state.get_data_parallel_rank(with_context_parallel=True)
+        for step in range(2):
+            if step == 1:
+                model.enable_forward_pre_hook()
+            model.zero_grad_buffer()
+            optimizer.zero_grad()
+            optimizer.ensure_master_weights_for_pre_forward_param_sync()
+            optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
+            optimizer.offload_optimizer_state_for_forward()
+
+            generator = torch.Generator(device='cuda').manual_seed(100 * step + dp_rank)
+            inputs = torch.randn(128, 128, generator=generator, device='cuda', dtype=torch.bfloat16)
+            with fp8_autocast(enabled=True, fp8_recipe=recipe):
+                model(inputs).float().pow(2).mean().backward()
+            model.finish_grad_sync()
+            optimizer.prefetch_optimizer_state_for_gradient_finalization()
+            assert optimizer.step()[0]
+
+        # Publish the last step's update and confirm all DP ranks stay in sync.
+        optimizer.prepare_model_params_for_param_sync()
+        model.start_param_sync(force_sync=True)
+        dequant_weight = dequantize_fp8_tensor(model.module.weight).to(torch.bfloat16).contiguous()
+        replicas = [torch.empty_like(dequant_weight) for _ in range(dp_size)]
+        torch.distributed.all_gather(replicas, dequant_weight, group=pg_collection.dp_cp)
+        for replica in replicas[1:]:
+            torch.testing.assert_close(replica, replicas[0], rtol=0, atol=0)
 
     @pytest.mark.parametrize('param_layout', PARAM_LAYOUTS)
     def test_frozen_stage_builds_an_optimizer(self, param_layout):

@@ -20,6 +20,9 @@ from megatron.core.optimizer import (
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+from megatron.core.optimizer.cpu_offloading.chunked_optimizer_state_offload import (
+    ChunkedOptimizerStateOffloader,
+)
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
@@ -262,6 +265,57 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype, rounding_mode: st
                 assert not bytes_equal(
                     reference[index], different_seed[index]
                 ), f"BF16 parameter {index} did not change with the rounding seed"
+
+
+@pytest.mark.parametrize("offload_fraction", [0.5, 1.0])
+@pytest.mark.single_rank
+def test_chunked_optimizer_state_offload_step_replays(offload_fraction: float) -> None:
+    """Replay chunked optimizer-state and master-weight H2D/compute/D2H overlap bit-exactly."""
+    seeded()
+    initial = [torch.randn(65536, device="cuda", dtype=torch.float32) for _ in range(6)]
+    gradients = [torch.randn_like(value) for value in initial]
+    # One FP32 parameter's two moments = 65536 * 4 * 2 = 512 KiB, yielding >= 3 chunks.
+    chunk_size_bytes = 65536 * torch.float32.itemsize * 2
+
+    def run_steps():
+        params = [torch.nn.Parameter(value.clone()) for value in initial]
+        optimizer = Adam(params, lr=1e-3, weight_decay=0.1, betas=(0.9, 0.95), eps=1e-8)
+        offloader = ChunkedOptimizerStateOffloader(
+            optimizer=optimizer,
+            master_params=params,
+            chunk_size_bytes=chunk_size_bytes,
+            offload_fraction=offload_fraction,
+            state_dtypes=(torch.float32, torch.float32),
+        )
+        assert len(offloader.chunks) >= 3
+        with RacingStreams():
+            for _ in range(3):
+                offloader.prefetch_for_step()
+                for param, grad in zip(params, gradients):
+                    param.grad = grad.clone()
+                offloader.step()
+                optimizer.zero_grad(set_to_none=True)
+                offloader.offload_for_forward()
+        offloader.synchronize_for_checkpoint()
+        torch.cuda.synchronize()
+        values = [param.detach().cpu().clone() for param in params]
+        for param in params:
+            state = optimizer.state[param]
+            values.extend(
+                state[key].detach().cpu().clone()
+                for key in sorted(state)
+                if torch.is_tensor(state[key])
+            )
+        return values
+
+    reference = run_steps()
+    for replay in range(1, 4):
+        candidate = run_steps()
+        assert len(reference) == len(candidate)
+        for index, (left, right) in enumerate(zip(reference, candidate)):
+            assert bytes_equal(
+                left, right
+            ), f"Chunked offload tensor {index} differs on replay {replay}"
 
 
 @pytest.mark.parametrize("non_owner_has_main_param", [False, True])

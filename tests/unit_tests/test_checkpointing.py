@@ -1061,6 +1061,75 @@ def test_checkpoint_save_allows_legacy_format_without_optimizer_state(create_arg
         save_checkpoint(0, [], optimizer, None, 0)
 
 
+@pytest.mark.parametrize(
+    ("configured_format", "auto_detect", "detected_type"),
+    [
+        ("torch_dist", True, CheckpointType.LEGACY),
+        ("torch_dist", True, CheckpointType.TORCH_DCP),
+        ("torch", False, CheckpointType.LEGACY),
+    ],
+)
+def test_checkpoint_load_rejects_non_torch_dist_format_with_chunked_optimizer_offload(
+    create_ckpt_load_args, monkeypatch, configured_format, auto_detect, detected_type
+):
+    """Loading optimizer state into chunked offload must reject non-torch_dist formats."""
+    from megatron.training import checkpointing
+
+    args = create_ckpt_load_args
+    args.load = "unused"
+    args.ckpt_format = configured_format
+    args.auto_detect_ckpt_format = auto_detect
+    sync_checkpoint_config(args)
+    optimizer = SimpleNamespace(config=SimpleNamespace(chunked_optimizer_state_offload=True))
+    monkeypatch.setattr(checkpointing, "get_args", lambda: args)
+    monkeypatch.setattr(
+        checkpointing,
+        "_load_base_checkpoint",
+        mock.Mock(return_value=({}, "unused", False, detected_type)),
+    )
+    with pytest.raises(
+        RuntimeError, match="requires a torch_dist checkpoint when loading optimizer state"
+    ):
+        load_checkpoint([], optimizer, None)
+
+
+@pytest.mark.parametrize("case", ["no_load_optim", "finetune", "release", "zero_fraction"])
+def test_checkpoint_load_allows_legacy_format_when_not_loading_offloaded_optimizer_state(
+    create_ckpt_load_args, monkeypatch, case
+):
+    """Weights-only loads or disabled offload fraction may still read legacy checkpoints."""
+    from megatron.training import checkpointing
+
+    args = create_ckpt_load_args
+    args.load = "unused"
+    args.ckpt_format = "torch_dist"
+    args.auto_detect_ckpt_format = True
+    if case == "no_load_optim":
+        args.no_load_optim = True
+    elif case == "finetune":
+        args.finetune = True
+    sync_checkpoint_config(args)
+    offload_fraction = 0.0 if case == "zero_fraction" else 1.0
+    optimizer = SimpleNamespace(
+        config=SimpleNamespace(
+            chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=offload_fraction
+        )
+    )
+    monkeypatch.setattr(checkpointing, "get_args", lambda: args)
+    monkeypatch.setattr(
+        checkpointing,
+        "_load_base_checkpoint",
+        mock.Mock(return_value=({}, "unused", case == "release", CheckpointType.LEGACY)),
+    )
+    monkeypatch.setattr(
+        checkpointing,
+        "_read_checkpoint_run_config",
+        mock.Mock(side_effect=RuntimeError("continued past optimizer offload guard")),
+    )
+    with pytest.raises(RuntimeError, match="continued past optimizer offload guard"):
+        load_checkpoint([], optimizer, None)
+
+
 @pytest.fixture
 def init_model_parallel():
     """Init torch distributed."""
