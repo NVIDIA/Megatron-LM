@@ -1430,8 +1430,6 @@ class _CudaGraphRunner(torch.nn.Module):
                 self.stream = _get_cuda_graph_stream()
                 self.fwd_completion_event = torch.cuda.Event(external=True, interprocess=True)
                 self.bwd_completion_event = torch.cuda.Event(external=True, interprocess=True)
-                # Registered for finalize_model_grads to wait on (Phase 2 fence).
-                _GTP_RUNNER_STREAMS.append(self.stream)
 
             if self.fp8_enabled:
                 from megatron.core.fp8_utils import get_fp8_recipe  # to avoid circular import
@@ -1444,6 +1442,11 @@ class _CudaGraphRunner(torch.nn.Module):
 
                 self.fp4_recipe = get_fp4_recipe(self.base_module.config)
                 _set_skip_fp8_weight_update_tensor(False)
+
+            if self.gtp_remat:
+                # Registered for finalize_model_grads to wait on (Phase 2 fence) once
+                # runner setup completes, so a failed quantization init leaves no orphan.
+                _GTP_RUNNER_STREAMS.append(self.stream)
 
     def _wait_side_streams(self, side_streams):
         """Wait for side streams that carried work owned by one capture tracker.

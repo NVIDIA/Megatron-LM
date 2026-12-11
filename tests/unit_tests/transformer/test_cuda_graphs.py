@@ -171,7 +171,6 @@ def test_failed_nested_eval_recording_retries_with_a_fresh_runner(
     manager.reuse_cudagraphs = reuse_runners
     manager.need_backward = reuse_runners
     original_save = torch.autograd.function.FunctionCtx.save_for_backward
-    monkeypatch.setattr(torch.autograd.function.FunctionCtx, "save_for_backward", original_save)
     module = MegatronModule(config=None)
     attempts = iter([True, False])
 
@@ -242,7 +241,6 @@ def test_failed_checkpoint_discards_only_its_new_graphs(
     runs_backward = failure_mode in ("backward", "worker-backward", "cuda-backward")
     manager.capture_eval_graphs = runs_backward
     original_save = torch.autograd.function.FunctionCtx.save_for_backward
-    monkeypatch.setattr(torch.autograd.function.FunctionCtx, "save_for_backward", original_save)
     # The failed runner returns a view sharing the preceding graph's input metadata.
     manager.func = lambda value: value.view_as(value)
 
@@ -394,25 +392,45 @@ def test_failed_checkpoint_restores_reused_runner_status(
 
 
 @pytest.mark.single_rank
+@pytest.mark.parametrize("reuse_cudagraphs", [False, True])
 def test_failed_checkpoint_removes_discarded_gtp_runner_stream(
-    eval_graph_manager, isolated_cuda_graph_record, monkeypatch
+    eval_graph_manager, isolated_cuda_graph_record, monkeypatch, reuse_cudagraphs
 ):
     shared_stream = object()
     monkeypatch.setattr(cuda_graphs_module, "_get_cuda_graph_stream", lambda: shared_stream)
     monkeypatch.setattr(torch.cuda, "Event", lambda *args, **kwargs: object())
+    monkeypatch.setattr(cuda_graphs_module, "_set_skip_fp8_weight_update_tensor", lambda skip: None)
 
     manager = eval_graph_manager
-    manager.reuse_cudagraphs = False
+    manager.reuse_cudagraphs = reuse_cudagraphs
     config = TransformerConfig(
-        num_layers=1, hidden_size=4, num_attention_heads=1, gtp_weight_remat_size=2
+        num_layers=1, hidden_size=4, num_attention_heads=1, gtp_weight_remat_size=2, fp8="hybrid"
     )
     module = MegatronModule(config=config)
 
+    # Quantization setup raising inside _CudaGraphRunner.__init__ must not leak a stream.
+    fp8_failures = iter([True, False, False, True, False])
+
+    def fake_get_fp8_recipe(_config):
+        if next(fp8_failures):
+            raise RuntimeError("fp8 setup failed")
+        return object()
+
+    monkeypatch.setattr("megatron.core.fp8_utils.get_fp8_recipe", fake_get_fp8_recipe)
+
     x = torch.ones(2)
+    with pytest.raises(RuntimeError, match="fp8 setup failed"):
+        with torch.no_grad():
+            checkpoint(lambda value: manager(module, (value,), {}), False, x)
+    assert not manager.cudagraph_runners
+    assert not cuda_graphs_module._GTP_RUNNER_STREAMS
+
     with torch.no_grad():
         checkpoint(lambda value: manager(module, (value,), {}), False, x)
     (committed_runner,) = manager.cudagraph_runners
     assert cuda_graphs_module._GTP_RUNNER_STREAMS == [shared_stream]
+
+    x_new = torch.ones(3)
 
     def failing_outer(value):
         manager(module, (value,), {})
@@ -420,10 +438,20 @@ def test_failed_checkpoint_removes_discarded_gtp_runner_stream(
         raise RuntimeError("gtp forward failed")
 
     with pytest.raises(RuntimeError, match="gtp forward failed"):
-        checkpoint(failing_outer, False, x)
+        checkpoint(failing_outer, False, x_new)
 
     assert manager.cudagraph_runners == [committed_runner]
     assert cuda_graphs_module._GTP_RUNNER_STREAMS == [shared_stream]
+
+    # Inline runner creation also avoids leaking on failed setup and registers on success.
+    with pytest.raises(RuntimeError, match="fp8 setup failed"):
+        manager.get_cudagraph_runner(module, (torch.ones(4),), {}, True, training=None)
+    assert manager.cudagraph_runners == [committed_runner]
+    assert cuda_graphs_module._GTP_RUNNER_STREAMS == [shared_stream]
+
+    inline_runner = manager.get_cudagraph_runner(module, (torch.ones(4),), {}, True, training=None)
+    assert manager.cudagraph_runners == [committed_runner, inline_runner]
+    assert cuda_graphs_module._GTP_RUNNER_STREAMS == [shared_stream, shared_stream]
 
 
 @pytest.mark.single_rank
@@ -457,6 +485,11 @@ def isolated_cuda_graph_record(monkeypatch):
     monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_val_record", [])
     monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_inference_record", [])
     monkeypatch.setattr(_CudagraphGlobalRecord, "_saved_tensors_observer", None)
+    monkeypatch.setattr(
+        torch.autograd.function.FunctionCtx,
+        "save_for_backward",
+        torch.autograd.function.FunctionCtx.save_for_backward,
+    )
     monkeypatch.setattr(cuda_graphs_module, "_GTP_RUNNER_STREAMS", [])
     monkeypatch.setattr(CudaGraphManager, "global_mempool", object())
     monkeypatch.setattr(torch.cuda, "Event", lambda: object())
