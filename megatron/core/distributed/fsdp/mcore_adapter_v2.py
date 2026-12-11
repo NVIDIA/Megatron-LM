@@ -131,10 +131,29 @@ def _initialize_symmetric_memory_communicators(
         dist.barrier(group=group, device_ids=[device.index])
 
 
-def _moe_prefetch_size(
-    module: nn.Module, units: list[nn.Module], collector: FsdpUnitCollector
+def _get_prefetch_size(
+    config: TransformerConfig,
+    ddp_config: DistributedDataParallelConfig,
+    module: nn.Module,
+    units: list[nn.Module],
+    collector: FsdpUnitCollector,
+    expert_dp_mesh: DeviceMesh | None,
+    expert_placements: "Placements | None",
 ) -> int | None:
-    """Size the prefetch budget to reach the experts after a MoE layer's dense unit."""
+    """Use the configured budget or derive one for a chunk with sharded MoE experts."""
+    prefetch_size = ddp_config.suggested_communication_unit_size
+    if (
+        prefetch_size is not None
+        or config.overlap_moe_expert_parallel_comm
+        or expert_dp_mesh is None
+        or expert_placements is None
+        or not any(
+            placement.is_shard() and expert_dp_mesh.size(axis) > 1
+            for axis, placement in enumerate(expert_placements.parameter)
+        )
+    ):
+        return prefetch_size
+
     unit_set = set(units)
     dense_sizes = []
     for unit in units:
@@ -339,18 +358,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         with construction_context:
             collector = FsdpUnitCollector(fsdp_unit_modules)
             units = collector.collect(module)
-            prefetch_size = ddp_config.suggested_communication_unit_size
-            if (
-                prefetch_size is None
-                and not config.overlap_moe_expert_parallel_comm
-                and expert_dp_mesh is not None
-                and expert_placements is not None
-                and any(
-                    placement.is_shard() and expert_dp_mesh.size(axis) > 1
-                    for axis, placement in enumerate(expert_placements.parameter)
-                )
-            ):
-                prefetch_size = _moe_prefetch_size(module, units, collector)
+            prefetch_size = _get_prefetch_size(
+                config, ddp_config, module, units, collector, expert_dp_mesh, expert_placements
+            )
             schedule_policy = SchedulePolicy(
                 forward_prefetch_size=prefetch_size,
                 backward_prefetch_size=prefetch_size,
