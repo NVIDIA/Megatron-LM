@@ -1193,6 +1193,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             #   initialized, we skip this code block to avoid reallocating
             #   empty tensors (i.e., torch.empty), which in turn reduces memory
             #   fragmentation.
+            # - Allocate dummy placeholders on CPU so that inner
+            #   optimizer.load_state_dict() does not hold both the dummy
+            #   tensors and the newly allocated GPU state simultaneously,
+            #   reducing peak GPU memory during the first checkpoint load.
             # - Real data is overwritten during load_parameter_state().
             state_dict_state = []
             for gbuf_range_maps in self.gbuf_ranges:
@@ -1207,11 +1211,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                 group_order
                             ]
 
-                            # Allocate dummy tensors.
+                            # Allocate dummy placeholder tensors on CPU.
                             numel = len(param_range_map["gbuf_world"])
-                            init_shard = lambda dtype=torch.float32: torch.empty(
-                                (numel,), dtype=dtype, device=torch.cuda.current_device()
-                            )
+
+                            def init_shard(dtype=torch.float32, size=numel):
+                                return torch.empty((size,), dtype=dtype, device="cpu")
 
                             # For precision_aware_optimizer, the empty tensors should also be
                             #  initialized with the correct dtype.
@@ -1262,6 +1266,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.optimizer.load_state_dict(
             {"state": state_dict_state, "param_groups": state_dict_param_groups}
         )
+        del state_dict_state
 
         # Grad scaler.
         if 'grad_scaler' not in state_dict:
