@@ -1,6 +1,12 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
+import contextlib
+import os
+import statistics
+import threading
+import time
+import weakref
 from unittest.mock import MagicMock, patch
 
 import msgpack
@@ -18,13 +24,28 @@ from megatron.core.inference.sampling_params import SamplingParams
 pytestmark = pytest.mark.asyncio
 
 
+def _fake_zmq_socket():
+    """A mocked socket whose FD is always readable.
+
+    Tests queue replies on the mock without signalling an FD, so the receiver must
+    re-check the socket on every loop iteration rather than wait for an edge.
+    """
+    fake_socket = MagicMock(name="zmq_socket")
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, b"\0")
+    weakref.finalize(fake_socket, os.close, read_fd)
+    weakref.finalize(fake_socket, os.close, write_fd)
+    fake_socket.getsockopt.side_effect = lambda option: read_fd if option == zmq.FD else 0
+    return fake_socket
+
+
 def _make_client(deserialize: bool = False):
     """Build an InferenceClient with a mocked zmq Context/Socket.
 
     The real ctor binds a DEALER socket against a TCP endpoint; we only care
     about the bytes it sends/receives, so we replace zmq.Context wholesale.
     """
-    fake_socket = MagicMock(name="zmq_socket")
+    fake_socket = _fake_zmq_socket()
     fake_context = MagicMock(name="zmq_context")
     fake_context.socket.return_value = fake_socket
     with patch("megatron.core.inference.inference_client.zmq.Context", return_value=fake_context):
@@ -314,7 +335,7 @@ async def test_fire_and_forget_abort_acknowledgement_clears_late_reply_guard():
 def _configured_client(policy=None, block_size=4):
     from megatron.core.inference.config import PrefixCachingCoordinatorPolicy
 
-    fake_socket = MagicMock(name="zmq_socket")
+    fake_socket = _fake_zmq_socket()
     fake_context = MagicMock(name="zmq_context")
     fake_context.socket.return_value = fake_socket
     with patch("megatron.core.inference.inference_client.zmq.Context", return_value=fake_context):
@@ -340,7 +361,7 @@ async def test_unconfigured_client_says_it_did_not_hash():
     matched", so the coordinator skips its own hashing and prefix-affinity
     routing silently degrades to load balancing with nothing raising.
     """
-    fake_socket = MagicMock(name="zmq_socket")
+    fake_socket = _fake_zmq_socket()
     fake_context = MagicMock(name="zmq_context")
     fake_context.socket.return_value = fake_socket
     with patch("megatron.core.inference.inference_client.zmq.Context", return_value=fake_context):
@@ -597,3 +618,82 @@ async def test_abort_request_ignores_a_request_with_no_local_state(finish_reques
     # The coordinator has already dropped its mapping for a finished request,
     # so the ABORT_REQUEST send would be wasted too.
     fake_socket.send.assert_not_called()
+
+
+@contextlib.contextmanager
+def _live_client():
+    """A started client connected to a real ROUTER socket standing in for the coordinator.
+
+    Enter it inside the test's event loop: the client's receiver runs on the running loop.
+    """
+    context = zmq.Context()
+    router = context.socket(zmq.ROUTER)
+    router.setsockopt(zmq.SNDHWM, 0)
+    address = f"tcp://127.0.0.1:{router.bind_to_random_port('tcp://127.0.0.1')}"
+    peer = {}
+
+    def accept():
+        identity, payload = router.recv_multipart()
+        assert msgpack.unpackb(payload, raw=False)[0] == Headers.CONNECT.value
+        peer["identity"] = identity
+        router.send_multipart([identity, msgpack.packb([Headers.CONNECT_ACK.value, "live"])])
+
+    handshake = threading.Thread(target=accept)
+    handshake.start()
+    client = InferenceClient(address)
+    client.start(connect_timeout_seconds=10)
+    handshake.join()
+
+    def send_partial(request_id, token):
+        metadata = msgpack.packb([Headers.ENGINE_REPLY_PARTIAL.value, request_id])
+        router.send_multipart([peer["identity"], metadata, msgpack.packb({"new_tokens": [token]})])
+
+    try:
+        yield client, send_partial
+    finally:
+        client.stop()
+        router.close(linger=0)
+        context.term()
+
+
+async def test_reply_to_an_idle_client_is_delivered_promptly():
+    """The receiver waits for the socket, not for a polling interval.
+
+    A 5 ms sleep-poll delays each reply by 0-5 ms (median 2.5 ms) once the socket has
+    been idle; waiting for readability delivers it in well under a millisecond.
+    """
+    with _live_client() as (client, send_partial):
+        stream = client.add_request_streaming("hello", SamplingParams())
+        delays = []
+        for token in range(20):
+            await asyncio.sleep(0.02)  # the receiver is parked on an empty socket
+            sent = time.perf_counter()
+            send_partial(stream.request_id, token)
+            item = await asyncio.wait_for(anext(stream), timeout=2.0)
+            delays.append(time.perf_counter() - sent)
+            assert item == {"partial": {"new_tokens": [token]}}
+    assert statistics.median(delays) < 1e-3, delays
+
+
+async def test_bursts_and_interleaved_sends_lose_no_reply():
+    """Every reply is delivered, in order, however it races the client's own sends.
+
+    The socket's FD is edge-triggered and shared with send: a send can consume the
+    edge of a reply that arrived just before it, and the receiver must still see it.
+    """
+    with _live_client() as (client, send_partial):
+        stream = client.add_request_streaming("hello", SamplingParams())
+
+        for token in range(200):
+            send_partial(stream.request_id, token)
+            time.sleep(0.0002)  # let the reply reach the client socket without running the loop
+            client.unpause_engines()  # a client send right after the reply arrived
+            item = await asyncio.wait_for(anext(stream), timeout=2.0)
+            assert item == {"partial": {"new_tokens": [token]}}
+
+        burst = 2000
+        for token in range(burst):
+            send_partial(stream.request_id, token)
+        for token in range(burst):
+            item = await asyncio.wait_for(anext(stream), timeout=2.0)
+            assert item == {"partial": {"new_tokens": [token]}}
