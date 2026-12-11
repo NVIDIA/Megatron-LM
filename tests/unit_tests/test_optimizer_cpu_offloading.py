@@ -635,3 +635,54 @@ def test_distributed_optimizer_with_cpu_offload_and_fp32_marked_param():
         assert update_successful
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize('optimizer_name', ['adam', 'sgd'])
+@pytest.mark.parametrize('use_torch_optimizer', [False, True])
+def test_use_torch_optimizer_for_cpu_offload(
+    monkeypatch, optimizer_name: str, use_torch_optimizer: bool
+):
+    """Verify use_torch_optimizer_for_cpu_offload selects Torch AdamW/SGD as gpu_optimizer_cls."""
+    import megatron.core.optimizer as optimizer_module
+    from megatron.core.optimizer import (
+        OptimizerConfig,
+        _get_megatron_optimizer_based_on_param_groups,
+    )
+    from megatron.core.process_groups_config import ProcessGroupCollection
+
+    class _SentinelFusedAdam(AdamW):
+        pass
+
+    class _SentinelFusedSGD(SGD):
+        pass
+
+    monkeypatch.setattr(optimizer_module, 'Adam', _SentinelFusedAdam)
+    monkeypatch.setattr(optimizer_module, 'SGD', _SentinelFusedSGD)
+
+    model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)).cuda()
+    param_groups = [{'params': list(model.parameters()), 'wd_mult': 1.0, 'lr_mult': 1.0}]
+    config = OptimizerConfig(
+        optimizer=optimizer_name,
+        lr=1e-3,
+        use_distributed_optimizer=False,
+        optimizer_cpu_offload=True,
+        optimizer_offload_fraction=0.5,
+        use_torch_optimizer_for_cpu_offload=use_torch_optimizer,
+    )
+
+    megatron_opt = _get_megatron_optimizer_based_on_param_groups(
+        config=config,
+        model_chunks=[model],
+        param_groups=param_groups,
+        pg_collection=ProcessGroupCollection(),
+    )
+    hdo = megatron_opt.optimizer
+    assert isinstance(hdo, HybridDeviceOptimizer)
+    if optimizer_name == 'adam':
+        expected_cls = AdamW if use_torch_optimizer else _SentinelFusedAdam
+        assert hdo.cpu_optimizer_cls is AdamW
+    else:
+        expected_cls = SGD if use_torch_optimizer else _SentinelFusedSGD
+        assert hdo.cpu_optimizer_cls is SGD
+    assert hdo.gpu_optimizer_cls is expected_cls
+    assert type(hdo.gpu_optimizer) is expected_cls
