@@ -923,16 +923,6 @@ class AutoBridge(Generic[MegatronModelT]):
         streaming weight export or custom processing. By default all ranks get full tensors;
         set ``current_pp_stage_only=True`` to yield only the current pipeline stage's tensors.
 
-        Megatron-FSDP v2 export requires the Core gather API from NVIDIA/Megatron-LM#10324.
-        It gathers current main weights, restores the floating compute dtype, and then applies
-        TP/PP/EP mappings. All ranks must participate in the same conversion-task order.
-        Cached tasks may hold either the group's sharded or compute parameter. Tasks captured
-        on the meta device must be rebuilt after materialization and wrapping. Raw FP8 export,
-        native quantized local views, and HF import into an already wrapped v2 model remain
-        unsupported.
-        The Core v2 wrapper at that dependency still rejects TP > 1; export support does not
-        relax the wrapper's supported configurations.
-
         Args:
             model: Megatron model instance or list of instances
             cpu: Whether to move tensors to CPU before yielding
@@ -970,7 +960,6 @@ class AutoBridge(Generic[MegatronModelT]):
             ...     cpu=True
             ... ))
         """
-
         # Build conversion tasks based on export_weight_dtype configuration
         if conversion_tasks is None and self.export_weight_dtype == "fp8":
             if not isinstance(model, list):
