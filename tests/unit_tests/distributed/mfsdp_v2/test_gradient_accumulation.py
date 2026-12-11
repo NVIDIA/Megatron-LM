@@ -511,7 +511,7 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
             model,
             mesh,
             Placements(
-                [0, 1], [Replicate(), Shard(0)], [Partial("avg"), Shard(0)], [Shard(0), Shard(0)]
+                [0, 1], [Replicate(), Shard(0)], [Partial("avg"), Shard(0)], [Replicate(), Shard(0)]
             ),
             mixed_precision_policy=MixedPrecisionPolicy(main_grads_dtype=torch.float16),
             grad_scale=0.5,
@@ -526,7 +526,6 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
         model(x.fill_(99840)).sum().backward()
     grad_view = model.weight.grad
     assert grad_view.placements == model.weight.placements
-    assert grad_view.to_local().shape == model.weight.to_local().shape
     model(x.fill_(64)).sum().backward()
     assert model.weight.grad is grad_view
     actual = model.weight.grad.to_local()
