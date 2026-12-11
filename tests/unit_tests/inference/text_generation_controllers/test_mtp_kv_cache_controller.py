@@ -27,10 +27,18 @@ import torch
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.contexts.mtp_context_mixin import MTPContextMixin
 from megatron.core.inference.contexts.mtp_metadata import MTPMetadata
+from megatron.core.inference.text_generation_controllers.mtp_controller_mixin import (
+    MTPControllerMixin,
+    build_mtp_commit_row_indices,
+    moe_runs_before_attention,
+)
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
 )
+from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.enums import InferenceCudaGraphScope
+from megatron.core.transformer.moe.moe_layer import MoELayer
+from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 
 DEVICE = "cuda"
 HIDDEN_SIZE = 8
@@ -88,6 +96,7 @@ def _make_context(
         ),
         # The step's GPU bookkeeping, which the EP dummy MTP forwards must leave intact.
         _buf=torch.zeros(64, dtype=torch.uint8, device=DEVICE),
+        real_token_count=torch.zeros(1, dtype=torch.int32, device=DEVICE),
     )
 
     context = SimpleNamespace(
@@ -191,12 +200,34 @@ def _make_model():
         mtp=SimpleNamespace(
             layers=[SimpleNamespace(forward_single_position=forward_single_position)],
             mtp_use_repeated_layer=True,
+            modules=lambda: [],
         ),
         embedding=object(),
         mtp_layer_calls=calls,
         all_forwards=all_forwards,
     )
     return model
+
+
+def _record_commit_kv_write(model, kwargs):
+    """Record a commit-pass call: `compute_mtp_single_step` with the output layer skipped.
+
+    The commit pass shares the draft step's entry point but only writes the MTP layer's KV, so
+    the fakes log it apart from the draft steps, as `model.kv_write_calls` / "mtp_kv_write".
+    """
+    call = dict(
+        hidden_states=kwargs["hidden_states"],
+        next_token_ids=kwargs["next_token_ids"],
+        position_ids=kwargs["position_ids"],
+        eager=kwargs.get("eager", False),
+        cache_key=kwargs.get("cache_key"),
+        mtp_inference_context=kwargs.get("mtp_inference_context"),
+    )
+    if not hasattr(model, "kv_write_calls"):
+        model.kv_write_calls = []
+    model.kv_write_calls.append(call)
+    model.all_forwards.append(("mtp_kv_write", call))
+    return kwargs["hidden_states"], None
 
 
 def _make_controller(context, model, sp_enabled: bool = False, tp_size: int = 1):
@@ -223,6 +254,10 @@ def _make_controller(context, model, sp_enabled: bool = False, tp_size: int = 1)
     controller._accepted_token_counts_per_request = torch.zeros(
         MAX_REQUESTS, dtype=torch.int64, device=DEVICE
     )
+    controller._mtp_commit_row_indices_buf = build_mtp_commit_row_indices(
+        MAX_REQUESTS, controller.num_speculative_tokens, DEVICE
+    )
+    controller._alloc_mtp_commit_graph_inputs(MAX_REQUESTS)
     return controller
 
 
@@ -281,6 +316,39 @@ class TestMtpCommitPassDecode:
         token_ids = forward["next_token_ids"].view(-1).cpu().tolist()
         assert token_ids == [1001, 1002, 1004]
         assert context.finalize_prefill_calls == 1
+
+    def test_async_compaction_reads_each_request_from_its_own_forward_rows(self):
+        """After async compaction, rows come from the pending forward through the row map.
+
+        The pending forward ran requests A, B and C in rows 0-2, 3-5 and 6-8. A finished, and
+        compaction moved C into A's slot, so the batch is now (C, B) while the hidden states and
+        input tokens keep the forward's order. C must commit rows 6 and 7, not A's rows 0 and 1.
+        """
+        context = _make_context(num_decode_requests=2)
+        model = _make_model()
+        controller = _make_controller(context, model)
+        controller._accepted_token_counts_per_request[:2] = torch.tensor(
+            [2, 1], device=DEVICE, dtype=torch.int64
+        )
+        token_row_indices = torch.tensor([6, 7, 8, 3, 4, 5], device=DEVICE)
+
+        issued = controller._mtp_commit_pass(
+            context,
+            model,
+            _hidden(9),
+            num_decode_requests=2,
+            active_request_count=2,
+            base_position=torch.tensor([30, 7], device=DEVICE),
+            token_row_indices=token_row_indices,
+        )
+
+        assert issued is True
+        call = context.setup_prefill_calls[-1]
+        assert call["append_counts"].cpu().tolist() == [2, 1]
+        assert call["request_start_positions"].cpu().tolist() == [27, 5]
+        forward = model.mtp_layer_calls[-1]
+        assert _row_ids(forward["hidden_states"]) == [6, 7, 3]
+        assert forward["next_token_ids"].view(-1).cpu().tolist() == [1007, 1008, 1004]
 
     def test_request_with_no_accepted_drafts_contributes_nothing(self):
         """A rejected-everything request still occupies a row, with count 0."""
@@ -451,10 +519,11 @@ class TestMtpCommitPassPrefill:
     def test_a_carry_at_the_wrong_position_raises(self):
         """A carry only applies at the position it recorded, and a mismatch is a bug.
 
-        `_compute_prefix_match` gives up a carry-holding continuation chunk's entire prefix
-        match so its seam lands exactly at the carried position. Reaching the commit pass with a
-        mismatch means that back-off stopped holding, and skipping the seam would leave a
-        committed position unwritten -- a silent acceptance regression.
+        `_compute_prefix_match` takes no prefix skip for a carry-holding continuation chunk (it
+        may still inherit matched blocks contiguous with its inherited run; a match after a gap
+        is declined), so its seam lands exactly at the carried position. Reaching the commit
+        pass with a mismatch means that back-off stopped holding, and skipping the seam would
+        leave a committed position unwritten -- a silent acceptance regression.
         """
         context = _make_context(
             prefill_query_lengths=(3,), prefill_kv_offsets=(8,), request_ids=[42]
@@ -751,6 +820,8 @@ def _make_draft_loop_controller(
     steps = []
 
     def compute_mtp_single_step(**kwargs):
+        if not kwargs.get("compute_logits", True):
+            return _record_commit_kv_write(model, kwargs)
         steps.append(kwargs)
         model.all_forwards.append(("mtp_step", kwargs))
         hidden = kwargs["hidden_states"]
@@ -787,6 +858,522 @@ def _make_draft_loop_controller(
     context.mtp_metadata.advance_decode_step = mock.Mock()
     context.mtp_metadata.end_forward = mock.Mock()
     return controller, model, context
+
+
+class TestGraphedCommitPass:
+    """Routing and input layout of the CUDA-graphed (fixed-shape) commit pass."""
+
+    NUM_DECODE = 3
+    PADDED = 4
+    NUM_SPEC = 2
+
+    def _setup(self, prefill_req_count=0, num_mtp_depths=NUM_SPEC):
+        context = _make_context(
+            num_decode_requests=self.NUM_DECODE, num_speculative_tokens=self.NUM_SPEC
+        )
+        controller, model, context = _make_draft_loop_controller(
+            context,
+            num_mtp_depths=num_mtp_depths,
+            active_request_count=self.NUM_DECODE,
+            graphed=True,
+        )
+        controller._mtp_resolved_padded_count = self.PADDED
+        controller.model_config.cuda_graph_impl = "local"
+        context.padded_batch_dimensions = SimpleNamespace(prefill_req_count=prefill_req_count)
+        # Main-forward rows for PADDED requests of (1 + NUM_SPEC) tokens; row i holds value i.
+        context.mtp_decoder_hidden_states = _hidden(self.PADDED * (self.NUM_SPEC + 1))
+        context._mtp_setup_commit_graphed = mock.Mock()
+        controller._accepted_token_counts_per_request[: self.NUM_DECODE] = torch.tensor(
+            [2, 0, 1], device=DEVICE
+        )
+        model.kv_write_calls = []
+        return controller, model, context
+
+    def _run(self, controller):
+        base_position = torch.tensor([10, 20, 30], dtype=torch.int64, device=DEVICE)
+        controller._compute_serial_mtp_and_sample(base_position=base_position)
+        return base_position
+
+    def test_decode_only_graphed_step_replays_commit_graph(self):
+        controller, model, context = self._setup()
+        base_position = self._run(controller)
+
+        controller._mtp_commit_pass.assert_not_called()
+        controller._mtp_dummy_prefill_forward.assert_not_called()
+        assert len(model.kv_write_calls) == 1
+        call = model.kv_write_calls[0]
+        assert call["cache_key"] == ("mtp_commit", self.PADDED)
+        assert call["eager"] is False
+        assert call["mtp_inference_context"] is context
+
+        # Request r's slot j reads main row r*(S+1)+j and the input token one row later;
+        # rows of padding requests are zeroed.
+        stride = self.NUM_SPEC + 1
+        rows = [r * stride + j for r in range(self.NUM_DECODE) for j in range(self.NUM_SPEC)]
+        padding = (self.PADDED - self.NUM_DECODE) * self.NUM_SPEC
+        expected_hidden = torch.tensor(rows + [0] * padding, dtype=torch.float32, device=DEVICE)
+        expected_tokens = torch.tensor(
+            [1000 + r + 1 for r in rows] + [0] * padding, dtype=torch.int64, device=DEVICE
+        )
+        assert torch.equal(call["hidden_states"][:, 0, 0], expected_hidden)
+        assert torch.equal(call["next_token_ids"][0], expected_tokens)
+
+        args, kwargs = context._mtp_setup_commit_graphed.call_args
+        assert args == (self.NUM_DECODE, self.PADDED)
+        assert kwargs["accepted_counts"] is controller._accepted_token_counts_per_request
+        assert kwargs["base_positions"] is base_position
+
+    def test_commit_inputs_are_slices_of_the_shared_graph_buffers(self):
+        """The gather writes straight into the static inputs every commit graph shares."""
+        controller, model, context = self._setup()
+        self._run(controller)
+        call = model.kv_write_calls[0]
+        rows = self.PADDED * self.NUM_SPEC
+        for name, buffer in (
+            ("hidden_states", controller._mtp_commit_hidden_buf),
+            ("next_token_ids", controller._mtp_commit_token_ids_buf),
+            ("position_ids", controller._mtp_commit_position_ids_buf),
+        ):
+            tensor = call[name]
+            assert tensor.data_ptr() == buffer.data_ptr(), name
+            assert tensor.numel() == rows * (HIDDEN_SIZE if name == "hidden_states" else 1)
+        assert not call["position_ids"].any()
+
+    def test_sequence_parallel_rank_gathers_its_own_shard(self):
+        """Under SP each rank's commit graph reads its shard of the rows: rank 1 of 2 takes the
+        second half, whose real rows come first and whose padding rows are zeroed."""
+        controller, model, context = self._setup()
+        controller._sp_enabled, controller._tp_size = True, 2
+        controller._alloc_mtp_commit_graph_inputs(MAX_REQUESTS)
+        patches = _identity_sp_patches()
+        rank = mock.patch(
+            "megatron.core.inference.text_generation_controllers.mtp_controller_mixin."
+            "get_pg_rank",
+            return_value=1,
+        )
+        with patches[0], patches[1], rank:
+            self._run(controller)
+
+        call = model.kv_write_calls[0]
+        stride = self.NUM_SPEC + 1
+        rows = [r * stride + j for r in range(self.NUM_DECODE) for j in range(self.NUM_SPEC)]
+        padding = (self.PADDED - self.NUM_DECODE) * self.NUM_SPEC
+        full = rows + [0] * padding
+        expected_hidden = torch.tensor(full[len(full) // 2 :], dtype=torch.float32, device=DEVICE)
+        assert torch.equal(call["hidden_states"][:, 0, 0], expected_hidden)
+        # Token ids are not sharded.
+        expected_tokens = torch.tensor(
+            [1000 + r + 1 for r in rows] + [0] * padding, dtype=torch.int64, device=DEVICE
+        )
+        assert torch.equal(call["next_token_ids"][0], expected_tokens)
+
+    def test_async_compaction_reads_each_request_from_its_own_forward_rows(self):
+        """The fixed-shape commit reads the pending forward's rows through the row map.
+
+        The pending forward ran requests A, B, C and D in rows 0-2, 3-5, 6-8 and 9-11. A
+        finished, and compaction moved D into A's slot, so the batch is now (D, B, C) while the
+        hidden states and input tokens keep the forward's order. D must commit rows 9 and 10,
+        not A's rows 0 and 1.
+        """
+        controller, model, context = self._setup()
+        token_row_indices = torch.tensor([9, 10, 11, 3, 4, 5, 6, 7, 8], device=DEVICE)
+        base_position = torch.tensor([10, 20, 30], dtype=torch.int64, device=DEVICE)
+        controller._compute_serial_mtp_and_sample(
+            base_position=base_position, token_row_indices=token_row_indices
+        )
+
+        controller._mtp_commit_pass.assert_not_called()
+        assert len(model.kv_write_calls) == 1
+        call = model.kv_write_calls[0]
+        stride = self.NUM_SPEC + 1
+        slots = [r * stride + j for r in range(self.NUM_DECODE) for j in range(self.NUM_SPEC)]
+        padding = (self.PADDED - self.NUM_DECODE) * self.NUM_SPEC
+        rows = token_row_indices.cpu().tolist()
+        expected_hidden = torch.tensor(
+            [rows[s] for s in slots] + [0] * padding, dtype=torch.float32, device=DEVICE
+        )
+        expected_tokens = torch.tensor(
+            [1000 + rows[s + 1] for s in slots] + [0] * padding, dtype=torch.int64, device=DEVICE
+        )
+        assert torch.equal(call["hidden_states"][:, 0, 0], expected_hidden)
+        assert torch.equal(call["next_token_ids"][0], expected_tokens)
+
+    def _eager_commit_on_shared_metadata(
+        self, shared_context, req_id, query_len, kv_offset, chunked
+    ):
+        """Run the eager commit pass for one prefill chunk of `req_id`, sharing the MTP metadata
+        (and so the chunk-boundary carry) with `shared_context`. Returns its context and model."""
+        chunk_context = _make_context(
+            prefill_query_lengths=(query_len,),
+            prefill_kv_offsets=(kv_offset,),
+            request_ids=[req_id],
+            chunked_prefill_request_id=req_id if chunked else -1,
+            num_speculative_tokens=self.NUM_SPEC,
+        )
+        chunk_context.mtp_metadata = shared_context.mtp_metadata
+        model = _make_model()
+        _make_controller(chunk_context, model)._mtp_commit_pass(
+            chunk_context,
+            model,
+            _hidden(query_len),
+            num_decode_requests=0,
+            active_request_count=1,
+            base_position=torch.tensor([kv_offset + query_len], device=DEVICE),
+        )
+        return chunk_context, model
+
+    def test_hidden_chunk_keeps_its_boundary_across_a_graphed_decode_step(self):
+        """A graphed decode-only step must not drop an in-flight chunk's boundary carry.
+
+        The scheduler can hold the chunked request out of a step (it stays in flight, with no
+        active row) while decode requests run, so the step is graphed and decode-only. When the
+        chunk resumes, its seam position `off - 1` must still be written from the carried hidden.
+        """
+        controller, model, context = self._setup()
+        chunked_id = 42
+        # First chunk: positions 0..3, carrying its last hidden (row 3) for seam position 3.
+        self._eager_commit_on_shared_metadata(context, chunked_id, 4, 0, chunked=True)
+        assert context.mtp_metadata.chunk_boundary_req_id == chunked_id
+
+        # The chunk is hidden for one graphed decode-only step.
+        context.chunked_prefill_request_id = chunked_id
+        self._run(controller)
+        controller._mtp_commit_pass.assert_not_called()
+        assert len(model.kv_write_calls) == 1
+
+        # The final chunk resumes at off=4 and writes the seam entry at position 3 first.
+        resumed, resumed_model = self._eager_commit_on_shared_metadata(
+            context, chunked_id, 3, 4, chunked=False
+        )
+        call = resumed.setup_prefill_calls[-1]
+        assert call["append_counts"].cpu().tolist() == [3]
+        assert call["request_start_positions"].cpu().tolist() == [3]
+        # The first chunk's last hidden (its row 3) leads, then this chunk's rows 0 and 1.
+        assert _row_ids(resumed_model.mtp_layer_calls[-1]["hidden_states"]) == [3, 0, 1]
+        assert not context.mtp_metadata.chunk_boundary_valid
+
+    def test_graphed_decode_step_clears_a_stale_boundary_when_no_chunk_is_in_flight(self):
+        controller, model, context = self._setup()
+        _seed_carry(context, req_id=7, position=3)
+        self._run(controller)
+        assert len(model.kv_write_calls) == 1
+        assert not context.mtp_metadata.chunk_boundary_valid
+        assert context.mtp_metadata.chunk_boundary_req_id == -1
+
+    def test_mixed_step_takes_eager_commit(self):
+        controller, model, context = self._setup(prefill_req_count=1)
+        self._run(controller)
+        controller._mtp_commit_pass.assert_called_once()
+        assert model.kv_write_calls == []
+
+    def test_fewer_draft_depths_than_speculative_tokens_takes_eager_commit(self):
+        controller, model, context = self._setup(num_mtp_depths=1)
+        self._run(controller)
+        controller._mtp_commit_pass.assert_called_once()
+        assert model.kv_write_calls == []
+
+
+def _bare_module(cls):
+    """An instance of the module class `cls` with only `torch.nn.Module` state, for type walks."""
+    module = cls.__new__(cls)
+    torch.nn.Module.__init__(module)
+    return module
+
+
+def _fake_nvls_dispatcher(tp_size=4, ep_size=1, runs_metadata_sync=False):
+    dispatcher = mock.MagicMock(spec=NVLSAllGatherVDispatcher)
+    dispatcher.tp_size, dispatcher.ep_size = tp_size, ep_size
+    dispatcher._runs_metadata_sync = runs_metadata_sync
+    return dispatcher
+
+
+class TestGraphedCommitMoeBookkeeping:
+    """What the MTP phase tells the MoE layers about its own rows."""
+
+    NUM_SPEC = 3
+
+    def _setup(self, num_decode, padded, accepted, main_token_count):
+        context = _make_context(
+            num_decode_requests=num_decode, num_speculative_tokens=self.NUM_SPEC
+        )
+        controller, model, context = _make_draft_loop_controller(
+            context, num_mtp_depths=self.NUM_SPEC, active_request_count=num_decode, graphed=True
+        )
+        controller._mtp_resolved_padded_count = padded
+        controller.model_config.cuda_graph_impl = "local"
+        context.padded_batch_dimensions = SimpleNamespace(prefill_req_count=0)
+        context.mtp_decoder_hidden_states = _hidden(padded * (self.NUM_SPEC + 1))
+        context.padded_active_token_count = main_token_count
+        context._mtp_setup_commit_graphed = mock.Mock()
+        controller._accepted_token_counts_per_request[:num_decode] = torch.tensor(
+            accepted, device=DEVICE
+        )
+        # The main forward published its own token count.
+        context.gpu_view.real_token_count.fill_(main_token_count)
+        seen = []
+        record = model.compute_mtp_single_step
+
+        def compute_mtp_single_step(**kwargs):
+            metadata = NVLSAllGatherVDispatcher._step_metadata
+            seen.append(
+                dict(
+                    commit=not kwargs.get("compute_logits", True),
+                    rows=kwargs["hidden_states"].shape[0],
+                    real_token_count=context.gpu_view.real_token_count.item(),
+                    step_metadata=metadata.tolist() if metadata is not None else None,
+                )
+            )
+            return record(**kwargs)
+
+        model.compute_mtp_single_step = compute_mtp_single_step
+        return controller, model, context, seen
+
+    def test_real_token_count_is_the_commit_rows_without_nvls(self):
+        """One request, three draft slots: the main forward left the count at 4 (base + 3
+        drafts); the commit has 3 real rows, so its first padding row (row 3) must count as
+        padding for the FP8/FP4 zeroing."""
+        controller, model, context, seen = self._setup(1, 2, (3,), main_token_count=4)
+        assert context._nvls_dispatcher is None
+        controller._mtp_commit_pass_graphed(
+            context,
+            model,
+            _hidden(2 * (self.NUM_SPEC + 1)),
+            active_request_count=1,
+            padded_count=2,
+            base_position=torch.full((1,), 40, dtype=torch.int64, device=DEVICE),
+        )
+        assert [s["real_token_count"] for s in seen] == [3]
+
+    def test_nvls_metadata_covers_the_commit_rows_and_the_draft_loop(self):
+        """SP with TP=ETP=4, one request accepting all three drafts: the main forward had one
+        row per rank, the commit has three. One refresh before the commit sizes the all-gather-v
+        for its rows, and the draft loop (one row per rank) runs within the same metadata."""
+        controller, model, context, seen = self._setup(1, 4, (3,), main_token_count=4)
+        controller._sp_enabled, controller._tp_size = True, 4
+        context._nvls_dispatcher = object()
+        dispatcher = _fake_nvls_dispatcher(tp_size=4)
+        model.mtp.modules = lambda: [SimpleNamespace(_inference_token_dispatcher=dispatcher)]
+        # The main forward's metadata: one row on each of four ranks.
+        step_metadata = torch.tensor([4, 0, 1], dtype=torch.int32, device=DEVICE)
+
+        def update_metadata(local_tokens):
+            # What the fused NVLS update computes with four equal ranks, from rank 0.
+            step_metadata.copy_(torch.tensor([4 * local_tokens, 0, local_tokens]))
+
+        dispatcher.update_metadata.side_effect = update_metadata
+        sp = (
+            mock.patch(
+                "megatron.core.inference.text_generation_controllers.mtp_controller_mixin."
+                "scatter_to_sequence_parallel_region",
+                side_effect=lambda t, group=None: t[: t.shape[0] // 4],
+            ),
+            mock.patch(
+                "megatron.core.inference.text_generation_controllers.mtp_controller_mixin."
+                "gather_from_sequence_parallel_region",
+                side_effect=lambda t, group=None: t,
+            ),
+        )
+        nvls = mock.patch.multiple(
+            NVLSAllGatherVDispatcher,
+            _step_metadata=step_metadata,
+            _real_token_count_tensor=context.gpu_view.real_token_count,
+        )
+        with sp[0], sp[1], nvls:
+            controller._compute_serial_mtp_and_sample(
+                base_position=torch.full((1,), 40, dtype=torch.int64, device=DEVICE)
+            )
+
+        dispatcher.update_metadata.assert_called_once_with(3)
+        assert seen[0] == dict(commit=True, rows=3, real_token_count=3, step_metadata=[12, 0, 3])
+        draft = seen[1:]
+        assert [s["commit"] for s in draft] == [False] * self.NUM_SPEC
+        # Every forward's rows fit the per-rank limit it runs with.
+        assert all(s["rows"] <= s["step_metadata"][2] for s in seen)
+
+    @pytest.mark.parametrize(
+        "tp_size, runs_metadata_sync, found",
+        [(4, False, True), (1, False, False), (4, True, False)],
+        ids=["base-model-syncs", "single-rank-dispatch", "mtp-moe-syncs-itself"],
+    )
+    def test_refresh_only_when_the_mtp_moe_would_reuse_stale_metadata(
+        self, tp_size, runs_metadata_sync, found
+    ):
+        context = _make_context(num_decode_requests=1)
+        context._nvls_dispatcher = object()
+        model = _make_model()
+        dispatcher = _fake_nvls_dispatcher(tp_size, runs_metadata_sync=runs_metadata_sync)
+        model.mtp.modules = lambda: [
+            SimpleNamespace(),
+            SimpleNamespace(_inference_token_dispatcher=dispatcher),
+        ]
+        controller = _make_controller(context, model)
+        got = controller._mtp_nvls_metadata_dispatcher(context, model)
+        assert (got is dispatcher) if found else (got is None)
+
+    @pytest.mark.parametrize(
+        "sp_enabled, tp_size, max_rows, slot, expected",
+        [
+            (True, 2, 8, 2048, 4),
+            (True, 2, 7, 2048, 4),
+            (True, 4, 12, 2048, 3),
+            (True, 4, 13, 2048, 4),
+            (True, 4, 0, 2048, 1),
+            (True, 4, 30, 5, 5),
+            (False, 4, 13, 2048, 13),
+        ],
+        ids=[
+            "sp-tp2-divisible",
+            "sp-tp2-remainder",
+            "sp-tp4-divisible",
+            "sp-tp4-remainder",
+            "at-least-one-row",
+            "at-most-the-slot",
+            "no-sp-no-split",
+        ],
+    )
+    def test_refresh_bound_is_the_per_rank_share_of_max_rows(
+        self, sp_enabled, tp_size, max_rows, slot, expected
+    ):
+        """Under SP each rank holds ceil(max_rows / TP) of the scattered rows; the bound is
+        clamped to one row (a dummy commit) and to the dispatcher's per-rank buffer slot."""
+        context = _make_context(num_decode_requests=1)
+        model = _make_model()
+        controller = _make_controller(context, model, sp_enabled=sp_enabled, tp_size=tp_size)
+        dispatcher = _fake_nvls_dispatcher(tp_size)
+        controller._mtp_nvls_metadata_dispatcher = lambda *_: dispatcher
+        with mock.patch.object(NVLSAllGatherVDispatcher, "_per_rank_worst_case_token_count", slot):
+            controller._mtp_refresh_nvls_metadata(context, model, max_rows)
+        dispatcher.update_metadata.assert_called_once_with(expected)
+
+    @pytest.mark.parametrize(
+        "path, rows_bound",
+        [
+            # max(padded_count * NUM_SPEC, main forward tokens) on the real ranks.
+            ("graphed", 8),
+            ("eager", 6),
+            ("eager-empty", 6),
+            # A 20-token prompt chunk: the packed commit's 19 rows exceed padded_count * k.
+            ("eager-prefill", 20),
+            # padded_count * NUM_SPEC on an idle rank.
+            ("dummy", 3),
+            ("dummy-graphed", 6),
+        ],
+    )
+    def test_one_refresh_per_rank_covers_every_mtp_forward(self, path, rows_bound):
+        """The refresh is a tp_ep collective: every rank, idle EP ranks included, makes exactly
+        one per step, before its commit forward, and its bound covers that forward and every
+        draft-loop forward after it."""
+        dispatcher = _fake_nvls_dispatcher()
+        if path == "graphed":
+            controller, model, context, _ = self._setup(2, 2, (3, 0), main_token_count=8)
+        elif path.startswith("eager"):
+            controller, model, context, _ = _build_step(
+                num_decode_requests=0 if path == "eager-prefill" else 2,
+                prefill=((20, 0, 7),) if path == "eager-prefill" else (),
+                accepted=(0, 0) if path == "eager-empty" else (2, 1),
+            )
+        else:
+            context = _make_context(num_decode_requests=0, num_speculative_tokens=self.NUM_SPEC)
+            controller, model, context = _make_draft_loop_controller(
+                context, num_mtp_depths=self.NUM_SPEC, active_request_count=0
+            )
+            controller._mtp_commit_pass = MTPControllerMixin._mtp_commit_pass.__get__(controller)
+            controller._mtp_dummy_prefill_forward = (
+                MTPControllerMixin._mtp_dummy_prefill_forward.__get__(controller)
+            )
+            controller.model_config.expert_model_parallel_size = 2
+            if path == "dummy-graphed":
+                controller._mtp_resolved_padded_count = 2
+                controller.model_config.cuda_graph_impl = "local"
+                context.padded_batch_dimensions = SimpleNamespace(prefill_req_count=0)
+                context._mtp_setup_commit_graphed = mock.Mock()
+            context.mtp_metadata.begin_decode_for_capture = mock.Mock()
+        context._nvls_dispatcher = object()
+        model.mtp.modules = lambda: [SimpleNamespace(_inference_token_dispatcher=dispatcher)]
+        dispatcher.update_metadata.side_effect = lambda _: model.all_forwards.append(("update",))
+        nvls = mock.patch.multiple(
+            NVLSAllGatherVDispatcher,
+            _step_metadata=torch.zeros(3, dtype=torch.int32, device=DEVICE),
+            _real_token_count_tensor=context.gpu_view.real_token_count,
+        )
+        with nvls:
+            if path.startswith("dummy"):
+                controller._run_dummy_serial_mtp_forward()
+            else:
+                active = context.total_request_count - context.paused_request_count
+                controller._compute_serial_mtp_and_sample(
+                    base_position=torch.tensor([10, 12][:active], device=DEVICE)
+                )
+        dispatcher.update_metadata.assert_called_once_with(rows_bound)
+        kinds = [f[0] for f in model.all_forwards]
+        assert kinds[0] == "update" and kinds.count("update") == 1
+        assert kinds[1] in ("mtp_kv_write", "mtp_layer")
+        assert kinds[2:] == ["mtp_step"] * controller.num_mtp_depths
+        assert all(f[1]["hidden_states"].shape[0] <= rows_bound for f in model.all_forwards[1:])
+
+
+class TestTokenDroppingMoeBeforeMtpAttention:
+    """Rejected slots of the fixed-shape commit must not compete for expert capacity."""
+
+    def test_moe_before_attention_is_detected_in_execution_order(self):
+        attention, moe = _bare_module(SelfAttention), _bare_module(MoELayer)
+        transformer_layer = torch.nn.Sequential(attention, moe)
+        assert not moe_runs_before_attention(transformer_layer)
+        later_attention = _bare_module(SelfAttention)
+        hybrid = torch.nn.Sequential(transformer_layer, torch.nn.Sequential(later_attention))
+        assert moe_runs_before_attention(hybrid)
+
+    @pytest.mark.parametrize(
+        "change, raises",
+        [
+            ({}, True),
+            (dict(moe_first=False), False),
+            (dict(moe_expert_capacity_factor=None), False),
+            # num_experts / topk admits every token.
+            (dict(moe_expert_capacity_factor=4.0), False),
+            (dict(transformer_impl="inference_optimized"), False),
+            # Graphed steps then run with factor num_experts / topk.
+            (dict(moe_pad_experts_for_cuda_graph_inference=True), False),
+            # Only the fixed-shape commit pass (CUDA-graphed inference) is affected.
+            (dict(cuda_graph_impl="none"), False),
+            # No MTP KV cache: no commit pass at all.
+            (dict(enable_mtp_kv_cache=False), False),
+        ],
+        ids=[
+            "drops-before-attention",
+            "moe-after-attention",
+            "dropless",
+            "no-drop-capacity",
+            "inference-router",
+            "cuda-graph-decode-padding",
+            "no-cuda-graphs",
+            "no-mtp-kv-cache",
+        ],
+    )
+    def test_inference_setup_rejects_only_dropping_moe_ahead_of_mtp_attention(self, change, raises):
+        context = _make_context(num_decode_requests=0, num_speculative_tokens=3)
+        context.max_requests, context.max_tokens = MAX_REQUESTS, 64
+        context.enable_mtp_kv_cache = change.get("enable_mtp_kv_cache", True)
+        model = _make_model()
+        layers = [_bare_module(MoELayer), _bare_module(SelfAttention)]
+        model.mtp.modules = lambda: layers if change.get("moe_first", True) else layers[::-1]
+        controller = _make_controller(context, model)
+        controller.model_config.__dict__.update(
+            cuda_graph_impl="local",
+            moe_expert_capacity_factor=1.0,
+            num_moe_experts=8,
+            moe_router_topk=2,
+            transformer_impl="transformer_engine",
+            moe_pad_experts_for_cuda_graph_inference=False,
+        )
+        controller.model_config.__dict__.update(
+            (k, v) for k, v in change.items() if k not in ("moe_first", "enable_mtp_kv_cache")
+        )
+        if raises:
+            with pytest.raises(ValueError, match="token-dropping MoE"):
+                controller._init_mtp_sampling_tensors()
+        else:
+            controller._init_mtp_sampling_tensors()
 
 
 class TestSerialMtpDraftLoop:
@@ -1215,6 +1802,8 @@ def _build_step(
     steps = []
 
     def compute_mtp_single_step(**kwargs):
+        if not kwargs.get("compute_logits", True):
+            return _record_commit_kv_write(model, kwargs)
         steps.append(kwargs)
         model.all_forwards.append(("mtp_step", kwargs))
         hidden = kwargs["hidden_states"]
@@ -1399,6 +1988,8 @@ class TestExpertParallelForwardParity:
         steps = []
 
         def compute_mtp_single_step(**kwargs):
+            if not kwargs.get("compute_logits", True):
+                return _record_commit_kv_write(model, kwargs)
             steps.append(kwargs)
             model.all_forwards.append(("mtp_step", kwargs))
             hidden = kwargs["hidden_states"]
@@ -1689,3 +2280,138 @@ class TestMtpKvCacheCombinations:
             f"{scenario_name}: real rank issued {len(model.all_forwards)} MTP forwards, "
             f"idle rank issued {len(dummy)}"
         )
+
+
+class TestMoeDispatchSpansRanks:
+    """Idle-rank dummy forwards are gated on the dispatch (tp_ep) group, not on EP alone."""
+
+    @staticmethod
+    def _controller(ep_size, etp_size, group=None):
+        context = SimpleNamespace(expert_tensor_and_model_parallel_group=group)
+        return SimpleNamespace(
+            inference_wrapped_model=SimpleNamespace(inference_context=context),
+            model_config=SimpleNamespace(
+                expert_model_parallel_size=ep_size, expert_tensor_parallel_size=etp_size
+            ),
+        )
+
+    @pytest.mark.parametrize(
+        "ep_size, etp_size, expected",
+        [(1, 1, False), (2, 1, True), (1, 4, True), (2, 2, True)],
+        ids=["no-moe-parallelism", "ep-only", "etp-only", "ep-and-etp"],
+    )
+    def test_falls_back_to_config_without_a_group(self, ep_size, etp_size, expected):
+        controller = self._controller(ep_size, etp_size)
+        assert MTPControllerMixin._moe_dispatch_spans_ranks(controller) is expected
+
+    @pytest.mark.parametrize("group_size, expected", [(1, False), (4, True)])
+    def test_uses_the_tp_ep_group_size_when_available(self, group_size, expected):
+        # The group decides even when the config alone would say otherwise.
+        controller = self._controller(ep_size=1, etp_size=1, group=object())
+        with mock.patch(
+            "megatron.core.inference.text_generation_controllers.mtp_controller_mixin.get_pg_size",
+            return_value=group_size,
+        ):
+            assert MTPControllerMixin._moe_dispatch_spans_ranks(controller) is expected
+
+    @pytest.mark.parametrize("kv_cache_on", [False, True])
+    def test_idle_rank_runs_dummy_forwards_under_expert_tp_only(self, kv_cache_on):
+        """EP == 1, ETP > 1: the idle rank must still issue its dummy MTP forwards."""
+        context = _make_context(num_decode_requests=0)
+        context.enable_mtp_kv_cache = kv_cache_on
+        model = _make_model()
+
+        def compute_mtp_single_step(**kwargs):
+            if not kwargs.get("compute_logits", True):
+                return _record_commit_kv_write(model, kwargs)
+            model.all_forwards.append(("mtp_step", kwargs))
+            hidden = kwargs["hidden_states"]
+            n = hidden.shape[0] if hidden is not None else 1
+            return hidden, torch.zeros((n, 1, VOCAB_SIZE), device=DEVICE)
+
+        model.compute_mtp_single_step = compute_mtp_single_step
+        controller = _make_controller(context, model)
+        controller.num_mtp_depths = 2
+        controller.model_config.expert_model_parallel_size = 1
+        controller.model_config.expert_tensor_parallel_size = 4
+        controller._mtp_resolved_padded_count = None
+        context.expert_tensor_and_model_parallel_group = None
+
+        patches = _identity_sp_patches()
+        with patches[0], patches[1]:
+            controller._run_dummy_serial_mtp_forward()
+
+        assert len(model.all_forwards) == 2 + (1 if kv_cache_on else 0)
+
+    @pytest.mark.parametrize("sp_enabled, tp_size", [(False, 1), (True, 2)])
+    def test_eager_pp_stages_agree_on_the_logits_broadcast_shape(self, sp_enabled, tp_size):
+        """EP == 1, ETP > 1, PP > 1, eager: every stage joins the PP broadcast at one shape.
+
+        Non-final stages hold no MTP layer, so they never build the dummy tensors, but they
+        still receive the last stage's per-depth logits broadcast.
+        """
+        num_mtp_depths = 2
+        shapes = {}
+        for is_last_stage in (True, False):
+            context = _make_context(num_decode_requests=0)
+            context.enable_mtp_kv_cache = False
+            model = _make_model()
+
+            def compute_mtp_single_step(**kwargs):
+                if not kwargs.get("compute_logits", True):
+                    return _record_commit_kv_write(model, kwargs)
+                hidden = kwargs["hidden_states"]
+                return hidden, torch.zeros((hidden.shape[0], 1, VOCAB_SIZE), device=DEVICE)
+
+            model.compute_mtp_single_step = compute_mtp_single_step
+            controller = _make_controller(context, model, sp_enabled=sp_enabled, tp_size=tp_size)
+            controller.num_mtp_depths = num_mtp_depths
+            controller.model_config.expert_model_parallel_size = 1
+            controller.model_config.expert_tensor_parallel_size = 4
+            context.expert_tensor_and_model_parallel_group = None
+            controller._mtp_resolved_padded_count = None
+            controller._is_last_pp_stage = is_last_stage
+            controller.model_is_pipeline_parallel = True
+            controller.pp_group = None
+            controller._logits_dtype = torch.float32
+
+            broadcast = mock.Mock(side_effect=lambda size, **kwargs: kwargs["tensor"])
+            patches = _identity_sp_patches()
+            with (
+                patches[0],
+                patches[1],
+                mock.patch(
+                    "megatron.core.inference.text_generation_controllers.mtp_controller_mixin."
+                    "broadcast_from_last_pipeline_stage",
+                    broadcast,
+                ),
+            ):
+                controller._run_dummy_serial_mtp_forward()
+
+            assert broadcast.call_count == num_mtp_depths
+            shapes[is_last_stage] = [call.args[0] for call in broadcast.call_args_list]
+            if not is_last_stage:
+                assert all(call.kwargs["tensor"] is None for call in broadcast.call_args_list)
+
+        expected = [[tp_size if sp_enabled else 1, VOCAB_SIZE]] * num_mtp_depths
+        assert shapes[True] == shapes[False] == expected
+
+
+@pytest.mark.parametrize("num_spec", [1, 3])
+def test_commit_row_indices_are_a_prefix_view_of_the_preallocated_rows(num_spec):
+    """`_mtp_commit_row_indices` slices one buffer built for every request slot.
+
+    Request r's slot j reads main-forward row r * (num_spec + 1) + j, so the rows of the first
+    `padded_count` requests are a prefix, returned as a view rather than a fresh allocation.
+    """
+    built = build_mtp_commit_row_indices(4, num_spec, DEVICE)
+    assert built.tolist() == [r * (num_spec + 1) + j for r in range(4) for j in range(num_spec)]
+    context = _make_context(num_decode_requests=1, num_speculative_tokens=num_spec)
+    controller = _make_controller(context, _make_model())
+    for padded_count in (1, 2, MAX_REQUESTS):
+        rows = controller._mtp_commit_row_indices(padded_count)
+        expected = [r * (num_spec + 1) + j for r in range(padded_count) for j in range(num_spec)]
+        assert rows.tolist() == expected
+        assert rows.data_ptr() == controller._mtp_commit_row_indices_buf.data_ptr()
+    with pytest.raises(AssertionError):
+        controller._mtp_commit_row_indices(MAX_REQUESTS + 1)
