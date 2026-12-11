@@ -13,13 +13,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from megatron.core.fusions.wide_residual_shortcut import (
-    api,
-    backward_kernel,
-    configs,
-    forward_kernel,
-    kernel_utils,
-)
+from megatron.core.fusions.wide_residual_shortcut import api, configs, forward_kernel, kernel_utils
 from megatron.core.fusions.wide_residual_shortcut.replay_kernel import replay_interval
 from megatron.core.fusions.wide_residual_shortcut.residual_replay import ReplayInterval
 from megatron.core.inference.utils import InferenceMode
@@ -71,11 +65,11 @@ def forbid_backward_state(monkeypatch):
     monkeypatch.setattr(forward_kernel, "SavedWrite", forbidden)
     observed = []
 
-    def inspect(*args, **kwargs):
+    def inspect(**kwargs):
         if not kwargs.get("warmup"):
-            write, readers = args[0], kwargs["read_tensors"]
-            assert kwargs["saved_coefficients"] is None and write.summed_update is None
-            assert all(stat is None for stat in readers.rstd)
+            assert kwargs["wr_coefficients_for_bwd"] is None
+            assert kwargs["wr_shortcut_sum_for_bwd"] is None
+            assert all(value is None for value in kwargs["rmsnorm_inv_rms_for_bwd"])
             observed.append(True)
 
     for kernel in forward_kernel.FORWARD_KERNELS.values():
@@ -190,7 +184,7 @@ def test_forward_graph_replay(
     )  # fmt: skip
     if hidden % 4:
         raw = (seam.offset_view(raw[0]), *raw[1:])
-    options = dict(inference=inference, outputs=formats, epsilon=epsilon)
+    options = dict(inference=inference, outputs=formats, rmsnorm_epsilon=epsilon)
     with torch.no_grad():
         current, _, operands = seam.fwd(raw, streams, **options)
         fp64 = seam.reference(raw, streams, epsilon)[0]
@@ -281,7 +275,7 @@ def test_backward_graph_replay(
         saved, previous, dys, carry = args
         dys = (*dys[:-1], (dys[-1], torch.randn_like(dys[-1])))
         args = (saved, previous, dys, carry)
-    options = dict(config=grid, save_columns=routes)
+    options = dict(grid=grid, save_columns=routes)
     execute = lambda: seam.backward_with_scratch(*args, **options)
     eager = execute()
     assert eager.kernel.metadata.launch_cooperative_grid is False
@@ -352,7 +346,7 @@ def test_backward_owns_independent_scratch(explicit_grid, rows, hidden, columns)
     current, args = seam.backward_args(seam.inputs(3, 2, hidden, rows))
     saved, _, dys, carry = args
     grid = hidden // 128 if explicit_grid else "auto"
-    options = dict(save_columns=(columns, False), config=grid)
+    options = dict(save_columns=(columns, False), grid=grid)
     protected = (current, carry, *dys, saved.update, saved.coefficients, *saved.rstd, *saved.gammas)
     originals = [tensor.clone() for tensor in protected]
     first = seam.backward_with_scratch(*args, **options)
@@ -395,7 +389,7 @@ def test_interval_replay_matches_forward_bits(depth, streams, columns):
             (current, updates, (controllers[0], retain, *controllers[2:]), gammas),
             streams,
             outputs=("mxfp8",) * len(gammas) if columns else None,
-            compact_scales_for_tp=compact,
+            output_fp8_compact_scales_for_tp=compact,
         )
         if columns:
             for r, operand in enumerate(readers):
@@ -530,7 +524,7 @@ def test_interval_replay_matches_emulated_writes(value, depth, retain, readers, 
             dys = tuple(torch.randn(m, h, device="cuda", dtype=BF16) for _ in range(readers))
             raw = (previous, (tape.update,), (), tape.gammas)
             expected, bounds = seam.fp64_backward(raw, streams, dys, carry, tape=tape)
-            actual, _ = backward_kernel.backward(tape, previous, dys, carry)
+            actual, _ = seam.bwd(tape, previous, dys, carry)
             seam.assert_matches_fp64(actual, expected, bounds, streams, first=(5e-4, 2e-4))
             carry = actual[0]
 

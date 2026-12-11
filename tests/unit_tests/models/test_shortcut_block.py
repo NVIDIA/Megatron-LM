@@ -1196,7 +1196,9 @@ def test_fused_seams_training_matches_unfused(
     model = _hybrid_model(pattern, mixer, **options).train()
     twin = _unfused_twin(model, pattern, mixer, **options)
     epsilons, replays = set(), []
-    seam.spy(monkeypatch, forward_kernel, "forward", lambda *a, **k: epsilons.add(k["epsilon"]))
+    seam.spy(
+        monkeypatch, forward_kernel, "forward", lambda *a, **k: epsilons.add(k["rmsnorm_epsilon"])
+    )
     seam.spy(
         monkeypatch, replay_kernel, "replay_interval", lambda *a, **k: replays.append(len(a[1]))
     )
