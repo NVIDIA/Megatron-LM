@@ -73,6 +73,43 @@ def _mismatch(actual, expected, what):
     return f"{what}: {differ.shape[0]} elements differ, first at {tuple(differ[0].tolist())}"
 
 
+def _row_counts(rows, world):
+    """Each rank's share of ``rows``: the first ``rows % world`` ranks hold one more row."""
+    return [rows // world + (q < rows % world) for q in range(world)]
+
+
+def _bytes_needed(nbytes, counts, local_row_bytes):
+    """The free memory every rank needs: the symmetric buffers of ``nbytes`` each,
+    ``local_row_bytes`` per row of the largest share and 2 GiB for the checks. It depends only on
+    values every rank shares, so every rank makes the same skip decision: a rank that skipped
+    while its peers entered SymmetricMemoryBuffer's rendezvous would hang them."""
+    return sum(nbytes) + max(counts) * local_row_bytes + (2 << 30)
+
+
+@pytest.mark.parametrize("below_limit", [1, 0], ids=["one_byte_short", "at_limit"])
+def test_uneven_row_counts_share_one_memory_decision(below_limit):
+    """Near the memory limit, ranks with different row counts skip or run together.
+
+    At 8 ranks and 599,188 rows (the multimem combine's limit case), four ranks hold one more
+    row than the other four. A budget from each rank's own count would leave the free memory
+    between the two shares' needs, so the larger ranks would skip and the smaller ones would
+    enter the rendezvous alone.
+    """
+    world, rows, local_row_bytes = 8, COMBINE_ROWS["multimem"], HIDDEN * 4
+    nbytes = [rows * HIDDEN * 4]
+    counts = _row_counts(rows, world)
+    assert counts == [74899] * 4 + [74898] * 4
+    own_needs = [sum(nbytes) + count * local_row_bytes + (2 << 30) for count in counts]
+    need = _bytes_needed(nbytes, counts, local_row_bytes)
+    assert need == max(own_needs) > min(own_needs)
+    free = need - below_limit  # the least free memory on any rank, as the all-reduce gives it
+    # Every rank compares the same free memory with the same budget, so they skip together.
+    assert (free < need) == bool(below_limit)
+    # Budgets from each rank's own count would split the ranks one byte short of the limit.
+    per_rank_skips = {free < own for own in own_needs}
+    assert per_rank_skips == ({True, False} if below_limit else {False})
+
+
 def _agree(errors, what):
     """Fail on every rank if the check failed on any rank."""
     failed = torch.tensor([len(errors)], device="cuda")
@@ -101,11 +138,11 @@ class TestVariableCollectiveRowOffsets:
         if not is_device_nvls_capable(torch.device("cuda", torch.cuda.current_device())):
             pytest.skip("NVLS multicast needs a Hopper or newer GPU")
         rank = dist.get_rank()
-        counts = [rows // world + (q < rows % world) for q in range(world)]
+        counts = _row_counts(rows, world)
         first, mine = sum(counts[:rank]), counts[rank]
         free = torch.tensor([torch.cuda.mem_get_info()[0]], dtype=torch.int64, device="cuda")
         dist.all_reduce(free, op=dist.ReduceOp.MIN)
-        need = sum(nbytes) + mine * local_row_bytes + (2 << 30)
+        need = _bytes_needed(nbytes, counts, local_row_bytes)
         if int(free) < need:
             pytest.skip(f"needs {need} bytes free on every rank, the least is {int(free)}")
         buffers = [SymmetricMemoryBuffer(-(-n // 2**20), dist.group.WORLD) for n in nbytes]
