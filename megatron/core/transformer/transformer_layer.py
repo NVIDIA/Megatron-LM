@@ -5,7 +5,7 @@ import functools
 import logging
 import warnings
 from abc import ABC
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Union
 
@@ -863,7 +863,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             self._set_proj_residual(residual)
 
         nvtx_range_push(suffix="self_attention")
-        with _otel_managed_span('layer', 'megatron.layer.self_attention'):
+        with (
+            _otel_managed_span('layer', 'megatron.layer.self_attention'),
+            self._attn_residual_grad_fanin(residual) as residual_fanin,
+        ):
             attention_output_with_bias = self.self_attention(
                 input_layernorm_output,
                 attention_mask=attention_mask,
@@ -877,6 +880,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 sequence_len_offset=sequence_len_offset,
             )
         nvtx_range_pop(suffix="self_attention")
+        residual = self._tap_attn_residual_grad_fanin(residual, residual_fanin)
 
         return self.attention_bda_and_cross_attention(
             attention_output_with_bias,
@@ -909,7 +913,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         )
 
         nvtx_range_push(suffix="self_attention")
-        with _otel_managed_span('layer', 'megatron.layer.self_attention'):
+        with (
+            _otel_managed_span('layer', 'megatron.layer.self_attention'),
+            self._attn_residual_grad_fanin(residual) as residual_fanin,
+        ):
             attention_intermediate = self.self_attention.forward_pre_attn_and_core_attn(
                 input_layernorm_output,
                 attention_mask=attention_mask,
@@ -919,6 +926,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 packed_sequence_cp_metadata=packed_sequence_cp_metadata,
             )
         nvtx_range_pop(suffix="self_attention")
+        residual = self._tap_attn_residual_grad_fanin(residual, residual_fanin)
 
         return attention_intermediate, residual, context, attn_state
 
@@ -1125,24 +1133,21 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         if residual_connection is None and self.config.fp32_residual_connection:
             residual = residual.float()
-        if residual_connection is None:
-            self._maybe_attach_attn_residual_grad_fanin(residual)
         return input_layernorm_output, residual, connection_state
 
-    def _maybe_attach_attn_residual_grad_fanin(self, residual: Tensor) -> None:
-        """Set up the attention-input gradient fan-in (``config.fuse_attn_residual_grad``).
+    @contextmanager
+    def _attn_residual_grad_fanin(self, residual: Tensor):
+        """Gradient fan-in of the attention input for one attention call (``fuse_attn_residual_grad``).
 
-        The attention input feeds the residual branch and, when the input layernorm is fused
-        into the attention's first linear layer, that layer directly. The linear layer joins
-        a gradient fan-in so its norm backward adds the residual gradient
-        (``rmsnorm_bwd_add``); the residual joins through a tap placed right before the
-        bias-dropout-add (``_apply_self_attn_bda_step``), so its gradient is reported before
-        the attention backward reaches the linear layer.
+        Use only on paths that run the local bias-dropout-add (``_apply_self_attn_bda_step``):
+        the attention input feeds that residual add and, when the input layernorm is fused into
+        the attention's input projection (``Attention.grad_fanin_input_proj``), that projection
+        directly. Inside the block the projection may join a gradient fan-in, so its norm
+        backward adds the residual gradient (``rmsnorm_bwd_add``). The forward pre-hook that
+        lets it join is removed when the block exits. Yields the attachment (``None`` if the
+        fan-in does not apply); pass it to ``_tap_attn_residual_grad_fanin`` with the residual
+        right after the attention call.
         """
-        pending = self.__dict__.pop("_attn_residual_grad_fanin", None)
-        if pending is not None:
-            # Previous forward did not reach the base bias-dropout-add; detach its hook.
-            pending.__exit__(None, None, None)
         if not (
             self.config.fuse_attn_residual_grad
             and self.training
@@ -1150,24 +1155,26 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             and residual.requires_grad
             and isinstance(self.input_layernorm, IdentityOp)
             and not self._input_layernorm_checkpoint_active
+            and self._get_residual_connection_for_self_attention(operation="read") is None
         ):
+            yield None
             return
-        first_linear = getattr(self.self_attention, "linear_qkv_down_proj", None)
-        if first_linear is None:
-            first_linear = getattr(self.self_attention, "linear_qkv", None)
-        if not getattr(first_linear, "supports_grad_fanin", False):
+        get_input_proj = getattr(self.self_attention, "grad_fanin_input_proj", None)
+        input_proj = get_input_proj() if callable(get_input_proj) else None
+        if not getattr(input_proj, "supports_grad_fanin", False):
+            yield None
             return
-        attach = attach_grad_fanin(first_linear, GradFanIn(residual))
-        attach.__enter__()
-        self._attn_residual_grad_fanin = attach
+        with attach_grad_fanin(input_proj, GradFanIn(residual)) as attach:
+            yield attach
 
-    def _maybe_tap_attn_residual_grad_fanin(self, residual: Tensor) -> Tensor:
-        """Route the residual-branch gradient through the attention-input fan-in, if any."""
-        attach = self.__dict__.pop("_attn_residual_grad_fanin", None)
-        if attach is None:
-            return residual
-        attach.__exit__(None, None, None)
-        if attach.joined and attach.fanin.matches(residual):
+    @staticmethod
+    def _tap_attn_residual_grad_fanin(residual: Tensor, attach) -> Tensor:
+        """Route the residual-branch gradient through the attention-input fan-in, if joined.
+
+        Call right after the attention call, so in backward the tap reports the residual
+        gradient before the attention backward reaches the input projection.
+        """
+        if attach is not None and attach.joined and attach.fanin.matches(residual):
             residual = grad_fanin_tap(residual, attach.fanin)
         return residual
 
@@ -1222,7 +1229,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     recompute_context=write_recompute_context,
                 )
         else:
-            residual = self._maybe_tap_attn_residual_grad_fanin(residual)
             with self.bias_dropout_add_exec_handler():
                 hidden_states = self.self_attn_bda(self.training, self.config.bias_dropout_fusion)(
                     attention_output_with_bias, residual, self.hidden_dropout

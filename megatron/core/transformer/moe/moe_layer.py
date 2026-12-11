@@ -579,14 +579,18 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             self._delayed_wgrad_event = torch.cuda.Event()
             self._delayed_wgrad_stream = torch.cuda.Stream(device="cuda")
 
-    def _input_grad_fanin(self, hidden_states: torch.Tensor) -> Optional[GradFanIn]:
+    def _input_grad_fanin(self, hidden_states: torch.Tensor, consumer: str) -> Optional[GradFanIn]:
         """Gradient fan-in of the MoE layer input (``config.moe_fuse_input_grad``).
 
-        ``shared_experts_compute``, ``route`` and ``preprocess`` receive the same layer input
-        (in an order that depends on the schedule); the first of them creates the fan-in and
-        the others find it again by tensor identity. The dispatch path joins through an
-        identity tap (read only), the router gating GEMM and the shared-expert fc1 join
-        directly so their input-gradient GEMMs can add into the running sum.
+        One logical forward of the layer calls ``shared_experts_compute``, ``route`` and
+        ``preprocess`` once each with the same layer input, in an order that depends on the
+        schedule. Each logical forward owns one fan-in: the first of these calls creates it
+        and the others of the same forward find it again by tensor identity. A call whose
+        ``consumer`` (``"shared_experts"``, ``"router"`` or ``"dispatch"``) has already joined
+        the current fan-in belongs to a new forward, so it starts a new fan-in. Two forwards
+        on the same input before backward thus never share a fan-in. The dispatch path joins
+        through an identity tap (read only), the router gating GEMM and the shared-expert fc1
+        join directly so their input-gradient GEMMs can add into the running sum.
         """
         if not (
             self.config.moe_fuse_input_grad
@@ -601,11 +605,12 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         ):
             # A partial MoE graph separates the consumers into captured and eager parts.
             return None
-        fanin = getattr(self, "_input_grad_fanin_cur", None)
-        if fanin is None or not fanin.matches(hidden_states):
-            fanin = GradFanIn(hidden_states)
-            self._input_grad_fanin_cur = fanin
-        return fanin
+        current = getattr(self, "_input_grad_fanin_cur", None)
+        if current is None or consumer in current[1] or not current[0].matches(hidden_states):
+            current = (GradFanIn(hidden_states), set())
+            self._input_grad_fanin_cur = current
+        current[1].add(consumer)
+        return current[0]
 
     @maybe_skip_or_early_return_by_te_cuda_graph("route")
     def route(
@@ -625,7 +630,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         """
         if padding_mask is not None:
             padding_mask = padding_mask.transpose(0, 1).bool()
-        fanin = self._input_grad_fanin(hidden_states)
+        fanin = self._input_grad_fanin(hidden_states, "router")
         if self.token_dispatcher is not None:
             hidden_states = self.token_dispatcher.wrap_layer_input(hidden_states)
         with (
@@ -683,7 +688,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     "inference dispatcher. Either disable moe_shared_expert_overlap or set "
                     "inference_moe_token_dispatcher_type='nvls'."
                 )
-        fanin = self._input_grad_fanin(hidden_states)
+        fanin = self._input_grad_fanin(hidden_states, "dispatch")
         if fanin is not None:
             # The dispatch-path gradient usually arrives first in backward. Autograd owns it,
             # so the fan-in only reads it.
@@ -733,7 +738,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     apply_module(self.shared_experts), self.config, self.tp_group, hidden_states
                 )
             else:
-                fanin = self._input_grad_fanin(hidden_states)
+                fanin = self._input_grad_fanin(hidden_states, "shared_experts")
                 with attach_grad_fanin(getattr(self.shared_experts, "linear_fc1", None), fanin):
                     shared_expert_output = apply_module(self.shared_experts)(hidden_states)
 

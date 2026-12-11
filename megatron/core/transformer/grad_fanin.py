@@ -21,6 +21,9 @@ Engine modules that advertise ``supports_grad_fanin``):
   that nothing else references passes ``owned=True``.
 * :meth:`finish` returns ``None`` to all joined consumers but the last one, which receives the
   complete sum to hand back to autograd.
+* A backward pass over a retained graph (``retain_graph=True``) reaches the consumers again.
+  Each complete set of :meth:`finish` calls is one round; the next call starts a new round
+  with an empty running sum. No consumer can join after the first backward round started.
 
 The fan-in writes in place only into buffers it owns: an ``accumulated`` or ``owned``
 contribution. Every other contribution is read only, because autograd can give the same
@@ -48,16 +51,17 @@ class GradFanIn:
         self._source = weakref.ref(source)
         self.num_consumers = 0
         self.num_finished = 0
+        self._backward_started = False
         self._acc: Optional[torch.Tensor] = None
         self._acc_writable = False
 
     def matches(self, tensor: torch.Tensor) -> bool:
         """True if ``tensor`` is the source tensor and the fan-in still accepts consumers."""
-        return self.num_finished == 0 and self._source() is tensor
+        return not self._backward_started and self._source() is tensor
 
     def add_consumer(self) -> None:
         """Register a consumer (forward). It must call :meth:`finish` once in backward."""
-        assert self.num_finished == 0, "Cannot join a gradient fan-in after backward started."
+        assert not self._backward_started, "Cannot join a gradient fan-in after backward started."
         self.num_consumers += 1
 
     def accum_target(self) -> Optional[torch.Tensor]:
@@ -86,8 +90,9 @@ class GradFanIn:
                 ``owned``, ``grad`` is never written.
 
         Returns:
-            The summed gradient for the last consumer, ``None`` for all others.
+            The summed gradient for the last consumer of the round, ``None`` for all others.
         """
+        self._backward_started = True
         if grad is not None:
             writable = accumulated or owned
             if accumulated or self._acc is None:
@@ -107,8 +112,10 @@ class GradFanIn:
             self.num_finished <= self.num_consumers
         ), "More gradient fan-in contributions than registered consumers."
         if self.num_finished == self.num_consumers:
+            # The round is complete. A backward pass over a retained graph starts a new one.
             out, self._acc = self._acc, None
             self._acc_writable = False
+            self.num_finished = 0
             return out
         return None
 
@@ -118,7 +125,10 @@ class GradFanInTap(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, inp: torch.Tensor, fanin: GradFanIn) -> torch.Tensor:
-        """Join ``fanin`` and return a view of ``inp``."""
+        """Join ``fanin`` and return a view of ``inp``.
+
+        ``ctx`` keeps ``fanin`` for every backward pass over this graph (``retain_graph``).
+        """
         fanin.add_consumer()
         ctx.fanin = fanin
         return inp.view_as(inp)
@@ -130,8 +140,7 @@ class GradFanInTap(torch.autograd.Function):
         Autograd owns ``grad`` and may give the same tensor to other branches, so the fan-in
         only reads it.
         """
-        fanin, ctx.fanin = ctx.fanin, None
-        return fanin.finish(grad, accumulated=False, owned=False), None
+        return ctx.fanin.finish(grad, accumulated=False, owned=False), None
 
 
 def grad_fanin_tap(inp: torch.Tensor, fanin: GradFanIn) -> torch.Tensor:

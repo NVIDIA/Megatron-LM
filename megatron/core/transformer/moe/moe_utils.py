@@ -1832,7 +1832,8 @@ class RouterGatingLinearFunction(torch.autograd.Function):
                 fan-in's sum for its last contribution and None otherwise.
         """
         inp, weight, bias = ctx.saved_tensors
-        grad_fanin, ctx.grad_fanin = ctx.grad_fanin, None
+        # Keep the reference: a backward pass over a retained graph reports to the fan-in again.
+        grad_fanin = ctx.grad_fanin
         inp_shape = inp.shape
         grad_shape = grad_output.shape
         inp = inp.view(-1, inp_shape[-1])

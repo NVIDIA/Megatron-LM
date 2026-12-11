@@ -968,13 +968,19 @@ _VIRTUAL_EXPERT_OVERRIDES = dict(
 )
 
 
+_ROUTER_JOINS_NO_EPILOGUE = "joins the MoE input gradient fan-in, but cannot add"
+_ROUTER_DOES_NOT_JOIN = "does not join the MoE input gradient fan-in"
+
+
 @pytest.mark.parametrize(
-    "overrides,reasons",
+    "overrides,reasons,router_state",
     [
-        ({"moe_router_dtype": "fp32"}, ["moe_router_dtype='fp32'"]),
-        ({"moe_router_dtype": "fp64"}, ["moe_router_dtype='fp64'"]),
-        ({"moe_input_jitter_eps": 0.01}, ["moe_input_jitter_eps"]),
-        (_VIRTUAL_EXPERT_OVERRIDES, ["moe_router_dtype='fp32'", "moe_virtual_expert_load_balance"]),
+        # The router registers, but its GEMM cannot accumulate in the epilogue.
+        ({"moe_router_dtype": "fp32"}, ["moe_router_dtype='fp32'"], _ROUTER_JOINS_NO_EPILOGUE),
+        ({"moe_router_dtype": "fp64"}, ["moe_router_dtype='fp64'"], _ROUTER_JOINS_NO_EPILOGUE),
+        # The router input is a different tensor, so the router does not register.
+        ({"moe_input_jitter_eps": 0.01}, ["moe_input_jitter_eps"], _ROUTER_DOES_NOT_JOIN),
+        (_VIRTUAL_EXPERT_OVERRIDES, ["moe_virtual_expert_load_balance"], _ROUTER_DOES_NOT_JOIN),
         (
             {
                 "moe_router_dtype": "fp32",
@@ -982,13 +988,15 @@ _VIRTUAL_EXPERT_OVERRIDES = dict(
                 "moe_shared_expert_overlap": True,
             },
             ["moe_router_dtype='fp32'"],
+            _ROUTER_JOINS_NO_EPILOGUE,
         ),
     ],
 )
-def test_moe_fuse_input_grad_warns_when_it_saves_no_work(overrides, reasons):
+def test_moe_fuse_input_grad_warns_when_it_saves_no_work(overrides, reasons, router_state):
     messages = _fuse_input_grad_warnings(**overrides)
     assert len(messages) == 1, messages
     assert "saves no work" in messages[0]
+    assert router_state in messages[0]
     for reason in reasons:
         assert reason in messages[0]
 
@@ -999,6 +1007,7 @@ def test_moe_fuse_input_grad_warns_when_only_shared_expert_joins():
     )
     assert len(messages) == 1, messages
     assert "moe_router_dtype='fp32'" in messages[0]
+    assert _ROUTER_JOINS_NO_EPILOGUE in messages[0]
     assert "Only the shared-expert fc1" in messages[0]
 
 
@@ -1015,7 +1024,7 @@ def test_moe_fuse_input_grad_warns_with_moe_router_cuda_graph():
     [
         {},
         {"moe_shared_expert_intermediate_size": 256},
-        # The router runs in the input dtype, so it still joins.
+        # The router runs in the input dtype, so it joins and accumulates in the epilogue.
         {"bf16": False, "params_dtype": torch.float32, "moe_router_dtype": "fp32"},
     ],
 )

@@ -208,7 +208,7 @@ class _AccumulatingLinear(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         (w,) = ctx.saved_tensors
-        fanin, ctx.fanin = ctx.fanin, None
+        fanin = ctx.fanin  # Kept for a backward pass over a retained graph.
         dx = grad_out @ w
         acc = fanin.accum_target()
         ctx.log.append(acc is not None)
@@ -251,6 +251,70 @@ class TestSharedGradientRegression:
         torch.testing.assert_close(x.grad, torch.full_like(x, expected_dx), rtol=0, atol=0)
         # The router output (owned) made the sum writable for the last consumer.
         assert accumulated_log == ([True] if extra_consumer else [])
+
+
+class TestRetainedGraph:
+    """``backward(retain_graph=True)`` then ``backward()`` (CPU test).
+
+    Each backward pass over the retained graph is a new round of the same fan-in, and the
+    gradients match plain autograd after each round.
+    """
+
+    @staticmethod
+    def _forward(x, z, weights, fanin, log):
+        outputs = []
+        if fanin is not None:
+            outputs.append(_AccumulatingLinear.apply(x, weights[0], fanin, log))
+        else:
+            outputs.append(x @ weights[0].t())
+        with router_input_grad_fanin(fanin):
+            outputs.append(router_gating_linear(x, weights[1], None, x.dtype))
+        branch = grad_fanin_tap(x, fanin) if fanin is not None else x
+        outputs.append(branch * 3.0 + z)
+        return outputs
+
+    def test_double_backward_matches_autograd(self):
+        torch.manual_seed(0)
+        rows, hidden, out = 8, 16, 4
+        x0 = torch.randn(rows, hidden, dtype=torch.float64)
+        z0 = torch.randn(rows, hidden, dtype=torch.float64)
+        weights = [torch.randn(out, hidden, dtype=torch.float64) for _ in range(2)]
+        grads = [
+            torch.randn(rows, out, dtype=torch.float64),
+            torch.randn(rows, out, dtype=torch.float64),
+            torch.randn(rows, hidden, dtype=torch.float64),
+        ]
+
+        def run(fused):
+            x = x0.clone().requires_grad_()
+            z = z0.clone().requires_grad_()
+            fanin = GradFanIn(x) if fused else None
+            log = []
+            with mock.patch.object(moe_utils, "te_general_gemm", None):
+                outputs = self._forward(x, z, weights, fanin, log)
+                torch.autograd.backward(outputs, grads, retain_graph=True)
+                rounds = [(x.grad.clone(), z.grad.clone())]
+                torch.autograd.backward(outputs, grads)
+                rounds.append((x.grad.clone(), z.grad.clone()))
+            return rounds, fanin, log
+
+        ref, _, _ = run(fused=False)
+        got, fanin, log = run(fused=True)
+        for (dx, dz), (ref_dx, ref_dz) in zip(got, ref):
+            torch.testing.assert_close(dx, ref_dx)
+            torch.testing.assert_close(dz, ref_dz, rtol=0, atol=0)
+        # Both rounds completed, and in each the accumulating consumer found a writable sum.
+        assert fanin.num_finished == 0 and fanin.num_consumers == 3
+        assert log == [True, True]
+
+    def test_no_consumer_joins_after_backward(self):
+        x = torch.randn(2, 4, requires_grad=True)
+        fanin = GradFanIn(x)
+        y = grad_fanin_tap(x, fanin)
+        y.sum().backward()
+        assert not fanin.matches(x)
+        with pytest.raises(AssertionError):
+            fanin.add_consumer()
 
 
 @requires_te
@@ -314,6 +378,31 @@ class TestRouterGatingFanIn:
         assert spy.calls == [(False, False), (False, False), (True, True)]
         torch.testing.assert_close(got.float(), ref.float(), rtol=1.6e-2, atol=1e-2)
         assert _rel_err(got, ref) < 4e-3
+
+    def test_retained_graph_double_backward(self):
+        """The router GEMM keeps its fan-in for a second backward pass over a retained graph."""
+        torch.manual_seed(0)
+        x = torch.randn(self.S, 2, self.H, device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn(self.E, self.H, device="cuda", dtype=torch.bfloat16)
+        dy_branch = torch.randn_like(x)
+        dy_logits = torch.randn(self.S, 2, self.E, device="cuda", dtype=torch.bfloat16)
+
+        def run(fused):
+            inp = x.detach().requires_grad_()
+            fanin = GradFanIn(inp) if fused else None
+            with router_input_grad_fanin(fanin):
+                logits = router_gating_linear(inp, weight, None, torch.bfloat16)
+            branch = grad_fanin_tap(inp, fanin) if fused else inp
+            outputs, grads = [branch * 2.0, logits], [dy_branch, dy_logits]
+            torch.autograd.backward(outputs, grads, retain_graph=True)
+            first = inp.grad.clone()
+            torch.autograd.backward(outputs, grads)
+            return first, inp.grad
+
+        ref_first, ref_second = run(fused=False)
+        got_first, got_second = run(fused=True)
+        torch.testing.assert_close(got_first, ref_first)
+        torch.testing.assert_close(got_second, ref_second)
 
     def test_other_input_does_not_join(self):
         x = torch.randn(16, self.H, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -440,6 +529,69 @@ class TestTransformerLayerFanIn:
         for name, ref_grad in ref_grads.items():
             torch.testing.assert_close(grads[name], ref_grad, rtol=0, atol=0, msg=name)
 
+    def test_grad_fanin_input_proj(self):
+        layer = self._build_layer()
+        assert layer.self_attention.grad_fanin_input_proj() is (
+            layer.self_attention.linear_qkv_down_proj
+        )
+
+    def test_moe_two_forwards_same_input_loss_on_first(self):
+        """Two MoE forwards on one input before backward do not share a fan-in."""
+        reference = self._build_layer()
+        fused = self._build_layer(moe_fuse_input_grad=True)
+        fused.load_state_dict(reference.state_dict())
+        torch.manual_seed(0)
+        x = torch.randn(64, 2, 256, device="cuda", dtype=torch.bfloat16)
+        dy = torch.randn_like(x)
+        results = []
+        for layer in (reference, fused):
+            inp = x.clone().requires_grad_()
+            out_first, _ = layer.mlp(inp)
+            out_second, _ = layer.mlp(inp)
+            out_first.backward(dy)
+            results.append((out_first.detach(), out_second.detach(), inp.grad))
+        (ref_first, ref_second, ref_dx), (out_first, out_second, dx) = results
+        torch.testing.assert_close(out_first, ref_first, rtol=0, atol=0)
+        torch.testing.assert_close(out_second, ref_second, rtol=0, atol=0)
+        assert dx is not None
+        assert _rel_err(dx, ref_dx) < 1e-2
+
+    @pytest.mark.parametrize("fake_te_support", [False, True])
+    def test_hybrid_attention_path_leaves_no_hook(self, fake_te_support):
+        """The raw attention path of hybrid stacks (no local bias-dropout-add) does not attach
+        the residual fan-in, so no pre-hook stays on the input projection, and grads are those
+        of plain autograd."""
+        if not fake_te_support and not TE_HAS_GRAD_FANIN:
+            pytest.skip("Transformer Engine without gradient fan-in support.")
+        reference = self._build_layer()
+        fused = self._build_layer(fuse_attn_residual_grad=True)
+        fused.load_state_dict(reference.state_dict())
+        down_proj = fused.self_attention.linear_qkv_down_proj
+        if fake_te_support:
+            # Without TE support the attach is a no-op; advertise support so the hook is made.
+            down_proj.supports_grad_fanin = True
+        torch.manual_seed(0)
+        x = torch.randn(64, 2, 256, device="cuda", dtype=torch.bfloat16)
+        dy = torch.randn_like(x)
+        mask = torch.ones((1, 1, 64, 64), dtype=bool, device="cuda")
+        results = []
+        for layer in (reference, fused):
+            inp = x.clone().requires_grad_()
+            (out, bias), _, residual = layer._forward_self_attention_output_with_bias(
+                inp, attention_mask=mask
+            )
+            if layer is fused:
+                assert len(down_proj._forward_pre_hooks) == 0
+                assert "_grad_fanin" not in down_proj.__dict__
+            hidden = out + residual if bias is None else out + bias + residual
+            hidden.backward(dy)
+            grads = {n: p.grad for n, p in layer.named_parameters() if p.grad is not None}
+            results.append((inp.grad, grads))
+        (ref_dx, ref_grads), (dx, grads) = results
+        torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
+        for name, ref_grad in ref_grads.items():
+            torch.testing.assert_close(grads[name], ref_grad, rtol=0, atol=0, msg=name)
+
     def test_no_dangling_hooks_or_state(self):
         layer = self._build_layer(fuse_attn_residual_grad=True, moe_fuse_input_grad=True)
         _LayerHarness.run([layer])
@@ -460,7 +612,7 @@ class TestTransformerLayerFanIn:
         layer.eval()
         layer(x.clone().requires_grad_(), attention_mask=mask)
         assert getattr(layer.mlp, "_input_grad_fanin_cur", None) is None
-        assert getattr(layer, "_attn_residual_grad_fanin", None) is None
+        assert len(layer.self_attention.linear_qkv_down_proj._forward_pre_hooks) == 0
 
 
 @requires_te
@@ -490,6 +642,10 @@ class TestDenseAttentionResidualFanIn:
             **options,
         )
         return TransformerLayer(config, get_gpt_layer_with_transformer_engine_submodules()).cuda()
+
+    def test_grad_fanin_input_proj(self):
+        layer = self._build_layer()
+        assert layer.self_attention.grad_fanin_input_proj() is layer.self_attention.linear_qkv
 
     @requires_te_fanin
     def test_matches_unfused(self):

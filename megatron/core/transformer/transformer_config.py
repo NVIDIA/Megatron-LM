@@ -950,24 +950,31 @@ class TransformerConfig(ModelParallelConfig):
     """Sum the gradients of the MoE layer input in one buffer instead of with separate adds.
 
     The MoE input feeds the token dispatch, the router gating GEMM and (without
-    moe_shared_expert_overlap) the shared-expert fc1. With this option the router gating
-    input-gradient GEMM, and the shared-expert fc1 dgrad GEMM when Transformer Engine supports
-    gradient fan-in (``supports_grad_fanin``), join one running sum. The dispatch-path
-    gradient is only read, because autograd can give it to other branches too. The router
-    GEMM adds a read-only sum into its own output; a GEMM that runs when the sum is writable
-    adds into it in the GEMM epilogue. With both GEMMs this removes one [tokens, hidden]
-    elementwise add per MoE layer in backward. The epilogue rounds the sum once instead of
-    once per add, so the input gradient is not bitwise identical to the default path.
+    moe_shared_expert_overlap) the shared-expert fc1. With this option these consumers
+    register in one gradient fan-in per forward call, and their input gradients go into one
+    running sum. The dispatch-path gradient is only read, because autograd can give it to
+    other branches too.
 
-    The router gating GEMM joins only when the router runs in the input dtype. That is,
-    moe_router_dtype is None, or moe_router_dtype is 'fp32' and params_dtype is fp32.
-    With moe_router_dtype 'fp64', or 'fp32' with bf16/fp16 parameters, it does not join.
-    It also does not join with moe_input_jitter_eps or moe_virtual_expert_load_balance,
-    because then the router input is a different tensor from the layer input.
-    The shared-expert fc1 joins only with shared experts and without
-    moe_shared_expert_overlap. A transformer_engine CUDA graph of moe_router turns the
-    option off. If neither GEMM can join, the option saves no work.
-    __post_init__ warns in these cases.
+    Registration and GEMM accumulation are different steps:
+
+    - Registration. The router gating GEMM registers whenever its input is the layer input
+      tensor itself, for all values of moe_router_dtype. It does not register with
+      moe_input_jitter_eps or moe_virtual_expert_load_balance, because then the router input
+      is a different tensor. The shared-expert fc1 registers when there are shared experts,
+      moe_shared_expert_overlap is off, and Transformer Engine supports gradient fan-in for
+      it (``supports_grad_fanin``).
+    - GEMM accumulation. A registered GEMM that runs when the sum is writable adds its dgrad
+      into the sum in the GEMM epilogue. The router gating GEMM can do this only when it runs
+      in the input dtype: moe_router_dtype is None, or 'fp32' with fp32 parameters. With
+      'fp64', or 'fp32' with bf16/fp16 parameters, the router GEMM writes its own output,
+      casts it to the input dtype, and the fan-in adds the sum into that output in place.
+      The result is the same; only the epilogue add is lost.
+
+    Each GEMM that accumulates in its epilogue removes one [tokens, hidden] elementwise add
+    per MoE layer in backward. The epilogue rounds the sum once instead of once per add, so
+    the input gradient is not bitwise identical to the default path. If no GEMM can
+    accumulate, the option saves no work. A transformer_engine CUDA graph of moe_router turns
+    the option off. __post_init__ warns in these cases.
     """
 
     use_grouped_gemm_for_shared_expert: bool = False
@@ -2055,37 +2062,49 @@ class TransformerConfig(ModelParallelConfig):
             )
             return
 
-        # The router gating GEMM can add into the sum only if the router runs in the input
-        # dtype and receives the layer input tensor itself.
-        router_reasons = []
-        if self.moe_router_dtype == "fp64" or (
-            self.moe_router_dtype == "fp32" and self.params_dtype != torch.float32
-        ):
-            router_reasons.append(
-                f"moe_router_dtype='{self.moe_router_dtype}' differs from the input dtype"
-            )
+        # Registration: the router gating GEMM joins the fan-in only if it receives the layer
+        # input tensor itself.
+        not_registered = []
         if self.moe_input_jitter_eps is not None:
-            router_reasons.append("moe_input_jitter_eps is set")
+            not_registered.append("moe_input_jitter_eps is set")
         if self.moe_virtual_expert_load_balance:
-            router_reasons.append("moe_virtual_expert_load_balance is set")
-        if not router_reasons:
+            not_registered.append("moe_virtual_expert_load_balance is set")
+        # GEMM accumulation: a registered router GEMM adds into the sum in its epilogue only
+        # if it runs in the input dtype. Otherwise the fan-in adds into its output in place.
+        no_epilogue = None
+        if not not_registered and (
+            self.moe_router_dtype == "fp64"
+            or (self.moe_router_dtype == "fp32" and self.params_dtype != torch.float32)
+        ):
+            no_epilogue = f"moe_router_dtype='{self.moe_router_dtype}' differs from the input dtype"
+        if not not_registered and no_epilogue is None:
             return
 
-        reasons = "; ".join(router_reasons)
+        if not_registered:
+            router_state = (
+                "the router gating GEMM does not join the MoE input gradient fan-in ("
+                + "; ".join(not_registered)
+                + ")"
+            )
+        else:
+            router_state = (
+                "the router gating GEMM joins the MoE input gradient fan-in, but cannot add "
+                f"into the sum in its GEMM epilogue ({no_epilogue}); the fan-in adds into its "
+                "output in place instead"
+            )
         if (
             self.moe_shared_expert_intermediate_size is not None
             and not self.moe_shared_expert_overlap
         ):
             warnings.warn(
-                "moe_fuse_input_grad: the router gating GEMM does not add into the MoE input "
-                f"gradient sum ({reasons}). Only the shared-expert fc1 can add into it."
+                f"moe_fuse_input_grad: {router_state}. Only the shared-expert fc1 can add "
+                "into the sum in its GEMM epilogue."
             )
         else:
             warnings.warn(
-                "moe_fuse_input_grad saves no work: the router gating GEMM does not add into "
-                f"the MoE input gradient sum ({reasons}), and no shared-expert fc1 adds into "
-                "it (no shared experts, or moe_shared_expert_overlap is set). Change these "
-                "settings, or disable moe_fuse_input_grad."
+                f"moe_fuse_input_grad saves no work: {router_state}, and no shared-expert fc1 "
+                "adds into the sum (no shared experts, or moe_shared_expert_overlap is set). "
+                "Change these settings, or disable moe_fuse_input_grad."
             )
 
     def _validate_te_fused_moe_op(self) -> None:

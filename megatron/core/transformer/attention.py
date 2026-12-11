@@ -1950,6 +1950,15 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         """Set the attention layer for recompute input_layernorm. Only needed for fp8."""
         raise NotImplementedError("set_for_recompute_input_layernorm is not implemented.")
 
+    def grad_fanin_input_proj(self) -> Optional[torch.nn.Module]:
+        """Return the linear layer that can join the gradient fan-in of the attention input.
+
+        ``TransformerLayer`` uses it for ``config.fuse_attn_residual_grad``: the returned layer
+        must receive the attention input itself (the input norm fused into it) and be the only
+        layer of this attention that does. ``None`` (the default) turns the fan-in off.
+        """
+        return None
+
     def clip_qk(self):
         """
         QK Clipping is a technique to clip the query and key attention logits to prevent the
@@ -2365,6 +2374,10 @@ class SelfAttention(Attention):
         from megatron.core.extensions.transformer_engine import set_save_original_input
 
         set_save_original_input(self.linear_qkv)
+
+    def grad_fanin_input_proj(self) -> Optional[torch.nn.Module]:
+        """The fused QKV projection receives the attention input."""
+        return self.linear_qkv
 
     def clip_qk(self):
         """
