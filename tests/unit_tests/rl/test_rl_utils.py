@@ -1556,7 +1556,7 @@ class TestRLUtils:
                 0.1,
                 0.1,
                 0.0,
-                dict(loss=0.0, kl_term=0.0, ratios=1.0, entropy_term=-torch.e),
+                dict(loss=0.0, kl_term=0.0, ratios=1.0, entropy_term=-1.0),
                 id="all_pi_eq",
             ),
             # Current probs 2x old; eps 2.1 > ratio keeps clamping inactive; kl_beta 0 leaves
@@ -1565,9 +1565,7 @@ class TestRLUtils:
                 2.0, 1.0, 2.1, 0.0, 0.0, dict(loss=-2.0, kl_term=0.0, ratios=2.0), id="2x_ratios"
             ),
             # kl_beta 0, entropy_weight 1: the loss is exactly the negated entropy term.
-            pytest.param(
-                1.0, 0.0, 0.1, 0.0, 1.0, dict(loss=torch.e, entropy_term=-torch.e), id="entropy"
-            ),
+            pytest.param(1.0, 0.0, 0.1, 0.0, 1.0, dict(loss=1.0, entropy_term=-1.0), id="entropy"),
         ],
     )
     def test_grpo_loss_calculation(
