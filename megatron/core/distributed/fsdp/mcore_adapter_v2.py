@@ -64,8 +64,8 @@ try:
         sync_model_weights_from_main_weights,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
-        checkpointable_tensor,
-        chunk_metadata_by_parameter,
+        checkpointable_like,
+        checkpointable_tensors_by_parameter,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
     from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import register_fsdp_module_hooks
@@ -148,21 +148,23 @@ def checkpointable_state_dict(
     if find_spec("torch.distributed.checkpoint.protocol") is None:
         raise RuntimeError("MFSDP v2 checkpoint I/O requires PyTorch CheckpointableTensor.")
 
-    metadata = {
-        param: chunk
+    shards = {
+        param: shard
         for model in model_chunks
-        for param, chunk in chunk_metadata_by_parameter(model).items()
+        for param, shard in checkpointable_tensors_by_parameter(model).items()
     }
     leaves = []
 
-    def add_view(entries: dict, key: str, parameter: nn.Parameter | None) -> None:
+    def add_view(
+        entries: dict, key: str, parameter: nn.Parameter | None, is_model: bool = False
+    ) -> None:
         tensor = entries[key]
         if isinstance(tensor, DTensor):
-            if parameter not in metadata:
+            if parameter not in shards:
                 raise ValueError(f"Missing MFSDP v2 buffer layout for checkpoint entry {key!r}.")
-            leaves.append(
-                (entries, key, tensor, checkpointable_tensor(tensor, metadata[parameter]))
-            )
+            shard = shards[parameter]
+            view = shard if is_model else checkpointable_like(tensor, shard)
+            leaves.append((entries, key, tensor, view))
 
     for index, model in enumerate(model_chunks):
         section = "model" if len(model_chunks) == 1 else f"model{index}"
@@ -172,8 +174,8 @@ def checkpointable_state_dict(
         entries = state_dict[section]
         for key in entries:
             parameter = parameters.get(key)
-            if isinstance(parameter, nn.Parameter) and parameter in metadata:
-                add_view(entries, key, parameter)
+            if isinstance(parameter, nn.Parameter) and parameter in shards:
+                add_view(entries, key, parameter, is_model=True)
 
     if "optimizer" in state_dict:
         for fqn, state in state_dict["optimizer"]["state"].items():

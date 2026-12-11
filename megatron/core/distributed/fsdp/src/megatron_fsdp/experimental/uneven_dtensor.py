@@ -59,19 +59,18 @@ __all__ = [
 _OPTIMIZER_STATE_KEY = "state"
 
 
-def _dbuffer_chunk_metadata(buffer: DBuffer, index: int) -> ChunkStorageMetadata:
-    """Return the chunk of logical tensor ``index`` this rank holds in ``buffer``.
+def _dbuffer_row_range(buffer: DBuffer, index: int) -> tuple[int, int]:
+    """Return the dim-0 row offset and row count of logical tensor ``index`` this rank holds.
 
     RowAtomic placements shard the flat buffer, and every logical tensor is row-aligned
-    within it, so a rank always owns whole dim-0 rows and the chunk is a dim-0 range of the
-    global tensor.
+    within it, so a rank always owns whole dim-0 rows.
 
     Args:
         buffer: Buffer holding the logical tensor.
         index: Index of the logical tensor within ``buffer``.
 
     Returns:
-        This rank's chunk offset and size, in global tensor coordinates.
+        ``(row_offset, rows)`` in global tensor coordinates.
     """
     shape = buffer.layout.tensor_shapes[index]
     row_size = non_leading_numel(shape)
@@ -82,13 +81,18 @@ def _dbuffer_chunk_metadata(buffer: DBuffer, index: int) -> ChunkStorageMetadata
         # chunk neither writes nor reads anything -- but reporting the end it fell off keeps it
         # equal to what a gather of all shard sizes would produce.
         rows = shape.numel() // row_size
-        row_offset = 0 if buffer.offset < buffer.layout.tensor_to_offset[index] else rows
-        return _build_chunk_metadata(row_offset=row_offset, rows=0, shape=shape)
+        return (0 if buffer.offset < buffer.layout.tensor_to_offset[index] else rows), 0
+    return (
+        owned_range.tensor_relative_offset // row_size,
+        owned_range.numel // row_size,
+    )
 
+
+def _dbuffer_chunk_metadata(buffer: DBuffer, index: int) -> ChunkStorageMetadata:
+    """Return the chunk of logical tensor ``index`` this rank holds in ``buffer``."""
+    row_offset, rows = _dbuffer_row_range(buffer, index)
     return _build_chunk_metadata(
-        row_offset=owned_range.tensor_relative_offset // row_size,
-        rows=owned_range.numel // row_size,
-        shape=shape,
+        row_offset=row_offset, rows=rows, shape=buffer.layout.tensor_shapes[index]
     )
 
 
@@ -106,24 +110,22 @@ def chunk_metadata_by_fqn(model: nn.Module) -> dict[str, ChunkStorageMetadata]:
         Tied parameters appear once per FQN, all sharing the one chunk of the buffer entry that
         backs them.
     """
-    metadata_by_parameter = chunk_metadata_by_parameter(model)
+    # Keyed by tensor, which hashes and compares by identity, as torch.optim keys its state.
+    metadata_by_parameter: dict[torch.Tensor, ChunkStorageMetadata] = {}
+    for module in model.modules():
+        if not isinstance(module, FsdpModule):
+            continue
+        for parameter_group in module.parameter_groups:
+            for index, fsdp_parameter in enumerate(parameter_group.fsdp_parameters):
+                metadata_by_parameter[fsdp_parameter.sharded] = _dbuffer_chunk_metadata(
+                    parameter_group.main_weight, index
+                )
     # Tied parameters share one nn.Parameter under several FQNs, and the state dict carries an
     # entry for each of them, so iterate without deduplicating.
     return {
         fqn: metadata_by_parameter[parameter]
         for fqn, parameter in model.named_parameters(remove_duplicate=False)
         if parameter in metadata_by_parameter
-    }
-
-
-def chunk_metadata_by_parameter(model: nn.Module) -> dict[nn.Parameter, ChunkStorageMetadata]:
-    """Return each resting parameter's owned chunk directly from its main-weight buffer."""
-    return {
-        parameter.sharded: _dbuffer_chunk_metadata(group.main_weight, index)
-        for module in model.modules()
-        if isinstance(module, FsdpModule)
-        for group in module.parameter_groups
-        for index, parameter in enumerate(group.fsdp_parameters)
     }
 
 
@@ -137,14 +139,45 @@ def _annotate_checkpointable_tensor(
     return local
 
 
-def checkpointable_tensor(tensor: DTensor, chunk: ChunkStorageMetadata) -> torch.Tensor:
-    """Expose a DTensor's local storage with the shard coordinates from its owning buffer."""
-    local = tensor.to_local().detach()
-    if tuple(local.shape) != tuple(chunk.sizes):
-        raise ValueError(
-            f"Local shard shape {tuple(local.shape)} does not match buffer chunk {chunk.sizes}."
+def get_checkpointable_tensors(buffer: DBuffer) -> list[torch.Tensor]:
+    """Return this rank's shard of every logical tensor in ``buffer`` as a CheckpointableTensor.
+
+    Each element is a storage-sharing view of ``buffer`` that carries its global shape and
+    offset, derived from the buffer's layout and owned range. The list is indexed like
+    ``buffer.layout``.
+    """
+    tensors = []
+    for index, shape in enumerate(buffer.layout.tensor_shapes):
+        row_offset, _ = _dbuffer_row_range(buffer, index)
+        offset = (row_offset, *(0,) * (len(shape) - 1))
+        tensors.append(
+            _annotate_checkpointable_tensor(buffer.get_tensor_view(index), shape, offset)
         )
-    return _annotate_checkpointable_tensor(local, tensor.shape, chunk.offsets)
+    return tensors
+
+
+def checkpointable_tensors_by_parameter(model: nn.Module) -> dict[nn.Parameter, torch.Tensor]:
+    """Return each resting parameter's CheckpointableTensor from its main-weight buffer."""
+    return {
+        parameter.sharded: shard
+        for module in model.modules()
+        if isinstance(module, FsdpModule)
+        for group in module.parameter_groups
+        for parameter, shard in zip(
+            group.fsdp_parameters, get_checkpointable_tensors(group.main_weight), strict=True
+        )
+    }
+
+
+def checkpointable_like(tensor: DTensor, reference: torch.Tensor) -> torch.Tensor:
+    """Expose ``tensor``'s local storage at ``reference``'s coordinates (e.g. optimizer state)."""
+    local = tensor.to_local().detach()
+    if local.shape != reference.shape:
+        raise ValueError(
+            f"Local shard shape {tuple(local.shape)} does not match {tuple(reference.shape)}."
+        )
+    offset = reference.global_offsets[0] if reference.global_offsets else (0,) * local.ndim
+    return _annotate_checkpointable_tensor(local, reference.global_shape, offset)
 
 
 def split_checkpointable_tensor(
