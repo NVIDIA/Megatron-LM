@@ -155,6 +155,10 @@ The default training token dispatcher is `flex` with the NCCL-EP backend (`nccle
 pass `--moe-token-dispatcher-type alltoall` (or `allgather`) and `--no-moe-grouped-gemm`
 (also spelled `--disable-moe-grouped-gemm`). Python callers can set `moe_grouped_gemm=False`.
 
+For non-packed inputs, NCCL-EP sizes its buffers from the first microbatch's tokens per rank,
+so a later, larger microbatch (for example a larger `--eval-micro-batch-size`) raises an error;
+use `--moe-token-dispatcher-type alltoall` for such jobs.
+
 `SequentialMLP` is deprecated. Constructing it emits a `FutureWarning` once on the primary rank.
 It remains available for local-backend, checkpoint, and per-expert post-training workflows.
 The local backend still selects `SequentialMLP` even with `moe_grouped_gemm=True`; migrate to

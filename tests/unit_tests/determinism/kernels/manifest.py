@@ -583,7 +583,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_moe_kernels.py",
         ),
         kind="torch-op",
-        notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP v2 when available; "
+        notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
         "virtual-expert routing metadata and probability gradients replay under stream contention; "
         "the FlashInfer per-token NVFP4 value pass (moe_training_matches_inference) with recompute "
         "backward, and its MXFP8 training-stack quantization. The megakernel branch passes the "

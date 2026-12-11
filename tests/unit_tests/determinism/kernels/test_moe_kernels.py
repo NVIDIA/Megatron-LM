@@ -78,7 +78,7 @@ HAVE_TE = moe_utils.HAVE_TE
 HAVE_TE_PERMUTE = HAVE_TE and moe_utils.fused_permute is not None
 HAVE_TE_ROUTER = HAVE_TE and is_te_min_version("2.7.0")
 HAVE_TE_DETERMINISTIC_AUX_LOSS = moe_utils.te_supports_deterministic_moe_aux_loss()
-from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP_V2
+from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_DEEP_EP_V2
 
 NUM_TOKENS, HIDDEN, NUM_EXPERTS, TOPK = 16384, 2048, 64, 8
 
@@ -2286,6 +2286,14 @@ class TestMoEModules:
                 marks=pytest.mark.single_rank,
             ),
             pytest.param("alltoall", 2, {"moe_permute_fusion": HAVE_TE_PERMUTE}, id="alltoall-ep2"),
+            # DeepEP v1 is deprecated but still runs; keep this replay until its code is removed.
+            pytest.param(
+                "flex",
+                2,
+                {"moe_flex_dispatcher_backend": "deepep"},
+                id="flex-deepep-ep2",
+                marks=pytest.mark.skipif(not HAVE_DEEP_EP, reason="DeepEP not installed"),
+            ),
             pytest.param(
                 "flex",
                 2,
@@ -2325,7 +2333,7 @@ class TestMoEModules:
         with deterministic_algorithms(True):
             prev_fill = torch.utils.deterministic.fill_uninitialized_memory
             try:
-                if extra.get("moe_flex_dispatcher_backend") == "deepepv2":
+                if extra.get("moe_flex_dispatcher_backend") in ("deepep", "deepepv2"):
                     # PyTorch memory-fill kernels can race with DeepEP communication.
                     torch.utils.deterministic.fill_uninitialized_memory = False
                 assert_module_replays_bit_exact(

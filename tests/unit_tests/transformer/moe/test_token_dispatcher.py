@@ -951,6 +951,25 @@ def test_ncclep_dispatch_guard_names_the_right_remedy(monkeypatch, is_thd):
     assert ("first microbatch" in message) is not is_thd
 
 
+def test_ncclep_rejects_a_larger_later_microbatch(monkeypatch):
+    """Non-packed buffers keep the first microbatch's per-rank token bound. A later, larger
+    microbatch, such as a larger evaluation microbatch, is rejected, and the error names the
+    alltoall opt-out of the flex/ncclep default."""
+    bootstrapped = []
+    monkeypatch.setattr(token_dispatcher, "is_nccl_ep_bootstrapped", lambda: bool(bootstrapped))
+    monkeypatch.setattr(
+        token_dispatcher, "ensure_nccl_ep_bootstrapped", lambda *a, **kw: bootstrapped.append(kw)
+    )
+    manager = _ncclep_manager_stub()
+    manager.num_local_tokens = 100  # the first (training) microbatch
+    manager._ensure_bootstrap()
+    assert manager._max_tokens_per_rank == 128
+
+    with pytest.raises(RuntimeError, match="moe_token_dispatcher_type='alltoall'"):
+        manager.dispatch(torch.zeros(192, manager.hidden_dim))
+    assert len(bootstrapped) == 1
+
+
 def test_hybridep_sparse_fallback_marks_empty_routes_invalid(monkeypatch):
     monkeypatch.setattr(token_dispatcher, "HAVE_HYBRIDEP_DENSE_ROUTING", True)
     manager = object.__new__(_HybridEPManager)
