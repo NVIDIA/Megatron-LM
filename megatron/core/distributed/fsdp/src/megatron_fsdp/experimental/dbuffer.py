@@ -31,6 +31,7 @@ from .mesh_utils import barrier_channel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
 from .uneven_all_gather import symmetric_all_gather
+from .uneven_reduce_scatter import symmetric_reduce_scatter
 
 if TYPE_CHECKING:
     from .quantized_dbuffer import QuantizedDBuffer
@@ -613,31 +614,35 @@ class DBuffer:
         placements[axis] = new_placement
         _validate_placements(placements)
         out = self._create_or_validate_out(out, placements=placements)
-        reduce_op = _get_reduce_op(partial_placement)
         group = self.mesh.get_group(axis)
-        if self.is_symmetric_memory:
-            # Uneven reduce_scatter uses grouped NCCL reduces, which cannot use
-            # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-            if not self.layout.has_equal_shard_sizes:
-                raise NotImplementedError(
-                    "Symmetric-memory reduce_scatter() requires equal shard sizes."
-                )
-            self.rendezvous(axis)
-            # NCCL symmetric-memory reduce-scatter selects its symmetric kernel
-            # for SUM. Preserve the placement's AVG semantics by scaling the
-            # SUM result after the collective.
-            if reduce_op == dist.ReduceOp.AVG:
-                reduce_op = dist.ReduceOp.SUM
+        symmetric = self.is_symmetric_memory
+        reduce_op = _get_reduce_op(partial_placement)
+        # Symmetric-memory reduce-scatters sum: NCCL selects its symmetric kernel
+        # for SUM, and the uneven transport only sums. Run AVG as SUM and scale
+        # the result afterwards.
+        scale_after = symmetric and reduce_op == dist.ReduceOp.AVG
+        if scale_after:
+            reduce_op = dist.ReduceOp.SUM
 
         if self.layout.has_equal_shard_sizes:
+            if symmetric:
+                self.rendezvous(axis)
             dist.reduce_scatter_tensor(
                 output=out.local_buffer, input=self.local_buffer, op=reduce_op, group=group
+            )
+        elif symmetric:
+            symmetric_reduce_scatter(
+                self.local_buffer,
+                out.local_buffer,
+                out.offset - self.offset,
+                group,
+                barrier_channel(self.mesh, axis),
             )
         else:
             chunks = self._peer_chunks(self, placements, axis)
             dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
 
-        if self.is_symmetric_memory and partial_placement.reduce_op == "avg":
+        if scale_after:
             out.local_buffer.div_(self.mesh.size(axis))
         return out
 
