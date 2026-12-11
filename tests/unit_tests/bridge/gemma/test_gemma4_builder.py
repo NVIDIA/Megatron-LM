@@ -414,6 +414,60 @@ class TestGemma4MoELayerSpec:
 
         assert block_spec.call_args.args == (transformer,)
 
+    def test_forwards_vp_stage_from_gpt_model_builder(self):
+        model_config = Gemma4Bridge().hf_config_to_model_config(_moe_hf_config())
+        pg_collection = SimpleNamespace(pp=SimpleNamespace(rank=lambda: 0, size=lambda: 1))
+
+        with (
+            patch(f"{_BUILDER}.gemma4_block_spec", return_value=SimpleNamespace()) as block_spec,
+            patch("megatron.training.models.gpt.mtp_block_spec", return_value=None),
+            patch(
+                "megatron.training.models.gpt.GPTModel",
+                side_effect=lambda **kw: _FakeGPTModel(kw["config"]),
+            ),
+            patch(f"{_BUILDER}.Gemma3LanguageModelEmbedding", return_value=nn.Identity()),
+            patch(f"{_BUILDER}.Gemma4RotaryEmbedding", return_value="dual-rope"),
+            patch(f"{_BUILDER}._install_tied_kv"),
+        ):
+            Gemma4ModelBuilder(model_config).build_model(
+                pg_collection, pre_process=False, post_process=False, vp_stage=1
+            )
+
+        assert block_spec.call_args.args == (model_config.transformer,)
+        assert block_spec.call_args.kwargs["vp_stage"] == 1
+
+    @pytest.mark.parametrize(
+        "layout", [None, "Et*5|t*5|t*5|t*5|t*5|t*5L"], ids=["uniform", "custom-layout"]
+    )
+    def test_builds_virtual_pipeline_stage_slice(self, layout):
+        hf_cfg = _moe_hf_config()
+        hf_cfg.num_hidden_layers = 30
+        hf_cfg.layer_types = (["sliding_attention"] * 5 + ["full_attention"]) * 5
+        model_config = Gemma4Bridge().hf_config_to_model_config(hf_cfg)
+        transformer = model_config.transformer
+        transformer.pipeline_model_parallel_size = 3
+        transformer.virtual_pipeline_model_parallel_size = 2
+        if layout is not None:
+            from megatron.core.transformer.pipeline_parallel_layer_layout import (
+                PipelineParallelLayerLayout,
+            )
+
+            transformer.pipeline_model_parallel_layout = PipelineParallelLayerLayout.from_str(
+                layout, pipeline_model_parallel_size=3
+            )
+
+        with (
+            patch(f"{_BUILDER}.HAVE_TE", False),
+            patch("megatron.core.parallel_state.get_pipeline_model_parallel_rank", return_value=0),
+            patch(
+                "megatron.core.parallel_state.get_pipeline_model_parallel_world_size",
+                return_value=3,
+            ),
+        ):
+            block_spec = gemma4_moe_layer_spec(model_config, vp_stage=1)
+
+        assert len(block_spec.layer_specs) == 5
+
 
 @pytest.mark.parametrize("config_class", [Gemma4DenseTransformerConfig, Gemma4TransformerConfig])
 def test_transformer_configs_declare_the_final_logit_softcapping(config_class):
