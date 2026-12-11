@@ -15,16 +15,16 @@ import torch
 
 from megatron.core.inference.batch_dimensions_utils import InferenceBatchDimensions
 from megatron.core.inference.engines import DynamicInferenceEngine
-from megatron.core.inference.utils import InferenceMode
+from megatron.core.inference.utils import InferenceMode, mtp_cuda_graph_key
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 
 DECODE = InferenceBatchDimensions(token_count=8, prefill_req_count=0, decode_req_count=8)
 MIXED = InferenceBatchDimensions(token_count=64, prefill_req_count=1, decode_req_count=7)
 
 
-def _engine(variants, draft_bounded=False):
+def _engine(variants, draft_bounded=False, mtp_kv_cache=False):
     """An engine whose context reports `variants` per CUDA graph and one MTP depth, recording
-    each base capture and each MTP graph key."""
+    each base capture and each MTP graph key, the commit pass's included with the MTP KV cache."""
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.inference_cuda_graph_scope = InferenceCudaGraphScope.block
     engine.cuda_graph_impl = "local"
@@ -33,8 +33,10 @@ def _engine(variants, draft_bounded=False):
         cuda_graph_batch_dimensions_list=list(variants),
         bounded_moe_row_graph_variants=variants.__getitem__,
         mtp_draft_moe_rows_bounded=draft_bounded,
-        enable_mtp_kv_cache=False,
+        enable_mtp_kv_cache=mtp_kv_cache,
         reset=mock.Mock(),
+        mtp_metadata=mock.Mock(),
+        _mtp_setup_decode_step=mock.Mock(),
     )
     engine.captured = []
     engine.mtp_keys = []
@@ -71,6 +73,12 @@ def _engine(variants, draft_bounded=False):
         _sampling_backend="torch",
         _dynamic_step_context_init=context_init,
         _dynamic_step_forward_logits=mock.Mock(),
+        _reset_mtp_step_state=mock.Mock(),
+        _mtp_commit_graph_supported=lambda: True,
+        # Keys its graph as the real one does, from the bound in effect.
+        _mtp_dummy_commit_graphed_forward=lambda context, model, n: engine.mtp_keys.append(
+            mtp_cuda_graph_key("mtp_commit", n)
+        ),
     )
     return engine
 
@@ -101,6 +109,29 @@ def test_create_cuda_graphs_captures_each_bounded_moe_row_variant(draft_bounded)
     assert engine.captured == [(DECODE, True)]
     assert engine.mtp_keys == []
     assert engine.capture_stats["time"] >= first_pass["time"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="graph capture reads CUDA memory stats")
+def test_create_cuda_graphs_captures_a_commit_graph_per_bounded_moe_row_variant():
+    """A commit pass keeps its base forward's MoE row bound, so each decode-only graph's commit
+    graph is captured once per bound, in the pass that captures that base variant and under a key
+    that carries it. Mixed graphs replay no commit graph, and drafts are captured only once."""
+    variants = {MIXED: (False,), DECODE: (False,)}
+    engine = _engine(variants, mtp_kv_cache=True)
+
+    with InferenceMode.active():
+        engine.create_cuda_graphs()
+        # MIXED and DECODE share a request count, so one draft graph serves both.
+        assert engine.mtp_keys == [("mtp_kv", 8, None, False), ("mtp_commit", 8, False)]
+
+        # The tp_ep communicator is attached.
+        variants[DECODE] = (False, True)
+        engine.captured.clear()
+        engine.mtp_keys.clear()
+        engine.create_cuda_graphs(bounded_moe_rows_only=True)
+
+    assert engine.captured == [(DECODE, True)]
+    assert engine.mtp_keys == [("mtp_commit", 8, True)]
 
 
 @pytest.mark.parametrize("agreed", [False, True])

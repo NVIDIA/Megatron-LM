@@ -215,9 +215,10 @@ class MTPControllerMixin:
     def _max_mtp_commit_graph_request_count(self, context) -> int:
         """Largest request count a commit-pass CUDA graph is captured for, or 0 if none is.
 
-        The engine captures one ("mtp_commit", n) graph per decode-only CUDA-graph batch
-        dimension, with n its request count rounded up to a multiple of the TP size under
-        sequence parallelism (`DynamicInferenceEngine.create_cuda_graphs`).
+        The engine captures one ("mtp_commit", n, bounded) graph per decode-only CUDA-graph
+        batch dimension and bounded-MoE-row setting, with n its request count rounded up to a
+        multiple of the TP size under sequence parallelism
+        (`DynamicInferenceEngine.create_cuda_graphs`).
         """
         if not (
             getattr(context, "enable_mtp_kv_cache", False) and self._mtp_commit_graph_supported()
@@ -428,7 +429,7 @@ class MTPControllerMixin:
         positions `base_r - 1 - a_r ..`. Instead of packing the variable number of refreshed rows,
         every request gets `num_speculative_tokens` rows whose unused tail writes the dummy block,
         so the forward's shape depends only on `padded_count`, needs no host sync, and replays the
-        ("mtp_commit", padded_count) graph.
+        ("mtp_commit", padded_count, bounded) graph of the MoE row bound the caller sets.
 
         `token_row_indices` is async scheduling's map from each token row of the survivor-ordered
         batch to its row in the forward that produced `gathered_hidden` (see `_mtp_commit_pass`);
@@ -490,7 +491,7 @@ class MTPControllerMixin:
             # metadata.
             position_ids=position_ids,
             eager=False,
-            cache_key=("mtp_commit", padded_count),
+            cache_key=mtp_cuda_graph_key("mtp_commit", padded_count),
             mtp_inference_context=context,
             compute_logits=False,
         )
@@ -829,11 +830,12 @@ class MTPControllerMixin:
     def _mtp_dummy_commit_graphed_forward(
         self, context, unwrapped_model, padded_count: int
     ) -> None:
-        """Replay the ("mtp_commit", padded_count) graph with every row on the dummy block.
+        """Replay the ("mtp_commit", padded_count, bounded) graph with rows on the dummy block.
 
         The EP-dummy counterpart of `_mtp_commit_pass_graphed`, issuing the same MoE collectives
         with the same token count. Its KV writes and reads touch only the dummy block. CUDA-graph
-        warmup captures the commit graphs through this method, on the same shared static inputs.
+        warmup captures the commit graphs through this method, on the same shared static inputs,
+        once per MoE row bound (InferenceMode), which the graph key carries.
         """
         hidden, token_ids, position_ids = self._mtp_commit_graph_inputs(padded_count)
         # A real commit pass may have left its rows in the shared inputs.
@@ -845,7 +847,7 @@ class MTPControllerMixin:
             next_token_ids=token_ids,
             position_ids=position_ids,
             eager=False,
-            cache_key=("mtp_commit", padded_count),
+            cache_key=mtp_cuda_graph_key("mtp_commit", padded_count),
             mtp_inference_context=context,
             compute_logits=False,
         )
@@ -961,26 +963,29 @@ class MTPControllerMixin:
                 unwrapped_model,
                 max(padded_count * self.num_speculative_tokens, context.padded_active_token_count),
             )
-            if self._mtp_commit_graphed_this_step(context):
-                self._mtp_commit_pass_graphed(
+            # The commit pass's rows can be a prompt's, so it keeps the MoE row bound of the base
+            # forward it commits, whatever the flag holds now.
+            with InferenceMode.bounded_mxfp8_rows(self._base_forward_bounded_moe_rows):
+                if self._mtp_commit_graphed_this_step(context):
+                    self._mtp_commit_pass_graphed(
+                        context,
+                        unwrapped_model,
+                        hidden_states,
+                        active_request_count=active_request_count,
+                        padded_count=padded_count,
+                        base_position=base_position,
+                        token_row_indices=token_row_indices,
+                    )
+                elif not self._mtp_commit_pass(
                     context,
                     unwrapped_model,
                     hidden_states,
+                    num_decode_requests=active_request_count - context.num_prefill_requests,
                     active_request_count=active_request_count,
-                    padded_count=padded_count,
                     base_position=base_position,
                     token_row_indices=token_row_indices,
-                )
-            elif not self._mtp_commit_pass(
-                context,
-                unwrapped_model,
-                hidden_states,
-                num_decode_requests=active_request_count - context.num_prefill_requests,
-                active_request_count=active_request_count,
-                base_position=base_position,
-                token_row_indices=token_row_indices,
-            ):
-                self._mtp_dummy_prefill_forward(context, unwrapped_model)
+                ):
+                    self._mtp_dummy_prefill_forward(context, unwrapped_model)
 
         # Start with the freshly sampled base token.
         next_token_ids = self._sampled_tokens_cuda[:active_request_count].clone()
@@ -1202,10 +1207,15 @@ class MTPControllerMixin:
                 self._mtp_refresh_nvls_metadata(
                     context, unwrapped_model, padded_count * self.num_speculative_tokens
                 )
-                if self._mtp_commit_graphed_this_step(context):
-                    self._mtp_dummy_commit_graphed_forward(context, unwrapped_model, padded_count)
-                else:
-                    self._mtp_dummy_prefill_forward(context, unwrapped_model)
+                # Mirrors the peers' commit pass, which keeps the MoE row bound of their base
+                # forward; this rank's last base forward ran in the same step and agreed on it.
+                with InferenceMode.bounded_mxfp8_rows(self._base_forward_bounded_moe_rows):
+                    if self._mtp_commit_graphed_this_step(context):
+                        self._mtp_dummy_commit_graphed_forward(
+                            context, unwrapped_model, padded_count
+                        )
+                    else:
+                        self._mtp_dummy_prefill_forward(context, unwrapped_model)
                 context.mtp_metadata.begin_decode_for_capture(padded_count, graphed=main_graphed)
             for depth in range(self.num_mtp_depths):
                 nvtx_range_push(f"mtp-spec-decoding/dummy-depth-{depth}")

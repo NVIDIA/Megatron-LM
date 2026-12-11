@@ -215,19 +215,21 @@ class DeferredFullGC:
         return gc.collect()
 
 
-def mtp_cuda_graph_key(prefix: str, padded_count: int, depth: int | None) -> tuple:
-    """Return the CUDA graph key of an MTP draft forward.
+def mtp_cuda_graph_key(prefix: str, *dims) -> tuple:
+    """Return the CUDA graph key of an MTP forward.
 
     A captured graph fixes whether its FlashInfer MoE kernels process only the bounded rows, so
-    the key includes the setting in effect (InferenceMode); draft forwards always run with
-    DynamicInferenceContext.mtp_draft_moe_rows_bounded.
+    the key ends with the setting in effect (InferenceMode). Draft forwards always run with
+    DynamicInferenceContext.mtp_draft_moe_rows_bounded; the commit pass keeps the bound of the
+    base forward it commits.
 
     Args:
-        prefix (str): "mtp" for the cache-free graphs, "mtp_kv" for the KV-aware ones.
-        padded_count (int): Requests the forward is padded to.
-        depth (int | None): MTP depth, or None for a repeated MTP layer.
+        prefix (str): "mtp" for the cache-free draft graphs, "mtp_kv" for the KV-aware ones,
+            "mtp_commit" for the commit pass.
+        *dims: The padded request count, then, for a draft, the MTP depth (None for a repeated
+            MTP layer).
     """
-    return (prefix, padded_count, depth, InferenceMode.use_bounded_mxfp8_rows())
+    return (prefix, *dims, InferenceMode.use_bounded_mxfp8_rows())
 
 
 def get_moe_dp_replica_count(tp_size: int, tp_ep_size: int) -> int:

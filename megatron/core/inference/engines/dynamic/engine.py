@@ -28,12 +28,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     DecodeOnly,
     TextGenerationController,
 )
-from megatron.core.inference.utils import (
-    Counter,
-    DeferredFullGC,
-    InferenceMode,
-    mtp_cuda_graph_key,
-)
+from megatron.core.inference.utils import Counter, DeferredFullGC, InferenceMode, mtp_cuda_graph_key
 from megatron.core.transformer.cuda_graphs import CudaGraphManager, delete_cuda_graphs
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
@@ -640,7 +635,7 @@ class DynamicInferenceEngine(
             mtp_pass_depth = not unwrapped.mtp.mtp_use_repeated_layer
             mtp_warmup_depths = range(controller.num_mtp_depths) if mtp_pass_depth else [None]
             mtp_seen_batch_sizes = set()
-            mtp_commit_seen_batch_sizes = set()
+            mtp_commit_seen_keys = set()
 
         tbar = enumerate(cuda_graphs)
         if HAVE_TQDM:
@@ -674,15 +669,16 @@ class DynamicInferenceEngine(
                     else:
                         controller._dynamic_step_sample_logits()
 
-                # MTP CUDA graph warmup for this batch dimension. Drafts use one bound in every
-                # step, so the pass that adds bounded base graphs adds no MTP graphs.
-                if mtp_warmup_enabled and not bounded_moe_rows_only:
+                # MTP CUDA graph warmup for this batch dimension.
+                if mtp_warmup_enabled:
                     n = cuda_graph_batch_dimension.req_count
                     # pylint: disable-next=possibly-used-before-assignment
                     if sp_enabled:
                         n = round_up_to_nearest_multiple(n, tp_size)
+                    # Drafts use one bound in every step, so the pass that adds bounded base
+                    # graphs adds no draft graphs.
                     # pylint: disable-next=possibly-used-before-assignment
-                    if n > 0 and n not in mtp_seen_batch_sizes:
+                    if not bounded_moe_rows_only and n > 0 and n not in mtp_seen_batch_sizes:
                         mtp_seen_batch_sizes.add(n)
                         device = torch.cuda.current_device()
                         batch_dim = n // tp_size if sp_enabled else n
@@ -746,17 +742,20 @@ class DynamicInferenceEngine(
                     # every row on the dummy block (see `_mtp_commit_pass_graphed`). It is replayed
                     # only on graphed decode-only steps (`_mtp_commit_graphed_this_step` needs the
                     # padded step to have no prefill requests), keyed by the decode-only bucket's
-                    # request count, so mixed and prefill buckets do not capture it. The EP-dummy
-                    # commit captures it, on the static inputs every commit graph shares.
+                    # request count, so mixed and prefill buckets do not capture it. A commit pass
+                    # keeps its base forward's MoE row bound, so it is captured for every bound the
+                    # bucket's base graphs use, in the same pass. The EP-dummy commit captures it,
+                    # on the static inputs every commit graph shares.
                     if (
                         context.enable_mtp_kv_cache
                         and controller._mtp_commit_graph_supported()
                         and cuda_graph_batch_dimension.prefill_req_count == 0
                         and n > 0
-                        and n not in mtp_commit_seen_batch_sizes
+                        and (n, bounded_moe_rows) not in mtp_commit_seen_keys
                     ):
-                        mtp_commit_seen_batch_sizes.add(n)
-                        controller._mtp_dummy_commit_graphed_forward(context, unwrapped, n)
+                        mtp_commit_seen_keys.add((n, bounded_moe_rows))
+                        with InferenceMode.bounded_mxfp8_rows(bounded_moe_rows):
+                            controller._mtp_dummy_commit_graphed_forward(context, unwrapped, n)
 
                 context.reset()
 

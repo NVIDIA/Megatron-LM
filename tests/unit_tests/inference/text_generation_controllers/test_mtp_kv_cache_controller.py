@@ -905,7 +905,7 @@ class TestGraphedCommitPass:
         controller._mtp_dummy_prefill_forward.assert_not_called()
         assert len(model.kv_write_calls) == 1
         call = model.kv_write_calls[0]
-        assert call["cache_key"] == ("mtp_commit", self.PADDED)
+        assert call["cache_key"] == ("mtp_commit", self.PADDED, False)
         assert call["eager"] is False
         assert call["mtp_inference_context"] is context
 
@@ -925,6 +925,39 @@ class TestGraphedCommitPass:
         assert args == (self.NUM_DECODE, self.PADDED)
         assert kwargs["accepted_counts"] is controller._accepted_token_counts_per_request
         assert kwargs["base_positions"] is base_position
+
+    @pytest.mark.parametrize("base_bounded", [False, True])
+    @pytest.mark.parametrize("dummy", [False, True], ids=["real", "dummy"])
+    def test_commit_graph_keeps_its_base_forward_bound(self, dummy, base_bounded):
+        """A captured graph fixes whether its MoE kernels process only the bounded rows, so the
+        commit graph's key carries the bound. The commit pass, and an idle rank's dummy one,
+        replays the graph of its base forward's bound whatever InferenceMode's flag holds (a
+        CUDA graph capture can leave another graph's bound there), then restores the flag."""
+        controller, model, context = self._setup()
+        controller._base_forward_bounded_moe_rows = base_bounded
+        bounds = []
+        record = model.compute_mtp_single_step
+
+        def compute_mtp_single_step(**kwargs):
+            if not kwargs.get("compute_logits", True):
+                bounds.append(InferenceMode.use_bounded_mxfp8_rows())
+            return record(**kwargs)
+
+        model.compute_mtp_single_step = compute_mtp_single_step
+        with InferenceMode.active():
+            InferenceMode.set_bounded_mxfp8_rows(not base_bounded)
+            if dummy:
+                controller.model_config.expert_model_parallel_size = 2
+                context.mtp_metadata.begin_decode_for_capture = mock.Mock()
+                controller._run_dummy_serial_mtp_forward()
+            else:
+                self._run(controller)
+            assert InferenceMode.use_bounded_mxfp8_rows() is (not base_bounded)
+
+        assert bounds == [base_bounded]
+        assert [call["cache_key"] for call in model.kv_write_calls] == [
+            ("mtp_commit", self.PADDED, base_bounded)
+        ]
 
     def test_commit_inputs_are_slices_of_the_shared_graph_buffers(self):
         """The gather writes straight into the static inputs every commit graph shares."""
