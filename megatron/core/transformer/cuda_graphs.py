@@ -2838,6 +2838,12 @@ def _hybrid_mtp_moe_blocking_features(config: TransformerConfig) -> list:
                 partial_moe_graph and config.mlp_chunks_for_training > 1,
             ),
             (
+                "mlp_chunks_for_eval > 1 and the moe_router scope",
+                partial_moe_graph
+                and config.cuda_graph_capture_eval
+                and config.mlp_chunks_for_eval > 1,
+            ),
+            (
                 "the moe or whole-layer scope with neither drop-and-pad MoE nor virtual-expert "
                 "load balancing",
                 whole_moe_graph and not (drop_and_pad or config.moe_virtual_expert_load_balance),

@@ -1833,6 +1833,9 @@ class TransformerConfig(ModelParallelConfig):
     mlp_chunks_for_training: int = 1
     """The number of chunks along the sequence dimension to use for MLP computation
     during training."""
+    mlp_chunks_for_eval: int = 1
+    """The number of chunks along the sequence dimension to use for MLP computation
+    during evaluation without an inference context."""
 
     heterogeneous_block_specs: bool = False
     """Whether to use heterogeneous block specs (nemotron-nas architecture)."""
@@ -5636,6 +5639,9 @@ class TransformerConfig(ModelParallelConfig):
                         "moe_hybridep_pad_uneven_dispatch_inputs=True because packed token "
                         "counts can differ across dispatcher ranks"
                     )
+
+        if self.mlp_chunks_for_eval < 1:
+            raise ValueError(f"mlp_chunks_for_eval must be >= 1, got {self.mlp_chunks_for_eval}")
 
 
 @dataclass

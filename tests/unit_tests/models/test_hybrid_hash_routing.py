@@ -546,6 +546,7 @@ def test_chunked_hash_moe_keeps_ids_and_padding_aligned():
         config=SimpleNamespace(
             mlp_chunks_for_prefill=1,
             mlp_chunks_for_training=2,
+            mlp_chunks_for_eval=1,
             transformer_impl="local",
             inference_fuse_tp_communication=False,
         ),

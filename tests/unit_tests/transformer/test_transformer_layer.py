@@ -220,6 +220,7 @@ class TestParallelTransformerLayer:
                 num_attention_heads=num_attention_heads,
                 mlp_chunks_for_prefill=1,
                 mlp_chunks_for_training=1,
+                mlp_chunks_for_eval=1,
                 add_bias_linear=True,
                 use_cpu_initialization=True,
                 hidden_dropout=0.0,
@@ -257,6 +258,23 @@ class TestParallelTransformerLayer:
                     outputs[mlp_chunks_for_prefill] = (hidden_states, context)
 
             assert torch.equal(outputs[1][0], outputs[4][0])
+
+            # Test chunked eval without inference context: chunks=1 vs chunks=4 should be identical
+            parallel_transformer_layer.eval()
+            transformer_config.mlp_chunks_for_prefill = 1
+            outputs = {}
+            for mlp_chunks_for_eval in [1, 4]:
+                transformer_config.mlp_chunks_for_eval = mlp_chunks_for_eval
+                hidden_states, context = parallel_transformer_layer(
+                    input_hidden_states, attention_mask=attention_mask, inference_context=None
+                )
+                assert hidden_states.shape[0] == sequence_length
+                assert hidden_states.shape[1] == micro_batch_size
+                assert hidden_states.shape[2] == hidden_size
+                outputs[mlp_chunks_for_eval] = (hidden_states, context)
+
+            assert torch.equal(outputs[1][0], outputs[4][0])
+            transformer_config.mlp_chunks_for_eval = 1
 
             # Test chunked training: chunks=1 vs chunks=4 should be identical
             parallel_transformer_layer.train()

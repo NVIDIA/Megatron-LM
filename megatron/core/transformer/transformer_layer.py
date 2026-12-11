@@ -1553,6 +1553,12 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             and self.training
             and not isinstance(self.mlp, IdentityOp)
         )
+        should_chunk_mlp_for_eval = (
+            not self.training
+            and inference_context is None
+            and self.config.mlp_chunks_for_eval > 1
+            and not isinstance(self.mlp, IdentityOp)
+        )
 
         using_fused_tp_inference_kernel = (
             InferenceMode.is_active() and self.config.inference_fuse_tp_communication
@@ -1563,7 +1569,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         if self.is_moe_layer:
             moe_kwargs["packed_seq_params"] = packed_seq_params
 
-        if self.recompute_mlp:
+        if self.recompute_mlp and torch.is_grad_enabled():
             mlp_output_with_bias = precision_aware_checkpoint(
                 apply_module(self.mlp),
                 self.config,
@@ -1572,17 +1578,19 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 padding_mask=padding_mask,
                 **moe_kwargs,
             )
-        elif should_chunk_mlp_for_prefill or should_chunk_mlp_for_training:
+        elif (
+            should_chunk_mlp_for_prefill
+            or should_chunk_mlp_for_training
+            or should_chunk_mlp_for_eval
+        ):
+            if should_chunk_mlp_for_prefill:
+                num_chunks = self.config.mlp_chunks_for_prefill
+            elif should_chunk_mlp_for_training:
+                num_chunks = self.config.mlp_chunks_for_training
+            else:
+                num_chunks = self.config.mlp_chunks_for_eval
             mlp_output_with_bias = self._run_mlp_in_chunks(
-                pre_mlp_layernorm_output,
-                padding_mask,
-                input_ids,
-                packed_seq_params,
-                (
-                    self.config.mlp_chunks_for_prefill
-                    if should_chunk_mlp_for_prefill
-                    else self.config.mlp_chunks_for_training
-                ),
+                pre_mlp_layernorm_output, padding_mask, input_ids, packed_seq_params, num_chunks
             )
         else:
             if using_fused_tp_inference_kernel:
@@ -1625,7 +1633,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         if pad and getattr(router, "routing_type", None) == "quantile_balancing":
             # The dummy tokens need a padding mask, which quantile balancing does not support yet.
             raise NotImplementedError(
-                f"MLP chunking (mlp_chunks_for_training / mlp_chunks_for_prefill = {num_chunks}) "
+                "MLP chunking (mlp_chunks_for_training / mlp_chunks_for_prefill / "
+                f"mlp_chunks_for_eval = {num_chunks}) "
                 f"with quantile-balancing routing needs a local sequence of at least {num_chunks} "
                 f"tokens, got {seq_len}: shorter sequences are padded with masked dummy tokens, "
                 "and quantile balancing does not support padding masks yet."

@@ -1,21 +1,30 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Sequence-chunked MLP/MoE calls (``mlp_chunks_for_training`` / ``mlp_chunks_for_prefill``).
+"""Sequence-chunked MLP/MoE calls (``mlp_chunks_for_training`` / ``mlp_chunks_for_prefill`` /
+``mlp_chunks_for_eval``).
 
 ``TransformerLayer._run_mlp_in_chunks`` only reads ``self.is_moe_layer`` and ``self.mlp``, so
 these tests drive it with a stand-in layer and a toy MoE on CPU.
 """
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
 
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.transformer.cuda_graphs import _hybrid_mtp_moe_blocking_features
+from megatron.core.transformer.enums import CudaGraphModule
+from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.moe.router_replay import (
     ChunkedRouterReplay,
     RouterReplay,
     RouterReplayAction,
 )
-from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_layer import (
+    HyperConnectionTransformerLayer,
+    TransformerLayer,
+)
 
 H, E, K = 8, 6, 2
 
@@ -69,6 +78,8 @@ class ToyMoE(torch.nn.Module):
                     "tokens": x.shape[0],
                     "x": x.detach().clone(),
                     "padding_mask": padding_mask,
+                    "packed_seq_params": packed_seq_params,
+                    "input_ids": input_ids,
                     "indices": indices.clone(),
                 }
             )
@@ -306,3 +317,221 @@ def test_replay_indices_must_match_the_token_count(action):
     rr.clear_indices()
     rr.set_target_indices(torch.randint(0, E, (6, K)))
     assert ChunkedRouterReplay(rr, [4, 4], pad_tokens=2).chunk_indices(1).shape == (4, K)
+
+
+def _make_run_mlp_layer(
+    mlp,
+    *,
+    training: bool,
+    mlp_chunks_for_eval: int = 1,
+    mlp_chunks_for_training: int = 1,
+    mlp_chunks_for_prefill: int = 1,
+    is_moe_layer: bool = True,
+    recompute_mlp: bool = False,
+):
+    layer = SimpleNamespace(
+        config=SimpleNamespace(
+            mlp_chunks_for_prefill=mlp_chunks_for_prefill,
+            mlp_chunks_for_training=mlp_chunks_for_training,
+            mlp_chunks_for_eval=mlp_chunks_for_eval,
+            transformer_impl="local",
+            inference_fuse_tp_communication=False,
+        ),
+        training=training,
+        mlp=mlp,
+        is_moe_layer=is_moe_layer,
+        recompute_mlp=recompute_mlp,
+    )
+    layer._run_mlp_in_chunks = MethodType(TransformerLayer._run_mlp_in_chunks, layer)
+    return layer
+
+
+def test_eval_mode_default_does_not_chunk():
+    """Default ``mlp_chunks_for_eval=1`` preserves unchunked eval even if train/prefill chunk."""
+    torch.manual_seed(0)
+    mlp = ToyMoE().eval()
+    layer = _make_run_mlp_layer(
+        mlp,
+        training=False,
+        mlp_chunks_for_eval=1,
+        mlp_chunks_for_training=4,
+        mlp_chunks_for_prefill=4,
+    )
+    x = torch.randn(16, 2, H)
+    with torch.no_grad():
+        out, bias = TransformerLayer._run_mlp(layer, x, x, None, inference_context=None)
+    assert out.shape == x.shape
+    assert bias is None
+    assert len(mlp.calls) == 1
+    assert mlp.calls[0]["tokens"] == 16
+
+
+@pytest.mark.parametrize("is_moe_layer", [True, False])
+@pytest.mark.parametrize("seq_len", [16, 10, 3])
+def test_eval_mode_chunks_no_grad_and_preserves_moe_args(is_moe_layer, seq_len):
+    """``mlp_chunks_for_eval > 1`` chunks eval forwards without an inference context."""
+    torch.manual_seed(0)
+    num_chunks, batch_size = 4, 2
+    mlp = ToyMoE().eval()
+    x = torch.randn(seq_len, batch_size, H)
+    mask = torch.rand(batch_size, seq_len) < 0.3
+    input_ids = torch.arange(batch_size * seq_len).reshape(batch_size, seq_len)
+    packed = PackedSeqParams(qkv_format="thd")
+
+    with torch.no_grad():
+        ref, _ = mlp(
+            x,
+            padding_mask=mask,
+            packed_seq_params=packed if is_moe_layer else None,
+            input_ids=input_ids if is_moe_layer else None,
+        )
+        mlp.calls.clear()
+        layer = _make_run_mlp_layer(
+            mlp, training=False, mlp_chunks_for_eval=num_chunks, is_moe_layer=is_moe_layer
+        )
+        out, bias = TransformerLayer._run_mlp(
+            layer, x, x, mask, inference_context=None, packed_seq_params=packed, input_ids=input_ids
+        )
+
+    torch.testing.assert_close(out, ref, rtol=0, atol=1e-6)
+    assert bias is None
+    expected_calls = num_chunks if is_moe_layer else min(num_chunks, seq_len)
+    assert len(mlp.calls) == expected_calls
+    if is_moe_layer:
+        assert all(call["packed_seq_params"] is packed for call in mlp.calls)
+        seen_ids = torch.cat([call["input_ids"] for call in mlp.calls], dim=1)[:, :seq_len]
+        assert torch.equal(seen_ids, input_ids)
+    else:
+        assert all(call["packed_seq_params"] is None for call in mlp.calls)
+        assert all(call["input_ids"] is None for call in mlp.calls)
+
+
+def test_eval_mode_chunking_with_router_replay_no_grad():
+    """Chunked eval works with ``ChunkedRouterReplay`` recording and forward replay."""
+    torch.manual_seed(0)
+    num_chunks, seq_len, batch_size = 4, 10, 2
+    real_tokens = seq_len * batch_size
+    mlp = ToyMoE().eval()
+    rr = mlp.router.router_replay
+    x = torch.randn(seq_len, batch_size, H)
+    layer = _make_run_mlp_layer(mlp, training=False, mlp_chunks_for_eval=num_chunks)
+
+    with torch.no_grad():
+        rr.set_router_replay_action(RouterReplayAction.RECORD)
+        out_record, _ = TransformerLayer._run_mlp(layer, x, x, None, inference_context=None)
+        recorded = rr.get_recorded_indices()
+        assert recorded.shape == (real_tokens, K)
+        assert len(mlp.calls) == num_chunks
+
+        mlp.calls.clear()
+        rr.set_target_indices(recorded)
+        rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+        out_replay, _ = TransformerLayer._run_mlp(layer, x, x, None, inference_context=None)
+
+    torch.testing.assert_close(out_replay, out_record, rtol=0, atol=1e-6)
+    assert len(mlp.calls) == num_chunks
+    assert torch.equal(torch.cat([c["indices"] for c in mlp.calls])[:real_tokens], recorded)
+
+
+def test_eval_mode_chunking_not_blocked_by_recompute_mlp_under_no_grad():
+    """Selective ``recompute_mlp`` only applies under autograd, not no-grad evaluation."""
+    torch.manual_seed(0)
+    mlp = ToyMoE().eval()
+    layer = _make_run_mlp_layer(
+        mlp, training=False, mlp_chunks_for_eval=4, is_moe_layer=False, recompute_mlp=True
+    )
+    x = torch.randn(16, 2, H)
+    with torch.no_grad():
+        out, _ = TransformerLayer._run_mlp(layer, x, x, None, inference_context=None)
+    assert out.shape == x.shape
+    assert len(mlp.calls) == 4
+
+
+def test_eval_chunking_precedence_and_identity_op():
+    """Eval chunking only runs when eval mode has no inference context and MLP is not IdentityOp."""
+    torch.manual_seed(0)
+    x = torch.randn(16, 2, H)
+
+    # Training mode uses mlp_chunks_for_training, ignoring mlp_chunks_for_eval.
+    mlp_train = ToyMoE().train()
+    layer_train = _make_run_mlp_layer(
+        mlp_train, training=True, mlp_chunks_for_training=2, mlp_chunks_for_eval=8
+    )
+    TransformerLayer._run_mlp(layer_train, x, x, None, inference_context=None)
+    assert len(mlp_train.calls) == 2
+
+    # Non-decode inference context uses mlp_chunks_for_prefill, ignoring mlp_chunks_for_eval.
+    mlp_prefill = ToyMoE().eval()
+    layer_prefill = _make_run_mlp_layer(
+        mlp_prefill, training=False, mlp_chunks_for_prefill=2, mlp_chunks_for_eval=8
+    )
+    prefill_ctx = SimpleNamespace(is_decode_only=lambda: False)
+    with torch.no_grad():
+        TransformerLayer._run_mlp(layer_prefill, x, x, None, inference_context=prefill_ctx)
+    assert len(mlp_prefill.calls) == 2
+
+    # Decode-only inference context does not fall back to mlp_chunks_for_eval.
+    mlp_decode = ToyMoE().eval()
+    layer_decode = _make_run_mlp_layer(
+        mlp_decode, training=False, mlp_chunks_for_prefill=4, mlp_chunks_for_eval=8
+    )
+    decode_ctx = SimpleNamespace(is_decode_only=lambda: True)
+    with torch.no_grad():
+        TransformerLayer._run_mlp(layer_decode, x, x, None, inference_context=decode_ctx)
+    assert len(mlp_decode.calls) == 1
+
+    # IdentityOp is never chunked.
+    class SpyIdentityOp(IdentityOp):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, hidden_states, *args, **kwargs):
+            self.calls += 1
+            return hidden_states, None
+
+    spy_id = SpyIdentityOp()
+    layer_id = _make_run_mlp_layer(
+        spy_id, training=False, mlp_chunks_for_eval=4, is_moe_layer=False
+    )
+    with torch.no_grad():
+        out_id, bias_id = TransformerLayer._run_mlp(layer_id, x, x, None, inference_context=None)
+    assert out_id is x
+    assert bias_id is None
+    assert spy_id.calls == 1
+
+    # HyperConnectionTransformerLayer inherits _run_mlp directly from TransformerLayer.
+    assert HyperConnectionTransformerLayer._run_mlp is TransformerLayer._run_mlp
+
+
+def test_mlp_chunks_for_eval_config_validation_and_cuda_graph_blocking():
+    """Validate ``mlp_chunks_for_eval`` bounds and partial-MoE eval CUDA graph guard."""
+    with pytest.raises(ValueError, match="mlp_chunks_for_eval must be >= 1"):
+        TransformerConfig(
+            num_layers=1, hidden_size=32, num_attention_heads=4, mlp_chunks_for_eval=0
+        )
+
+    cfg = TransformerConfig(
+        num_layers=1,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        mlp_chunks_for_eval=2,
+        cuda_graph_impl="local",
+        cuda_graph_capture_eval=True,
+        cuda_graph_modules=[CudaGraphModule.attn, CudaGraphModule.moe_router],
+    )
+    blocking = _hybrid_mtp_moe_blocking_features(cfg)
+    assert any("mlp_chunks_for_eval > 1" in reason for reason in blocking)
+
+    cfg_no_eval_cg = TransformerConfig(
+        num_layers=1,
+        hidden_size=32,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        mlp_chunks_for_eval=2,
+        cuda_graph_impl="local",
+        cuda_graph_capture_eval=False,
+        cuda_graph_modules=[CudaGraphModule.attn, CudaGraphModule.moe_router],
+    )
+    assert _hybrid_mtp_moe_blocking_features(cfg_no_eval_cg) == []

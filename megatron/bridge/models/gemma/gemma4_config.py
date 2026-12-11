@@ -44,6 +44,8 @@ def validate_gemma4_moe_orchestration(config: TransformerConfig) -> None:
         unsupported.append("mlp_chunks_for_prefill > 1")
     if config.mlp_chunks_for_training > 1:
         unsupported.append("mlp_chunks_for_training > 1")
+    if config.mlp_chunks_for_eval > 1:
+        unsupported.append("mlp_chunks_for_eval > 1")
     if config.inference_fuse_tp_communication:
         unsupported.append("inference_fuse_tp_communication=True")
     recompute_modules = set(config.recompute_modules or [])
