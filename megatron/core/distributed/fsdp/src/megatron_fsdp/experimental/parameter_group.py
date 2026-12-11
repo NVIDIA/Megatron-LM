@@ -726,6 +726,7 @@ class FsdpParameterGroup:
                 del parameter.main_grad
             if self.grad_scale != 1:
                 self.main_grad.local_buffer.mul_(self.grad_scale)
+            self._outer_gradients_reduced = False
             return
         for fsdp_parameter in self.fsdp_parameters:
             if fsdp_parameter.unsharded.grad is None:
@@ -751,6 +752,7 @@ class FsdpParameterGroup:
                 else:
                     torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
         if stale:
+            self._outer_gradients_reduced = False
             self._install_sharded_grads()
 
     def _main_grad_is_stale(self) -> bool:
@@ -803,6 +805,7 @@ class FsdpParameterGroup:
                 self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
 
         if stale:
+            self._outer_gradients_reduced = False
             self._install_sharded_grads()
         self.partial_grad = None
 
@@ -825,11 +828,10 @@ class FsdpParameterGroup:
         self._outer_gradients_reduced = True
 
     def _install_sharded_grads(self) -> None:
-        """Attach the optimizer's gradient views when a new sum starts."""
+        """Attach the optimizer's gradient views to the sharded parameters."""
         assert self.pre_optimizer_main_grad is not None
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.sharded.grad = self.pre_optimizer_main_grad.get_dtensor(index)
-        self._outer_gradients_reduced = False
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:
