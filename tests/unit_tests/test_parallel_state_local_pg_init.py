@@ -332,3 +332,87 @@ def test_non_member_skip_performs_nocolor_split_for_eager_device_pg(monkeypatch)
         sub = HyperCommGrid([2, 2], ["tp", "dp"], rank_offset=0, use_local_synchronization=True)
         assert sub.create_pg(["tp"]) == NON_MEMBER
         assert nocolor_devices == ["cuda:5"] * 4
+
+
+@pytest.mark.parametrize(
+    "label,world_size,rank,init_kwargs",
+    [
+        (
+            "intra_inter_dp_expert_dense",
+            64,
+            29,
+            dict(
+                tensor_model_parallel_size=2,
+                pipeline_model_parallel_size=2,
+                context_parallel_size=2,
+                expert_model_parallel_size=4,
+                expert_tensor_parallel_size=2,
+                num_distributed_optimizer_instances=2,
+                hierarchical_context_parallel_sizes=[2],
+                create_gloo_process_groups=True,
+            ),
+        ),
+        (
+            "gtp_and_dynamic_cp",
+            64,
+            43,
+            dict(
+                tensor_model_parallel_size=2,
+                pipeline_model_parallel_size=2,
+                context_parallel_size=4,
+                expert_model_parallel_size=2,
+                num_distributed_optimizer_instances=1,
+                gtp_remat_size=2,
+                expert_gtp_remat_size=2,
+                dynamic_context_parallel=True,
+                create_gloo_process_groups=True,
+            ),
+        ),
+    ],
+)
+def test_get_process_group_ranks_parity_complex_mixtures(
+    monkeypatch, label, world_size, rank, init_kwargs
+):
+    """Verify dist.get_process_group_ranks matches between local_sync=False and True
+    across intra-/inter-DP, expert+dense, GTP, and dynamic CP mixtures."""
+    monkeypatch.setenv("WORLD_SIZE", str(world_size))
+    snapshots = {}
+    for local_sync in (False, True):
+        with (
+            _mock_dist(world_size, rank),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.distributed.barrier"),
+            patch("torch.cuda.synchronize"),
+        ):
+            ps.destroy_model_parallel()
+            ps.initialize_model_parallel(**init_kwargs, use_local_synchronization=local_sync)
+            snap = {}
+            for name, val in vars(ps).items():
+                if not name.startswith("_") or not name.endswith("GROUP"):
+                    continue
+                if val is None or val == NON_MEMBER:
+                    snap[name] = None
+                elif isinstance(val, list):
+                    snap[name] = [
+                        None if (g is None or g == NON_MEMBER) else dist.get_process_group_ranks(g)
+                        for g in val
+                    ]
+                elif hasattr(val, "ranks"):
+                    snap[name] = dist.get_process_group_ranks(val)
+            if init_kwargs.get("context_parallel_size", 1) > 1:
+                dp_cp = ps.get_data_parallel_group(with_context_parallel=True)
+                dyn = ps.create_dynamic_dp_cp_groups(
+                    rank,
+                    dist.get_process_group_ranks(dp_cp),
+                    pg_options=None,
+                    min_cp_size=1,
+                    use_local_synchronization=local_sync,
+                )
+                snap["DYNAMIC_DP_CP"] = {
+                    k: None
+                    if (v is None or v == NON_MEMBER)
+                    else dist.get_process_group_ranks(v)
+                    for k, v in dyn.items()
+                }
+            snapshots[local_sync] = snap
+    assert snapshots[True] == snapshots[False], f"Group rank parity mismatch for {label}"
