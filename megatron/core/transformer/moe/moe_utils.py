@@ -404,6 +404,55 @@ class MoEAuxLossAutoScaler(torch.autograd.Function):
             MoEAuxLossAutoScaler.main_loss_backward_scale.copy_(scale)
 
 
+def _empty_permute_result(
+    tokens: torch.Tensor,
+    probs: Optional[torch.Tensor],
+    tokens_per_expert: Optional[torch.Tensor],
+) -> Tuple[
+    torch.Tensor,
+    Optional[torch.Tensor],
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]:
+    """Return an empty permutation that stays connected to the autograd graph.
+
+    TE's fused permute kernels cannot represent ``num_out_tokens == 0`` (newer TE
+    versions assert ``num_out_tokens > 0``; older versions return empty buffers
+    whose backward and paired ``moe_unpermute`` drop ``restore_shape``). Using
+    ``index_select`` with an empty index tensor returns exact zero-row outputs
+    while keeping ``tokens`` (and ``probs``) attached to autograd so backward
+    collectives across expert-parallel ranks do not deadlock.
+    """
+    sorted_indices = torch.empty((0,), dtype=torch.int64, device=tokens.device)
+    permuted_input = tokens.index_select(0, sorted_indices)
+    permuted_probs = (
+        probs.reshape(-1).index_select(0, sorted_indices) if probs is not None else None
+    )
+    return permuted_input, permuted_probs, sorted_indices, None, tokens_per_expert
+
+
+def _empty_unpermute_result(
+    permuted_tokens: torch.Tensor,
+    restore_shape: torch.Size,
+    probs: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Return zero-filled unpermuted tokens of ``restore_shape`` for an empty dispatch.
+
+    Preserves autograd links to ``permuted_tokens`` (and ``probs`` when provided)
+    without multiplying by zero (avoiding ``inf * 0 = nan``) so backward collectives
+    across expert-parallel ranks remain synchronized.
+    """
+    output_tokens = torch.zeros(
+        restore_shape, dtype=permuted_tokens.dtype, device=permuted_tokens.device
+    )
+    if permuted_tokens.requires_grad:
+        output_tokens = output_tokens + permuted_tokens.sum().to(output_tokens.dtype)
+    if probs is not None and probs.requires_grad:
+        output_tokens = output_tokens + probs.reshape(-1)[:0].sum().to(output_tokens.dtype)
+    return output_tokens
+
+
 def permute(
     tokens: torch.Tensor,
     routing_map: torch.Tensor,
@@ -464,9 +513,18 @@ def permute(
         assert not fused, "batch-invariant MoE permute requires the unfused path"
         assert not drop_and_pad, "batch-invariant MoE supports dynamic dropless routing only"
 
+    # Check emptiness using host-only shape / Python int to avoid CUDA graph syncs.
+    is_empty_output = tokens.size(0) == 0 or (
+        isinstance(num_out_tokens, int)
+        and not isinstance(num_out_tokens, bool)
+        and num_out_tokens == 0
+    )
+
     if fused and probs is None:
         if not HAVE_TE or fused_permute is None:
             raise ValueError("fused_permute is not available. Please install TE >= 2.1.0.")
+        if is_empty_output:
+            return _empty_permute_result(tokens, None, tokens_per_expert)
         permuted_input, sorted_indices = fused_permute(
             tokens, routing_map, num_out_tokens=num_out_tokens
         )
@@ -481,6 +539,8 @@ def permute(
                 "fused_permute_with_probs typically requires TE >= 2.1.0, and "
                 "fused_permute_and_pad_with_probs` typically requires TE >= 2.12.0. "
             )
+        if is_empty_output:
+            return _empty_permute_result(tokens, probs, tokens_per_expert)
         if (
             fused_permute_and_pad_with_probs is not None
             and tokens_per_expert is not None
@@ -612,6 +672,8 @@ def unpermute(
     if fused:
         if not HAVE_TE or fused_unpermute is None:
             raise ValueError("fused_unpermute is not available. Please install TE >= 2.1.0.")
+        if permuted_tokens.size(0) == 0:
+            return _empty_unpermute_result(permuted_tokens, restore_shape, probs)
         extra_kwargs = {}
         if is_te_min_version("2.12.0"):
             extra_kwargs["pad_offsets"] = pad_offsets
