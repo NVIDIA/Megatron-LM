@@ -159,7 +159,6 @@ RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS}-cudnn-fe-1.33,targ
         --no-install-package torch \
         --no-install-package torchvision \
         --no-install-package triton \
-        --no-install-package flash-attn \
         --no-install-package mamba-ssm \
         --no-install-package transformer-engine-cu12 \
         --no-install-package nvidia-cublas-cu12 \

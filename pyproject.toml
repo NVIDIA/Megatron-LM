@@ -120,11 +120,6 @@ dev = [
     "av",
     "Pillow>=13.0.0",
     "flashinfer-python>=0.7.6,<0.8.0",
-    # FlashAttention-2 is compiled into the NGC PyTorch base image
-    # (docker/.ngc_version.dev ships 2.8.3.post1+git91ffc2ac7c) and is not reinstalled:
-    # docker/Dockerfile.ci.dev passes --no-install-package flash-attn. Nothing checks this pin
-    # against the image, so bump it by hand together with the base image.
-    "flash-attn==2.8.3.post1",
     "flash-attn-4[cu13]==4.0.0b34",
     "nvidia-cudnn-frontend[cutedsl]==1.33.0",
     # Optional Liger backends; its Triton dependency only ships Linux wheels.
@@ -247,7 +242,15 @@ no_pypi_wheels = ["flash_mla", "emerging_optimizers"]
 managed = true
 default-groups = ["linting", "build", "test"]
 # CUTLASS 4.8 moved CuTe APIs used by older Quack releases.
-constraint-dependencies = ["quack-kernels>=0.6.5", "virtualenv>=21.14.9"]
+constraint-dependencies = [
+    "quack-kernels>=0.6.5",
+    "virtualenv>=21.14.9",
+    # FlashAttention-2 is compiled into the NGC PyTorch base image (docker/.ngc_version.dev ships
+    # 2.8.3.post1+git91ffc2ac7c) and is never installed by uv: the PyPI sdist cannot build in
+    # isolation and its flash_attn/cute files overwrite flash-attn-4's. This constraint only records
+    # the image's public version. Nothing checks it against the image; bump it with the base image.
+    "flash-attn==2.8.3.post1",
+]
 no-build-isolation-package = [
     "causal-conv1d",
     "flash_mla",
@@ -297,12 +300,6 @@ requires-dist = [
     "nvdlfw-inspect",
     "nvidia-cudnn-frontend>=1.31.0",
 ]
-
-# flash-attn only publishes an sdist; give uv its metadata so locking does not need to build it.
-[[tool.uv.dependency-metadata]]
-name = "flash-attn"
-version = "2.8.3.post1"
-requires-dist = ["torch", "einops"]
 
 [[tool.uv.dependency-metadata]]
 name = "fast-hadamard-transform"
