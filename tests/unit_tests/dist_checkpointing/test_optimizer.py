@@ -724,8 +724,8 @@ class TestDistributedOptimizer:
                 isinstance(key, (str, int)) for _, key in iter_state_dict_keys(resaved_optim_sd)
             )
 
-    @pytest.mark.parametrize('num_chained', [1, 2])
-    @pytest.mark.parametrize('legacy_keys', [False, True])
+    @pytest.mark.parametrize("num_chained", [1, 2])
+    @pytest.mark.parametrize("legacy_keys", [False, True])
     def test_parameter_state_file_key_compatibility(
         self, tmp_path_dist_ckpt, legacy_keys, num_chained
     ):
@@ -762,15 +762,15 @@ class TestDistributedOptimizer:
             ]
 
         with TempNamedDir(
-            tmp_path_dist_ckpt / f'test_parameter_state_file_{legacy_keys}_{num_chained}', sync=True
+            tmp_path_dist_ckpt / f"test_parameter_state_file_{legacy_keys}_{num_chained}", sync=True
         ) as ckpt_dir:
             # One file per model-parallel rank, like `distrib_optim.pt` in torch checkpoints.
             pp_rank = parallel_state.get_pipeline_model_parallel_rank()
-            filename = ckpt_dir / f'distrib_optim_pp_rank_{pp_rank}.pt'
+            filename = ckpt_dir / f"distrib_optim_pp_rank_{pp_rank}.pt"
             # Legacy (pre-3.1) keys carried the grad dtype of the saving run (bf16 here).
             dtype_key_context = (
                 mock.patch(
-                    'megatron.core.optimizer.distrib_optimizer._get_dtype_key',
+                    "megatron.core.optimizer.distrib_optimizer._get_dtype_key",
                     side_effect=lambda param_dtype: (param_dtype, torch.bfloat16),
                 )
                 if legacy_keys
