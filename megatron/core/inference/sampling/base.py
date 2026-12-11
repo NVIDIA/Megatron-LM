@@ -149,7 +149,8 @@ class Sampling(ABC):
         """Per-row probabilities of the distribution this backend samples from.
 
         Temperature-scaled, top-k / top-p filtered and renormalized, exactly as for
-        `log_probs_kernel`; filtered-out tokens have probability 0.
+        `log_probs_kernel`; filtered-out tokens have probability 0. A greedy (`is_greedy`)
+        row is one-hot on the lowest-index argmax of its logits.
 
         Args:
             logits: `[num_rows, vocab_size]` raw logits.
