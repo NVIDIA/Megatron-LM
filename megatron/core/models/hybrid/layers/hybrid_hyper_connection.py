@@ -150,6 +150,9 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         deterministic prefix (mHC aggregate + router/preprocess) and runs the expert
         all-to-all and the mHC BDA eagerly, mirroring ``HyperConnectionTransformerLayer``.
         """
+        # Custom layer types run eagerly under mHC, whatever the scopes.
+        if self._has_custom_inner_layer():
+            return False
         if not modules:
             return True
         # Import here to avoid a circular import.
@@ -172,7 +175,9 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
                 isinstance(inner.self_attention, IdentityOp)
                 and isinstance(inner.cross_attention, IdentityOp)
             ):
-                return True
+                # The inner layer's own check keeps GDN eager for scheduler-packed THD
+                # batches, because GDN reads packed sequence offsets on the host.
+                return inner.is_graphable_for_scope(modules)
             if CudaGraphModule.mlp in modules and isinstance(inner.mlp, MLP):
                 return True
         return False
@@ -296,6 +301,26 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             and bool(self.config.cuda_graph_modules)
             and CudaGraphModule.moe_router in self.config.cuda_graph_modules
         )
+
+    def _has_custom_inner_layer(self) -> bool:
+        """Whether the inner layer is a custom layer type, which owns its forward.
+
+        The wrapper's TE graph paths call TransformerLayer internals and would bypass a
+        custom forward, so custom layers stay eager.
+        """
+        return (
+            layer_utils.get_custom_layer_type(getattr(self.inner_layer, "config", None)) is not None
+        )
+
+    def _is_attention_graph_split(self) -> bool:
+        """Whether this wrapper captures only its inner input layernorm and self-attention."""
+        return (
+            not self._has_custom_inner_layer() and self._uses_mhc_recompute_attn_cuda_graph_split()
+        )
+
+    def _is_partial_moe_graph(self) -> bool:
+        """Whether this wrapper graphs only the deterministic prefix of an MoE inner layer."""
+        return not self._has_custom_inner_layer() and self._inner_is_partial_moe_capture()
 
     def _compute_inner_offload_module_in_cuda_graph(self) -> bool:
         """Whether the captured inner TransformerLayer contains an offload boundary.
@@ -424,6 +449,16 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         hybrid layer types, so it is dropped (a tuple containing ``None`` cannot be a
         CUDA-graph output).
         """
+        # Outside the attention split, packed THD sequences reach the graph only as the
+        # cu_seqlens static inputs, so a PackedSeqParams object has no static sample.
+        if (
+            not self._uses_mhc_recompute_attn_cuda_graph_split()
+            and kwargs.get("packed_seq_params") is not None
+        ):
+            raise NotImplementedError(
+                "Hybrid mHC TE graphs do not support packed_seq_params here: packed THD "
+                "sequences reach the graph as cu_seqlens static inputs."
+            )
         self._reconstruct_packed_seq_params_from_kwargs(kwargs)
 
         # The Hybrid wrapper, not its inner TransformerLayer(s), is the TE graph
@@ -469,6 +504,16 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
 
         if self._inner_is_partial_moe_capture():
             hidden_states = args[0] if args else kwargs["hidden_states"]
+            # The partial-MoE graph takes a padding_mask only as a reserved static input,
+            # matching the replay check in _te_cuda_graph_padding_mask.
+            if (
+                kwargs.get("padding_mask") is not None
+                and getattr(self.inner_layer, "_te_cuda_graph_padding_mask_shape", None) is None
+            ):
+                raise NotImplementedError(
+                    "Hybrid mHC TE graphs do not support padding_mask here: the inner "
+                    "layer's graph reserved no padding_mask input."
+                )
             aggregated, h_res, h_post, residual = self.hyper_connection(
                 hidden_states, return_residual=True
             )
@@ -512,10 +557,35 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         change, so this wrapper must not enter or flush that queue around replay.
         """
         try:
+            self._validate_te_cuda_graph_replay_inputs(kwargs)
             self._decompose_packed_seq_params_to_kwargs(kwargs)
             return self._te_cuda_graph_replay_impl(args, kwargs)
         finally:
             self._te_cuda_graph_route_replay_state = None
+
+    def _validate_te_cuda_graph_replay_inputs(self, kwargs):
+        """Reject replay inputs that the captured graph has no static input for.
+
+        Outside the attention split, only sequence_packing_scheduler graphs reserve the THD
+        cu_seqlens inputs, and the partial-MoE graph takes a padding_mask only when the inner
+        layer reserved one, matching the capture checks.
+        """
+        if self._uses_mhc_recompute_attn_cuda_graph_split():
+            return
+        if kwargs.get("packed_seq_params") is not None and not self._is_thd_cuda_graph():
+            raise NotImplementedError(
+                "Hybrid mHC TE graphs do not support packed_seq_params here: the graph "
+                "reserved no THD cu_seqlens inputs."
+            )
+        if (
+            self._inner_is_partial_moe_capture()
+            and kwargs.get("padding_mask") is not None
+            and getattr(self.inner_layer, "_te_cuda_graph_padding_mask_shape", None) is None
+        ):
+            raise NotImplementedError(
+                "Hybrid mHC TE graphs do not support padding_mask here: the inner "
+                "layer's graph reserved no padding_mask input."
+            )
 
     def _forward_mhc_attention_cuda_graph_consumer(
         self,
@@ -538,9 +608,21 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         return (output,) if bias is None else (output, bias)
 
     def _get_te_cuda_graph_replay_args(self, *args, **kwargs):
-        """Use the inner attention's mask normalization for a split graph."""
+        """Normalize replay inputs the way the captured inner layer expects.
+
+        Split attention and whole-wrapper graphs of a TransformerLayer capture the inner
+        layer's static inputs, so replay applies the inner layer's attention and padding
+        mask normalization. A whole-wrapper graph still takes its microbatch and offload
+        streams from this wrapper.
+        """
         if self._uses_mhc_recompute_attn_cuda_graph_split():
             return self.inner_layer._get_te_cuda_graph_replay_args(*args, **kwargs)
+        inner_layer = getattr(self, "inner_layer", None)
+        if isinstance(inner_layer, TransformerLayer) and not self._inner_is_partial_moe_capture():
+            graph_args, graph_kwargs = inner_layer._get_te_cuda_graph_replay_args(*args, **kwargs)
+            for name in ("is_first_microbatch", "cuda_graph_stream", "cuda_graph_event"):
+                graph_kwargs.pop(name, None)
+            return super()._get_te_cuda_graph_replay_args(*graph_args, **graph_kwargs)
         return super()._get_te_cuda_graph_replay_args(*args, **kwargs)
 
     def _replay_mhc_attention_cuda_graph(self, args, kwargs):
@@ -689,6 +771,14 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         if group_tail is not None:
             submodules += group_tail._get_submodules_under_cudagraphs()
         return submodules
+
+    def create_mcore_cudagraph_manager(self, config: TransformerConfig) -> None:
+        """Keep the existing local-graph ownership on the inner layer.
+
+        This wrapper owns TE training graphs only. In particular, inheriting the
+        graphable protocol must not create a second local manager around the
+        inner layer's existing manager.
+        """
 
     def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
         """Delegate to the wrapped layer; residual mixing remains outside the estimate."""
@@ -954,6 +1044,29 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
                 f"hidden-state shape. Got {tuple(layer_output.shape)} from wrapped branch "
                 f"vs {tuple(aggregated.shape)} input."
             )
+
+        hidden_states = self._apply_mhc_post(
+            h_res,
+            residual,
+            h_post,
+            layer_output_with_bias,
+            dropout_prob=dropout_prob,
+            bias_dropout_fusion=bias_dropout_fusion,
+            mhc_recompute_manager=mhc_recompute_manager,
+        )
+        return hidden_states
+
+    def _apply_mhc_post(
+        self,
+        h_res: Tensor,
+        residual: Tensor,
+        h_post: Tensor,
+        layer_output_with_bias: Tuple[Tensor, Optional[Tensor]],
+        dropout_prob: float,
+        bias_dropout_fusion: bool,
+        mhc_recompute_manager=None,
+    ) -> Tensor:
+        """Expand the branch output back to n streams with H_res, H_post and bias-dropout-add."""
         is_last_in_recompute_block = bool(
             mhc_recompute_manager is not None
             and getattr(mhc_recompute_manager, "is_last_layer_in_recompute_block", False)

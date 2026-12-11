@@ -124,8 +124,10 @@ jobs:
           jq -e --arg sha "$SOURCE_SHA" --arg generation "$GENERATION" \
             '.source_ref == "refs/heads/main" and .source_sha == $sha and .generation == $generation' "$MANIFEST"
           # Recompute the identity from the landed commit instead of trusting the artifact.
+          # Only a sharded bucket passes --shard, which older commits' helpers do not accept.
+          SHARD=$(jq -r '.identity.shard // ""' "$MANIFEST")
           python3 tests/unit_tests/testmon_cache.py identity \
-            --bucket "$(jq -r .identity.bucket "$MANIFEST")" \
+            --bucket "$(jq -r .identity.bucket "$MANIFEST")" ${SHARD:+--shard "$SHARD"} \
             --platform "$(jq -r .identity.platform "$MANIFEST")" \
             --output "$RUNNER_TEMP/unit-testmon-identity.json" | tee -a "$GITHUB_OUTPUT"
           PREFIX=$(jq -r .cache_prefix "$RUNNER_TEMP/unit-testmon-identity.json")
@@ -155,7 +157,26 @@ jobs:
           key: ${{ steps.validate.outputs.key }}
 
       # cache/save warns on upload failures, so verify publication explicitly.
+      # The cache service can briefly miss a just-saved key, so retry once after a pause.
       - name: Verify the main Testmon cache
+        id: verify
+        continue-on-error: true
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        env:
+          PATH: ${{ steps.cache-compression.outputs.path }}
+        with:
+          path: assets_dir/testmon
+          key: ${{ steps.validate.outputs.key }}
+          lookup-only: true
+          fail-on-cache-miss: true
+
+      - name: Wait for the main Testmon cache to become visible
+        if: steps.verify.outcome == 'failure'
+        shell: bash -e -u -o pipefail {0}
+        run: sleep 20
+
+      - name: Verify the main Testmon cache again
+        if: steps.verify.outcome == 'failure'
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         env:
           PATH: ${{ steps.cache-compression.outputs.path }}
