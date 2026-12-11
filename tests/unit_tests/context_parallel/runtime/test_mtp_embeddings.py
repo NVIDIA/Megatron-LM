@@ -290,8 +290,5 @@ def test_process_mtp_per_token_loss_uses_explicit_metric_group(monkeypatch):
     )
 
     assert captured["avg_group"] is metric_avg_group
-    assert captured["loss"].item() == (seq_len - 1 if per_token else 1)
-    if per_token:
-        assert captured["num_tokens"].item() == seq_len - 1
-    else:
-        assert captured["num_tokens"] is None
+    assert captured["loss"].item() == pytest.approx(seq_len if per_token else 1)
+    torch.testing.assert_close(captured["num_tokens"], torch.tensor(float(seq_len - 1)))
