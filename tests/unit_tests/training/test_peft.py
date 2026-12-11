@@ -117,8 +117,16 @@ def test_peft_rejects_operations_that_bypass_adapters(run_config, feature, messa
         run_config.validate()
 
 
-@pytest.mark.parametrize("moonep", [False, True])
-def test_attention_only_lora_checks_hybrid_expert_configs(run_config, moonep):
+@pytest.mark.parametrize(
+    "feature,message",
+    [
+        (None, None),
+        ("moe_virtual_expert_load_balance", "MoonEP"),
+        ("delay_wgrad_compute", "deferred weight-gradient"),
+        ("overlap_dispatch_backward_with_experts_wgrad", "deferred weight-gradient"),
+    ],
+)
+def test_lora_checks_hybrid_expert_configs(run_config, feature, message):
     expert = MoELayerConfig(
         num_layers=2,
         hidden_size=128,
@@ -137,19 +145,33 @@ def test_attention_only_lora_checks_hybrid_expert_configs(run_config, moonep):
         moe_token_dispatcher_type="flex",
         moe_flex_dispatcher_backend="hybridep",
         moe_hybridep_routing_map_mode="indices",
-        moe_virtual_expert_load_balance=moonep,
+        moe_virtual_expert_load_balance=feature == "moe_virtual_expert_load_balance",
+        overlap_moe_expert_parallel_comm=feature == "delay_wgrad_compute",
+        delay_wgrad_compute=feature == "delay_wgrad_compute",
+        overlap_dispatch_backward_with_experts_wgrad=(
+            feature == "overlap_dispatch_backward_with_experts_wgrad"
+        ),
     )
     root = TransformerConfig.from_config(expert)
     root.moe_virtual_expert_load_balance = False
+    root.delay_wgrad_compute = False
+    root.overlap_dispatch_backward_with_experts_wgrad = False
+    root.overlap_moe_expert_parallel_comm = False
     run_config.model = HybridModelConfig(
         transformer=root,
         hybrid_layer_config_list=[AttentionLayerConfig.from_config(root), expert],
-        peft=LoRAConfig(target_modules=["linear_qkv"]),
+        peft=LoRAConfig(
+            target_modules=(
+                ["linear_qkv"]
+                if feature in (None, "moe_virtual_expert_load_balance")
+                else ["linear_fc1"]
+            )
+        ),
     )
     run_config.checkpoint.pretrained_checkpoint = "/unused/base"
     run_config.checkpoint.ckpt_format = "torch_dist"
-    if moonep:
-        with pytest.raises(ValueError, match="MoonEP"):
+    if message:
+        with pytest.raises(ValueError, match=message):
             run_config.validate()
     else:
         run_config.validate()

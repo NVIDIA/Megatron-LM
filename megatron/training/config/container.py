@@ -618,6 +618,11 @@ class PretrainConfigContainer(ConfigContainerBase):
             if (
                 transformer.delay_wgrad_compute
                 or transformer.overlap_dispatch_backward_with_experts_wgrad
+                or any(
+                    getattr(layer, "delay_wgrad_compute", False)
+                    or getattr(layer, "overlap_dispatch_backward_with_experts_wgrad", False)
+                    for layer in (getattr(self.model, "hybrid_layer_config_list", None) or ())
+                )
             ):
                 raise ValueError("Native PEFT does not support deferred weight-gradient computation")
             if transformer.defer_embedding_wgrad_compute:
