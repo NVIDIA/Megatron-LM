@@ -57,6 +57,7 @@ from megatron.core.inference.contexts.attention_context.triton.tensor_ops import
     tensor_get_slice_after,
     tensor_merge,
 )
+from megatron.core.inference.shortcut_moe_order import project_gdp_input
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
@@ -222,7 +223,7 @@ class SSMDynamicInferenceMixin:
         prefill_req_count = padded_dims.prefill_req_count
 
         # Input projection over the full packed batch.
-        zxBCdt, _ = self.in_proj(hidden_states)
+        zxBCdt, _ = project_gdp_input(self.in_proj, hidden_states)
 
         y_decode = None
         y_prefill = None

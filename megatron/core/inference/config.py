@@ -942,6 +942,12 @@ class InferenceConfig:
     only when model weights are guaranteed not to change across those boundaries.
     """
 
+    inference_shortcut_moe_schedule: Literal["main_stream", "unconstrained", "ordered"] = (
+        "main_stream"
+    )
+    """Experimental Shortcut MoE inference schedule. Unconstrained allows TP and EP
+    collectives to run concurrently and is intended only for comparison."""
+
     inference_shortcut_moe_overlap: bool = False
     """Overlap routed Shortcut MoE work with the ordinary predecessor forward."""
 

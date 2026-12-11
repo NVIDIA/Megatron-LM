@@ -14,6 +14,7 @@ from torch import Tensor
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.inference.contexts import BaseInferenceContext
+from megatron.core.inference.shortcut_moe_order import run_tp_collective
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.models.common.embeddings.rope_utils import (
@@ -2257,8 +2258,10 @@ class SelfAttention(Attention):
             # 4. Further index into query to get only the q_heads that this rank is
             #    responsible for (e.g., q1).
             # The block of code below performs steps 1 and 2.
-            mixed_qkv = all_gather_last_dim_from_tensor_parallel_region(
-                mixed_qkv, group=self.pg_collection.tp
+            mixed_qkv = run_tp_collective(
+                all_gather_last_dim_from_tensor_parallel_region,
+                mixed_qkv,
+                group=self.pg_collection.tp,
             )
             idx = get_pg_rank(self.pg_collection.tp) // (
                 self.world_size // self.config.num_query_groups

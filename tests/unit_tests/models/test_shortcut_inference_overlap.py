@@ -51,7 +51,9 @@ def test_overlap_rejects_unsupported_execution_before_dispatch(monkeypatch, fail
     block.setup_inference_overlap()
     block.moe_layer.mlp.token_dispatcher = Dispatcher() if failure == "unsupported" else object()
     context = SimpleNamespace(
-        config=SimpleNamespace(inference_shortcut_moe_overlap=True),
+        config=SimpleNamespace(
+            inference_shortcut_moe_overlap=True, inference_shortcut_moe_schedule="main_stream"
+        ),
         is_dynamic_batching=lambda: True,
         is_decode_only=lambda: True,
         num_speculative_tokens=0,
@@ -121,7 +123,9 @@ def test_overlap_graph_replay_preserves_inputs_and_updates_live_cache_once(
     cache = torch.zeros_like(hidden)
     updates = torch.zeros_like(live_rows)
     context = SimpleNamespace(
-        config=SimpleNamespace(inference_shortcut_moe_overlap=True),
+        config=SimpleNamespace(
+            inference_shortcut_moe_overlap=True, inference_shortcut_moe_schedule="main_stream"
+        ),
         is_dynamic_batching=lambda: True,
         is_decode_only=lambda: True,
         num_speculative_tokens=0,
@@ -234,7 +238,9 @@ def test_overlap_keeps_every_collective_on_the_calling_stream(monkeypatch):
     config.transformer_impl = "inference_optimized"
     config.mlp_chunks_for_prefill = 1
     context = SimpleNamespace(
-        config=SimpleNamespace(inference_shortcut_moe_overlap=True),
+        config=SimpleNamespace(
+            inference_shortcut_moe_overlap=True, inference_shortcut_moe_schedule="main_stream"
+        ),
         is_dynamic_batching=lambda: True,
         is_decode_only=lambda: True,
         num_speculative_tokens=0,
