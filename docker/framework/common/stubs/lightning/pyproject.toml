@@ -1,0 +1,11 @@
+# Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/88c69034ade976b6fa21e9851c4d56b1274cb2ee/docker/common/stubs/lightning/pyproject.toml
+# Source license: Apache-2.0. Original notices are retained below.
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lightning"
+version = "2.5.0.post0"
+description = "Stub: lightning is pre-installed in the base container and blocked on PyPI"
