@@ -15,10 +15,10 @@ import pytest
 import torch
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
-    attention,
     checkpoint_names,
     engram,
     ops,
+    sparse_attention,
 )
 from tests.unit_tests.bridge.deepseek import deepseek_v41_reference as reference
 
@@ -102,14 +102,14 @@ class _LocalStack(torch.nn.Module):
         self.attention_hc = torch.nn.ModuleList()
         self.ffn_hc = torch.nn.ModuleList()
         self.engrams = torch.nn.ModuleDict()
-        self.final_norm = attention.V41RMSNorm(config.hidden_size, config.layernorm_epsilon)
+        self.final_norm = sparse_attention.V41RMSNorm(config.hidden_size, config.layernorm_epsilon)
         blocks = reference.engram_blocks(config)
         for block in range(reference.depth(config)):
-            role = attention.csa2_layer_role(config, 2 * block + 1)
-            branch = attention.V41AttentionBranch(config, role)
+            role = sparse_attention.csa2_layer_role(config, 2 * block + 1)
+            branch = sparse_attention.V41AttentionBranch(config, role)
             self.attention.append(branch)
-            self.attention_hc.append(attention.V41HyperConnection(config))
-            self.ffn_hc.append(attention.V41HyperConnection(config))
+            self.attention_hc.append(sparse_attention.V41HyperConnection(config))
+            self.ffn_hc.append(sparse_attention.V41HyperConnection(config))
             prefix = f"layers.{block}."
             table = checkpoint_names.attention_names(
                 role.compress_ratio, role.is_kv_source, role.is_index_source
@@ -140,7 +140,7 @@ class _LocalStack(torch.nn.Module):
         config, sd = self.config, self.sd
         n = config.mhc_num_residual_streams
         streams = sd["embed.weight"][input_ids].repeat(1, 1, n)
-        state, pre_mix = attention.CSA2State(), None
+        state, pre_mix = sparse_attention.CSA2State(), None
         for block in range(reference.depth(config)):
             prefix = f"layers.{block}."
             if str(block) in self.engrams:
@@ -202,13 +202,15 @@ def test_gradients_reach_every_trainable_parameter_and_skip_the_indexer(stack):
 
 def test_reuse_layer_requires_a_published_source():
     config = _config()
-    reuse = attention.V41SelfAttention(config, attention.csa2_layer_role(config, 5))
+    reuse = sparse_attention.V41SelfAttention(config, sparse_attention.csa2_layer_role(config, 5))
     with pytest.raises(ValueError, match="earlier KV source"):
-        reuse(torch.randn(1, 6, config.hidden_size), attention.CSA2State())
+        reuse(torch.randn(1, 6, config.hidden_size), sparse_attention.CSA2State())
 
-    full_r2 = attention.V41SelfAttention(config, attention.csa2_layer_role(config, 3))
-    reuse_r1 = attention.V41SelfAttention(config, attention.csa2_layer_role(config, 9))
-    state = attention.CSA2State()
+    full_r2 = sparse_attention.V41SelfAttention(config, sparse_attention.csa2_layer_role(config, 3))
+    reuse_r1 = sparse_attention.V41SelfAttention(
+        config, sparse_attention.csa2_layer_role(config, 9)
+    )
+    state = sparse_attention.CSA2State()
     full_r2(torch.randn(1, 6, config.hidden_size), state)
     with pytest.raises(ValueError, match="ratio 1 cannot read"):
         reuse_r1(torch.randn(1, 6, config.hidden_size), state)
@@ -216,7 +218,7 @@ def test_reuse_layer_requires_a_published_source():
 
 def test_layer_roles_follow_the_config():
     config = _config()
-    roles = [attention.csa2_layer_role(config, 2 * block + 1) for block in range(6)]
+    roles = [sparse_attention.csa2_layer_role(config, 2 * block + 1) for block in range(6)]
     assert [role.compress_ratio for role in roles] == [0, 2, 2, 1, 1, 1]
     assert [role.is_kv_source for role in roles] == [False, True, False, True, False, False]
     assert [role.is_index_source for role in roles] == [False, True, False, True, False, True]

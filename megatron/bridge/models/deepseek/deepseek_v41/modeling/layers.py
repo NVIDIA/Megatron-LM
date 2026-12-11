@@ -26,13 +26,13 @@ from megatron.bridge.models.deepseek.deepseek_v41.deepseek_v41_config import (
     DeepSeekV41TransformerConfig,
 )
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import engram_hash, ops
-from megatron.bridge.models.deepseek.deepseek_v41.modeling.attention import (
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.engram import V41Engram
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.sparse_attention import (
     CSA2State,
     V41AttentionBranch,
     V41HyperConnection,
     csa2_layer_role,
 )
-from megatron.bridge.models.deepseek.deepseek_v41.modeling.engram import V41Engram
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
 )
