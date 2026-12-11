@@ -68,7 +68,13 @@ class ApertusModelConfig(BridgeHybridModelConfig):
                 "loading before meta tensors are materialized. Use CPU or CUDA initialization."
             )
         pp_size = self.pipeline_model_parallel_size
-        if "|" not in pattern and pp_size > 1:
+        if "|" in pattern:
+            segments = pattern.split("|")
+            if len(segments) != pp_size:
+                raise ValueError("Apertus requires exactly one pattern segment per pipeline rank.")
+            if any(not segment or segment != "*-" * (len(segment) // 2) for segment in segments):
+                raise ValueError("Each Apertus pipeline segment must contain complete '*-' blocks.")
+        elif pp_size > 1:
             if len(flat) % (2 * pp_size):
                 raise ValueError("Apertus blocks must divide evenly across pipeline stages.")
             self.hybrid_layer_pattern = "|".join(["*-" * (len(flat) // (2 * pp_size))] * pp_size)

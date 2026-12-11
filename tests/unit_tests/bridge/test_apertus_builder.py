@@ -2,15 +2,24 @@
 """Apertus builder ownership and construction constraints."""
 
 from dataclasses import fields
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import torch
 
 from megatron.bridge.models.apertus.apertus_builder import ApertusModelBuilder
 from megatron.bridge.models.apertus.model_config import ApertusModelConfig
 from megatron.bridge.models.apertus.modeling.xielu import xielu
 from megatron.bridge.models.common.hybrid import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
+from megatron.core.inference.model_inference_wrappers.gpt.gpt_inference_wrapper import (
+    GPTInferenceWrapper,
+)
+from megatron.core.inference.text_generation_controllers.text_generation_controller import (
+    TextGenerationController,
+)
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 
 
@@ -95,3 +104,134 @@ def test_separate_output_width_rejects_config_list_mtp():
     config.hybrid_layer_config_list = [config.transformer, MTPSplit, config.transformer]
     with pytest.raises(ValueError, match="not supported with MTP"):
         ApertusModelBuilder(config).build_model(Mock(), pre_process=True, post_process=True)
+
+
+@pytest.mark.parametrize("pattern,pp_size", [("*-|*-", 1), ("*-|*-|*-", 2), ("*-|*-", 3)])
+def test_rejects_pipeline_segment_count_mismatch(pattern, pp_size):
+    config = _make_model_config(
+        hybrid_layer_pattern=pattern, transformer=dict(pipeline_model_parallel_size=pp_size)
+    )
+    with pytest.raises(ValueError, match="exactly one pattern segment per pipeline rank"):
+        config.finalize()
+
+
+@pytest.mark.parametrize("pattern", ["*|-*-", "*-*-|", "|*-*-"])
+def test_rejects_incomplete_pipeline_blocks(pattern):
+    config = _make_model_config(
+        hybrid_layer_pattern=pattern, transformer=dict(pipeline_model_parallel_size=2)
+    )
+    with pytest.raises(ValueError, match="complete '\\*-' blocks"):
+        config.finalize()
+
+
+@pytest.mark.parametrize("pattern", ["*-*-", "*-|*-"])
+def test_pipeline_segments_preserve_all_blocks(pattern):
+    config = _make_model_config(
+        hybrid_layer_pattern=pattern, transformer=dict(pipeline_model_parallel_size=2)
+    )
+    config.finalize()
+    assert config.hybrid_layer_pattern == "*-|*-"
+    config.finalize()
+    assert config.hybrid_layer_pattern == "*-|*-"
+
+
+class _ForwardProbe(torch.nn.Module):
+    """Track whether the generation guard runs before any model computation."""
+
+    def __init__(self, config, post_process):
+        super().__init__()
+        self.config = config.transformer
+        self.post_process = post_process
+        self.parallel_output = False
+        self.pg_collection = Mock()
+        self.logit_dtype = torch.float32
+        self.output_layer = torch.nn.Identity()
+        self.vocab_size = 40
+        self.forward_calls = 0
+
+    def setup_embeddings_and_output_layer(self):
+        pass
+
+    def forward(self, *args, **kwargs):
+        self.forward_calls += 1
+        return torch.zeros(1, 1, 24)
+
+
+def _build_forward_probe(post_process, output_vocab_size=24):
+    config = _make_model_config(
+        vocab_size=40, output_vocab_size=output_vocab_size, should_pad_vocab=False
+    )
+    model = _ForwardProbe(config, post_process)
+    with (
+        patch(
+            "megatron.bridge.models.common.hybrid.BridgeHybridModelBuilder.build_model",
+            return_value=model,
+        ),
+        patch(
+            "megatron.bridge.models.apertus.apertus_builder.ColumnParallelLinear",
+            return_value=torch.nn.Identity(),
+        ),
+    ):
+        return ApertusModelBuilder(config).build_model(Mock(), post_process=post_process)
+
+
+@pytest.mark.parametrize("post_process", [False, True])
+@pytest.mark.parametrize("context_form", ["keyword", "positional", "deprecated", "mode"])
+def test_unequal_vocab_generation_rejected_on_every_stage(post_process, context_form):
+    model = _build_forward_probe(post_process)
+    args, kwargs = (None, None, None), {}
+    if context_form == "keyword":
+        kwargs["inference_context"] = object()
+    elif context_form == "positional":
+        args += (None, None, object())
+    elif context_form == "deprecated":
+        kwargs["inference_params"] = object()
+    with patch.object(InferenceMode, "is_active", return_value=context_form == "mode"):
+        with pytest.raises(NotImplementedError, match="unequal input and output vocabulary"):
+            model(*args, **kwargs)
+    assert model.forward_calls == 0
+    # Evaluation and context-free logits/loss calculation are still supported.
+    model.eval()
+    with torch.inference_mode():
+        model(None, None, None)
+    assert model.forward_calls == 1
+
+
+def test_equal_vocab_does_not_install_generation_guard():
+    model = _build_forward_probe(True, output_vocab_size=40)
+    model(None, None, None, inference_context=object())
+    assert model.forward_calls == 1
+    assert not model._forward_pre_hooks
+
+
+@pytest.mark.parametrize("post_process", [False, True])
+def test_controller_rejects_unequal_vocab_before_logits_broadcast(post_process):
+    model = _build_forward_probe(post_process)
+    context = SimpleNamespace(
+        max_requests=1,
+        config=SimpleNamespace(materialize_only_last_token_logits=False),
+        padded_active_token_count=1,
+        has_vlm_data=False,
+        is_ep_decode_only=lambda: False,
+    )
+    wrapper = object.__new__(GPTInferenceWrapper)
+    wrapper.model = model
+    wrapper.inference_context = context
+    # Exercise the real wrapper's model call, without requiring PP communication.
+    wrapper.run_one_forward_step = wrapper._forward
+    controller = object.__new__(TextGenerationController)
+    controller.inference_wrapped_model = wrapper
+    controller.model_config = model.config
+    controller.num_speculative_tokens = 0
+    controller.model_is_pipeline_parallel = True
+    controller.vocab_size = model.vocab_size
+    controller._select_async_sched_routing_buffer = Mock()
+    tokens = torch.zeros(1, 1, dtype=torch.long)
+    with patch(
+        "megatron.core.inference.text_generation_controllers.text_generation_controller."
+        "broadcast_from_last_pipeline_stage"
+    ) as broadcast:
+        with pytest.raises(NotImplementedError, match="unequal input and output vocabulary"):
+            controller._dynamic_step_forward_logits(tokens, tokens)
+    assert model.forward_calls == 0
+    broadcast.assert_not_called()

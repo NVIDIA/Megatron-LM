@@ -4,6 +4,7 @@
 from typing import TYPE_CHECKING
 
 from megatron.bridge.models.common.hybrid import BridgeHybridModelBuilder
+from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.hybrid.hybrid_layer_allocation import MTPSplit, Symbols
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -13,6 +14,22 @@ from megatron.training.vocab_utils import calculate_padded_vocab_size
 
 if TYPE_CHECKING:
     from megatron.bridge.models.apertus.model_config import ApertusModelConfig
+
+
+def _reject_unequal_vocab_generation(model, args, kwargs) -> None:
+    """Keep unsupported generation out of Core's equal-width logits handling."""
+    # HybridModel accepts inference_context as its sixth positional argument;
+    # the deprecated inference_params alias is keyword-only.
+    context = args[5] if len(args) > 5 else kwargs.get("inference_context")
+    if (
+        context is not None
+        or kwargs.get("inference_params") is not None
+        or InferenceMode.is_active()
+    ):
+        raise NotImplementedError(
+            "Apertus generation with unequal input and output vocabulary widths is not "
+            "supported yet. Training and context-free forward passes remain supported."
+        )
 
 
 class ApertusModelBuilder(BridgeHybridModelBuilder):
@@ -67,6 +84,10 @@ class ApertusModelBuilder(BridgeHybridModelBuilder):
             raise ValueError("Separate output vocabulary widths are not supported with MTP.")
 
         model = super().build_model(pg_collection, pre_process, post_process, vp_stage)
+        if replace_output_head:
+            # Install on every PP stage, including stages without an output head.
+            # TODO: Remove this guard once generation supports separate output widths.
+            model.register_forward_pre_hook(_reject_unequal_vocab_generation, with_kwargs=True)
         if replace_output_head and model.post_process:
             # Release the original head before allocating its replacement. This runs
             # before HF loading, optimizer creation, and distributed wrapping.
