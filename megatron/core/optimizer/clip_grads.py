@@ -136,7 +136,7 @@ def get_grad_norm_fp32(
         torch.distributed.all_reduce(
             total_norm, op=torch.distributed.ReduceOp.SUM, group=grad_stats_parallel_group
         )
-        if multi_tensor_scale_tensor_impl is not None:
+        if multi_tensor_scale_tensor_impl is not None or torch.cuda.is_current_stream_capturing():
             total_norm = total_norm.pow(1.0 / norm_type)
         else:
             total_norm = total_norm.item() ** (1.0 / norm_type)
@@ -191,17 +191,22 @@ def clip_grad_by_total_norm_fp32(
     dummy_overflow_buf = torch.zeros(1, dtype=torch.int, device='cuda')
     if isinstance(clip_coeff, torch.Tensor):
         clip_coeff.clamp_max_(1.0)
-        assert (
-            multi_tensor_scale_tensor_impl is not None
-        ), "clip_coeff is tensor type. But multi_tensor_scale_tensor not available."
-        # The kernel reads a float32 scale. A float64 coefficient is rounded here, once, as a
-        # Python float is when it is passed to the float-scalar kernel below.
-        multi_tensor_applier(
-            multi_tensor_scale_tensor_impl,
-            dummy_overflow_buf,
-            [grads, grads],
-            clip_coeff.to(torch.float32),
-        )
+        scale = clip_coeff.to(torch.float32)
+        if multi_tensor_scale_tensor_impl is not None:
+            # The kernel reads a float32 scale. A float64 coefficient is rounded here, once,
+            # as a Python float is when it is passed to the float-scalar kernel below.
+            multi_tensor_applier(
+                multi_tensor_scale_tensor_impl,
+                dummy_overflow_buf,
+                [grads, grads],
+                scale,
+            )
+        else:
+            # Capturable fallback when TE's multi_tensor_scale_tensor is unavailable
+            # (e.g. native PyTorch optimizer runs with optimizer_cuda_graph=True).
+            scale_scalar = scale.reshape(())
+            for grad in grads:
+                grad.mul_(scale_scalar.to(grad.dtype))
     elif clip_coeff < 1.0:
         multi_tensor_applier(
             multi_tensor_scale_impl, dummy_overflow_buf, [grads, grads], clip_coeff

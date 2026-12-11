@@ -313,6 +313,52 @@ def copy_optimizer_param_metadata(destination: torch.Tensor, source: torch.Tenso
         destination.is_word_embedding_parameter = source.is_word_embedding_parameter
 
 
+def ensure_capturable_lr_tensors(optimizer: torch.optim.Optimizer) -> None:
+    """Ensure each param group's ``lr`` is a distinct 0-D FP32 device tensor for PyTorch Adam.
+
+    Unlike Transformer Engine's ``FusedAdam(capturable=True)``, PyTorch's native
+    ``torch.optim.Adam`` and ``torch.optim.AdamW`` leave ``param_group['lr']`` as a Python
+    ``float`` unless initialized as a 0-D device tensor, which bakes the capture-step learning
+    rate into CUDA graphs permanently. Calling this after optimizer construction and after
+    ``load_state_dict`` guarantees per-group, non-aliased device tensors (and on-device
+    ``state['step']`` tensors) for CUDA graph replay, and is idempotent.
+    """
+    if not isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW)):
+        return
+    default_device = (
+        torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.is_available()
+        else torch.device("cpu")
+    )
+    seen_lr_ids: set[int] = set()
+    for group in optimizer.param_groups:
+        group["capturable"] = True
+        device = group["params"][0].device if group["params"] else default_device
+        lr = group.get("lr")
+        if lr is not None:
+            if (
+                isinstance(lr, torch.Tensor)
+                and lr.ndim == 0
+                and lr.dtype == torch.float32
+                and lr.device == device
+                and id(lr) not in seen_lr_ids
+            ):
+                seen_lr_ids.add(id(lr))
+            elif isinstance(lr, torch.Tensor):
+                lr_tensor = lr.detach().clone().reshape(()).to(device=device, dtype=torch.float32)
+                group["lr"] = lr_tensor
+                seen_lr_ids.add(id(lr_tensor))
+            else:
+                lr_tensor = torch.tensor(lr, dtype=torch.float32, device=device)
+                group["lr"] = lr_tensor
+                seen_lr_ids.add(id(lr_tensor))
+        for param in group["params"]:
+            state = optimizer.state.get(param)
+            if state and isinstance(state.get("step"), torch.Tensor):
+                if state["step"].device != param.device:
+                    state["step"] = state["step"].to(device=param.device)
+
+
 class MegatronOptimizer(ABC):
     """
     Base class for all Megatron optimizers.
@@ -1564,6 +1610,8 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             self.optimizer.param_groups, state_dict[optimizer_key]['param_groups']
         )
         self.optimizer.load_state_dict(state_dict[optimizer_key])
+        if self.config.optimizer_cuda_graph:
+            ensure_capturable_lr_tensors(self.optimizer)
 
         # Grad scaler.
         if 'grad_scaler' not in state_dict:
@@ -1775,6 +1823,8 @@ class FP32Optimizer(MegatronOptimizer):
             self.optimizer.param_groups, state_dict['param_groups']
         )
         self.optimizer.load_state_dict(state_dict)
+        if self.config.optimizer_cuda_graph:
+            ensure_capturable_lr_tensors(self.optimizer)
 
     def sharded_state_dict(
         self,

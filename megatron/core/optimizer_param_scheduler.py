@@ -247,9 +247,37 @@ class OptimizerParamScheduler:
                 'both override and ' 'use-checkpoint are set.'
             )
 
+        self._validate_cuda_graph_wd_schedule()
+
         # Set the learning rate
         self.step(0)
         log_single_rank(logger, logging.INFO, f"> learning rate decay style: {self.lr_decay_style}")
+
+    def _validate_cuda_graph_wd_schedule(self) -> None:
+        """Reject non-constant weight decay when optimizer CUDA graphs bake scalar WD."""
+        opt_config = getattr(self.optimizer, 'config', None)
+        if getattr(opt_config, 'optimizer_cuda_graph', False) is not True:
+            return
+        if self.wd_incr_style == 'constant':
+            return
+        has_dynamic_wd = self.start_wd != self.end_wd or any(
+            pg.get('start_wd', self.start_wd) != pg.get('end_wd', self.end_wd)
+            for pg in self.optimizer.param_groups
+        )
+        if not has_dynamic_wd:
+            return
+        if any(
+            not isinstance(pg.get('weight_decay'), torch.Tensor)
+            for pg in self.optimizer.param_groups
+        ):
+            raise ValueError(
+                "Non-constant weight decay schedule "
+                f"(wd_incr_style={self.wd_incr_style!r}, start_wd={self.start_wd}, "
+                f"end_wd={self.end_wd}) is not supported with optimizer_cuda_graph=True "
+                "because capturable Adam/AdamW kernels bake scalar weight_decay into "
+                "the captured CUDA graph. Use wd_incr_style='constant' or disable "
+                "optimizer_cuda_graph."
+            )
 
     def get_wd(self, param_group: Optional[dict] = None) -> float:
         """Weight decay incr functions
@@ -402,7 +430,11 @@ class OptimizerParamScheduler:
                 param_group['lr'].fill_(self.get_lr(param_group))
             else:
                 param_group['lr'] = self.get_lr(param_group)
-            param_group['weight_decay'] = self.get_wd(param_group) * param_group.get('wd_mult', 1.0)
+            wd = self.get_wd(param_group) * param_group.get('wd_mult', 1.0)
+            if isinstance(param_group.get('weight_decay'), torch.Tensor):
+                param_group['weight_decay'].fill_(wd)
+            else:
+                param_group['weight_decay'] = wd
 
     def state_dict(self) -> dict:
         """Return the state dict."""
@@ -526,3 +558,4 @@ class OptimizerParamScheduler:
             self.wd_incr_style = self._check_and_set(
                 self.wd_incr_style, state_dict['wd_incr_style'], "weight decay incr style"
             )
+            self._validate_cuda_graph_wd_schedule()

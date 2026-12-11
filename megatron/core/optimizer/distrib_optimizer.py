@@ -73,6 +73,7 @@ from .optimizer import (
     _missing_param_group_message,
     _zero_grad_group_helper,
     copy_optimizer_param_metadata,
+    ensure_capturable_lr_tensors,
     find_saved_param_group,
     get_param_group_identifier_tuple,
 )
@@ -1144,6 +1145,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 )
                 del state_dict["param_to_group_meta"]
             self.optimizer.load_state_dict(state_dict)
+            if self.config.optimizer_cuda_graph:
+                ensure_capturable_lr_tensors(self.optimizer)
             return
 
         if len(self.optimizer.state) == 0:
@@ -1262,6 +1265,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.optimizer.load_state_dict(
             {"state": state_dict_state, "param_groups": state_dict_param_groups}
         )
+        if self.config.optimizer_cuda_graph:
+            ensure_capturable_lr_tensors(self.optimizer)
 
         # Grad scaler.
         if 'grad_scaler' not in state_dict:
