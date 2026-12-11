@@ -1851,19 +1851,28 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
             )
 
-    def validate_flashinfer_cutlass_mxfp8_expert_shapes(self) -> None:
+    def validate_flashinfer_cutlass_mxfp8_expert_shapes(
+        self, expert_weights_use_mxfp8: Optional[bool] = None
+    ) -> None:
         """Check that each rank's expert weights suit FlashInfer CUTLASS MXFP8 experts.
 
         The FlashInfer CUTLASS MXFP8 path (ClampedRelu2 experts) packs each rank's
         [E, F / ETP, H] FC1 and [E, H, F / ETP] FC2 weights and needs both dimensions divisible
         by 128. The FFN F is sharded over the expert tensor-parallel ranks; the hidden (or latent)
-        dimension H is not. __post_init__ runs this check, and the inference experts run it again
-        when built, for a config whose parallel layout was changed after construction (such as
-        an RL inference model's).
+        dimension H is not. Experts that a quant_recipe keeps in BF16 run FlashInfer's BF16
+        CUTLASS kernel instead, which needs neither. __post_init__ runs this check, and the
+        inference experts run it again when built, with the precision their weights were built
+        in. That covers a quant_recipe's per-module precision and a config whose parallel layout
+        was changed after construction (such as an RL inference model's).
+
+        Args:
+            expert_weights_use_mxfp8: Whether the expert weights are stored in MXFP8. None
+                assumes they are unless a quant_recipe is set: a recipe selects each module's
+                precision when the module is built, so the experts check themselves then.
 
         Raises:
-            ValueError: If the path is configured and a dimension of a rank's shard is not
-                divisible by 128.
+            ValueError: If the path is configured, the expert weights use MXFP8, and a dimension
+                of a rank's shard is not divisible by 128.
         """
         if not (
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
@@ -1871,6 +1880,10 @@ class TransformerConfig(ModelParallelConfig):
             and self.fp8
             and self.fp8_recipe == Fp8Recipe.mxfp8
         ):
+            return
+        if expert_weights_use_mxfp8 is None:
+            expert_weights_use_mxfp8 = self.quant_recipe is None
+        if not expert_weights_use_mxfp8:
             return
         expert_hidden = (
             self.moe_latent_size if self.moe_latent_size is not None else self.hidden_size

@@ -18,6 +18,7 @@ from megatron.core.inference.moe.flashinfer_mxfp8 import (
 )
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.quantization.quant_config import RecipeConfig
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -440,11 +441,28 @@ def test_flashinfer_cutlass_mxfp8_accepts_aligned_expert_tp_shards(
         assert prepare_cutlass_mxfp8_weights(weight).logical_rows == rows
 
 
+def _build_inference_experts(monkeypatch, config, expert_weight):
+    """Build one rank's InferenceGroupedMLP on CPU. The stubbed TEGroupedMLP gives both
+    projections `expert_weight`, standing in for the storage TE's precision recipe selects."""
+    from megatron.core.transformer.moe import experts as experts_module
+
+    def build_projections(self, *, config, **kwargs):
+        torch.nn.Module.__init__(self)
+        self.config = config
+        self.linear_fc1 = SimpleNamespace(weight0=expert_weight)
+        self.linear_fc2 = SimpleNamespace(weight0=expert_weight)
+
+    monkeypatch.setattr(experts_module.TEGroupedMLP, "__init__", build_projections)
+    monkeypatch.setattr(experts_module, "HAVE_FLASHINFER", True)
+    monkeypatch.setattr(
+        experts_module.InferenceGroupedMLP, "_resolve_flashinfer_activation_type", lambda self: None
+    )
+    return experts_module.InferenceGroupedMLP(num_local_experts=1, config=config, submodules=None)
+
+
 def test_flashinfer_cutlass_mxfp8_experts_reject_a_resharded_config(monkeypatch):
     """RL builds its inference model from a copy of the training config whose expert TP it changes
     after validation. The experts check the shard they are built with, before any forward."""
-    from megatron.core.transformer.moe import experts as experts_module
-
     config = _make_bounded_mxfp8_config(
         moe_ffn_hidden_size=1920,
         activation_func_tanh_clamp_scale=16.0,
@@ -452,18 +470,49 @@ def test_flashinfer_cutlass_mxfp8_experts_reject_a_resharded_config(monkeypatch)
     )
     inference_config = copy.deepcopy(config)
     inference_config.expert_tensor_parallel_size = 2
-    monkeypatch.setattr(
-        experts_module.TEGroupedMLP,
-        "__init__",
-        lambda self, *args, **kwargs: torch.nn.Module.__init__(self),
-    )
 
     with pytest.raises(ValueError, match="per-rank FFN dimensions divisible by 128"):
-        experts_module.InferenceGroupedMLP(
-            num_local_experts=1, config=inference_config, submodules=None
-        )
+        _build_inference_experts(monkeypatch, inference_config, _mxfp8_weight())
     # The training layout's 1920-wide shard is aligned.
     config.validate_flashinfer_cutlass_mxfp8_expert_shapes()
+
+
+@pytest.mark.parametrize("expert_precision", ["bf16", "mxfp8"])
+def test_flashinfer_cutlass_mxfp8_checks_only_mxfp8_expert_shards(monkeypatch, expert_precision):
+    """A quant_recipe can keep a global MXFP8 model's experts in BF16, which FlashInfer's BF16
+    CUTLASS kernel runs at any width. Such experts build with 960-wide expert-TP shards, while
+    MXFP8 experts with the same shards are rejected when built, before any forward."""
+    training_recipe = {"fp8_quantization_recipe": "mxfp8"} if expert_precision == "mxfp8" else {}
+    config = _make_bounded_mxfp8_config(
+        expert_tensor_parallel_size=2,
+        moe_ffn_hidden_size=1920,
+        activation_func_tanh_clamp_scale=16.0,
+        inference_flashinfer_mxfp8_token_capacity=None,
+        quant_recipe=RecipeConfig.from_config_dict(
+            {
+                "configs": {
+                    "experts": {
+                        "transformer_engine_config_type": "TEQuantizationParams",
+                        "training_recipe": training_recipe,
+                    }
+                },
+                "matchers": {
+                    "experts": {
+                        "type": "glob",
+                        "enabled": True,
+                        "pattern": "*experts*",
+                        "config": "experts",
+                    }
+                },
+            }
+        ),
+    )
+
+    if expert_precision == "mxfp8":
+        with pytest.raises(ValueError, match="per-rank FFN dimensions divisible by 128"):
+            _build_inference_experts(monkeypatch, config, _mxfp8_weight())
+    else:
+        _build_inference_experts(monkeypatch, config, torch.empty(1, dtype=torch.bfloat16))
 
 
 def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion():
