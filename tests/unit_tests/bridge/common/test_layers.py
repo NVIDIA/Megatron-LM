@@ -17,13 +17,71 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.common import te_layers
-from megatron.bridge.models.common.te_layers import TERowParallelLinearLayerNorm
+from megatron.bridge.models.common import layers
+from megatron.bridge.models.common.layers import LinearForLastLayer, TERowParallelLinearLayerNorm
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.mark.parametrize("output_in_fp32", [False, True])
+def test_final_projection_values_and_gradients(output_in_fp32):
+    head = LinearForLastLayer(
+        2, 1, sequence_parallel=False, bias=True, output_in_fp32=output_in_fp32
+    ).to(torch.bfloat16)
+    with torch.no_grad():
+        head.weight.copy_(torch.tensor([[2.0, -1.0]]))
+        head.bias.fill_(0.5)
+    inputs = torch.tensor([[1.0, 3.0], [4.0, 2.0]], dtype=torch.bfloat16, requires_grad=True)
+
+    output, bias = head(inputs, weight=None, runtime_gather_output=True)
+
+    assert bias is None
+    assert output.dtype == (torch.float32 if output_in_fp32 else torch.bfloat16)
+    torch.testing.assert_close(output.float(), torch.tensor([[-0.5], [6.5]]))
+    output.sum().backward()
+    torch.testing.assert_close(inputs.grad.float(), torch.tensor([[2.0, -1.0], [2.0, -1.0]]))
+    torch.testing.assert_close(head.weight.grad.float(), torch.tensor([[5.0, 5.0]]))
+    torch.testing.assert_close(head.bias.grad.float(), torch.tensor([2.0]))
+
+
+def test_final_projection_initializes_after_meta_materialization():
+    with torch.device("meta"):
+        head = LinearForLastLayer(
+            2,
+            1,
+            sequence_parallel=False,
+            bias=True,
+            init_method=lambda weight: torch.nn.init.constant_(weight, 0.25),
+        )
+    head.to_empty(device="cpu")
+    head.reset_parameters()
+
+    output, _ = head(torch.tensor([[2.0, 6.0]]))
+    torch.testing.assert_close(output, torch.tensor([[2.0]]))
+    head.perform_initialization = False
+    head.reset_parameters()
+    torch.testing.assert_close(head.weight, torch.full((1, 2), 0.25))
+
+
+def test_final_projection_sequence_gather_uses_explicit_group(monkeypatch):
+    group = object()
+    head = LinearForLastLayer(2, 1, sequence_parallel=True, bias=True, tp_group=group)
+    with torch.no_grad():
+        head.weight.fill_(1)
+        head.bias.zero_()
+
+    def gather(local, *, tensor_parallel_output_grad, group):
+        assert tensor_parallel_output_grad is False
+        assert group is head.tp_group
+        return torch.cat([local, local + 10], dim=0)
+
+    monkeypatch.setattr(layers.tensor_parallel, "gather_from_sequence_parallel_region", gather)
+    output, _ = head(torch.tensor([[2.0, 3.0]]))
+    torch.testing.assert_close(output, torch.tensor([[5.0], [15.0]]))
+    assert head.weight.sequence_parallel and head.bias.sequence_parallel
 
 
 def test_post_layernorm_uses_the_configured_epsilon(monkeypatch):
@@ -36,8 +94,8 @@ def test_post_layernorm_uses_the_configured_epsilon(monkeypatch):
         captured.update(hidden_size=hidden_size, eps=eps)
         return torch.nn.Identity()
 
-    monkeypatch.setattr(te_layers.TERowParallelLinear, "__init__", fake_linear_init)
-    monkeypatch.setattr(te_layers, "TENorm", fake_norm)
+    monkeypatch.setattr(layers.TERowParallelLinear, "__init__", fake_linear_init)
+    monkeypatch.setattr(layers, "TENorm", fake_norm)
 
     TERowParallelLinearLayerNorm(8, 16, config=SimpleNamespace(layernorm_epsilon=1e-6))
 
