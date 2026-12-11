@@ -1861,6 +1861,155 @@ class DynamicEngineTestConfig:
             self.context_paused_buffer_size_gb = 0.2 * self.context_buffer_size_gb
 
 
+def run_paused_behind_stalled_chunked_prefill(
+    test_case, *, mock_forward: bool, **test_config_kwargs
+) -> "DynamicEngineTestEnv":
+    """Drive decode requests into a pause behind a chunked prefill that has taken the pool.
+
+    Two decode requests hold one block each while a chunked prefill takes every other
+    block between its chunks. When both decode requests cross into a second block on the
+    same step, they pause with no free block left. Their blocks fit the paused retention
+    budget, so nothing is evicted, and no request is active. The chunked prefill cannot take
+    its next chunk without a free block, and a paused request cannot resume without one:
+    every request waits on the others. The engine must evict a paused request in this state
+    so the batch makes progress, and no step boundary may leave paused requests with nothing
+    active. (An expert-parallel rank in that state runs its dummy forward with the paused
+    requests resident, which fails on their rows or on a missing recurrent-state slot.)
+
+    Args:
+        test_case: The engine test class instance (provides `_build_test_env`).
+        mock_forward (bool): Replace the model forward with fixed greedy logits.
+        **test_config_kwargs: Extra `DynamicEngineTestConfig` fields.
+
+    Returns:
+        DynamicEngineTestEnv: The finished test environment.
+    """
+    block_size_tokens = 256
+    pool_block_count = 8  # One is the dummy block, so seven are usable.
+    paused_block_count = 2
+    decode_prompt_length = 200  # One block; the second is needed after 56 decode steps.
+    decode_tokens_to_generate = 64
+    # The chunked prompt needs six blocks; with the decode requests holding two of the seven
+    # usable blocks, it stalls after five.
+    chunked_prompt_length = 6 * block_size_tokens
+    chunked_tokens_to_generate = 4
+
+    base_kwargs = dict(
+        num_requests=1,
+        max_sequence_length=chunked_prompt_length + chunked_tokens_to_generate,
+        context_block_size_tokens=block_size_tokens,
+        context_max_requests=4,
+        context_max_tokens=128,
+        enable_chunked_prefill=True,
+    )
+    base_kwargs.update(test_config_kwargs)
+    probe_context = test_case._build_test_env(DynamicEngineTestConfig(**base_kwargs)).engine.context
+    block_size_bytes = probe_context.block_size_bytes
+    # Size the buffers in whole blocks (+ half a block against float rounding). A hybrid model
+    # with max_requests set takes the recurrent state for max_requests out of both buffers in
+    # proportion, so add that back in the same proportion.
+    kv_bytes = (pool_block_count + 0.5) * block_size_bytes
+    paused_kv_bytes = (paused_block_count + 0.5) * block_size_bytes
+    if probe_context.is_hybrid_model:
+        state_bytes_per_request = probe_context.num_mamba_layers * sum(
+            math.prod(shape) * dtype.itemsize
+            for shape, dtype in (
+                (probe_context.mamba_conv_states_shape, probe_context.mamba_conv_states_dtype),
+                (probe_context.mamba_ssm_states_shape, probe_context.mamba_ssm_states_dtype),
+            )
+        )
+        state_bytes = base_kwargs["context_max_requests"] * state_bytes_per_request
+        scale = 1 + state_bytes / (kv_bytes + paused_kv_bytes)
+        kv_bytes, paused_kv_bytes = kv_bytes * scale, paused_kv_bytes * scale
+    del probe_context
+
+    test_config = DynamicEngineTestConfig(
+        context_buffer_size_gb=kv_bytes / 1024**3,
+        context_paused_buffer_size_gb=paused_kv_bytes / 1024**3,
+        **base_kwargs,
+    )
+    env = test_case._build_test_env(test_config)
+    engine = env.engine
+    context = engine.context
+    allocator = context.kv_block_allocator
+    assert allocator.pool_size == pool_block_count
+    assert allocator.paused_limit == paused_block_count
+
+    vocab_size = test_config.vocab_size
+    if mock_forward:
+
+        def mock_greedy_forward(*args, **kwargs):
+            tokens = kwargs.get("tokens", args[0] if args else kwargs.get("input_ids"))
+            logits = torch.zeros(
+                *tokens.shape, vocab_size, device=tokens.device, dtype=torch.bfloat16
+            )
+            logits[:, :, 1] = 100.0
+            if test_config.materialize_only_last_token_logits:
+                logits = context.last_token_logits(logits).unsqueeze(0)
+            return logits
+
+        engine.controller.inference_wrapped_model.model.forward = mock_greedy_forward
+
+    # Same prompts on every rank, so expert-parallel peers take identical steps.
+    generator = torch.Generator().manual_seed(1234)
+
+    def make_request(request_id, prompt_length, num_tokens_to_generate):
+        return DynamicInferenceRequest(
+            request_id=request_id,
+            prompt_tokens=torch.randint(
+                2, vocab_size, (prompt_length,), dtype=torch.int64, generator=generator
+            ).cuda(),
+            sampling_params=SamplingParams(
+                num_tokens_to_generate=num_tokens_to_generate, termination_id=-1
+            ),
+        )
+
+    finished_requests = []
+
+    def step():
+        finished_requests.extend(engine.step_modern()["finished_requests"])
+        # A paused request needs a free block to resume. With none active, nothing in the
+        # batch will release one, so the step must not end in this state.
+        active_request_count = context.total_request_count - context.paused_request_count
+        assert active_request_count > 0 or context.paused_request_count == 0, (
+            f"{context.paused_request_count} paused requests and none active; "
+            f"allocatable blocks {allocator.get_allocatable_count()}"
+        )
+
+    for request_id in (0, 1):
+        engine._add_request(
+            make_request(request_id, decode_prompt_length, decode_tokens_to_generate)
+        )
+    # Let both decode requests finish prefill before the long prompt arrives.
+    for _ in range(4):
+        step()
+    assert context.total_request_count == 2 and context.paused_request_count == 0
+    engine._add_request(make_request(2, chunked_prompt_length, chunked_tokens_to_generate))
+
+    saw_stall = False
+    for _ in range(2000):
+        if not engine.has_unfinished_requests():
+            break
+        step()
+        # The stall shape: a chunked prefill parked between chunks with no free block.
+        if context.chunked_prefill_request_id != -1 and allocator.get_allocatable_count() == 0:
+            saw_stall = True
+    assert saw_stall, "the chunked prefill never ran the pool dry; the test is vacuous"
+    assert not engine.has_unfinished_requests(), "the engine stopped making progress"
+
+    assert engine.evicted_request_count > 0
+    assert sorted(request.request_id for request in finished_requests) == [0, 1, 2]
+    for request in finished_requests:
+        assert request.status == Status.COMPLETED
+        expected = (
+            chunked_tokens_to_generate if request.request_id == 2 else decode_tokens_to_generate
+        )
+        assert len(request.generated_tokens) == expected
+    assert allocator.get_total_used() == 0
+    assert context.total_request_count == 0 and context.paused_request_count == 0
+    return env
+
+
 @dataclass
 class DynamicEngineTestEnv:
     """Test environment, including requests and engine."""
@@ -5608,6 +5757,19 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         assert allocator.pool_avail == allocator.pool_size - 1
         assert context.total_request_count == 0
         assert context.paused_request_count == 0
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @torch.inference_mode()
+    def test_paused_requests_behind_stalled_chunked_prefill_make_progress(self) -> None:
+        """Decode requests paused behind a chunked prefill that has taken the rest of the pool.
+
+        See `run_paused_behind_stalled_chunked_prefill`; the expert-parallel variant is in
+        test_dynamic_engine_parallel_and_chunked_prefill.py.
+        """
+        run_paused_behind_stalled_chunked_prefill(self, mock_forward=True)
 
     @pytest.mark.internal
     @pytest.mark.skipif(

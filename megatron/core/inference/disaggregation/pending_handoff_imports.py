@@ -111,6 +111,7 @@ class PendingKvImport:
     cached_prefix_block_count: int
     handle: Any
     future: asyncio.Future
+    dsa_handle: Any = None  # DSA index-key import over the same blocks.
     # How many leading prompt blocks this import may publish in the prefix cache; None means no
     # limit (every hashed block). With the MTP KV cache a block's last draft slot pairs its last
     # token with the next token, which the hash does not cover, so the decode stops reusing cached

@@ -305,3 +305,30 @@ def test_vision_attention_replay():
         )
     # Four projections with weights and biases, and the input.
     assert len(grads) == 9
+
+
+def test_loop_controller_replay():
+    from types import SimpleNamespace
+
+    from megatron.bridge.models.inkling.inkling2.modeling.loop import Inkling2LoopController
+
+    seeded()
+    config = SimpleNamespace(
+        hidden_size=HIDDEN,
+        inkling2_loop_gate_rank=64,
+        use_cpu_initialization=False,
+        params_dtype=torch.bfloat16,
+        perform_initialization=True,
+        init_method=lambda value: torch.nn.init.normal_(value, std=0.02),
+        layernorm_epsilon=1e-6,
+        inkling2_compile_ops=True,
+    )
+    module = Inkling2LoopController(config)
+    dest, message = (_randn(CONTENTION_TOKENS, 1, HIDDEN, dtype=torch.float32) for _ in range(2))
+    assert_module_replays_bit_exact(
+        module,
+        (dest, message),
+        grad_output=torch.randn_like(dest),
+        contention=True,
+        what="Mini compiled controller and FP32 gates",
+    )
