@@ -2765,6 +2765,20 @@ class TransformerConfig(ModelParallelConfig):
                         "batch_invariant_mode with inference-optimized MoE and expert "
                         "parallelism requires inference_moe_token_dispatcher_type='nvls'."
                     )
+                # Training has no fused SwiGLU with a linear offset: only its unfused GLU
+                # applies one, rounding each step to BF16, while the batch-invariant SwiGLU
+                # kernels round once, as the fused training SwiGLU does.
+                if (
+                    self.gated_linear_unit
+                    and self.activation_func == F.silu
+                    and self.glu_linear_offset != 0.0
+                ):
+                    raise ValueError(
+                        "batch_invariant_mode with inference-optimized SwiGLU experts does not "
+                        "support glu_linear_offset: training applies the offset only in its "
+                        "unfused GLU, whose per-step BF16 roundings the batch-invariant SwiGLU "
+                        "kernels do not reproduce, so inference would not match training."
+                    )
 
         if self.moe_training_matches_inference:
             if self.transformer_impl != "inference_optimized":
@@ -4232,9 +4246,14 @@ class TransformerConfig(ModelParallelConfig):
                     "Transformer Engine GLU activations have no linear offset. Set "
                     "use_te_activation_func=False."
                 )
+            # The inference-optimized spec builds grouped experts (InferenceGroupedMLP, which
+            # trains as TEGroupedMLP) whatever moe_grouped_gemm says.
+            grouped_experts = self.moe_grouped_gemm or (
+                self.transformer_impl == "inference_optimized" and self.num_moe_experts is not None
+            )
             if (
                 self.use_transformer_engine_op_fuser
-                and self.moe_grouped_gemm
+                and grouped_experts
                 and self.activation_func == F.silu
             ):
                 raise ValueError(

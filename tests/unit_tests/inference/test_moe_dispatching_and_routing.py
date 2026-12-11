@@ -136,6 +136,41 @@ def test_config_rejects_flashinfer_probs_on_input():
         )
 
 
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        # The inference spec builds grouped experts even without moe_grouped_gemm, and their
+        # op-fuser training path (ScaledSwiGLU) has no linear offset.
+        (
+            dict(use_transformer_engine_op_fuser=True, moe_grouped_gemm=False),
+            "glu_linear_offset.*use_transformer_engine_op_fuser",
+        ),
+        # Training applies the offset only in its unfused GLU, which rounds each step to
+        # BF16; the batch-invariant SwiGLU kernels round once.
+        (
+            dict(
+                batch_invariant_mode=True,
+                attention_backend=AttnBackend.flash,
+                flash_attention_version=4,
+                attention_dropout=0.0,
+            ),
+            "batch_invariant_mode.*glu_linear_offset",
+        ),
+    ],
+    ids=["op_fuser_without_grouped_gemm", "batch_invariant"],
+)
+def test_config_rejects_swiglu_linear_offset_that_training_cannot_match(overrides, error):
+    """SwiGLU experts with glu_linear_offset on paths where training would compute another
+    function (op fuser) or other BF16 roundings (batch-invariant kernels) than inference."""
+    with pytest.raises(ValueError, match=error):
+        _make_base_config(
+            activation_func=torch.nn.functional.silu,
+            gated_linear_unit=True,
+            glu_linear_offset=1.0,
+            **overrides,
+        )
+
+
 # Expert activations that InferenceGroupedMLP has no kernel for, with the error it raises.
 _ACTIVATIONS_WITHOUT_INFERENCE_KERNEL = {
     "gelu": (
