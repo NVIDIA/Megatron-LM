@@ -11,32 +11,32 @@ from transformers import PretrainedConfig
 pytest.importorskip("transformers", minversion="5.23")
 pytest.importorskip("fla")
 
-from megatron.bridge.models.beam.modeling_beam.model import AttentionOutputGateBias
+from megatron.bridge.models.beam.modeling.model import AttentionOutputGateBias
 from megatron.bridge.models.gemma.modeling_gemma4.model import Gemma4DenseTransformerLayer
-from megatron.bridge.models.inkling.modeling_inkling2.attention import Inkling2Attention
-from megatron.bridge.models.inkling.modeling_inkling2.layers import Inkling2MoELayer
-from megatron.bridge.models.kimi.modeling_kimi_k3.layers import KimiK3Attention
-from megatron.bridge.models.kimi.modeling_kimi_k3.stack import KimiK3Layer, KimiK3Stack
-from megatron.bridge.models.qwen.modeling_qwen4_exp.gated_residual import (
+from megatron.bridge.models.inkling.inkling2.modeling.attention import Inkling2Attention
+from megatron.bridge.models.inkling.inkling2.modeling.layers import Inkling2MoELayer
+from megatron.bridge.models.kimi.kimi_k3.modeling.layers import KimiK3Attention
+from megatron.bridge.models.kimi.kimi_k3.modeling.stack import KimiK3Layer, KimiK3Stack
+from megatron.bridge.models.qwen.qwen4_exp.modeling.gated_residual import (
     GatedResidualHyperConnection,
     GatedResidualOutputMixer,
 )
-from megatron.bridge.models.qwen.modeling_qwen4_exp.model import (
+from megatron.bridge.models.qwen.qwen4_exp.modeling.model import (
     Qwen4ExpHybridStack,
     Qwen4ExpTransformerLayer,
 )
-from megatron.bridge.models.qwen.modeling_qwen4_exp.per_layer_embedding import (
+from megatron.bridge.models.qwen.qwen4_exp.modeling.per_layer_embedding import (
     NGramEmbedding,
     PerLayerEmbedding,
 )
-from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa import (
+from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa import (
     QSACoreAttention,
     QSAIndexer,
     QSASelection,
     QwenSparseSelfAttention,
     _qsa_mask_mod_factory,
 )
-from megatron.bridge.models.qwen.modeling_qwen4_exp.qsa_selection import select_document_blocks
+from megatron.bridge.models.qwen.qwen4_exp.modeling.qsa_selection import select_document_blocks
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.identity_op import IdentityOp
@@ -344,12 +344,12 @@ def test_qwen_layer_and_stack_include_auxiliary_modules_once():
 def model_config(family):
     """Build tiny configurations covering each family's decoder components."""
     if family == "kimi":
-        from megatron.bridge.models.kimi.kimi_k3_bridge import KimiK3Bridge
+        from megatron.bridge.models.kimi.kimi_k3.kimi_k3_bridge import KimiK3Bridge
         from tests.unit_tests.bridge.kimi.test_kimi_k3_round_trip import _toy_config
 
         return KimiK3Bridge().hf_config_to_model_config(_toy_config())
     if family == "inkling":
-        from megatron.bridge.models.inkling import Inkling2Bridge, Inkling2Config
+        from megatron.bridge.models.inkling.inkling2 import Inkling2Bridge, Inkling2Config
         from tests.unit_tests.bridge.inkling.test_inkling2_bridge import TEXT
 
         text = dict(
@@ -368,7 +368,7 @@ def model_config(family):
         )
         hf.vision_config = None  # Exercise the decoder-only builder.
         return Inkling2Bridge().hf_config_to_model_config(hf)
-    from megatron.bridge.models.qwen.qwen4_exp_bridge import Qwen4ExpTextBridge
+    from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import Qwen4ExpTextBridge
     from tests.unit_tests.bridge.qwen.test_qwen4_exp_bridge import _text_config_dict
 
     values = _text_config_dict(2)

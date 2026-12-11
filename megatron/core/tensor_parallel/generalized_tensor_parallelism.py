@@ -3502,6 +3502,17 @@ class GTPEmbeddingWeight(torch.autograd.Function):
     def backward(ctx, grad_output):
         """Reduce-scatter the gradient back to this rank's vocab-dim shard."""
         (weight,) = ctx.saved_tensors
+        # Autograd returns the embedding gradient in the parameter's dtype. Promote it
+        # before mean scaling and reduce-scatter when accumulating into FP32 main_grad.
+        main_grad = getattr(weight, "main_grad", None)
+        if (
+            main_grad is not None
+            and main_grad.dtype == torch.float32
+            and grad_output.dtype in (torch.float16, torch.bfloat16)
+        ):
+            grad_output = _wgrad_pool_get(
+                tuple(grad_output.shape), torch.float32, grad_output.device
+            ).copy_(grad_output)
         return weight.wgrad_reduce_scatter(grad_output)
 
 
