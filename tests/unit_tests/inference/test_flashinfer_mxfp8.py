@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -358,6 +358,7 @@ def test_vllm_mxfp8_layer_dispatches_to_mcore_path():
     expected = (object(), None)
     grouped_mlp = SimpleNamespace(
         _concatenated_weights_built=True,
+        build_inference_weights=lambda: None,
         _uses_mxfp8_weights=True,
         _fc1_weight=_mxfp8_weight(),
         _fc2_weight=_mxfp8_weight(),
@@ -713,6 +714,8 @@ def test_bf16_flashinfer_weight_build_requires_unfused_finalize(monkeypatch, mod
         num_local_experts=1,
         linear_fc1=SimpleNamespace(weight0=torch.empty(1, dtype=torch.bfloat16)),
         linear_fc2=SimpleNamespace(weight0=torch.empty(1, dtype=torch.bfloat16)),
+        _EXPERT_WEIGHT_GROUPS=experts.InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS,
+        _unwrap_mxfp8_weight=experts.InferenceGroupedMLP._unwrap_mxfp8_weight,
         _build_concatenated_weights=lambda: None,
         _build_flashinfer_clamp_limit=lambda device: None,
         _nvfp4_recipe=None,
@@ -721,6 +724,10 @@ def test_bf16_flashinfer_weight_build_requires_unfused_finalize(monkeypatch, mod
             **{"deterministic_mode": False, "batch_invariant_mode": False, mode: True}
         ),
         _flashinfer_forward=lambda *args: pytest.fail("fused finalize stays selectable"),
+    )
+    # forward builds the weights through build_inference_weights.
+    grouped_mlp.build_inference_weights = MethodType(
+        experts.InferenceGroupedMLP.build_inference_weights, grouped_mlp
     )
 
     with InferenceMode.active(), pytest.raises(RuntimeError, match="flashinfer-python >= 0.6.15"):
