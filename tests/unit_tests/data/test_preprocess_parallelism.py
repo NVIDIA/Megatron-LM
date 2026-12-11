@@ -11,7 +11,18 @@ from pathlib import Path
 
 import pytest
 
+# The runner's limit for each child process. Under spawn, every child re-imports
+# tools.preprocess_data and torch. When CI runs several cases at once, one start
+# takes about 25 s, and the partition needs two in sequence: the partition
+# process, then its pool worker.
+_CHILD_TIMEOUT = 180
+# The runner waits on children three times, and also starts itself and (under
+# forkserver) the forkserver without a limit. A larger outer limit lets a slow
+# child fail in the runner with a specific message.
+_RUNNER_TIMEOUT = 4 * _CHILD_TIMEOUT
 
+
+@pytest.mark.single_rank
 @pytest.mark.skipif(os.name != "posix", reason="requires process-group cleanup")
 @pytest.mark.parametrize("start_method", multiprocessing.get_all_start_methods())
 @pytest.mark.parametrize(
@@ -47,6 +58,7 @@ def test_preprocess_parallelism(
         start_method,
         str(tmp_path),
         expected,
+        str(_CHILD_TIMEOUT),
     ]
     if enable_parallelism:
         command.append("--tokenizer-parallelism")
@@ -60,7 +72,7 @@ def test_preprocess_parallelism(
         start_new_session=True,
     ) as process:
         try:
-            output, _ = process.communicate(timeout=240)
+            output, _ = process.communicate(timeout=_RUNNER_TIMEOUT)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             output, _ = process.communicate(timeout=10)
