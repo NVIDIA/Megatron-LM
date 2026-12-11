@@ -4,12 +4,15 @@
 import pytest
 import torch
 
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.attention import CrossAttention
 from megatron.core.transformer.dot_product_attention import DotProductAttention
 from megatron.core.transformer.enums import AttnMaskType
 from tests.unit_tests.test_utilities import Utils
+
+pytestmark = pytest.mark.single_rank
 
 """ 
 
@@ -107,6 +110,7 @@ class TestDotProductAttentionSoftcap:
             layer_number=self._LAYER_NUMBER,
             attn_mask_type=AttnMaskType.causal,
             attention_type="self",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp']),
         ).cuda()
 
     def _qkv(self, seed=7):
