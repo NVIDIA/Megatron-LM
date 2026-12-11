@@ -10,6 +10,7 @@ from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs, pack_layer_kwargs
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.transformer_layer_mixins import (
     _uses_mhc_attention_cuda_graph_split,
@@ -17,11 +18,16 @@ from megatron.core.transformer.transformer_layer_mixins import (
 )
 
 
+def _skip_inner_te_cudagraph() -> bool:
+    """The mHC wrapper owns capture and replay for this layer."""
+    return False
+
+
 class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
     """Capture the wrapper's TE scopes and replay them on the current microbatch."""
 
-    def _validate_te_graph_inner_layer(self) -> None:
-        """Check supported scopes after the wrapper has installed its inner layer."""
+    def _configure_te_graph_inner_layer(self) -> None:
+        """Validate the scope and disable nested TE dispatch on the installed inner layer."""
         layer = self.inner_layer
         if self._is_attention_graph_split() and not (
             isinstance(layer.mlp, IdentityOp) and isinstance(layer.cross_attention, IdentityOp)
@@ -38,6 +44,9 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
                     "Hybrid mHC partial MoE graphs require a MoE-only inner layer. "
                     "Use separate attention and MoE layers in the Hybrid pattern."
                 )
+
+        if isinstance(layer, TECudaGraphMixin):
+            layer._should_call_te_cudagraph = _skip_inner_te_cudagraph
 
     def get_layer_static_inputs(self, seq_length: int, micro_batch_size: int) -> dict:
         """Build static inputs with the wrapper's n-stream residual width.
@@ -107,8 +116,9 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
             and CudaGraphModule.moe_router in self.config.cuda_graph_modules
         )
 
-    def _te_cuda_graph_capture_forward(self, hidden_states: Tensor, *args, **kwargs):
+    def _te_cuda_graph_capture_forward(self, hidden_states: Tensor, attention_mask=None, **kwargs):
         """Capture the wrapper, or its deterministic MoE prefix, as tensor outputs."""
+        kwargs["attention_mask"] = attention_mask
         if self._is_attention_graph_split():
             self.inner_layer._reconstruct_packed_graph_inputs(kwargs)
             _validate_mhc_te_graph_inputs(
@@ -127,22 +137,33 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
             aggregated, h_res, h_post, residual = self.hyper_connection(
                 hidden_states, return_residual=True
             )
-            outputs = self.inner_layer._te_cuda_graph_capture_forward(aggregated, *args, **kwargs)
+            outputs = self.inner_layer._te_cuda_graph_capture_forward(aggregated, **kwargs)
             # The residual must cross the graph boundary as an output so that
             # its gradient participates in the captured backward graph.
             return (*outputs, h_res, h_post, residual)
-        hidden_states, context = self.forward(hidden_states, *args, **kwargs)
+        hidden_states, context = self.forward(hidden_states, AuxInputs(**pack_layer_kwargs(kwargs)))
         if context is not None:
             raise NotImplementedError("Hybrid mHC TE graphs do not support cross-attention.")
         return (hidden_states,)
 
-    def _te_cuda_graph_prepare_replay(self, hidden_states: Tensor, *args, **kwargs):
+    def _te_cuda_graph_prepare_replay(self, hidden_states: Tensor, aux_inputs: AuxInputs):
         """Bind the captured work and the eager steps that restore the wrapper's return."""
+        kwargs = dict(
+            attention_mask=aux_inputs.attention_mask,
+            inference_context=aux_inputs.inference_context,
+            rotary_pos_emb=aux_inputs.rotary.pos_emb,
+            sequence_len_offset=aux_inputs.sequence_len_offset,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            padding_mask=aux_inputs.padding_mask,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            input_ids=aux_inputs.input_ids,
+            mhc_recompute_manager=aux_inputs.recompute.mhc_manager,
+        )
         if self._is_attention_graph_split():
-            return self._prepare_attention_graph_split_replay(hidden_states, *args, **kwargs)
+            return self._prepare_attention_graph_split_replay(hidden_states, **kwargs)
         _validate_mhc_te_graph_inputs(kwargs)
         return (
-            partial(self._te_cuda_graph_replay_graph, hidden_states, *args, **kwargs),
+            partial(self._te_cuda_graph_replay_graph, hidden_states, **kwargs),
             self._te_cuda_graph_finish_replay,
         )
 
@@ -168,13 +189,8 @@ class TECudaGraphHyperConnectionHybridLayerMixin(TECudaGraphMixin):
         )
         return hidden_states, None
 
-    def _prepare_attention_graph_split_replay(self, hidden_states: Tensor, *args, **kwargs):
+    def _prepare_attention_graph_split_replay(self, hidden_states: Tensor, **kwargs):
         """Run the eager mHC aggregate and bind the attention graph and eager mHC BDA."""
-        if args:
-            raise TypeError(
-                "mhc_recompute_attn_cuda_graph_split takes the layer inputs after "
-                "hidden_states as keyword arguments."
-            )
         mhc_recompute_manager = kwargs.pop("mhc_recompute_manager", None)
         _validate_mhc_te_graph_inputs(
             kwargs, attention_graph_split=True, packed_sequences=self._packed_sequences()

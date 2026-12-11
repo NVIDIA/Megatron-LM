@@ -17,12 +17,14 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
 )
 from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
+from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 from megatron.core.tensor_parallel.random import (
     HAVE_TE,
     CheckpointWithoutOutputManager,
     initialize_rng_tracker,
     model_parallel_cuda_manual_seed,
 )
+from megatron.core.transformer.attention import CrossAttention
 from megatron.core.transformer.cuda_graphs import (
     CudaGraphManager,
     _CudagraphGlobalRecord,
@@ -34,6 +36,7 @@ from megatron.core.transformer.hyper_connection_transformer_layer import (
     HyperConnectionTransformerLayer,
 )
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.residual_recompute import (
     ResidualStreamRecomputeContext,
@@ -204,6 +207,66 @@ class TestParallelTransformerLayer:
         assert output.shape[0] == sequence_length
         assert output.shape[1] == micro_batch_size
         assert output.shape[2] == config.hidden_size
+
+    @pytest.mark.single_rank
+    def test_flat_and_bundled_inputs_reach_only_the_selected_cores(self):
+        layer = self.parallel_transformer_layer.cuda()
+        hidden = torch.randn(4, 1, layer.config.hidden_size, device="cuda")
+        mask = torch.zeros(4, dtype=torch.bool, device="cuda")
+        inputs = AuxInputs(
+            attention_mask=mask,
+            context=hidden,
+            context_mask=~mask,
+            input_ids=mask,
+            padding_mask=mask[None, :],
+        )
+
+        class Recurrence(torch.nn.Module):
+            layer_interface = GatedDeltaNet.layer_interface
+
+            def forward(self, x, *, inference_context, packed_seq_params):
+                assert inference_context is None and packed_seq_params is None
+                return x, None
+
+        class Cross(CrossAttention):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+
+            def forward(self, x, *, attention_mask, key_value_states, inference_context):
+                assert attention_mask is inputs.context_mask and key_value_states is hidden
+                return x, None
+
+        class FeedForward(torch.nn.Module):
+            def layer_interface(self, x, aux_inputs):
+                seen.append(aux_inputs)
+                return x, LayerAuxOutputs()
+
+        seen = []
+        layer.self_attention, layer.cross_attention, layer.mlp = (
+            Recurrence(),
+            Cross(),
+            FeedForward(),
+        )
+        del layer.cross_attn_bda
+        layer.cross_attn_bda = layer.self_attn_bda
+        layer.eval()
+        flat, context = layer(
+            hidden,
+            mask,
+            hidden,
+            inputs.context_mask,
+            input_ids=mask,
+            padding_mask=inputs.padding_mask,
+        )
+        bundled, _ = layer.layer_interface(hidden, inputs)
+        torch.testing.assert_close(flat, bundled)
+        assert context is hidden
+        assert len(seen) == 2
+        assert all(
+            aux.padding_mask is inputs.padding_mask and aux.input_ids is None for aux in seen
+        )
+        with pytest.raises(TypeError, match="unknown_input"):
+            layer(hidden, unknown_input=mask)
 
     @pytest.mark.single_rank
     def test_chunked_mlp(self):

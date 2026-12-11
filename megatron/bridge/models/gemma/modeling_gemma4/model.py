@@ -80,6 +80,7 @@ if TYPE_CHECKING:
         Gemma4DenseTransformerConfig,
         Gemma4TransformerConfig,
     )
+    from megatron.core.transformer.layer_interface import AuxInputs
 
 
 # ---------------------------------------------------------------------------
@@ -1482,6 +1483,8 @@ class Gemma4TransformerLayer(TransformerLayer):
         padding_mask: Tensor | None = None,
         input_ids: Tensor | None = None,
         packed_seq_params: PackedSeqParams | None = None,
+        *,
+        aux_inputs: "AuxInputs | None" = None,
     ) -> Tensor:
         """Run HF's separate shared-expert, routed-expert, and router inputs.
 
@@ -1489,6 +1492,9 @@ class Gemma4TransformerLayer(TransformerLayer):
         ``TransformerLayer.forward``, which forwards it for hash-based MoE routing;
         Gemma 4's separate-input MoE path does not use it.
         """
+        if aux_inputs is not None:
+            padding_mask = aux_inputs.padding_mask
+            packed_seq_params = aux_inputs.packed_seq_params
         del inference_context, input_ids
         residual = hidden_states.float() if self.config.fp32_residual_connection else hidden_states
 

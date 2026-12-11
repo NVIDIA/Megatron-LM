@@ -3,6 +3,8 @@ from typing import TypeVar
 
 import torch
 
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerOutput
+
 T = TypeVar('T')
 
 
@@ -23,6 +25,10 @@ class IdentityOp(torch.nn.Module):
     ) -> float:
         """Identity placeholders do no floating-point computation."""
         return 0
+
+    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Skip a compute branch while preserving module hooks."""
+        return self(hidden_states), LayerAuxOutputs()
 
     def forward(self, x: T, *args: object, **kwargs: object) -> T:
         """Forward pass.

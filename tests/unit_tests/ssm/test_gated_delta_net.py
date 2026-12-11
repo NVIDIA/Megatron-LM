@@ -407,8 +407,8 @@ class TestFusedPreGatedDeltaRule:
         )
 
         with torch.no_grad():
-            unfused_output, unfused_bias = self.unfused_gdn(hidden_states, None)
-            fused_output, fused_bias = self.fused_gdn(hidden_states, None)
+            unfused_output, unfused_bias = self.unfused_gdn(hidden_states)
+            fused_output, fused_bias = self.fused_gdn(hidden_states)
 
         torch.testing.assert_close(fused_output, unfused_output, atol=1e-3, rtol=1e-3)
         assert fused_bias == unfused_bias
@@ -442,11 +442,9 @@ class TestFusedPreGatedDeltaRule:
 
         with torch.no_grad():
             unfused_output, unfused_bias = unfused_gdn(
-                hidden_states, None, packed_seq_params=packed_seq_params
+                hidden_states, packed_seq_params=packed_seq_params
             )
-            fused_output, fused_bias = fused_gdn(
-                hidden_states, None, packed_seq_params=packed_seq_params
-            )
+            fused_output, fused_bias = fused_gdn(hidden_states, packed_seq_params=packed_seq_params)
 
         torch.testing.assert_close(fused_output, unfused_output, atol=2e-3, rtol=2e-3)
         assert fused_bias == unfused_bias
@@ -485,11 +483,9 @@ class TestFusedPreGatedDeltaRule:
 
         with torch.no_grad():
             unfused_output, unfused_bias = unfused_gdn(
-                hidden_states, None, packed_seq_params=packed_seq_params
+                hidden_states, packed_seq_params=packed_seq_params
             )
-            fused_output, fused_bias = fused_gdn(
-                hidden_states, None, packed_seq_params=packed_seq_params
-            )
+            fused_output, fused_bias = fused_gdn(hidden_states, packed_seq_params=packed_seq_params)
 
         torch.testing.assert_close(fused_output, unfused_output, atol=2e-3, rtol=2e-3)
         assert fused_bias == unfused_bias
@@ -1305,7 +1301,7 @@ def test_te_gdn_deterministic_mode_replays_bit_exact():
         with deterministic_algorithms(True):
             assert_module_replays_bit_exact(
                 gdn,
-                {"hidden_states": hidden_states, "attention_mask": None},
+                {"hidden_states": hidden_states},
                 replays=3,
                 contention=True,
                 what="GatedDeltaNet (transformer_engine backend, deterministic_mode)",

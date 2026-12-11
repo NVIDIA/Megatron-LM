@@ -10,6 +10,7 @@ from torch import nn
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.streamwise_residual_ops import streamwise_sigmoid_writeback
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -76,13 +77,12 @@ class _AdditiveAttention(nn.Module):
         del args, kwargs
         self.last_hidden_size = None
 
-    def forward(self, hidden_states, *args, **kwargs):
-        del args, kwargs
+    def layer_interface(self, hidden_states, aux_inputs):
         self.last_hidden_size = hidden_states.shape[-1]
         bias = torch.ones(
             hidden_states.shape[-1], device=hidden_states.device, dtype=hidden_states.dtype
         )
-        return 2.0 * hidden_states, bias
+        return 2.0 * hidden_states, LayerAuxOutputs(bias=bias)
 
 
 class _AdditiveMLP(nn.Module):
@@ -91,10 +91,9 @@ class _AdditiveMLP(nn.Module):
         del args, kwargs
         self.last_hidden_size = None
 
-    def forward(self, hidden_states, *args, **kwargs):
-        del args, kwargs
+    def layer_interface(self, hidden_states, aux_inputs):
         self.last_hidden_size = hidden_states.shape[-1]
-        return 3.0 * hidden_states, None
+        return 3.0 * hidden_states, LayerAuxOutputs()
 
 
 class _ParameterizedAttention(nn.Module):
@@ -103,9 +102,8 @@ class _ParameterizedAttention(nn.Module):
         del args, kwargs
         self.scale = nn.Parameter(torch.randn(()))
 
-    def forward(self, hidden_states, *args, **kwargs):
-        del args, kwargs
-        return self.scale * hidden_states, None
+    def layer_interface(self, hidden_states, aux_inputs):
+        return self.scale * hidden_states, LayerAuxOutputs()
 
 
 class _ParameterizedMLP(nn.Module):
@@ -114,9 +112,8 @@ class _ParameterizedMLP(nn.Module):
         del args, kwargs
         self.scale = nn.Parameter(torch.randn(()))
 
-    def forward(self, hidden_states, *args, **kwargs):
-        del args, kwargs
-        return self.scale * hidden_states, None
+    def layer_interface(self, hidden_states, aux_inputs):
+        return self.scale * hidden_states, LayerAuxOutputs()
 
 
 class _ResidualReturningNorm(nn.Module):

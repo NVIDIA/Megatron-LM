@@ -85,7 +85,7 @@ class ToyMoE(torch.nn.Module):
 
 
 def _run_in_chunks(mlp, x, padding_mask, num_chunks, is_moe_layer=True, input_ids=None):
-    layer = SimpleNamespace(is_moe_layer=is_moe_layer, mlp=mlp)
+    layer = SimpleNamespace(is_moe_layer=is_moe_layer, mlp=mlp, _call_mlp_layer_interface=mlp)
     return TransformerLayer._run_mlp_in_chunks(layer, x, padding_mask, input_ids, None, num_chunks)
 
 

@@ -20,6 +20,7 @@ from megatron.core.transformer.hyper_connection_transformer_layer import (
     HyperConnectionTransformerLayer,
 )
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
+from megatron.core.transformer.layer_interface import LayerAuxOutputs
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_recompute import (
     ResidualStreamRecomputeContext,
@@ -50,6 +51,10 @@ class _Branch(nn.Module):
     def forward(self, value, **kwargs):
         assert value.shape[-1] == self.hidden_size
         return self.projection(value).sin(), None
+
+    def layer_interface(self, hidden_states, aux_inputs):
+        output, bias = self(hidden_states)
+        return output, LayerAuxOutputs(bias=bias)
 
 
 class _Norm(nn.LayerNorm):

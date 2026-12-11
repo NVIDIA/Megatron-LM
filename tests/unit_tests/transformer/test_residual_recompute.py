@@ -28,6 +28,13 @@ from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.tensor_parallel.random import initialize_rng_tracker
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    RecomputeInputs,
+)
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
     ResidualConnection,
@@ -229,11 +236,16 @@ class _ConfigNorm(nn.LayerNorm):
         return super().forward(hidden_states)
 
 
-class _TransformerBranch(nn.Module):
+class _TransformerBranch(MegatronModule, LayerInterface):
     def __init__(self, config, *args, **kwargs):
-        super().__init__()
+        super().__init__(config=config)
         del args, kwargs
         self.projection = nn.Linear(config.hidden_size, config.hidden_size)
+
+    def layer_interface(self, hidden_states, aux_inputs):
+        self.received_inputs = aux_inputs
+        output, bias = self(hidden_states)
+        return output, LayerAuxOutputs(bias=bias)
 
     def forward(self, hidden_states, *args, **kwargs):
         del args, kwargs
@@ -245,15 +257,19 @@ class _MambaMixer(_TransformerBranch):
 
 
 class _RecordingTransformerLayer(WideResidualTransformerLayer):
-    def forward(self, *args, **kwargs):
-        self.received_residual_recompute_kwarg = "residual_stream_recompute_context" in kwargs
-        return super().forward(*args, **kwargs)
+    def __call__(self, *args, **kwargs):
+        self.received_residual_recompute_kwarg = (
+            kwargs.get("residual_stream_recompute_context") is not None
+        )
+        return super().__call__(*args, **kwargs)
 
 
 class _RecordingOrdinaryTransformerLayer(TransformerLayer):
-    def forward(self, *args, **kwargs):
-        self.received_residual_recompute_kwarg = "residual_stream_recompute_context" in kwargs
-        return super().forward(*args, **kwargs)
+    def __call__(self, *args, **kwargs):
+        self.received_residual_recompute_kwarg = (
+            kwargs.get("residual_stream_recompute_context") is not None
+        )
+        return super().__call__(*args, **kwargs)
 
 
 class _RecordingMambaLayer(WideResidualMambaLayer):
@@ -769,7 +785,8 @@ class TestResidualStreamRecomputeIntegration:
             assert connection.forward_calls == 1
             assert counts[connection.operation] == dict(pre=1, post=1, backward=1)
 
-    def test_replay_owns_connected_norms_under_fine_grained_offload(self):
+    @pytest.mark.parametrize("bundled", [False, True])
+    def test_replay_owns_connected_norms_under_fine_grained_offload(self, bundled):
         with pytest.warns(UserWarning, match="Residual-stream recomputation owns"):
             config = _wide_recompute_config(num_layers=1, activation_offloading=True)
         layer = build_module(
@@ -784,9 +801,20 @@ class TestResidualStreamRecomputeIntegration:
 
         hidden_states = torch.randn(4, 3, 24, device="cuda", requires_grad=True)
         context = build_residual_stream_recompute_plan(1, 1)[0]
-        output, _ = layer(
-            hidden_states, attention_mask=None, residual_stream_recompute_context=context
-        )
+        if bundled:
+            inputs = AuxInputs(
+                attention_mask=torch.zeros(4, 4, dtype=torch.bool, device="cuda"),
+                padding_mask=torch.zeros(3, 4, dtype=torch.bool, device="cuda"),
+                input_ids=torch.arange(12, device="cuda").reshape(3, 4),
+                recompute=RecomputeInputs(residual_stream_context=context),
+            )
+            output, _ = layer.layer_interface(hidden_states, inputs)
+            assert layer.self_attention.received_inputs.attention_mask is inputs.attention_mask
+            assert layer.mlp.received_inputs.padding_mask is inputs.padding_mask
+        else:
+            output, _ = layer(
+                hidden_states, attention_mask=None, residual_stream_recompute_context=context
+            )
         context.finalize(output)
         output.square().mean().backward()
 
@@ -857,7 +885,10 @@ class TestResidualStreamRecomputeIntegration:
     @pytest.mark.parametrize(
         "fp32_residual_connection", [False, True], ids=["native-residual", "fp32-residual"]
     )
-    def test_mamba_layer_matches_eager_forward_and_backward(self, fp32_residual_connection):
+    @pytest.mark.parametrize("bundled", [False, True])
+    def test_mamba_layer_matches_eager_forward_and_backward(
+        self, fp32_residual_connection, bundled
+    ):
         config = _wide_recompute_config(
             num_layers=1, hidden_size=64, fp32_residual_connection=fp32_residual_connection
         )
@@ -904,7 +935,13 @@ class TestResidualStreamRecomputeIntegration:
         reference_output.square().mean().backward()
 
         context = build_residual_stream_recompute_plan(1, 1)[0]
-        recomputed_output = recomputed(recomputed_input, residual_stream_recompute_context=context)
+        if bundled:
+            inputs = AuxInputs(recompute=RecomputeInputs(residual_stream_context=context))
+            recomputed_output, _ = recomputed.layer_interface(recomputed_input, inputs)
+        else:
+            recomputed_output = recomputed(
+                recomputed_input, residual_stream_recompute_context=context
+            )
         assert len(context.manager.checkpoints) == 2
         context.finalize(recomputed_output)
         recomputed_output.square().mean().backward()
@@ -1024,9 +1061,6 @@ class TestResidualStreamRecomputeIntegration:
                 self.input_hidden_states = hidden_states
                 self.finalized_hidden_states = hidden_states + 1.0
                 return self.finalized_hidden_states
-
-            def get_layer_padding_mask(self, layer_index, default, padding_masks_by_layout):
-                return default
 
         cp_layout_state = _RecordingCPLayoutState()
 

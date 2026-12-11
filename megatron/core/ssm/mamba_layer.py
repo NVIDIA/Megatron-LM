@@ -28,6 +28,12 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     TwoStageAttentionLayer,
@@ -87,7 +93,9 @@ class TECudaGraphMambaLayerMixin(TECudaGraphMixin):
         return not modules or CudaGraphModule.mamba in modules
 
 
-class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAttentionLayer):
+class MambaLayer(
+    TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAttentionLayer, LayerInterface
+):
     """
     A single Mamba layer.
 
@@ -236,6 +244,18 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
 
         return ssm_output, state
 
+    def forward_pre_attn_and_core_attn_layer_interface(
+        self, hidden_states: Tensor, aux_inputs: AuxInputs
+    ):
+        """Run the split mixer stage through its native entry point."""
+        return self.forward_pre_attn_and_core_attn(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
+        )
+
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states: Tensor,
@@ -272,10 +292,12 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
             hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
         )
 
-        ssm_output = self.mixer.forward_pre_attn_and_core_attn(
+        ssm_output = self.mixer.forward_pre_attn_and_core_attn_layer_interface(
             prepared.branch_input,
-            packed_seq_params=packed_seq_params,
-            packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            AuxInputs(
+                packed_seq_params=packed_seq_params,
+                packed_sequence_cp_metadata=packed_sequence_cp_metadata,
+            ),
         )
         return self._pack_two_stage_output(ssm_output, prepared.state)
 
@@ -296,6 +318,17 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         """Return an optional architecture-owned connection around the Mamba mixer."""
 
         return None
+
+    def layer_interface(self, hidden_states: Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Run the complete residual layer through its native entry point."""
+        output = self(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+            packed_sequence_cp_metadata=aux_inputs.packed_sequence_cp_metadata,
+            residual_stream_recompute_context=aux_inputs.recompute.residual_stream_context,
+        )
+        return (output[0] if isinstance(output, tuple) else output), LayerAuxOutputs()
 
     def forward(
         self,
@@ -351,19 +384,17 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
             # transformer layer's self_attention/mlp (this is where the SSD kernel autotune
             # lands on the first pass).
             with _otel_managed_span('layer', 'megatron.layer.mamba'):
-                if packed_sequence_cp_metadata is None:
-                    mixer_out_with_bias = self.mixer(
-                        prepared.branch_input,
-                        inference_context=inference_context,
-                        packed_seq_params=packed_seq_params,
-                    )
-                else:
-                    mixer_out_with_bias = self.mixer(
-                        prepared.branch_input,
+                output, aux_outputs = self.mixer.layer_interface(
+                    prepared.branch_input,
+                    AuxInputs(
                         inference_context=inference_context,
                         packed_seq_params=packed_seq_params,
                         packed_sequence_cp_metadata=packed_sequence_cp_metadata,
-                    )
+                    ),
+                )
+                mixer_out_with_bias = (
+                    output if isinstance(self.mixer, IdentityOp) else (output, aux_outputs.bias)
+                )
 
             hidden_states = self._apply_mixer_update(
                 mixer_out_with_bias, prepared.state, recompute_context=recompute_context

@@ -29,6 +29,7 @@ from megatron.core.tensor_parallel.mappings import (
     reduce_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
+from megatron.core.transformer.layer_interface import AuxInputs, LayerAuxOutputs, LayerOutput
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.moe.moe_utils import ProcessGroupCollection
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -207,6 +208,10 @@ class SharedExpertMLP(MLP):
             if SharedExpertMLP.stream is None:
                 SharedExpertMLP.stream = torch.cuda.Stream()
             self.stream = SharedExpertMLP.stream
+
+    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Shared experts apply their bias inside the module."""
+        return self(hidden_states), LayerAuxOutputs()
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Forward function"""

@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import pytest
 import torch
 
+from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
@@ -14,6 +15,12 @@ from megatron.core.pipeline_parallel.schedules import custom_backward, deallocat
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    RecomputeInputs,
+)
 from megatron.core.transformer.module import (
     MegatronModule,
     convert_module_to_dtype_except_fp32_marked,
@@ -25,7 +32,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 from tests.unit_tests.test_utilities import Utils
 
 
-class _DummyHybridLayer(MegatronModule):
+class _DummyHybridLayer(MegatronModule, LayerInterface):
     """Same-shape residual layer used to isolate HybridStack mHC plumbing."""
 
     def __init__(self, config: TransformerConfig, layer_number: int, **_kwargs):
@@ -33,6 +40,9 @@ class _DummyHybridLayer(MegatronModule):
         self.layer_number = layer_number
         self.proj = torch.nn.Linear(config.hidden_size, config.hidden_size, bias=False)
         self.seen_hidden_shapes = []
+
+    def layer_interface(self, hidden_states, aux_inputs):
+        return self(hidden_states), LayerAuxOutputs()
 
     def forward(
         self,
@@ -259,9 +269,34 @@ class TestHybridStackMHC:
             h_res, residual, h_post, (branch, None), dropout_prob=0.0, training=True, fused=False
         )
 
-        actual, _ = wrapper(hidden, attention_mask=None)
+        actual, _ = wrapper(hidden, AuxInputs())
 
         torch.testing.assert_close(actual, expected)
+
+    def test_whole_layer_capture_forwards_inputs_to_inner_layer(self, monkeypatch):
+        class InnerLayer(TECudaGraphMixin, _DummyHybridLayer):
+            def layer_interface(self, hidden_states, aux_inputs):
+                seen_masks.append(aux_inputs.attention_mask)
+                return super().layer_interface(hidden_states, aux_inputs)
+
+            def _te_cuda_graph_capture_forward(self, *args, **kwargs):
+                pytest.fail("The mHC wrapper already owns this capture")
+
+        config = _get_config(num_layers=1, cuda_graph_impl="transformer_engine")
+        wrapper = HyperConnectionHybridLayer(config, InnerLayer(config, layer_number=1)).cuda()
+        hidden = torch.randn(
+            8, 2, config.hidden_size * config.mhc_num_residual_streams, device="cuda"
+        )
+        mask = torch.zeros(2, 1, 8, 8, device="cuda", dtype=torch.bool)
+        seen_masks = []
+        monkeypatch.setattr(
+            "megatron.core.transformer.cuda_graphs.is_graph_capturing", lambda: True
+        )
+
+        (output,) = wrapper(hidden, attention_mask=mask)
+
+        assert len(seen_masks) == 1 and seen_masks[0] is mask
+        assert output.shape == hidden.shape
 
     def test_wrapped_gdn_preserves_dynamic_inference_state_shapes(self):
         config = _get_config(num_layers=1)
@@ -322,7 +357,7 @@ class TestHybridStackMHC:
             else:
                 assert not hasattr(stack, name)
 
-    def test_selective_mhc_strips_input_ids_from_non_hash_layers(self, monkeypatch):
+    def test_selective_mhc_passes_routing_inputs_to_inner_layer(self, monkeypatch):
         config = _get_config(
             num_layers=2,
             recompute_granularity="selective",
@@ -333,45 +368,20 @@ class TestHybridStackMHC:
         hidden_states = torch.randn(8, 2, config.hidden_size, device="cuda", requires_grad=True)
         input_ids = torch.arange(8, device="cuda").repeat(2, 1)
         seen_input_ids = []
-        original = HyperConnectionHybridLayer._call_inner_transformer_layer_without_local_bda
+        original = _DummyHybridLayer.layer_interface
 
-        def record_input_ids(
-            layer,
-            hidden_states,
-            attention_mask,
-            inference_context,
-            rotary_pos_emb,
-            sequence_len_offset,
-            packed_seq_params,
-            padding_mask,
-            input_ids=None,
-            mhc_recompute_manager=None,
-        ):
-            seen_input_ids.append(input_ids)
-            return original(
-                layer,
-                hidden_states,
-                attention_mask,
-                inference_context,
-                rotary_pos_emb,
-                sequence_len_offset,
-                packed_seq_params,
-                padding_mask,
-                input_ids,
-                mhc_recompute_manager,
-            )
+        def record_input_ids(layer, hidden_states, aux_inputs):
+            seen_input_ids.append(aux_inputs.input_ids)
+            assert aux_inputs.recompute.mhc_manager is None
+            return original(layer, hidden_states, aux_inputs)
 
-        monkeypatch.setattr(
-            HyperConnectionHybridLayer,
-            "_call_inner_transformer_layer_without_local_bda",
-            record_input_ids,
-        )
+        monkeypatch.setattr(_DummyHybridLayer, "layer_interface", record_input_ids)
 
         output = stack(hidden_states, attention_mask=None, input_ids=input_ids)
         output.float().sum().backward()
 
         assert len(seen_input_ids) == 2
-        assert all(captured is None for captured in seen_input_ids)
+        assert all(captured is input_ids for captured in seen_input_ids)
 
     @pytest.mark.parametrize("recompute_method", ["uniform", "block"])
     @pytest.mark.parametrize(
@@ -697,10 +707,10 @@ class TestHybridStackMHC:
         monkeypatch.setattr(layer.hyper_connection, "forward", fake_hyper_connection_forward)
         monkeypatch.setattr(layer.hyper_connection, "fused_h_res_h_post_bda", fake_bda)
 
-        output, _ = layer(hidden_states, attention_mask=None, mhc_recompute_manager=manager)
+        output, _ = layer(hidden_states, AuxInputs(recompute=RecomputeInputs(mhc_manager=manager)))
         assert output is hidden_states
         assert seen_managers == [None]
 
         manager.is_last_layer_in_recompute_block = False
-        layer(hidden_states, attention_mask=None, mhc_recompute_manager=manager)
+        layer(hidden_states, AuxInputs(recompute=RecomputeInputs(mhc_manager=manager)))
         assert seen_managers[-1] is manager

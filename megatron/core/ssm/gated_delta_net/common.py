@@ -33,6 +33,12 @@ from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.utils import (
@@ -178,7 +184,7 @@ def gdn_flops(
     )
 
 
-class _GDNBase(MegatronModule, TwoStageAttentionLayer):
+class _GDNBase(MegatronModule, TwoStageAttentionLayer, LayerInterface):
     """Common base class for the Gated Delta Net (GDN) family of layers.
 
     Hosts everything the GDN variants share: the fused input projection, causal
@@ -483,16 +489,31 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
                 ).uniform_(*self.A_init_range)
                 self.A_log.data.copy_(torch.log(A))
 
+    def forward_pre_attn_and_core_attn_layer_interface(
+        self, hidden_states: torch.Tensor, aux_inputs: AuxInputs
+    ) -> torch.Tensor:
+        """Run the core stage with its named inputs and return its intermediate tensor."""
+        return self.forward_pre_attn_and_core_attn(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
+
+    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Map shared inputs to this core's forward call."""
+        output, bias = self(
+            hidden_states,
+            inference_context=aux_inputs.inference_context,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
+        return output, LayerAuxOutputs(bias=bias)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        *,
         inference_context: Optional[BaseInferenceContext] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
-        sequence_len_offset: Optional[int] = None,
-        *,
-        inference_params: Optional[BaseInferenceContext] = None,
-        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run a GDN variant's recurrence followed by its output projection."""
         if self.recompute_gdn and self.training:
@@ -500,12 +521,8 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             def _checkpointed_forward(hidden_states):
                 norm_out = self.forward_pre_attn_and_core_attn(
                     hidden_states,
-                    attention_mask,
                     inference_context=inference_context,
                     packed_seq_params=packed_seq_params,
-                    sequence_len_offset=sequence_len_offset,
-                    inference_params=inference_params,
-                    **kwargs,
                 )
                 return self.forward_post_core_attn(norm_out)
 
@@ -524,13 +541,7 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             )
 
         norm_out = self.forward_pre_attn_and_core_attn(
-            hidden_states,
-            attention_mask,
-            inference_context=inference_context,
-            packed_seq_params=packed_seq_params,
-            sequence_len_offset=sequence_len_offset,
-            inference_params=inference_params,
-            **kwargs,
+            hidden_states, inference_context=inference_context, packed_seq_params=packed_seq_params
         )
         return self.forward_post_core_attn(norm_out)
 

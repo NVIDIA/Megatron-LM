@@ -14,6 +14,12 @@ from megatron.core.transformer.experimental_attention_variant.dsa_layer_config i
 from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config import (
     CSALayerConfig,
 )
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerOutput,
+    RotaryInputs,
+)
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
@@ -141,6 +147,25 @@ def get_custom_layer_type(layer_config: object) -> type[MegatronModule] | None:
     return layer_type
 
 
+def call_hybrid_layer(
+    layer: MegatronModule, hidden_states: Tensor, aux_inputs: AuxInputs
+) -> LayerOutput:
+    """Run a hybrid layer, adapting existing custom implementations at their boundary."""
+    custom_type = get_custom_layer_type(getattr(layer, "config", None))
+    if custom_type is None or not isinstance(layer, custom_type):
+        return layer.layer_interface(hidden_states, aux_inputs)
+    output = invoke_custom_layer(
+        layer,
+        hidden_states,
+        attention_mask=aux_inputs.attention_mask,
+        rotary_pos_emb=aux_inputs.rotary.pos_emb,
+        packed_seq_params=aux_inputs.packed_seq_params,
+        padding_mask=aux_inputs.padding_mask,
+        input_ids=aux_inputs.input_ids,
+    )
+    return output, LayerAuxOutputs()
+
+
 def invoke_custom_layer(
     layer: MegatronModule,
     hidden_states: Tensor,
@@ -156,14 +181,27 @@ def invoke_custom_layer(
     ``input_ids`` is optional and may be None, including in HybridModel's MTP stacks.
     Custom layers must handle missing IDs; token-dependent MTP execution is not supported.
     """
-    output = layer(
-        hidden_states,
-        attention_mask=attention_mask,
-        rotary_pos_emb=rotary_pos_emb,
-        packed_seq_params=packed_seq_params,
-        padding_mask=padding_mask,
-        input_ids=input_ids,
-    )
+    # A custom subclass may inherit a built-in adapter but override only forward.
+    if "layer_interface" in vars(type(layer)):
+        aux_inputs = AuxInputs(
+            attention_mask=attention_mask,
+            rotary=RotaryInputs(pos_emb=rotary_pos_emb),
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
+            input_ids=input_ids,
+        )
+        output, aux_outputs = layer.layer_interface(hidden_states, aux_inputs)
+        if aux_outputs.bias is not None:
+            raise ValueError("A custom hybrid layer must apply its bias before returning.")
+    else:
+        output = layer(
+            hidden_states,
+            attention_mask=attention_mask,
+            rotary_pos_emb=rotary_pos_emb,
+            packed_seq_params=packed_seq_params,
+            padding_mask=padding_mask,
+            input_ids=input_ids,
+        )
     if not isinstance(output, Tensor) or output.shape != hidden_states.shape:
         raise ValueError("A custom hybrid layer must return a tensor with the input shape.")
     return output

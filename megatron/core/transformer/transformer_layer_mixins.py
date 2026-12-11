@@ -15,6 +15,7 @@ from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.layer_interface import AuxInputs, RotaryInputs
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
@@ -878,16 +879,18 @@ class TECudaGraphHyperConnectionTransformerLayerMixin(TECudaGraphTransformerLaye
                 "owns the carried state."
             )
         nvtx_range_push(suffix="self_attention")
-        attention_output, attention_bias = self.self_attention(
+        attention_output, aux_outputs = self.self_attention.layer_interface(
             input_layernorm_output,
-            attention_mask=attention_mask,
-            rotary_pos_emb=rotary_pos_emb,
-            packed_seq_params=packed_seq_params,
+            AuxInputs(
+                attention_mask=attention_mask,
+                rotary=RotaryInputs(pos_emb=rotary_pos_emb),
+                packed_seq_params=packed_seq_params,
+            ),
         )
         nvtx_range_pop(suffix="self_attention")
-        if attention_bias is None:
+        if aux_outputs.bias is None:
             return (attention_output,)
-        return attention_output, attention_bias
+        return attention_output, aux_outputs.bias
 
     def _prepare_mhc_attention_graph_split_replay(self, hidden_states: Tensor, *args, **kwargs):
         """Run the eager mHC read and bind the attention graph and its eager continuation."""

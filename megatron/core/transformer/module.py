@@ -12,6 +12,7 @@ from torch.nn.parameter import Parameter
 
 from megatron.core import parallel_state
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
@@ -62,10 +63,14 @@ class TwoStageAttentionLayer:
         """Return whether this module instance supports two-stage execution."""
         return True
 
-    def forward_pre_attn_and_core_attn(
-        self, *args: Any, packed_sequence_cp_metadata: Any = None, **kwargs: Any
-    ) -> Any:
-        """Run the pre-attention and core-attention stage."""
+    def forward_pre_attn_and_core_attn(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the native pre-projection stage with the concrete layer's forward inputs."""
+        raise NotImplementedError
+
+    def forward_pre_attn_and_core_attn_layer_interface(
+        self, hidden_states: torch.Tensor, aux_inputs: AuxInputs
+    ):
+        """Adapt shared layer inputs to the native pre-projection stage."""
         raise NotImplementedError
 
     def forward_post_core_attn(self, *args: Any, **kwargs: Any) -> Any:

@@ -169,7 +169,7 @@ def test_kda_forward_backward(two_stage_gates):
             dtype=torch.bfloat16,
             requires_grad=True,
         )
-        output, bias = kda(hidden_states, None)
+        output, bias = kda(hidden_states)
         assert bias is None
         assert output.shape == hidden_states.shape
         assert output.dtype == hidden_states.dtype
@@ -217,8 +217,8 @@ def test_kda_packed_matches_unpacked_cp1(two_stage_gates):
         packed = unpacked.transpose(0, 1).contiguous().reshape(-1, 1, kda.config.hidden_size)
         packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 16, 32])
 
-        unpacked_output, _ = kda(unpacked, None)
-        packed_output, _ = kda(packed, None, packed_seq_params=packed_seq_params)
+        unpacked_output, _ = kda(unpacked)
+        packed_output, _ = kda(packed, packed_seq_params=packed_seq_params)
         torch.testing.assert_close(
             packed_output[:, 0],
             unpacked_output.transpose(0, 1).reshape(-1, kda.config.hidden_size),
@@ -249,8 +249,8 @@ def test_kda_rejects_packed_convolution_fallback(monkeypatch, deterministic_mode
         )
         packed_seq_params = make_test_packed_seq_params(cu_seqlens=[0, 16, 32])
         with pytest.raises(ValueError, match="deterministic_mode=False"):
-            kda(hidden_states, None, packed_seq_params=packed_seq_params)
-        output, _ = kda(hidden_states, None)
+            kda(hidden_states, packed_seq_params=packed_seq_params)
+        output, _ = kda(hidden_states)
         assert torch.isfinite(output).all()
     finally:
         Utils.destroy_model_parallel()
@@ -301,7 +301,7 @@ def test_kda_selective_recompute(recompute_module, two_stage_gates):
     try:
 
         def run(module, hidden_states):
-            output, _ = module(hidden_states, None)
+            output, _ = module(hidden_states)
             output.float().sum().backward()
             grads = {
                 name: parameter.grad.detach().clone()
@@ -402,7 +402,7 @@ def test_kda_cp2_packed_with_physical_padding_matches_cp1(two_stage_gates):
             .requires_grad_(True)
         )
         reference_output, reference_bias = reference_kda(
-            reference_input, None, packed_seq_params=packed_seq_params
+            reference_input, packed_seq_params=packed_seq_params
         )
         assert reference_bias is None
         reference_output.float().sum().backward()
@@ -437,7 +437,7 @@ def test_kda_cp2_packed_with_physical_padding_matches_cp1(two_stage_gates):
         parallel_input = get_packed_tensor_on_this_cp_rank(hidden_states_sbhd)
         parallel_input = parallel_input.detach().requires_grad_(True)
         parallel_output, parallel_bias = parallel_kda(
-            parallel_input, None, packed_seq_params=packed_seq_params
+            parallel_input, packed_seq_params=packed_seq_params
         )
         assert parallel_bias is None
         parallel_output.float().sum().backward()

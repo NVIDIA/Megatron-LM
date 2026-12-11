@@ -19,6 +19,12 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_rout
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.transformer.layer_interface import (
+    AuxInputs,
+    LayerAuxOutputs,
+    LayerInterface,
+    LayerOutput,
+)
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
@@ -262,7 +268,7 @@ def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> f
     return routed + shared
 
 
-class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
+class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer, LayerInterface):
     """Mixture of Experts layer.
 
     This layer implements a Mixture of Experts model, where each token is routed to a
@@ -775,6 +781,17 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         probs, routing_map = self.route(hidden_states)
         hidden_states, probs, residual = self.preprocess(hidden_states, probs, routing_map)
         return hidden_states, probs, residual
+
+    def layer_interface(self, hidden_states: torch.Tensor, aux_inputs: AuxInputs) -> LayerOutput:
+        """Map shared inputs to this core's forward call."""
+        output, bias = self(
+            hidden_states,
+            padding_mask=aux_inputs.padding_mask,
+            input_ids=aux_inputs.input_ids,
+            replay_topk_idx=aux_inputs.replay_topk_idx,
+            packed_seq_params=aux_inputs.packed_seq_params,
+        )
+        return output, LayerAuxOutputs(bias=bias)
 
     def forward(
         self,
