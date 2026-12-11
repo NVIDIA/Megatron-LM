@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import contextlib
 import gc
@@ -39,7 +39,7 @@ from megatron.training.training import (
 )
 from megatron.training.utils import get_device_arch_version
 from tests.unit_tests.dist_checkpointing import TempNamedDir
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
 
 _SEED = 1234
 fp8_available, reason_for_no_fp8 = check_fp8_support()
@@ -124,6 +124,7 @@ class TestFP8Param:
             share_embeddings_and_output_weights=not args.untie_embeddings_and_output_weights,
             position_embedding_type=args.position_embedding_type,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def _on_model_built(self, model_chunks, optimizer, args):
@@ -312,16 +313,16 @@ class TestFP8Param:
         else:
             gpt_model, optimizer, _ = setup_model_and_optimizer(
                 ModelType.encoder_or_decoder,
-                self.model_provider,
                 cfg_container=cfg_container,
                 pg_collection=pg_collection,
             )
         assert len(gpt_model) == 1  # Assume only one model in the model provider.
         if cfg_container.optimizer.use_layer_wise_distributed_optimizer:
             has_param_layout = getattr(gpt_model[0], "full_param_layout", None) is not None
-            assert has_param_layout == args.use_layer_wise_param_layout, (
+            requested = cfg_container.optimizer.layer_wise_param_layout
+            assert has_param_layout, (
                 "LayerWise test did not enter the requested parameter-layout path: "
-                f"requested={args.use_layer_wise_param_layout}, actual={has_param_layout}"
+                f"requested={requested}, actual={has_param_layout}"
             )
         self._on_model_built(gpt_model, optimizer, args)
 
@@ -625,6 +626,44 @@ class TestFP8Param:
         self.run_test(tp_size=tp_size, recipe="mxfp8", **kwargs)
 
     @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.skipif(not is_te_min_version("2.4.0.dev0"), reason="TE 2.4.0.dev0 is required")
+    @pytest.mark.skipif(
+        Version(os.getenv('NVIDIA_PYTORCH_VERSION', "24.01")) <= Version("25.05"),
+        reason="Layer-wise optimizer is not supported on LTS",
+    )
+    @pytest.mark.parametrize("tp_size", [2])
+    @pytest.mark.parametrize("recipe", ["blockwise", "mxfp8"])
+    @pytest.mark.parametrize("param_layout", ["compact", "padded"])
+    @pytest.mark.parametrize("dp_overlap", [(False, False), (True, True)])
+    def test_muon_layer_wise_fp8_param_gather(self, tp_size, recipe, param_layout, dp_overlap):
+        """Muon with either parameter layout trains FP8 params like BF16 params.
+
+        The compact layout gathers whole params as BF16 staged from the owners'
+        FP32 masters and requantizes on every rank, so the FP8-param run must follow the
+        BF16-param run (FP8 compute in both). The padded layout keeps main's
+        MXFP8 path through the reused grad buffer and rejects blockwise FP8 param gather.
+
+        dp_overlap: (overlap_param_gather, overlap_grad_reduce)
+        """
+        arch = get_device_arch_version()
+        if recipe == "blockwise" and arch != 9:
+            pytest.skip("blockwise is only supported on Hopper architecture")
+        if recipe == "mxfp8" and arch < 10:
+            pytest.skip("MXFP8 is supported since Blackwell architecture")
+        if recipe == "blockwise" and param_layout == "padded":
+            pytest.skip("The padded layout rejects blockwise FP8 param gather")
+        kwargs = {
+            "optimizer": "muon",
+            "muon_tp_mode": "duplicated",
+            "layer_wise_param_layout": param_layout,
+            "overlap_param_gather": dp_overlap[0],
+            "overlap_grad_reduce": dp_overlap[1],
+            "num_steps": 20,
+        }
+        self.run_test(tp_size=tp_size, recipe=recipe, **kwargs)
+
+    @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(
         get_device_arch_version() < 10, reason="MXFP8 is supported since Blackwell architecture"
     )
@@ -867,6 +906,7 @@ class TestFP8Param:
             # and gathered before the state dict is taken.
             force_param_sync(model, optimizer=optimizer)
             saved_state = self.quantized_param_state(model[0])
+            sync_checkpoint_config(get_args())
             save_checkpoint(3, model, optimizer, opt_param_scheduler, 0)
             torch.distributed.barrier()
 
@@ -875,6 +915,7 @@ class TestFP8Param:
             args, model, optimizer, opt_param_scheduler = self.setup_checkpoint_case(
                 tp_size, recipe, str(ckpt_dir), **kwargs
             )
+            sync_checkpoint_config(get_args())
             iteration, _ = load_checkpoint(
                 model, optimizer, opt_param_scheduler, strict=True, restore_training_state=True
             )
@@ -935,6 +976,7 @@ class TestFP8Param:
             self.run_train_steps(args, model, optimizer, num_steps=2)
             force_param_sync(model, optimizer=optimizer)
             saved_state = self.quantized_param_state(model[0])
+            sync_checkpoint_config(get_args())
             save_checkpoint(2, model, optimizer, opt_param_scheduler, 0)
             torch.distributed.barrier()
 
@@ -953,6 +995,7 @@ class TestFP8Param:
                 )
                 args.load = str(ckpt_dir)
                 try:
+                    sync_checkpoint_config(get_args())
                     iteration, _ = load_checkpoint(model, None, None, strict=True)
                 except Exception:
                     # A failure on one rank only leaves the other rank waiting in a collective

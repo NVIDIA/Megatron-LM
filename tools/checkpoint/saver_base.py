@@ -63,6 +63,10 @@ class MegatronCheckpointSaverBase:
             args_to_keep = ['tensor_model_parallel_size', 'pipeline_model_parallel_size', 'expert_model_parallel_size', 'world_size', 'params_dtype',
                             'tensor_parallel_num_weight_shards', 'gtp_weight_remat_size',
                             'expert_tensor_parallel_num_weight_shards', 'expert_gtp_weight_remat_size',
+                            # Resolved from the target parallelism in validate_args; a source
+                            # checkpoint saved at TP=1 carries 1 and would fail validation
+                            # against a TP>1 sequence-parallel target.
+                            'tensor_parallel_num_sequence_shards', 'gtp_remat_num_sequence_shards',
                             'num_layers_per_virtual_pipeline_stage', 'virtual_pipeline_model_parallel_size',
                             'masked_softmax_fusion', 'bias_gelu_fusion', 'bias_dropout_fusion',
                             'sequence_parallel',
@@ -135,6 +139,14 @@ class MegatronCheckpointSaverBase:
 
         self.margs = margs
 
+    def build_model_config(self):
+        """Select the model family before initializing shared runtime services."""
+        from megatron.training.argument_utils import model_config_from_args
+        from megatron.training.models import BertModelConfig
+
+        config_cls = BertModelConfig if self.md.model_type == "BERT" else None
+        return model_config_from_args(self.margs, model_config_cls=config_cls)
+
     def initialize_megatron_env(self):
         """
         Initialize Megatron global variables and fused kernels.
@@ -151,7 +163,7 @@ class MegatronCheckpointSaverBase:
             print(f"Unable to import required Megatron modules: {e}")
             sys.exit(1)
 
-        self.cfg = inference_cfg_container_from_args(self.margs, build_model_config=False)
+        self.cfg = inference_cfg_container_from_args(self.margs, self.build_model_config())
         set_global_variables(self.margs, self.cfg, build_tokenizer=self.build_tokenizer)
 
         # Megatron args. (i.e., 'margs')
@@ -421,6 +433,10 @@ class MegatronCheckpointSaverBase:
             return full_word_embed
 
         full_word_embed = pad_weight(orig_word_embed, self.md.true_vocab_size)
+
+        # Target TP padding can differ from the source checkpoint captured at startup.
+        self.cfg.model.vocab_size = self.cfg.tokenizer.padded_vocab_size
+        self.cfg.model.should_pad_vocab = False
 
         # Split into new tensor model parallel sizes
         out_word_embed = torch.chunk(full_word_embed, self.args.target_tensor_parallel_size, dim=0)

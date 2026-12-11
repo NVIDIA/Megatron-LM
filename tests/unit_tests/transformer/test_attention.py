@@ -1,5 +1,6 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
+import contextlib
 import copy
 from unittest import mock
 
@@ -16,8 +17,14 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.attention import Attention, SelfAttention
+from megatron.core.transformer.attention import (
+    Attention,
+    SelfAttention,
+    SelfAttentionSubmodules,
+    _fa4_can_split_kv,
+)
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.parallel_test_utils import _test_parallel_attention_correctness
@@ -32,6 +39,7 @@ except ImportError:
     HAVE_FUSED_QKV_ROPE = False
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("output_gate", [False, True])
 class TestParallelAttention:
 
@@ -52,6 +60,9 @@ class TestParallelAttention:
             self.transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
 
     def teardown_method(self):
@@ -66,6 +77,53 @@ class TestParallelAttention:
             assert num_weights == 82816
         else:
             assert num_weights == 66304
+
+    @pytest.mark.parametrize('missing_group', ['tp', 'cp'])
+    def test_constructor_rejects_omitted_process_group(self, missing_group):
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        delattr(pg_collection, missing_group)
+        with pytest.raises(ValueError, match=f'must have {missing_group} process group'):
+            SelfAttention(
+                self.transformer_config,
+                get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+                layer_number=1,
+                pg_collection=pg_collection,
+            )
+
+    def test_constructor_rejects_none_process_groups(self):
+        """A group that is present but None is as unusable as an omitted one."""
+        submodules = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
+
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        pg_collection.tp = None
+        with pytest.raises(ValueError, match='non-None tp process group'):
+            SelfAttention(
+                self.transformer_config, submodules, layer_number=1, pg_collection=pg_collection
+            )
+
+        # cp may be None only while context parallelism is off for the module.
+        context_parallel_config = copy.copy(self.transformer_config)
+        context_parallel_config.context_parallel_size = 2
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        pg_collection.cp = None
+        with pytest.raises(ValueError, match='non-None cp process group'):
+            SelfAttention(
+                context_parallel_config, submodules, layer_number=1, pg_collection=pg_collection
+            )
+
+    def test_constructor_requires_dp_group_for_test_mode_qk_layernorm(self):
+        """The realtime consistency check reads the DP group; fail at build, not on first forward."""
+        test_mode_config = copy.copy(self.transformer_config)
+        test_mode_config.test_mode = True
+        test_mode_config.qk_layernorm = True
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp', 'cp'])
+        with pytest.raises(ValueError, match='requires a dp process group'):
+            SelfAttention(
+                test_mode_config,
+                get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+                layer_number=1,
+                pg_collection=pg_collection,
+            )
 
     def test_cpu_forward(self):
         # we can't currently do this because the global memory buffer is on GPU
@@ -146,6 +204,9 @@ class TestParallelAttention:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         config = checkpointed_parallel_attention.config
 
@@ -173,6 +234,7 @@ class TestParallelAttention:
         assert bias.shape[0] == config.hidden_size
 
 
+@pytest.mark.single_rank
 @pytest.mark.skipif(not is_te_min_version("2.9.0"), reason="QK clipping requires TE >= 2.9.0")
 class TestClipQK:
 
@@ -196,6 +258,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
 
         with pytest.raises(ValueError, match="qk_clip option needs to be enabled"):
@@ -216,6 +281,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
 
         with pytest.raises(ValueError, match="current_max_attn_logits is None"):
@@ -236,6 +304,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         attention.cuda()
 
@@ -270,6 +341,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         attention.cuda()
 
@@ -305,6 +379,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         attention.cuda()
 
@@ -339,6 +416,9 @@ class TestClipQK:
             transformer_config,
             get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
             layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
         )
         attention.cuda()
 
@@ -546,6 +626,7 @@ def test_parallel_attention_correctness_num_query_groups_less_than_tp_size(
     )
 
 
+@pytest.mark.single_rank
 def test_qk_layernorm_from_config_fallback():
     """config.qk_layernorm=True with spec q/k_layernorm=None builds TENorm."""
     te_pytorch = pytest.importorskip("transformer_engine.pytorch")
@@ -563,19 +644,27 @@ def test_qk_layernorm_from_config_fallback():
         )
         base = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
         submodules = replace(base, q_layernorm=None, k_layernorm=None)
-        attn = SelfAttention(config, submodules, layer_number=1)
+        attn = SelfAttention(
+            config,
+            submodules,
+            layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
+        )
         assert isinstance(attn.q_layernorm, te_pytorch.LayerNorm)
         assert isinstance(attn.k_layernorm, te_pytorch.LayerNorm)
     finally:
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 def test_qk_l2_norm_from_config_fallback():
     """config.qk_l2_norm=True with spec q/k_layernorm=None builds L2Norm."""
     pytest.importorskip("transformer_engine.pytorch")
     from dataclasses import replace
 
-    from megatron.core.transformer.torch_norm import L2Norm
+    from megatron.core.ops.norm.torch_norm import L2Norm
 
     Utils.initialize_model_parallel(1, 1)
     model_parallel_cuda_manual_seed(123)
@@ -589,19 +678,27 @@ def test_qk_l2_norm_from_config_fallback():
         )
         base = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
         submodules = replace(base, q_layernorm=None, k_layernorm=None)
-        attn = SelfAttention(config, submodules, layer_number=1)
+        attn = SelfAttention(
+            config,
+            submodules,
+            layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
+        )
         assert isinstance(attn.q_layernorm, L2Norm)
         assert isinstance(attn.k_layernorm, L2Norm)
     finally:
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 def test_qk_layernorm_spec_config_mismatch_raises():
     """Spec sets a concrete norm but config disables qk_layernorm/qk_l2_norm -> ValueError."""
     pytest.importorskip("transformer_engine")
     from dataclasses import replace
 
-    from megatron.core.transformer.torch_norm import L2Norm
+    from megatron.core.ops.norm.torch_norm import L2Norm
 
     Utils.initialize_model_parallel(1, 1)
     model_parallel_cuda_manual_seed(123)
@@ -612,11 +709,19 @@ def test_qk_layernorm_spec_config_mismatch_raises():
         base = get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules
         submodules = replace(base, q_layernorm=L2Norm, k_layernorm=L2Norm)
         with pytest.raises(ValueError, match="qk_layernorm"):
-            SelfAttention(config, submodules, layer_number=1)
+            SelfAttention(
+                config,
+                submodules,
+                layer_number=1,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                    required_pgs=['tp', 'cp', 'dp']
+                ),
+            )
     finally:
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 class TestFlashDecodeSoftcapPlumbing:
     """The direct flash-attention paths bypass core_attention, so the cap must be passed there.
 
@@ -660,6 +765,7 @@ class TestFlashDecodeSoftcapPlumbing:
         assert "softcap" not in kwargs
 
 
+@pytest.mark.single_rank
 class TestFlashAttention3SoftcapWrapper:
     """The FA3 wrapper filters kwargs against the runtime signature, which can drop the cap.
 
@@ -715,6 +821,7 @@ class TestFlashAttention3SoftcapWrapper:
         self._wrapper(None, fake_forward)
 
 
+@pytest.mark.single_rank
 class TestFlashDecodeAndPrefillSoftcap:
     """The cap must reach every kernel flash_decode_and_prefill can dispatch to.
 
@@ -781,6 +888,7 @@ class TestFlashDecodeAndPrefillSoftcap:
         assert "softcap" not in self._drive(site, None)
 
 
+@pytest.mark.single_rank
 class TestFlashMLASoftcapRejected:
     """FlashMLA has no softcap support, so the combination must fail rather than half-apply.
 
@@ -815,3 +923,106 @@ class TestFlashMLASoftcapRejected:
                 block_table=torch.zeros(2, 4, dtype=torch.int32),
                 is_decode_only=True,
             )
+
+
+@pytest.mark.single_rank
+class TestFlashAttention4NumSplits:
+    """FA4 is asked to split the KV sequence only where it can.
+
+    As of flash-attn-4 4.0.0b36, FA4 splits KV only on SM100/SM110; its Hopper forward asserts
+    against split-KV, which dynamic inference triggers past ~512 KV tokens, or at any length
+    under CUDA graphs.
+    """
+
+    @classmethod
+    def setup_class(cls):
+        # Attention needs real tensor- and context-parallel groups; a single rank's suffice.
+        Utils.initialize_model_parallel(1, 1)
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
+    @pytest.fixture(autouse=True)
+    def _fresh_device_cache(self):
+        _fa4_can_split_kv.cache_clear()
+        yield
+        _fa4_can_split_kv.cache_clear()
+
+    def test_cpu_initialization_does_not_query_the_device(self):
+        """A layer built under CPU initialization leaves the CUDA device alone."""
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=128,
+            num_attention_heads=4,
+            flash_attention_version=4,
+            use_cpu_initialization=True,
+        )
+        submodules = SelfAttentionSubmodules(
+            linear_qkv=IdentityOp, core_attention=IdentityOp, linear_proj=IdentityOp
+        )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch(
+                "torch.cuda.current_device",
+                side_effect=AssertionError("CPU initialization queried the CUDA device"),
+            ),
+        ):
+            SelfAttention(
+                config,
+                submodules,
+                layer_number=1,
+                attn_mask_type=AttnMaskType.causal,
+                pg_collection=pg_collection,
+            )
+
+    @pytest.mark.parametrize("is_decode_only", [False, True], ids=["prefill", "decode"])
+    @pytest.mark.parametrize("batch_invariant_mode", [False, True])
+    @pytest.mark.parametrize(
+        "capability",
+        [(8, 0), (9, 0), (10, 0), (11, 0), (12, 0)],
+        ids=["sm80", "sm90", "sm100", "sm110", "sm120"],
+    )
+    def test_fa4_num_splits(self, capability, batch_invariant_mode, is_decode_only):
+        """FA4's split heuristic (num_splits=0) runs only on SM100/SM110 and not batch-invariant."""
+        config = TransformerConfig(
+            num_layers=1, hidden_size=128, num_attention_heads=4, flash_attention_version=4
+        )
+        submodules = SelfAttentionSubmodules(
+            linear_qkv=IdentityOp, core_attention=IdentityOp, linear_proj=IdentityOp
+        )
+        attn = SelfAttention(
+            config,
+            submodules,
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"]),
+        ).eval()
+        attn.batch_invariant_mode = batch_invariant_mode
+        kernel = mock.Mock(return_value=(torch.zeros(2, 4, 8), torch.zeros(4, 2)))
+        with contextlib.ExitStack() as stack:
+            # Fake the compute capability of the device the (CPU) test tensors stand for.
+            stack.enter_context(mock.patch("torch.cuda.is_available", return_value=True))
+            stack.enter_context(
+                mock.patch("torch.cuda.get_device_capability", return_value=capability)
+            )
+            stack.enter_context(mock.patch("megatron.core.transformer.attention.HAVE_FA4", True))
+            stack.enter_context(
+                mock.patch("megatron.core.transformer.attention.flash_attn4_varlen_func", kernel)
+            )
+            attn.flash_decode_and_prefill(
+                q=torch.zeros(2, 1, 4, 8),
+                k=torch.zeros(2, 256, 4, 8),
+                v=torch.zeros(2, 256, 4, 8),
+                max_seqlen_q=1 if is_decode_only else 2,
+                max_seqlen_k=1024,
+                cu_seqlens_q=torch.tensor([0, 1, 2], dtype=torch.int32),
+                cu_seqlens_k=torch.tensor([0, 2, 4], dtype=torch.int32),
+                seqlens_k=torch.tensor([2, 2], dtype=torch.int32),
+                block_table=torch.zeros(2, 4, dtype=torch.int32),
+                is_decode_only=is_decode_only,
+            )
+        kernel.assert_called_once()
+        can_split = capability[0] in (10, 11) and not batch_invariant_mode
+        assert kernel.call_args.kwargs["num_splits"] == (0 if can_split else 1)

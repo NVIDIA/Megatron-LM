@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Tests for loading GPT checkpoints into HybridModel runs.
 
@@ -42,10 +42,13 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.models.hybrid.layers.utils import create_layer_config
+from megatron.core.models.multimodal.llava_model import LLaVAModel
 from megatron.core.num_microbatches_calculator import (
     destroy_num_microbatches_calculator,
     init_num_microbatches_calculator,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import parse_args
@@ -54,22 +57,36 @@ from megatron.training.checkpointing import (
     load_checkpoint,
     save_checkpoint,
 )
+from megatron.training.global_vars import get_run_config
+from megatron.training.models import GPTModelConfig, HybridModelConfig, LLaVAModelConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.dist_checkpointing.utils import (
     init_checkpointing_mock_args,
     setup_model_and_optimizer,
 )
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, make_flops_test_layer, sync_checkpoint_config
 
 
 class TestGPTCompatLayerMaps:
+    @pytest.mark.parametrize("canonical", [{}, {"hybrid_layer_pattern": None}])
+    def test_old_bridge_hybrid_config_uses_regular_load_path(self, canonical):
+        runtime_model = object.__new__(HybridModel)
+        checkpoint_model = {"hybrid_override_pattern": "M*-", **canonical}
+        assert _maybe_setup_gpt_to_hybrid_load(
+            mock.Mock(),
+            SimpleNamespace(),
+            [runtime_model],
+            load_optim=True,
+            saved_save_optim=True,
+            checkpoint_model=checkpoint_model,
+        ) == (None, False)
+
     def test_metadata_less_bridge_checkpoint_uses_regular_load_path(self):
         runtime_model = object.__new__(HybridModel)
 
-        assert _maybe_setup_gpt_to_hybrid_load(mock.Mock(), SimpleNamespace(), [runtime_model]) == (
-            None,
-            False,
-        )
+        assert _maybe_setup_gpt_to_hybrid_load(
+            mock.Mock(), SimpleNamespace(), [runtime_model], load_optim=True, saved_save_optim=True
+        ) == (None, False)
 
     def test_pairs_positions_in_pattern_order(self):
         maps = gpt_compatible_layer_maps('M*-M*-')
@@ -362,6 +379,7 @@ def initialize_gpt_model(seed, num_gpt_layers, parallel, moe, glu=False):
         post_process=ps.is_pipeline_last_stage(),
         position_embedding_type='rope',
         share_embeddings_and_output_weights=True,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     with torch.no_grad():
         for param in model.parameters():
@@ -385,6 +403,7 @@ def initialize_hybrid_model(seed, pattern, parallel, moe, glu=False):
         post_process=ps.is_pipeline_last_stage(),
         position_embedding_type='rope',
         share_embeddings_and_output_weights=True,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
 
 
@@ -422,6 +441,68 @@ def _drop_extra_state(plain_state_dict):
 class TestGPTToHybridLoad:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize('config_list', [False, True], ids=['pattern', 'config-list'])
+    def test_resume_with_dedicated_encoder_stage(
+        self, tmp_path_dist_ckpt, run_config, monkeypatch, config_list
+    ):
+        Utils.initialize_model_parallel(1, 2)
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=8,
+            num_attention_heads=2,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.float32,
+        )
+        if config_list:
+            run_config.model = HybridModelConfig(
+                transformer=config,
+                hybrid_layer_config_list=[create_layer_config(config, symbol) for symbol in '*-'],
+            )
+        else:
+            run_config.model = LLaVAModelConfig(
+                transformer=config, seq_length=4, hybrid_layer_pattern='*-'
+            )
+        encoder_only = ps.is_pipeline_first_stage()
+        projection = torch.nn.Linear(8, 8, bias=False, device='cuda')
+        # Keep one parameter per rank under its native multimodal checkpoint key.
+        decoder = (
+            None
+            if encoder_only
+            else make_flops_test_layer(
+                HybridModel,
+                config,
+                output_layer=projection,
+                post_process=True,
+                share_embeddings_and_output_weights=False,
+            )
+        )
+        chunk = make_flops_test_layer(
+            LLaVAModel,
+            config,
+            add_encoder=encoder_only,
+            add_decoder=not encoder_only,
+            language_model=decoder,
+            vision_model=projection if encoder_only else None,
+            _allow_llm_only_checkpoint=False,
+        )
+        monkeypatch.setattr('megatron.training.checkpointing.get_args', lambda: None)
+        run_config.checkpoint.save_tokenizer_assets = False
+        run_config.checkpoint.save_rng = False
+        with (
+            TempNamedDir(tmp_path_dist_ckpt / 'hybrid_encoder_resume') as ckpt_dir,
+            torch.no_grad(),
+        ):
+            weight = 1 if encoder_only else 2
+            projection.weight.fill_(weight)
+            save_checkpoint(3, [chunk], None, None, 0, save=str(ckpt_dir), ckpt_format='torch_dist')
+            projection.weight.zero_()
+            iteration, _ = load_checkpoint(
+                [chunk], None, None, load_dir=str(ckpt_dir), ckpt_format='torch_dist'
+            )
+            assert iteration == 3
+            assert torch.all(projection.weight == weight)
 
     @pytest.mark.internal
     @pytest.mark.parametrize(
@@ -559,6 +640,7 @@ def gpt_provider_for_opt(
         post_process=post_process,
         position_embedding_type='rope',
         share_embeddings_and_output_weights=True,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
 
 
@@ -578,6 +660,7 @@ def hybrid_provider_for_opt(
         post_process=post_process,
         position_embedding_type='rope',
         share_embeddings_and_output_weights=True,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
 
 
@@ -633,7 +716,7 @@ def _unwrap_interop_model(model):
     return model
 
 
-def _configure_checkpoint_args(args, ckpt_dir, parallel, moe, use_megatron_fsdp):
+def _configure_checkpoint_args(args, ckpt_dir, parallel, moe, use_megatron_fsdp, model):
     init_checkpointing_mock_args(args, ckpt_dir, fully_parallel=not use_megatron_fsdp)
     _set_checkpoint_parallel_args(args, parallel, moe)
     args.use_distributed_optimizer = True
@@ -643,6 +726,20 @@ def _configure_checkpoint_args(args, ckpt_dir, parallel, moe, use_megatron_fsdp)
     args.dist_ckpt_optim_fully_reshardable = not use_megatron_fsdp
     args.hidden_size = _OPT_HIDDEN
     args.num_attention_heads = _OPT_HEADS
+    # Checkpoint architecture and layout now come from the model config, not mock args.
+    runtime_model = _unwrap_interop_model(model[0])
+    config_type = HybridModelConfig if isinstance(runtime_model, HybridModel) else GPTModelConfig
+    model_kwargs = dict(
+        transformer=runtime_model.config,
+        vocab_size=runtime_model.vocab_size,
+        should_pad_vocab=False,
+        seq_length=runtime_model.max_sequence_length,
+        position_embedding_type=runtime_model.position_embedding_type,
+        share_embeddings_and_output_weights=runtime_model.share_embeddings_and_output_weights,
+    )
+    if isinstance(runtime_model, HybridModel):
+        model_kwargs['hybrid_layer_pattern'] = runtime_model.hybrid_layer_pattern
+    get_run_config().model = config_type(**model_kwargs)
 
 
 def _run_gpt_to_hybrid_optimizer_load(
@@ -685,8 +782,11 @@ def _run_gpt_to_hybrid_optimizer_load(
                 initialize_fn=partial(gpt_provider_for_opt, num_gpt_layers=num_gpt_layers, moe=moe),
             )
             _seed_optimizer_moments(gpt_optimizer, seed=3)
-            _configure_checkpoint_args(mock_args, ckpt_dir, src_parallel, moe, use_megatron_fsdp)
+            _configure_checkpoint_args(
+                mock_args, ckpt_dir, src_parallel, moe, use_megatron_fsdp, gpt_model
+            )
             mock_args.num_layers = num_gpt_layers
+            sync_checkpoint_config(mock_args)
             save_checkpoint(10, gpt_model, gpt_optimizer, None, 0)
             Utils.destroy_model_parallel()
 
@@ -715,7 +815,9 @@ def _run_gpt_to_hybrid_optimizer_load(
             model_before = _model_parameter_snapshot(hybrid_module)
             moments_before = _optimizer_moment_fingerprint(hybrid_optimizer)
 
-            _configure_checkpoint_args(mock_args, ckpt_dir, dest_parallel, moe, use_megatron_fsdp)
+            _configure_checkpoint_args(
+                mock_args, ckpt_dir, dest_parallel, moe, use_megatron_fsdp, hybrid_model
+            )
             mock_args.finetune = finetune
             mock_args.hybrid_layer_pattern = pattern
             mock_args.num_layers = len(pattern.replace('|', ''))
@@ -729,6 +831,7 @@ def _run_gpt_to_hybrid_optimizer_load(
                     data_parallel_size=data_parallel_size,
                 )
             try:
+                sync_checkpoint_config(mock_args)
                 iteration, _ = load_checkpoint(
                     hybrid_model, hybrid_optimizer, None, restore_training_state=True
                 )
@@ -797,6 +900,13 @@ class TestGPTToHybridOptimizerLoad:
 
 
 class TestGPTToHybridFSDPLoad:
+    # Keep each case's NCCL groups alive for the rest of the class (tests/unit_tests/conftest.py).
+    # Every case builds equal device meshes, and DTensor caches meshes by value, so a later case's
+    # FSDP DTensors can resolve an earlier case's mesh groups. With those destroyed when the
+    # earlier case ended, the later cases failed on some ranks with "Could not resolve the process
+    # group registered under the name ...".
+    keep_nccl_process_groups = True
+
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
