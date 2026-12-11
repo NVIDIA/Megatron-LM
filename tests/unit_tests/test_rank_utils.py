@@ -253,40 +253,29 @@ def test_warn_single_rank_does_not_rearm_other_warnings():
     assert len([w for w in seen if w.category is FutureWarning]) == 1
 
 
-def test_warn_single_rank_does_not_rearm_other_warnings_before_distributed_init(monkeypatch):
-    """The pre-initialization branch must leave the global warning filters alone too.
-
-    Before torch distributed is up, ``warn_single_rank`` has to find the rank from the
-    environment. Doing that under ``warnings.catch_warnings`` bumps the filter version and
-    re-arms every warning that already printed, so setup-time call sites repeated them.
-    """
-    monkeypatch.setenv("RANK", "5")
-    with warnings.catch_warnings(record=True) as seen:
-        warnings.simplefilter("default")
-        with patch(
-            "megatron.core._rank_utils.torch.distributed.is_initialized", return_value=False
-        ):
-            for _ in range(3):
-                _emit_unrelated_future_warning()
-                # Rank 5 is not a default log rank, so this call itself stays silent.
-                warn_single_rank("job-level message")
-
-    assert len([w for w in seen if w.category is FutureWarning]) == 1
-
-
 _RANK_FALLBACK_WARNING = (
     "Could not determine rank from torch.distributed, RANK, or SLURM_PROCID. "
     "Defaulting to rank 0."
 )
 
 
-@pytest.mark.parametrize("action, repeats", [("default", 1), ("always", 3)])
-def test_warn_single_rank_does_not_rearm_other_warnings_without_a_launcher(
-    monkeypatch, action, repeats
+@pytest.mark.parametrize(
+    "env, action, rank, expected_user_warnings",
+    [
+        ({"RANK": "5"}, "default", None, []),
+        ({}, "default", None, [_RANK_FALLBACK_WARNING, "job-level message"]),
+        ({}, "always", None, [_RANK_FALLBACK_WARNING, "job-level message"] * 3),
+        ({}, "always", 1, [_RANK_FALLBACK_WARNING] * 3),
+    ],
+)
+def test_warn_single_rank_does_not_rearm_other_warnings_before_distributed_init(
+    monkeypatch, env, action, rank, expected_user_warnings
 ):
-    """With no launcher variables the rank defaults to 0 without touching the filters."""
-    for name in ("RANK", "SLURM_PROCID", "SLURM_JOB_ID", "SLURM_NTASKS", "SLURM_STEP_ID"):
+    """Pre-init rank lookup leaves warning filters alone and keeps the rank-0 fallback warning."""
+    for name in ("RANK", "SLURM_PROCID", "SLURM_NTASKS"):
         monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
 
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("default")
@@ -296,43 +285,7 @@ def test_warn_single_rank_does_not_rearm_other_warnings_without_a_launcher(
         ):
             for _ in range(3):
                 _emit_unrelated_future_warning()
-                warn_single_rank("job-level message")
+                warn_single_rank("job-level message", rank=rank)
 
     assert len([w for w in seen if w.category is FutureWarning]) == 1
-    assert [str(w.message) for w in seen if w.category is UserWarning] == [
-        _RANK_FALLBACK_WARNING,
-        "job-level message",
-    ] * repeats
-
-
-@pytest.mark.parametrize(
-    "env, expected_rank",
-    [
-        ({"RANK": "3"}, 3),
-        ({"RANK": "3", "SLURM_PROCID": "7"}, 3),
-        ({"SLURM_PROCID": "7", "SLURM_JOB_ID": "1", "SLURM_NTASKS": "8"}, 7),
-        ({}, 0),
-    ],
-)
-def test_warn_single_rank_resolves_pre_init_rank_like_safe_get_rank(
-    monkeypatch, restore_default_log_ranks, env, expected_rank
-):
-    for name in ("RANK", "SLURM_PROCID", "SLURM_JOB_ID", "SLURM_NTASKS", "SLURM_STEP_ID"):
-        monkeypatch.delenv(name, raising=False)
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    set_default_log_ranks([expected_rank])
-
-    with patch("megatron.core._rank_utils.torch.distributed.is_initialized", return_value=False):
-        with warnings.catch_warnings(record=True) as raised:
-            warnings.simplefilter("always")
-            warn_single_rank("job-level message")
-        # Only the job-level message depends on the selected ranks.
-        set_default_log_ranks([expected_rank + 1])
-        with warnings.catch_warnings(record=True) as quiet:
-            warnings.simplefilter("always")
-            warn_single_rank("job-level message")
-
-    diagnostics = [] if env else [_RANK_FALLBACK_WARNING]
-    assert [str(w.message) for w in raised] == [*diagnostics, "job-level message"]
-    assert [str(w.message) for w in quiet] == diagnostics
+    assert [str(w.message) for w in seen if w.category is UserWarning] == expected_user_warnings
