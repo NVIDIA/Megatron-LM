@@ -1186,10 +1186,9 @@ class TransformerConfig(ModelParallelConfig):
     currently unsupported so should remain False."""
 
     moe_token_dispatcher_type: Optional[Literal['allgather', 'alltoall', 'flex']] = None
-    """The type of token dispatcher to use. Options are 'allgather', 'alltoall' and 'flex'.
-    When unset, MoE models use 'flex', whose backend defaults to 'ncclep', and dense models, which
-    dispatch no tokens, keep 'alltoall'. Set it explicitly where 'ncclep' does not apply, for
-    example 'alltoall' for an expert TP x EP of 1."""
+    """The type of token dispatcher to use. When unset, MoE models use 'flex' (with its default
+    'ncclep' backend) and dense models keep 'alltoall'. Options are 'allgather', 'alltoall' and
+    'flex'."""
 
     moe_enable_deepep: bool = False
     """[Experimental] Enable DeepEP for efficient token dispatching and combine in MoE models."""
