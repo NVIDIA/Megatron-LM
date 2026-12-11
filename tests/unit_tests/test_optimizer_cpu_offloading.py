@@ -637,8 +637,8 @@ def test_distributed_optimizer_with_cpu_offload_and_fp32_marked_param():
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize('optimizer_name', ['adam', 'sgd'])
-@pytest.mark.parametrize('use_torch_optimizer', [False, True])
+@pytest.mark.parametrize("optimizer_name", ["adam", "sgd"])
+@pytest.mark.parametrize("use_torch_optimizer", [False, True])
 def test_use_torch_optimizer_for_cpu_offload(
     monkeypatch, optimizer_name: str, use_torch_optimizer: bool
 ):
@@ -656,11 +656,11 @@ def test_use_torch_optimizer_for_cpu_offload(
     class _SentinelFusedSGD(SGD):
         pass
 
-    monkeypatch.setattr(optimizer_module, 'Adam', _SentinelFusedAdam)
-    monkeypatch.setattr(optimizer_module, 'SGD', _SentinelFusedSGD)
+    monkeypatch.setattr(optimizer_module, "Adam", _SentinelFusedAdam)
+    monkeypatch.setattr(optimizer_module, "SGD", _SentinelFusedSGD)
 
     model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)).cuda()
-    param_groups = [{'params': list(model.parameters()), 'wd_mult': 1.0, 'lr_mult': 1.0}]
+    param_groups = [{"params": list(model.parameters()), "wd_mult": 1.0, "lr_mult": 1.0}]
     config = OptimizerConfig(
         optimizer=optimizer_name,
         lr=1e-3,
@@ -678,7 +678,7 @@ def test_use_torch_optimizer_for_cpu_offload(
     )
     hdo = megatron_opt.optimizer
     assert isinstance(hdo, HybridDeviceOptimizer)
-    if optimizer_name == 'adam':
+    if optimizer_name == "adam":
         expected_cls = AdamW if use_torch_optimizer else _SentinelFusedAdam
         assert hdo.cpu_optimizer_cls is AdamW
     else:
