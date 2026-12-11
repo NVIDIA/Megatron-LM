@@ -80,12 +80,12 @@ def _dbuffer_row_range(buffer: DBuffer, index: int) -> tuple[int, int]:
 
 def _annotate_checkpointable_tensor(
     local: torch.Tensor, global_shape: Sequence[int], global_offset: Sequence[int]
-) -> torch.Tensor:
+) -> None:
+    """Set the CheckpointableTensor coordinates on ``local`` in place."""
     local.global_shape = tuple(global_shape)
     local.global_offsets = (tuple(global_offset),) if local.numel() else ()
     local.local_offsets = ((0,) * local.ndim,) if local.numel() else ()
     local.local_sizes = (tuple(local.shape),) if local.numel() else ()
-    return local
 
 
 def get_checkpointable_tensors(buffer: DBuffer) -> list[torch.Tensor]:
@@ -99,9 +99,9 @@ def get_checkpointable_tensors(buffer: DBuffer) -> list[torch.Tensor]:
     for index, shape in enumerate(buffer.layout.tensor_shapes):
         row_offset, _ = _dbuffer_row_range(buffer, index)
         offset = (row_offset, *(0,) * (len(shape) - 1))
-        tensors.append(
-            _annotate_checkpointable_tensor(buffer.get_tensor_view(index), shape, offset)
-        )
+        tensor = buffer.get_tensor_view(index)
+        _annotate_checkpointable_tensor(tensor, shape, offset)
+        tensors.append(tensor)
     return tensors
 
 
@@ -126,7 +126,8 @@ def checkpointable_like(tensor: DTensor, reference: torch.Tensor) -> torch.Tenso
             f"Local shard shape {tuple(local.shape)} does not match {tuple(reference.shape)}."
         )
     offset = reference.global_offsets[0] if reference.global_offsets else (0,) * local.ndim
-    return _annotate_checkpointable_tensor(local, reference.global_shape, offset)
+    _annotate_checkpointable_tensor(local, reference.global_shape, offset)
+    return local
 
 
 def split_checkpointable_tensor(
@@ -151,7 +152,8 @@ def split_checkpointable_tensor(
             view = local.narrow(dim, 0, 0)
         section_shape = (*shape[:dim], size, *shape[dim + 1 :])
         section_offset = (*offsets[:dim], start - section_start, *offsets[dim + 1 :])
-        sections.append(_annotate_checkpointable_tensor(view, section_shape, section_offset))
+        _annotate_checkpointable_tensor(view, section_shape, section_offset)
+        sections.append(view)
         section_start += size
     return sections
 
