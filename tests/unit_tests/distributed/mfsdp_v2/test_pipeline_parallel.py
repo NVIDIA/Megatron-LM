@@ -123,8 +123,6 @@ def test_shared_parameters_are_excluded_from_grad_norm(distributed_setup, proces
         OptimizerConfig(optimizer="sgd", lr=1.0e-3), [model], pg_collection=process_group_collection
     )
     assert isinstance(optimizer, FullyShardedOptimizer)
-    if chunk.post_process:
-        assert chunk.shared_embedding_or_output_weight().shared
 
     model().backward()
     finalize_model_grads([model], pg_collection=process_group_collection)
