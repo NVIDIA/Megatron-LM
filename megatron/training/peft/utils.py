@@ -113,7 +113,7 @@ def adapter_checkpoint_exists(checkpoint, checkpointing_context):
 def checkpoint_kwargs(model, config):
     """Select trainable state without retaining a second configuration object.
 
-    The checkpoint layer also retains mutable router expert-bias buffers. Base keys
+    The checkpoint layer also retains persistent router balancing buffers. Base keys
     are unchanged by Core's adapter wrappers, so remove only their runtime wrapper
     components when selecting any additional trainable base parameters.
     """

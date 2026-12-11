@@ -4094,8 +4094,8 @@ def apply_peft_adapter_filter_to_state_dict(
 
     Takes a complete state dict (from ``generate_state_dict``) and filters its model sections
     to the keys selected by ``key_filter`` for adapter-only checkpoint saving and loading.
-    MoE router expert biases are always kept: MCore updates these buffers during gradient
-    finalization even when every router parameter is frozen. The caller also selects
+    Persistent MoE router balancing buffers are always kept: MCore updates these during
+    training even when every router parameter is frozen. The caller also selects
     any FP8 extra state needed for resume; it must distinguish real quantizer history
     from dummy Core-linear entries whose expert replicas can collide.
 
@@ -4105,9 +4105,20 @@ def apply_peft_adapter_filter_to_state_dict(
             parameter.
 
     Returns:
-        State dict whose model sections hold only adapter parameters and router expert biases;
+        State dict whose model sections hold adapter parameters and router balancing buffers;
         all non-model sections (optimizer, iteration, checkpoint_version, ...) are unchanged.
     """
+    router_buffer_keys = tuple(
+        f"router.{name}"
+        for name in (
+            "expert_bias",
+            "qb_beta",
+            "qb_bin_bounds",
+            "logit_expert_bias",
+            "logit_qb_bin_bounds",
+        )
+    )
+    router_buffer_suffixes = tuple(f".{key}" for key in router_buffer_keys)
     return {
         checkpoint_section_key: (
             {
@@ -4115,8 +4126,8 @@ def apply_peft_adapter_filter_to_state_dict(
                 for parameter_name, parameter_value in checkpoint_section_value.items()
                 if (
                     key_filter(parameter_name)
-                    or parameter_name == "router.expert_bias"
-                    or parameter_name.endswith(".router.expert_bias")
+                    or parameter_name in router_buffer_keys
+                    or parameter_name.endswith(router_buffer_suffixes)
                 )
             }
             if _is_model_section(checkpoint_section_key)

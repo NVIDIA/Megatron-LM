@@ -50,20 +50,25 @@ class TestApplyPeftAdapterFilter:
         assert filtered["model_extra"] is other
         assert filtered["model"] == {}
 
-    def test_router_expert_bias_is_kept_without_adapter_match(self):
+    @pytest.mark.parametrize(
+        "buffer_name",
+        ["expert_bias", "qb_beta", "qb_bin_bounds", "logit_expert_bias", "logit_qb_bin_bounds"],
+    )
+    def test_router_training_buffers_are_kept_without_adapter_match(self, buffer_name):
         state_dict = {
             "model": {
-                "router.expert_bias": 1,
-                "decoder.layers.0.mlp.router.expert_bias": 2,
+                f"router.{buffer_name}": 1,
+                f"decoder.layers.0.mlp.router.{buffer_name}": 2,
                 "decoder.layers.0.mlp.router.weight": 3,
+                f"not_a_router.{buffer_name}": 4,
             }
         }
 
         filtered = apply_peft_adapter_filter_to_state_dict(state_dict, _is_adapter)
 
         assert filtered["model"] == {
-            "router.expert_bias": 1,
-            "decoder.layers.0.mlp.router.expert_bias": 2,
+            f"router.{buffer_name}": 1,
+            f"decoder.layers.0.mlp.router.{buffer_name}": 2,
         }
 
     def test_extra_state_selection_is_owned_by_the_caller(self):
