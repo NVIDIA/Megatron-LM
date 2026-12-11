@@ -14,7 +14,29 @@ from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAd
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.determinism.kernels.harness import assert_module_replays_bit_exact, seeded
 from tests.unit_tests.test_utilities import Utils
-from tests.unit_tests.training.test_peft_backends import make_fused_layer, make_te_lora_output_head
+from tests.unit_tests.training.test_peft_backends import (
+    make_fc1_overlap_disabled_lora,
+    make_fused_layer,
+    make_te_lora_output_head,
+)
+
+
+@pytest.mark.parametrize("input_regather", [False, True])
+def test_fc1_overlap_disabled_lora_replay(input_regather):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two TP ranks")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        seeded()
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        layer = make_fc1_overlap_disabled_lora(groups, input_regather)
+        x = torch.randn(16, 1, 64, device="cuda", requires_grad=True)
+        assert_module_replays_bit_exact(
+            layer, (x,), contention=True, what="FC1 overlap-disabled LoRA"
+        )
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("sequence_parallel_override", [False, True])

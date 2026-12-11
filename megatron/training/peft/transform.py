@@ -94,10 +94,7 @@ def _wrap(module, path, components, config, pg_collection):
                 "unset moe_expert_rank_capacity_factor"
             )
     attrs = get_adapter_attributes_from_linear(
-        module,
-        is_expert=expert,
-        pg_collection=pg_collection,
-        sequence_parallel_input_regather=config.sequence_parallel_input_regather and not expert,
+        module, is_expert=expert, pg_collection=pg_collection
     )
     if (
         not expert

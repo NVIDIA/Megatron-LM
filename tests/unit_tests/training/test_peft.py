@@ -20,7 +20,9 @@ from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.module import Float16Module
+from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.peft.lora import LoRALinearSplitQKV
 from megatron.core.transformer.peft.utils import finalize_model_grads_with_expert_adapter_sync
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -64,6 +66,44 @@ def test_peft_rejects_operations_that_bypass_adapters(run_config, feature, messa
     if feature == "freeze_base_model_for_mtp":
         run_config.model.transformer.mtp_num_layers = 1
     with pytest.raises(ValueError, match=message):
+        run_config.validate()
+
+
+@pytest.mark.parametrize("moonep", [False, True])
+def test_attention_only_lora_checks_hybrid_expert_configs(run_config, moonep):
+    expert = MoELayerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_moe_experts=2,
+        expert_model_parallel_size=2,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        add_bias_linear=False,
+        gated_linear_unit=True,
+        activation_func=F.silu,
+        gradient_accumulation_fusion=True,
+        moe_grouped_gemm=True,
+        moe_use_grouped_tensor=True,
+        moe_router_dtype="fp32",
+        moe_token_dispatcher_type="flex",
+        moe_flex_dispatcher_backend="hybridep",
+        moe_hybridep_routing_map_mode="indices",
+        moe_virtual_expert_load_balance=moonep,
+    )
+    root = TransformerConfig.from_config(expert)
+    root.moe_virtual_expert_load_balance = False
+    run_config.model = HybridModelConfig(
+        transformer=root,
+        hybrid_layer_config_list=[AttentionLayerConfig.from_config(root), expert],
+        peft=LoRAConfig(target_modules=["linear_qkv"]),
+    )
+    run_config.checkpoint.pretrained_checkpoint = "/unused/base"
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    if moonep:
+        with pytest.raises(ValueError, match="MoonEP"):
+            run_config.validate()
+    else:
         run_config.validate()
 
 

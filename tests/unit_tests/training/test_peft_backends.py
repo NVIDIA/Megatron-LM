@@ -502,6 +502,96 @@ def test_fused_lora_preserves_bf16_override_inside_fp8(groups):
     assert torch.isfinite(x.grad).all()
 
 
+def make_fc1_overlap_disabled_lora(groups, input_regather=False):
+    """FC1 disables its overlap while the model-wide/QKV overlap stays enabled."""
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=64,
+        num_attention_heads=4,
+        tensor_model_parallel_size=groups.tp.size(),
+        sequence_parallel=True,
+        normalization="RMSNorm",
+        gradient_accumulation_fusion=False,
+        tp_comm_overlap=True,
+        tp_comm_overlap_disable_fc1=True,
+        tp_comm_overlap_disable_qkv=False,
+        tp_comm_bulk_wgrad=False,
+        tp_comm_bulk_dgrad=False,
+    )
+    model = nn.Module()
+    model.linear_fc1 = TELayerNormColumnParallelLinear(
+        64,
+        128,
+        config=config,
+        init_method=config.init_method,
+        bias=False,
+        gather_output=False,
+        skip_bias_add=False,
+        is_expert=False,
+        tp_comm_buffer_name="fc1",
+        tp_group=groups.tp,
+    )
+    with torch.no_grad():
+        model.linear_fc1.weight.zero_()
+        model.linear_fc1.layer_norm_weight.fill_(2)
+    apply_lora(
+        model,
+        LoRAConfig(
+            target_modules=["linear_fc1"],
+            dim=2,
+            alpha=2,
+            sequence_parallel_input_regather=input_regather,
+        ),
+        pg_collection=groups,
+    )
+    model.cuda()
+    layer = model.linear_fc1
+    with torch.no_grad():
+        layer.adapter.linear_in.weight.fill_(0.125)
+        layer.adapter.linear_out.weight.fill_(0.25 * (groups.tp.rank() + 1))
+    return layer
+
+
+@pytest.mark.parametrize("input_regather", [False, True])
+def test_fc1_only_overlap_disable_matches_normalized_lora(input_regather):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two TP ranks")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    precision = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("highest")
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        layer = make_fc1_overlap_disabled_lora(groups, input_regather)
+        reference = (torch.arange(256, device="cuda", dtype=torch.float32) / 256).reshape(4, 1, 64)
+        reference.requires_grad_()
+        x = reference.detach().chunk(2)[groups.tp.rank()].clone().requires_grad_()
+        actual, _ = layer(x)
+        normalized = torch.nn.functional.rms_norm(
+            reference, (64,), layer.to_wrap.layer_norm_weight, layer.config.layernorm_epsilon
+        )
+        delta = (normalized.sum(-1, keepdim=True) * 0.0625).expand(4, 1, 64)
+        torch.testing.assert_close(actual, delta * (groups.tp.rank() + 1))
+        actual.sum().backward()
+        (delta.sum() * 3).backward()  # Both TP output shards contribute to the input gradient.
+        torch.testing.assert_close(x.grad, reference.grad.chunk(2)[groups.tp.rank()])
+        torch.testing.assert_close(
+            layer.adapter.linear_in.weight.grad, normalized.detach().sum((0, 1))[None] * 48
+        )
+        torch.testing.assert_close(
+            layer.adapter.linear_out.weight.grad,
+            torch.full_like(
+                layer.adapter.linear_out.weight, normalized.detach().sum().item() * 0.125
+            ),
+        )
+        assert not layer.to_wrap.return_layernorm_output_gathered
+        assert not layer.adapter.disable_sequence_parallel_comm
+        assert layer.weight.grad is None
+    finally:
+        torch.set_float32_matmul_precision(precision)
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("backend", ["input_regather", "row_a2a"])
 def test_parallel_lora_matches_ordinary_communication(backend):
     if Utils.world_size < 2:
