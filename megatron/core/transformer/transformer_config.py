@@ -1733,7 +1733,7 @@ class TransformerConfig(ModelParallelConfig):
     routing with an expert bias in both training and inference."""
 
     inference_flashinfer_mxfp8_token_capacity: int | None = None
-    """Optional fixed token-row capacity for FlashInfer routed MXFP8 and per-token
+    """Optional fixed token-row capacity for FlashInfer Nemotron MXFP8, routed MXFP8, and per-token
     NVFP4 MoE (inference_moe_nvfp4_recipe).
 
     Decode-only dynamic-inference graphs use this fixed prefix when their
@@ -2692,10 +2692,15 @@ class TransformerConfig(ModelParallelConfig):
                         "FlashInfer CUTLASS ClampedRelu2 does not support batch_invariant_mode."
                     )
                 if self.inference_flashinfer_mxfp8_token_capacity is not None:
-                    raise ValueError(
-                        "inference_flashinfer_mxfp8_token_capacity is supported only by the "
-                        "unclamped routed backend, not CUTLASS ClampedRelu2."
+                    from megatron.core.inference.moe.flashinfer_nemotron import (
+                        supports_flashinfer_nemotron,
                     )
+
+                    if not supports_flashinfer_nemotron(self):
+                        raise ValueError(
+                            "Clamped MXFP8 token capacity requires supported FlashInfer Nemotron "
+                            "experts; CUTLASS ClampedRelu2 requires the full buffer."
+                        )
 
             if mxfp8_enabled:
                 if not self.fp8_param:

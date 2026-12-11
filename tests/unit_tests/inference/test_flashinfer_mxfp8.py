@@ -276,7 +276,10 @@ def test_flashinfer_clamped_relu2_config_accepts_supported_precisions(fp8, laten
             {"fp8": None, "fp8_param": False, "activation_func": F.relu},
             "only non-gated squared-ReLU",
         ),
-        ({"inference_flashinfer_mxfp8_token_capacity": 1024}, "unclamped routed backend"),
+        (
+            {"inference_flashinfer_mxfp8_token_capacity": 1024},
+            "requires supported FlashInfer Nemotron",
+        ),
         ({"batch_invariant_mode": True}, "does not support batch_invariant_mode"),
         ({"add_bias_linear": True}, "requires add_bias_linear=False"),
         ({"activation_func_tanh_clamp_scale": float("nan")}, "finite clamp scale"),

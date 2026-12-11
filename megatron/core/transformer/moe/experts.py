@@ -1867,6 +1867,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     hidden_states,
                     routing_map,
                     probs,
+                    token_capacity=self._flashinfer_mxfp8_token_capacity,
+                    use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
                     out=NVLSAllGatherVDispatcher._get_rsv_tensor(),
                 ),
                 None,

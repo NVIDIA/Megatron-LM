@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from megatron.core.inference.moe.flashinfer_nemotron import (
+    FlashInferNemotronExperts,
     _raw_scales,
     supports_flashinfer_nemotron,
 )
@@ -34,7 +35,7 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))
-    api = SimpleNamespace()
+    api = SimpleNamespace(refit_nemotron_mxfp8_weights=lambda: None)
     monkeypatch.setattr(fused_moe, "nemotron_mxfp8", api, raising=False)
     from tests.unit_tests.inference.test_flashinfer_mxfp8 import _make_bounded_mxfp8_config
 
@@ -46,9 +47,10 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
         expert_model_parallel_size=4,
         moe_router_topk=10,
         activation_func_tanh_clamp_scale=16.0,
-        inference_flashinfer_mxfp8_token_capacity=None,
+        inference_flashinfer_mxfp8_token_capacity=32,
     )
     config.inference_flashinfer_backend = "auto"
+    del api.refit_nemotron_mxfp8_weights
     with pytest.warns(UserWarning, match=r"FlashInfer 0\.7\.7"):
         assert not supports_flashinfer_nemotron(config)
     api.refit_nemotron_mxfp8_weights = lambda: None
@@ -61,6 +63,41 @@ def test_nemotron_dispatch_requires_refit(monkeypatch):
     config.inference_flashinfer_backend = "auto"
     config.expert_tensor_parallel_size = 2
     assert not supports_flashinfer_nemotron(config)
+
+
+def test_nemotron_plan_uses_step_row_bound(monkeypatch):
+    prepared = []
+
+    def prepare(weights, *, max_tokens, local_expert_offset):
+        prepared.append(max_tokens)
+
+        def run(x, ids, probs, *, out):
+            assert x.shape[0] == ids.shape[0] == probs.shape[0] == out.shape[0] == max_tokens
+            out.copy_(x)
+
+        return SimpleNamespace(run=run)
+
+    owner = FlashInferNemotronExperts.__new__(FlashInferNemotronExperts)
+    owner._prepare = prepare
+    owner.weights = None
+    owner.local_expert_offset = 0
+    owner._plans = {}
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=1))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    x = torch.ones(8, 4)
+    ids = torch.zeros(8, 2, dtype=torch.int64)
+    probs = torch.ones_like(ids, dtype=torch.float32)
+    out = torch.zeros_like(x)
+    for bound in (2, 2, None):
+        out.zero_()
+        assert (
+            owner.run(x, ids, probs, out=out, token_capacity=2, use_bounded_rows=bound is not None)
+            is out
+        )
+        assert torch.equal(out[:bound], x[:bound])
+        if bound is not None:
+            assert torch.count_nonzero(out[bound:]) == 0
+    assert prepared == [2, 8]
 
 
 @pytest.mark.skipif(
