@@ -127,6 +127,10 @@ BODIES = {CHAT_PATH: CHAT_BODY, COMPLETIONS_PATH: COMPLETIONS_BODY}
 FAN_OUT_BODIES = {CHAT_PATH: {**CHAT_BODY, "n": 3}, COMPLETIONS_PATH: {"prompt": ["a", "b", "c"]}}
 PATHS = pytest.mark.parametrize("path", [CHAT_PATH, COMPLETIONS_PATH], ids=["chat", "completions"])
 NOT_A_NUMBER_ERROR = "Invalid sampling parameter: could not convert string to float: 'hot'"
+NOT_AN_INT_ERROR = (
+    "Invalid sampling parameter: int() argument must be a string, a bytes-like object or a real "
+    "number, not 'list'"
+)
 _ENDPOINT_MODULES = {CHAT_PATH: "chat_completions", COMPLETIONS_PATH: "completions"}
 _ENDPOINTS_PACKAGE = (
     "megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints"
@@ -316,6 +320,7 @@ _COMPLETIONS_DEFAULTS = {
                 "add_BOS": None,
                 "ignore_eos": None,
                 "streaming_interval": None,
+                "stream_options": None,
             },
             {},
             _CHAT_DEFAULTS,
@@ -324,11 +329,17 @@ _COMPLETIONS_DEFAULTS = {
         pytest.param(
             COMPLETIONS_PATH,
             {
+                "temperature": None,
+                "top_p": None,
+                "top_k": None,
                 "logprobs": None,
                 "echo": None,
+                "max_tokens": None,
                 "stop": None,
                 "include_stop_str_in_output": None,
                 "ignore_eos": None,
+                "streaming_interval": None,
+                "stream_options": None,
             },
             {},
             _COMPLETIONS_DEFAULTS,
@@ -369,13 +380,13 @@ _COMPLETIONS_DEFAULTS = {
             {"return_log_probs": True, "top_n_logprobs": 3, "skip_prompt_log_probs": True},
             id="completions-logprobs-int-without-echo",
         ),
-        # /v1/completions derives skip_prompt_log_probs from echo; the engine knob is not read.
+        # An explicit engine knob overrides the echo-derived default.
         pytest.param(
             COMPLETIONS_PATH,
             {"logprobs": 5, "skip_prompt_log_probs": False},
             {},
-            {"return_log_probs": True, "top_n_logprobs": 5, "skip_prompt_log_probs": True},
-            id="completions-explicit-skip-prompt-log-probs-is-ignored",
+            {"return_log_probs": True, "top_n_logprobs": 5, "skip_prompt_log_probs": False},
+            id="completions-explicit-skip-prompt-log-probs-wins-over-echo",
         ),
         pytest.param(
             CHAT_PATH,
@@ -432,14 +443,6 @@ _COMPLETIONS_DEFAULTS = {
             },
             id="completions-max-tokens-stop-string-ignore-eos",
         ),
-        # Only a streaming request reads stream_options; junk there is ignored otherwise.
-        pytest.param(
-            CHAT_PATH,
-            {"stream_options": ["include_usage"]},
-            {},
-            _CHAT_DEFAULTS,
-            id="chat-non-dict-stream-options-ignored",
-        ),
     ],
 )
 async def test_sampling_params_are_parsed_from_the_request(path, body, app_config, expected_fields):
@@ -486,6 +489,7 @@ _ENGINE_OWNED_FIELDS = {
     "num_tokens_total",
     "streaming",
     "do_kv_handoff",
+    "is_greedy",
 }
 _EVERY_FIELD_REQUEST = {
     "seed": 42,
@@ -607,7 +611,7 @@ async def test_include_stop_str_in_output_keeps_the_stop_sequence_in_the_respons
                 ]
             ),
             "Error during inference: boom",
-            [],
+            [1, 2, 3],
             id="engine-error",
         ),
     ],
@@ -720,7 +724,6 @@ _NEMO_RL_OVERFLOW_BODY = (
     "This model's maximum context length was exceeded. Your messages resulted in 2 tokens. "
     f"Please reduce the length of the messages. Request 0: {_OVERFLOW}"
 )
-_PLAIN_OVERFLOW_BODY = f"Inference request(s) failed: Request 0: {_OVERFLOW}"
 
 
 def _on_both_endpoints(expected):
@@ -770,19 +773,15 @@ def _on_both_endpoints(expected):
             ),
             id="no-error-events",
         ),
-        # /v1/completions reports a context overflow like any other failure, while
-        # /v1/chat/completions reports the prompt length in the body Nemo-RL matches on, whatever
-        # the event type.
+        # Both endpoints report a context overflow in the body Nemo-RL matches on, as a 400,
+        # whatever the event type.
         pytest.param(
             [
                 failed_reply({"type": "ERROR_NONTRANSIENT", "payload": _OVERFLOW}),
                 _COMPLETED,
                 _COMPLETED,
             ],
-            {
-                CHAT_PATH: (_NEMO_RL_OVERFLOW_BODY, 400),
-                COMPLETIONS_PATH: (_PLAIN_OVERFLOW_BODY, 400),
-            },
+            _on_both_endpoints((_NEMO_RL_OVERFLOW_BODY, 400)),
             id="overflow-nontransient",
         ),
         pytest.param(
@@ -791,10 +790,7 @@ def _on_both_endpoints(expected):
                 _COMPLETED,
                 _COMPLETED,
             ],
-            {
-                CHAT_PATH: (_NEMO_RL_OVERFLOW_BODY, 400),
-                COMPLETIONS_PATH: (_PLAIN_OVERFLOW_BODY, 500),
-            },
+            _on_both_endpoints((_NEMO_RL_OVERFLOW_BODY, 400)),
             id="overflow-transient",
         ),
     ],
@@ -814,8 +810,8 @@ async def test_failed_requests_are_reported(path, replies, expected_by_path):
 class TextDetokenizer:
     """Stands in for the incremental detokenizer, which only accepts HF fast tokenizers."""
 
-    def __init__(self, tokenizer, prompt_tokens):
-        del prompt_tokens
+    def __init__(self, tokenizer, prompt_tokens, *, remove_eos=True):
+        del prompt_tokens, remove_eos
         self._tokenizer = tokenizer
         self.text = ""
 
@@ -827,6 +823,9 @@ class TextDetokenizer:
     @property
     def text_length(self):
         return len(self.text)
+
+    def finish(self):
+        return ""
 
 
 def build_streaming_app(path, client, monkeypatch, **config):
@@ -845,6 +844,32 @@ async def sse_payloads(response):
         json.loads(record.removeprefix("data: ")) for record in records[: -1 if done else None]
     ]
     return payloads, done
+
+
+@pytest.mark.asyncio
+@PATHS
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+@pytest.mark.parametrize(
+    "stream_options",
+    # A truthy non-object used to fail the handler after the streams were submitted, stranding
+    # them on the engine; a falsy one was silently read as "no usage". Both are rejected before
+    # anything is submitted, streaming or not.
+    [["include_usage"], False],
+    ids=["list", "false"],
+)
+async def test_non_object_stream_options_are_rejected_before_submission(
+    path, stream, stream_options, monkeypatch
+):
+    client = ReplyingClient()
+    app = build_streaming_app(path, client, monkeypatch)
+
+    response = await app.test_client().post(
+        path, json={**BODIES[path], "stream": stream, "stream_options": stream_options}
+    )
+
+    assert response.status_code == 400
+    assert await response.get_data(as_text=True) == "'stream_options' must be an object"
+    assert client.prompt_tokens == []  # nothing reached the engine
 
 
 @pytest.mark.asyncio
@@ -889,12 +914,13 @@ async def test_streaming_fans_out_and_reports_usage_on_request(path, include_usa
     assert sorted(choice["index"] for choice in finals) == [0, 1, 2]
     assert all(choice["generated_text"] == "<12><13>" for choice in finals)
     usage = [p["usage"] for p in payloads if "usage" in p]
+    prompt_tokens = 2 if path == CHAT_PATH else 6
     assert usage == (
         [
             {
-                "prompt_tokens": 2,
+                "prompt_tokens": prompt_tokens,
                 "completion_tokens": 6,
-                "total_tokens": 8,
+                "total_tokens": prompt_tokens + 6,
                 "prompt_tokens_details": {"cached_tokens": 0},
             }
         ]
@@ -902,3 +928,68 @@ async def test_streaming_fans_out_and_reports_usage_on_request(path, include_usa
         else []
     )
     assert client.aborted == []
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_streaming_partial_admission_failure_aborts_admitted_work(path, monkeypatch):
+    class PartiallyFailingClient(ReplyingClient):
+        def add_request_streaming(
+            self, prompt_tokens, sampling_params, *, multi_modal_data=None, offload_params=None
+        ):
+            if len(self.prompt_tokens) == 2:
+                raise RuntimeError("zmq send failed")
+            self.prompt_tokens.append(list(prompt_tokens))
+            self.sampling_params.append(sampling_params)
+            self.multi_modal_data.append(multi_modal_data)
+            self.offload_params.append(offload_params)
+            request_id = len(self.prompt_tokens)
+            self.streamed.append(request_id)
+            return AsyncStream(
+                request_id=request_id,
+                cancel=lambda request_id=request_id: self.aborted.append(request_id),
+            )
+
+    client = PartiallyFailingClient()
+    app = build_streaming_app(path, client, monkeypatch)
+
+    response = await app.test_client().post(path, json={**FAN_OUT_BODIES[path], "stream": True})
+
+    assert response.status_code == 500
+    assert await response.get_data(as_text=True) == "Error submitting request: zmq send failed"
+    assert client.aborted == [1, 2]
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_non_object_json_body_is_rejected_before_submission(path, monkeypatch):
+    """A JSON array is not a request object; reject it instead of failing with a 500."""
+    client = ReplyingClient()
+    app = build_streaming_app(path, client, monkeypatch)
+
+    response = await app.test_client().post(path, json=["not", "an", "object"])
+
+    assert response.status_code == 400
+    assert "Invalid or missing JSON body" in (await response.get_data(as_text=True))
+    assert client.prompt_tokens == []
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_streaming_usage_counts_cached_tokens_per_prompt(path, monkeypatch):
+    """Completions sum cached tokens over their prompts; chat choices share one prompt."""
+    client = ReplyingClient(
+        [
+            completed_reply(f"req-{index}", [10, 11], [12, 13], num_cached_tokens=index)
+            for index in range(1, 4)
+        ]
+    )
+    app = build_streaming_app(path, client, monkeypatch)
+    body = {**FAN_OUT_BODIES[path], "stream": True, "stream_options": {"include_usage": True}}
+
+    response = await app.test_client().post(path, json=body)
+
+    payloads, done = await sse_payloads(response)
+    assert done
+    (usage,) = [p["usage"] for p in payloads if "usage" in p]
+    assert usage["prompt_tokens_details"] == {"cached_tokens": 3 if path == CHAT_PATH else 6}

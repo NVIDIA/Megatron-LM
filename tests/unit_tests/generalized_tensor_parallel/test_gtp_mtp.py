@@ -23,6 +23,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 
 if not HAVE_GTP:
@@ -55,7 +56,13 @@ def _expert_parallel_kwargs(moe, world_size):
     return dict(expert_model_parallel_size=2, expert_gtp_remat_size=world_size // 2)
 
 
-def _build_mtp_gpt_model(repeated_layer=False, moe=False):
+def _build_mtp_gpt_model(
+    repeated_layer=False,
+    moe=False,
+    early_backward=False,
+    kv_channels=HIDDEN // NUM_HEADS,
+    ffn_hidden_size=FFN_HIDDEN,
+):
     """Full GPTModel (embedding + decoder + output_layer) with an MTP block attached.
 
     ``moe=True`` puts grouped experts in both the decoder and the MTP layer, which is what puts
@@ -86,8 +93,8 @@ def _build_mtp_gpt_model(repeated_layer=False, moe=False):
         num_layers=NUM_LAYERS,
         hidden_size=HIDDEN,
         num_attention_heads=NUM_HEADS,
-        kv_channels=HIDDEN // NUM_HEADS,
-        ffn_hidden_size=FFN_HIDDEN,
+        kv_channels=kv_channels,
+        ffn_hidden_size=ffn_hidden_size,
         use_cpu_initialization=False,
         params_dtype=dtype,
         bf16=True,
@@ -101,6 +108,7 @@ def _build_mtp_gpt_model(repeated_layer=False, moe=False):
         attention_backend=AttnBackend.unfused,
         mtp_num_layers=MTP_NUM_LAYERS,
         mtp_use_repeated_layer=repeated_layer,
+        mtp_loss_early_backward=early_backward,
         mtp_loss_scaling_factor=0.1,
         **moe_kwargs,
     )
@@ -115,6 +123,7 @@ def _build_mtp_gpt_model(repeated_layer=False, moe=False):
         pre_process=True,
         post_process=True,
         mtp_block_spec=get_gpt_mtp_block_spec(config, spec, use_transformer_engine=True),
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     ).cuda()
 
 
@@ -132,6 +141,7 @@ def _forward_backward(model, main_grad_dtype=torch.float32, microbatches=1):
     iteration rather than a single microbatch.
     """
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        finalize_gtp_forward_counts,
         wait_for_gtp_grad_reduction_on_current_stream,
     )
 
@@ -141,13 +151,15 @@ def _forward_backward(model, main_grad_dtype=torch.float32, microbatches=1):
     gen = torch.Generator(device='cuda').manual_seed(7)
     position_ids = torch.arange(SEQ, device='cuda').unsqueeze(0).expand(BATCH, SEQ)
     losses = []
-    for _ in range(microbatches):
+    for microbatch in range(microbatches):
         # Fresh data per microbatch: identical batches would hide an ordering bug.
         input_ids = torch.randint(0, VOCAB, (BATCH, SEQ), device='cuda', generator=gen)
         labels = torch.randint(0, VOCAB, (BATCH, SEQ), device='cuda', generator=gen)
         # TE rejects fp32 activations against bf16 params outside an autocast region.
         with torch.autocast(device_type='cuda', dtype=torch.bfloat16):
             loss = model(input_ids, position_ids, attention_mask=None, labels=labels).mean()
+        if microbatch == microbatches - 1:
+            finalize_gtp_forward_counts(model)
         loss.backward()
         losses.append(float(loss.item()))
     # The production fence. Without it an accumulated wgrad never flushes and main_grad stays 0.
@@ -202,28 +214,69 @@ def _assert_grouped_chains_used(model, moe):
         assert not grouped_mtp, f"dense variant unexpectedly used grouped chains: {grouped_mtp}"
 
 
-def _worker_shared_weight_grads(rank, world_size, port, repeated_layer=False, moe=False):
-    """Async reduce-scatter path must produce the same gradients as the sync path, with MTP.
+def _assert_eh_proj_shares_rs_key_with_attention_proj(model):
+    """The MTP eh_proj and attention output projection draw RS outputs from one cache key, so
+    the shapes test keeps exercising the buffer collision it guards against."""
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import get_global_GTP_cache
 
-    Both phases run the SAME model, sharding (gtp_remat=world), init weights and batch -- only
-    ``GTP_CONFIG.async_reduction`` differs. The sync path reduce-scatters and accumulates inline
-    on every wgrad, so it has no deferred cascade and no repeated-backward hazard; it is a
-    trusted reference for exactly the code the async path adds. Holding the sharding identical
-    on both sides also keeps every DP/GTP grad-scaling subtlety out of the comparison.
+    params = dict(model.named_parameters())
+    eh_proj = [p for n, p in params.items() if n.startswith("mtp.") and "eh_proj" in n]
+    proj = [
+        p for n, p in params.items() if n.startswith("mtp.") and "self_attention.linear_proj" in n
+    ]
+    assert len(eh_proj) == 1 and len(proj) == 1, (sorted(params), eh_proj, proj)
+    slots = get_global_GTP_cache()._slots
+    keys = [slots[p._rs_ticket].key for p in (eh_proj[0], proj[0])]
+    assert keys[0] == keys[1], f"eh_proj and linear_proj RS cache keys differ: {keys}"
+
+
+def _worker_shared_weight_grads(
+    rank,
+    world_size,
+    port,
+    repeated_layer=False,
+    moe=False,
+    early_backward=False,
+    microbatches=1,
+    shapes=None,
+):
+    """Overlapped GTP must produce the same loss and gradients as all-synchronous GTP, with MTP.
+
+    Both phases run the SAME model, sharding (gtp_remat=world), init weights and batches -- only
+    ``GTP_CONFIG.weight_prefetch`` and ``GTP_CONFIG.async_reduction`` differ. The synchronous
+    phase gathers on demand and reduce-scatters and accumulates inline on every wgrad, so it has
+    no prefetch, buffer reuse, deferred drain or repeated-backward hazard; it is a trusted
+    reference for exactly the code the overlapped path adds. Each phase runs three iterations and
+    compares the last: the second records every chain's consumes and its fence builds the
+    prefetch plans, so the third runs planned. Holding the sharding identical on both sides also
+    keeps every DP/GTP grad-scaling subtlety out of the comparison.
+
+    The planned iteration must also leave no on-demand all-gather but the embedding's, whose
+    shard is only final right before the iteration.
     """
     from megatron.core import parallel_state as ps
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTP_CONFIG
     from megatron.core.tensor_parallel.gtp_api import classify_gtp_remat_chains
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
-    saved_async = GTP_CONFIG.async_reduction
-    saved_pad = GTP_CONFIG.pad_for_alignment
+    P = GTPShardedParam
+    o_ondemand = P._all_gather_weight_on_demand
+    on_demand = set()
+
+    def ondemand(self, fwd, recompute=False, recompute_prev=None):
+        if not recompute:
+            on_demand.add(f"{self._debug_name}.{'fwd' if fwd else 'bwd'}")
+        return o_ondemand(self, fwd, recompute, recompute_prev)
+
+    saved = (GTP_CONFIG.pad_for_alignment, GTP_CONFIG.weight_prefetch, GTP_CONFIG.async_reduction)
     grads, losses = {}, {}
     try:
         # pad_for_alignment=0 keeps each shard exactly 1/gtp of the full weight, so the
         # all-gather in _gathered_main_grads reconstructs the unsharded gradient directly.
         GTP_CONFIG.pad_for_alignment = 0
-        for phase, use_async in (("sync_ref", False), ("async", True)):
+        P._all_gather_weight_on_demand = ondemand
+        for phase, overlap in (("sync_ref", False), ("overlap", True)):
+            GTP_CONFIG.weight_prefetch = GTP_CONFIG.async_reduction = overlap
             ps.destroy_model_parallel()
             ps.initialize_model_parallel(
                 tensor_model_parallel_size=1,
@@ -233,9 +286,8 @@ def _worker_shared_weight_grads(rank, world_size, port, repeated_layer=False, mo
             )
             model_parallel_cuda_manual_seed(42)
             torch.manual_seed(42)
-            GTP_CONFIG.async_reduction = use_async
 
-            model = _build_mtp_gpt_model(repeated_layer, moe)
+            model = _build_mtp_gpt_model(repeated_layer, moe, early_backward, **(shapes or {}))
             classify_gtp_remat_chains([model])
             shared = [
                 n
@@ -249,8 +301,13 @@ def _worker_shared_weight_grads(rank, world_size, port, repeated_layer=False, mo
             )
             _assert_grouped_chains_used(model, moe)
 
-            losses[phase] = _forward_backward(model)
+            for _ in range(2):
+                _forward_backward(model, microbatches=microbatches)
+            on_demand.clear()
+            losses[phase] = _forward_backward(model, microbatches=microbatches)
             grads[phase] = _gathered_main_grads(model)
+            if shapes is not None and overlap:
+                _assert_eh_proj_shares_rs_key_with_attention_proj(model)
 
             del model
             ps.destroy_model_parallel()
@@ -258,38 +315,25 @@ def _worker_shared_weight_grads(rank, world_size, port, repeated_layer=False, mo
             GTPShardedParam._recompute_chain_state.clear()
             GTPShardedParam._link_tables_flushed = False
     finally:
-        GTP_CONFIG.async_reduction = saved_async
-        GTP_CONFIG.pad_for_alignment = saved_pad
+        P._all_gather_weight_on_demand = o_ondemand
+        GTP_CONFIG.pad_for_alignment, GTP_CONFIG.weight_prefetch, GTP_CONFIG.async_reduction = saved
 
-    if rank != 0:
-        return
-
-    ref, test = grads["sync_ref"], grads["async"]
+    ref, test = grads["sync_ref"], grads["overlap"]
     assert set(ref) == set(test), "param sets differ between phases"
-    torch.testing.assert_close(
-        torch.tensor(losses["async"]), torch.tensor(losses["sync_ref"]), atol=1e-2, rtol=1e-2
+    assert losses["overlap"] == losses["sync_ref"], losses
+    differ = [n for n in ref if not torch.equal(ref[n], test[n])]
+    assert not differ, (
+        f"gradients differ between overlapped and synchronous GTP: {differ}. A weight consumed "
+        f"more than once per forward had a gather read stale, or one of its wgrad "
+        f"reduce-scatters dropped or overwritten."
     )
-
-    max_err, worst = 0.0, None
-    for name in ref:
-        rg, tg = ref[name], test[name]
-        assert rg.shape == tg.shape, f"{name}: {rg.shape} vs {tg.shape}"
-        rel = (rg - tg).abs().max().item() / (rg.abs().max().item() + 1e-8)
-        if "output_layer" in name or "word_embeddings" in name:
-            ratio = (tg.norm() / (rg.norm() + 1e-12)).item()
-            print(
-                f"[mtp-shared] {name:48s} rel_max_err={rel:.3e} "
-                f"norm_ratio(async/sync)={ratio:.4f}",
-                flush=True,
-            )
-        if rel > max_err:
-            max_err, worst = rel, name
-    print(f"[mtp-shared] max relative grad error async-vs-sync = {max_err:.3e} (worst: {worst})")
-
-    assert max_err < 2e-2, (
-        f"MTP shared-weight gradient mismatch between the async and sync GTP reduce-scatter "
-        f"paths (max rel err {max_err:.3e} on {worst}). A weight consumed more than once per "
-        f"forward had one of its wgrad reduce-scatters dropped or overwritten."
+    # The cold start fires once per iteration: a later microbatch's first expert gather per list
+    # finds its buffer busy until the previous use on that list, so it is gathered on demand.
+    later_microbatch = {
+        n for n in on_demand if microbatches > 1 and "decoder.layers.0.mlp.experts" in n
+    }
+    assert on_demand - later_microbatch == {"embedding.word_embeddings.weight.fwd"}, sorted(
+        on_demand
     )
 
 
@@ -367,8 +411,7 @@ def _worker_wgrad_accum_matches_per_backward_rs(
                 for p in model.parameters():
                     if isinstance(p, GTPShardedParam):
                         p._wgrad_accum_enabled = False
-            # The count is learned at the end of iteration 1, so the early flush is unreachable
-            # in a single-iteration test. Warm up, then measure the LAST iteration.
+            # Exercise fresh forward counts across multiple accumulation windows.
             for _ in range(iterations - 1):
                 _forward_backward(
                     model,
@@ -507,15 +550,17 @@ def _worker_runs_end_to_end(rank, world_size, port, repeated_layer=False, moe=Fa
         GTP_CONFIG.pad_for_alignment = saved_pad
 
 
-def _worker_repeated_consume_all_gathers(rank, world_size, port, repeated_layer=False, moe=False):
-    """N consumes of a weight need N all-gathers, not the one its chain neighbour issues.
+def _worker_repeated_consume_reads_current_weight(
+    rank, world_size, port, repeated_layer=False, moe=False
+):
+    """Every consume reads its weight's current gather, however often it is consumed per pass.
 
-    The neighbour runs once per pass; MTP consumes shared weights once per prediction head and
-    replays the MTP block once per depth. Extra consumes would ``cache.get()`` a stale buffer --
-    silently, since that keeps the loss finite and merely wrong.
-
-    So: tally all-gathers issued against consumes, and fail if a consume outruns its issues.
-    Behavioural, not structural, so it survives a redesign of how the prefetch is armed.
+    MTP consumes the shared weights once per prediction head and replays the MTP block once per
+    depth, while the chain neighbours run once. A consume that read whatever the shared buffer
+    last held would keep the loss finite and merely wrong -- silently. So every consume served
+    without a gather of its own (a prefetch, or a gather still resident in its buffer) is
+    compared with a fresh all-gather of the weight's current shard, over the default-plan, the
+    recording and the first planned iteration, with the shards changed in between like a step.
 
     Does not cover the recompute chain (separate ``_recompute_*`` slots).
     """
@@ -527,39 +572,24 @@ def _worker_repeated_consume_all_gathers(rank, world_size, port, repeated_layer=
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
     P = GTPShardedParam
-    o_ag = P._all_gather_weight
     o_get = P._get_prefetched_weight
-    o_ondemand = P._all_gather_weight_on_demand
-
-    # Keyed by (name, direction) rather than id(), which can be recycled onto another object.
-    issued, consumed, violations = defaultdict(int), defaultdict(int), []
-
-    # Signatures spelled out, not *args: a signature change should fail loudly, not mis-key.
-    def ag(self, async_op, fwd, nvtx_label=None):
-        issued[(self._debug_name, bool(fwd))] += 1
-        return o_ag(self, async_op, fwd, nvtx_label=nvtx_label)
+    served, violations = defaultdict(int), []
 
     def get_prefetched(self, fwd):
-        key = (self._debug_name, bool(fwd))
-        if consumed[key] >= issued[key]:
-            violations.append(
-                f"{self._debug_name} ({'fwd' if fwd else 'bwd'}): consume "
-                f"#{consumed[key] + 1} but only {issued[key]} all-gather(s) issued"
-            )
-        consumed[key] += 1
-        return o_get(self, fwd)
-
-    def on_demand(self, fwd):
-        # Issues its own AG then consumes it, so both tallies stay balanced on this path.
-        out = o_ondemand(self, fwd)
-        consumed[(self._debug_name, bool(fwd))] += 1
+        out = o_get(self, fwd)
+        for w, got in zip(self._weights, out if self.is_routed_expert else [out]):
+            shard = w.get_padded_shard().detach().contiguous()
+            full = shard.new_empty((shard.shape[0] * w.group.size(), *shard.shape[1:]))
+            dist.all_gather_into_tensor(full, shard, group=w.group)
+            if not torch.equal(got, full[: got.shape[0]]):
+                violations.append(f"{w._debug_name} ({'fwd' if fwd else 'bwd'})")
+        served[(self._debug_name, bool(fwd))] += 1
         return out
 
     saved_pad = GTP_CONFIG.pad_for_alignment
     try:
         GTP_CONFIG.pad_for_alignment = 0
-        P._all_gather_weight, P._get_prefetched_weight = ag, get_prefetched
-        P._all_gather_weight_on_demand = on_demand
+        P._get_prefetched_weight = get_prefetched
 
         ps.destroy_model_parallel()
         ps.initialize_model_parallel(
@@ -573,28 +603,29 @@ def _worker_repeated_consume_all_gathers(rank, world_size, port, repeated_layer=
 
         model = _build_mtp_gpt_model(repeated_layer, moe)
         classify_gtp_remat_chains([model])
-        _forward_backward(model)
+        for _ in range(3):
+            _forward_backward(model)  # ends at the fence, like finalize_model_grads
+            with torch.no_grad():
+                for p in model.parameters():
+                    p.add_(0.01)  # the optimizer step
         del model
     finally:
         # _run_distributed shares ONE process across tests: undo everything even on failure.
-        P._all_gather_weight = o_ag
         P._get_prefetched_weight = o_get
-        P._all_gather_weight_on_demand = o_ondemand
         GTP_CONFIG.pad_for_alignment = saved_pad
         ps.destroy_model_parallel()
         GTPShardedParam._chain_state.clear()
         GTPShardedParam._recompute_chain_state.clear()
         GTPShardedParam._link_tables_flushed = False
 
-    # Every rank asserts: the tallies are rank-local, so rank 0 alone could miss a violation.
-    repeats = {name: n for (name, _), n in consumed.items() if n > 1}
-    assert repeats, (
-        "no GTP weight was consumed more than once per pass, so this test would pass even with "
-        "the prefetch bug present -- check that MTP is still attached and GTP-sharded"
+    # Every rank asserts: the checks are rank-local, so rank 0 alone could miss a violation.
+    assert any(n > 1 for n in served.values()), (
+        "no GTP weight was served more than once without its own gather, so this test would "
+        "pass even with stale reads -- check that MTP is still attached and GTP-sharded"
     )
     assert not violations, (
-        "a GTP weight was consumed without an all-gather issued for that consume, so the GEMM "
-        "read a stale shared buffer (silently wrong weights):\n  " + "\n  ".join(violations)
+        "a GTP weight was consumed from a buffer that did not hold its current gather "
+        "(silently wrong weights):\n  " + "\n  ".join(violations)
     )
 
 
@@ -710,32 +741,14 @@ def _worker_ddp_grad_ready_counts(rank, world_size, port, repeated_layer=False, 
     )
 
 
-# Value written into the shared dummy-wgrad buffer to make the leak observable. Any non-zero
-# value works; a large one keeps it far outside the range of a real gradient.
-DUMMY_POISON = 12345.0
+def _worker_fused_wgrad_returns_none(rank, world_size, port, repeated_layer=False):
+    """Shared GTP weights expose only main_grad and match an independent non-GTP reference.
 
-
-def _worker_dummy_wgrad_not_leaked(rank, world_size, port, repeated_layer=False):
-    """A GTP weight's gradient must not depend on the shared dummy-wgrad buffer's contents.
-
-    GTP returns a PLACEHOLDER from backward, not a gradient -- the real wgrad already went into
-    main_grad via reduce-scatter. But it becomes ``param.grad``, and DDP adds ``param.grad`` into
-    main_grad when ``zero_out_wgrad`` is set (``_make_backward_post_hook``), which MTP does to the
-    shared embedding weight. ``get_dummy_wgrad`` hands back ONE reused buffer, and the shared
-    weight gets N = (1 main pass + mtp_num_layers) x gradient-accumulation steps backward passes
-    per iteration, so::
-
-        want:  S1 + S2 + ... + SN            Si = call i's reduce-scattered gradient
-        got:   S1 + S2 + ... + SN  +  N*D    D  = whatever that shared buffer last held
-
-    D is near-zero while the buffer is fresh and real data once traffic has passed through it --
-    hence the original failure needing both MTP and gradient accumulation, and vanishing whenever
-    an extra allocation shifted the buffer. This test POISONS it with a known value instead, and
-    requires the gradients to come out bit-identical. It runs a single step, so N = 1 + 2 = 3 and
-    reverting the fix shifts the gradient by ~3x the poison.
+    All ranks use the same batch, so GTP's mean reduce-scatter needs no additional scaling.
+    The non-GTP path accumulates BF16 .grad, while GTP widens GEMM outputs into FP32 main_grad;
+    compare within the same 2e-2 relative-max-error bound as test_gtp_grad_correctness, rather
+    than claiming bitwise equality across these different accumulation paths.
     """
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
-
     from megatron.core import parallel_state as ps
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
         GTP_CONFIG,
@@ -744,69 +757,106 @@ def _worker_dummy_wgrad_not_leaked(rank, world_size, port, repeated_layer=False)
     from megatron.core.tensor_parallel.gtp_api import classify_gtp_remat_chains
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
-    def _train_one_step_with_poison(poison):
-        """Build a fresh MTP model, poison the shared dummy, run fwd+bwd, return {name: grad}."""
-        reset_gtp_state()  # reset_gtp_globals is an autouse FIXTURE; this is what it defers to
-        ps.destroy_model_parallel()
-        ps.initialize_model_parallel(
-            tensor_model_parallel_size=1, pipeline_model_parallel_size=1, gtp_remat_size=world_size
-        )
-        model_parallel_cuda_manual_seed(42)
-        torch.manual_seed(42)
-
-        model = _build_mtp_gpt_model(repeated_layer, moe=False)
-        classify_gtp_remat_chains([model])
-        for p in model.parameters():
-            p.main_grad = torch.zeros(p.shape, dtype=torch.float32, device='cuda')
-
-        tagged = [n for n, p in model.named_parameters() if getattr(p, "zero_out_wgrad", False)]
-        # Fail loudly rather than pass vacuously: with nothing tagged, DDP never reads the
-        # placeholder and this test would be green no matter what GTP returns.
-        assert tagged, (
-            "no parameter has zero_out_wgrad set -- MTP should tag the shared embedding weight. "
-            "Without it this test cannot observe the placeholder at all."
-        )
-        # get_dummy_wgrad keys on main_grad's shape, so this dirties the exact buffer GTP will
-        # hand back from _handle_megatron_grad_accum.
-        for _, p in model.named_parameters():
-            if getattr(p, "zero_out_wgrad", False):
-                get_dummy_wgrad(list(p.main_grad.shape), p.dtype).fill_(poison)
-
-        _forward_backward(model)
-
-        # The model here is unwrapped, so replay DDP's accumulation rule explicitly -- see
-        # DistributedDataParallel._make_backward_post_hook. This is what makes the test able to
-        # observe the placeholder at all: drop it and the test passes even with the bug present.
-        for p in model.parameters():
-            if p.grad is not None and (
-                not getattr(p, "grad_added_to_main_grad", False)
-                or getattr(p, "zero_out_wgrad", False)
-            ):
-                p.main_grad.add_(p.grad.to(p.main_grad.dtype))
-
-        return _gathered_main_grads(model), tagged
-
     saved_pad = GTP_CONFIG.pad_for_alignment
+    saved_per_token_loss = GTP_CONFIG.calculate_per_token_loss
+    initial_weights = None
+    grads = {}
     try:
-        # Shards stay exactly 1/gtp of the weight so _gathered_main_grads reconstructs it.
         GTP_CONFIG.pad_for_alignment = 0
-        clean, tagged = _train_one_step_with_poison(0.0)
-        dirty, _ = _train_one_step_with_poison(DUMMY_POISON)
-    finally:
-        GTP_CONFIG.pad_for_alignment = saved_pad
+        GTP_CONFIG.calculate_per_token_loss = False
+        for gtp_remat_size in (1, world_size):
+            reset_gtp_state()
+            ps.destroy_model_parallel()
+            ps.initialize_model_parallel(
+                tensor_model_parallel_size=1,
+                pipeline_model_parallel_size=1,
+                gtp_remat_size=gtp_remat_size,
+            )
+            model_parallel_cuda_manual_seed(42)
+            torch.manual_seed(42)
+            model = _build_mtp_gpt_model(repeated_layer, moe=False)
+            if gtp_remat_size == 1:
+                assert not any(
+                    isinstance(parameter, GTPShardedParam) for parameter in model.parameters()
+                )
+                for parameter in model.parameters():
+                    dist.broadcast(parameter.data, src=0)
+                initial_weights = {
+                    name: parameter.detach().clone() for name, parameter in model.named_parameters()
+                }
+            else:
+                assert set(initial_weights) == dict(model.named_parameters()).keys()
+                gtp_rank = ps.get_gtp_weight_remat_group().rank()
+                for name, parameter in model.named_parameters():
+                    full_weight = initial_weights[name]
+                    if isinstance(parameter, GTPShardedParam):
+                        shard_size = parameter.shape[0]
+                        full_weight = full_weight[
+                            gtp_rank * shard_size : (gtp_rank + 1) * shard_size
+                        ]
+                    assert parameter.shape == full_weight.shape, name
+                    parameter.data.copy_(full_weight)
+                    assert torch.equal(parameter.detach(), full_weight), name
+                classify_gtp_remat_chains([model])
 
-    for name in clean:
-        delta = (dirty[name] - clean[name]).abs().max().item()
-        assert delta == 0.0, (
-            f"{name}: gradient changed by {delta} when the shared dummy-wgrad buffer was "
-            f"poisoned with {DUMMY_POISON}. GTP's placeholder grad leaked into the gradient; it "
-            f"must be zeroed whenever zero_out_wgrad is set (tagged here: {tagged})."
+            shared = [
+                (name, parameter)
+                for name, parameter in model.named_parameters()
+                if getattr(parameter, "zero_out_wgrad", False)
+            ]
+            assert shared, "MTP should tag the shared embedding weight"
+            _forward_backward(model)
+            if gtp_remat_size > 1:
+                for name, parameter in shared:
+                    assert isinstance(parameter, GTPShardedParam), name
+                    assert parameter.grad is None, f"{name}: fused wgrad materialized .grad"
+                    if hasattr(parameter, "grad_added_to_main_grad"):
+                        assert parameter.grad_added_to_main_grad
+
+            for parameter in model.parameters():
+                if parameter.grad is not None and (
+                    not getattr(parameter, "grad_added_to_main_grad", False)
+                    or getattr(parameter, "zero_out_wgrad", False)
+                ):
+                    parameter.main_grad.add_(parameter.grad.to(parameter.main_grad.dtype))
+            grads[gtp_remat_size] = _gathered_main_grads(model)
+            for name, _ in shared:
+                assert torch.isfinite(grads[gtp_remat_size][name]).all()
+                assert torch.count_nonzero(grads[gtp_remat_size][name]) > 0
+            del model
+    finally:
+        reset_gtp_state()
+        ps.destroy_model_parallel()
+        GTP_CONFIG.pad_for_alignment = saved_pad
+        GTP_CONFIG.calculate_per_token_loss = saved_per_token_loss
+
+    if rank != 0:
+        return
+    reference_grads, gtp_grads = grads[1], grads[world_size]
+    assert reference_grads.keys() == gtp_grads.keys(), "param sets differ between phases"
+    for name, reference_grad in reference_grads.items():
+        gtp_grad = gtp_grads[name]
+        assert reference_grad.shape == gtp_grad.shape, name
+        assert torch.isfinite(reference_grad).all(), name
+        assert torch.isfinite(gtp_grad).all(), name
+        relative_error = (gtp_grad - reference_grad).abs().max().item() / (
+            reference_grad.abs().max().item() + 1e-8
+        )
+        norm_ratio = (gtp_grad.norm() / (reference_grad.norm() + 1e-12)).item()
+        print(
+            f"[mtp-non-gtp] {name:55s} rel_max_err={relative_error:.3e} "
+            f"norm_ratio(gtp/reference)={norm_ratio:.4f}",
+            flush=True,
+        )
+        assert relative_error < 2e-2, (
+            f"{name}: GTP main_grad differs from the non-GTP reference "
+            f"(relative max error {relative_error:.3e}, norm ratio {norm_ratio:.4f})"
         )
 
 
 class TestGTPMTP:
     def test_wgrad_accum_steady_state(self):
-        # Iterations 2+ take the early flush; a single-iteration test never reaches it.
+        # Every iteration takes the early flush using its own forward count.
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
         _run_distributed(_worker_wgrad_accum_matches_per_backward_rs, 4, False, False, False, 1, 3)
@@ -840,33 +890,53 @@ class TestGTPMTP:
             pytest.skip("Requires 4 CUDA devices")
         _run_distributed(_worker_runs_end_to_end, 4, repeated_layer, moe)
 
+    @pytest.mark.parametrize("microbatches", [1, 3])
+    @pytest.mark.parametrize("early_backward", [False, True], ids=["late_bwd", "early_bwd"])
     @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
     @pytest.mark.parametrize("repeated_layer", [False, True])
-    def test_mtp_shared_weight_grads_match_sync_reduce_scatter(self, repeated_layer, moe):
+    def test_mtp_shared_weight_grads_match_sync_reduce_scatter(
+        self, repeated_layer, moe, early_backward, microbatches
+    ):
         """MTP re-uses embedding/output_layer, so those weights get several backward passes.
 
-        Guards a SILENT failure: a dropped or overwritten wgrad reduce-scatter trains on wrong
-        gradients without raising, so only a numeric comparison catches it. The ``moe`` variant
-        additionally puts the MTP layer's experts on the grouped fc1/fc2 chains, which prefetch
-        one block ahead into a shape-keyed double buffer.
+        Guards a SILENT failure: a stale gather or a dropped or overwritten wgrad reduce-scatter
+        trains on wrong gradients without raising, so only a numeric comparison catches it. The
+        ``moe`` variant additionally puts the MTP layer's experts on the grouped fc1/fc2 chains,
+        which prefetch one block ahead into a shape-keyed double buffer. Compared bit for bit
+        against all-synchronous GTP on the planned iteration.
         """
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
-        _run_distributed(_worker_shared_weight_grads, 4, repeated_layer, moe)
+        _run_distributed(
+            _worker_shared_weight_grads, 4, repeated_layer, moe, early_backward, microbatches
+        )
+
+    def test_mtp_grads_match_sync_when_eh_proj_shares_rs_buffer(self):
+        """eh_proj and the MTP attention output projection with one shape share an RS buffer key.
+
+        That needs num_heads * kv_channels == 2 * hidden (asserted on the RS cache keys), and an FFN
+        width unlike eh_proj's so no buffer parity separates eh_proj from its chain predecessor. eh_proj's
+        depth-2 reduce-scatter stays pending across the whole depth-1 block, so the projection's
+        depth-1 reduce-scatter must not write into that pending output.
+        """
+        if torch.cuda.device_count() < 4:
+            pytest.skip("Requires 4 CUDA devices")
+        shapes = dict(kv_channels=2 * HIDDEN // NUM_HEADS, ffn_hidden_size=3 * HIDDEN)
+        # repeated_layer, moe, early_backward, microbatches, shapes
+        _run_distributed(_worker_shared_weight_grads, 4, True, False, False, 1, shapes)
 
     @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
     @pytest.mark.parametrize("repeated_layer", [False, True])
-    def test_repeated_consume_gets_its_own_all_gather(self, repeated_layer, moe):
-        """A weight consumed N times per pass needs N all-gathers, not one.
+    def test_repeated_consume_reads_current_weight(self, repeated_layer, moe):
+        """Every consume reads its weight's current gather across iterations: default plan,
+        recording and planned, with the shards changed between them like an optimizer step.
 
-        The chain prefetches from a weight's neighbour, which runs once, so every consume past
-        the first used to read whatever the shared buffer last held. Guards a SILENT failure:
-        the stale buffer keeps the loss finite and merely wrong, and the in-tree state guard
-        that would catch it is disabled outside debug builds.
+        A consume may read a gather issued by an earlier consume and still resident in its buffer,
+        so counting one all-gather per consume no longer holds after the first fence.
         """
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
-        _run_distributed(_worker_repeated_consume_all_gathers, 4, repeated_layer, moe)
+        _run_distributed(_worker_repeated_consume_reads_current_weight, 4, repeated_layer, moe)
 
     @pytest.mark.parametrize("repeated_layer", [False, True])
     def test_ddp_grad_ready_counts_with_wgrad_accum(self, repeated_layer):
@@ -887,13 +957,8 @@ class TestGTPMTP:
         _run_distributed(_worker_ddp_grad_ready_counts, 4, repeated_layer)
 
     @pytest.mark.parametrize("repeated_layer", [False, True])
-    def test_mtp_dummy_wgrad_does_not_leak_into_grad(self, repeated_layer):
-        """MTP sets zero_out_wgrad on the shared embedding, which makes DDP ADD param.grad.
-
-        GTP's placeholder grad must therefore be zeroed, or the shared dummy buffer's stale
-        contents land in main_grad -- silently at first, then as a NaN once enough backward
-        passes have dirtied it.
-        """
+    def test_mtp_fused_wgrad_returns_none(self, repeated_layer):
+        """Shared MTP weights expose only main_grad, matching an independent non-GTP run."""
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires 4 CUDA devices")
-        _run_distributed(_worker_dummy_wgrad_not_leaked, 4, repeated_layer)
+        _run_distributed(_worker_fused_wgrad_returns_none, 4, repeated_layer)
