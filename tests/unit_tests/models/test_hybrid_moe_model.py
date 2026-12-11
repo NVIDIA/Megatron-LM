@@ -13,6 +13,7 @@ import torch
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
@@ -22,6 +23,7 @@ from megatron.training.arguments import core_transformer_config_from_args, parse
 from megatron.training.global_vars import (
     destroy_global_vars,
     get_args,
+    get_run_config,
     set_args,
     set_global_variables,
 )
@@ -59,6 +61,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "batch_invariant_backend": "te_native",
     "batch_invariant_collective": "ordered",
     "batch_invariant_mode": False,
+    "batch_invariant_peer_tp_size": None,
     "batch_p2p_comm": True,
     "batch_p2p_sync": True,
     "bf16": True,
@@ -77,11 +80,14 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "cpu_offloading_weights": False,
     "cross_entropy_fusion_impl": "native",
     "cross_entropy_loss_fusion": True,
+    "cross_entropy_mxfp8_grad": False,
     "csa_compress_ratios": None,
     "csa_compress_rotary_base": 40000.0,
     "csa_dense_mode": False,
     "csa_window_size": 128,
+    "cuda_graph_capture_eval": False,
     "cuda_graph_impl": "none",
+    "cuda_graph_pair_hybrid_layers": False,
     "cuda_graph_retain_backward_graph": False,
     "cuda_graph_modules": [],
     "cuda_graph_use_single_mempool": True,
@@ -125,6 +131,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "enable_cuda_graph": False,
     "enable_mhc_connections": False,
     "ep_overlap_early_attn_memory_release": False,
+    "ep_overlap_unpaired_layer_post_process": False,
     "experimental_attention_variant": None,
     "experimental_attention_variant_loss_scale_func": None,
     "expert_model_parallel_size": 4,
@@ -143,6 +150,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "fp4_param": False,
     "fp4_quantizer_factory": None,
     "fp4_recipe": "nvfp4",
+    "fp4_recipe_attrs": None,
     "fp8": None,
     "fp8_amax_compute_algo": "most_recent",
     "fp8_amax_history_len": 1,
@@ -154,17 +162,21 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "fp8_param": False,
     "fp8_quantizer_factory": None,
     "fp8_recipe": "delayed",
+    "fp8_recipe_attrs": None,
     "fp8_wgrad": True,
     "freeze_base_model_for_mtp": False,
     "fused_residual_rmsnorm": False,
     "fused_single_qkv_rope": False,
     "gated_linear_unit": False,
     "gdn_kernel_backend": "fla",
-    "gdp_cutedsl_kernel": False,
-    "gdp_num_chunk_states_to_recompute": 2,
+    "gdp_backend": "cudnn",
+    "gdp_checkpoint_every_n_tokens": 192,
+    "gdp_g_clamp_value": None,
     "gdp_num_householder": 3,
     "gtp_remat_opt_in_modules": [],
     "gtp_weight_remat_size": 1,
+    "gtp_remat_nccl_ub": None,
+    "gtp_expert_remat_nccl_ub": None,
     "glu_linear_offset": 0.0,
     "grad_scale_func": None,
     "mtp_grad_scale_func": None,
@@ -200,6 +212,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "linear_value_head_dim": 128,
     "log_max_attention_logit": False,
     "mamba_head_dim": 64,
+    "mamba_kernel_backend": "triton",
     "mamba_num_groups": 8,
     "mamba_num_heads": 64,
     "mamba_state_dim": 128,
@@ -211,6 +224,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "mhc_keep_mappings_in_fp32": False,
     "mhc_learned_output_contract": True,
     "mhc_norm_eps_inside_sqrt": False,
+    "mhc_recompute_attn_cuda_graph_split": False,
     "mhc_recompute_layer_num": None,
     "mhc_sinkhorn_iterations": 20,
     "microbatch_group_size_per_vp_stage": 1,
@@ -221,6 +235,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_deepep_num_sms": None,
     "moe_enable_deepep": False,
     "moe_expert_capacity_factor": None,
+    "moe_ep_invariant_combine": False,
     "moe_combine_bwd_dtype": "bf16",
     "moe_dispatch_fwd_dtype": "bf16",
     "moe_expert_rank_capacity_factor": None,
@@ -253,6 +268,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_permute_fusion": False,
     "moe_permute_fusion_into_hybridep": False,
     "moe_router_aux_loss_fusion": False,
+    "moe_router_fused_aux_scores": False,
     "moe_router_bias_update_rate": 0.001,
     "moe_router_dtype": "fp64",
     "moe_router_enable_expert_bias": True,
@@ -264,6 +280,8 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_router_padding_for_fp8": False,
     "moe_router_padding_for_quantization": False,
     "moe_router_pre_softmax": False,
+    "moe_router_qb_bias_space": "score",
+    "moe_router_qb_logit_initial_bound": 16.0,
     "moe_router_qb_num_bins": 1000,
     "moe_router_quantile_balancing_ema": 0.0,
     "moe_router_quantile_balancing_estimation_scope": "micro_batch",
@@ -273,6 +291,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_router_topk_limited_devices": None,
     "moe_router_topk_scaling_factor": 2.5,
     "moe_shortcut_connection": False,
+    "moe_shortcut_disable_mtp": False,
     "moe_shortcut_parallel": False,
     "moe_shortcut_post_norm": False,
     "moe_shared_expert_gate": False,
@@ -283,6 +302,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_token_dispatcher_type": "alltoall",
     "moe_token_drop_policy": "probs",
     "moe_token_dropping": False,
+    "moe_training_matches_inference": False,
     "moe_virtual_expert_load_balance": False,
     "moe_z_loss_coeff": None,
     "moe_enable_routing_replay": False,
@@ -293,11 +313,16 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "mup_embedding_mult": 1.0,
     "mup_output_mult": 1.0,
     "mup_width_mult": 1.0,
+    "mtp_ce_loss_weight": 1.0,
     "mtp_detach_heads": False,
     "mtp_hsm": False,
     "mtp_hybrid_override_pattern": None,
+    "mtp_kd_logit_temperature": 1.0,
+    "mtp_kd_loss_scale": None,
+    "mtp_kl_loss_weight": 0.0,
     "mtp_loss_early_backward": False,
     "mtp_loss_scaling_factor": 0.1,
+    "mtp_normalize_loss_by_main_tokens": False,
     "mtp_num_layers": None,
     "mtp_standalone": False,
     "mtp_use_repeated_layer": False,
@@ -320,6 +345,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "overlap_moe_expert_parallel_comm": False,
     "overlap_p2p_comm": False,
     "overlap_p2p_comm_warmup_flush": False,
+    "pad_packed_seq_alignment": None,
     "param_sync_func": None,
     "params_dtype": "torch.bfloat16",
     "perform_initialization": True,
@@ -348,6 +374,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "tensor_parallel_num_weight_shards": 2,
     "tensor_parallel_num_sequence_shards": 2,
     "test_mode": False,
+    "cuda_graph_thd_max_packed_sequences": None,
     "timers": None,
     "tp_comm_atomic_ag": False,
     "tp_comm_atomic_rs": False,
@@ -370,6 +397,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "use_inference_optimized_layers": False,
     "use_kitchen": False,
     "use_kitchen_attention": False,
+    "rmsnorm_impl": "te",
     "use_mamba_mem_eff_path": True,
     "use_mup": False,
     "use_ring_exchange_p2p": False,
@@ -391,7 +419,6 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "activation_offload_fraction": 1.0,
     "fine_grained_offloading_max_inflight_offloads": None,
     "fine_grained_offloading_buffer_size_gib": 0.0,
-    "hybrid_context_parallel": False,
     "dynamic_context_parallel": False,
     "min_dynamic_context_parallel_size": 1,
     "max_seqlen_per_dp_cp_rank": None,
@@ -617,6 +644,7 @@ class TestHybridMoEModel:
         os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '1'
         destroy_moe_metrics_tracker()
         args = self.create_test_args()
+        cfg = get_run_config()
         set_args(args)
 
         Utils.initialize_model_parallel(
@@ -632,12 +660,13 @@ class TestHybridMoEModel:
         self.model = HybridModel(
             config=model_config,
             hybrid_stack_spec=hybrid_stack_spec,
-            vocab_size=args.vocab_size,
+            vocab_size=cfg.tokenizer.vocab_size,
             max_sequence_length=args.seq_length,
             hybrid_layer_pattern=args.hybrid_layer_pattern,
             position_embedding_type=args.position_embedding_type,
             rotary_base=args.rotary_base,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method):

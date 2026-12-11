@@ -1,6 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
 import logging
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -15,6 +16,7 @@ from megatron.core.models.gpt.experimental_attention_variant_module_specs import
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import dsa_indexer_loss, dsa_kernels
@@ -76,6 +78,7 @@ def mock_hadamard_transform(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor
     return x * scale
 
 
+@pytest.mark.single_rank
 class TestDSAIndexShareHelpers:
     """Test cross-layer top-k sharing helpers."""
 
@@ -197,6 +200,92 @@ class TestDSAIndexShareHelpers:
         assert length_holder is getattr(packed_seq_params, DSAttention._LENGTH_HOLDER_ATTR)
         assert not hasattr(attention_mask, DSAttention._HOLDER_ATTR)
         assert not hasattr(attention_mask, DSAttention._LENGTH_HOLDER_ATTR)
+
+    @pytest.mark.parametrize("recompute_method", ["block", "uniform"])
+    def test_nonpacked_checkpointed_forwards_keep_index_share_holders_isolated(
+        self, monkeypatch, recompute_method
+    ):
+        config = SimpleNamespace(
+            dsa_indexer_topk=8,
+            dsa_indexer_topk_freq=4,
+            dsa_indexer_skip_topk_offset=1,
+            kv_channels=16,
+        )
+        attention = DSAttention(
+            config=config,
+            submodules=DSAttentionSubmodules(indexer=object()),
+            layer_number=2,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+            softmax_scale=1.0,
+            pg_collection=SimpleNamespace(),
+        )
+        recomputed_supports = []
+
+        class HolderLayer:
+            layer_number = 2
+
+            def __call__(self, hidden_states, attention_mask, packed_seq_params, **_kwargs):
+                topk_holder = attention._get_index_share_topk_holder(
+                    packed_seq_params, attention_mask
+                )
+                length_holder = attention._get_index_share_topk_length_holder(
+                    packed_seq_params, attention_mask
+                )
+                if torch.is_grad_enabled():
+                    recomputed_supports.append((topk_holder[1].clone(), length_holder[1].clone()))
+                else:
+                    topk_holder[1] = hidden_states.detach().to(torch.int64)
+                    length_holder[1] = hidden_states.detach().to(torch.int32)
+                return hidden_states
+
+        block = SimpleNamespace(
+            config=SimpleNamespace(
+                experimental_attention_variant="dsa",
+                dsa_indexer_topk_freq=4,
+                fp8=False,
+                fp4=False,
+                enable_mhc_connections=False,
+                distribute_saved_activations=False,
+                recompute_method=recompute_method,
+                recompute_num_layers=1,
+            ),
+            layers=[HolderLayer()],
+            num_layers_per_pipeline_rank=1,
+            pg_collection=SimpleNamespace(tp=None),
+        )
+        checkpoint_calls = []
+
+        def fake_checkpoint(function, _distribute_saved_activations, *args):
+            checkpoint_calls.append((function, args))
+            with torch.no_grad():
+                return function(*args)
+
+        monkeypatch.setattr(
+            "megatron.core.transformer.utils.tensor_parallel.checkpoint", fake_checkpoint
+        )
+        shared_attention_mask = torch.empty(1)
+        for value in (1.0, 2.0):
+            checkpointed_forward(
+                block,
+                hidden_states=torch.tensor([value]),
+                attention_mask=shared_attention_mask,
+                context=None,
+                context_mask=None,
+                rotary_pos_emb=torch.empty(1),
+                attention_bias=None,
+                packed_seq_params=None,
+                use_inner_quantization_context=False,
+            )
+
+        for function, args in checkpoint_calls:
+            with torch.enable_grad():
+                function(*args)
+
+        assert [support.item() for support, _length in recomputed_supports] == [1, 2]
+        assert [length.item() for _support, length in recomputed_supports] == [1, 2]
+        assert not hasattr(shared_attention_mask, DSAttention._HOLDER_ATTR)
+        assert not hasattr(shared_attention_mask, DSAttention._LENGTH_HOLDER_ATTR)
 
 
 def _build_packed_causal_mask_for_test(
@@ -332,6 +421,7 @@ def patch_hadamard_if_needed():
         yield
 
 
+@pytest.mark.single_rank
 def test_dsa_kernel_backend_selects_optional_kernel_module():
     """DSA kernel backend config should select one optional backend module."""
 
@@ -373,6 +463,7 @@ def test_dsa_kernel_backend_selects_optional_kernel_module():
         dsa_kernels._get_backend_module_name(config)
 
 
+@pytest.mark.single_rank
 def test_dsa_kernel_backend_loader_cache_and_import_errors(monkeypatch):
     class Config:
         attention_backend = "auto"
@@ -410,6 +501,7 @@ def test_dsa_kernel_backend_loader_cache_and_import_errors(monkeypatch):
         dsa_kernels._load_backend(Config)
 
 
+@pytest.mark.single_rank
 def test_dsa_kernel_hooks_return_none_without_backend_function(monkeypatch):
     class Config:
         attention_backend = "auto"
@@ -467,6 +559,7 @@ def test_dsa_kernel_hooks_return_none_without_backend_function(monkeypatch):
     )
 
 
+@pytest.mark.single_rank
 def test_dsa_kernel_hooks_log_declined_backend(monkeypatch, caplog):
     class Config:
         attention_backend = "auto"
@@ -536,6 +629,7 @@ def test_dsa_kernel_hooks_log_declined_backend(monkeypatch, caplog):
     assert "backend returned None" in caplog.text
 
 
+@pytest.mark.single_rank
 def test_dsa_kernel_hooks_dispatch_to_backend(monkeypatch):
     class Config:
         attention_backend = "auto"
@@ -668,6 +762,7 @@ def test_dsa_kernel_hooks_dispatch_to_backend(monkeypatch):
     assert seen["full_kwargs"]["varlen_is_plain_causal"] is True
 
 
+@pytest.mark.single_rank
 def test_dsa_kernel_dependency_validation(monkeypatch):
     from megatron.core import utils as core_utils
 
@@ -694,6 +789,7 @@ def test_dsa_kernel_dependency_validation(monkeypatch):
         core_utils._validate_dsa_kernel_backend_dependencies("cudnn")
 
 
+@pytest.mark.single_rank
 class TestDSACPPositionHelpers:
     """Test helper utilities used for DSAttention context-parallel masking."""
 
@@ -1346,6 +1442,7 @@ class TestDSACPPositionHelpers:
         assert torch.equal(got, expected)
 
 
+@pytest.mark.single_rank
 class TestDSAAbsorbedParityCPU:
     """CPU parity tests for absorbed DSA rewrite."""
 
@@ -1479,6 +1576,7 @@ class TestDSAAbsorbedParityCPU:
         assert up_v_weight.grad is not None and torch.isfinite(up_v_weight.grad).all()
 
 
+@pytest.mark.single_rank
 class TestDSAIndexerLossHelpersCPU:
     """CPU tests for backend-neutral DSA indexer-loss helpers."""
 
@@ -1543,6 +1641,7 @@ class TestDSAIndexerLossHelpersCPU:
         torch.testing.assert_close(logits.grad, expected_grad)
 
 
+@pytest.mark.single_rank
 class TestDSAIndexerLossRowMaskCPU:
     """CPU tests for packed-row masking in DSA indexer loss."""
 
@@ -1638,6 +1737,7 @@ class TestDSAIndexerLossRowMaskCPU:
         torch.testing.assert_close(topk_indices, expected)
 
 
+@pytest.mark.single_rank
 class TestRotateActivation:
     """Test rotate_activation function."""
 
@@ -1669,6 +1769,7 @@ class TestRotateActivation:
             rotate_activation(x)
 
 
+@pytest.mark.single_rank
 def test_indexer_teacher_probability_matches_full_softmax_oracle():
     """External mass changes the denominator but not the compressed-key support."""
     attention_scores = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]])
@@ -1688,6 +1789,7 @@ def test_indexer_teacher_probability_matches_full_softmax_oracle():
     torch.testing.assert_close(normalized.sum(dim=-1), torch.ones((1, 2)))
 
 
+@pytest.mark.single_rank
 def test_indexer_teacher_probability_rescales_underflowed_external_mass():
     """A huge external LSE preserves the relative compressed-key teacher target."""
     attention_scores = torch.tensor([[[[0.0, -1.0]], [[-2.0, 1.0]]]], dtype=torch.float32)
@@ -1710,6 +1812,7 @@ def test_indexer_teacher_probability_rescales_underflowed_external_mass():
     torch.testing.assert_close(normalized, expected)
 
 
+@pytest.mark.single_rank
 def test_indexer_teacher_probability_keeps_fully_masked_rows_zero():
     """A fully masked compressed row remains finite and exactly zero."""
     attention_scores = torch.tensor([[[[1.0, 2.0]]]], requires_grad=True)
@@ -1730,6 +1833,7 @@ def test_indexer_teacher_probability_keeps_fully_masked_rows_zero():
     torch.testing.assert_close(attention_scores.grad, torch.zeros_like(attention_scores))
 
 
+@pytest.mark.single_rank
 def test_indexer_teacher_probability_preserves_legacy_path():
     """Without external mass, probability and target normalization stay unchanged."""
     attention_scores = torch.tensor([[[[1.0, 2.0], [3.0, 4.0]]]])
@@ -1745,6 +1849,7 @@ def test_indexer_teacher_probability_preserves_legacy_path():
     torch.testing.assert_close(actual_normalized, expected_normalized)
 
 
+@pytest.mark.single_rank
 def test_indexer_teacher_valid_zero_mass_has_zero_manual_gradient():
     """A valid row with zero teacher mass has zero manual KL gradient."""
     q = torch.ones((1, 1, 1, 1), dtype=torch.float32)
@@ -1774,6 +1879,7 @@ def test_indexer_teacher_valid_zero_mass_has_zero_manual_gradient():
     torch.testing.assert_close(grad_k, torch.zeros_like(grad_k))
 
 
+@pytest.mark.single_rank
 def test_indexer_loss_empty_query_returns_zero_key_gradient():
     """An empty query batch must not return an empty-shaped key gradient."""
     q = torch.empty((0, 1, 1, 2), dtype=torch.float32)
@@ -1803,6 +1909,7 @@ def test_indexer_loss_empty_query_returns_zero_key_gradient():
     torch.testing.assert_close(grad_k, torch.zeros_like(k))
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("seqlen_and_topk", [[16, 32], [64, 32]])
 class TestComputeDSAIndexerLoss:
     """Test compute_dsa_indexer_loss function."""
@@ -1994,6 +2101,7 @@ class TestComputeDSAIndexerLoss:
         assert torch.isfinite(k.grad).all()
 
 
+@pytest.mark.single_rank
 class TestDSAIndexerLossAutoScaler:
     """Test DSAIndexerLossAutoScaler autograd function."""
 
@@ -2069,6 +2177,7 @@ class TestDSAIndexerLossAutoScaler:
         DSAIndexerLossAutoScaler.main_loss_backward_scale = None
 
 
+@pytest.mark.single_rank
 class TestFusedDSAIndexerLossGradient:
     """Test that FusedDSAIndexerLoss manual backward matches autograd backward."""
 
@@ -2377,6 +2486,7 @@ class TestFusedDSAIndexerLossGradientTP:
             Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize("seqlen", [16, 64])
 class TestDSAIndexer:
     """Test DSA Indexer module basic functionality with TP=1."""
@@ -2695,6 +2805,7 @@ class TestDSAIndexer:
                 assert torch.all(topk_indices[b, i] <= max(self.index_topk, i))
 
 
+@pytest.mark.single_rank
 class TestDSAttention:
     """Test DSAttention module basic functionality with TP=1."""
 
@@ -4073,6 +4184,7 @@ class TestDSAttentionTensorParallel:
             Utils.destroy_model_parallel()
 
 
+@pytest.mark.single_rank
 @pytest.mark.internal
 class TestDSAModuleSpecDispatch:
     """Tests for get_dsa_module_spec_for_backend and get_experimental_attention_variant_module_spec."""
