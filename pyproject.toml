@@ -170,6 +170,14 @@ inference = [
     "tilelang>=0.1.12; sys_platform == 'linux'",
 ]
 
+# Disaggregated serving through the Dynamo adapter (megatron.inference.integrations.dynamo) and
+# NIXL KV transfer. Kept separate from `inference` because ai-dynamo pulls a larger dependency
+# tree. Pin nixl-cu13 directly: the `nixl` meta-package also installs nixl-cu12.
+inference-disagg = [
+    "ai-dynamo==1.7.1; sys_platform == 'linux'",
+    "nixl-cu13==1.5.0; sys_platform == 'linux'",
+]
+
 nvshmem = [
     "nvshmem4py-cu13>=0.4.1; sys_platform == 'linux'",
     "cupy-cuda13x>=14.2.0; sys_platform == 'linux'",
