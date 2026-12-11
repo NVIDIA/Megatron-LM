@@ -4,9 +4,10 @@ import copy
 import functools
 import logging
 import math
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import Iterator, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -19,8 +20,11 @@ from megatron.core.models.common.embeddings import (
     YarnRotaryEmbedding,
     apply_rotary_pos_emb,
 )
-from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    warn_global_process_group_fallback,
+)
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import (
@@ -29,23 +33,89 @@ from megatron.core.transformer.experimental_attention_variant import (
     dsa_layout,
     dsa_masking,
 )
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
+from megatron.core.transformer.utils import (
+    capped_causal_attention_fraction as _dsa_sparse_core_scale,
+)
 from megatron.core.utils import ensure_params_ready, get_pg_size
 
 logger = logging.getLogger(__name__)
 _DSA_WEIGHTS_PROJ_TE_GEMM_FALLBACK_WARNED = False
 
 try:
-    from transformer_engine.pytorch.module.base import get_dummy_wgrad
-except ImportError:
-    get_dummy_wgrad = None
-
-try:
     from fast_hadamard_transform import hadamard_transform
 except ImportError:
     hadamard_transform = None
+
+
+class _DSAIndexShareCarrier:
+    """Per-forward DSA index-share carrier for non-packed activation recompute."""
+
+
+_CURRENT_DSA_INDEX_SHARE_CARRIER: ContextVar[Optional[object]] = ContextVar(
+    "current_dsa_index_share_carrier", default=None
+)
+
+
+@contextmanager
+def _dsa_index_share_carrier_scope(carrier: object) -> Iterator[None]:
+    """Expose one non-packed forward's index-share carrier to its checkpoint closures."""
+    token = _CURRENT_DSA_INDEX_SHARE_CARRIER.set(carrier)
+    try:
+        yield
+    finally:
+        _CURRENT_DSA_INDEX_SHARE_CARRIER.reset(token)
+
+
+def _dsa_kpool_pairs(mean_seqlen, pool_size, max_pools=None):
+    """Sum complete causal pools per query, optionally capped by selection.
+
+    Interpolate adjacent integer lengths for a fractional length-weighted mean;
+    individual document boundaries cannot be recovered from batch aggregates.
+    """
+    length = math.floor(mean_seqlen)
+    pools, next_pools = length // pool_size, (length + 1) // pool_size
+    if max_pools is not None:
+        pools, next_pools = min(pools, max_pools), min(next_pools, max_pools)
+    return (
+        pool_size * pools * (pools - 1) / 2
+        + pools * (length - pool_size * pools + 1)
+        + (mean_seqlen - length) * next_pools
+    )
+
+
+def _dsa_kpool_attention_scale(
+    total_tokens: float,
+    seqlen_squared_sum: float,
+    topk: int | None,
+    pool_size: int,
+    always_select_tail: bool,
+) -> float:
+    """Return the selected attention-pair fraction for pooled keys.
+
+    Expand at most topk / pool_size complete pools to tokens and optionally
+    append the incomplete tail. Normalize by discrete dense pairs so a dense
+    selection retains the caller's existing L^2 / 2 FLOPs convention.
+    """
+    if topk is None or topk <= 0 or topk % pool_size:
+        raise ValueError("KPool FLOPs require a positive top-k divisible by the pool size.")
+    if total_tokens <= 0 or seqlen_squared_sum <= 0:
+        return 0.0
+    mean_seqlen = seqlen_squared_sum / total_tokens
+    length = math.floor(mean_seqlen)
+    fraction = mean_seqlen - length
+    pools, tail = divmod(length, pool_size)
+    attention_pairs = pool_size * _dsa_kpool_pairs(mean_seqlen, pool_size, topk // pool_size)
+    if always_select_tail:
+        attention_pairs += (
+            pools * pool_size * (pool_size - 1) / 2
+            + tail * (tail + 1) / 2
+            + fraction * ((length + 1) % pool_size)
+        )
+    dense_pairs = length * (length + 1) / 2 + fraction * (length + 1)
+    return attention_pairs / dense_pairs
 
 
 def is_dsa_skip_topk_layer(layer_number: int, skip_topk_offset: int, topk_freq: int) -> bool:
@@ -303,8 +373,10 @@ class DSAIndexerLossLoggingHelper:
             loss: The loss tensor.
             layer_number: Layer index of the loss, 1-indexed.
             num_layers: The number of total layers.
-            reduce_group: The group for reducing the loss.
-            avg_group: The group for averaging the loss.
+            reduce_group: Runtime CP group for a CP-partial loss sum. Its size weights
+                the contribution so fixed-group averaging yields the mean per logical sample.
+            avg_group: Runtime CP group for a CP-mean loss. Its contribution is already
+                normalized. No collective is performed here.
             raw_loss: The unscaled loss, before the indexer loss coefficient is applied.
                 Optional so call sites that do not track it (the fused-kernel path) keep
                 working; it is appended last to preserve the positional order above.
@@ -314,6 +386,9 @@ class DSAIndexerLossLoggingHelper:
             return
 
         tracker = DSAIndexerLossLoggingHelper.tracker
+        tracker["requires_dp_cp"] = tracker.get("requires_dp_cp", False) or any(
+            group is not None and group.size() > 1 for group in (reduce_group, avg_group)
+        )
         # Hybrid MTP layer numbers can exceed ``num_layers + mtp_num_layers``
         # because every prediction depth can contain multiple hybrid layers.
         needed = max(num_layers, layer_number)
@@ -325,7 +400,11 @@ class DSAIndexerLossLoggingHelper:
             )
             grown[: tracker["values"].shape[0]] = tracker["values"]
             tracker["values"] = grown
-        tracker["values"][layer_number - 1] += loss.detach()
+        # A CP-partial sum needs one factor of runtime CP before averaging over
+        # fixed rank slots; CP means are already normalized. This preserves the
+        # mean per logical sample when CP topology changes between microbatches.
+        contribution_scale = float(reduce_group.size()) if reduce_group is not None else 1.0
+        tracker["values"][layer_number - 1].add_(loss.detach(), alpha=contribution_scale)
         if raw_loss is not None:
             if "raw_values" not in tracker or tracker["raw_values"].shape[0] < needed:
                 grown = torch.zeros(
@@ -334,22 +413,24 @@ class DSAIndexerLossLoggingHelper:
                 if "raw_values" in tracker:
                     grown[: tracker["raw_values"].shape[0]] = tracker["raw_values"]
                 tracker["raw_values"] = grown
-            tracker["raw_values"][layer_number - 1] += raw_loss.detach()
-        tracker["reduce_group"] = reduce_group
-        tracker["avg_group"] = avg_group
+            tracker["raw_values"][layer_number - 1].add_(
+                raw_loss.detach(), alpha=contribution_scale
+            )
 
     @staticmethod
     def clean_loss_in_tracker(preserve_groups: bool = False):
-        """Clear the indexer losses."""
+        """Clear losses; ``preserve_groups`` is retained for caller compatibility.
+
+        Runtime group sizes are baked into the accumulation operation. Graph replay
+        only retains whether a fixed DP x CP group is required, without saved group pointers.
+        """
         tracker = DSAIndexerLossLoggingHelper.tracker
-        reduce_group = tracker.get("reduce_group") if preserve_groups else None
-        avg_group = tracker.get("avg_group") if preserve_groups else None
         if "values" in tracker:
             tracker["values"].zero_()
         if "raw_values" in tracker:
             tracker["raw_values"].zero_()
-        tracker["reduce_group"] = reduce_group
-        tracker["avg_group"] = avg_group
+        if not preserve_groups:
+            tracker["requires_dp_cp"] = False
 
     @staticmethod
     def reduce_loss_in_tracker(
@@ -358,12 +439,25 @@ class DSAIndexerLossLoggingHelper:
         """Collect and reduce indexer losses across every pipeline rank.
 
         Args:
-            pg_collection: Process groups used for pipeline and data-parallel reductions.
+            pg_collection: Fixed pipeline, DP and DP x CP groups, plus optional GTP-remat.
             num_layers: Total number of decoder and MTP layers. When provided, ranks without
                 local indexer losses contribute zeros to the pipeline-wide reduction.
         """
         tracker = DSAIndexerLossLoggingHelper.tracker
         pp_group = pg_collection.pp
+        dp_cp_group = getattr(pg_collection, "dp_cp", None)
+        if dp_cp_group is None:
+            cp_group = getattr(pg_collection, "cp", None)
+            dynamic_cp_groups = getattr(pg_collection, "dynamic_cp", None) or {}
+            if (
+                tracker.get("requires_dp_cp", False)
+                or (cp_group is not None and cp_group.size() > 1)
+                or any(group.size() > 1 for group in dynamic_cp_groups.values())
+            ):
+                raise ValueError("DSA indexer logging with CP requires a fixed dp_cp process group")
+            dp_cp_group = pg_collection.dp
+            if dp_cp_group is None:
+                raise ValueError("DSA indexer logging requires a dp or dp_cp process group")
 
         # Pipeline ranks can own different attention variants, so first agree on
         # a common tracker size. Cache the result because layer allocation is
@@ -397,28 +491,21 @@ class DSAIndexerLossLoggingHelper:
             if "raw_values" in tracker:
                 grown[: tracker["raw_values"].shape[0]] = tracker["raw_values"]
             tracker["raw_values"] = grown
+        # Contributions already carry their runtime CP weighting. Average once
+        # over the fixed data/context domain, preserving static CP and remat means.
+        contributing_ranks = dp_cp_group.size()
+        gtp_remat_group = getattr(pg_collection, "gtp_remat", None)
+        if gtp_remat_group is not None:
+            contributing_ranks *= gtp_remat_group.size()
         for values in (tracker["values"], tracker["raw_values"]):
             torch.distributed.all_reduce(values, group=pp_group)
-            # Reduce indexer losses across ranks.
-            if tracker.get('reduce_group') is not None:
-                torch.distributed.all_reduce(values, group=tracker.get('reduce_group'))
-            if tracker.get('avg_group') is not None:
-                torch.distributed.all_reduce(
-                    values, group=tracker['avg_group'], op=torch.distributed.ReduceOp.AVG
-                )
-            # Sum over every rank holding a distinct micro-batch, then divide once. gtp_remat
-            # ranks each carry their own, so they are a second data dimension beside dp. CP is
-            # excluded on purpose: the loss is already summed across it before it gets here.
-            contributing_ranks = pg_collection.dp.size()
             torch.distributed.all_reduce(
-                values, group=pg_collection.dp, op=torch.distributed.ReduceOp.SUM
+                values, group=dp_cp_group, op=torch.distributed.ReduceOp.SUM
             )
-            gtp_remat_group = getattr(pg_collection, "gtp_remat", None)
             if gtp_remat_group is not None and gtp_remat_group.size() > 1:
                 torch.distributed.all_reduce(
                     values, group=gtp_remat_group, op=torch.distributed.ReduceOp.SUM
                 )
-                contributing_ranks *= gtp_remat_group.size()
             values /= contributing_ranks
 
     @staticmethod
@@ -440,7 +527,7 @@ class DSAIndexerLossLoggingHelper:
             loss_scale: Scale factor for the loss.
             iteration: Current training iteration.
             writer: TensorBoard writer.
-            pg_collection: Process groups used for pipeline and data-parallel reductions.
+            pg_collection: Fixed pipeline, DP and DP x CP groups, plus optional GTP-remat.
             wandb_writer: Weights & Biases writer.
             total_loss_dict: Dictionary to accumulate total losses.
             per_layer_logging: Whether to log per-layer losses.
@@ -448,7 +535,8 @@ class DSAIndexerLossLoggingHelper:
                 without a local indexer participate in the pipeline reduction.
             num_indexer_layers: Number of layers that own an indexer. Defaults to the
                 tracker size when every tracked layer owns one.
-            preserve_groups: Keep the saved reduction groups for CUDA Graph replays.
+            preserve_groups: Keep the fixed-group requirement across CUDA Graph replays.
+                Runtime weights are recorded directly in accumulation operations.
         """
         DSAIndexerLossLoggingHelper.reduce_loss_in_tracker(
             pg_collection=pg_collection, num_layers=num_layers
@@ -2023,14 +2111,7 @@ class _DSAWeightsProjection(torch.autograd.Function):
             if getattr(linear, "fuse_wgrad_accumulation", False) and hasattr(
                 weight, "grad_added_to_main_grad"
             ):
-                # Keep a dummy grad for MCore's parameter hook, including delayed WGrad.
-                zero_dummy = getattr(weight, "zero_out_wgrad", False)
-                if get_dummy_wgrad is not None:
-                    grad_weight = get_dummy_wgrad(list(weight.shape), weight.dtype, zero=zero_dummy)
-                elif zero_dummy:
-                    grad_weight = torch.zeros_like(weight, requires_grad=False)
-                else:
-                    grad_weight = torch.empty_like(weight, requires_grad=False)
+                grad_weight = None
 
         return grad_input, grad_weight, None, None
 
@@ -2072,6 +2153,83 @@ def _validate_dsa_kpool_config(config: TransformerConfig) -> None:
         )
 
 
+def dsa_indexer_flops(
+    config: MLATransformerConfig,
+    *,
+    total_real_tokens_in_batch: float,
+    seqlen_squared_sum_in_batch: float,
+    include_backward: bool = False,
+) -> float:
+    """Estimate one indexer execution, optionally including its loss-dependent backward.
+
+    Detached inputs require no projection dgrad. With loss enabled, projections
+    cost fwd + wgrad and scoring costs dense fwd plus dense or sparse dq/dk.
+    Do not apply the ordinary x3 multiplier when include_backward is true.
+    """
+    total_tokens = total_real_tokens_in_batch
+    seqlen_squared_sum = seqlen_squared_sum_in_batch
+    dsa_indexer_loss_enabled = (config.dsa_indexer_loss_coeff or 0) > 0
+    hidden_size = config.hidden_size
+    q_lora_rank = config.q_lora_rank
+    n_heads = config.dsa_indexer_n_heads
+    head_dim = config.dsa_indexer_head_dim
+    dsa_indexer_use_sparse_loss = config.dsa_indexer_use_sparse_loss
+    dsa_indexer_topk = config.dsa_indexer_topk
+    dsa_indexer_kpool = config.dsa_indexer_kpool
+    if dsa_indexer_kpool > 1:
+        if dsa_indexer_loss_enabled:
+            raise ValueError("KPool FLOPs require indexer loss to be disabled, as in DSAttention.")
+        if (
+            dsa_indexer_topk is None
+            or dsa_indexer_topk <= 0
+            or dsa_indexer_topk % dsa_indexer_kpool
+        ):
+            raise ValueError("KPool FLOPs require a positive top-k divisible by the pool size.")
+    if q_lora_rank is None:
+        # Mirrors DSAIndexer's own fallback when the model has no q lora rank.
+        q_lora_rank = hidden_size
+    index_dim = n_heads * head_dim
+    token_linear = (
+        q_lora_rank * index_dim  # wq_b
+        + hidden_size * head_dim  # wk
+        + hidden_size * n_heads  # weights_proj
+    )
+    # Scoring each query against every past token under a causal mask (/2).
+    core = index_dim / 2
+    fma_expansion_factor = 2
+    core_expansion: float
+    if not (include_backward and dsa_indexer_loss_enabled):
+        token_expansion, core_expansion = 1, 1
+    else:
+        # Projections: fwd + wgrad (input is detached, no dgrad).
+        token_expansion = 2
+        # Scoring: dense fwd + dq + dk, where dq/dk cover only the top-k pairs
+        # under the sparse KL loss (see docstring).
+        sparse_core_scale = (
+            _dsa_sparse_core_scale(total_tokens, seqlen_squared_sum, dsa_indexer_topk)
+            if dsa_indexer_use_sparse_loss
+            else 1.0
+        )
+        core_expansion = 1 + 2 * sparse_core_scale
+    token_linear = token_expansion * fma_expansion_factor * token_linear
+    core = core_expansion * fma_expansion_factor * core
+    if dsa_indexer_kpool > 1:
+        indexer_scale = compression_scale = 0.0
+        if total_tokens > 0 and seqlen_squared_sum > 0:
+            mean_seqlen = seqlen_squared_sum / total_tokens
+            length = math.floor(mean_seqlen)
+            fraction = mean_seqlen - length
+            pool_size = dsa_indexer_kpool
+            pools, next_pools = length // pool_size, (length + 1) // pool_size
+            dense_pairs = length * (length + 1) / 2 + fraction * (length + 1)
+            indexer_scale = _dsa_kpool_pairs(mean_seqlen, pool_size) / dense_pairs
+            compression_scale = pool_size * (pools + fraction * (next_pools - pools)) / mean_seqlen
+        # Gate on every token; one FMA per key component in complete pools.
+        token_linear += 2 * head_dim * (hidden_size + compression_scale)
+        core *= indexer_scale
+    return total_tokens * token_linear + seqlen_squared_sum * core
+
+
 class DSAIndexer(MegatronModule):
     """
     DSA Lightning Indexer for DeepSeek Sparse Attention.
@@ -2082,6 +2240,21 @@ class DSAIndexer(MegatronModule):
     Reference:
         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L431-L480
     """
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Estimate one indexer execution, optionally including its loss-dependent backward."""
+        return dsa_indexer_flops(
+            self.config,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+            include_backward=include_backward,
+        )
 
     def _projection_quantization_context(self, *, is_init: bool = False):
         """Use the enclosing quantization context only when explicitly enabled."""
@@ -2119,6 +2292,7 @@ class DSAIndexer(MegatronModule):
         self.softmax_scale: float = self.index_head_dim**-0.5
 
         if pg_collection is None:
+            warn_global_process_group_fallback(type(self).__name__)
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
         self.pg_collection = pg_collection
 
@@ -2286,8 +2460,10 @@ class DSAIndexer(MegatronModule):
         rotary_pos_emb: torch.Tensor,
         mscale: float,
         cu_seqlens: Optional[torch.Tensor] = None,
+        cp_group: Optional[torch.distributed.ProcessGroup] = None,
     ):
         """Apply RoPE to the input tensor."""
+        cp_group = self.pg_collection.cp if cp_group is None else cp_group
         # NoPE: no positional component; x is all nope, return unchanged.
         if not self.use_rope:
             return x
@@ -2311,7 +2487,7 @@ class DSAIndexer(MegatronModule):
             config=self.config,
             cu_seqlens=cu_seqlens,
             mscale=mscale,
-            cp_group=self.pg_collection.cp,
+            cp_group=cp_group,
             # This flag is for the MLA-style interleaving in RoPE.
             mla_rotary_interleaved=self.config.dsa_indexer_rope_interleaved,
         )
@@ -2325,6 +2501,7 @@ class DSAIndexer(MegatronModule):
         self, x: torch.Tensor, qr: torch.Tensor, packed_seq_params: Optional[PackedSeqParams] = None
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """All computations before topk."""
+        cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         packed_seq = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
 
         # =========================================
@@ -2369,7 +2546,7 @@ class DSAIndexer(MegatronModule):
         # [seqlen, batch, index_n_heads * index_head_dim]
         #   -> [seqlen, batch, index_n_heads, index_head_dim]
         q = q.reshape(seqlen, bsz, self.index_n_heads, self.index_head_dim)
-        q = self._apply_rope(q, rotary_pos_emb, mscale, cu_seqlens=cu_seqlens_q)
+        q = self._apply_rope(q, rotary_pos_emb, mscale, cu_seqlens=cu_seqlens_q, cp_group=cp_group)
         if self.config.dsa_indexer_rotate_activation and self.index_kpool <= 1:
             q = rotate_activation(q)
 
@@ -2399,7 +2576,9 @@ class DSAIndexer(MegatronModule):
                 k = self.k_norm(k)
             # [seqlen, batch, index_head_dim] -> [seqlen, batch, 1, index_head_dim]
             k = k.reshape(seqlen, bsz, 1, self.index_head_dim)
-            k = self._apply_rope(k, rotary_pos_emb, mscale, cu_seqlens=cu_seqlens_kv)
+            k = self._apply_rope(
+                k, rotary_pos_emb, mscale, cu_seqlens=cu_seqlens_kv, cp_group=cp_group
+            )
             # [seqlen, batch, 1, index_head_dim] -> [seqlen, batch, index_head_dim]
             k = k.reshape(seqlen, bsz, self.index_head_dim)
 
@@ -2661,6 +2840,55 @@ def unfused_dsa_fn(
     return output
 
 
+def dsa_attention_flops(
+    config: MLATransformerConfig,
+    *,
+    total_real_tokens_in_batch: float,
+    seqlen_squared_sum_in_batch: float,
+    absorbed_mla: bool = True,
+) -> float:
+    """Count the DSA projection and sparse attention work for one forward pass."""
+    from megatron.core.transformer.multi_latent_attention import mla_projection_flops_per_token
+
+    total_tokens = total_real_tokens_in_batch
+    seqlen_squared_sum = seqlen_squared_sum_in_batch
+    num_attention_heads = config.num_attention_heads
+    kv_lora_rank = config.kv_lora_rank
+    qk_head_dim = config.qk_head_dim
+    qk_pos_emb_head_dim = config.qk_pos_emb_head_dim
+    v_head_dim = config.v_head_dim
+    dsa_indexer_topk = config.dsa_indexer_topk
+    dsa_indexer_kpool = config.dsa_indexer_kpool
+    dsa_indexer_kpool_always_select_tail = config.dsa_indexer_kpool_always_select_tail
+    if dsa_indexer_kpool > 1:
+        sparse_core_scale = _dsa_kpool_attention_scale(
+            total_tokens,
+            seqlen_squared_sum,
+            dsa_indexer_topk,
+            dsa_indexer_kpool,
+            dsa_indexer_kpool_always_select_tail,
+        )
+    else:
+        sparse_core_scale = _dsa_sparse_core_scale(
+            total_tokens, seqlen_squared_sum, dsa_indexer_topk
+        )
+    core = (
+        2
+        * (
+            num_attention_heads * (kv_lora_rank + qk_pos_emb_head_dim) / 2
+            + num_attention_heads * kv_lora_rank / 2
+        )
+        * sparse_core_scale
+    )
+    if not absorbed_mla:
+        core = (
+            num_attention_heads
+            * (qk_head_dim + qk_pos_emb_head_dim + v_head_dim)
+            * sparse_core_scale
+        )
+    return total_tokens * mla_projection_flops_per_token(config) + seqlen_squared_sum * core
+
+
 class DSAttention(MegatronModule):
     """
     This module implements sparse attention mechanism using an DSA Indexer to compute top-k
@@ -2669,6 +2897,27 @@ class DSAttention(MegatronModule):
     Reference:
         https://github.com/deepseek-ai/DeepSeek-V3.2-Exp/blob/main/inference/model.py#L491-L597
     """
+
+    def estimate_flops(
+        self,
+        *,
+        include_backward: bool = False,
+        absorbed_mla: bool = True,
+        forward_grad_enabled: bool | None = None,
+        **batch_stats: float,
+    ) -> float:
+        """Compose attention and the indexer actually executed by this layer."""
+        flops = (3 if include_backward else 1) * dsa_attention_flops(
+            self.config, absorbed_mla=absorbed_mla, **batch_stats
+        )
+        if self.indexer is not None:
+            flops += estimate_layer_flops(
+                self.indexer,
+                include_backward=include_backward,
+                forward_grad_enabled=forward_grad_enabled,
+                **batch_stats,
+            )
+        return flops
 
     consumes_absorbed_v_up_projection = True
     requires_dsa_inputs = True
@@ -2708,6 +2957,7 @@ class DSAttention(MegatronModule):
         )
 
         if pg_collection is None:
+            warn_global_process_group_fallback(type(self).__name__)
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp", "cp"])
         self.pg_collection = pg_collection
 
@@ -2730,6 +2980,9 @@ class DSAttention(MegatronModule):
         """Return the object that carries DSA top-k sharing state for this forward."""
         if packed_seq_params is not None:
             return packed_seq_params
+        carrier = _CURRENT_DSA_INDEX_SHARE_CARRIER.get()
+        if carrier is not None:
+            return carrier
         return attention_mask if attention_mask is not None else self.config
 
     def _get_index_share_topk_holder(
@@ -2762,6 +3015,19 @@ class DSAttention(MegatronModule):
         """Compute deferred weight gradients for the indexer owned by this layer."""
         if self.indexer is not None:
             self.indexer.backward_dw()
+
+    def _resolve_runtime_process_groups(
+        self, packed_seq_params: Optional[PackedSeqParams]
+    ) -> tuple[Optional[torch.distributed.ProcessGroup], ProcessGroupCollection]:
+        """Return forward-local process groups for the selected runtime CP size."""
+        static_cp_group = getattr(self.pg_collection, "cp", None)
+        cp_group = resolve_cp_group(static_cp_group, packed_seq_params)
+        if cp_group is static_cp_group:
+            return cp_group, self.pg_collection
+
+        runtime_pg_collection = copy.copy(self.pg_collection)
+        runtime_pg_collection.cp = cp_group
+        return cp_group, runtime_pg_collection
 
     def forward(
         self,
@@ -2833,7 +3099,7 @@ class DSAttention(MegatronModule):
         sq, b, _, _ = query.size()
         local_sequence_rows = x.size(0)
 
-        cp_group = getattr(self.pg_collection, "cp", None)
+        cp_group, runtime_pg_collection = self._resolve_runtime_process_groups(packed_seq_params)
         cp_size = get_pg_size(cp_group)
         cp_rank = cp_group.rank() if cp_group is not None else 0
         tp_group = getattr(self.pg_collection, "tp", None)
@@ -3177,7 +3443,7 @@ class DSAttention(MegatronModule):
                 indexer_loss_coeff,
                 float_mask,
                 sparse_indexer_loss,
-                self.pg_collection,
+                runtime_pg_collection,
                 varlen_starts,
                 varlen_ends,
                 key_positions,
@@ -3222,7 +3488,7 @@ class DSAttention(MegatronModule):
                 local_packed_cp_rank=cp_rank,
                 local_packed_cp_query_start=local_packed_cp_query_start,
                 local_packed_cp_query_len=local_packed_cp_query_len,
-                pg_collection=self.pg_collection,
+                pg_collection=runtime_pg_collection,
             )
         if fused_output is not None:
             output, indexer_loss = fused_output
@@ -3295,7 +3561,7 @@ class DSAttention(MegatronModule):
                     key=key.detach(),
                     softmax_scale=self.softmax_scale,
                     loss_coeff=indexer_loss_coeff,
-                    pg_collection=self.pg_collection,
+                    pg_collection=runtime_pg_collection,
                     query_valid_rows=query_valid_rows,
                     calculate_per_token_loss=self.config.calculate_per_token_loss,
                     use_relu=self.config.dsa_indexer_scoring_relu,
