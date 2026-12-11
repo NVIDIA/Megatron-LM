@@ -1829,7 +1829,8 @@ class TransformerConfig(ModelParallelConfig):
 
     mlp_chunks_for_prefill: int = 1
     """The number of chunks along the sequence dimension to use for MLP computation
-    during prefill."""
+    during prefill, including no-grad evaluation without an inference context for dense and
+    dropless MoE layers. Capacity-limited MoE evaluation without a context keeps a single call."""
     mlp_chunks_for_training: int = 1
     """The number of chunks along the sequence dimension to use for MLP computation
     during training."""

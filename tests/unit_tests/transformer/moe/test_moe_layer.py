@@ -127,6 +127,66 @@ def _moe_transformer_layer(monkeypatch, backend=None, num_experts=4, **config_ov
     return TransformerLayer(config, submodules).cuda()
 
 
+@pytest.mark.parametrize("capacity_factor", [None, 1.0], ids=["dropless", "capacity_limited"])
+def test_chunked_moe_no_context_eval(monkeypatch, capacity_factor):
+    """Unequal EP inputs still use equal native chunk calls and preserve valid-token outputs."""
+    if Utils.world_size < 2 or Utils.world_size % 2:
+        pytest.skip("Requires an even number of GPUs for expert parallelism")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        layer = _moe_transformer_layer(
+            monkeypatch,
+            expert_model_parallel_size=2,
+            moe_token_dispatcher_type="alltoall",
+            moe_permute_fusion=False,
+            moe_expert_capacity_factor=capacity_factor,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+        ).eval()
+        seq_len = 17 if torch.distributed.get_rank(layer.mlp.ep_group) == 0 else 3
+        inputs = torch.randn(seq_len, 1, 128, device="cuda", dtype=torch.bfloat16)
+        chunk_lengths = []
+        routing_maps = []
+        mlp_outputs = []
+        hook = layer.mlp.register_forward_pre_hook(
+            lambda _module, args: chunk_lengths.append(args[0].shape[0])
+        )
+        router_hook = layer.mlp.router.register_forward_hook(
+            lambda _module, _args, output: routing_maps.append(output[1].clone())
+        )
+        output_hook = layer.mlp.register_forward_hook(
+            lambda _module, _args, output: mlp_outputs.append(output[0].clone())
+        )
+        try:
+            with torch.no_grad():
+                expected, _ = layer(inputs, attention_mask=None)
+                expected_routing_map = routing_maps.pop()
+                expected_mlp_output = mlp_outputs.pop()
+                assert chunk_lengths == [seq_len]
+                chunk_lengths.clear()
+                layer.config.mlp_chunks_for_prefill = 4
+                actual, _ = layer(inputs, attention_mask=None)
+            expected_lengths = (
+                [seq_len]
+                if capacity_factor is not None
+                else ([5, 4, 4, 4] if seq_len == 17 else [1, 1, 1, 1])
+            )
+            assert chunk_lengths == expected_lengths, "no-context EP2 prefill chunk count"
+            assert actual.shape == inputs.shape
+            torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+            torch.testing.assert_close(
+                torch.cat(mlp_outputs, dim=0)[:seq_len], expected_mlp_output, rtol=1e-2, atol=1e-4
+            )
+            assert torch.equal(torch.cat(routing_maps, dim=0)[:seq_len], expected_routing_map)
+        finally:
+            hook.remove()
+            router_hook.remove()
+            output_hook.remove()
+    finally:
+        Utils.destroy_model_parallel()
+
+
 # Per-layer TE CUDA graphs that contain the megakernel: the moe scope, and whole-layer capture.
 _MEGAKERNEL_GRAPH_MODULES = pytest.mark.parametrize(
     "cuda_graph_modules",
