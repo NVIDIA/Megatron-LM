@@ -595,6 +595,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="moe_experts",
         sources=("megatron/core/transformer/moe/experts.py",),
         tests=(
+            "tests/unit_tests/test_custom_recipe_numerics.py",
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
@@ -1169,6 +1170,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_optimizer_kernels.py",
             K + "test_ordered_reduce_kernels.py",
             K + "test_te_wrappers.py",
+            "tests/unit_tests/test_custom_recipe_numerics.py",
         ),
         kind="dispatch",
         notes="TE cast_master_weights_to_fp8 / cast_to_fp8 (covered at model level by "
