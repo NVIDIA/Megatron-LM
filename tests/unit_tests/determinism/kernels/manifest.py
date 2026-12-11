@@ -1555,6 +1555,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
     ),
+    # ------------------------------------------------------------ DeepSeek-V4.1 (megatron.bridge)
+    KernelEntry(
+        name="deepseek_v41_engram_table_lookup",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/engram.py",),
+        tests=(K + "test_deepseek_v41_engram.py",),
+        kind="torch-op",
+        notes="Engram hash-table rows are read with F.embedding on a single expert-parallel rank "
+        "and with index_select on the rank that owns the rows of a sharded table; both backward "
+        "passes add the gradients of repeated rows into the table. The replay covers the rows and "
+        "the table gradients under torch.use_deterministic_algorithms(True), as "
+        "--deterministic-mode sets it. bincount counts integer owner and table ids, and the "
+        "all_to_all exchange moves rows and row gradients without arithmetic.",
+    ),
 )
 
 

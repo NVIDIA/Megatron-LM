@@ -209,6 +209,30 @@ class V41EngramEmbedding(nn.Module):
             group=self.ep_group,
         )
 
+    def serve_rows(self, requests: Tensor) -> Tensor:
+        """Read the rows other ranks asked this rank for, in the order asked.
+
+        Args:
+            requests: ``[requests]`` int64, each ``table << 40 | row`` with a row of this
+                rank's shard of that table.
+
+        Returns:
+            ``[requests, embedding_dim]``; with trainable tables the backward pass adds the
+            gradients of repeated rows into the tables.
+        """
+        with torch.no_grad():
+            tables = requests >> _TABLE_SHIFT
+            rows = requests & ((1 << _TABLE_SHIFT) - 1)
+            # Read table by table, then put the rows back in the order they were asked for.
+            by_table = torch.argsort(tables, stable=True)
+            per_table = torch.bincount(tables, minlength=len(self.tables)).tolist()
+            asked_order = torch.empty_like(by_table)
+            asked_order[by_table] = torch.arange(by_table.numel(), device=by_table.device)
+            rows = rows.index_select(0, by_table).split(per_table)
+        return torch.cat(
+            [table.weight.index_select(0, mine) for table, mine in zip(self.tables, rows)]
+        ).index_select(0, asked_order)
+
     def _lookup_from_owners(self, rows: Tensor) -> Tensor:
         """Fetch rows from the ranks that own them, in the order requested.
 
@@ -240,26 +264,12 @@ class V41EngramEmbedding(nn.Module):
             self._all_to_all(
                 received, requests.index_select(0, order).contiguous(), receive_splits, send_splits
             )
-            received_tables = received >> _TABLE_SHIFT
-            received_rows = received & ((1 << _TABLE_SHIFT) - 1)
-            # Serve table by table, then put the rows back in the order they were asked for.
-            by_table = torch.argsort(received_tables, stable=True)
-            per_table = torch.bincount(received_tables, minlength=num_tables).tolist()
-            asked_order = torch.empty_like(by_table)
-            asked_order[by_table] = torch.arange(by_table.numel(), device=by_table.device)
             requester_order = torch.empty_like(order)
             requester_order[order] = torch.arange(order.numel(), device=order.device)
 
         trainable = torch.is_grad_enabled() and any(t.weight.requires_grad for t in self.tables)
         with torch.set_grad_enabled(trainable):
-            served = torch.cat(
-                [
-                    table.weight.index_select(0, table_rows)
-                    for table, table_rows in zip(
-                        self.tables, received_rows.index_select(0, by_table).split(per_table)
-                    )
-                ]
-            ).index_select(0, asked_order)
+            served = self.serve_rows(received)
             returned = _RowExchange.apply(served, self, send_splits, receive_splits)
             output = returned.index_select(0, requester_order)
         return output.view(*rows.shape, self.embedding_dim)
