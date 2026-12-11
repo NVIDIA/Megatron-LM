@@ -37,7 +37,6 @@ from megatron.core.inference.utils import (
     detokenize_tokens,
     get_attention_mask,
     get_language_model,
-    get_moe_dp_replica_count,
     model_eos_token_ids,
     set_decode_expert_padding,
     set_moe_metadata_sync,
@@ -454,8 +453,6 @@ class TextGenerationController(MTPControllerMixin):
         self._async_sched_sample_cpu_ready_event = torch.cuda.Event()
         self._async_sched_log_probs_gpu_ready_event = torch.cuda.Event()
         self._async_sched_log_probs_cpu_ready_event = torch.cuda.Event()
-        # Marks the last dummy forward's launch; see dummy_forward().
-        self._dummy_forward_done_event = torch.cuda.Event()
         self._async_sched_copy_stream = torch.cuda.Stream(device=device)
         self._async_sched_routing_copy_stream = None
         self._async_sched_routing_buffer_slots = []
@@ -1815,28 +1812,8 @@ class TextGenerationController(MTPControllerMixin):
     def dummy_forward(self) -> None:
         """Run the mode-specific dummy step used by idle expert-parallel ranks."""
         context = self.inference_wrapped_model.inference_context
+        # A dummy step is decode-only; agree on it before its first MoE collective.
         context.agree_on_moe_decode_only(True)
-        self._run_dummy_step()
-
-    def _match_peers_without_forward(self) -> None:
-        """Issue a step's MoE collectives when the step launches no forward.
-
-        With more than one replica in the tp_ep group, every peer launches a forward or a
-        dummy step in each step, so a step with work but nothing to launch (nothing admitted,
-        or a kept chunk that cannot continue yet) runs a dummy step instead of returning; its
-        vote stands, and a dummy step is decode-only.
-        """
-        if get_moe_dp_replica_count(self.model_config) > 1:
-            self._run_dummy_step()
-
-    @torch.inference_mode()
-    def _run_dummy_step(self) -> None:
-        """Run the mode-specific dummy MTP and base forwards of one step, after its vote."""
-        context = self.inference_wrapped_model.inference_context
-        # The engine does not wait for dummy forwards, so stay at most one ahead of the GPU:
-        # the context init below restages the host buffers the previous one's copies read.
-        # Waiting after the vote lets the active peers launch their next forward meanwhile.
-        self._dummy_forward_done_event.synchronize()
         input_ids, position_ids, _ = self._dynamic_step_context_init(is_dummy_forward=True)
 
         if context.config.async_sched_mode == AsyncScheduleMode.LEGACY:
@@ -1847,7 +1824,6 @@ class TextGenerationController(MTPControllerMixin):
             raise AssertionError(
                 f"Unexpected async scheduling mode: {context.config.async_sched_mode}"
             )
-        self._dummy_forward_done_event.record()
 
         # Clear temporary dummy state while preserving reusable prefix state and counters.
         context.end_expert_parallel_dummy_step()
@@ -3279,7 +3255,6 @@ class TextGenerationController(MTPControllerMixin):
             if active_request_count == 0:
                 # An admission callback may resolve queued work without adding
                 # anything that requires a model forward.
-                self._match_peers_without_forward()
                 return DynamicBatchControllerStepResult(decode_only=decode_only)
             return DynamicBatchControllerStepResult(decode_only=decode_only, primer_only=True)
 
@@ -3511,7 +3486,6 @@ class TextGenerationController(MTPControllerMixin):
 
         # No tokens and no active requests?
         if context.active_token_count == 0 and active_request_count == 0:
-            self._match_peers_without_forward()
             return DynamicBatchControllerStepResult(
                 decode_only=DecodeOnly(consumed=None, launched=None)
             )
@@ -3725,7 +3699,6 @@ class TextGenerationController(MTPControllerMixin):
             # before the no-overlap path admits and primes the restored requests.
             self._async_sched_forward.clear()
             if run_async_overlap:
-                self._match_peers_without_forward()
                 return DynamicBatchControllerStepResult(
                     decode_only=DecodeOnly(consumed=None, launched=None)
                 )

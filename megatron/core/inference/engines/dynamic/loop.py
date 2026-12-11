@@ -810,12 +810,12 @@ class EngineLoopMixin:
                         if local_schedulable > 0:
                             await self.async_step()
                         else:
-                            # Dummy forward to participate in the EP collective. Its host does
-                            # not wait for it: the next dummy step's blocking bookkeeping copy
-                            # keeps it at most one forward ahead of the GPU, and its peers can
-                            # launch their next forward while this one runs.
+                            # Dummy forward to participate in the EP collective.
+                            self.step_start_event.record()
                             nvtx_range_push("EP-dummy-forward")
                             self.controller.dummy_forward()
+                            self.step_end_event.record()
+                            self.step_end_event.synchronize()
                             nvtx_range_pop("EP-dummy-forward")
                             self.context.step_count += 1
                             self.context.prefix_cache_lru_clock += 1

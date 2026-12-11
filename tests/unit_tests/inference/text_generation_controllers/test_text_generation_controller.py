@@ -415,8 +415,6 @@ def _make_async_sched_controller(context=None, model_config=None):
     context = context or _make_async_sched_context()
     model_config = model_config or SimpleNamespace(
         params_dtype=torch.float32,
-        tensor_model_parallel_size=1,
-        expert_tensor_parallel_size=1,
         expert_model_parallel_size=1,
         num_moe_experts=None,
         moe_enable_routing_replay=False,
@@ -432,7 +430,6 @@ def _make_async_sched_controller(context=None, model_config=None):
     controller._overlap_gc = False
     controller._sampling_backend = "torch"
     controller._async_sched_forward = AsyncScheduleForwardState(is_valid=True)
-    controller._dummy_forward_done_event = mock.Mock()
     controller._async_sched_mtp_token_row_indices = None
     controller._all_logits_cuda = torch.empty(0)
     controller._sampled_tokens_cuda = torch.empty(context.max_requests, dtype=torch.int64)
@@ -569,8 +566,6 @@ def test_validate_async_sched_support_for_step_ignores_immutable_restrictions():
     context.request_metadata["top_n_logprobs"] = torch.tensor([1, 1])
     model_config = SimpleNamespace(
         params_dtype=torch.float32,
-        tensor_model_parallel_size=1,
-        expert_tensor_parallel_size=1,
         expert_model_parallel_size=2,
         num_moe_experts=4,
         moe_enable_routing_replay=True,
@@ -765,8 +760,6 @@ def test_collect_router_recording_gathers_sequence_parallel_rows():
     )
     model_config = SimpleNamespace(
         params_dtype=torch.float32,
-        tensor_model_parallel_size=1,
-        expert_tensor_parallel_size=1,
         expert_model_parallel_size=1,
         num_moe_experts=4,
         moe_enable_routing_replay=True,
@@ -911,8 +904,6 @@ def test_run_async_sched_forward_records_pending_routing():
     context = _make_async_sched_context()
     model_config = SimpleNamespace(
         params_dtype=torch.float32,
-        tensor_model_parallel_size=1,
-        expert_tensor_parallel_size=1,
         expert_model_parallel_size=1,
         num_moe_experts=4,
         moe_enable_routing_replay=True,
@@ -960,8 +951,6 @@ def test_capture_async_sched_routing_alternates_banks_with_delayed_copy(discard)
     )
     model_config = SimpleNamespace(
         params_dtype=torch.float32,
-        tensor_model_parallel_size=1,
-        expert_tensor_parallel_size=1,
         expert_model_parallel_size=1,
         num_moe_experts=4,
         moe_enable_routing_replay=True,
@@ -1188,48 +1177,12 @@ def test_step_agrees_on_the_phase_it_launches_before_its_forwards(
     assert order == [("agree", decode_only), "step"]
 
 
-@pytest.mark.parametrize("replicas", [1, 2])
-@pytest.mark.parametrize("path", ["async-overlap", "async-primer", "legacy"])
-def test_step_that_launches_no_forward_still_runs_its_peers_dummy_step(path, replicas):
-    """A step with work that launches nothing (nothing admitted, or a kept chunk that cannot
-    continue yet) still issues the MoE collectives of its tp_ep peers, which each launch a
-    forward or a dummy step: it runs a dummy step after its vote."""
-    context = _make_async_sched_context(total_request_count=0)
-    context.active_token_count = 0
-    if path == "legacy":
-        context.config.async_sched_mode = AsyncScheduleMode.LEGACY
-    controller = _make_async_sched_controller(context)
-    controller._async_sched_forward.is_valid = path == "async-overlap"
-    controller._validate_async_sched_support_for_step = mock.Mock()
-    order = []
-    context.agree_on_moe_decode_only.side_effect = lambda value: order.append("agree")
-    controller._run_dummy_step = mock.Mock(side_effect=lambda: order.append("dummy"))
-
-    with mock.patch(
-        "megatron.core.inference.text_generation_controllers.text_generation_controller."
-        "get_moe_dp_replica_count",
-        return_value=replicas,
-    ):
-        asyncio.run(
-            controller.async_generate_output_tokens_dynamic_batch(
-                run_async_overlap=path == "async-overlap",
-                schedule_waiting_requests=mock.Mock() if path == "async-primer" else None,
-            )
-        )
-
-    assert order == ["agree"] + ["dummy"] * (replicas > 1)
-
-
 def test_dummy_forward_agrees_on_moe_decode_only_before_its_forwards():
-    """An idle rank's dummy step counts as decode-only and agrees before its collectives. Only
-    then does it wait for its previous dummy forward, before restaging the context's host
-    buffers, so it runs at most one forward ahead without delaying its peers' launches."""
+    """An idle rank's dummy step counts as decode-only and agrees before its collectives."""
     context = _make_async_sched_context()
     controller = _make_async_sched_controller(context)
     order = []
     context.agree_on_moe_decode_only.side_effect = lambda value: order.append(("agree", value))
-    controller._dummy_forward_done_event.synchronize.side_effect = lambda: order.append("wait")
-    controller._dummy_forward_done_event.record.side_effect = lambda: order.append("record")
     context.end_expert_parallel_dummy_step.side_effect = lambda: order.append("end")
 
     def context_init(**kwargs):
@@ -1242,7 +1195,7 @@ def test_dummy_forward_agrees_on_moe_decode_only_before_its_forwards():
 
     controller.dummy_forward()
 
-    assert order == [("agree", True), "wait", "init", "mtp", "base", "record", "end"]
+    assert order == [("agree", True), "init", "mtp", "base", "end"]
 
 
 @pytest.mark.parametrize("bounded", [False, True])
