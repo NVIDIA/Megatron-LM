@@ -1,0 +1,461 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The toy model and parity inputs are adapted from
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c436ee3a9a484643e40cc6814dcd1e531073ef/examples/models/diffusion_gemma/toy_parity.py
+# Source license: Apache-2.0.
+
+"""GPU checks of the DiffusionGemma builder path on a two-layer toy checkpoint.
+
+The exact HF -> Megatron -> HF weight round trip, the block-diffusion forward (the encoder's
+hidden states and the decoder's logits) against Hugging Face in FP32, and the gradients with and
+without selective recompute outside core attention.
+"""
+
+from pathlib import Path
+
+import pytest
+import torch
+
+from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_config import (
+    DiffusionGemmaModelConfig,
+)
+from megatron.bridge.models.gemma.diffusion_gemma.modeling_diffusion_gemma.model import (
+    DiffusionGemmaModel,
+)
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from tests.unit_tests.test_utilities import Utils
+
+pytestmark = pytest.mark.unit
+
+_ROUTER_WEIGHT_SCALE = 16.0
+
+
+def _toy_config(dtype: torch.dtype = torch.float32):
+    """A tiny, two-layer version of the public multimodal architecture.
+
+    The bridge takes the model's parameter dtype from the text config, as the release declares it.
+    """
+    from transformers import DiffusionGemmaConfig
+
+    dtype_name = str(dtype).removeprefix("torch.")
+    config = DiffusionGemmaConfig(
+        architectures=["DiffusionGemmaForBlockDiffusion"],
+        dtype=dtype_name,
+        image_token_id=2000,
+        boi_token_id=2001,
+        eoi_token_id=2002,
+        canvas_length=16,
+        text_config={
+            "vocab_size": 2048,
+            "hidden_size": 256,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 4,
+            "head_dim": 64,
+            "global_head_dim": 128,
+            "num_global_key_value_heads": 2,
+            "max_position_embeddings": 4096,
+            "sliding_window": 16,
+            "layer_types": ["sliding_attention", "full_attention"],
+            "use_bidirectional_attention": "vision",
+            "num_experts": 4,
+            "top_k_experts": 2,
+            "moe_intermediate_size": 64,
+            "rope_parameters": {
+                "full_attention": {
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 1_000_000.0,
+                    "rope_type": "proportional",
+                },
+                "sliding_attention": {"rope_theta": 10_000.0, "rope_type": "default"},
+            },
+            "final_logit_softcapping": 30.0,
+            "dtype": dtype_name,
+        },
+        vision_config={
+            "model_type": "gemma4_vision",
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4,
+            "head_dim": 16,
+            "patch_size": 4,
+            "pooling_kernel_size": 2,
+            "position_embedding_size": 256,
+            "standardize": True,
+            "dtype": dtype_name,
+        },
+    )
+    for sub_config in (config, config.text_config, config.vision_config):
+        sub_config._attn_implementation = "eager"
+    return config
+
+
+def _toy_model(dtype: torch.dtype):
+    """A seeded toy model whose router top-k choices sit well clear of ties."""
+    from transformers import DiffusionGemmaForBlockDiffusion
+
+    torch.manual_seed(1234)
+    model = DiffusionGemmaForBlockDiffusion(_toy_config(dtype))
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("router.proj.weight"):
+                param.mul_(_ROUTER_WEIGHT_SCALE)
+    return model.to(dtype)
+
+
+def _saved_tensors(path):
+    """Load every tensor of a saved Hugging Face checkpoint."""
+    from safetensors.torch import load_file
+
+    tensors = {}
+    for shard in sorted(Path(path).glob("*.safetensors")):
+        tensors.update(load_file(shard))
+    return tensors
+
+
+def _text_case() -> dict[str, torch.Tensor]:
+    input_ids = torch.tensor([[2, 17, 44, 91, 105, 333, 777, 1024, 1500, 7, 8, 9]])
+    return {
+        "input_ids": input_ids,
+        "attention_mask": torch.ones_like(input_ids),
+        "position_ids": torch.arange(input_ids.shape[1])[None],
+        "mm_token_type_ids": torch.zeros_like(input_ids),
+    }
+
+
+def _image_case(config) -> dict[str, torch.Tensor]:
+    """An image between text tokens, in the model's patch layout; 12 tokens long."""
+    patch_size = config.vision_config.patch_size
+    pooling = config.vision_config.pooling_kernel_size
+    image = torch.linspace(-1.0, 1.0, 3 * 16 * 16).reshape(3, 16, 16)
+    patches_height = image.shape[1] // patch_size
+    patches_width = image.shape[2] // patch_size
+    pixel_values = image.reshape(3, patches_height, patch_size, patches_width, patch_size)
+    pixel_values = pixel_values.permute(1, 3, 2, 4, 0).reshape(
+        1, patches_height * patches_width, -1
+    )
+    grid_x, grid_y = torch.meshgrid(
+        torch.arange(patches_width), torch.arange(patches_height), indexing="xy"
+    )
+    image_position_ids = torch.stack((grid_x, grid_y), dim=-1).reshape(1, -1, 2)
+    soft_tokens = pixel_values.shape[1] // pooling**2
+    input_ids = torch.tensor(
+        [
+            [
+                2,
+                17,
+                config.boi_token_id,
+                *([config.image_token_id] * soft_tokens),
+                config.eoi_token_id,
+                44,
+                91,
+                105,
+                106,
+            ]
+        ]
+    )
+    return {
+        "input_ids": input_ids,
+        "attention_mask": torch.ones_like(input_ids),
+        "position_ids": torch.arange(input_ids.shape[1])[None],
+        "mm_token_type_ids": (input_ids == config.image_token_id).long(),
+        "pixel_values": pixel_values,
+        "image_position_ids": image_position_ids,
+    }
+
+
+def _hf_encoder_mask(hf_model, inputs: dict[str, torch.Tensor]):
+    """Hugging Face's vision-aware encoder masks, passed explicitly as Megatron Bridge does."""
+    return hf_model.model.encoder.create_masks_for_generate(
+        config=hf_model.config,
+        inputs_embeds=torch.empty(
+            (*inputs["input_ids"].shape, 0), device=inputs["input_ids"].device
+        ),
+        attention_mask=inputs["attention_mask"].bool(),
+        past_key_values=None,
+        position_ids=inputs["position_ids"],
+        mm_token_type_ids=inputs["mm_token_type_ids"],
+    )
+
+
+def _relative_l2(reference: torch.Tensor, actual: torch.Tensor) -> float:
+    reference = reference.float()
+    return float((reference - actual.float()).norm() / reference.norm().clamp_min(1e-12))
+
+
+def _min_token_cosine(reference: torch.Tensor, actual: torch.Tensor) -> float:
+    reference = reference.float().reshape(-1, reference.shape[-1])
+    actual = actual.float().reshape(-1, actual.shape[-1])
+    return float(torch.nn.functional.cosine_similarity(reference, actual, dim=-1).min())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestDiffusionGemmaWeightRoundTrip:
+    """HF -> Megatron -> HF weight round trip through the DiffusionGemma builder."""
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize(("tp", "ep"), [(1, 1), (2, 1), (1, 2)], ids=["tp1", "tp2", "ep2"])
+    def test_hf_weights_round_trip_exactly(self, tmp_path_dist_ckpt, tp, ep):
+        from megatron.bridge.models import AutoBridge
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        if Utils.world_size % (tp * ep):
+            pytest.skip(f"Needs a world size divisible by TP={tp} x EP={ep}.")
+        Utils.initialize_model_parallel(tp, 1, expert_model_parallel_size=ep)
+        model_parallel_cuda_manual_seed(0)
+        hf_model = _toy_model(torch.bfloat16)
+
+        # Transformers saves only on rank 0 once torch.distributed is initialized, so every rank
+        # reads the checkpoint from one shared directory.
+        with TempNamedDir(tmp_path_dist_ckpt / f"diffusion_gemma_tp{tp}_ep{ep}") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                hf_model.save_pretrained(hf_path)
+            torch.distributed.barrier()
+            expected = _saved_tensors(hf_path)
+            bridge = AutoBridge.from_hf_pretrained(hf_path)
+            model_config = bridge.get_model_config()
+            model_config.transformer.tensor_model_parallel_size = tp
+            model_config.transformer.expert_model_parallel_size = ep
+            models = bridge.get_model(model_config, wrap_with_ddp=False)
+            exported = {
+                name: tensor
+                for name, tensor in bridge.export_hf_weights(models, cpu=True, show_progress=False)
+            }
+
+        from megatron.core.utils import unwrap_model
+
+        assert type(models[0].model_config) is DiffusionGemmaModelConfig
+        assert type(unwrap_model(models[0])) is DiffusionGemmaModel
+        # The tied text stack is stored once in Megatron; the export restores both HF copies.
+        assert "model.encoder.language_model.layers.1.layer_scalar" in expected
+        assert set(exported) == set(expected)
+        for name, tensor in exported.items():
+            assert tensor.dtype == expected[name].dtype, name
+            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestDiffusionGemmaForwardMatchesHF:
+    """The block-diffusion forward against Hugging Face's eager FP32 implementation.
+
+    Transformer Engine runs FP32 GEMMs in TF32 unless NVIDIA_TF32_OVERRIDE=0 is set for the whole
+    process, so the tolerances leave room for TF32 rounding: on H100 the relative L2 differences
+    are up to 1e-3 with TF32, and about 2e-6 without. The toy's scaled router keeps TF32 rounding
+    from flipping an expert choice.
+    """
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("tp", [1, 2], ids=["tp1", "tp2-sp"])
+    def test_encoder_and_decoder_match_hf_fp32(self, tmp_path_dist_ckpt, tp):
+        from transformers import DiffusionGemmaForBlockDiffusion
+
+        from megatron.bridge.models import AutoBridge
+        from megatron.core.transformer.enums import AttnBackend
+        from megatron.core.utils import unwrap_model
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        if Utils.world_size % tp:
+            pytest.skip(f"Needs a world size divisible by TP={tp}.")
+        Utils.initialize_model_parallel(tp, 1)
+        model_parallel_cuda_manual_seed(0)
+        config = _toy_config()
+
+        with TempNamedDir(tmp_path_dist_ckpt / f"diffusion_gemma_parity_tp{tp}") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                _toy_model(torch.float32).save_pretrained(hf_path)
+            torch.distributed.barrier()
+            hf_model = (
+                DiffusionGemmaForBlockDiffusion.from_pretrained(
+                    hf_path,
+                    dtype=torch.float32,
+                    attn_implementation="eager",
+                    experts_implementation="eager",
+                )
+                .cuda()
+                .eval()
+            )
+            bridge = AutoBridge.from_hf_pretrained(hf_path, torch_dtype=torch.float32)
+            model_config = bridge.get_model_config()
+            model_config.tensor_model_parallel_size = tp
+            model_config.sequence_parallel = tp > 1
+            model_config.params_dtype = torch.float32
+            model_config.bf16 = False
+            model_config.attention_backend = AttnBackend.unfused
+            model = unwrap_model(bridge.get_model(model_config, wrap_with_ddp=False)[0]).eval()
+
+        decoder_ids = torch.tensor(
+            [[5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 102, 303, 707]],
+            device="cuda",
+        )
+        vocab_size = config.text_config.vocab_size
+        self_conditioning_logits = torch.linspace(
+            -2, 2, decoder_ids.numel() * vocab_size, device="cuda"
+        ).reshape(1, decoder_ids.shape[1], vocab_size)
+        for case_name, raw_inputs in {"text": _text_case(), "image": _image_case(config)}.items():
+            inputs = {key: value.cuda() for key, value in raw_inputs.items()}
+            prompt_length = inputs["input_ids"].shape[1]
+            hf_inputs = {
+                key: inputs[key]
+                for key in (
+                    "input_ids",
+                    "position_ids",
+                    "mm_token_type_ids",
+                    "pixel_values",
+                    "image_position_ids",
+                )
+                if key in inputs
+            }
+            with torch.no_grad():
+                hf_masks = _hf_encoder_mask(hf_model, inputs)
+                hf_encoder = hf_model.model.encoder(
+                    **hf_inputs, attention_mask=hf_masks, use_cache=False
+                ).last_hidden_state
+                encoder = model.encode(
+                    input_ids=inputs["input_ids"],
+                    position_ids=inputs["position_ids"],
+                    pixel_values=inputs.get("pixel_values"),
+                    image_position_ids=inputs.get("image_position_ids"),
+                    mm_token_type_ids=inputs["mm_token_type_ids"],
+                ).last_hidden_state
+            assert _relative_l2(hf_encoder, encoder) < 1e-2, case_name
+            assert _min_token_cosine(hf_encoder, encoder) > 0.9999, case_name
+
+            for sc_logits in (None, self_conditioning_logits):
+                with torch.no_grad():
+                    hf_logits = hf_model(
+                        **hf_inputs,
+                        attention_mask=hf_masks,
+                        decoder_input_ids=decoder_ids,
+                        self_conditioning_logits=sc_logits,
+                        decoder_attention_mask=torch.ones(
+                            (1, prompt_length + decoder_ids.shape[1]),
+                            device="cuda",
+                            dtype=torch.long,
+                        ),
+                        decoder_position_ids=torch.arange(
+                            prompt_length, prompt_length + decoder_ids.shape[1], device="cuda"
+                        )[None],
+                    ).logits
+                    output = model(
+                        input_ids=inputs["input_ids"],
+                        decoder_input_ids=decoder_ids,
+                        position_ids=inputs["position_ids"],
+                        pixel_values=inputs.get("pixel_values"),
+                        image_position_ids=inputs.get("image_position_ids"),
+                        mm_token_type_ids=inputs["mm_token_type_ids"],
+                        encoder_attention_mask=inputs["attention_mask"],
+                        self_conditioning_logits=sc_logits,
+                    )
+                label = f"{case_name}, self-conditioning={sc_logits is not None}"
+                assert output.logits.shape == hf_logits.shape, label
+                assert _relative_l2(hf_logits, output.logits) < 1e-2, label
+                assert _min_token_cosine(hf_logits, output.logits) > 0.9999, label
+                assert _relative_l2(encoder, output.encoder_last_hidden_state) < 1e-6, label
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
+class TestDiffusionGemmaRecomputeGradients:
+    """Selective recompute outside core attention matches the gradients without recompute.
+
+    Full and selective core_attn recompute are rejected when the config is finalized: their
+    backward replay of core attention would run without the decoder's encoder-K/V hooks, which
+    puts gradients off by O(1) and leaves the encoder K/V without any.
+
+    moe_act recompute gives bitwise-equal gradients. Whole-MoE recompute leaves the MoE's own
+    gradients bitwise equal but moves the gradients before it at the rounding level: on H100,
+    around 1e-6 of a parameter's largest gradient with TF32 off, and up to about 1e-3 with
+    Transformer Engine's TF32 GEMMs. Its gradients are compared by relative L2 distance.
+    """
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize(
+        ("recompute_modules", "flag", "max_relative_l2"),
+        [(["moe_act"], "activation_recompute", 0.0), (["moe"], "moe_layer_recompute", 1e-2)],
+        ids=["moe-act", "moe"],
+    )
+    def test_selective_recompute_outside_core_attention_keeps_gradients(
+        self, tmp_path_dist_ckpt, recompute_modules, flag, max_relative_l2
+    ):
+        from megatron.bridge.models import AutoBridge
+        from megatron.core.transformer.enums import AttnBackend
+        from megatron.core.utils import unwrap_model
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(0)
+        config = _toy_config()
+        inputs = {key: value.cuda() for key, value in _image_case(config).items()}
+        decoder_ids = torch.tensor(
+            [[5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 102, 303, 707]],
+            device="cuda",
+        )
+        vocab_size = config.text_config.vocab_size
+        loss_weights = torch.linspace(
+            -1, 1, decoder_ids.numel() * vocab_size, device="cuda"
+        ).reshape(1, decoder_ids.shape[1], vocab_size)
+
+        grads = {}
+        with TempNamedDir(tmp_path_dist_ckpt / f"diffusion_gemma_recompute_{flag}") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                _toy_model(torch.float32).save_pretrained(hf_path)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(hf_path, torch_dtype=torch.float32)
+            for modules in (None, recompute_modules):
+                model_config = bridge.get_model_config()
+                model_config.params_dtype = torch.float32
+                model_config.bf16 = False
+                model_config.attention_backend = AttnBackend.unfused
+                # Without a DDP wrapper, parameters have no main_grad for fused accumulation.
+                model_config.gradient_accumulation_fusion = False
+                if modules is not None:
+                    model_config.recompute_granularity = "selective"
+                    model_config.recompute_modules = modules
+                model = unwrap_model(bridge.get_model(model_config, wrap_with_ddp=False)[0])
+                model.train()
+                recomputes = any(getattr(module, flag, False) for module in model.modules())
+                assert recomputes == (modules is not None)
+                output = model(
+                    input_ids=inputs["input_ids"],
+                    decoder_input_ids=decoder_ids,
+                    position_ids=inputs["position_ids"],
+                    pixel_values=inputs["pixel_values"],
+                    image_position_ids=inputs["image_position_ids"],
+                    mm_token_type_ids=inputs["mm_token_type_ids"],
+                    encoder_attention_mask=inputs["attention_mask"],
+                )
+                (output.logits * loss_weights).sum().backward()
+                grads[modules is not None] = {
+                    name: param.grad.detach().clone()
+                    for name, param in model.named_parameters()
+                    if param.grad is not None
+                }
+
+        reference, recomputed = grads[False], grads[True]
+        assert any(".self_attention." in name for name in reference), "no attention gradients"
+        assert set(recomputed) == set(reference)
+        for name, grad in reference.items():
+            if max_relative_l2:
+                assert _relative_l2(grad, recomputed[name]) <= max_relative_l2, name
+            else:
+                torch.testing.assert_close(recomputed[name], grad, rtol=0, atol=0, msg=name)
