@@ -308,8 +308,59 @@ def test_sharded_lookup_returns_the_rows_of_the_whole_tables(monkeypatch, world)
         assert torch.equal(results[rank], expected)
 
 
-def test_sharded_tables_must_be_frozen(monkeypatch):
+@pytest.mark.parametrize("world", [2, 3])
+def test_sharded_tables_collect_the_row_gradients_of_every_rank(monkeypatch, world):
+    """Training sharded tables gives each owner the gradient the whole table would get."""
+    torch.manual_seed(13)
     monkeypatch.setattr(engram.dist, "get_rank", lambda group: group.rank)
     monkeypatch.setattr(engram.dist, "get_world_size", lambda group: group.size)
-    with pytest.raises(NotImplementedError, match="frozen"):
-        engram.V41EngramEmbedding([7, 11], 4, ep_group=_FakeGroup(0, 2), frozen=False)
+    table_sizes, dim = [11, 13, 5], 4
+    whole = [torch.randn(size, dim, requires_grad=True) for size in table_sizes]
+    mailbox = _Mailbox(world)
+
+    shards = []
+    for rank in range(world):
+        shard = engram.V41EngramEmbedding(table_sizes, dim, ep_group=_FakeGroup(rank, world))
+        for table, weight in zip(shard.tables, whole):
+            with torch.no_grad():
+                table.weight.copy_(weight[table.row_start : table.row_end])
+            assert table.weight.requires_grad
+        monkeypatch.setattr(
+            shard, "_all_to_all", lambda *args, rank=rank: mailbox.exchange(rank, *args)
+        )
+        shards.append(shard)
+
+    # Repeated rows within a rank and across ranks must all add up at the owner.
+    requests = [
+        torch.stack([torch.randint(0, size, (4 + 2 * rank,)) for size in table_sizes], dim=-1)
+        for rank in range(world)
+    ]
+    coefficients = [torch.randn(request.size(0), len(table_sizes), dim) for request in requests]
+    errors = []
+
+    def run(rank):
+        try:
+            (shards[rank](requests[rank]) * coefficients[rank]).sum().backward()
+        except Exception as error:  # surfaced below; a failed rank would deadlock the others
+            errors.append(error)
+            mailbox.posted.abort()
+            mailbox.collected.abort()
+
+    threads = [threading.Thread(target=run, args=(rank,)) for rank in range(world)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert not errors, errors
+
+    loss = sum(
+        (
+            torch.stack([whole[i][requests[rank][:, i]] for i in range(len(table_sizes))], dim=-2)
+            * coefficients[rank]
+        ).sum()
+        for rank in range(world)
+    )
+    loss.backward()
+    for index, weight in enumerate(whole):
+        sharded = torch.cat([shard.tables[index].weight.grad for shard in shards])
+        torch.testing.assert_close(sharded, weight.grad)

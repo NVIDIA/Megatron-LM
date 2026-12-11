@@ -13,10 +13,11 @@
 """DeepSeek-V4.1 Engram: a gated n-gram hash-table lookup written into the residual streams.
 
 Every (n-gram order, hash head) pair of an Engram layer owns one prime-sized table, as in
-Megatron Core's shared Engram, so the tables are named ``embedding.tables.<i>.weight``. The
-tables are trainable on a single expert-parallel rank. Over several expert-parallel ranks each
-table is split into balanced contiguous row ranges and must be frozen: rows are fetched from
-their owners without a gradient path.
+Megatron Core's shared Engram, so the tables are named ``embedding.tables.<i>.weight``. Over
+several expert-parallel ranks each table is split into balanced contiguous row ranges. A rank
+fetches the rows it needs from their owners; when the tables train, the backward pass sends the
+row gradients back the same way, so an owner accumulates the gradients of every rank that read
+its rows.
 """
 
 from collections.abc import Callable, Sequence
@@ -66,6 +67,33 @@ class V41EngramTable(nn.Module):
         )
 
 
+class _RowExchange(torch.autograd.Function):
+    """Return served table rows to their requesters; send row gradients back to the owners."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        served: Tensor,
+        embedding: "V41EngramEmbedding",
+        send_splits: list[int],
+        receive_splits: list[int],
+    ) -> Tensor:
+        """Exchange ``served`` (rows this rank owns) for the rows this rank asked for."""
+        ctx.embedding, ctx.send_splits, ctx.receive_splits = embedding, send_splits, receive_splits
+        returned = served.new_empty(sum(send_splits), served.size(-1))
+        embedding._all_to_all(returned, served.contiguous(), send_splits, receive_splits)
+        return returned
+
+    @staticmethod
+    def backward(ctx: Any, grad_returned: Tensor) -> tuple[Tensor, None, None, None]:
+        """The reverse exchange: gradients of the rows this rank served, from their users."""
+        grad_served = grad_returned.new_empty(sum(ctx.receive_splits), grad_returned.size(-1))
+        ctx.embedding._all_to_all(
+            grad_served, grad_returned.contiguous(), ctx.receive_splits, ctx.send_splits
+        )
+        return grad_served, None, None, None
+
+
 class V41EngramEmbedding(nn.Module):
     """The hash tables of one Engram layer, row-sharded over an expert-parallel group.
 
@@ -74,8 +102,7 @@ class V41EngramEmbedding(nn.Module):
         embedding_dim: Width of a table row.
         ep_group: Expert-parallel group that shards the rows; None keeps whole tables.
         expt_dp_group: Expert data-parallel group whose members replicate this rank's rows.
-        frozen: Whether the tables are excluded from training. Required with several
-            expert-parallel ranks.
+        frozen: Whether the tables are excluded from training.
         init_method: Initializer of a row shard; None leaves the rows uninitialized.
         device: Device of the row shards.
     """
@@ -96,11 +123,6 @@ class V41EngramEmbedding(nn.Module):
         self.ep_group, self.expt_dp_group = ep_group, expt_dp_group
         self.ep_rank = dist.get_rank(ep_group) if ep_group is not None else 0
         self.ep_size = dist.get_world_size(ep_group) if ep_group is not None else 1
-        if self.ep_size > 1 and not frozen:
-            raise NotImplementedError(
-                "Engram tables sharded over several expert-parallel ranks must be frozen: the "
-                "lookup has no gradient path back to the owning rank."
-            )
         if max(table_sizes) >= 1 << _TABLE_SHIFT:
             raise ValueError("An Engram table holds at most 2**40 rows.")
         self.tables = nn.ModuleList(
@@ -187,46 +209,88 @@ class V41EngramEmbedding(nn.Module):
             group=self.ep_group,
         )
 
-    @torch.no_grad()
     def _lookup_from_owners(self, rows: Tensor) -> Tensor:
         """Fetch rows from the ranks that own them, in the order requested.
 
         Every member of the expert-parallel group must call this in the same order, including
         members with no rows to request. Duplicate rows are fetched once each; nothing is summed.
+
+        With trainable tables the rows keep their autograd history across ranks: the owner
+        reads them from its leaf weight, and the backward pass of the return exchange carries
+        each requester's row gradients back to the owner. Every member must therefore also run
+        its backward pass, in the same order.
         """
         num_tables = len(self.tables)
         flat = rows.reshape(-1, num_tables)
-        if bool(((flat < 0) | (flat >= self._table_sizes)).any()):
-            raise ValueError("An Engram row lies outside its table.")
-        owners, local_rows = self._owners(flat)
-        table_ids = torch.arange(num_tables, device=flat.device).expand_as(flat)
-        requests = (table_ids << _TABLE_SHIFT) | local_rows
-        owners, requests = owners.reshape(-1), requests.reshape(-1)
+        with torch.no_grad():
+            if bool(((flat < 0) | (flat >= self._table_sizes)).any()):
+                raise ValueError("An Engram row lies outside its table.")
+            owners, local_rows = self._owners(flat)
+            table_ids = torch.arange(num_tables, device=flat.device).expand_as(flat)
+            requests = (table_ids << _TABLE_SHIFT) | local_rows
+            owners, requests = owners.reshape(-1), requests.reshape(-1)
 
-        send_counts = torch.bincount(owners, minlength=self.ep_size)
-        receive_counts = torch.empty_like(send_counts)
-        self._all_to_all(receive_counts, send_counts, [1] * self.ep_size, [1] * self.ep_size)
-        send_splits, receive_splits = send_counts.tolist(), receive_counts.tolist()
+            send_counts = torch.bincount(owners, minlength=self.ep_size)
+            receive_counts = torch.empty_like(send_counts)
+            self._all_to_all(receive_counts, send_counts, [1] * self.ep_size, [1] * self.ep_size)
+            send_splits, receive_splits = send_counts.tolist(), receive_counts.tolist()
 
-        order = torch.argsort(owners, stable=True)
-        received = requests.new_empty(sum(receive_splits))
-        self._all_to_all(
-            received, requests.index_select(0, order).contiguous(), receive_splits, send_splits
-        )
+            order = torch.argsort(owners, stable=True)
+            received = requests.new_empty(sum(receive_splits))
+            self._all_to_all(
+                received, requests.index_select(0, order).contiguous(), receive_splits, send_splits
+            )
+            received_tables = received >> _TABLE_SHIFT
+            received_rows = received & ((1 << _TABLE_SHIFT) - 1)
+            # Serve table by table, then put the rows back in the order they were asked for.
+            by_table = torch.argsort(received_tables, stable=True)
+            per_table = torch.bincount(received_tables, minlength=num_tables).tolist()
+            asked_order = torch.empty_like(by_table)
+            asked_order[by_table] = torch.arange(by_table.numel(), device=by_table.device)
+            requester_order = torch.empty_like(order)
+            requester_order[order] = torch.arange(order.numel(), device=order.device)
 
-        weight = self.tables[0].weight
-        values = weight.new_empty(received.numel(), self.embedding_dim)
-        received_tables = received >> _TABLE_SHIFT
-        received_rows = received & ((1 << _TABLE_SHIFT) - 1)
-        for index, table in enumerate(self.tables):
-            mine = (received_tables == index).nonzero(as_tuple=True)[0]
-            values.index_copy_(0, mine, table.weight.index_select(0, received_rows[mine]))
-
-        returned = weight.new_empty(requests.numel(), self.embedding_dim)
-        self._all_to_all(returned, values, send_splits, receive_splits)
-        output = torch.empty_like(returned)
-        output.index_copy_(0, order, returned)
+        trainable = torch.is_grad_enabled() and any(t.weight.requires_grad for t in self.tables)
+        with torch.set_grad_enabled(trainable):
+            served = torch.cat(
+                [
+                    table.weight.index_select(0, table_rows)
+                    for table, table_rows in zip(
+                        self.tables, received_rows.index_select(0, by_table).split(per_table)
+                    )
+                ]
+            ).index_select(0, asked_order)
+            returned = _RowExchange.apply(served, self, send_splits, receive_splits)
+            output = returned.index_select(0, requester_order)
         return output.view(*rows.shape, self.embedding_dim)
+
+    @torch.no_grad()
+    def whole_table(self, index: int, keep: bool = True) -> Tensor | None:
+        """All rows of one table, collected from the expert-parallel group.
+
+        Every member of the group must call this for the same table, in the same order.
+
+        Args:
+            index: Table to collect.
+            keep: Whether this rank wants the result; a rank that only serves its rows passes
+                False and gets None.
+        """
+        table = self.tables[index]
+        if self.ep_size == 1:
+            return table.weight.detach() if keep else None
+        # Shards differ by at most one row; pad them to a common size for the collective.
+        rows = -(-table.global_num_embeddings // self.ep_size)
+        padded = table.weight.new_zeros(rows, self.embedding_dim)
+        padded[: table.weight.size(0)] = table.weight
+        gathered = table.weight.new_empty(self.ep_size * rows, self.embedding_dim)
+        dist.all_gather_into_tensor(gathered, padded, group=self.ep_group)
+        if not keep:
+            return None
+        shards = []
+        for rank in range(self.ep_size):
+            start, end = table_row_range(table.global_num_embeddings, rank, self.ep_size)
+            shards.append(gathered[rank * rows : rank * rows + end - start])
+        return torch.cat(shards)
 
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None

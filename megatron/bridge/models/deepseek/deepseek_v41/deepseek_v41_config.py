@@ -96,7 +96,7 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     """``.pt`` file with the 1-D compressed ID of every token, built from the tokenizer."""
 
     engram_freeze_tables: bool = False
-    """Exclude the Engram tables from training. Required with expert parallelism."""
+    """Exclude the Engram tables from training."""
 
 
 @dataclass(kw_only=True)
@@ -245,11 +245,6 @@ class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
             raise ValueError("DeepSeek-V4.1 Engram requires engram_pad_token_id.")
         if self.engram_max_ngram_size < 2 or min(self.engram_n_heads, self.engram_head_dim) < 1:
             raise ValueError("Engram needs n-grams of at least two tokens and positive widths.")
-        if self.expert_model_parallel_size > 1 and not self.engram_freeze_tables:
-            raise NotImplementedError(
-                "Engram tables sharded over expert-parallel ranks require "
-                "engram_freeze_tables=True."
-            )
 
 
 __all__ = ["DeepSeekV41ModelConfig", "DeepSeekV41TransformerConfig"]

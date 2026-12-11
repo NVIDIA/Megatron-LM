@@ -33,8 +33,8 @@ DSpark draft head (``mtp.*``). Export copies those tensors from the source check
 Engram tables: a layer's tables are one tensor of about 384M rows in the release and one
 tensor per (n-gram order, hash head) in Megatron. Import reads each rank's rows straight from
 the safetensors file in bounded chunks. Export of frozen tables copies the source tensor; export
-of trainable tables assembles the fused tensor in memory, so it is meant for one
-expert-parallel rank and small models.
+of trainable tables collects every table from its expert-parallel group and assembles the fused
+tensor in the writer's host memory (about 200 GB per layer at the released size in BF16).
 
 The Engram hash needs the tokenizer-derived compressed token map. The bridge takes a file named
 ``engram_token_map.pt`` from a local checkpoint directory, and otherwise builds the map from the
@@ -439,24 +439,28 @@ class DeepSeekV41Bridge(MegatronModelBridge):
         return result
 
     @staticmethod
-    def _trainable_engram_tables(megatron_model: Any) -> dict[str, torch.Tensor]:
-        """Fused ``{released name: table}`` of every Engram whose tables are trainable."""
+    def _trainable_engram_tables(megatron_model: Any, keep: bool) -> dict[str, torch.Tensor]:
+        """Fused ``{released name: table}`` of every Engram whose tables are trainable.
+
+        The rows of a sharded table are collected from the expert-parallel group, so every rank
+        must call this; only a rank that passes ``keep`` gets the tables.
+        """
         fused = {}
         for model in unwrap_model(megatron_model):
             for index, layer in enumerate(model.decoder.layers):
                 engram = getattr(layer, "engram", None)
                 if engram is None:
                     continue
-                tables = engram.embedding.tables
-                if not any(table.weight.requires_grad for table in tables):
+                embedding = engram.embedding
+                if not any(table.weight.requires_grad for table in embedding.tables):
                     continue
-                if engram.embedding.ep_size != 1:
-                    raise NotImplementedError(
-                        "Exporting trained Engram tables requires one expert-parallel rank."
+                tables = [
+                    embedding.whole_table(table, keep) for table in range(len(embedding.tables))
+                ]
+                if keep:
+                    fused[f"layers.{index // 2}.{names.ENGRAM_TABLE_NAME}"] = torch.cat(
+                        [table.cpu() for table in tables], dim=0
                     )
-                fused[f"layers.{index // 2}.{names.ENGRAM_TABLE_NAME}"] = torch.cat(
-                    [table.weight.detach() for table in tables], dim=0
-                )
         return fused
 
     @torch.no_grad()
@@ -482,16 +486,18 @@ class DeepSeekV41Bridge(MegatronModelBridge):
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
         )
-        if not self._should_emit_hf_passthrough(
+        writer = self._should_emit_hf_passthrough(
             megatron_model, current_pp_stage_only=current_pp_stage_only
-        ):
+        )
+        # Sharded tables are collected with a collective, so every rank takes part.
+        trained_tables = self._trainable_engram_tables(megatron_model, keep=writer)
+        if not writer:
             return
         # These tensors have no single Megatron parameter as their source.
         sources = () if with_megatron_names else None
         state = getattr(hf_pretrained, "state", None)
         hf_state_dict: Mapping[str, torch.Tensor] = state if state is not None else {}
 
-        trained_tables = self._trainable_engram_tables(megatron_model)
         for name, table in trained_tables.items():
             if weight_dtype is not None:
                 exported = {name: table.to(weight_dtype)}

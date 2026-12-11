@@ -145,6 +145,13 @@ def _released_state() -> dict[str, torch.Tensor]:
     )
     for name, shape in _SOURCE_ONLY_SHAPES.items():
         state[name] = torch.randn(shape)
+    # The selection bias picks the experts; the unbiased scores weigh them. Well-separated
+    # biases keep that choice out of reach of the numerical noise (see the note at the top),
+    # while a model that ignored the bias or folded it into the weights would still be far off.
+    experts = fields.num_moe_experts
+    decisive = torch.linspace(3.0, -3.0, experts)
+    for block in range(reference.depth(fields)):
+        state[f"layers.{block}.ffn.gate.bias"] = decisive.roll(block)
     return state
 
 
@@ -249,7 +256,6 @@ class TestDeepSeekV41Config:
             ("context_parallel_size", 2, NotImplementedError),
             ("recompute_granularity", "full", NotImplementedError),
             ("enable_mhc_connections", True, ValueError),
-            ("expert_model_parallel_size", 2, NotImplementedError),
             ("csa2_kv_source_layers", [2, 8], ValueError),
             ("csa2_index_source_layers", [6, 10], ValueError),
             ("csa2_candidate_source_layer", 4, ValueError),
@@ -264,12 +270,6 @@ class TestDeepSeekV41Config:
         setattr(config, field, value)
         with pytest.raises(error):
             config.validate()
-
-    def test_frozen_engram_tables_allow_expert_parallelism(self):
-        config = self._config()
-        config.expert_model_parallel_size = 2
-        config.engram_freeze_tables = True
-        config.validate()
 
     def test_exported_config_restores_the_released_fields(self):
         exported = DeepSeekV41Bridge.megatron_to_hf_config(self._config())
@@ -405,18 +405,20 @@ class TestDeepSeekV41ToyConversion:
         for name, parameter in model.named_parameters():
             assert parameter.requires_grad != (".indexer." in name), name
 
-    @pytest.mark.parametrize("ep_size", [2, 4])
+    @pytest.mark.parametrize(
+        ("ep_size", "frozen"), [(2, False), (4, True)], ids=["ep2-trainable", "ep4-frozen"]
+    )
     def test_expert_parallel_ranks_match_the_reference_and_export(
-        self, tmp_path_dist_ckpt, monkeypatch, ep_size
+        self, tmp_path_dist_ckpt, monkeypatch, ep_size, frozen
     ):
-        """Experts and frozen Engram tables are sharded over the expert-parallel group."""
-        world_size = torch.distributed.get_world_size()
+        """Experts and Engram tables are sharded over the expert-parallel group."""
+        world_size, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
         if world_size % ep_size:
             pytest.skip(f"needs a world size that is a multiple of {ep_size}, got {world_size}")
         Utils.initialize_model_parallel(1, 1, expert_model_parallel_size=ep_size)
         model_parallel_cuda_manual_seed(123)
         with TempNamedDir(tmp_path_dist_ckpt / f"deepseek_v41_ep{ep_size}") as directory:
-            if torch.distributed.get_rank() == 0:
+            if rank == 0:
                 _toy_checkpoint(directory)
             torch.distributed.barrier()
             source = load_file(directory / "checkpoint" / "model.safetensors")
@@ -427,36 +429,69 @@ class TestDeepSeekV41ToyConversion:
             config.pipeline_dtype = config.autocast_dtype = torch.float32
             config.gradient_accumulation_fusion = False
             config.expert_model_parallel_size = ep_size
-            config.engram_freeze_tables = True
+            config.engram_freeze_tables = frozen
             models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
             exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
-        model = models[0].eval()
-        tables = [
-            table
-            for layer in model.decoder.layers
+        model = models[0]
+        engrams = {
+            index // 2: layer.engram
+            for index, layer in enumerate(model.decoder.layers)
             if getattr(layer, "engram", None) is not None
-            for table in layer.engram.embedding.tables
-        ]
+        }
+        tables = [table for engram in engrams.values() for table in engram.embedding.tables]
         # Every rank holds only its share of each table.
         assert all(table.weight.size(0) < table.global_num_embeddings for table in tables)
+        assert all(table.weight.requires_grad != frozen for table in tables)
+
+        if rank == 0:
+            # Sharded experts and tables (trained ones collected from the group) export whole.
+            assert set(exported) == set(source)
+            for name, tensor in exported.items():
+                torch.testing.assert_close(tensor, source[name], rtol=0, atol=0, msg=name)
 
         monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
         monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
         cuda_source = {name: tensor.cuda() for name, tensor in source.items()}
-        # Ranks see different tokens, so each requests different table rows from its peers.
-        torch.manual_seed(7 + torch.distributed.get_rank())
         batch, seq = 2, 21
-        input_ids = torch.randint(0, VOCAB, (batch, seq), device="cuda")
         position_ids = torch.arange(seq, device="cuda").unsqueeze(0).expand(batch, -1)
+
+        def tokens_of(member: int) -> torch.Tensor:
+            # Ranks see different tokens, so each requests different table rows from its peers.
+            generator = torch.Generator().manual_seed(7 + member)
+            return torch.randint(0, VOCAB, (batch, seq), generator=generator).cuda()
+
+        input_ids = tokens_of(rank)
+        model.eval()
         with torch.no_grad():
             expected = self._reference_logits(cuda_source, input_ids)
             logits = model(input_ids, position_ids, None, runtime_gather_output=True).float()
         assert _relative_max_diff(logits, expected) < TOLERANCE
+        if frozen:
+            return
 
-        if torch.distributed.get_rank() == 0:
-            assert set(exported) == set(source)
-            for name, tensor in exported.items():
-                torch.testing.assert_close(tensor, source[name], rtol=0, atol=0, msg=name)
+        # A table shard collects the gradients of every member of its expert-parallel group.
+        model.train()
+        logits = model(input_ids, position_ids, None, runtime_gather_output=True).float()
+        logits.square().mean().backward()
+        fused = {
+            block: cuda_source[f"layers.{block}.engram.embed.weight"].clone().requires_grad_(True)
+            for block in engrams
+        }
+        group_start = rank - rank % ep_size
+        for member in range(group_start, group_start + ep_size):
+            overrides = {f"layers.{b}.engram.embed.weight": t for b, t in fused.items()}
+            reference_logits = self._reference_logits(
+                dict(cuda_source, **overrides), tokens_of(member)
+            )
+            reference_logits.square().mean().backward()
+        for block, engram in engrams.items():
+            for table in engram.embedding.tables:
+                first = table.fused_row_offset + table.row_start
+                expected_grad = fused[block].grad[first : first + table.weight.size(0)]
+                assert (
+                    _relative_max_diff(table.weight.grad.float(), expected_grad)
+                    < GRADIENT_TOLERANCE
+                )
 
     def test_fp32_checkpoint_round_trips_exactly(self, tmp_path_dist_ckpt):
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_round_trip") as directory:
