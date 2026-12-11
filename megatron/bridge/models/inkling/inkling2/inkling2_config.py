@@ -15,6 +15,10 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/src/megatron/bridge/models/inkling/inkling2_config.py
 # Source license: Apache-2.0.
 
+# Mini support adapted from:
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/9881ba7165616907b072dc0147fb81b9e4e9772d/src/megatron/bridge/models/inkling/inkling2_config.py
+# Source license: Apache-2.0.
+
 """Builder-backed configuration for the Inkling2 HybridModel integration."""
 
 from dataclasses import dataclass, field
@@ -66,6 +70,18 @@ class Inkling2TransformerConfig(TransformerConfig):
     inkling2_unpadded_vocab_size: int | None = None
     """Logits at and above this token ID are masked out of the softmax."""
 
+    inkling2_loop_core_start: int = 0
+    """First core decoder block; must align to an AttnRes block boundary."""
+
+    inkling2_loop_core_end: int = 0
+    """Decoder block after the looped core; a multiple of the AttnRes block size."""
+
+    inkling2_loop_num_passes: int = 1
+    """Fixed core pass count. One pass retains all checkpoint parameters."""
+
+    inkling2_loop_gate_rank: int = 0
+    """Rank of controllers mixing previous-pass outputs into each core sublayer."""
+
     inkling2_compile_ops: bool = False
     """Run the AttnRes mixtures, short convolutions, L2 clips, and residual additions through
     ``torch.compile`` as fused kernels. Dynamo compiles a graph for every new call signature, so this suits training
@@ -80,7 +96,9 @@ class Inkling2ModelConfig(BridgeHybridModelConfig):
     Hybrid pattern repeats ``*E`` and ``num_layers`` is twice the block count.
     """
 
-    builder: ClassVar[str] = "megatron.bridge.models.inkling.inkling2.inkling2_builder.Inkling2ModelBuilder"
+    builder: ClassVar[str] = (
+        "megatron.bridge.models.inkling.inkling2.inkling2_builder.Inkling2ModelBuilder"
+    )
     transformer_config_class: ClassVar[type[TransformerConfig]] = Inkling2TransformerConfig
 
     vision_config: dict[str, Any] = field(default_factory=dict)
@@ -161,4 +179,38 @@ class Inkling2ModelConfig(BridgeHybridModelConfig):
             raise ValueError(
                 "Inkling2 requires an alternating attention/MoE Hybrid pattern ('*E' per block)."
             )
+        loop_fields = (
+            config.inkling2_loop_core_start,
+            config.inkling2_loop_core_end,
+            config.inkling2_loop_num_passes,
+            config.inkling2_loop_gate_rank,
+        )
+        if any(type(value) is not int for value in loop_fields):
+            raise ValueError("Inkling2 loop bounds, num_passes and gate_rank must be integers.")
+        if config.inkling2_loop_num_passes < 1:
+            raise ValueError("Inkling2 loop num_passes must be positive.")
+        if loop_fields != (0, 0, 1, 0):
+            start, end = config.inkling2_loop_core_start, config.inkling2_loop_core_end
+            block_size = config.inkling2_attn_res_block_size
+            if (
+                block_size <= 0
+                or not 0 < start < end <= config.num_layers // 2
+                or start % block_size
+                or end % block_size
+            ):
+                raise ValueError(
+                    f"Looped Inkling2 needs a core [{start}, {end}) of whole AttnRes blocks "
+                    f"(size {block_size}) after the first block and within the decoder."
+                )
+            if config.moe_router_topk == 1:
+                raise ValueError(
+                    "Looped Inkling2 requires moe_router_topk > 1: "
+                    "Core sigmoid top-1 routing is unnormalized."
+                )
+            if config.inkling2_loop_gate_rank <= 0:
+                raise ValueError("Looped Inkling2 needs a positive inkling2_loop_gate_rank.")
+            if config.pipeline_model_parallel_size > 1 or config.context_parallel_size > 1:
+                raise ValueError(
+                    "Looped Inkling2 does not support pipeline or context parallelism yet."
+                )
         super().finalize()

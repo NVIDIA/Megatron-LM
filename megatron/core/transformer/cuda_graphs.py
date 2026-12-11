@@ -632,6 +632,10 @@ class _CudagraphGlobalRecord:
     """A record of fwd and bwd graph creation, populated with 'record_fwd_graph' and
     'record_bwd_graph."""
     cudagraph_record: list[tuple] = []
+    """Forward-only graphs for eval-mode calls, populated with 'record_val_graph'. They are
+    captured after 'cudagraph_record', so they can reuse storage that training backwards release.
+    """
+    cudagraph_val_record: list[tuple] = []
     cudagraph_inference_record: list[tuple] = []
     _saved_tensors_observer = None
     _te_capture_started = False
@@ -686,6 +690,11 @@ class _CudagraphGlobalRecord:
         cls.cudagraph_record.append((runner, "bwd"))
 
     @classmethod
+    def record_val_graph(cls, runner, args, kwargs):
+        """Record a forward-only validation graph to 'cudagraph_val_record'."""
+        cls.cudagraph_val_record.append((runner, "fwd", args, kwargs, None))
+
+    @classmethod
     def create_cudagraphs(cls):
         """Create recorded CUDA graphs, then remove the saved-tensor observer."""
         # Forward-only schedules can reach this before training records any graphs.
@@ -720,6 +729,11 @@ class _CudagraphGlobalRecord:
         # No cudagraphs have been created or recorded, so do nothing
         if len(cls.cudagraph_record) == 0:
             return
+
+        # Validation runs between training steps. Capture its forward-only graphs after all
+        # training backwards have released their activations, so both can share the pool.
+        cls.cudagraph_record.extend(cls.cudagraph_val_record)
+        cls.cudagraph_val_record = []
 
         # Otherwise, create all the recorded cudagraphs.
         has_te_modules = False
@@ -797,7 +811,19 @@ class _CudagraphGlobalRecord:
             runner, graph_type = g[0:2]
             if graph_type == 'fwd':
                 args, kwargs, out = g[2:]
-                runner.create_fwd_graph(args, kwargs, out, clone_inputs=True)
+                if runner.training:
+                    runner.create_fwd_graph(args, kwargs, out, clone_inputs=True)
+                else:
+                    # Validation graphs capture eval-mode forwards.
+                    module = runner.base_module
+                    was_training = module.training
+                    module.train(False)
+                    try:
+                        runner.create_fwd_graph(
+                            args, kwargs, out, clone_inputs=True, preserve_model_state=True
+                        )
+                    finally:
+                        module.train(was_training)
             else:
                 assert fwd_buffer_reuse_ref_count == 0
                 runner.create_bwd_graph()
@@ -915,6 +941,7 @@ def delete_cuda_graphs():
     runners = set(_CudagraphGlobalRecord.captured_runners)
     for record in [
         *_CudagraphGlobalRecord.cudagraph_record,
+        *_CudagraphGlobalRecord.cudagraph_val_record,
         *_CudagraphGlobalRecord.cudagraph_inference_record,
     ]:
         runners.add(record[0])
@@ -935,12 +962,17 @@ def delete_cuda_graphs():
         runner.bwd_graph_recorded = False
         runner.fwd_graph = None
         runner.bwd_graph = None
+        # Validation graphs own their outputs because no backward releases them. Their runners
+        # stay in their managers, so drop the outputs here to release the graph pool.
+        runner.fwd_graph_outputs = None
+        runner.fwd_graph_output_surface = None
         runner.mempool = None
         runner._gtp_fwd_params_to_ensure_ready = ()
 
     # Reset global tracking state
     _CudagraphGlobalRecord.cudagraph_created = False
     _CudagraphGlobalRecord.cudagraph_record = []
+    _CudagraphGlobalRecord.cudagraph_val_record = []
     _CudagraphGlobalRecord.cudagraph_inference_record = []
     _CudagraphGlobalRecord.captured_runners.clear()
     _GTP_RUNNER_STREAMS.clear()
@@ -1063,9 +1095,9 @@ class _CudagraphReplayNode(torch.autograd.Function):
 
             # Note that FP8GlobalStateManager.is_first_fp8_module() is inacccurate as each
             # layer may be in its own fp8 context, when the fp8 recipe != delayed_scaling
-            if runner.is_first_layer and (runner.fp8_param_cache_updated != is_first_microbatch):
+            if runner.is_first_layer and (runner.fp8_param_cache_updated[0] != is_first_microbatch):
                 _set_skip_fp8_weight_update_tensor(not is_first_microbatch)
-                runner.fp8_param_cache_updated = is_first_microbatch
+                runner.fp8_param_cache_updated[0] = is_first_microbatch
 
         if runner.use_stream:
             runner.stream.wait_stream(torch.cuda.current_stream())
@@ -1206,7 +1238,7 @@ class _CudaGraphRunner(torch.nn.Module):
         # replay so that way we only update the value of this flag in FP8GlobalStateManager when
         # it changes which incurs an HtoD sync
         if self.is_first_layer:
-            self.fp8_param_cache_updated = None
+            self.fp8_param_cache_updated: List[bool | None] = [None]
 
         if hasattr(self.base_module, "config") and isinstance(
             self.base_module.config, TransformerConfig
@@ -1369,7 +1401,9 @@ class _CudaGraphRunner(torch.nn.Module):
         self.fwd_graph_outputs = tree_map(weakref_output, self.fwd_graph_outputs)
         self.fwd_graph_output_surface = tree_map(weakref_output, self.fwd_graph_output_surface)
 
-    def create_fwd_graph(self, args, kwargs, outputs=None, clone_inputs=True):
+    def create_fwd_graph(
+        self, args, kwargs, outputs=None, clone_inputs=True, *, preserve_model_state: bool = False
+    ):
         """Create a fwd cudagraph for this runner. Should be called inside
         'create_cudagraphs()'."""
 
@@ -1387,12 +1421,11 @@ class _CudaGraphRunner(torch.nn.Module):
         # _fc2_weight) that misalign the positional restore.
 
         if self.training and torch.is_grad_enabled():
-            buffer_backup = []
-            for buf in self.base_module.buffers():
-                buffer_backup.append(buf.clone())
-
+            preserve_model_state = True
             grad_backup = _backup_grads_before_capture(self)
 
+        if preserve_model_state:
+            buffer_backup = [buf.clone() for buf in self.base_module.buffers()]
             saved_fp8_tensors = None
             if self.fp8_enabled:
                 if is_te_min_version("1.13.0"):
@@ -1541,7 +1574,14 @@ class _CudaGraphRunner(torch.nn.Module):
                         self._wait_side_streams(warmup_rs_streams)
             _set_warmup_end()
 
-        with grad_context:
+        # Validation's actual capture must also preserve GTP handoff flags; the context
+        # above only protects warmup. Inference leaves preserve_model_state disabled.
+        preserve_prefetch_context = (
+            preserve_gtp_prefetch_state(self.base_module.parameters())
+            if preserve_model_state and self.gtp_remat and not self.grad_enabled
+            else nullcontext()
+        )
+        with grad_context, preserve_prefetch_context:
             with self.get_quantization_context():
                 torch.cuda.synchronize()
                 # Register default CUDA generators ourselves (fixed in-place to have normal tensors)
@@ -1639,12 +1679,24 @@ class _CudaGraphRunner(torch.nn.Module):
             self.num_dgrads = len(self.fwd_graph_input_surface)
             self.fwd_graph_input_surface = self.fwd_graph_input_surface + self.params_to_backprop
 
-            if self.fp8_enabled:
-                restore_fp8_tensors([self.base_module], saved_fp8_tensors)
             # restore cached grads
             _restore_grads_after_capture(grad_backup)
+        elif not self.grad_enabled and preserve_model_state:
+            # Validation has no backward, so keep its outputs alive while releasing its inputs
+            # for later captures. make_weakref() swaps `.data` in place, so hold the outputs
+            # through new tensor objects: detach() makes aliases even when an output is the
+            # same object as an input. Inference keeps input ownership.
+            outputs = tree_map(
+                lambda value: value.detach() if torch.is_tensor(value) else value,
+                self.fwd_graph_outputs,
+            )
+            self._weakref_forward_buffers(preserve_forward_to_backward_lifetimes=False)
+            self.fwd_graph_outputs = outputs
+            self.fwd_graph_output_surface = self.get_tensors(outputs)
 
-            # restore cached buffers
+        if preserve_model_state:
+            if self.fp8_enabled or self.fp4_enabled:
+                restore_fp8_tensors([self.base_module], saved_fp8_tensors)
             for buf_copy, buf in zip(buffer_backup, self.base_module.buffers()):
                 buf.copy_(buf_copy)
 
@@ -1823,20 +1875,25 @@ class _CudaGraphRunner(torch.nn.Module):
         if not (self.is_last_layer and self.deallocate_pipeline_outputs):
             return output
 
-        return tree_map(
-            lambda value: (
-                make_viewless_tensor(inp=value, requires_grad=value.requires_grad, keep_graph=True)
-                if torch.is_tensor(value)
-                else value
-            ),
-            output,
-        )
+        def make_viewless(value):
+            if not torch.is_tensor(value):
+                return value
+            if not torch.is_grad_enabled():
+                # Without autograd, replay returns the graph-owned output tensor itself. Return an
+                # alias, so pseudo-deallocating it cannot shrink the tensor the next replay returns.
+                return value.detach()
+            return make_viewless_tensor(
+                inp=value, requires_grad=value.requires_grad, keep_graph=True
+            )
 
-    def record_graph_capture(self, args, kwargs):
+        return tree_map(make_viewless, output)
+
+    def record_graph_capture(self, args, kwargs, val_runner=None):
         """Records the data needed to create this runner's forward cudagraph.
         The first pass records a graph and appends the runner to _CudagraphGlobalRecord.
         The actual cudagraph will be created when 'create_cudagraphs()` is called. Subsequent
-        passes should replay the graph."""
+        passes should replay the graph. If given, 'val_runner' also records a forward-only
+        graph with the same inputs for eval-mode calls."""
 
         # Run the forward pass as normal in eager mode.
         out = self.func(*args, **kwargs)
@@ -1873,10 +1930,17 @@ class _CudaGraphRunner(torch.nn.Module):
                 if torch.is_tensor(value)
             }
 
-            def _replace_with_meta(arg):
+            def _replace_with_meta(arg, detach=False):
                 if not torch.is_tensor(arg):
                     return arg
-                return ArgMetadata(arg, keep_values=id(arg) in warmup_value_ids)
+                keep_values = id(arg) in warmup_value_ids
+                if detach:
+                    # Forward-only inputs: no grad and no training buffer-reuse metadata.
+                    # Non-CUDA tensors keep their values, as in the original validation record.
+                    arg = arg.detach()
+                    if not arg.is_cuda:
+                        return arg.clone()
+                return ArgMetadata(arg, keep_values=keep_values)
 
             m_args = tree_map(_replace_with_meta, args)
             m_kwargs = tree_map(_replace_with_meta, kwargs)
@@ -1898,6 +1962,17 @@ class _CudaGraphRunner(torch.nn.Module):
                         self.fp8_runtime_enabled = True
 
             self.fwd_graph_recorded = True
+
+            if val_runner is not None and not val_runner.fwd_graph_recorded:
+                val_runner.fp8_runtime_enabled = self.fp8_runtime_enabled
+                val_runner.fp4_runtime_enabled = self.fp4_runtime_enabled
+                if self.fp8_enabled:
+                    val_runner.fp8_recipe = self.fp8_recipe
+                val_args, val_kwargs = tree_map(
+                    partial(_replace_with_meta, detach=True), (args, kwargs)
+                )
+                _CudagraphGlobalRecord.record_val_graph(val_runner, val_args, val_kwargs)
+                val_runner.fwd_graph_recorded = True
 
         if len(out) == 1:
             return out[0]
@@ -2078,6 +2153,10 @@ class CudaGraphManager(torch.nn.Module):
             num_warmup_steps: If set, overrides the per-runner warmup step count.
         """
         self._inline_capture = inline_capture
+        self.capture_eval_graphs = config.cuda_graph_capture_eval
+        # All first-layer runners update the same TE flag, including validation runners.
+        # Share its cached value so switching runners cannot leave a stale weight cache.
+        self.fp8_param_cache_updated: List[bool | None] = [None]
         self._num_warmup_steps = num_warmup_steps
         if pg_collection is None:
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -2116,6 +2195,8 @@ class CudaGraphManager(torch.nn.Module):
         ), "RNG tracker does not support cudagraphs!"
 
         assert config.cuda_graph_impl == "local", "Option cuda_graph_impl=local not enabled."
+        # Training runners and forward-only validation runners (training=False), in creation
+        # order. With PP, training replay rotates only the training runners.
         self.cudagraph_runners: list[_CudaGraphRunner] = []
         self.custom_cudagraphs_lookup_table: dict = defaultdict(lambda: None)
         self.is_first_microbatch = False
@@ -2167,13 +2248,17 @@ class CudaGraphManager(torch.nn.Module):
                 # Only hooks from Mcore DDP, which take no args, should be called at this point.
                 hook(module)
 
-    def get_cudagraph_runner(self, megatron_module, args, kwargs, reuse_cudagraphs, cache_key=None):
+    def get_cudagraph_runner(
+        self, megatron_module, args, kwargs, reuse_cudagraphs, cache_key=None, training=None
+    ):
         '''Returns a valid cudagraph runner for the current forward call.
         The cudagraph corresponding to this call is the first element of 'self.cudagraph_runners'.
         We iterate through the list by 1 for each call, and the number of calls is equal to the
         length of 'self.cudagraph_runners'.
         Otherwise, we assign a mempool per microbatch, which allows cudagraphs to be reused
-        over different microbatches by tracking their respective fwd and bwd passes.'''
+        over different microbatches by tracking their respective fwd and bwd passes.
+        'training' restricts the lookup to training runners (True) or to forward-only
+        validation runners (False); inference passes None to consider every runner.'''
 
         self._initialize_mempool()
         if self.need_backward and not _CudagraphGlobalRecord.cudagraph_created:
@@ -2191,6 +2276,7 @@ class CudaGraphManager(torch.nn.Module):
                 def is_valid(r):
                     return (
                         r.status == _GraphStatus.FWD_READY
+                        and (training is None or r.training == training)
                         and not r.get_mismatch_errors(args, kwargs)
                         and (not require_grad or r.grad_enabled)
                     )
@@ -2215,6 +2301,8 @@ class CudaGraphManager(torch.nn.Module):
                         self.func,
                         self.need_backward,
                     )
+                    if training is False:
+                        runner.training = False
                     if self._num_warmup_steps is not None:
                         runner.num_warmup_steps = self._num_warmup_steps
                     self.cudagraph_runners.append(runner)
@@ -2223,9 +2311,11 @@ class CudaGraphManager(torch.nn.Module):
         else:
             # Create cudagraphs for every microbatch
             if _CudagraphGlobalRecord.cudagraph_created:
-                runner = self.cudagraph_runners[0]
+                # Rotate only training runners; validation runners are shared across microbatches.
+                runner = next(r for r in self.cudagraph_runners if r.training)
                 assert runner.status == _GraphStatus.FWD_READY
-                self.cudagraph_runners = self.cudagraph_runners[1:] + self.cudagraph_runners[:1]
+                self.cudagraph_runners.remove(runner)
+                self.cudagraph_runners.append(runner)
             else:
                 runner = _CudaGraphRunner(
                     megatron_module,
@@ -2239,6 +2329,8 @@ class CudaGraphManager(torch.nn.Module):
 
         if runner.mempool is None:
             runner.mempool = CudaGraphManager.global_mempool
+        if runner.is_first_layer:
+            runner.fp8_param_cache_updated = self.fp8_param_cache_updated
         return runner
 
     def __call__(self, megatron_module, args, kwargs, cache_key=None):
@@ -2267,7 +2359,29 @@ class CudaGraphManager(torch.nn.Module):
         if HAVE_TE_GRAPHS:
             is_in_checkpoint_fwd = is_in_checkpoint_fwd or is_fp8_activation_recompute_enabled()
 
+        # Inference keeps its own runner lookup. Otherwise, eval-mode calls replay forward-only
+        # validation graphs and training-mode calls replay training graphs.
+        runner_training = None
+        if not is_inference_mode and not self._inline_capture:
+            runner_training = bool(getattr(megatron_module, "training", self.training))
+        is_validation = runner_training is False
+
         if _CudagraphGlobalRecord.cudagraph_created:
+            if is_validation and not (
+                self.capture_eval_graphs
+                and not (self.need_backward and torch.is_grad_enabled())
+                and any(
+                    not r.training and not r.get_mismatch_errors(args, kwargs)
+                    for r in self.cudagraph_runners
+                )
+            ):
+                # Replaying a training graph would repeat its training-only branches and buffer
+                # updates, such as MoE router token counts, so run eval-mode calls eagerly.
+                # So do eval-mode calls that no forward-only validation graph matches, such as a
+                # ragged batch or a call with autograd enabled.
+                if self.func is not None:
+                    return self.func(*args, **kwargs)
+                return super(MegatronModule, megatron_module).__call__(*args, **kwargs)
             if self.training and torch.is_grad_enabled():
                 # Trigger Mcore DDP pre-forward hooks
                 self.call_ddp_preforward_hook(megatron_module)
@@ -2275,7 +2389,13 @@ class CudaGraphManager(torch.nn.Module):
                     self.call_ddp_preforward_hook(module)
 
             runner = self.get_cudagraph_runner(
-                megatron_module, args, kwargs, self.reuse_cudagraphs, cache_key=cache_key
+                megatron_module,
+                args,
+                kwargs,
+                # Validation graphs serve every microbatch, so PP does not rotate them.
+                self.reuse_cudagraphs or is_validation,
+                cache_key=None if is_validation else cache_key,
+                training=runner_training,
             )
             out = runner.replay_graph_capture(self.is_first_microbatch, args, kwargs)
         else:
@@ -2333,9 +2453,21 @@ class CudaGraphManager(torch.nn.Module):
                 out = runner.replay_graph_capture(self.is_first_microbatch, args, kwargs)
             elif self.training or is_in_checkpoint_fwd:
                 runner = self.get_cudagraph_runner(
-                    megatron_module, args, kwargs, self.reuse_cudagraphs
+                    megatron_module, args, kwargs, self.reuse_cudagraphs, training=True
                 )
-                out = runner.record_graph_capture(args, kwargs)
+                val_runner = None
+                if (
+                    self.capture_eval_graphs
+                    and runner.grad_enabled
+                    and not runner.fwd_graph_recorded
+                ):
+                    # With PP, each microbatch records its own training runner with the same
+                    # signature. They share one validation runner, found by this lookup.
+                    with torch.no_grad():
+                        val_runner = self.get_cudagraph_runner(
+                            megatron_module, args, kwargs, True, training=False
+                        )
+                out = runner.record_graph_capture(args, kwargs, val_runner=val_runner)
             else:
                 # No cudagraphs were found in training mode with grad disabled, so fallback to
                 # eager since autograd is needed to correctly trace the backward graph.

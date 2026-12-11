@@ -81,7 +81,7 @@ bridge = [
     "pyyaml>=6.0.2",
     "rich",
     "safetensors>=0.4.5",
-    "transformers>=5.21.1,<5.24",
+    "transformers>=5.21.1,<5.25,!=5.24.0",
 ]
 
 training = [
@@ -261,6 +261,9 @@ override-dependencies = [
     "torch; sys_platform == 'never'",
     "torchvision; sys_platform == 'never'",
     "triton; sys_platform == 'never'",
+    # LeptonAI 0.27.3 caps anyio at 4.9.0; require the CVE-2026-63374 fix (4.14.2). An override
+    # replaces every declared anyio requirement, so restate the <5 cap OpenAI and Starlette set.
+    "anyio>=4.14.2,<5",
     "filelock>=4.2.1",  # CVE-2026-112940; multi-storage-client 0.51 caps filelock below 4
     "tilelang==0.1.13",
     "apache-tvm-ffi==0.1.12",
@@ -377,6 +380,7 @@ markers = [
     "flaky: mark flaky tests for LTS environment",
     "flaky_in_dev: mark flaky tests for DEV environment",
     "launch_on_gb200: mark a unit test to be launched on GB200 hardware (4 GPUs/node)",
+    "large(ranks=1): needs several GiB of device memory (e.g. int32-limit sizes); runs only when the -m expression names it, as the unit-tests-large scope does, each case in its own process on `ranks` GPUs",
     "single_rank: the test needs one rank and no other rank's participation; full CI runs pack these tests as concurrent one-GPU shards (tests/unit_tests/run_ci_test.sh)",
 ]
 
