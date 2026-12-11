@@ -4757,21 +4757,26 @@ def test_flashinfer_no_op_filter_rows_get_exact_log_softmax(top_k, top_p, finite
             assert int(torch.isfinite(log_probs[row]).sum()) == finite_count
 
 
-def _flashinfer_log_probs_against_torch_filters(logits, temperature, top_k, top_p):
-    """FlashInfer's processed log-probs of `logits`, and the reference: TorchSampling's top-k and
-    top-p logit filters, in that order, then log_softmax. Both on the CPU."""
+def _flashinfer_sampling_context(temperature, top_k, top_p):
+    """Stand-in dynamic context: the GPU sampling view and the real filter-flag gate."""
     context = SimpleNamespace(
         gpu_view=SimpleNamespace(
             temperature=temperature.cuda(), top_k=top_k.cuda(), top_p=top_p.cuda()
         ),
         active_request_metadata={"temperature": temperature, "top_k": top_k, "top_p": top_p},
-        total_request_count=logits.shape[0],
+        total_request_count=temperature.numel(),
         paused_request_count=0,
     )
     context.active_sampling_filter_flags = lambda count=None: (
         DynamicInferenceContext.active_sampling_filter_flags(context, count)
     )
+    return context
 
+
+def _flashinfer_log_probs_against_torch_filters(logits, temperature, top_k, top_p):
+    """FlashInfer's processed log-probs of `logits`, and the reference: TorchSampling's top-k and
+    top-p logit filters, in that order, then log_softmax. Both on the CPU."""
+    context = _flashinfer_sampling_context(temperature, top_k, top_p)
     backend = FlashInferSampling(logits.shape[1], torch.Generator(device="cuda"))
     log_probs = backend.log_probs_kernel(logits.cuda(), context).cpu()
 
@@ -4837,6 +4842,36 @@ def test_flashinfer_top_k_log_probs_at_large_padded_vocabularies(vocab_size):
     assert kept.sum(dim=-1).tolist() == [2, 32, vocab_size]
     assert torch.equal(torch.isfinite(log_probs), kept)
     torch.testing.assert_close(log_probs[kept], reference[kept], rtol=0, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashInfer log-probs need CUDA")
+def test_flashinfer_top_k_log_probs_keep_probability_ties():
+    """A top-k-only batch keeps every token its sampler can draw.
+
+    `top_k_sampling_from_probs` selects on fp32 probabilities and keeps every token tied with the
+    k-th largest. The logits 1e-10 and 0 are distinct, but their probabilities round to the same
+    value, so with top_k=1 the sampler draws either token, and each has log-probability log(1/2).
+    """
+    pytest.importorskip("flashinfer")
+    rows, vocab_size = 64, 64
+    logits = torch.full((rows, vocab_size), -30.0, device="cuda")
+    logits[:, 0] = 1e-10
+    logits[:, 1] = 0.0
+    probs = torch.softmax(logits, dim=-1)
+    assert torch.equal(probs[:, 0], probs[:, 1]), "the two logits must round to a tie"
+
+    context = _flashinfer_sampling_context(
+        torch.ones(rows), torch.ones(rows, dtype=torch.int32), torch.zeros(rows)
+    )
+    backend = FlashInferSampling(vocab_size, torch.Generator(device="cuda").manual_seed(0))
+    tokens = backend.sample_kernel(logits, rows, context, no_top_k=False, no_top_p=True)
+    assert set(tokens.tolist()) == {0, 1}
+
+    log_probs = backend.log_probs_kernel(logits, context)
+    assert torch.isfinite(log_probs).sum(dim=-1).tolist() == [2] * rows
+    torch.testing.assert_close(
+        log_probs[:, :2], torch.full_like(log_probs[:, :2], math.log(0.5)), rtol=0, atol=1e-6
+    )
 
 
 @pytest.mark.parametrize("has_switch", [True, False])

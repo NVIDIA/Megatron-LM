@@ -195,7 +195,17 @@ class FlashInferSampling(Sampling):
         # does. Top-k masks the logits rather than renormalizing probs: the mask's pivot comes
         # from integer counts, whereas `top_k_renorm_probs` sums a row split over several CTAs
         # (large vocabularies) with float atomics, so its result varies from run to run.
-        masked = flashinfer.sampling.top_k_mask_logits(scaled, top_k_safe)
+        if no_top_p_batch:
+            # A top-k-only batch samples with `top_k_sampling_from_probs`, which keeps every
+            # token whose fp32 probability is at least the k-th largest. Select on the same
+            # probabilities: distinct logits can round to equal probabilities at the k-th one.
+            probs = torch.softmax(scaled, dim=-1)
+            dropped = torch.isneginf(flashinfer.sampling.top_k_mask_logits(probs, top_k_safe))
+            masked = scaled.masked_fill(dropped, float("-inf"))
+        else:
+            # A mixed batch samples with the joint kernel, which selects top-k on the logits. A
+            # top-p-only batch has no top-k rows, and the mask copies them.
+            masked = flashinfer.sampling.top_k_mask_logits(scaled, top_k_safe)
         probs = torch.softmax(masked, dim=-1)
         renormed = flashinfer.sampling.top_p_renorm_probs(
             probs, top_p_safe, **self._top_p_renorm_kwargs

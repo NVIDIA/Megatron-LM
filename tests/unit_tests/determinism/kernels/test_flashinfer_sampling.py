@@ -91,8 +91,17 @@ def _large_vocab_case():
     return logits, torch.full((32,), 0.8), top_k, top_p
 
 
+def _top_k_only_case():
+    """The large case with its top-p rows unfiltered: a top-k-only batch, which selects its
+    top-k set on the probabilities."""
+    logits, temperature, top_k, top_p = _large_vocab_case()
+    return logits, temperature, top_k, torch.ones_like(top_p)
+
+
 @pytest.mark.parametrize(
-    "case,replays", [(_top_p_tie_case, 32), (_large_vocab_case, 8)], ids=["top_p_ties", "large"]
+    "case,replays",
+    [(_top_p_tie_case, 32), (_large_vocab_case, 8), (_top_k_only_case, 8)],
+    ids=["top_p_ties", "large", "large_top_k_only"],
 )
 def test_log_probs_replay_bit_exact(case, replays):
     """Top-k and top-p rows replay bit-exactly; unfiltered rows are the exact log_softmax."""
