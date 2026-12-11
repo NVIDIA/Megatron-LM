@@ -210,17 +210,36 @@ class FlashInferSampling(Sampling):
         but the mask kernel selects its pivot with integer counts only, on every FlashInfer
         release; `top_k_renorm_probs` sums the kept mass with float atomics across CTAs unless
         given `is_deterministic=True`, which FlashInfer 0.6 does not accept.
+
+        A greedy (`is_greedy`) row's distribution is one-hot on the lowest-index argmax of its
+        logits, as in `log_probs_kernel` and `sample_kernel`.
         """
-        temperature, top_k, top_p, _ = self._filter_params(
+        temperature, top_k, top_p, greedy_rows = self._filter_params(
             context, logits.size(0), token_to_request_index
         )
         no_top_k_batch, no_top_p_batch = context.active_sampling_filter_flags()
+        filtered = logits
         if not no_top_k_batch:
-            logits = flashinfer.sampling.top_k_mask_logits(logits, top_k)
-        probs = flashinfer.sampling.softmax(logits, temperature)
+            filtered = flashinfer.sampling.top_k_mask_logits(logits, top_k)
+        probs = flashinfer.sampling.softmax(filtered, temperature)
         if not no_top_p_batch:
             probs = flashinfer.sampling.top_p_renorm_probs(probs, top_p, is_deterministic=True)
-        return probs
+        return self._one_hot_greedy_probs(probs, logits, greedy_rows, context)
+
+    def _one_hot_greedy_probs(
+        self, probs: Tensor, logits: Tensor, greedy_rows: Tensor, context
+    ) -> Tensor:
+        """Make each greedy row of `probs` one-hot on its lowest-index argmax, in place.
+
+        The probability counterpart of `_one_hot_greedy_rows`: masked device-side writes, with
+        no host sync. A batch without greedy requests (pinned CPU metadata) is left as is.
+        """
+        if not bool(self._greedy_requests(context).any()):
+            return probs
+        token = logits.argmax(dim=-1, keepdim=True)
+        greedy_rows = (greedy_rows != 0).unsqueeze(1)
+        kept = probs.gather(1, token).masked_fill_(greedy_rows, 1.0)
+        return probs.masked_fill_(greedy_rows, 0.0).scatter_(1, token, kept)
 
     def sample_from_probs(self, probs: Tensor) -> Tensor:
         """Draw one token per row of `probs` with FlashInfer's seeded sampling kernel."""
