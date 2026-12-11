@@ -47,8 +47,18 @@ def _release_process_groups():
         yield
 
 
-def test_deterministic_table_backward_replays_bit_exact():
+@pytest.mark.parametrize(
+    "fp8_storage",
+    [False, pytest.param(True, marks=pytest.mark.launch_on_gb200)],
+    ids=["bf16", "mxfp8"],
+)
+def test_deterministic_table_backward_replays_bit_exact(fp8_storage):
     """Under deterministic_mode, repeated-row gradients are summed in a fixed order on GPU."""
+    if fp8_storage:
+        te = pytest.importorskip("transformer_engine.pytorch")
+        available, reason = te.is_mxfp8_available(return_reason=True)
+        if not available:
+            pytest.skip(reason)
     seeded(1234)
     num_rows, embedding_dim = 61, 1024
     table = EPShardedEmbeddingTable(
@@ -56,6 +66,7 @@ def test_deterministic_table_backward_replays_bit_exact():
         global_num_embeddings=num_rows,
         embedding_dim=embedding_dim,
         init_method=lambda tensor: torch.nn.init.normal_(tensor, mean=0.0, std=0.02),
+        fp8_storage=fp8_storage,
     ).cuda()
     # Thousands of lookups over a few dozen rows put many gradients on every touched row.
     row_ids = torch.randint(0, num_rows, (CONTENTION_TOKENS,), device="cuda")

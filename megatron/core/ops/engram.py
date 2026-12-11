@@ -795,7 +795,9 @@ class _TableDescription(NamedTuple):
     groups: tuple
     # (byte offset in its storage window, byte row stride) of each table.
     layout: tuple
+    # Bytes consumed by the values and optional block scales of one row.
     row_bytes: int
+    scale_bytes: int
 
 
 class _TableWindows(NamedTuple):
@@ -820,6 +822,13 @@ class _Window(NamedTuple):
     device_window: object
     # Lookups using the window; it is closed, on every rank, when the last one lets go.
     keys: set
+
+
+def _table_planes(tables):
+    """Flatten (value, scale) pairs in the same order as the per-table wire metadata."""
+    if tables and isinstance(tables[0], tuple):
+        return tuple(plane for table in tables for plane in table)
+    return tables
 
 
 def _table_signatures(tables) -> tuple:
@@ -1205,24 +1214,25 @@ class EngramDeviceTransport:
         be registered), and the (byte offset in its window, byte row stride) of every table.
         A failure is reported through the count exchange, so every rank raises together.
         """
-        signatures = _table_signatures(tables)
+        planes = _table_planes(tables)
+        signatures = _table_signatures(planes)
         registered = self.tables.get(key)
         if registered is not None and registered.description.signatures == signatures:
             self.pending.pop(key, None)
             return False, None, registered.description.layout
         try:
-            description = self._describe(tables, signatures)
+            description = self._describe(planes, signatures, 2 if len(planes) > len(tables) else 1)
         except Exception as exc:
             self.pending.pop(key, None)
-            return True, f"{type(exc).__name__}: {exc}", ((0, 0),) * len(tables)
+            return True, f"{type(exc).__name__}: {exc}", ((0, 0),) * len(planes)
         self.pending[key] = description
         return True, None, description.layout
 
-    def _describe(self, tables, signatures):
+    def _describe(self, tables, signatures, num_planes):
         if not tables:
             raise ValueError("An Engram lookup needs at least one table")
-        first = tables[0]
-        for tensor in tables:
+        for i, tensor in enumerate(tables):
+            first = tables[i % num_planes]
             if tensor.device != self.device:
                 raise ValueError(f"Engram table on {tensor.device}, transport on {self.device}")
             if tensor.ndim != 2 or tensor.stride(1) != 1:
@@ -1249,14 +1259,15 @@ class EngramDeviceTransport:
             tuple(storages),
             tuple(groups),
             tuple(layout),
-            first.shape[1] * first.element_size(),
+            tables[0].shape[1] * tables[0].element_size(),
+            tables[1].shape[1] * tables[1].element_size() if num_planes == 2 else 0,
         )
 
     def register_tables(self, key, metadata):
         """Bring the windows of ``key`` up to date once any rank reported a change (collective).
 
         Every rank of the row group calls this after the same count exchange, whose
-        ``[T, N, 2]`` (offset, stride) ``metadata`` it receives. One exchange shares, per
+        per-plane (offset, stride) ``metadata`` it receives. One exchange shares, per
         table, each rank's storage index and the id of a window that already holds that
         storage. Tables form one block only where every rank holds them in one storage, and a
         block reuses a window only where every rank names the same one. Every rank therefore
@@ -1299,7 +1310,9 @@ class EngramDeviceTransport:
         table_blocks = [
             blocks.setdefault(tuple(column), len(blocks)) for column in columns.tolist()
         ]
-        aligned = description.row_bytes % 4 == 0 and bool((metadata.cpu() % 4 == 0).all())
+        aligned = description.row_bytes % 4 == description.scale_bytes % 4 == 0 and bool(
+            (metadata.cpu() % 4 == 0).all()
+        )
         # A collective decision: only one shard may have had its parameter storage replaced
         # by an optimizer/DDP buffer refresh. No peer may still read the old windows.
         self.barrier()
@@ -1363,27 +1376,34 @@ class EngramDeviceTransport:
         """Read LSA rows directly and exchange only cross-domain requests/results.
 
         ``requests`` is ``[sum(plan.send_splits), 2]`` int64 (table, owner-local row), grouped
-        by owner in peer order, and ``metadata`` the ``[T, N, 2]`` int64 (offset, stride) of
-        every peer's tables from the same count exchange. Returns the rows as uint8
-        ``[len(requests), row_bytes]`` in request order.
+        by owner in peer order. Each table is a tensor or a pair of (values, block scales).
+        ``metadata`` contains a byte (offset, stride) per plane on each peer. Returns uint8
+        rows in request order, with block scales packed after the values.
         """
         if not requests.is_cuda:
             raise ValueError("Engram symmetric requires CUDA tensors")
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Engram communication must remain outside CUDA Graph capture")
         registered = self.tables.get(key)
-        if registered is None or registered.description.signatures != _table_signatures(tables):
+        if registered is None or registered.description.signatures != _table_signatures(
+            _table_planes(tables)
+        ):
             raise RuntimeError("Engram table windows are stale: run the count exchange first")
         rows = sum(plan.send_splits)
         if requests.dtype != torch.int64 or tuple(requests.shape) != (rows, 2):
             raise ValueError("Engram requests must be [rows, 2] int64 rows that match the plan")
-        if tuple(metadata.shape) != (len(tables), self.size, 2):
-            raise ValueError("Engram lookup metadata must be [tables, row ranks, 2]")
-        requests, metadata = requests.contiguous(), metadata.contiguous()
         data_bytes = registered.description.row_bytes
+        scale_bytes = registered.description.scale_bytes
+        planes = 2 if scale_bytes else 1
+        if tuple(metadata.shape) != (len(tables), self.size, 2 * planes):
+            raise ValueError("Engram lookup metadata needs an offset and stride per table plane")
+        requests, metadata = requests.contiguous(), metadata.contiguous()
+        data_windows = registered.device_windows[::planes]
+        scale_windows = registered.device_windows[1::2] if scale_bytes else ()
         dtype = torch.int32 if registered.aligned else torch.uint8
         word_bytes = torch.empty((), dtype=dtype).element_size()
-        output = torch.empty((rows, data_bytes), dtype=torch.uint8, device=requests.device)
+        row_bytes = data_bytes + scale_bytes
+        output = torch.empty((rows, row_bytes), dtype=torch.uint8, device=requests.device)
 
         def gather(ids, target, local_requests):
             # Unlike the barrier and exchange kernels, which every rank launches, the lookup
@@ -1398,7 +1418,7 @@ class EngramDeviceTransport:
                 _rows_tensor(target.view(dtype).reshape(-1)),
                 cutlass.Int64(ids.shape[0]),
             )
-            signature = (len(tables), dtype, data_bytes, local_requests)
+            signature = (len(tables), dtype, data_bytes, scale_bytes, local_requests)
             if signature not in self.lookup_kernels:
                 # Auto-JIT tries to extract device IR from host Window objects
                 # nested in tuples (and rejects an empty scale tuple). Compile
@@ -1408,7 +1428,7 @@ class EngramDeviceTransport:
                     _lookup,
                     make_fake_dev_comm(),
                     tuple(make_fake_window() for _ in tables),
-                    (),
+                    tuple(make_fake_window() for _ in scale_windows),
                     make_fake_tensor(cutlass.Int64, metadata.shape, metadata.stride()),
                     make_fake_tensor(cutlass.Int64, (cute.sym_int64(),), (1,)),
                     make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1)),
@@ -1419,12 +1439,12 @@ class EngramDeviceTransport:
                     ),
                     cutlass.Int64(0),
                     data_bytes // word_bytes,
-                    0,
+                    scale_bytes // word_bytes,
                     local_requests,
                     make_fake_stream(),
                 )
             self.lookup_kernels[signature](
-                self.device_view, registered.device_windows, (), *tensor_args, self._stream()
+                self.device_view, data_windows, scale_windows, *tensor_args, self._stream()
             )
 
         self.barrier()
@@ -1435,7 +1455,7 @@ class EngramDeviceTransport:
             remote_ids = self.exchange(
                 requests, plan, remote_only=owner_requests is None, output=owner_requests
             )
-            shape = (sum(plan.recv_splits), data_bytes)
+            shape = (sum(plan.recv_splits), row_bytes)
             nbytes = math.prod(shape)
             staging_bytes = 2 * self.channels * self.stripes * self.slot_bytes
             packed = (

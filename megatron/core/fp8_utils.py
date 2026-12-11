@@ -153,9 +153,9 @@ def requantize_whole_params_from_high_precision(
 
     Used by parameter gathers that move whole parameters as BF16 staged from FP32 masters
     (the compact LayerWise layout). Every rank, owner included, requantizes the
-    same values, so all replicas hold identical quantized data. Both rowwise and columnwise
-    data are rebuilt: MXFP8 columnwise data cannot be derived from rowwise data, so its
-    quantizer is set to produce both, and blockwise columnwise data is recreated afterwards.
+    same values, so all replicas hold identical quantized data. For GEMM weights, both
+    rowwise and columnwise data are rebuilt. The MXFP8 quantizer produces both layouts.
+    Blockwise columnwise data is recreated afterwards.
 
     Raises:
         TypeError: For other quantized storage (per-tensor FP8, NVFP4, GroupedTensor), whose
@@ -163,7 +163,10 @@ def requantize_whole_params_from_high_precision(
     """
     for param in params:
         if is_mxfp8tensor(param):
-            _unwrap_parameter_data(param)._get_quantizer().set_usage(rowwise=True, columnwise=True)
+            # Lookup tables consume rowwise data only, including after an optimizer step.
+            _unwrap_parameter_data(param)._get_quantizer().set_usage(
+                rowwise=True, columnwise=not getattr(param, "is_engram_embedding", False)
+            )
         elif not is_blockwise_float8tensor(param):
             raise TypeError(
                 "Whole-parameter requantization supports plain MXFP8 and blockwise FP8 "
