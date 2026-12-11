@@ -122,8 +122,8 @@ dev = [
     "flashinfer-python>=0.7.6,<0.8.0",
     # FlashAttention-2 is compiled into the NGC PyTorch base image
     # (docker/.ngc_version.dev ships 2.8.3.post1+git91ffc2ac7c) and is not reinstalled:
-    # docker/Dockerfile.ci.dev passes --no-install-package flash-attn and checks that the
-    # image matches this pin. Bump it together with the base image.
+    # docker/Dockerfile.ci.dev passes --no-install-package flash-attn. Nothing checks this pin
+    # against the image, so bump it by hand together with the base image.
     "flash-attn==2.8.3.post1",
     "flash-attn-4[cu13]==4.0.0b34",
     "nvidia-cudnn-frontend[cutedsl]==1.33.0",
