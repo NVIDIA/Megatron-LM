@@ -20,6 +20,8 @@ from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_pari
     run_absorbed_mla_dsa_parity,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 @pytest.mark.parametrize("seqlen", [1024, 2048])
 @pytest.mark.parametrize("calculate_per_token_loss", [False, True])
