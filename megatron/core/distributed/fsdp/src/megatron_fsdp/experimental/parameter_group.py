@@ -702,13 +702,20 @@ class FsdpParameterGroup:
                     # A tied weight can receive an autograd gradient in addition to its fused wgrad.
                     parameter.main_grad.add_(parameter.grad)
                 del parameter.main_grad
+                parameter.grad = None
             else:
-                if parameter.grad is None:
-                    raise RuntimeError(
-                        f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
-                    )
-                partial_grad.get_tensor_view(index).copy_(parameter.grad)
-            parameter.grad = None
+                self.copy_gradient_to_partial_gradients(index)
+
+    def copy_gradient_to_partial_gradients(self, index: int) -> None:
+        """Pack one complete unfused autograd gradient and release it on the caller's stream."""
+        partial_grad = self.partial_grad
+        assert partial_grad is not None
+        fsdp_parameter = self.fsdp_parameters[index]
+        parameter = fsdp_parameter.unsharded
+        if parameter.grad is None:
+            raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
+        partial_grad.get_tensor_view(index).copy_(parameter.grad)
+        parameter.grad = None
 
     def accumulate_local_gradients(self) -> None:
         """Accumulate on compute, retaining source gradients for caller cleanup.
