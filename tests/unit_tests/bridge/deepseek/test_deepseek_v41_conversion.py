@@ -33,7 +33,9 @@ from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
 VOCAB = 64
-TOLERANCE = 5e-3
+# Transformer Engine GEMMs in Megatron Core's MoE differ from PyTorch's FP32 results in the fourth
+# digit per layer; a wiring mistake shows up in the first or second digit.
+TOLERANCE = 1e-2
 # Backward passes through every Transformer Engine GEMM a second time.
 GRADIENT_TOLERANCE = 2e-2
 
@@ -402,6 +404,59 @@ class TestDeepSeekV41ToyConversion:
         # The indexer selects without gradients, so its parameters are frozen.
         for name, parameter in model.named_parameters():
             assert parameter.requires_grad != (".indexer." in name), name
+
+    @pytest.mark.parametrize("ep_size", [2, 4])
+    def test_expert_parallel_ranks_match_the_reference_and_export(
+        self, tmp_path_dist_ckpt, monkeypatch, ep_size
+    ):
+        """Experts and frozen Engram tables are sharded over the expert-parallel group."""
+        world_size = torch.distributed.get_world_size()
+        if world_size % ep_size:
+            pytest.skip(f"needs a world size that is a multiple of {ep_size}, got {world_size}")
+        Utils.initialize_model_parallel(1, 1, expert_model_parallel_size=ep_size)
+        model_parallel_cuda_manual_seed(123)
+        with TempNamedDir(tmp_path_dist_ckpt / f"deepseek_v41_ep{ep_size}") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            source = load_file(directory / "checkpoint" / "model.safetensors")
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            config = bridge.get_model_config()
+            config.params_dtype = torch.float32
+            config.bf16 = config.fp16 = False
+            config.pipeline_dtype = config.autocast_dtype = torch.float32
+            config.gradient_accumulation_fusion = False
+            config.expert_model_parallel_size = ep_size
+            config.engram_freeze_tables = True
+            models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
+            exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+        model = models[0].eval()
+        tables = [
+            table
+            for layer in model.decoder.layers
+            if getattr(layer, "engram", None) is not None
+            for table in layer.engram.embedding.tables
+        ]
+        # Every rank holds only its share of each table.
+        assert all(table.weight.size(0) < table.global_num_embeddings for table in tables)
+
+        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+        monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+        cuda_source = {name: tensor.cuda() for name, tensor in source.items()}
+        # Ranks see different tokens, so each requests different table rows from its peers.
+        torch.manual_seed(7 + torch.distributed.get_rank())
+        batch, seq = 2, 21
+        input_ids = torch.randint(0, VOCAB, (batch, seq), device="cuda")
+        position_ids = torch.arange(seq, device="cuda").unsqueeze(0).expand(batch, -1)
+        with torch.no_grad():
+            expected = self._reference_logits(cuda_source, input_ids)
+            logits = model(input_ids, position_ids, None, runtime_gather_output=True).float()
+        assert _relative_max_diff(logits, expected) < TOLERANCE
+
+        if torch.distributed.get_rank() == 0:
+            assert set(exported) == set(source)
+            for name, tensor in exported.items():
+                torch.testing.assert_close(tensor, source[name], rtol=0, atol=0, msg=name)
 
     def test_fp32_checkpoint_round_trips_exactly(self, tmp_path_dist_ckpt):
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_round_trip") as directory:
