@@ -826,6 +826,8 @@ class FsdpParameterGroup:
         if self.pre_optimizer_main_grad is self.main_grad:
             return
         self.main_grad.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
+        # When pre_optimizer_main_grad is narrower than main_grad, zero_grad(set_to_none=False)
+        # clears only the optimizer shard. Overwrite all of main_grad on the next step.
         self._main_grad_is_fresh_if_grads = False
 
     def _install_sharded_grads(self) -> None:
