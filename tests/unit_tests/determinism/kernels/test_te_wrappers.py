@@ -79,6 +79,34 @@ HIDDEN, FFN, TOKENS = 2048, 8192, 8192
 _IS_BLACKWELL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
 
 
+@pytest.mark.single_rank
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(not _IS_BLACKWELL, reason="Engram MXFP8 table storage needs Blackwell")
+def test_engram_rowwise_mxfp8_master_requantization_replays():
+    """Whole-parameter gathers rebuild the table's value and scale bytes from the master."""
+    from megatron.core.fp8_utils import requantize_whole_params_from_high_precision
+    from megatron.core.models.engram.mxfp8 import make_weight, rowwise_storage
+
+    seeded(733)
+    master = torch.randn(128, 160, device="cuda", dtype=torch.bfloat16)
+    expected = rowwise_storage(make_weight(torch.nn.Parameter(master)))
+
+    def update(source):
+        table = make_weight(torch.nn.Parameter(torch.zeros_like(source)))
+        table.is_engram_embedding = True
+        with torch.no_grad():
+            requantize_whole_params_from_high_precision([table], [source])
+        assert table._columnwise_data is None and table._columnwise_scale_inv is None
+        assert not table._get_quantizer().columnwise_usage
+        return rowwise_storage(table)
+
+    actual, _ = assert_replays_bit_exact(
+        update, (master,), backward=False, contention=True, what="Engram MXFP8 requantization"
+    )
+    assert bytes_equal(actual["out[0]"], expected[0])
+    assert bytes_equal(actual["out[1]"], expected[1])
+
+
 @pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
 @pytest.mark.single_rank
 def test_te_gemm_batched_operands_match_flattened_replay(layout):
