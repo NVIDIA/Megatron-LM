@@ -18,6 +18,7 @@ from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import (
+    ExportWeightDtype,
     HFSourcedWeightTuple,
     HFWeightTuple,
     MegatronModelBridge,
@@ -297,11 +298,9 @@ from .configuration_radio import RADIOConfig as _RADIOConfig
         cpu: bool = True,
         show_progress: bool = True,
         conversion_tasks: list[WeightConversionTask] | None = None,
-        weight_dtype: torch.dtype | None = None,
+        weight_dtype: ExportWeightDtype = None,
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
-        *,
-        preserve_parameter_dtype: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple | None]:
         """Preserve task boundaries and recover source-only media weights."""
         video_exported = False
@@ -314,7 +313,6 @@ from .configuration_radio import RADIOConfig as _RADIOConfig
             weight_dtype=weight_dtype,
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
-            preserve_parameter_dtype=preserve_parameter_dtype,
         ):
             if weight is not None:
                 video_exported |= weight.param_name == self._HF_VIDEO_EMBEDDER_KEY
@@ -386,7 +384,7 @@ from .configuration_radio import RADIOConfig as _RADIOConfig
                 if name == self._HF_VIDEO_EMBEDDER_KEY:
                     raise ValueError(missing_video_error) from error
                 raise
-            if name == self._HF_VIDEO_EMBEDDER_KEY and weight_dtype is not None:
+            if name == self._HF_VIDEO_EMBEDDER_KEY and isinstance(weight_dtype, torch.dtype):
                 tensor = tensor.to(dtype=weight_dtype)
             # These come straight off disk, so they are on CPU while every
             # mapped tensor in the stream above is on the current device when

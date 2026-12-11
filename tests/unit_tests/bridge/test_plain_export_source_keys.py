@@ -86,6 +86,7 @@ def _ignored_source_key_suffixes(tmp_path, *, weight_dtype, model_bridge_cls=Moc
 def test_plain_export_ignores_scale_inv_by_default(tmp_path):
     assert MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES == ("_scale_inv",)
     assert _ignored_source_key_suffixes(tmp_path, weight_dtype=None) is None
+    assert _ignored_source_key_suffixes(tmp_path, weight_dtype="source") is None
     assert _ignored_source_key_suffixes(tmp_path, weight_dtype=torch.bfloat16) == ("_scale_inv",)
 
 
@@ -115,7 +116,8 @@ def test_plain_export_rejects_empty_suffixes(tmp_path):
         )
 
 
-def test_default_export_accepts_legacy_task_builder():
+@pytest.mark.parametrize("weight_dtype", [None, "source"])
+def test_default_export_accepts_legacy_task_builder(weight_dtype):
     class LegacyBridge(MegatronModelBridge):
         def provider_bridge(self, hf_pretrained):
             return None
@@ -144,7 +146,7 @@ def test_default_export_accepts_legacy_task_builder():
     model.pg_collection = SimpleNamespace(pp=SimpleNamespace(size=lambda: 1, rank=lambda: 0))
     actual = dict(
         LegacyBridge().stream_weights_megatron_to_hf(
-            [model], PretrainedConfig(), show_progress=False
+            [model], PretrainedConfig(), show_progress=False, weight_dtype=weight_dtype
         )
     )
     assert set(actual) == {"weight"}
@@ -179,23 +181,21 @@ class TestPreservedExportDtype:
             pytest.raises(type(error)) as captured,
         ):
             bridge.save_hf_weights(
-                [torch.nn.Linear(2, 2)], tmp_path / "output", preserve_parameter_dtype=True
+                [torch.nn.Linear(2, 2)], tmp_path / "output", weight_dtype="megatron"
             )
         assert captured.value is error and not (tmp_path / "output").exists()
 
     @pytest.mark.parametrize("method", ["save_hf_pretrained", "save_hf_weights"])
-    def test_preserved_dtype_rejects_global_cast_before_writing(self, tmp_path, method):
+    def test_unknown_export_dtype_rejected_before_writing(self, tmp_path, method):
         bridge = object.__new__(AutoBridge)
         output = tmp_path / "output"
-        with pytest.raises(ValueError, match="mutually exclusive"):
-            getattr(bridge, method)(
-                [], output, weight_dtype=torch.bfloat16, preserve_parameter_dtype=True
-            )
+        with pytest.raises(ValueError, match="weight_dtype"):
+            getattr(bridge, method)([], output, weight_dtype="invalid")
         assert not output.exists()
 
-    @pytest.mark.parametrize("preserve", [False, True])
+    @pytest.mark.parametrize("weight_dtype", ["source", "megatron"])
     @pytest.mark.parametrize("phase", ["artifacts", "postprocess"])
-    def test_export_reports_artifact_failures(self, tmp_path, monkeypatch, phase, preserve):
+    def test_export_reports_artifact_failures(self, tmp_path, monkeypatch, phase, weight_dtype):
         monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
 
         class Hooks:
@@ -214,7 +214,7 @@ class TestPreservedExportDtype:
             patch.object(AutoBridge, "save_hf_weights"),
             pytest.raises(RuntimeError, match="Artifact write failed"),
         ):
-            bridge.save_hf_pretrained([], tmp_path, preserve_parameter_dtype=preserve)
+            bridge.save_hf_pretrained([], tmp_path, weight_dtype=weight_dtype)
 
     @pytest.mark.parametrize("family", ["v4-mixed", "v3-fp8"])
     @pytest.mark.parametrize("omit_hc", [False, True], ids=["exact-values", "strict-missing"])
@@ -309,9 +309,7 @@ class TestPreservedExportDtype:
             def mapping_registry(self):
                 return MegatronMappingRegistry()
 
-            def build_conversion_tasks(
-                self, hf_pretrained, models, weight_dtype=None, *, preserve_parameter_dtype=False
-            ):
+            def build_conversion_tasks(self, hf_pretrained, models, weight_dtype=None):
                 self.hf_pretrained = hf_pretrained
                 self.hf_config = hf_pretrained.config
                 group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
@@ -332,7 +330,6 @@ class TestPreservedExportDtype:
                             megatron_module=model,
                             param_weight=tensor,
                             weight_dtype=weight_dtype,
-                            preserve_parameter_dtype=preserve_parameter_dtype,
                         )
                     )
                 return tasks
@@ -368,11 +365,11 @@ class TestPreservedExportDtype:
             if omit_hc:
                 with pytest.raises(RuntimeError, match="original checkpoint were not written"):
                     auto.save_hf_pretrained(
-                        [model], output, preserve_parameter_dtype=True, show_progress=False
+                        [model], output, weight_dtype="megatron", show_progress=False
                     )
             else:
                 auto.save_hf_pretrained(
-                    [model], output, preserve_parameter_dtype=True, show_progress=False
+                    [model], output, weight_dtype="megatron", show_progress=False
                 )
             fp8.assert_not_called()
             fp4.assert_not_called()
@@ -408,7 +405,7 @@ def test_preserved_dtype_skips_kimi_expert_requantization(monkeypatch):
     weight = torch.full((2, 32), 0.25, dtype=torch.bfloat16)
     source = {f"{name}_packed": torch.zeros((2, 16), dtype=torch.uint8)}
     task = WeightConversionTask(
-        param_name="w", global_param_name="w", mapping=None, preserve_parameter_dtype=True
+        param_name="w", global_param_name="w", mapping=None, weight_dtype="megatron"
     )
 
     def fail_requantize(*args, **kwargs):

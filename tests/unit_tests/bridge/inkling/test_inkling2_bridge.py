@@ -580,7 +580,7 @@ def test_preserved_dtype_skips_grouped_expert_requantization():
         param_name="decoder.layers.0.mlp.experts.local_experts.0.linear_fc2.weight",
         global_param_name="w",
         mapping=SimpleNamespace(ep_size=1),
-        preserve_parameter_dtype=True,
+        weight_dtype="megatron",
     )
     # Missing scale payloads would fail if the source codec were consulted.
     source = dict.fromkeys(companion_keys(name, "nvfp4"))

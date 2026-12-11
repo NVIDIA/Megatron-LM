@@ -981,8 +981,8 @@ class DeepSeekV4Bridge(MegatronModelBridge):
         has none, and export omits that bias again while it is still zero. A bias that
         training changed decides expert selection, so it is kept; its mapping sets
         ``export_if_missing_from_source``, so saving writes it to an extra shard. When
-        ``task.weight_dtype`` is set, skip requantization and return the weights unchanged —
-        the generic export path casts the dtype.
+        ``task.skip_requantize`` is true, skip the source codec; the generic export path
+        casts only explicit torch dtypes and retains native dtypes in ``"megatron"`` mode.
         """
         omitted_expert_biases = {
             key

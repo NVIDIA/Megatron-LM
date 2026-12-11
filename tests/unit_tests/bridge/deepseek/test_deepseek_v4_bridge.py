@@ -910,7 +910,7 @@ class TestDeepSeekV4MhcNormalization:
 class TestDeepSeekV4ExportWeightDtype:
     def test_preserved_dtype_skips_requantization(self, monkeypatch):
         task = model_bridge_module.WeightConversionTask(
-            param_name="w", global_param_name="w", mapping=None, preserve_parameter_dtype=True
+            param_name="w", global_param_name="w", mapping=None, weight_dtype="megatron"
         )
         weights = {
             "layers.0.ffn.experts.0.w2.weight": torch.tensor([[0.25]], dtype=torch.bfloat16),
@@ -947,23 +947,34 @@ class TestDeepSeekV4ExportWeightDtype:
 
         assert out is converted  # returned unchanged; generic path casts the dtype
 
-    def test_generic_export_cast_applies_plain_dtype(self):
+    @pytest.mark.parametrize(
+        "weight_dtype", [None, "source", "megatron", torch.bfloat16, torch.float32]
+    )
+    def test_generic_export_dtype_policy(self, weight_dtype):
         weights = {
-            "model.layers.0.mlp.weight": torch.randn(4, 4, dtype=torch.float32),
-            "model.layers.0.mlp.bias_idx": torch.ones(2, dtype=torch.int32),
+            "layers.0.ffn.experts.0.w2.weight": torch.tensor([[0.25]], dtype=torch.bfloat16),
+            "layers.0.hc_ffn_scale": torch.tensor([1.000000119], dtype=torch.float32),
+            "layers.0.ffn.gate.tid2eid": torch.tensor([17], dtype=torch.int32),
         }
-        out = MegatronModelBridge._cast_export_weight_dtype(weights, torch.bfloat16)
-        assert out["model.layers.0.mlp.weight"].dtype == torch.bfloat16
-        assert out["model.layers.0.mlp.bias_idx"].dtype == torch.int32  # int preserved
-        assert MegatronModelBridge._cast_export_weight_dtype(weights, None) is weights
+        out = MegatronModelBridge._cast_export_weight_dtype(weights, weight_dtype)
+        if isinstance(weight_dtype, torch.dtype):
+            for name, weight in weights.items():
+                expected = weight.to(weight_dtype) if weight.is_floating_point() else weight
+                assert out[name].dtype == expected.dtype
+                assert torch.equal(out[name], expected)
+        else:
+            assert out is weights
 
-    def test_no_weight_dtype_requantizes_by_default(self, monkeypatch):
+    @pytest.mark.parametrize("weight_dtype", [None, "source"])
+    def test_source_weight_dtype_requantizes_by_default(self, monkeypatch, weight_dtype):
         from unittest.mock import MagicMock
 
         from megatron.bridge.conversion.model_bridge import WeightConversionTask
 
         bridge = DeepSeekV4Bridge.__new__(DeepSeekV4Bridge)
-        task = WeightConversionTask(param_name="w", global_param_name="w", mapping=MagicMock())
+        task = WeightConversionTask(
+            param_name="w", global_param_name="w", mapping=MagicMock(), weight_dtype=weight_dtype
+        )
         called = {}
 
         def fake_requantize(converted, hf_state, *, use_mxfp4=None, fp8_block_scales=False):

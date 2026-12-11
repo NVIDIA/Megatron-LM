@@ -31,10 +31,12 @@ from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import (
+    ExportWeightDtype,
     HFSourcedWeightTuple,
     HFWeightTuple,
     MegatronModelBridge,
     WeightConversionTask,
+    validate_export_weight_dtype,
 )
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
@@ -81,22 +83,21 @@ class MuseSparkBridge(MegatronModelBridge):
         cpu: bool = True,
         show_progress: bool = True,
         conversion_tasks: list[WeightConversionTask] | None = None,
-        weight_dtype: torch.dtype | None = None,
+        weight_dtype: ExportWeightDtype = None,
         with_megatron_names: bool = False,
-        *,
-        preserve_parameter_dtype: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
         """Emit small tensors first so interleaved HF shards can release expert weights."""
-        if conversion_tasks is not None and (weight_dtype is not None or preserve_parameter_dtype):
+        validate_export_weight_dtype(weight_dtype)
+        if weight_dtype == "source":
+            weight_dtype = None
+        if conversion_tasks is not None and weight_dtype is not None:
             raise ValueError(
-                "weight_dtype or preserve_parameter_dtype cannot be combined with "
-                "caller-supplied conversion_tasks"
+                "weight_dtype cannot be combined with caller-supplied conversion_tasks"
             )
         models = megatron_model if isinstance(megatron_model, list) else [megatron_model]
         if conversion_tasks is None:
-            task_options = {"preserve_parameter_dtype": True} if preserve_parameter_dtype else {}
             conversion_tasks = self.build_conversion_tasks(
-                hf_pretrained, models, weight_dtype=weight_dtype, **task_options
+                hf_pretrained, models, weight_dtype=weight_dtype
             )
         # Source shards mix each layer's large expert tensors with small tensors
         # from many other layers. Exporting those small tensors first prevents

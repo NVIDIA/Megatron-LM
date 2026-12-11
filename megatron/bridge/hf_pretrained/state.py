@@ -638,7 +638,22 @@ class SafeTensorsStateSource(StateSource):
         ignored_source_key_suffixes: Iterable[str] | None,
         *,
         ignored_source_keys: Iterable[str] | None = None,
+        source_key_renames: Mapping[str, str] | None = None,
     ) -> Dict[str, str]:
+        key_to_filename_map = dict(key_to_filename_map or {})
+        if source_key_renames:
+            unknown = source_key_renames.keys() - key_to_filename_map.keys()
+            if unknown:
+                raise ValueError(f"Cannot rename missing source tensor keys: {sorted(unknown)}")
+            renamed = {}
+            for key, filename in key_to_filename_map.items():
+                output_key = source_key_renames.get(key, key)
+                if not isinstance(output_key, str) or not output_key:
+                    raise ValueError("Source tensor renames require nonempty output names")
+                if output_key in renamed:
+                    raise ValueError(f"Source tensor renames collide at {output_key!r}")
+                renamed[output_key] = filename
+            key_to_filename_map = renamed
         if not key_to_filename_map:
             return {}
         if (
@@ -1003,6 +1018,7 @@ class SafeTensorsStateSource(StateSource):
         export_if_missing_from_source: Callable[[str], bool] | None = None,
         *,
         ignored_source_keys: Iterable[str] | None = None,
+        source_key_renames: Mapping[str, str] | None = None,
     ) -> Set[str]:
         """
         Saves tensors from a generator to `.safetensors` files, preserving the
@@ -1034,6 +1050,9 @@ class SafeTensorsStateSource(StateSource):
             ignored_source_key_suffixes: Source tensor key suffixes to omit from the expected
                 source sharding map when saving.
             ignored_source_keys: Exact source tensor names to omit from the expected sharding map.
+            source_key_renames: Exact source-to-output tensor names. Renamed tensors remain
+                required by strict saving and keep their source shard assignment. The input
+                checkpoint's inventory is unchanged.
             export_if_missing_from_source: Returns True for a tensor name the generator may
                 yield although the source checkpoint has no such key, such as a buffer that
                 import synthesizes and training updates (see
@@ -1060,6 +1079,7 @@ class SafeTensorsStateSource(StateSource):
                 ignored_source_key_suffixes=ignored_source_key_suffixes,
                 export_if_missing_from_source=export_if_missing_from_source,
                 ignored_source_keys=ignored_source_keys,
+                source_key_renames=source_key_renames,
             )
 
         # In a distributed environment, only rank 0 should write to disk.
@@ -1088,6 +1108,7 @@ class SafeTensorsStateSource(StateSource):
             ignored_source_key_prefixes,
             ignored_source_key_suffixes,
             ignored_source_keys=ignored_source_keys,
+            source_key_renames=source_key_renames,
         )
         all_expected_keys = set(key_to_filename_map.keys())
 
@@ -1335,6 +1356,7 @@ class SafeTensorsStateSource(StateSource):
         export_if_missing_from_source: Callable[[str], bool] | None = None,
         *,
         ignored_source_keys: Iterable[str] | None = None,
+        source_key_renames: Mapping[str, str] | None = None,
     ) -> Set[str]:
         is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
         if is_distributed:
@@ -1368,6 +1390,7 @@ class SafeTensorsStateSource(StateSource):
             ignored_source_key_prefixes,
             ignored_source_key_suffixes,
             ignored_source_keys=ignored_source_keys,
+            source_key_renames=source_key_renames,
         )
 
         # Fallback: no sharding map, single-file save

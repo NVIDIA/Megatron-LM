@@ -288,3 +288,20 @@ def test_encoded_scale_inspection_refuses_invalid_pairs(tmp_path, layout):
     save_file(tensors, tmp_path / "model.safetensors")
     with pytest.raises(ValueError):
         SafeTensorsStateSource(tmp_path).encoded_scale_keys()
+
+
+@pytest.mark.usefixtures("single_process")
+@pytest.mark.parametrize("distributed_save", [False, True])
+@pytest.mark.parametrize(
+    "renames", [{"missing": "plain"}, {"a.weight": "b.weight"}, {"a.weight": ""}]
+)
+def test_save_rejects_invalid_source_key_renames(tmp_path, distributed_save, renames):
+    weights = _write_source(tmp_path / "source", sharded=True)
+    source = SafeTensorsStateSource(tmp_path / "source")
+    with pytest.raises(ValueError, match="rename"):
+        source.save_generator(
+            iter(weights.items()),
+            tmp_path / "output",
+            distributed_save=distributed_save,
+            source_key_renames=renames,
+        )

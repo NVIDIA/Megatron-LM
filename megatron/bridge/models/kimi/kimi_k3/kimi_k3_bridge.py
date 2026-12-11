@@ -32,10 +32,12 @@ from transformers import PretrainedConfig
 from megatron.bridge.conversion import quantization_utils
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import (
+    ExportWeightDtype,
     HFSourcedWeightTuple,
     HFWeightTuple,
     MegatronModelBridge,
     WeightConversionTask,
+    validate_export_weight_dtype,
 )
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
@@ -45,6 +47,7 @@ from megatron.bridge.conversion.param_mapping import (
     RowParallelMapping,
 )
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.kimi.kimi_k3.kimi_k3_config import (
     KimiK3ModelConfig,
     kimi_k3_layer_pattern,
@@ -453,23 +456,58 @@ class KimiK3Bridge(MegatronModelBridge):
                 result[name] = weight
         return result
 
+    def hf_source_encoding_key_renames(self, hf_pretrained) -> dict[str, str]:
+        """Keep each packed routed expert required under its plain weight name."""
+        from safetensors import safe_open
+
+        source = getattr(getattr(hf_pretrained, "state", None), "source", None)
+        if not isinstance(source, SafeTensorsStateSource):
+            return {}
+        key_map = source.key_to_filename_map
+        by_file: dict[str, list[str]] = {}
+        for key, filename in key_map.items():
+            if ".block_sparse_moe.experts." in key and key.endswith(
+                (".w1.weight_packed", ".w2.weight_packed", ".w3.weight_packed")
+            ):
+                if key.removesuffix("_packed") + "_scale" not in key_map:
+                    raise ValueError(f"Missing MXFP4 scale for {key}")
+                by_file.setdefault(filename, []).append(key)
+        renames = {}
+        for filename, keys in by_file.items():
+            with safe_open(source.path / filename, framework="pt", device="cpu") as handle:
+                for key in keys:
+                    packed = handle.get_slice((source.key_prefix or "") + key)
+                    if packed.get_dtype() not in ("I8", "U8"):
+                        raise ValueError(f"Kimi K3 MXFP4 payload {key!r} must use byte storage")
+                    renames[key] = key.removesuffix("_packed")
+        return renames
+
+    def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str] | None:
+        """Omit only the scales paired with confirmed packed expert payloads."""
+        ignored = super().hf_source_encoding_scale_keys(hf_pretrained)
+        return (ignored or set()) | {
+            name + "_scale" for name in self.hf_source_encoding_key_renames(hf_pretrained).values()
+        }
+
     def build_conversion_tasks(
         self,
         hf_pretrained,
         megatron_model,
-        weight_dtype=None,
+        weight_dtype: ExportWeightDtype = None,
         *,
-        preserve_parameter_dtype: bool = False,
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
     ) -> list[WeightConversionTask]:
         """Expose virtual BF16 expert weights for MXFP4 packed/scale pairs.
 
         Raises:
-            ValueError: If ``weight_dtype`` is set and the source stores routed experts as
+            ValueError: If ``weight_dtype`` is a torch dtype and the source stores experts as
                 MXFP4. Their source tensors are the packed codes and scales, so a plain
                 expert weight has no source tensor to be saved under.
         """
+        validate_export_weight_dtype(weight_dtype)
+        if weight_dtype == "source":
+            weight_dtype = None
         original_get_all_keys = hf_pretrained.state.source.get_all_keys
 
         def _virtual_expert_keys(keys: list[str]) -> list[str]:
@@ -482,7 +520,7 @@ class KimiK3Bridge(MegatronModelBridge):
                         virtual_keys.append(virtual_key)
             return virtual_keys
 
-        if weight_dtype is not None:
+        if isinstance(weight_dtype, torch.dtype):
             mxfp4_experts = _virtual_expert_keys(original_get_all_keys())
             if mxfp4_experts:
                 raise ValueError(
@@ -502,7 +540,6 @@ class KimiK3Bridge(MegatronModelBridge):
                 hf_pretrained,
                 megatron_model,
                 weight_dtype=weight_dtype,
-                preserve_parameter_dtype=preserve_parameter_dtype,
                 **({"exclude_module_types": exclude_module_types} if exclude_module_types else {}),
                 **(
                     {"exclude_param_patterns": exclude_param_patterns}
@@ -521,11 +558,9 @@ class KimiK3Bridge(MegatronModelBridge):
         cpu: bool = True,
         show_progress: bool = True,
         conversion_tasks: list[WeightConversionTask] | None = None,
-        weight_dtype: torch.dtype | None = None,
+        weight_dtype: ExportWeightDtype = None,
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
-        *,
-        preserve_parameter_dtype: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
         """Export the language model and preserve unchanged multimodal weights."""
         yield from super().stream_weights_megatron_to_hf(
@@ -537,7 +572,6 @@ class KimiK3Bridge(MegatronModelBridge):
             weight_dtype=weight_dtype,
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
-            preserve_parameter_dtype=preserve_parameter_dtype,
         )
         if not self._should_emit_hf_passthrough(
             megatron_model, current_pp_stage_only=current_pp_stage_only
