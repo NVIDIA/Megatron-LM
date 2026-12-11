@@ -88,6 +88,23 @@ pip install -e /workspace/Model-Optimizer
 
 ### Megatron-Core Checkpoint Prerequisite
 
+ModelOpt's local modules use canonical Transformer Engine keys when saving distributed
+checkpoints. Older ModelOpt checkpoints with separate layernorm names are accepted during
+loading: canonical keys are preferred, with legacy names used only when the requested key
+is absent. This applies to model weights and model-keyed optimizer tensors and does not
+change the model's subsequent save behavior. `--export-te-mcore-model` is deprecated and
+ignored; `--export-default-te-spec` selects full Transformer Engine modules instead of
+ModelOpt's local modules.
+
+Checkpoint settings come from the run container's `checkpoint` section. Distillation loads the
+teacher weights from `distillation.teacher_load`, using `teacher_ckpt_format` when provided
+(otherwise the student's format). The teacher load ignores the student's `ckpt_step`,
+`pretrained_checkpoint`, and `non_persistent_ckpt_type`, and does not change the student's
+checkpoint settings or restore the teacher's optimizer, RNG, or training progress.
+ModelOpt detection and state restoration share the weight loader's persistent checkpoint selection:
+the pretrained fallback when needed, `latest_train_state.pt` before the legacy text tracker,
+and the explicit `ckpt_step` override.
+
 All examples require a Megatron-Core distributed checkpoint. To import a
 Hugging Face model, run the [Megatron-Bridge stable checkpoint conversion
 CLI](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/main/examples/conversion#2-stable-checkpoint-conversion-cli)
@@ -127,7 +144,7 @@ the resumable Megatron-LM distributed checkpoint to create.
 
 For KV cache quantization, add a flag like `MLM_EXTRA_ARGS="--export-kv-cache-quant fp8"` while specifying your desired KV cache precision (see `KV_QUANT_CFG_CHOICES` in `quantize.py`).
 
-For QAT exports, set `MLM_EXTRA_ARGS=--no-clamp-kv-scales` to disable KV-cache scale clamping and preserve the learned scales.
+For QAT exports, set `MLM_EXTRA_ARGS=--no-clamp-kv-scales` to disable KV-cache scale clamping and preserve the learned scales. Megatron-Bridge always clamps them, so these exports use ModelOpt's exporter at `TP=1` (see [Megatron Checkpoint Export](#-megatron-checkpoint-export)).
 
 ### ⭐ Auto Quantize (Mixed-Precision Search)
 
@@ -209,23 +226,47 @@ before running inference with it.
 Export converts a Megatron-LM distributed checkpoint to the unified Hugging
 Face format used for inference with vLLM, TensorRT-LLM, and SGLang. Provide the
 checkpoint through `${MLM_MODEL_CKPT}` and set `${EXPORT_DIR}` to the export
-destination.
+destination. `${HF_MODEL_CKPT}` provides the Hugging Face config and tokenizer;
+its weights aren't needed. The layer count, hidden size, attention heads and FFN
+size come from the Megatron-Core checkpoint, e.g. after pruning.
+Megatron-Bridge (`megatron/bridge`) writes the export at any `TP`, `EP` and
+`PP`, with the quantization config (including the KV-cache scheme and scales)
+in `config.json`, or with BF16 weights for an unquantized checkpoint. It exports
+from GPU, so raise `TP` (or `PP`) for models that don't fit; the old exporter
+ran on CPU.
 
 ```sh
 \
-    PP=1 \
+    TP=2 \
     MLM_MODEL_CKPT=/tmp/Llama-3.2-1B-Instruct_quant \
     EXPORT_DIR=/tmp/Llama-3.2-1B-Instruct_export \
     ./export.sh meta-llama/Llama-3.2-1B-Instruct
 ```
 
+Until Megatron-Bridge supports them, these checkpoints are exported with ModelOpt's
+deprecated `export_mcore_gpt_to_hf` instead, which needs `TP=1`:
+
+- EAGLE / Medusa checkpoints (the draft module is exported).
+- GGML / IQ formats, which also need `PP=1`.
+- Quantizers or weight formats Megatron-Bridge can't pack.
+- KV-cache quantization exported with `--no-clamp-kv-scales`, since Megatron-Bridge
+  clamps FP8 KV-cache scales to 1.0.
+- Architectures `megatron/bridge` has no bridge for, e.g. Qwen3 and Llama 4.
+- ModelOpt older than 0.49, e.g. the one in `nvcr.io/nvidia/nemo:26.10`.
+- `MLM_EXTRA_ARGS=--modelopt-megatron-exporter`, which selects it explicitly.
+
 To export for the vLLM fake-quant example in
 `modelopt/examples/vllm_serve/vllm_serve_fakequant.py`, add
-`--export-vllm-fq`:
+`--export-vllm-fq`. Megatron-Bridge folds the weight quantizers into BF16
+weights and writes the enabled activation and KV-cache quantizers to
+`quantizer_state.pth` and `quant_recipe.yaml`. ModelOpt's
+`export_mcore_gpt_to_hf_vllm_fq` writes it instead, at `TP=1`, for EAGLE /
+Medusa checkpoints, architectures `megatron/bridge` has no bridge for, and
+`--modelopt-megatron-exporter`:
 
 ```sh
 \
-    PP=1 \
+    TP=2 \
     MLM_EXTRA_ARGS=--export-vllm-fq \
     MLM_MODEL_CKPT=/tmp/Llama-3.2-1B-Instruct_quant \
     EXPORT_DIR=/tmp/Llama-3.2-1B-Instruct_export \
@@ -246,7 +287,7 @@ deployment.
 ```sh
 \
     TP=1 \
-    HF_MODEL_CKPT=<pretrained_model_name_or_path> \
+    MLM_MODEL_CKPT=<megatron_core_checkpoint> \
     MLM_MODEL_SAVE=/tmp/Llama-3.2-1B-Eagle3 \
     ./eagle3.sh meta-llama/Llama-3.2-1B-Instruct
 
@@ -268,10 +309,9 @@ Then only the draft model is called during training. AL is no longer reported du
 ```sh
 \
     # Convert to online eagle3 model for base model feature extraction
-    HF_MODEL_CKPT=<pretrained_model_name_or_path> \
+    MLM_MODEL_CKPT=<megatron_core_checkpoint> \
     MLM_MODEL_SAVE=/tmp/Llama-3.2-1B-Eagle3 \
-    MLM_EXTRA_ARGS="--algorithm eagle3" \
-    ./convert.sh meta-llama/Llama-3.2-1B-Instruct
+    ./convert_speculative.sh meta-llama/Llama-3.2-1B-Instruct
 
 \
     # Dump base model feature to disk
@@ -281,10 +321,10 @@ Then only the draft model is called during training. AL is no longer reported du
 
 \
     # Convert to offline eagle3 model
-    HF_MODEL_CKPT=<pretrained_model_name_or_path> \
+    MLM_MODEL_CKPT=<megatron_core_checkpoint> \
     MLM_MODEL_SAVE=/tmp/Llama-3.2-1B-Eagle3-offline \
-    MLM_EXTRA_ARGS="--algorithm eagle3 --export-offline-model" \
-    ./convert.sh meta-llama/Llama-3.2-1B-Instruct
+    MLM_EXTRA_ARGS="--export-offline-model" \
+    ./convert_speculative.sh meta-llama/Llama-3.2-1B-Instruct
 
 \
     # Train the offline eagle3 model using extracted features
@@ -320,7 +360,7 @@ Example for depth pruning Qwen3-8B from 36 to 24 layers:
 ```sh
 PP=1 \
 MLM_EXTRA_ARGS='--prune-export-config {"num_layers":24}' \
-HF_MODEL_CKPT=<pretrained_model_name_or_path> \
+MLM_MODEL_CKPT=<megatron_core_checkpoint> \
 MLM_MODEL_SAVE=Qwen3-8B-Pruned \
 ./prune.sh Qwen/Qwen3-8B
 ```

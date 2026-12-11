@@ -679,7 +679,6 @@ def get_mimo_model(
             ),
             ddp_config,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-            use_layer_wise_param_layout=True,
         )
     else:
         if mimo_model.language_model is not None:
@@ -1087,6 +1086,10 @@ def run_mimo_1f1b_test(
 )
 class TestMimo1F1BSchedule:
     """Test MIMO model with 1F1B pipeline schedule."""
+
+    @pytest.fixture(autouse=True)
+    def configure_wrapper(self, run_config):
+        run_config.ddp.overlap_grad_reduce = True
 
     @classmethod
     def setup_class(cls):
