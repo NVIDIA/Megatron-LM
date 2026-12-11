@@ -12,13 +12,14 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import Partial, Replicate, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+    FsdpContext,
+    GradientFinalizationMode,
     Placements,
     RuntimePolicy,
     SchedulePolicy,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
-    microbatch,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
 from tests.unit_tests.distributed.mfsdp_v2.profiler_utils import (
@@ -89,10 +90,10 @@ _GEMM_OP_NAME_SUBSTRING = "aten::mm"
     ids=["default", "symmetric_memory"],
 )
 @pytest.mark.parametrize(
-    "unify_communication_stream", [False, True], ids=["separate_streams", "unified_stream"]
+    "overlap_allgather_reduction", [True, False], ids=["separate_streams", "unified_stream"]
 )
 def test_overlaps_communication_and_compute(
-    distributed_setup, placements_factory, use_symmetric_memory, unify_communication_stream
+    distributed_setup, placements_factory, use_symmetric_memory, overlap_allgather_reduction
 ):
     """ZeRO-1/2/3 communication should overlap GEMM compute."""
     world_size = distributed_setup.world_size
@@ -105,8 +106,8 @@ def test_overlaps_communication_and_compute(
     # launch-bound: the host issues kernels with gaps (amplified by CI's
     # `coverage run` wrapper), so with short GEMMs a collective can land in a
     # gap between GEMMs instead of running alongside one, making the count jitter
-    # run to run. At dim=16384 the GEMMs dominate that launch jitter and the
-    # overlap becomes deterministic. (dim=8192 was flaky under coverage.)
+    # run to run. Use dim=16384 to reduce that launch jitter; dim=8192 was
+    # flaky under coverage. Rank startup skew is handled separately below.
     dim = 16384
     num_children = 4
     dtype = torch.bfloat16
@@ -141,11 +142,13 @@ def test_overlaps_communication_and_compute(
     model = MultiChildModel(dim=dim, num_children=num_children).to(device=device, dtype=dtype)
     policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
     with fully_shard_context(
-        device=device,
-        runtime_policy=RuntimePolicy(
-            use_symmetric_memory=use_symmetric_memory,
-            unify_communication_stream=unify_communication_stream,
-        ),
+        FsdpContext(
+            device=device,
+            runtime_policy=RuntimePolicy(
+                use_symmetric_memory=use_symmetric_memory,
+                overlap_allgather_reduction=overlap_allgather_reduction,
+            ),
+        )
     ) as context:
         for layer in model.layers:
             fully_shard(layer, mesh=mesh, placements=placements, mixed_precision_policy=policy)
@@ -158,7 +161,13 @@ def test_overlaps_communication_and_compute(
         """Run one optimizer step consuming two microbatches."""
         optimizer.zero_grad(set_to_none=True)
         for microbatch_index in range(2):
-            with microbatch(context, is_last=microbatch_index == 1):
+            with context.finalize_gradients(
+                mode=(
+                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                    if microbatch_index == 1
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
+                )
+            ):
                 model(x).sum().backward()
         optimizer.step()
 
@@ -166,6 +175,11 @@ def test_overlaps_communication_and_compute(
     torch.cuda.synchronize(device)
 
     with torch.profiler.profile() as prof:
+        # Profiler startup can take different amounts of time on each rank.
+        # Align after startup so a late rank cannot delay collectives until
+        # the other ranks have already finished their independent GEMMs.
+        dist.barrier(group=dp_group, device_ids=[device.index])
+        torch.cuda.synchronize(device)
         train_one_step()
         # Synchronize inside the profiler context so in-flight device kernels
         # complete and get recorded before the profiler stops on __exit__.
@@ -226,7 +240,7 @@ def test_overlaps_communication_and_compute(
     gemm_streams = {event.device_resource_id for event in gemm_events}
     if allgather_events:
         assert len(allgather_streams) == 1
-        if unify_communication_stream:
+        if not overlap_allgather_reduction:
             assert allgather_streams == reduce_scatter_streams
         else:
             assert allgather_streams.isdisjoint(reduce_scatter_streams)
@@ -271,7 +285,7 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
     model = MultiChildModel(dim=dim, num_children=num_children).to(device=device, dtype=dtype)
     policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
     placements = _default_placements()
-    with fully_shard_context(device=device) as context:
+    with fully_shard_context(FsdpContext(device=device)) as context:
         for layer in model.layers:
             fully_shard(
                 layer,
@@ -288,7 +302,13 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
     def train_one_step() -> None:
         optimizer.zero_grad(set_to_none=True)
         for microbatch_index in range(2):
-            with microbatch(context, is_last=microbatch_index == 1):
+            with context.finalize_gradients(
+                mode=(
+                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                    if microbatch_index == 1
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
+                )
+            ):
                 model(x).sum().backward()
         optimizer.step()
 

@@ -2,12 +2,9 @@
 
 import argparse
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
-
-if TYPE_CHECKING:
-    from megatron.core.distributed import DistributedDataParallelConfig
 
 SubmissionGranularity = Literal["R", "G", "B"]
 ConsumptionGranularity = Literal["G", "B"]
@@ -23,8 +20,15 @@ class RLConfig:
     """Use the RL training step."""
 
     rl_rollout_only: bool = False
-    """Iterate the RL loop collecting rollouts without optimizer updates.
-    The optimizer stays resident unless --no-load-optim is also set, which skips optimizer build."""
+    """Iterate the RL loop collecting rollouts without optimizer updates. The optimizer and the
+    trainer's log-prob passes stay unless rl_skip_optimizer or rl_skip_trainer_logprobs is set."""
+
+    rl_skip_optimizer: bool = False
+    """Do not build the optimizer or wrap the model in DDP. Requires rl_rollout_only."""
+
+    rl_skip_trainer_logprobs: bool = False
+    """Do not run the trainer's old-policy and reference log-prob passes over each collected
+    batch, and keep no reference copy of the weights. Requires rl_rollout_only."""
 
     rl_prompts_per_eval: int = 32
     """Number of prompts to evaluate for each RL task. This evaluation can be very expensive when
@@ -265,28 +269,6 @@ class RLConfig:
             and not self.rl_training_cuda_graphs
         )
 
-    def validate_ddp_config(self, ddp_config: "DistributedDataParallelConfig") -> None:
-        """Check the requested and RL-required layouts without changing either config."""
-        if (
-            ddp_config.grad_buffer_offload or self.requires_grad_buffer_offload
-        ) and ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
-            raise ValueError(
-                "Gradient-buffer offload is incompatible with "
-                "--reuse-grad-buf-for-mxfp8-param-ag: "
-                "parameters share the gradient-buffer storage that offload releases."
-            )
-
-    def finalize_ddp_config(self, ddp_config: "DistributedDataParallelConfig") -> None:
-        """Apply the RL layout during container finalization, before DDP allocates buffers.
-
-        Unlike validation, this updates the run's owned config so checkpoint metadata
-        and model construction see the same effective layout. Do not change the RL
-        offload policy after model setup; the buffer layout is fixed at construction.
-        """
-        self.validate_ddp_config(ddp_config)
-        if self.requires_grad_buffer_offload:
-            ddp_config.grad_buffer_offload = True
-
     def uses_separate_inference_model(
         self, *, context_parallel_size: int, inference_shards: str | None
     ) -> bool:
@@ -305,6 +287,7 @@ class RLConfig:
         self,
         *,
         cuda_graph_impl: str | None,
+        recompute_granularity: str | None,
         micro_batch_size: int | None,
         global_batch_size: int | None,
         train_iters: int | None,
@@ -322,6 +305,20 @@ class RLConfig:
         # Training CGs only make sense if we build any CGs.
         if cuda_graph_impl == "none" and self.rl_training_cuda_graphs:
             raise ValueError("--rl-training-cuda-graphs is set but no CUDA graphs are being built.")
+
+        # A full activation recomputation recomputes whole layers, and a recomputed module may
+        # not cover a captured graph. RL admits it beside per-layer graphs only because it
+        # switches them off around the trainer's passes.
+        if (
+            self.rl_training_cuda_graphs
+            and recompute_granularity == "full"
+            and cuda_graph_impl in ("local", "transformer_engine")
+        ):
+            raise ValueError(
+                "--rl-training-cuda-graphs keeps the per-layer CUDA graphs on in the trainer's "
+                "passes, and --recompute-granularity full recomputes whole layers around them. "
+                "Drop --rl-training-cuda-graphs, or use --recompute-granularity selective."
+            )
 
         if self.rl_use_sequence_packing and micro_batch_size != 1:
             raise ValueError(
@@ -365,11 +362,28 @@ class RLConfig:
                 "--skip-train only evaluates: drop --train-iters/--train-samples; "
                 "--rl-rollout-only collects rollouts without updates."
             )
-        if self.rl_offload_optimizer_during_inference and (
-            skip_train or (self.rl_rollout_only and not load_optim)
-        ):
+        # Only a loop without updates can do without the optimizer or the trainer's log-probs.
+        if self.rl_skip_optimizer and not self.rl_rollout_only:
             raise ValueError(
-                "--skip-train and --rl-rollout-only --no-load-optim build no optimizer; "
+                "--rl-skip-optimizer requires --rl-rollout-only: a run that takes optimizer "
+                "updates needs the optimizer."
+            )
+        if self.rl_skip_trainer_logprobs and not self.rl_rollout_only:
+            raise ValueError(
+                "--rl-skip-trainer-logprobs requires --rl-rollout-only: a GRPO update needs the "
+                "trainer's old-policy and reference log-probs."
+            )
+        if self.rl_rollout_only and not (load_optim or self.rl_skip_optimizer):
+            # This spelling used to leave the optimizer out; building one instead would change a
+            # launch's meaning silently.
+            raise ValueError(
+                "--rl-rollout-only --no-load-optim: add --rl-skip-optimizer to build no optimizer; "
+                "to keep one, drop --no-load-optim (--finetune starts it without the checkpoint's "
+                "state). --moe-use-upcycling enables --no-load-optim."
+            )
+        if self.rl_offload_optimizer_during_inference and (skip_train or self.rl_skip_optimizer):
+            raise ValueError(
+                "--skip-train and --rl-skip-optimizer build no optimizer; "
                 "--rl-offload-optimizer-during-inference has nothing to offload."
             )
 

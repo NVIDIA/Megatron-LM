@@ -28,6 +28,8 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel, _hybrid_logging_pg_kwargs
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
 from megatron.core.tensor_observation import capture_tensor_observations
@@ -41,6 +43,7 @@ from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config 
 )
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
 from megatron.core.transformer.module import Float16Module
+from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import divide, is_fa_min_version, is_torch_min_version
 from tests.unit_tests.test_utilities import Utils
 
@@ -257,6 +260,8 @@ def test_hybrid_model_with_custom_process_groups(tmp_path, tp_size, cp_size, pp_
         embd_group, _ = torch.distributed.new_subgroups_by_enumeration(
             embd_rank_groups, timeout=timedelta(minutes=30)
         )
+        if embd_group == torch.distributed.GroupMember.NON_GROUP_MEMBER:
+            embd_group = None
 
         # Create model with custom process groups
         from megatron.core.process_groups_config import ProcessGroupCollection
@@ -330,6 +335,7 @@ class TestHybridModel:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="M*-",  # 1 Mamba, 1 attention, 1 MLP
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method):
@@ -402,6 +408,7 @@ class TestHybridModel:
                 vocab_size=100,
                 max_sequence_length=4,
                 hybrid_layer_pattern="-/M",
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
         assert model_config.tp_comm_overlap is True
@@ -423,6 +430,7 @@ class TestHybridModel:
                 vocab_size=100,
                 max_sequence_length=4,
                 hybrid_layer_pattern="-",
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
     @pytest.mark.parametrize("mtp_num_layers", [0, 1, 3])
@@ -449,6 +457,7 @@ class TestHybridModel:
                 vocab_size=100,
                 max_sequence_length=4,
                 hybrid_layer_pattern="-/-/-",
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
         assert config.mtp_num_layers == mtp_num_layers
@@ -473,6 +482,7 @@ class TestHybridModel:
                 vocab_size=100,
                 max_sequence_length=4,
                 hybrid_layer_pattern=pattern,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
         assert config.mtp_hsm is True
@@ -493,6 +503,7 @@ class TestHybridModel:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="-/-/-",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         assert config.mtp_num_layers == 2
@@ -519,6 +530,7 @@ class TestHybridModel:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="M*-/*",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         placement.assert_called_once()
@@ -619,10 +631,23 @@ class TestHybridModel:
                 SimpleNamespace(build_forward_state=lambda *args, **kwargs: layout_state),
             )
 
+        backward_layers = []
+
+        def check_activation_gradient(layer, grad_input, _grad_output):
+            assert grad_input and grad_input[0] is not None
+            backward_layers.append(layer)
+
+        boundary_layers = [
+            layer for layer in decoder.layers if isinstance(layer, (TransformerLayer, MambaLayer))
+        ]
+        backward_hooks = [
+            layer.register_full_backward_hook(check_activation_gradient)
+            for layer in boundary_layers
+        ]
         expected_residuals = {}
 
         def record_layer_residuals(layer, args, kwargs, output):
-            accumulator = kwargs["hidden_states"].detach().clone()
+            accumulator = args[0].detach().clone()
             output = output[0] if isinstance(output, tuple) else output
             # Keep the original forward values; backward recomputation must not be observed.
             expected_residuals.setdefault((layer, "residual_accumulator"), accumulator)
@@ -652,8 +677,9 @@ class TestHybridModel:
             )
             logits.sum().backward()
 
-        for hook in hooks:
+        for hook in hooks + backward_hooks:
             hook.remove()
+        assert set(backward_layers) == set(boundary_layers)
 
         assert logits.shape[0] == micro_batch_size
         assert logits.shape[1] == sequence_length
@@ -688,6 +714,7 @@ class TestHybridModel:
             vocab_size=vocab_size,
             max_sequence_length=12,
             hybrid_layer_pattern="M*-",  # 1 Mamba, 1 attention, 1 MLP
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         sequence_length = model.max_sequence_length
@@ -820,6 +847,7 @@ class TestHybridQKLayernorm:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="M*-",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def _get_attention_layer(self, model):
@@ -855,7 +883,7 @@ class TestHybridQKLayernorm:
 
     def test_qk_l2_norm_from_config(self):
         """config.qk_l2_norm=True creates L2Norm q/k layernorm."""
-        from megatron.core.transformer.torch_norm import L2Norm
+        from megatron.core.ops.norm.torch_norm import L2Norm
 
         model = self._build_model(qk_l2_norm=True)
         attn = self._get_attention_layer(model)
@@ -929,6 +957,7 @@ class TestHybridMLAQKLayernorm(TestHybridQKLayernorm):
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="M+-",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def test_qk_l2_norm_from_config(self):
@@ -990,6 +1019,7 @@ class TestHybridDSAQKLayernorm(TestHybridQKLayernorm):
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="MD-",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def test_qk_l2_norm_from_config(self):
@@ -1051,6 +1081,7 @@ class _MLAQKNormTestBase:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern=self.hybrid_layer_pattern,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def _get_mla_attention(self, model):
@@ -1326,6 +1357,7 @@ class TestMLADownProjFusion:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern=pattern,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def _get_layer_with_mla(self, model):
@@ -1471,6 +1503,7 @@ class TestHybridWithDynamicInference:
             vocab_size=128,
             max_sequence_length=DynamicInferenceContext.TOKEN_ROUNDER,
             hybrid_layer_pattern="M*",  # 1 Mamba, 1 attention
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         self.model = Float16Module(self.model.config, self.model)
 
@@ -1582,6 +1615,7 @@ class TestHybridModelWithYarn:
             hybrid_layer_pattern="M*-",  # 1 Mamba, 1 attention, 1 MLP
             position_embedding_type='yarn',
             rotary_base=10000,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method):

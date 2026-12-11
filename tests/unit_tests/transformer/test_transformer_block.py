@@ -113,6 +113,7 @@ class TestParallelTransformerBlock:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
+    @pytest.mark.single_rank
     def test_constructor(self):
         parallel_transformer_block = self.parallel_transformer_block
         assert isinstance(parallel_transformer_block, TransformerBlock)
@@ -125,6 +126,28 @@ class TestParallelTransformerBlock:
         layer_1: TransformerLayer = parallel_transformer_block._get_layer(1)
         assert layer_1.layer_number == 2
 
+    @pytest.mark.single_rank
+    @pytest.mark.parametrize("recompute_method", [None, "uniform", "block"])
+    def test_layer_backward_hooks_receive_activation_gradients(self, recompute_method):
+        """Both eager and recomputed layer calls expose input-gradient completion."""
+        block = self.parallel_transformer_block.cuda()
+        if recompute_method is not None:
+            block.config.recompute_granularity = "full"
+            block.config.recompute_method = recompute_method
+            block.config.recompute_num_layers = 1
+        seen = []
+
+        def check_input_gradient(_module, grad_input, _grad_output):
+            assert grad_input and grad_input[0] is not None
+            seen.append(True)
+
+        for layer in block.layers:
+            layer.register_full_backward_hook(check_input_gradient)
+        x = torch.randn(8, 2, block.config.hidden_size, device="cuda", requires_grad=True)
+        block(x, attention_mask=None).float().square().mean().backward()
+        assert seen == [True] * block.config.num_layers
+
+    @pytest.mark.single_rank
     def test_gpu_forward(self):
         parallel_transformer_block = self.parallel_transformer_block
         config: TransformerConfig = parallel_transformer_block.config
@@ -146,12 +169,15 @@ class TestParallelTransformerBlock:
         assert hidden_states.shape[1] == micro_batch_size
         assert hidden_states.shape[2] == config.hidden_size
 
+    @pytest.mark.single_rank
     def test_gpu_forward_full_checkpoint(self):
         self._run_full_checkpoint_test(fp8=None)
 
+    @pytest.mark.single_rank
     def test_gpu_forward_full_checkpoint_fp8(self):
         self._run_full_checkpoint_test(fp8="e4m3")
 
+    @pytest.mark.single_rank
     def test_gpu_forward_full_checkpoint_dual_rope(self):
         kv_channels = self.transformer_config.kv_channels
         sequence_length = 32
@@ -238,9 +264,11 @@ class TestParallelTransformerBlock:
             dual_rope_kind="global_only",
         )
 
+    @pytest.mark.single_rank
     def test_gpu_forward_selective_checkpoint(self):
         self._run_selective_checkpoint_test(fp8=None)
 
+    @pytest.mark.single_rank
     def test_gpu_forward_selective_checkpoint_fp8(self):
         self._run_selective_checkpoint_test(fp8="e4m3")
 
@@ -315,6 +343,7 @@ class TestParallelTransformerBlock:
         assert hidden_states.shape[1] == micro_batch_size
         assert hidden_states.shape[2] == config.hidden_size
 
+    @pytest.mark.single_rank
     def test_feature_extraction_without_checkpoint(self):
         """Test feature extraction in normal forward mode (no checkpointing)."""
         parallel_transformer_block = self.parallel_transformer_block
@@ -370,6 +399,7 @@ class TestParallelTransformerBlock:
         for intermediate in intermediate_hidden_states:
             assert intermediate.shape == (sequence_length, micro_batch_size, config.hidden_size)
 
+    @pytest.mark.single_rank
     def test_feature_extraction_full_checkpoint_block(self):
         """Test feature extraction with full checkpoint using block method."""
         transformer_config = self.transformer_config
@@ -433,6 +463,7 @@ class TestParallelTransformerBlock:
         for intermediate in intermediate_hidden_states:
             assert intermediate.shape == (sequence_length, micro_batch_size, config.hidden_size)
 
+    @pytest.mark.single_rank
     def test_feature_extraction_full_checkpoint_uniform(self):
         """Test feature extraction with full checkpoint using uniform method.
 
@@ -489,6 +520,7 @@ class TestParallelTransformerBlock:
             config.hidden_size,
         )
 
+    @pytest.mark.single_rank
     def test_gpu_forward_uniform_checkpoint_non_divisible_layers(self):
         """Test that uniform recompute works when num_layers is not evenly
         divisible by recompute_num_layers.
@@ -530,6 +562,7 @@ class TestParallelTransformerBlock:
         assert output.shape == (sequence_length, micro_batch_size, transformer_config.hidden_size)
 
 
+@pytest.mark.single_rank
 class TestPipelineParallelTransformerBlock:
     @pytest.mark.parametrize(
         "num_layers, pipeline_model_parallel_size, virtual_pipeline_model_parallel_size, "
@@ -839,6 +872,7 @@ class TestMixedProcessGroups:
 
 
 class TestPipelineParallelLayoutTransformerBlock:
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "num_layers, pp_size, vpp_size, pipeline_model_parallel_layout, should_assert_error",
         [
@@ -981,6 +1015,7 @@ class TestPipelineParallelLayoutTransformerBlock:
                 pre_process=pre_process,
                 post_process=post_process,
                 vp_stage=i,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
             this_model.model_type = ModelType.encoder_or_decoder
             gpt_model.append(this_model)
@@ -998,6 +1033,7 @@ class TestPipelineParallelLayoutTransformerBlock:
             ), f"{pp_rank=}, {vpp_rank=}, {layer_numbers=}, {golden_answer_curr_stage=}"
         Utils.destroy_model_parallel()
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "pp_size, input_layout_str, input_layout_list",
         [
@@ -1045,6 +1081,7 @@ class TestPipelineParallelLayoutTransformerBlock:
             == parsed_layout_baseline.virtual_pipeline_model_parallel_size
         )
 
+    @pytest.mark.single_rank
     @pytest.mark.parametrize(
         "pp_size, input_layout",
         [
