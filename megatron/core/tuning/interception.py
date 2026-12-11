@@ -19,7 +19,7 @@ from functools import wraps
 from weakref import WeakKeyDictionary, WeakSet
 
 from megatron.core._rank_utils import log_single_rank, safe_get_rank
-from megatron.core.tuning import selection
+from megatron.core.tuning import cutile, selection
 from megatron.core.tuning import table as table_mod
 from megatron.core.tuning.policy import AutotunePolicy, coerce_policy
 
@@ -72,8 +72,13 @@ def _scope(autotuner, policy: AutotunePolicy):
         module = selection.kernel_module(autotuner)
         name = selection.kernel_name(autotuner)
         qualified = f"{module}.{name}"
-        in_scope = policy.covers(module)
-        scope = (module, name, qualified, in_scope, qualified in policy.config_invariant)
+        scope = (
+            module,
+            name,
+            qualified,
+            policy.covers(module),
+            qualified in policy.config_invariant,
+        )
         _scopes[autotuner] = scope
     return scope
 
@@ -85,25 +90,31 @@ def _enumerate(qualified: str, count: int, state: str) -> None:
     logger.warning("[autotune] %-8s %s (%d configs)", state, qualified, count)
 
 
-def _record_choice(arch: str, qualified: str, key: str, config, pinned: bool) -> None:
+def _log_choice(arch: str, qualified: str, key: str, signature: str, pinned: bool) -> None:
     entry = f"{arch}|{qualified}|{key}"
-    value = f"{selection.config_signature(config)};{'pinned' if pinned else 'timed'}"
+    value = f"{signature};{'pinned' if pinned else 'timed'}"
     if _choice_log.get(entry) != value:
         _choice_log[entry] = value
         _unverified[entry] = value
 
 
-def _record_winner(arch: str, qualified: str, key: str, config) -> None:
+def _record_choice(arch: str, qualified: str, key: str, config, pinned: bool) -> None:
+    _log_choice(arch, qualified, key, selection.config_signature(config), pinned)
+
+
+def _note_winner(arch: str, qualified: str, key: str, data: dict) -> None:
     global _record_rank
-    if config is None:
-        return
     if _record_rank is None:
         # Resolve the rank while the process group is alive; the capture is written
         # at exit, possibly after the group has been destroyed.
         _record_rank = safe_get_rank()
-    _tune_records.setdefault(arch, {}).setdefault(qualified, {})[key] = selection.config_data(
-        config
-    )
+    _tune_records.setdefault(arch, {}).setdefault(qualified, {})[key] = data
+
+
+def _record_winner(arch: str, qualified: str, key: str, config) -> None:
+    if config is None:
+        return
+    _note_winner(arch, qualified, key, selection.config_data(config))
 
 
 def _record_file(record_path: str, rank: int) -> str:
@@ -136,6 +147,12 @@ def _dump_records() -> None:
         logger.error("Could not write Triton autotune recording %s: %s", path, exc)
         return
     logger.info("Wrote Triton autotune recording %s", path)
+
+
+# Winners reach ``_tune_records`` from the Triton patch and from the cuTile hooks alike, and a
+# process without Triton never applies the patch, so the writer is not tied to it. Without a
+# recording policy it writes nothing.
+atexit.register(_dump_records)
 
 
 def choice_digest() -> str:
@@ -280,7 +297,9 @@ def _install(policy: AutotunePolicy) -> None:
     # cannot be carried out leaves the previous one in place.
     autotuner_class = _autotuner_class() if policy.intercepts and not _installed else None
 
-    if policy != _policy:
+    previous = _policy
+    changed = policy != previous
+    if changed:
         if policy.mode == "record":
             # Fail now rather than when the recording is written at exit.
             _check_record_path(policy.record_path)
@@ -288,6 +307,13 @@ def _install(policy: AutotunePolicy) -> None:
         _policy = policy
         _reset_runtime_state()
         selection.warn_if_mamba_env_ignored(policy)
+    # cudnn-frontend's cuTile launches have hooks rather than a class to patch, so they
+    # follow every (re)installation, with or without Triton. Reaching them imports the cuTile
+    # stack, which a run that intercepts nothing (the default) has no reason to do: a policy
+    # that intercepts takes the hooks, and one that replaces an intercepting policy gives
+    # them back; either way the picks cached under the previous policy are dropped.
+    if policy.intercepts or (previous is not None and previous.intercepts):
+        cutile.apply(policy, drop_cache=changed)
 
     if autotuner_class is None:
         return
@@ -385,7 +411,6 @@ def _install(policy: AutotunePolicy) -> None:
             self.nargs = nargs
 
     autotuner_class.run = policy_run
-    atexit.register(_dump_records)
     _installed = True
 
 
