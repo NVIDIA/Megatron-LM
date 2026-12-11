@@ -61,141 +61,83 @@ ModelOpt state during setup.
 
 ## Define the corpus recipes
 
-Save the following as `offline_qad_recipe.py` at the repo root. Adjust the sequence
-width, batch size, learning rate, and checkpoint interval for your workload. The
-teacher uses one unweighted source, disables training-time dropout, and scores the
-whole source once. The student builds its schedule from the corpus and uses the
-stored labels and loss masks during training.
+Start with two native recipe factories for your workload. In the template below,
+replace the `my_training_recipes` import with factories that each return a fresh
+`PretrainConfigContainer`. The teacher factory should use the BF16 checkpoint's
+model config and a configured dataset. The student factory should use the PTQ
+checkpoint's model config, including its ModelOpt transformations. Keep the
+optimizer, scheduler, logging, batch sizes, precision, and parallelism in those
+base recipes. Use the same tokenizer and token-to-ID mapping for both phases.
+
+Save the adapted template as `offline_qad_recipe.py` at the repo root. It shows
+the changes needed to dump one source and train on the resulting corpus.
 
 ```python
 import os
 from pathlib import Path
 
-from megatron.bridge.conversion.checkpoint import load_model_config
-from megatron.core.optimizer import OptimizerConfig
-from megatron.training.config import (
-    CheckpointConfig,
-    DataConfig,
-    DataloaderConfig,
-    LoggerConfig,
-    LogitsLoadConfig,
-    LogitsSaveConfig,
-    OfflineDistillationConfig,
-    PretrainConfigContainer,
-    SchedulerConfig,
-    TokenizerConfig,
-    TrainingConfig,
-    ValidationConfig,
-)
-from megatron.training.datasets.sft_dataset import SFTDatasetConfig
-from megatron.training.vocab_utils import model_vocab_size
+from megatron.training.config import LogitsLoadConfig, LogitsSaveConfig, OfflineDistillationConfig
+
+# Placeholder module and factory names. Replace with your native recipes.
+from my_training_recipes import student_base, teacher_base
 
 
-def _recipe(*, dump: bool) -> PretrainConfigContainer:
+def teacher():
+    cfg = teacher_base()
     root = Path(os.environ["QAD_ROOT"])
-    initial_checkpoint = os.environ["TEACHER_CKPT" if dump else "PTQ_CKPT"]
-    model, _ = load_model_config(initial_checkpoint)
-    width = 1024
-    model.transformer.max_seq_length_per_sample = width
-    model.transformer.calculate_per_token_loss = True
-    model.transformer.hidden_dropout = 0.0
-    model.transformer.attention_dropout = 0.0
+    cfg.train.freeze_all_layers = True
+    cfg.train.train_samples = None  # Corpus mode sets its budget to one source pass.
+    cfg.validation.eval_iters = 0
+    cfg.model.transformer.attention_dropout = 0.0
+    cfg.model.transformer.hidden_dropout = 0.0
+    cfg.data.dataloader.dataloader_type = "single"
+    cfg.data.dataset.blend = ([os.environ["SFT_DATA"]], None)
+    cfg.data.dataset.blend_per_split = None
 
-    checkpoint_dir = str(root / ("teacher-progress" if dump else "student"))
-    if dump:
-        dataset = SFTDatasetConfig(
-            random_seed=1234,
-            sequence_length=width,
-            blend=([os.environ["SFT_DATA"]], None),
-            split="100,0,0",
-            path_to_cache=str(root / "data-cache"),
-            reset_position_ids=False,
-            reset_attention_mask=False,
-            eod_mask_loss=False,
-            create_attention_mask=False,
+    cfg.checkpoint.load = os.environ["TEACHER_CKPT"]
+    cfg.checkpoint.pretrained_checkpoint = None
+    cfg.checkpoint.save = str(root / "teacher-progress")
+    cfg.offline_distillation = OfflineDistillationConfig(
+        teacher_save=LogitsSaveConfig(
+            directory=str(root / "corpus"), corpus_source="sft", top_k=16
         )
-        kd = OfflineDistillationConfig(
-            teacher_save=LogitsSaveConfig(
-                directory=str(root / "corpus"), corpus_source="sft", top_k=16
-            )
-        )
-    else:
-        dataset = None
-        kd = OfflineDistillationConfig(
-            student_load=LogitsLoadConfig(
-                corpus_blend=str(root / "blend.json"), loss_alpha=1.0
-            )
-        )
-
-    return PretrainConfigContainer(
-        model=model,
-        mixed_precision="bf16_mixed",
-        train=TrainingConfig(
-            train_iters=None if dump else 32,
-            micro_batch_size=1,
-            global_batch_size=8,
-            freeze_all_layers=dump,
-        ),
-        validation=ValidationConfig(eval_iters=0),
-        optimizer=OptimizerConfig(
-            optimizer="adam",
-            lr=5e-6,
-            min_lr=5e-6,
-            weight_decay=0.0,
-            use_distributed_optimizer=not dump,
-        ),
-        scheduler=SchedulerConfig(lr_decay_style="constant"),
-        data=DataConfig(
-            dataset=dataset, dataloader=DataloaderConfig(dataloader_type="single")
-        ),
-        tokenizer=TokenizerConfig(
-            tokenizer_type="SFTTokenizer",
-            tokenizer_model=os.environ["TOKENIZER"],
-            sft_tokenizer_prompt_format="default",
-            padded_vocab_size=model_vocab_size(
-                model.vocab_size,
-                should_pad_vocab=model.should_pad_vocab,
-                make_vocab_size_divisible_by=model.make_vocab_size_divisible_by,
-                tensor_model_parallel_size=model.transformer.tensor_model_parallel_size,
-            ),
-        ),
-        checkpoint=CheckpointConfig(
-            ckpt_format="torch_dist",
-            load=initial_checkpoint if dump else checkpoint_dir,
-            pretrained_checkpoint=None if dump else initial_checkpoint,
-            save=checkpoint_dir,
-            save_interval=8,
-            save_optim=not dump,
-            save_rng=not dump,
-            exit_on_missing_checkpoint=True,
-            async_save=dump,
-            use_persistent_ckpt_worker=dump,
-            dist_ckpt_strictness="raise_all",
-        ),
-        logger=LoggerConfig(log_interval=1),
-        offline_distillation=kd,
     )
+    return cfg
 
 
-def teacher() -> PretrainConfigContainer:
-    return _recipe(dump=True)
+def student():
+    cfg = student_base()
+    root = Path(os.environ["QAD_ROOT"])
+    cfg.data.dataset = None  # The corpus supplies training tokens, labels, and masks.
+    cfg.data.dataloader.dataloader_type = "single"
 
-
-def student() -> PretrainConfigContainer:
-    return _recipe(dump=False)
+    cfg.checkpoint.pretrained_checkpoint = os.environ["PTQ_CKPT"]
+    cfg.checkpoint.save = str(root / "student")
+    cfg.checkpoint.load = cfg.checkpoint.save
+    cfg.offline_distillation = OfflineDistillationConfig(
+        student_load=LogitsLoadConfig(corpus_blend=str(root / "blend.json"), loss_alpha=1.0)
+    )
+    return cfg
 ```
 
-For an indexed pretraining source, use the matching `GPTDatasetConfig` and tokenizer
-in place of the SFT settings. Use the same token-to-ID mapping in teacher and student
-recipes. The student execution width must accommodate the stored rows and fit the
-model's positional capacity. When using context parallelism, make the width a
-multiple of twice the context-parallel size. Match the global batch to the number
-of data-parallel ranks and the microbatch size.
+The teacher base recipe needs a fixed global batch size and a positive
+`checkpoint.save_interval`, which also controls how often logits are published.
+Corpus mode scores one unweighted source in order. For an indexed source, use a
+`GPTDatasetConfig` and point the blend at the indexed dataset prefix. For a frozen
+MoE teacher, disable router jitter and token dropping as well. See the
+[V3 guide](offline_logits_distillation_v3.md) for execution constraints.
+
+In the student base recipe, choose a training budget (`train_iters` or
+`train_samples`) and set `model.transformer.max_seq_length_per_sample` to a width
+that fits the cached rows and the model's positional capacity. With context
+parallelism, use a multiple of twice the context-parallel size. The student uses
+its own global batch size and checkpoint cadence. Set `loss_alpha` to the desired
+weight of the KD loss. The example uses KD for the entire loss.
 
 Write the blend configuration to `$QAD_ROOT/blend.json`. Weights are relative sample
 shares. To blend multiple named sources, dump each source completely and list each
-name with its weight. Choose a lane count that is a multiple of student data
-parallelism times the microbatch size.
+name with its weight. Set `CORPUS_LANES` to a multiple of student data parallelism
+times the microbatch size.
 
 ```bash
 cat > "$QAD_ROOT/blend.json" <<EOF_BLEND
@@ -203,7 +145,7 @@ cat > "$QAD_ROOT/blend.json" <<EOF_BLEND
   "corpus": "$QAD_ROOT/corpus",
   "sources": {"sft": 1.0},
   "seed": 1234,
-  "lanes": 8
+  "lanes": ${CORPUS_LANES:?Set the lane count for the student recipe}
 }
 EOF_BLEND
 ```
@@ -213,16 +155,18 @@ EOF_BLEND
 From the repo root inside a GPU allocation, validate both recipes first. Start
 student training after the teacher publishes the complete corpus. For separate
 Slurm jobs, use an `afterok` dependency and a corpus directory visible to both jobs.
+The launch commands below are for one node. Set `TEACHER_GPUS_PER_NODE` and
+`STUDENT_GPUS_PER_NODE` to match each allocation and recipe.
 
 ```bash
 runner=examples/bridge/recipes/run_recipe.py
 python "$runner" --recipe offline_qad_recipe:teacher --dry-run
 python "$runner" --recipe offline_qad_recipe:student --dry-run
 
-python -m torch.distributed.run --standalone --nproc-per-node=1 "$runner" \
-    --recipe offline_qad_recipe:teacher
-python -m torch.distributed.run --standalone --nproc-per-node=1 "$runner" \
-    --recipe offline_qad_recipe:student
+python -m torch.distributed.run --standalone --nproc-per-node="$TEACHER_GPUS_PER_NODE" \
+    "$runner" --recipe offline_qad_recipe:teacher
+python -m torch.distributed.run --standalone --nproc-per-node="$STUDENT_GPUS_PER_NODE" \
+    "$runner" --recipe offline_qad_recipe:student
 ```
 
 Check that the dump publishes the expected row count under `corpus/sft/` and the
