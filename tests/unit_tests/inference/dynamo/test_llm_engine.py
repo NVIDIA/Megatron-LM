@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import replace
 from types import SimpleNamespace
@@ -930,3 +931,71 @@ async def test_shutdown_drains_cancelled_prefill_before_stopping_engine():
     assert names.index("release_handoff") < names.index("stop_engines")
     client.release_handoff.assert_called_once_with(99)
     assert not engine._cleanup_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["aggregated", "decode"])
+async def test_final_chunk_carries_policy_epoch_in_engine_data(role):
+    # msgpack delivers the engine's (token_index, epoch) tuples as lists.
+    final = {"generated_tokens": [7, 8], "policy_epoch": [[0, 3], [4, 4]]}
+    stream = _stream({"partial": {"new_tokens": [7]}}, {"final": final})
+    engine = MegatronLLMEngine(_config(role))
+    engine._claim_remote_handoff = AsyncMock()
+    engine._release_completed_handoff = AsyncMock()
+    engine.client = SimpleNamespace(
+        add_request_streaming=MagicMock(return_value=stream),
+        add_request_with_kv_handoff_streaming=MagicMock(return_value=stream),
+    )
+    with patch(
+        "megatron.inference.integrations.dynamo.llm_engine.require_prefill_result",
+        return_value={"disaggregated_params": {"kv_meta": {}, "block_ids": [4]}},
+    ):
+        chunks = [chunk async for chunk in engine.generate({"token_ids": [1, 2, 3]}, _Context())]
+
+    assert "engine_data" not in chunks[0]  # Partial chunks stay token-only.
+    engine_data = chunks[-1]["engine_data"]
+    assert engine_data == {"policy_epoch": [[0, 3], [4, 4]]}
+    # Strict JSON: the frontend forwards engine_data as a JSON object.
+    assert json.loads(json.dumps(engine_data)) == engine_data
+
+
+@pytest.mark.asyncio
+async def test_policy_epoch_tuples_become_json_lists():
+    final = {"generated_tokens": [7], "policy_epoch": [(0, 3)]}
+    engine = MegatronLLMEngine(_config())
+    engine.client = SimpleNamespace(
+        add_request_streaming=MagicMock(return_value=_stream({"final": final}))
+    )
+
+    chunks = [chunk async for chunk in engine.generate({"token_ids": [1]}, _Context())]
+
+    assert chunks[-1]["engine_data"] == {"policy_epoch": [[0, 3]]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_epoch", [None, "absent"])
+async def test_final_chunk_has_no_engine_data_without_policy_epoch(policy_epoch):
+    final = {"generated_tokens": [7]}
+    if policy_epoch != "absent":
+        final["policy_epoch"] = policy_epoch
+    engine = MegatronLLMEngine(_config())
+    engine.client = SimpleNamespace(
+        add_request_streaming=MagicMock(return_value=_stream({"final": final}))
+    )
+
+    chunks = [chunk async for chunk in engine.generate({"token_ids": [1]}, _Context())]
+
+    assert "engine_data" not in chunks[-1]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_generation_has_no_engine_data():
+    stream = AsyncStream(1, MagicMock())
+    stream.finish(exception=InferenceRequestAborted("cancelled"))
+    engine = MegatronLLMEngine(_config())
+    engine.client = SimpleNamespace(add_request_streaming=MagicMock(return_value=stream))
+
+    chunks = [chunk async for chunk in engine.generate({"token_ids": [1]}, _Context())]
+
+    assert chunks[-1]["finish_reason"] == "cancelled"
+    assert "engine_data" not in chunks[-1]

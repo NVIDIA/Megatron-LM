@@ -103,10 +103,7 @@ def build_sampling_params(request: GenerateRequest) -> SamplingParams:
     params.return_log_probs = token_logprobs == 0
     params.skip_prompt_log_probs = True
     params.detokenize_generations = False
-    params.add_attributes({})
-    if params.temperature == 0.0:
-        params.top_k = 1
-        params.top_p = 0.0
+    params.add_attributes({})  # Normalizes the filters, e.g. temperature 0 to greedy.
     return params
 
 
@@ -522,6 +519,10 @@ class MegatronLLMEngine(LLMEngine):
                 }
                 if params.return_log_probs:
                     chunk["log_probs"] = log_probs
+                if final.get("policy_epoch") is not None:
+                    chunk["engine_data"] = {
+                        "policy_epoch": [list(boundary) for boundary in final["policy_epoch"]]
+                    }
                 completed = True
                 yield chunk
                 return
@@ -786,7 +787,6 @@ class MegatronLLMEngine(LLMEngine):
             try:
                 client.pause_engines()
                 client.stop_engines()
-                client.shutdown_coordinator()
             except Exception:
                 logger.exception("Graceful Megatron coordinator shutdown failed")
 

@@ -6,14 +6,14 @@ from pathlib import Path
 import pytest
 import torch
 
-from megatron.bridge.models.conversion.checkpoint import (
+from megatron.bridge.conversion.checkpoint import (
     load_megatron_model,
     load_model_config,
     resolve_checkpoint_path,
     save_megatron_model,
 )
-from megatron.bridge.models.hybrid.model_config import BridgeHybridModelConfig
-from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
