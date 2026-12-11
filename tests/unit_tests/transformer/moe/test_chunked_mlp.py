@@ -142,6 +142,11 @@ def test_input_ids_are_split_and_padded_with_the_tokens():
     assert torch.equal(torch.cat(seen, dim=1)[:, :5], ids)
 
 
+def _unique_topk_indices(num_tokens: int) -> torch.Tensor:
+    """Generate synthetic top-k expert assignments with distinct expert IDs per token."""
+    return torch.rand(num_tokens, E).argsort(dim=-1)[:, :K]
+
+
 @pytest.mark.parametrize("seq_len", [30, 3])
 @pytest.mark.parametrize("batch_size", [1, 2])
 def test_routing_replay_per_chunk(batch_size, seq_len):
@@ -152,7 +157,7 @@ def test_routing_replay_per_chunk(batch_size, seq_len):
     x = torch.randn(seq_len, batch_size, H)
     mlp = ToyMoE()
     rr = mlp.router.router_replay
-    target = torch.randint(0, E, (real_tokens, K))
+    target = _unique_topk_indices(real_tokens)
 
     # Forward replay: the concatenated per-chunk indices are the micro-batch's target.
     rr.set_target_indices(target)
@@ -221,7 +226,7 @@ def test_routing_replay_with_moe_recompute(batch_size, seq_len):
     real_tokens = seq_len * batch_size
     mlp = ToyMoE(moe_layer_recompute=True).train()
     rr = mlp.router.router_replay
-    target = torch.randint(0, E, (real_tokens, K))
+    target = _unique_topk_indices(real_tokens)
     x = torch.randn(seq_len, batch_size, H, requires_grad=True)
 
     rr.set_target_indices(target)
@@ -250,7 +255,7 @@ def test_replay_slice_is_bound_to_its_call():
     rr = mlp.router.router_replay
     rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
     xs = [torch.randn(3, 1, H, requires_grad=True) for _ in range(3)]
-    slices = [torch.randint(0, E, (3, K)) for _ in range(3)]
+    slices = [_unique_topk_indices(3) for _ in range(3)]
     outs = [mlp(x, replay_topk_idx=idx)[0] for x, idx in zip(xs, slices)]
 
     mlp.calls.clear()
@@ -267,9 +272,9 @@ def test_moe_recompute_keeps_earlier_micro_batches_entries():
     """Only this micro-batch's entry is dropped; earlier ones (e.g. pipeline 1F1B) stay queued."""
     mlp = ToyMoE(moe_layer_recompute=True).train()
     rr = mlp.router.router_replay
-    earlier = torch.randint(0, E, (5, K))
+    earlier = _unique_topk_indices(5)
     rr.set_target_indices(earlier)
-    rr.set_target_indices(torch.randint(0, E, (8, K)))
+    rr.set_target_indices(_unique_topk_indices(8))
     rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
     _run_in_chunks(mlp, torch.randn(8, 1, H, requires_grad=True), None, 4)
     assert len(rr.replay_backward_list) == 1 and rr.replay_backward_list[0] is earlier
@@ -296,13 +301,13 @@ def test_replay_indices_must_match_the_token_count(action):
     rr.set_router_replay_action(action)
     for rows in (10, 6):
         rr.clear_indices()
-        rr.set_target_indices(torch.randint(0, E, (rows, K)))
+        rr.set_target_indices(_unique_topk_indices(rows))
         with pytest.raises(ValueError, match=f"have {rows} rows, but this MoE layer routes 8"):
             ChunkedRouterReplay(rr, [4, 4])
     rr.clear_indices()
-    rr.set_target_indices(torch.randint(0, E, (8, K)))
+    rr.set_target_indices(_unique_topk_indices(8))
     assert ChunkedRouterReplay(rr, [4, 4]).chunk_indices(1).shape == (4, K)
     # Dummy tokens are not counted: 6 real tokens padded with 2.
     rr.clear_indices()
-    rr.set_target_indices(torch.randint(0, E, (6, K)))
+    rr.set_target_indices(_unique_topk_indices(6))
     assert ChunkedRouterReplay(rr, [4, 4], pad_tokens=2).chunk_indices(1).shape == (4, K)

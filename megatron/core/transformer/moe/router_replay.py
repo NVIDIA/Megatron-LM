@@ -1,7 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import weakref
 from contextlib import contextmanager
 from enum import Enum
-from typing import Callable, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
 
@@ -43,6 +44,61 @@ class RouterReplay:
         return [instance for instance in instances if instance.is_mtp_layer == is_mtp_layer]
 
     @staticmethod
+    def validate_replay_indices(
+        topk_indices: torch.Tensor, replay_mask: Optional[torch.Tensor] = None
+    ) -> None:
+        """Validate that replayed token rows contain distinct expert IDs along the last dimension.
+
+        Duplicate expert IDs within a single token row (e.g., ``[[1, 1]]`` for ``topk=2``) collapse
+        when scattered into a boolean routing map, causing dropless dispatchers to disagree between
+        the static permutation size (``num_tokens * topk``) and the active map counts / all-to-all
+        communication splits.
+
+        Args:
+            topk_indices (torch.Tensor): Replay expert indices with shape ``[..., topk]`` (e.g.,
+                ``[num_tokens, topk]`` or ``[runs, num_tokens, topk]``).
+            replay_mask (Optional[torch.Tensor]): Optional boolean mask with shape
+                ``topk_indices.shape[:-1]`` indicating which rows are actually replayed. Rows where
+                ``replay_mask`` is False are delegated to native routing and may hold placeholder
+                expert IDs (such as ``[-1, -1]``).
+
+        Raises:
+            ValueError: If ``replay_mask`` shape mismatches ``topk_indices.shape[:-1]`` or if any
+                replayed row contains repeated expert IDs.
+        """
+        if topk_indices.ndim < 2:
+            return
+        if replay_mask is not None and replay_mask.shape != topk_indices.shape[:-1]:
+            raise ValueError(
+                f"replay_mask shape {tuple(replay_mask.shape)} does not match replay leading "
+                f"dimensions {tuple(topk_indices.shape[:-1])}."
+            )
+        if topk_indices.numel() == 0 or topk_indices.shape[-1] <= 1:
+            return
+        if topk_indices.is_cuda and torch.cuda.is_current_stream_capturing():
+            return
+
+        if topk_indices.shape[-1] == 2:
+            dup_rows = topk_indices[..., 0] == topk_indices[..., 1]
+        else:
+            sorted_indices, _ = torch.sort(topk_indices, dim=-1)
+            dup_rows = (sorted_indices[..., 1:] == sorted_indices[..., :-1]).any(dim=-1)
+
+        if replay_mask is not None:
+            dup_rows = dup_rows & replay_mask.to(device=dup_rows.device, dtype=torch.bool)
+
+        if bool(dup_rows.any().item()):
+            first_bad_coords = tuple(int(c) for c in dup_rows.nonzero(as_tuple=False)[0].tolist())
+            bad_row = topk_indices[first_bad_coords].tolist()
+            row_label = first_bad_coords[0] if len(first_bad_coords) == 1 else first_bad_coords
+            num_bad = int(dup_rows.sum().item())
+            raise ValueError(
+                f"Router replay indices contain duplicate expert IDs in {num_bad} token row(s) "
+                f"(first offending row {row_label}: {bad_row}). Each replayed token row must "
+                "contain distinct expert IDs along the last dimension."
+            )
+
+    @staticmethod
     def set_replay_data(all_layers_topk_indices: List[torch.Tensor]):
         """
         Distributes the topk indices for all layers to their respective RouterReplay instances.
@@ -55,8 +111,12 @@ class RouterReplay:
                 f"The number of replay tensors ({len(all_layers_topk_indices)}) "
                 f"does not match instances ({len(RouterReplay.global_router_replay_instances)})."
             )
+        # Validate all layers up front so an invalid tensor never leaves earlier layers partially
+        # updated.
+        for layer_indices in all_layers_topk_indices:
+            RouterReplay.validate_replay_indices(layer_indices)
         for i, router_instance in enumerate(RouterReplay.global_router_replay_instances):
-            router_instance.set_target_indices(all_layers_topk_indices[i])
+            router_instance._store_target_indices(all_layers_topk_indices[i])
 
     @staticmethod
     def get_recorded_data(is_mtp_layer: bool | None = None) -> List[torch.Tensor | None]:
@@ -171,12 +231,53 @@ class RouterReplay:
         self.static_buffer_index: Optional[torch.Tensor] = None
         self.static_layer_index: Optional[torch.Tensor] = None
         self.layer_number: Optional[int] = None
+        # Identity-keyed weakref + tensor._version cache of already-validated replay tensors so
+        # forward/backward and ChunkedRouterReplay slices avoid redundant GPU->CPU syncs.
+        self._validated_tensor_versions: Dict[int, Tuple[weakref.ReferenceType, int]] = {}
         RouterReplay.global_router_replay_instances.append(self)
 
-    def set_target_indices(self, topk_indices: torch.Tensor):
-        """Sets the target topk indices for replay."""
+    def _mark_validated(self, topk_indices: torch.Tensor) -> None:
+        """Record ``topk_indices`` at its current version as validated."""
+        if topk_indices.is_cuda and torch.cuda.is_current_stream_capturing():
+            return
+        key = id(topk_indices)
+
+        def _evict(_ref, k=key, cache=self._validated_tensor_versions):
+            entry = cache.get(k)
+            if entry is not None and entry[0] is _ref:
+                cache.pop(k, None)
+
+        self._validated_tensor_versions[key] = (
+            weakref.ref(topk_indices, _evict),
+            topk_indices._version,
+        )
+
+    def _is_validated(self, topk_indices: torch.Tensor) -> bool:
+        """Return whether ``topk_indices`` (or its base) is validated and unmutated."""
+        for candidate in (topk_indices, topk_indices._base):
+            if candidate is None:
+                continue
+            entry = self._validated_tensor_versions.get(id(candidate))
+            if entry is not None and entry[0]() is candidate and entry[1] == topk_indices._version:
+                return True
+        return False
+
+    def _ensure_valid_replay_indices(self, topk_indices: torch.Tensor) -> None:
+        """Validate ``topk_indices`` unless this exact unmutated tensor was already validated."""
+        if not self._is_validated(topk_indices):
+            self.validate_replay_indices(topk_indices)
+            self._mark_validated(topk_indices)
+
+    def _store_target_indices(self, topk_indices: torch.Tensor) -> None:
+        """Store pre-validated target topk indices and record their version."""
+        self._mark_validated(topk_indices)
         self.target_topk_idx = topk_indices
         self.replay_backward_list.append(topk_indices)
+
+    def set_target_indices(self, topk_indices: torch.Tensor):
+        """Sets the target topk indices for replay after validating unique expert IDs per row."""
+        self.validate_replay_indices(topk_indices)
+        self._store_target_indices(topk_indices)
 
     def get_recorded_indices(self) -> Optional[torch.Tensor]:
         """Returns the recorded topk indices."""
@@ -187,6 +288,7 @@ class RouterReplay:
         self.recorded_topk_idx = None
         self.target_topk_idx = None
         self.replay_backward_list = []
+        self._validated_tensor_versions.clear()
 
     @staticmethod
     @contextmanager
@@ -207,6 +309,7 @@ class RouterReplay:
         if router_replay is None or topk_indices is None:
             yield
             return
+        router_replay._ensure_valid_replay_indices(topk_indices)
         router_replay.call_topk_idx = topk_indices
         try:
             yield
@@ -255,11 +358,13 @@ class RouterReplay:
             RouterReplayAction.REPLAY_FORWARD,
             RouterReplayAction.REPLAY_BACKWARD,
         ):
+            self._ensure_valid_replay_indices(self.call_topk_idx)
             top_indices = self.call_topk_idx.to(scores.device)
             probs = scores.gather(1, top_indices)
             return probs, top_indices
         elif self.router_replay_action == RouterReplayAction.REPLAY_FORWARD:
             top_indices = self.target_topk_idx
+            self._ensure_valid_replay_indices(top_indices)
             # Ensure indices are on the correct device
             top_indices = top_indices.to(scores.device)
             # Gather the scores for the replayed indices to get the probabilities
@@ -267,6 +372,7 @@ class RouterReplay:
             return probs, top_indices
         elif self.router_replay_action == RouterReplayAction.REPLAY_BACKWARD:
             top_indices = self.replay_backward_list.pop(0)
+            self._ensure_valid_replay_indices(top_indices)
             # Ensure indices are on the correct device
             top_indices = top_indices.to(scores.device)
             # Gather the scores for the replayed indices to get the probabilities
@@ -392,11 +498,19 @@ class ChunkedRouterReplay:
             if chunks_recompute and backward_list and backward_list[-1] is target:
                 backward_list.pop()
             self._check_num_rows(target)
+            if target is not None:
+                self.replay._ensure_valid_replay_indices(target)
             self.indices = self._pad(target, pad_tokens)
+            if self.indices is not None:
+                self.replay._mark_validated(self.indices)
         elif self.action == RouterReplayAction.REPLAY_BACKWARD and self.replay.replay_backward_list:
             entry = self.replay.replay_backward_list.pop(0)
             self._check_num_rows(entry)
+            if entry is not None:
+                self.replay._ensure_valid_replay_indices(entry)
             self.indices = self._pad(entry, pad_tokens)
+            if self.indices is not None:
+                self.replay._mark_validated(self.indices)
 
     def _check_num_rows(self, indices: Optional[torch.Tensor]) -> None:
         """Require one replay row per real (non-dummy) token, as the unchunked gather does.
