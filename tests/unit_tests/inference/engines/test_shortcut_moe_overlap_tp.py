@@ -88,14 +88,17 @@ LAYOUTS = [
 # through the MTP KV cache (the commit pass, then one forward per depth); separate layers draft
 # without it and so without an inference context, which keeps the MTP pairs serial. "idle"
 # leaves the second data-parallel rank without requests, so it only issues EP dummy forwards.
+# The idle cases use EP4: at EP2 the idle data-parallel rank's two TP ranks form a dispatch group
+# of their own, where dummy forwards only ever meet dummy forwards. EP4 puts them in the same
+# dispatch group as the first data-parallel rank, so its real forwards meet their dummy ones.
 MTP_LAYOUTS = [
     pytest.param(1, 2, True, 2, True, False, id="tp2_ep2_shortcut_mtp_k2"),
     pytest.param(2, 1, True, 1, True, False, id="tp2_etp2_shortcut_mtp_k1"),
     pytest.param(1, 2, False, 1, True, False, id="tp2_ep2_disable_shortcut_mtp_k1"),
     pytest.param(2, 1, False, 2, True, False, id="tp2_etp2_disable_shortcut_mtp_k2"),
     pytest.param(1, 2, True, 2, False, False, id="tp2_ep2_shortcut_mtp_no_kv_cache_k2"),
-    pytest.param(1, 2, True, 2, True, True, id="tp2_ep2_shortcut_mtp_k2_idle_rank"),
-    pytest.param(1, 2, False, 1, True, True, id="tp2_ep2_disable_shortcut_mtp_k1_idle_rank"),
+    pytest.param(1, 4, True, 2, True, True, id="tp2_ep4_shortcut_mtp_k2_idle_rank"),
+    pytest.param(1, 4, False, 1, True, True, id="tp2_ep4_disable_shortcut_mtp_k1_idle_rank"),
 ]
 
 
@@ -341,6 +344,8 @@ class TestShortcutMoEOverlapTP:
     def test_overlap_matches_serial_with_mtp(
         self, monkeypatch, expert_tp, ep, shortcut_mtp, num_speculative_tokens, repeated, idle
     ):
+        if torch.distributed.get_world_size() % (expert_tp * ep):
+            pytest.skip(f"needs a multiple of {expert_tp * ep} ranks")
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=2,
             expert_model_parallel_size=ep,
@@ -363,9 +368,25 @@ class TestShortcutMoEOverlapTP:
         )
         mtp_blocks = [m for m in model.mtp.modules() if isinstance(m, ShortcutMoEBlock)]
         assert len(mtp_blocks) == (mtp_num_layers if shortcut_mtp else 0)
-        # Without requests on the second data-parallel rank, its EP peers step alone.
+        # The second data-parallel rank gets no requests and only issues dummy forwards.
         idle_rank = idle and parallel_state.get_data_parallel_rank() == 1
         device = torch.cuda.current_device()
+        if idle:
+            # Each idle rank must share its MoE dispatch group with an active rank. Otherwise
+            # only dummy forwards meet in its collectives, and a dummy path that issues
+            # different collectives from the real one would still pass.
+            block = next(m for m in model.decoder.layers if isinstance(m, ShortcutMoEBlock))
+            dispatch_group = block.moe_layer.mlp.token_dispatcher.tp_ep_group
+            group_idle = torch.empty(dispatch_group.size(), dtype=torch.int32, device=device)
+            torch.distributed.all_gather_into_tensor(
+                group_idle,
+                torch.tensor([int(idle_rank)], dtype=torch.int32, device=device),
+                group=dispatch_group,
+            )
+            assert not idle_rank or not group_idle.all(), (
+                f"rank {torch.distributed.get_rank()} is idle and so is every rank of its "
+                f"dispatch group {torch.distributed.get_process_group_ranks(dispatch_group)}"
+            )
         prompts = [
             torch.randint(0, VOCAB_SIZE, (n,), dtype=torch.int64, device=device)
             for n in (70, 129, 33, 200)
