@@ -736,7 +736,7 @@ class TestFp32RouterParameters:
         assert "moe_router_fp32_params" not in _beam_settings(hf_config)
 
     def test_export_weight_dtype_semantics(self):
-        """``weight_dtype=None`` keeps the mixed-dtype state (fp32 routers); an explicit dtype casts everything."""
+        """``weight_dtype="megatron"`` keeps the mixed-dtype state (fp32 routers); an explicit dtype casts everything."""
         from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 
         weights = {
@@ -745,7 +745,7 @@ class TestFp32RouterParameters:
             "model.layers.1.self_attn.q_proj.weight": torch.randn(128, 128).bfloat16(),
             "ids": torch.arange(4),
         }
-        faithful = MegatronModelBridge._cast_export_weight_dtype(weights, None)
+        faithful = MegatronModelBridge._cast_export_weight_dtype(weights, "megatron")
         assert {k: v.dtype for k, v in faithful.items()} == {k: v.dtype for k, v in weights.items()}
         lossy = MegatronModelBridge._cast_export_weight_dtype(weights, torch.bfloat16)
         assert lossy["model.layers.1.mlp.gate.weight"].dtype == torch.bfloat16

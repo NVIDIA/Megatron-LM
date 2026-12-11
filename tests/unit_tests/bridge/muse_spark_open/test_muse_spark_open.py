@@ -293,7 +293,7 @@ def test_export_stream_runs_grouped_expert_tasks_last_through_the_base_stream():
             stream = bridge.stream_weights_megatron_to_hf(model, None, weight_dtype=torch.bfloat16)
             assert len(list(stream)) == 4
         build.assert_called_once_with(None, [model], weight_dtype=torch.bfloat16)
-        assert calls[-1][1]["weight_dtype"] is None
+        assert calls[-1][1]["weight_dtype"] == "source"
 
         with pytest.raises(ValueError, match="weight_dtype"):
             next(

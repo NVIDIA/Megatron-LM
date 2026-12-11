@@ -20,6 +20,7 @@
 import json
 from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -450,7 +451,7 @@ def test_plain_export_writes_only_dtypes_the_precision_config_lists(monkeypatch)
     """hf_quant_config.json lists plain tensors in BF16 or FP32 groups only, so another dtype fails first."""
     monkeypatch.setattr(MegatronModelBridge, "build_conversion_tasks", lambda *args, **kwargs: [])
 
-    for dtype in (None, torch.bfloat16, torch.float32):
+    for dtype in ("source", "megatron", torch.bfloat16, torch.float32):
         assert Inkling2Bridge().build_conversion_tasks(None, [], dtype) == []
     with pytest.raises(ValueError, match="BF16 or FP32"):
         Inkling2Bridge().build_conversion_tasks(None, [], torch.float16)
@@ -572,6 +573,24 @@ def test_plain_export_skips_expert_scales():
         assert not name.endswith(suffixes), name
 
 
+def test_preserved_dtype_skips_grouped_expert_requantization():
+    name = "model.llm.layers.0.mlp.experts.w2_weight"
+    weight = torch.full((2, 16), 0.25, dtype=torch.bfloat16)
+    task = WeightConversionTask(
+        param_name="decoder.layers.0.mlp.experts.local_experts.0.linear_fc2.weight",
+        global_param_name="w",
+        mapping=SimpleNamespace(ep_size=1),
+        weight_dtype="megatron",
+    )
+    # Missing scale payloads would fail if the source codec were consulted.
+    source = dict.fromkeys(companion_keys(name, "nvfp4"))
+    result = Inkling2Bridge()._accumulate_grouped_export(
+        task, {name: weight}, SimpleNamespace(num_moe_experts=1), {}, source
+    )
+    assert set(result) == {name} and result[name].dtype == weight.dtype
+    torch.testing.assert_close(result[name], weight.unsqueeze(0), rtol=0, atol=0)
+
+
 def test_plain_export_keeps_the_float32_tensors_in_float32(monkeypatch):
     """Each task of a plain export casts to its own dtype; the AttnRes queries and router biases stay FP32."""
     float32 = [
@@ -582,7 +601,7 @@ def test_plain_export_keeps_the_float32_tensors_in_float32(monkeypatch):
     ]
     cast = ["decoder.layers.1.mlp.router.weight", "decoder.layers.0.self_attention.linear_q.weight"]
 
-    def build(self, hf_pretrained, megatron_model, weight_dtype=None, **kwargs):
+    def build(self, hf_pretrained, megatron_model, weight_dtype="source", **kwargs):
         return [
             WeightConversionTask(
                 param_name=name, global_param_name=name, mapping=None, weight_dtype=weight_dtype
@@ -600,7 +619,7 @@ def test_plain_export_keeps_the_float32_tensors_in_float32(monkeypatch):
         **dict.fromkeys(cast, torch.bfloat16),
     }
     # The default export casts nothing.
-    assert {task.weight_dtype for task in default} == {None}
+    assert {task.weight_dtype for task in default} == {"source"}
 
 
 def test_float32_tensors_are_named_as_their_mappings(bridge):

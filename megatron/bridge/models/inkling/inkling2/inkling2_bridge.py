@@ -22,6 +22,7 @@
 """Hugging Face <-> Megatron conversion for Inkling2."""
 
 import json
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -33,7 +34,12 @@ from safetensors import safe_open
 from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
+from megatron.bridge.conversion.model_bridge import (
+    ExportWeightDtype,
+    MegatronModelBridge,
+    WeightConversionTask,
+    validate_export_weight_dtype,
+)
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     ColumnParallelMapping,
@@ -42,6 +48,7 @@ from megatron.bridge.conversion.param_mapping import (
     ReplicatedMapping,
     RowParallelMapping,
 )
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.inkling.inkling2.inkling2_config import Inkling2ModelConfig
 from megatron.bridge.models.inkling.inkling2.inkling2_quantization import (
     LazyQuantizedExperts,
@@ -197,6 +204,35 @@ class Inkling2Bridge(MegatronModelBridge):
         MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES
         + tuple(f"{expert}{scale}" for expert in _EXPERT_SUFFIXES for scale in _SCALE_SUFFIXES)
     )
+
+    def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str] | None:
+        """Identify companions only for experts stored in their encoded source format."""
+        source = getattr(getattr(hf_pretrained, "state", None), "source", None)
+        if not isinstance(source, SafeTensorsStateSource):
+            return None
+        encoded = super().hf_source_encoding_scale_keys(hf_pretrained) or set()
+        keys = source.key_to_filename_map
+        experts = defaultdict(list)
+        for name, filename in keys.items():
+            if name.endswith(_EXPERT_SUFFIXES):
+                fmt = expert_format(name, keys)
+                if fmt is not None:
+                    experts[filename].append((name, fmt))
+        for filename, weights in experts.items():
+            with safe_open(source.path / filename, framework="pt", device="cpu") as handle:
+                for name, fmt in weights:
+                    storage = handle.get_slice((source.key_prefix or "") + name).get_dtype()
+                    if (fmt == "mxfp8" and storage.startswith("F8_")) or (
+                        fmt == "nvfp4" and storage == "U8"
+                    ):
+                        companions = companion_keys(name, fmt)
+                        missing = set(companions).difference(keys)
+                        if missing:
+                            raise ValueError(
+                                f"Missing Inkling2 {fmt} encoding companions: {sorted(missing)}"
+                            )
+                        encoded.update(companions)
+        return encoded
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Map the nested Inkling2 text configuration onto ``Inkling2ModelConfig`` kwargs."""
@@ -502,7 +538,7 @@ class Inkling2Bridge(MegatronModelBridge):
         self,
         hf_pretrained: Any,
         megatron_model: list[torch.nn.Module],
-        weight_dtype: torch.dtype | None = None,
+        weight_dtype: ExportWeightDtype = "source",
         *,
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
@@ -517,7 +553,11 @@ class Inkling2Bridge(MegatronModelBridge):
             ValueError: If a plain export requests a dtype other than BF16 or FP32, which
                 ``hf_quant_config.json`` cannot list. The export then stops before writing any weight.
         """
-        if weight_dtype is not None and weight_dtype not in _PLAIN_EXPORT_WEIGHT_DTYPES:
+        validate_export_weight_dtype(weight_dtype)
+        if (
+            isinstance(weight_dtype, torch.dtype)
+            and weight_dtype not in _PLAIN_EXPORT_WEIGHT_DTYPES
+        ):
             raise ValueError(
                 "Inkling2 plain exports write BF16 or FP32, the dtypes hf_quant_config.json can list; "
                 f"got {weight_dtype}."
@@ -529,7 +569,7 @@ class Inkling2Bridge(MegatronModelBridge):
             exclude_module_types=exclude_module_types,
             exclude_param_patterns=exclude_param_patterns,
         )
-        if weight_dtype is None:
+        if not isinstance(weight_dtype, torch.dtype):
             return tasks
         return [
             (
@@ -588,7 +628,7 @@ class Inkling2Bridge(MegatronModelBridge):
             hf_state_dict,
             grouped_sources,
         )
-        if merged is None or task.weight_dtype is not None:
+        if merged is None or task.skip_requantize:
             return merged
         keys = set(hf_state_dict.keys())
         result: dict[str, torch.Tensor] = {}

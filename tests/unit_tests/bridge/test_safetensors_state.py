@@ -223,3 +223,87 @@ def test_save_generator_still_rejects_other_keys_missing_from_source(tmp_path, d
 
     weight_map, _ = _read_output(tmp_path / "not-strict")
     assert set(weight_map) == {*weights, _BIAS}
+
+
+@pytest.mark.usefixtures("single_process")
+@pytest.mark.parametrize("distributed_save", [False, True], ids=["rank0-save", "distributed-save"])
+def test_plain_export_omits_only_encoded_scale_companions(tmp_path, distributed_save):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    encoded = {
+        "fp8.weight": torch.ones((2, 4), dtype=torch.float8_e4m3fn),
+        "fp8.weight_scale_inv": torch.ones((1, 1)),
+        "fp4.weight": torch.zeros((2, 4), dtype=torch.int8),
+        "fp4.scale": torch.ones((2, 1)),
+    }
+    retained = {
+        "learned.weight": torch.arange(8.0).reshape(2, 4),
+        "learned.scale": torch.tensor([1.25, 2.5]),
+        "inverse.weight": torch.ones((2, 4)),
+        "inverse.weight_scale_inv": torch.tensor([0.5, 0.25]),
+        "hc_scale": torch.tensor([1.000000119], dtype=torch.float32),
+        "standalone.scale": torch.tensor([0.125, 2.0], dtype=torch.float32),
+    }
+    weight_map = {}
+    for filename, tensors in (("encoded.safetensors", encoded), ("retained.safetensors", retained)):
+        save_file(tensors, source_dir / filename)
+        weight_map.update(dict.fromkeys(tensors, filename))
+    (source_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    source = SafeTensorsStateSource(source_dir)
+    ignored = source.encoded_scale_keys(packed_weights=True)
+    assert ignored == {"fp8.weight_scale_inv", "fp4.scale"}
+    expected = {
+        **retained,
+        "fp8.weight": torch.arange(8, dtype=torch.bfloat16).reshape(2, 4),
+        "fp4.weight": torch.arange(16, dtype=torch.bfloat16).reshape(2, 8),
+    }
+    source.save_generator(
+        iter(expected.items()),
+        tmp_path / "out",
+        distributed_save=distributed_save,
+        ignored_source_keys=ignored,
+    )
+    index, actual = _read_output(tmp_path / "out")
+    assert set(index) == set(expected)
+    for name, value in expected.items():
+        assert actual[name].dtype == value.dtype
+        torch.testing.assert_close(actual[name], value, rtol=0, atol=0)
+    assert set(source.get_all_keys()) == set(weight_map)
+    # Matching names alone must not make learned floating-point scales optional.
+    for missing in ("learned.scale", "inverse.weight_scale_inv", "standalone.scale"):
+        with pytest.raises(RuntimeError):
+            source.save_generator(
+                ((key, value) for key, value in expected.items() if key != missing),
+                tmp_path / ("missing-" + missing),
+                distributed_save=distributed_save,
+                ignored_source_keys=ignored,
+            )
+
+
+@pytest.mark.parametrize("layout", ["ambiguous", "unsupported-storage"])
+def test_encoded_scale_inspection_refuses_invalid_pairs(tmp_path, layout):
+    tensors = {"linear.weight": torch.ones((2, 4)), "linear.scale": torch.ones(2)}
+    if layout == "ambiguous":
+        tensors["linear.weight_scale_inv"] = torch.ones(2)
+    else:
+        tensors["linear.weight"] = torch.ones((2, 4), dtype=torch.int32)
+    save_file(tensors, tmp_path / "model.safetensors")
+    with pytest.raises(ValueError):
+        SafeTensorsStateSource(tmp_path).encoded_scale_keys()
+
+
+@pytest.mark.usefixtures("single_process")
+@pytest.mark.parametrize("distributed_save", [False, True])
+@pytest.mark.parametrize(
+    "renames", [{"missing": "plain"}, {"a.weight": "b.weight"}, {"a.weight": ""}]
+)
+def test_save_rejects_invalid_source_key_renames(tmp_path, distributed_save, renames):
+    weights = _write_source(tmp_path / "source", sharded=True)
+    source = SafeTensorsStateSource(tmp_path / "source")
+    with pytest.raises(ValueError, match="rename"):
+        source.save_generator(
+            iter(weights.items()),
+            tmp_path / "output",
+            distributed_save=distributed_save,
+            source_key_renames=renames,
+        )

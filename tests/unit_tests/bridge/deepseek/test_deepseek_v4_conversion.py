@@ -442,7 +442,7 @@ class TestDeepSeekV4WeightRoundTrip:
         return bridge, models
 
     @staticmethod
-    def _export(bridge, models, weight_dtype=None):
+    def _export(bridge, models, weight_dtype="source"):
         return dict(
             bridge.export_hf_weights(
                 models, cpu=True, show_progress=False, weight_dtype=weight_dtype

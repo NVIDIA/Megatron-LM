@@ -20,7 +20,7 @@
 
 Beam uses grouped sigmoid routing, sandwich norms, depth-scaled residuals,
 full-width attention gates, SSMax on NoPE layers, and fp32 logit soft-capping.
-Router parameters remain fp32; export with ``weight_dtype=None`` preserves them.
+Router parameters remain fp32; export with ``weight_dtype="megatron"`` preserves them.
 The expert-bias update rate defaults to zero for checkpoint fine-tuning. The modules
 Megatron-Core lacks for these features live in :mod:`.modeling_beam`.
 
@@ -28,14 +28,17 @@ The Megatron model is a ``HybridModel`` with two hybrid layers per Beam layer ``
 attention at ``decoder.layers.{2i}`` and the dense MLP or MoE at ``decoder.layers.{2i+1}``.
 """
 
+from collections import defaultdict
 from typing import Any, Collection, Mapping
 
 import torch
+from safetensors import safe_open
 
 from megatron.bridge.conversion import quantization_utils
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.conversion.param_mapping import AutoMapping, GatedMLPMapping
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.beam.beam_config import BeamModelConfig
 from megatron.bridge.models.beam.beam_mappings import BeamQKVGateMapping
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
@@ -268,6 +271,27 @@ class BeamBridge(MegatronModelBridge):
     FP8_WEIGHT_SCALE_SUFFIX = "_scale"
     # Imports dequantize those weights and exports write plain ones, so saving skips the scales.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = (f".weight{FP8_WEIGHT_SCALE_SUFFIX}",)
+
+    def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str] | None:
+        """Identify FP8_DYNAMIC companions without omitting learned floating scales."""
+        source = getattr(getattr(hf_pretrained, "state", None), "source", None)
+        if not isinstance(source, SafeTensorsStateSource):
+            return None
+        encoded = super().hf_source_encoding_scale_keys(hf_pretrained) or set()
+        pairs = defaultdict(list)
+        for scale in source.key_to_filename_map:
+            if not scale.endswith(".weight_scale"):
+                continue
+            weight = scale.removesuffix(self.FP8_WEIGHT_SCALE_SUFFIX)
+            if weight in source.key_to_filename_map:
+                pairs[source.key_to_filename_map[weight]].append((weight, scale))
+        for filename, weights in pairs.items():
+            with safe_open(source.path / filename, framework="pt", device="cpu") as handle:
+                for weight, scale in weights:
+                    storage = handle.get_slice((source.key_prefix or "") + weight).get_dtype()
+                    if storage.startswith("F8_"):
+                        encoded.add(scale)
+        return encoded
 
     @staticmethod
     def get_hf_import_param_names(

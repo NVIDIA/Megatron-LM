@@ -502,7 +502,8 @@ class TestBailingMoeV2HFExport:
     """An export includes the releases' remote code, or fails before writing anything."""
 
     @pytest.mark.parametrize("with_source", [False, True])
-    def test_export_without_trusting_remote_code_raises(self, tmp_path, with_source):
+    @pytest.mark.parametrize("weight_dtype", ["source", "megatron"])
+    def test_export_without_trusting_remote_code_raises(self, tmp_path, with_source, weight_dtype):
         bridge = AutoBridge.from_hf_config(_remote_toy_config())
         source = None
         if with_source:
@@ -511,11 +512,15 @@ class TestBailingMoeV2HFExport:
         output = tmp_path / "export"
 
         with (
-            patch.object(bridge, "save_hf_weights"),
-            pytest.raises(ValueError, match="trust_remote_code=True"),
+            patch.object(bridge, "save_hf_weights") as save_weights,
+            pytest.raises(
+                RuntimeError,
+                match="HF artifact export failed: ValueError: .*trust_remote_code=True",
+            ),
         ):
-            bridge.save_hf_pretrained([], output, source_path=source)
+            bridge.save_hf_pretrained([], output, source_path=source, weight_dtype=weight_dtype)
 
+        save_weights.assert_not_called()
         assert not output.exists()
 
     def test_export_with_the_source_remote_code_reloads(self, tmp_path, monkeypatch):
