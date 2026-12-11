@@ -172,9 +172,9 @@ def is_activation_recomputing() -> bool:
 
 
 @contextlib.contextmanager
-def _checkpointing_scope(enabled: bool = True) -> Iterator[None]:
+def _checkpointing_scope() -> Iterator[None]:
     """Only the outermost checkpoint clears the flag on exit."""
-    if not enabled or is_checkpointing():
+    if is_checkpointing():
         yield
         return
 
@@ -298,25 +298,21 @@ def checkpoint(
     When grad is disabled, call the function directly without saving or splitting its inputs.
     A direct call inside another checkpoint remains part of the enclosing recomputation.
     """
-    from megatron.core.transformer.cuda_graphs import (
-        checkpoint_graph_recording,
-        is_graph_capturing,
-        is_graph_warmup,
-    )
+    from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
 
     # Skip checkpointing during CUDA graph warmup and capture, matching the behavior of
     # CheckpointWithoutOutput. The graph captures all ops directly; recomputation cannot
     # run inside a captured graph.
     if is_graph_warmup() or is_graph_capturing():
         return function(*args)
-    with checkpoint_graph_recording():
-        if not torch.is_grad_enabled():
-            # An inner checkpoint in an output-discarding region will be replayed with
-            # grads enabled. Its forward must see the same checkpoint flag on both passes.
-            nested = _RECORDING_WITHOUT_OUTPUT.get() or is_activation_recomputing()
-            with _checkpointing_scope(enabled=nested):
+    if not torch.is_grad_enabled():
+        # An inner checkpoint in an output-discarding region will be replayed with
+        # grads enabled. Its forward must see the same checkpoint flag on both passes.
+        if _RECORDING_WITHOUT_OUTPUT.get() or is_activation_recomputing():
+            with _checkpointing_scope():
                 return function(*args)
-        return CheckpointFunction.apply(function, distribute_saved_activations, *args)
+        return function(*args)
+    return CheckpointFunction.apply(function, distribute_saved_activations, *args)
 
 
 class _RegionState(enum.Enum):

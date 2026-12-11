@@ -6,12 +6,10 @@ import inspect
 import logging
 import math
 import os
-import threading
 import time
 from collections import defaultdict
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
-from contextvars import ContextVar
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 from enum import Enum
@@ -19,7 +17,7 @@ from functools import partial
 from itertools import chain, zip_longest
 from math import ceil
 from typing import Any, Dict, List
-from weakref import WeakKeyDictionary, WeakSet, ref
+from weakref import WeakKeyDictionary, WeakSet
 
 import torch
 from torch.utils._pytree import tree_flatten as tree_flatten_pyt
@@ -110,10 +108,6 @@ except:
 
 _IS_GRAPH_CAPTURING = False
 _IS_GRAPH_WARMUP = False
-_IN_CHECKPOINT_FORWARD = ContextVar("in_checkpoint_forward", default=False)
-_GRAPH_RECORDING_ROLLBACK: ContextVar["_RecordingAttempt | None"] = ContextVar(
-    "graph_recording_rollback", default=None
-)
 _CUDA_GRAPH_STREAM_POOL_SIZE = 3
 _CUDA_GRAPH_STREAM_POOLS = None
 _CUDA_GRAPH_STREAM_NEXT_SLOT = 0
@@ -179,23 +173,6 @@ def _get_tensor_alias_chain(tensor):
     return aliases
 
 
-def _restore_cudagraph_buffer_metadata(metadata, flags, aliases):
-    """Restore the recording-time fields and view bindings of a discarded graph."""
-    (
-        metadata.is_cudagraph_input,
-        metadata.is_saved_for_backward,
-        metadata.input_use_count,
-        metadata.cudagraph_reuse_ref_count,
-    ) = flags
-    for tensor_ref, previous in aliases:
-        tensor = tensor_ref()
-        if tensor is not None and getattr(tensor, "cg_buffer_metadata", None) is metadata:
-            if previous is None:
-                del tensor.cg_buffer_metadata
-            else:
-                tensor.cg_buffer_metadata = previous
-
-
 def _apply_cudagraph_buffer_metadata(tensor, *, is_output=False):
     """Attach one shared CUDA graph metadata object to a tensor and its base chain."""
     aliases = _get_tensor_alias_chain(tensor)
@@ -210,22 +187,6 @@ def _apply_cudagraph_buffer_metadata(tensor, *, is_output=False):
         )
     elif metadata is None:
         metadata = CudagraphBufferMetadata()
-    rollback = _GRAPH_RECORDING_ROLLBACK.get()
-    if rollback is not None:
-        # A following module may consume the same input or return a view of it.
-        # Keep its old counts and alias bindings without retaining the activations.
-        flags = (
-            metadata.is_cudagraph_input,
-            metadata.is_saved_for_backward,
-            metadata.input_use_count,
-            metadata.cudagraph_reuse_ref_count,
-        )
-        bindings = [
-            (ref(alias), previous)
-            for alias in aliases
-            if (previous := getattr(alias, "cg_buffer_metadata", None)) is not metadata
-        ]
-        rollback.callback(_restore_cudagraph_buffer_metadata, metadata, flags, bindings)
     for alias in aliases:
         alias.cg_buffer_metadata = metadata
     return metadata
@@ -327,119 +288,6 @@ def no_gc_during_capture(freeze: bool = False):
             gc.unfreeze()
         if gc_was_enabled:
             gc.enable()
-
-
-class _RecordingAttempt:
-    """Provisional graph-recording scope that commits or rolls back as one unit.
-
-    Completed inner attempts transfer their rollback stack to their enclosing
-    attempt so a failing outer checkpoint can still unwind them. Autograd
-    backward nodes retain a reference to their forward's attempt because CUDA
-    backward runs on an engine worker thread that does not inherit ContextVars.
-    """
-
-    def __init__(self, parent: "_RecordingAttempt | None" = None):
-        self._parent = parent
-        self._stack = ExitStack()
-        self._lock = threading.Lock()
-        self._promoted = False
-        self._closed = False
-
-    def active_owner(self) -> "_RecordingAttempt | None":
-        """Return the active attempt currently owning this recording, or None if finalized."""
-        attempt: _RecordingAttempt | None = self
-        while attempt is not None:
-            with attempt._lock:
-                if attempt._promoted:
-                    attempt = attempt._parent
-                    continue
-                return None if attempt._closed else attempt
-        return None
-
-    def callback(self, func, *args, **kwargs) -> bool:
-        """Register a rollback callback on the active owner; return False if finalized."""
-        while True:
-            owner = self.active_owner()
-            if owner is None:
-                return False
-            with owner._lock:
-                if owner._promoted:
-                    continue
-                if owner._closed:
-                    return False
-                owner._stack.callback(func, *args, **kwargs)
-                return True
-
-    def commit(self) -> None:
-        """Promote callbacks into the parent attempt, or finalize them as durable."""
-        with self._lock:
-            if self._closed or self._promoted:
-                return
-            parent = self._parent
-            completed = self._stack.pop_all()
-            if parent is None:
-                self._closed = True
-                return
-            self._promoted = True
-        parent.callback(completed.close)
-
-    def rollback(self) -> None:
-        """Unwind all callbacks registered on this attempt."""
-        with self._lock:
-            if self._closed or self._promoted:
-                return
-            self._closed = True
-            pending = self._stack.pop_all()
-        pending.close()
-
-
-def _remove_by_identity(items: list[Any], item: Any) -> None:
-    """Remove one item by object identity if it is still present."""
-    for idx in range(len(items) - 1, -1, -1):
-        if items[idx] is item:
-            del items[idx]
-            return
-
-
-def _append_with_rollback(
-    items: list[Any], item: Any, rollback: _RecordingAttempt | None = None
-) -> None:
-    """Append an item, registering its rollback removal before publishing it."""
-    if rollback is not None:
-        rollback.callback(_remove_by_identity, items, item)
-    items.append(item)
-
-
-@contextmanager
-def checkpoint_graph_recording() -> Iterator[None]:
-    """Keep eval recording active through a checkpoint and discard it if the forward fails."""
-    if _CudagraphGlobalRecord.cudagraph_created:
-        yield
-        return
-
-    token = _IN_CHECKPOINT_FORWARD.set(True)
-    try:
-        with _graph_recording_attempt():
-            yield
-    finally:
-        _IN_CHECKPOINT_FORWARD.reset(token)
-
-
-@contextmanager
-def _graph_recording_attempt() -> Iterator[None]:
-    """Keep an inner recording provisional until its caller returns successfully."""
-    attempt = _RecordingAttempt(_GRAPH_RECORDING_ROLLBACK.get())
-    token = _GRAPH_RECORDING_ROLLBACK.set(attempt)
-    succeeded = False
-    try:
-        yield
-        succeeded = True
-    finally:
-        _GRAPH_RECORDING_ROLLBACK.reset(token)
-        if succeeded:
-            attempt.commit()
-        else:
-            attempt.rollback()
 
 
 def is_graph_capturing():
@@ -816,9 +664,6 @@ class _CudagraphGlobalRecord:
                 _tag_cudagraph_buffer_saved_for_backward(tensor)
             return original_save_for_backward(ctx, *tensors)
 
-        rollback = _GRAPH_RECORDING_ROLLBACK.get()
-        if rollback is not None:
-            rollback.callback(cls._disable_saved_tensors_observer)
         cls._saved_tensors_observer = (original_save_for_backward, observing_save_for_backward)
         function_ctx.save_for_backward = observing_save_for_backward
 
@@ -837,27 +682,17 @@ class _CudagraphGlobalRecord:
     @classmethod
     def record_fwd_graph(cls, runner, args, kwargs, out):
         """Record a fwd graph to 'cudagraph_record"""
-        rollback = _GRAPH_RECORDING_ROLLBACK.get()
-        if rollback is not None:
-            rollback.callback(setattr, runner, "fwd_graph_recorded", False)
-        _append_with_rollback(cls.cudagraph_record, (runner, "fwd", args, kwargs, out), rollback)
+        cls.cudagraph_record.append((runner, "fwd", args, kwargs, out))
 
     @classmethod
-    def record_bwd_graph(cls, runner, rollback: _RecordingAttempt | None = None):
+    def record_bwd_graph(cls, runner):
         """Record a bwd graph to 'cudagraph_record"""
-        if rollback is not None:
-            rollback.callback(setattr, runner, "bwd_graph_recorded", False)
-        _append_with_rollback(cls.cudagraph_record, (runner, "bwd"), rollback)
+        cls.cudagraph_record.append((runner, "bwd"))
 
     @classmethod
     def record_val_graph(cls, runner, args, kwargs):
         """Record a forward-only validation graph to 'cudagraph_val_record'."""
-        rollback = _GRAPH_RECORDING_ROLLBACK.get()
-        if rollback is not None:
-            rollback.callback(setattr, runner, "fwd_graph_recorded", False)
-        _append_with_rollback(
-            cls.cudagraph_val_record, (runner, "fwd", args, kwargs, None), rollback
-        )
+        cls.cudagraph_val_record.append((runner, "fwd", args, kwargs, None))
 
     @classmethod
     def create_cudagraphs(cls):
@@ -1189,7 +1024,6 @@ class _CudagraphRecordNode(torch.autograd.Function):
         ), "Tried calling the fwd cudagraph when the bwd cudagraph was expected to be called next!"
 
         ctx.runner = runner
-        ctx.recording_attempt = _GRAPH_RECORDING_ROLLBACK.get()
         return inputs
 
     @staticmethod
@@ -1203,7 +1037,7 @@ class _CudagraphRecordNode(torch.autograd.Function):
         ), "Tried calling the bwd cudagraph when the fwd cudagraph was expected to be called next!"
         runner.status = _GraphStatus.FWD_READY
         if not runner.bwd_graph_recorded:
-            _CudagraphGlobalRecord.record_bwd_graph(runner, rollback=ctx.recording_attempt)
+            _CudagraphGlobalRecord.record_bwd_graph(runner)
             runner.bwd_graph_recorded = True
 
         return None, grads
@@ -1430,6 +1264,8 @@ class _CudaGraphRunner(torch.nn.Module):
                 self.stream = _get_cuda_graph_stream()
                 self.fwd_completion_event = torch.cuda.Event(external=True, interprocess=True)
                 self.bwd_completion_event = torch.cuda.Event(external=True, interprocess=True)
+                # Registered for finalize_model_grads to wait on (Phase 2 fence).
+                _GTP_RUNNER_STREAMS.append(self.stream)
 
             if self.fp8_enabled:
                 from megatron.core.fp8_utils import get_fp8_recipe  # to avoid circular import
@@ -1442,11 +1278,6 @@ class _CudaGraphRunner(torch.nn.Module):
 
                 self.fp4_recipe = get_fp4_recipe(self.base_module.config)
                 _set_skip_fp8_weight_update_tensor(False)
-
-            if self.gtp_remat:
-                # Registered for finalize_model_grads to wait on (Phase 2 fence) once
-                # runner setup completes, so a failed quantization init leaves no orphan.
-                _GTP_RUNNER_STREAMS.append(self.stream)
 
     def _wait_side_streams(self, side_streams):
         """Wait for side streams that carried work owned by one capture tracker.
@@ -2417,16 +2248,6 @@ class CudaGraphManager(torch.nn.Module):
                 # Only hooks from Mcore DDP, which take no args, should be called at this point.
                 hook(module)
 
-    def _append_runner(self, runner: _CudaGraphRunner, training: bool | None) -> None:
-        """Append a runner to this manager, tying GTP stream cleanup to provisional rollback."""
-        if training is not None:
-            rollback = _GRAPH_RECORDING_ROLLBACK.get()
-            if rollback is not None and getattr(runner, "gtp_remat", False):
-                rollback.callback(_remove_by_identity, _GTP_RUNNER_STREAMS, runner.stream)
-            _append_with_rollback(self.cudagraph_runners, runner, rollback)
-        else:
-            self.cudagraph_runners.append(runner)
-
     def get_cudagraph_runner(
         self, megatron_module, args, kwargs, reuse_cudagraphs, cache_key=None, training=None
     ):
@@ -2484,7 +2305,7 @@ class CudaGraphManager(torch.nn.Module):
                         runner.training = False
                     if self._num_warmup_steps is not None:
                         runner.num_warmup_steps = self._num_warmup_steps
-                    self._append_runner(runner, training)
+                    self.cudagraph_runners.append(runner)
                     if cache_key is not None:
                         self.custom_cudagraphs_lookup_table[cache_key] = runner
         else:
@@ -2504,7 +2325,7 @@ class CudaGraphManager(torch.nn.Module):
                     self.func,
                     self.need_backward,
                 )
-                self._append_runner(runner, training)
+                self.cudagraph_runners.append(runner)
 
         if runner.mempool is None:
             runner.mempool = CudaGraphManager.global_mempool
@@ -2630,25 +2451,23 @@ class CudaGraphManager(torch.nn.Module):
 
                 # Now replay the graph
                 out = runner.replay_graph_capture(self.is_first_microbatch, args, kwargs)
-            elif self.training or is_in_checkpoint_fwd or _IN_CHECKPOINT_FORWARD.get():
-                # A caller may catch an exception from this manager and continue its checkpoint.
-                with _graph_recording_attempt():
-                    runner = self.get_cudagraph_runner(
-                        megatron_module, args, kwargs, self.reuse_cudagraphs, training=True
-                    )
-                    val_runner = None
-                    if (
-                        self.capture_eval_graphs
-                        and runner.grad_enabled
-                        and not runner.fwd_graph_recorded
-                    ):
-                        # With PP, each microbatch records its own training runner with the same
-                        # signature. They share one validation runner, found by this lookup.
-                        with torch.no_grad():
-                            val_runner = self.get_cudagraph_runner(
-                                megatron_module, args, kwargs, True, training=False
-                            )
-                    out = runner.record_graph_capture(args, kwargs, val_runner=val_runner)
+            elif self.training or is_in_checkpoint_fwd:
+                runner = self.get_cudagraph_runner(
+                    megatron_module, args, kwargs, self.reuse_cudagraphs, training=True
+                )
+                val_runner = None
+                if (
+                    self.capture_eval_graphs
+                    and runner.grad_enabled
+                    and not runner.fwd_graph_recorded
+                ):
+                    # With PP, each microbatch records its own training runner with the same
+                    # signature. They share one validation runner, found by this lookup.
+                    with torch.no_grad():
+                        val_runner = self.get_cudagraph_runner(
+                            megatron_module, args, kwargs, True, training=False
+                        )
+                out = runner.record_graph_capture(args, kwargs, val_runner=val_runner)
             else:
                 # No cudagraphs were found in training mode with grad disabled, so fallback to
                 # eager since autograd is needed to correctly trace the backward graph.
@@ -2660,19 +2479,9 @@ class CudaGraphManager(torch.nn.Module):
         self.is_first_microbatch = False
         # If forward only, next replay should be a forward pass as well
         if is_inference_mode or not torch.is_grad_enabled() or not runner.fwd_graph_recorded:
-            next_status = _GraphStatus.FWD_READY
+            runner.status = _GraphStatus.FWD_READY
         else:
-            next_status = _GraphStatus.BWD_READY
-        if (
-            not _CudagraphGlobalRecord.cudagraph_created
-            and not is_inference_mode
-            and not self._inline_capture
-            and runner.status != next_status
-        ):
-            rollback = _GRAPH_RECORDING_ROLLBACK.get()
-            if rollback is not None:
-                rollback.callback(setattr, runner, "status", runner.status)
-        runner.status = next_status
+            runner.status = _GraphStatus.BWD_READY
 
         return out
 
