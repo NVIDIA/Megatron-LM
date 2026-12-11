@@ -14,6 +14,9 @@
 
 """DeviceMesh helpers for experimental Megatron-FSDP."""
 
+import functools
+import math
+
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
@@ -35,6 +38,27 @@ def mesh_axis_index(mesh: DeviceMesh, axis: MeshAxis) -> int:
     if dim_names is None or axis not in dim_names:
         raise ValueError(f"Mesh axis {axis!r} is not present in mesh dim names {dim_names}.")
     return dim_names.index(axis)
+
+
+@functools.cache
+def _barrier_channels(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """Per-axis symmetric-memory barrier channels for a mesh of ``shape``.
+
+    Handles of one allocation share its signal pad across groups, and a barrier over a
+    group of size ``w`` on channel ``c`` uses signal slots ``[w * c, w * c + w)``. Each axis
+    gets the first channel whose slots start after the previous axis's.
+    """
+    channels, start = [], 0
+    for size in shape:
+        channel = math.ceil(start / size)
+        channels.append(channel)
+        start = (channel + 1) * size
+    return tuple(channels)
+
+
+def barrier_channel(mesh: DeviceMesh, axis: MeshAxis) -> int:
+    """Symmetric-memory barrier channel of ``axis``; see ``_barrier_channels``."""
+    return _barrier_channels(tuple(mesh.shape))[mesh_axis_index(mesh, axis)]
 
 
 def get_shard_ranks(mesh: DeviceMesh, placements: tuple[Placement, ...]) -> list[int]:

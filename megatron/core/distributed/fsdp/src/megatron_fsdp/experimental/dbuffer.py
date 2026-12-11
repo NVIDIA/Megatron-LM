@@ -27,6 +27,7 @@ from torch.distributed.tensor.placement_types import Placement
 
 from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
+from .mesh_utils import barrier_channel
 from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
 from .uneven_all_gather import symmetric_all_gather
@@ -569,7 +570,11 @@ class DBuffer:
                 )
             elif out.is_symmetric_memory:
                 symmetric_all_gather(
-                    inp.local_buffer, out.local_buffer, inp.offset - out.offset, group, axis
+                    inp.local_buffer,
+                    out.local_buffer,
+                    inp.offset - out.offset,
+                    group,
+                    barrier_channel(self.mesh, axis),
                 )
             else:
                 chunks = self._peer_chunks(view, input_placements, axis)
