@@ -118,6 +118,8 @@ main() {
                 "--no-install-package" "torch"
                 "--no-install-package" "torchvision"
                 "--no-install-package" "triton"
+                # FlashAttention-2 is compiled into the NGC base image; pyproject.toml only records its version.
+                "--no-install-package" "flash-attn"
                 "--no-install-package" "nvidia-cublas-cu12"
                 "--no-install-package" "nvidia-cuda-cupti-cu12"
                 "--no-install-package" "nvidia-cuda-nvrtc-cu12"

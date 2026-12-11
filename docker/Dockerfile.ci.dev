@@ -159,6 +159,7 @@ RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS}-cudnn-fe-1.33,targ
         --no-install-package torch \
         --no-install-package torchvision \
         --no-install-package triton \
+        --no-install-package flash-attn \
         --no-install-package mamba-ssm \
         --no-install-package transformer-engine-cu12 \
         --no-install-package nvidia-cublas-cu12 \
@@ -180,16 +181,30 @@ RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS}-cudnn-fe-1.33,targ
     uv --no-config pip uninstall --python "${FA4_BASE_PYTHON}" --break-system-packages flash-attn-4
     # Explicit FA4 configurations have no fallback if TE rejects the installed backend.
     python - <<'PY'
+import tomllib
 from importlib.metadata import distribution
 from pathlib import Path
 
 import flash_attn.cute
+from packaging.version import Version
 from transformer_engine.pytorch.attention.dot_product_attention.utils import FlashAttentionUtils
 
 assert FlashAttentionUtils.v4_is_installed, f"TE could not load FA4 {FlashAttentionUtils.fa4_version}"
 loaded_fa4 = Path(flash_attn.cute.__file__).resolve()
 locked_fa4 = Path(distribution("flash-attn-4").locate_file("flash_attn/cute/__init__.py")).resolve()
 assert loaded_fa4 == locked_fa4, f"FA4 import {loaded_fa4} does not match locked wheel {locked_fa4}"
+
+# FA2 comes from the base image (--no-install-package flash-attn above); uv.lock records its version.
+locked_fa2 = next(
+    package["version"]
+    for package in tomllib.loads(Path("/workspace/uv.lock").read_text())["package"]
+    if package["name"] == "flash-attn"
+)
+base_fa2 = distribution("flash-attn").version
+assert Version(base_fa2).public == locked_fa2, (
+    f"Base image FA2 {base_fa2} does not match the flash-attn=={locked_fa2} pin in pyproject.toml; "
+    "update the pin and uv.lock together with the base image"
+)
 PY
 
     # NCCL EP embeds its build-time JIT header path in Transformer Engine. Persist the headers

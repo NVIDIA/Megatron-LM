@@ -120,6 +120,11 @@ dev = [
     "av",
     "Pillow>=13.0.0",
     "flashinfer-python>=0.7.6,<0.8.0",
+    # FlashAttention-2 is compiled into the NGC PyTorch base image
+    # (docker/.ngc_version.dev ships 2.8.3.post1+git91ffc2ac7c) and is not reinstalled:
+    # docker/Dockerfile.ci.dev passes --no-install-package flash-attn and checks that the
+    # image matches this pin. Bump it together with the base image.
+    "flash-attn==2.8.3.post1",
     "flash-attn-4[cu13]==4.0.0b34",
     "nvidia-cudnn-frontend[cutedsl]==1.33.0",
     # Optional Liger backends; its Triton dependency only ships Linux wheels.
@@ -292,6 +297,12 @@ requires-dist = [
     "nvdlfw-inspect",
     "nvidia-cudnn-frontend>=1.31.0",
 ]
+
+# flash-attn only publishes an sdist; give uv its metadata so locking does not need to build it.
+[[tool.uv.dependency-metadata]]
+name = "flash-attn"
+version = "2.8.3.post1"
+requires-dist = ["torch", "einops"]
 
 [[tool.uv.dependency-metadata]]
 name = "fast-hadamard-transform"
