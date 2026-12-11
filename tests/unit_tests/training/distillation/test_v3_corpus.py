@@ -178,7 +178,7 @@ def test_corpus_writers_publish_chunks_that_jobs_rewrite_from_their_start(
             codec.capture_batch(inputs(list(range(start, end)))), metadata["contract"]
         )
         batch = arrow.samples_batch(*record, vocab_size=len(TEST_VOCAB))
-        saver._pending_writes = collections.OrderedDict({(start, end): {"batch": batch}})
+        saver._buffer_record({"start": start, "end": end, "batch": batch})
 
     stage(0, 16)
     request = saver.take_pending_data()

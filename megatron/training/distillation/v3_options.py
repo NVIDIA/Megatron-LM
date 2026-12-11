@@ -13,7 +13,11 @@ _STATE_ALIASES = {
     "logits_load_corpus_manifest_hash": "offline_kd_corpus_manifest_hash",
     "logits_save_corpus_samples": "offline_kd_corpus_samples",
 }
-_SAVE_ALIASES = {"directory": "directory", "corpus_source": "corpus_source"}
+_SAVE_ALIASES = {
+    "directory": "directory",
+    "corpus_source": "corpus_source",
+    "shared_memory_gb": "shared_memory_gb",
+}
 _LOAD_ALIASES = {
     "directory": "directory",
     "format": "format",

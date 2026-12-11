@@ -4,6 +4,7 @@
 
 import json
 import multiprocessing as mp
+import os
 import uuid
 from collections import OrderedDict
 from typing import Any, Callable
@@ -14,7 +15,7 @@ import torch.distributed as dist
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training import get_tensorboard_writer, get_tokenizer
 
-from .format.arrow import samples_batch, share_schemas, write_file
+from .format.arrow import samples_batch, share_schemas
 from .format.contract import LOGPROB_SENTINEL
 from .logits_saver import LogitsSaverHooks
 from .v3_format import MAX_VOCAB_SIZE, capture_batch, finalize_record, join_inputs, tail_logprob
@@ -56,6 +57,7 @@ class PairedLogitsSaver(LogitsSaverHooks):
         self._result_manager = mp.Manager() if self.tp_rank == self.cp_rank == 0 else None
         self._results = self._result_manager.dict() if self._result_manager else None
         self._last_flush = None
+        self._shared_buffer = None
 
     def initialize(self) -> None:
         """Initialize metadata after checkpoint restoration, once per run."""
@@ -220,9 +222,27 @@ class PairedLogitsSaver(LogitsSaverHooks):
                     iteration,
                 )
             record = self._iteration_records
-            self._pending_writes[(record["start"], record["end"])] = record
+            self._buffer_record(record)
             self._iteration_records = None
         self._topp_kept_counts.clear()
+
+    def _buffer_record(self, record: dict) -> None:
+        """Keep iteration data in shared memory and only sample cursors in Python."""
+        batch = record["batch"]
+        if batch.num_rows:
+            from .v3_buffer import SharedFlushBuffer
+
+            if getattr(self, "_shared_buffer", None) is None:
+                gib = getattr(get_args(), "logits_save_shared_memory_gb", None)
+                self._shared_buffer = SharedFlushBuffer(
+                    max_bytes=int(gib * (1 << 30)) if gib is not None else None,
+                    failure_event=getattr(self, "_failure_event", None),
+                )
+            self._shared_buffer.append(batch)
+        self._pending_writes[(record["start"], record["end"])] = {
+            "start": record["start"],
+            "end": record["end"],
+        }
 
     def take_pending_data(self) -> tuple:
         """Transfer ownership of one flush to the existing persistent async checkpoint worker."""
@@ -240,43 +260,54 @@ class PairedLogitsSaver(LogitsSaverHooks):
                 "writers": self.dp_size,
                 "writer_mbs": get_args().micro_batch_size,
             }
+        buffer = getattr(self, "_shared_buffer", None)
+        shared = buffer.take() if task is not None and buffer is not None else None
         self._last_flush = task
-        return self.save_dir, writes, self._meta_bytes, task, self._results, self._failure_event
+        return self.save_dir, shared, self._meta_bytes, task, self._results, self._failure_event
 
     @staticmethod
     def _write_batched_tar(
         root: str,
-        writes: OrderedDict,
+        shared: dict | None,
         metadata: bytes,
         task: dict | None,
         results: Any,
         failure_event: Any,
     ) -> None:
-        """Upload this writer's part of a flush and report its index, without reading it back.
+        """Stage and upload this writer's part, reporting only completed uploads.
 
         A writer with no rows (a corpus writer holding only final-batch fillers) reports
         no part.
         """
         if task is None:
             return
+        staged = None
         try:
             if root.startswith("msc://"):
                 # Persistent workers do not inherit the main process's feature flags.
                 from megatron.core.msc_utils import MultiStorageClientFeature
 
                 MultiStorageClientFeature.enable()
-            batches = [record["batch"] for record in writes.values() if record["batch"].num_rows]
             part = None
-            if batches:
-                data, index = write_file(batches, json.loads(metadata))
+            if shared is not None:
+                from .v3_buffer import stage_shared_file
+
+                staged = stage_shared_file(shared, metadata)
                 path = part_name(task["writer"])
-                Storage(root).write(f"{task['directory']}/{path}", data)
-                part = {"path": path, **index}
+                Storage(root).upload_file(f"{task['directory']}/{path}", staged["local_path"])
+                part = {"path": path, **staged["index"]}
             results[task["key"]] = {**task, "part": part}
         except Exception:
+            if staged is not None:
+                print(f"Offline KD v3 retained failed upload: {staged['local_path']}", flush=True)
             if failure_event is not None:
                 failure_event.set()
             raise
+        if shared is not None:
+            try:
+                os.unlink(staged["local_path"])
+            except OSError as error:
+                print(f"WARNING: could not remove offline KD staging file: {error}", flush=True)
 
     def _publish_flush(self, start: int, end: int, reports: list[dict]) -> None:
         """Publish a replay flush's index once every writer has uploaded its part."""
@@ -362,6 +393,10 @@ class PairedLogitsSaver(LogitsSaverHooks):
         """Release registered hooks and shut down the result manager (idempotent)."""
         if getattr(self, "_hook_handles", None) or getattr(self, "_loss_overrides", None):
             self.remove_hooks()
+        buffer = getattr(self, "_shared_buffer", None)
+        if buffer is not None:
+            self._shared_buffer = None
+            buffer.close()
         manager = getattr(self, "_result_manager", None)
         if manager is not None:
             self._result_manager = None

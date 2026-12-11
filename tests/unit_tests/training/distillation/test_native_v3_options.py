@@ -95,6 +95,22 @@ def test_native_corpus_paths_are_derived_once_without_rewriting_the_recipe(nativ
     assert legacy.logits_save_corpus_root == "/dump"
 
 
+def test_shared_memory_budget_routes_from_native_recipe(native_options):
+    cfg, _ = native_options
+    save = LogitsSaveConfig(directory="/dump", shared_memory_gb=3.5)
+    cfg.offline_distillation = OfflineDistillationConfig(teacher_save=save)
+    options = v3_options.get_args()
+    assert options.logits_save_shared_memory_gb == 3.5
+    save.shared_memory_gb = 6.0
+    assert options.logits_save_shared_memory_gb == 6.0
+
+
+@pytest.mark.parametrize("budget", [0.0, -1.0, float("inf"), float("nan")])
+def test_shared_memory_budget_rejects_invalid_limits(budget):
+    with pytest.raises(ValueError, match="shared_memory_gb"):
+        LogitsSaveConfig(directory="/dump", shared_memory_gb=budget).validate()
+
+
 def test_native_cursor_and_plan_identity_belong_to_train_state(native_options):
     cfg, state = native_options
     cfg.offline_distillation = OfflineDistillationConfig(

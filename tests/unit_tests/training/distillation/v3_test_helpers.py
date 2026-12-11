@@ -2,6 +2,7 @@
 
 """Shared helpers and fixtures for offline KD v3 unit tests."""
 
+import collections
 import contextlib
 import json
 import threading
@@ -504,12 +505,27 @@ def build_loader_iterator(args: types.SimpleNamespace, consumed: int):
     return iter(loader.dataset)
 
 
+@contextlib.contextmanager
+def shared_flush(batches):
+    """Build the same small descriptor that a teacher hands to its async worker."""
+    from megatron.training.distillation.v3_buffer import SharedFlushBuffer
+
+    buffer = SharedFlushBuffer(max_bytes=16 << 20)
+    try:
+        for batch in batches:
+            buffer.append(batch)
+        yield buffer.take()
+    finally:
+        buffer.close()
+
+
 def finalizing_saver(cls, dp_size: int = 1):
     """A writer-rank saver with only the state the flush finalizer and writers use."""
     saver = cls.__new__(cls)
     saver.tp_rank = saver.cp_rank = saver.dp_rank = 0
     saver.dp_size = dp_size
     saver._results, saver._failure_event = {}, threading.Event()
+    saver._pending_writes = collections.OrderedDict()
     return saver
 
 

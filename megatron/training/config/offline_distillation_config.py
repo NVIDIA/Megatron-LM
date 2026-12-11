@@ -2,6 +2,7 @@
 
 """Configuration for producing or consuming an offline teacher-logits cache."""
 
+import math
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -29,6 +30,11 @@ class LogitsSaveConfig:
     dtype: Literal["fp16", "fp32"] = "fp16"
     """On-disk dtype of the retained log-probabilities."""
 
+    shared_memory_gb: float | None = None
+    """Per-writer GiB budget for current and outstanding V3 flush buffers. The default
+    shares 80% of available /dev/shm across local processes. The budget must fit one
+    complete save interval; an earlier flush holding space applies backpressure."""
+
     corpus_source: str | None = field(
         default=None, metadata={"argparse_meta": {"metavar": "SOURCE"}}
     )
@@ -47,6 +53,10 @@ class LogitsSaveConfig:
             raise ValueError("teacher_save.top_p must be in (0, 1].")
         if not 1 <= self.min_k <= self.top_k:
             raise ValueError("teacher_save.min_k must be between 1 and top_k.")
+        if self.shared_memory_gb is not None and (
+            not math.isfinite(self.shared_memory_gb) or self.shared_memory_gb <= 0
+        ):
+            raise ValueError("teacher_save.shared_memory_gb must be finite and positive.")
         if self.dtype not in ("fp16", "fp32"):
             raise ValueError("teacher_save.dtype must be fp16 or fp32.")
 

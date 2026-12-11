@@ -126,23 +126,28 @@ def samples_batch(
     return pa.record_batch(columns)
 
 
+def merge_schemas(schema: pa.Schema, other: pa.Schema) -> pa.Schema:
+    """Unify iteration schemas, widening binary loss masks to float32 when needed."""
+    if schema.equals(other):
+        return schema
+    if schema.names != other.names:
+        raise ValueError("Offline KD sample batches have different columns")
+    fields = []
+    for mine, theirs in zip(schema, other):
+        if mine.type.equals(theirs.type):
+            fields.append(mine)
+        elif mine.name == "loss_mask":
+            fields.append(pa.field("loss_mask", pa.large_list(pa.float32())))
+        else:
+            raise ValueError(f"Offline KD sample batches disagree on {mine.name}'s type")
+    return pa.schema(fields)
+
+
 def _common_schema(batches: list[pa.RecordBatch]) -> pa.Schema:
-    """Unify per-iteration schemas: binary loss masks widen to float32 if any are fractional."""
+    """Unify per-iteration schemas without copying their data."""
     schema = batches[0].schema
     for batch in batches[1:]:
-        if batch.schema.equals(schema):
-            continue
-        fields = []
-        for mine, theirs in zip(schema, batch.schema):
-            if mine.name != theirs.name:
-                raise ValueError("Offline KD sample batches have different columns")
-            if mine.type.equals(theirs.type):
-                fields.append(mine)
-            elif mine.name == "loss_mask":
-                fields.append(pa.field("loss_mask", pa.large_list(pa.float32())))
-            else:
-                raise ValueError(f"Offline KD sample batches disagree on {mine.name}'s type")
-        schema = pa.schema(fields)
+        schema = merge_schemas(schema, batch.schema)
     return schema
 
 
@@ -235,6 +240,93 @@ def write_file(
             }
         )
     return data, {"schema": columns, "size": len(data), "blocks": blocks}
+
+
+class IncrementalFileWriter:
+    """Append bounded batches to one IPC file without retaining earlier batches.
+
+    The producer supplies the common schema of the completed flush. Only the
+    current iteration/block is materialized; previous batches can be released.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        meta: dict[str, Any],
+        schema: pa.Schema,
+        block_bytes: int = DEFAULT_BLOCK_BYTES,
+    ) -> None:
+        self.path, self.meta, self.block_bytes = path, meta, block_bytes
+        self.sink = open(path, "w+b")
+        self.writer = None
+        self.schema = schema
+        self.spans = []
+
+    def append(self, batch: pa.RecordBatch) -> None:
+        if not batch.num_rows:
+            return
+        batch = batch.cast(self.schema)
+        if self.writer is None:
+            schema = self.schema.with_metadata(
+                {META_KEY: json.dumps(self.meta, sort_keys=True).encode()}
+            )
+            self.writer = pa.ipc.new_file(self.sink, schema, options=_options())
+        start = 0
+        for rows in _block_rows(_row_bytes(pa.Table.from_batches([batch])), self.block_bytes):
+            block = batch.slice(start, rows)
+            begin = self.sink.tell()
+            self.writer.write_batch(block)
+            self.spans.append(
+                (
+                    rows,
+                    begin,
+                    self.sink.tell(),
+                    _input_body_size(block),
+                    len(block.column("values").flatten()),
+                )
+            )
+            start += rows
+
+    def finish(self) -> dict[str, Any]:
+        if self.writer is None:
+            self.sink.close()
+            raise ValueError("Cannot write an empty offline KD file")
+        try:
+            self.writer.close()
+            size = self.sink.tell()
+            self.sink.flush()
+            blocks = []
+            for rows, begin, end, input_body, supervised in self.spans:
+                self.sink.seek(begin)
+                reader = pa.BufferReader(self.sink.read(end - begin))
+                if begin == 0:
+                    reader.seek(_MAGIC_BYTES)
+                while True:
+                    offset = reader.tell()
+                    message = pa.ipc.read_message(reader)
+                    if message.type == "record batch":
+                        break
+                length = end - begin - offset
+                blocks.append(
+                    dict(
+                        rows=rows,
+                        offset=begin + offset,
+                        length=length,
+                        input_length=length - message.body.size + input_body,
+                        supervised=supervised,
+                    )
+                )
+            return dict(
+                schema=base64.b64encode(self.schema.serialize().to_pybytes()).decode(),
+                size=size,
+                blocks=blocks,
+            )
+        finally:
+            self.sink.close()
+
+    def abort(self) -> None:
+        """Release descriptors after a writer failure; no publication occurs."""
+        self.sink.close()
 
 
 def share_schemas(parts: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]]]:

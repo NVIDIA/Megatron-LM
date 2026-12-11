@@ -13,6 +13,7 @@ import importlib
 import json
 import os
 import re
+import shutil
 import uuid
 from typing import Any
 
@@ -136,6 +137,21 @@ class Storage:
         if len(data) != size:
             raise IOError(f"Short ranged read from offline KD object {name}")
         return data
+
+    def upload_file(self, name: str, source: str) -> None:
+        """Upload a local file without staging its entire contents in Python memory."""
+        if self.remote:
+            self.backend.upload_file(self.path(name), source)
+            return
+        target = self.path(name)
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+        staged = f"{target}.{uuid.uuid4().hex}.tmp"
+        try:
+            shutil.copyfile(source, staged)
+            os.replace(staged, target)
+        finally:
+            if os.path.exists(staged):
+                os.unlink(staged)
 
     def write(self, name: str, data: bytes) -> None:
         """Write an object; local writes are staged and renamed into place."""

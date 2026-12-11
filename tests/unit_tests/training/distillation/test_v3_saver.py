@@ -31,6 +31,7 @@ from tests.unit_tests.training.distillation.v3_test_helpers import (
     replay_order,
     runtime_environment_context,
     settings,
+    shared_flush,
     target_roundtrip,
 )
 
@@ -126,10 +127,12 @@ def test_teacher_attempt_commit_discards_rerun_data(runtime_environment, monkeyp
     saver.begin_attempt()
     forward([4, 5])
     forward([6, 7])
+    batch = saver._iteration_records["batch"]
     saver.commit_attempt()
     record = saver._pending_writes[(0, 4)]
-    batch = record["batch"]
+    assert "batch" not in record  # The accepted batch lives in shared memory now.
     assert "sample_ids" not in record and "sample_id" not in batch.schema.names
+    saver.close()
     restored, _ = arrow.decode_block(batch.select(list(arrow.INPUT_COLUMNS)))
     assert restored["tokens"][0] == 400
     # Identity targets are not log probabilities, so inspect the columns directly.
@@ -164,9 +167,10 @@ def test_saver_writes_files_readable_by_replay(tmp_path, runtime_environment):
             "writers": 2,
             "writer_mbs": 2,
         }
-        v3_saver.PairedLogitsSaver._write_batched_tar(
-            str(tmp_path), writes[rank], json.dumps(metadata), task, results, None
-        )
+        with shared_flush([record["batch"] for record in writes[rank].values()]) as shared:
+            v3_saver.PairedLogitsSaver._write_batched_tar(
+                str(tmp_path), shared, json.dumps(metadata), task, results, None
+            )
     assert [(report["start"], report["end"]) for report in results.values()] == [(0, 2), (0, 2)]
     assert [report["part"]["path"] for report in results.values()] == [
         v3_storage.part_name(rank) for rank in (0, 1)
@@ -367,13 +371,13 @@ def test_top_p_metric_is_committed_only_for_accepted_attempt(runtime_environment
     saver._topp_kept_counts = [99.0]
     saver.begin_attempt()
     saver._topp_kept_counts = [2.0, 4.0]
-    saver._iteration_records = {"start": 0, "end": 4}
+    saver._iteration_records = {"start": 0, "end": 4, "batch": types.SimpleNamespace(num_rows=0)}
     saver.commit_attempt()
     assert events == [("avg-logprobs-kept", 3.0, 12)]
     assert not saver._topp_kept_counts
 
 
-def test_msc_opt_in_and_worker_enable_are_preserved(runtime_environment, monkeypatch):
+def test_msc_opt_in_and_worker_enable_are_preserved(runtime_environment, monkeypatch, tmp_path):
     calls = []
     backend = types.SimpleNamespace(
         glob=lambda pattern: calls.append(pattern) or ["msc://test/dump/" + flush_path(0, 1)]
@@ -382,9 +386,15 @@ def test_msc_opt_in_and_worker_enable_are_preserved(runtime_environment, monkeyp
     monkeypatch.setattr(msc_utils.MultiStorageClientFeature, "_enabled", False)
     with pytest.raises(RuntimeError, match="enable-msc"):
         Storage("msc://test/dump")
-    monkeypatch.setattr(v3_saver, "write_file", lambda *a: (b"", {}))
+    from megatron.training.distillation import v3_buffer
+
+    staged = tmp_path / "staged.arrow"
+    staged.write_bytes(b"test")
     monkeypatch.setattr(
-        v3_saver, "Storage", lambda root: types.SimpleNamespace(write=lambda *a: None)
+        v3_buffer, "stage_shared_file", lambda *a: {"local_path": str(staged), "index": {}}
+    )
+    monkeypatch.setattr(
+        v3_saver, "Storage", lambda root: types.SimpleNamespace(upload_file=lambda *a: None)
     )
     task = {"key": "k", "start": 0, "end": 1, "directory": "d", "writer": 0}
     v3_saver.PairedLogitsSaver._write_batched_tar(
@@ -448,8 +458,14 @@ def test_v3_async_write_failure_sets_shared_event(runtime_environment, monkeypat
     def broken(*args):
         raise OSError("failed publication")
 
-    monkeypatch.setattr(v3_saver, "write_file", lambda *a: (b"", {}))
-    monkeypatch.setattr(v3_saver, "Storage", lambda root: types.SimpleNamespace(write=broken))
+    from megatron.training.distillation import v3_buffer
+
+    staged = tmp_path / "staged.arrow"
+    staged.write_bytes(b"test")
+    monkeypatch.setattr(
+        v3_buffer, "stage_shared_file", lambda *a: {"local_path": str(staged), "index": {}}
+    )
+    monkeypatch.setattr(v3_saver, "Storage", lambda root: types.SimpleNamespace(upload_file=broken))
     event = types.SimpleNamespace(set=lambda: failures.append(True))
     with pytest.raises(OSError, match="failed publication"):
         v3_saver.PairedLogitsSaver._write_batched_tar(
