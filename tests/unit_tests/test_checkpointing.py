@@ -2618,3 +2618,32 @@ def test_rl_load_reference_state_dict_clears_ckpt_step(create_args, monkeypatch)
     assert len(calls) == 2
     assert calls[0]["load_dir"] is None and calls[0]["ckpt_step"] is None
     assert "ckpt_step" not in calls[1]
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.serialization, "add_safe_globals"),
+    reason="needs torch.serialization safe globals",
+)
+def test_torch_checkpoint_loads_qkv_layout_attribute(tmp_path):
+    """fp16 main params copy ``qkv_layout`` from their weights, so torch checkpoints pickle it."""
+    from megatron.core.transformer.attention import QKVLayout as AttentionQKVLayout
+    from megatron.core.transformer.qkv_layout import QKVLayout
+
+    split = dict(
+        num_groups=2, projection_split_shapes=(4, 2, 2), per_head_split_shapes=(2, 2, 2, 2)
+    )
+    layouts = [AttentionQKVLayout(**split), QKVLayout(**split)]
+    main_params = []
+    for layout in layouts:
+        main_param = torch.zeros(16, 4)
+        main_param.qkv_layout = layout
+        main_params.append(main_param)
+    checkpoint_path = tmp_path / "model_optim_rng.pt"
+    torch.save({"optimizer": {"fp32_from_fp16_params": [main_params]}}, checkpoint_path)
+
+    checkpointing._allow_qkv_layout_in_torch_checkpoints()
+    loaded = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+
+    for main_param, layout in zip(loaded["optimizer"]["fp32_from_fp16_params"][0], layouts):
+        assert type(main_param.qkv_layout) is type(layout)
+        assert main_param.qkv_layout == layout
