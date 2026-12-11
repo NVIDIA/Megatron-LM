@@ -50,6 +50,7 @@ from tests.unit_tests.determinism.kernels.harness import (
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
     bytes_equal,
+    run_once,
     seeded,
 )
 from tests.unit_tests.determinism.kernels.softmax_offset import (
@@ -1522,13 +1523,21 @@ def test_te_linear_fp8_inference_padding_sequence_parallel_replays(parallel_mode
 # --- fused RoPE --------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("layout", ["sbhd", "thd", "thd_per_token"])
+@pytest.mark.parametrize(
+    "layout",
+    ["sbhd", "thd", "thd_per_token"]
+    + ["thd_start_positions" + given for given in ("", "_strided", "_other_device")],
+)
 @pytest.mark.parametrize("rotary_interleaved", [False, True])
 @pytest.mark.single_rank
 def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
     from megatron.core.models.common.embeddings import rope_utils
     from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 
+    # The thd layout with the start positions of a shared-prefix pack, and how they are given.
+    layout, shared_prefix, given = layout.partition("_start_positions")
+    if shared_prefix and not is_te_min_version("2.10.0"):
+        pytest.skip("fused thd RoPE takes start positions from Transformer Engine 2.10")
     kernel_name = (
         "fused_apply_rotary_pos_emb_thd" if layout == "thd" else "fused_apply_rotary_pos_emb"
     )
@@ -1542,6 +1551,14 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         return kernel(t, *args, **kwargs)
 
     monkeypatch.setattr(rope_utils, kernel_name, checked_kernel)
+    te_kernel = te_ext.apply_rotary_pos_emb
+
+    def on_device(t, *args, **kwargs):
+        # A host pointer must not reach the kernel in the test process.
+        assert kwargs.get("start_positions", t).device == t.device
+        return te_kernel(t, *args, **kwargs)
+
+    monkeypatch.setattr(te_ext, "apply_rotary_pos_emb", on_device)
     Utils.initialize_model_parallel()
     try:
         seeded()
@@ -1558,17 +1575,26 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         else:
             t = torch.randn(s, h, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
             cu_seqlens = torch.tensor([0, 1000, 1500, 2048, 4096], dtype=torch.int32, device="cuda")
+        # The second and third sequences continue shared prefixes of 500 and 1500 tokens; the
+        # third ends on the last row of the table. The kernel reads consecutive int32 values on
+        # the device of the tokens. Read that way, the strided view and the int64 tensor on the
+        # host both begin with [0, 0, 500, 0].
+        plain = torch.tensor([0, 500, 1500, 0], dtype=torch.int32, device="cuda")
+        strided = torch.stack([plain, torch.zeros_like(plain)], dim=1).flatten()[::2]
+        assert not strided.is_contiguous()
+        given = {"": plain, "_strided": strided, "_other_device": plain.cpu().long()}[given]
+        grad_outputs = {"out": torch.randn_like(t)}
 
-        def fn(t):
+        def fn(t, at=given if shared_prefix else None):
             return rope_utils.apply_rotary_pos_emb(
-                t, freqs, config, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen
+                t, freqs, config, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, start_positions=at
             )
 
         outputs, gradients = assert_replays_bit_exact(
             fn,
             (t,),
             replays=3,
-            grad_outputs={"out": torch.randn_like(t)},
+            grad_outputs=grad_outputs,
             contention=True,
             what=f"TE fused RoPE[{layout}, interleaved={rotary_interleaved}]",
         )
@@ -1576,6 +1602,13 @@ def test_te_fused_rope_replays_fwd_bwd(layout, rotary_interleaved, monkeypatch):
         assert calls == [expected_shape] * 3
         assert outputs["out"].shape == t.shape
         assert gradients["in[0]"].shape == t.shape
+        if shared_prefix:
+            # The start positions must reach the kernel: without them the rotation differs. In
+            # every form they give the output and the gradient of the plain tensor.
+            assert not bytes_equal(outputs["out"], fn(t, None))
+            expected = run_once(lambda t: fn(t, plain), (t,), grad_outputs)
+            assert bytes_equal(outputs["out"], expected[0]["out"])
+            assert bytes_equal(gradients["in[0]"], expected[1]["in[0]"])
     finally:
         Utils.destroy_model_parallel()
 

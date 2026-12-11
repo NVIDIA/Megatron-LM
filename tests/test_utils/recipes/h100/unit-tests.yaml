@@ -467,6 +467,15 @@ products:
         scope: [unit-tests]
         n_repeat: [1]
         time_limit: [1800]
+  # This folder runs in its own process, so that it adds no run time to the catch-all bucket.
+  # tag: [latest] only: legacy refs lack the directory.
+  - test_case: [tests/unit_tests/shared_prefix/**/*.py]
+    products:
+      - environment: [lts, dev]
+        tag: [latest]
+        scope: [unit-tests]
+        n_repeat: [1]
+        time_limit: [1800]
   # training/ (~8.7 of the catch-all's ~24 minutes) runs on its own, so the catch-all job
   # drops to ~16 min. fusions/ stays there: alone, test_fused_mhc_kernels.py recompiles its
   # kernels (10 min vs 1.6 there).

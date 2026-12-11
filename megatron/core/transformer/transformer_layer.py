@@ -27,7 +27,7 @@ from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
@@ -635,6 +635,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
             return get_fp4_context(self.config, self.layer_number - 1)
         return nullcontext()
+
+    def shared_prefix_unsupported(self) -> list[str]:
+        """The hidden dropout this layer holds. A layer spec can pass one that the config does
+        not show. One draw on a reused row would serve every sequence that reads it."""
+        return ["hidden dropout"] if self.hidden_dropout > 0 else []
 
     def create_mcore_cudagraph_manager(self, config):
         """Register the transformer layer for cudagraphs."""
@@ -2200,6 +2205,8 @@ class MoETransformerLayer(TransformerLayer):
             )
 
         if self.use_partial_cudagraphs:
+            # The router graph gets no pack: its statistics would count every stored row once.
+            require_flat(packed_seq_params, "MoE partial CUDA graphs (moe_router, moe_preprocess)")
             hidden_states, padding_mask, input_ids, moe_unflatten_mbs = (
                 self._maybe_unflatten_for_moe(
                     hidden_states, padding_mask, input_ids, packed_seq_params

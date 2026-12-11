@@ -37,7 +37,7 @@ from megatron.core.extensions.transformer_engine import (
     TERowParallelLinear,
 )
 from megatron.core.inference.contexts import BaseInferenceContext
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net.common import conv_and_recurrence_macs_per_token
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
@@ -337,6 +337,8 @@ class KimiK3Attention(MegatronModule):
     def _forward_kda(
         self, hidden_states: torch.Tensor, packed_seq_params: PackedSeqParams | None
     ) -> torch.Tensor:
+        # KDA reads only cu_seqlens_q.
+        require_flat(packed_seq_params, "KimiK3Attention (KDA)")
         x = hidden_states.transpose(0, 1)
         cu_seqlens = packed_seq_params.cu_seqlens_q if packed_seq_params is not None else None
         if packed_seq_params is not None and cu_seqlens is None:

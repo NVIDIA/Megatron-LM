@@ -20,6 +20,7 @@ from tests.unit_tests.determinism.kernels.harness import (
     assert_module_replays_bit_exact,
     assert_replays_bit_exact,
     bytes_equal,
+    deterministic_algorithms,
     seeded,
 )
 
@@ -172,10 +173,17 @@ def test_core_attention_offload_replays_bit_exact(input_layout, fraction, monkey
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Transformer Engine")
+@pytest.mark.parametrize("pack", ["flat", "shared_prefix"])
 @pytest.mark.parametrize("build_cp_size", [1, 2])
 @pytest.mark.parametrize("fused_rope", [False, True])
-def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypatch):
-    """Replay real CP1/2/4 forward/backward across topology changes and a failed forward."""
+def test_packed_attention_runtime_cp_replays(pack, build_cp_size, fused_rope, monkeypatch):
+    """Replay real CP1/2/4 forward/backward across topology changes and a failed forward.
+
+    A shared-prefix pack replays on the build-time group: rotary start positions, the gathered
+    attention call and, at CP2, the all-to-alls around it. The backward of its key/value gather
+    adds up to 13 gradients into a row. torch orders that sum only under its deterministic
+    algorithms, which ``--deterministic-mode`` enables.
+    """
     from megatron.core.extensions.transformer_engine import HAVE_TE
 
     if not HAVE_TE:
@@ -195,9 +203,15 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
     from megatron.core.transformer.attention import SelfAttention
     from megatron.core.transformer.enums import AttnMaskType
     from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.core.utils import is_te_min_version
+    from tests.unit_tests.shared_prefix.shared_prefix_test_utils import build_pack
     from tests.unit_tests.test_utilities import Utils
 
-    if Utils.world_size < 4 or Utils.world_size % 4:
+    flat = pack == "flat"
+    if not flat:
+        if Utils.world_size % build_cp_size or not is_te_min_version("2.15.0"):
+            pytest.skip("requires Transformer Engine >= 2.15 and a world size the CP size divides")
+    elif Utils.world_size < 4 or Utils.world_size % 4:
         pytest.skip("runtime CP4 replay requires a world size divisible by four")
 
     Utils.initialize_model_parallel(context_parallel_size=build_cp_size)
@@ -258,6 +272,14 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
             assert core.cp_global_ranks == original_te_ranks
 
         lengths = (1536, 2560)  # Both divisible by 2 * CP4; no padding ambiguity.
+        if not flat:
+            # Twelve segments read 896 of the 1024 tokens of segment 0, and eight read 384 of the
+            # 512 tokens of segment 13. Each stores 128 tokens and ends at the position where its
+            # holder ends, so the longest segment gives the rows of the rotary table. With two
+            # readers a row would get two terms, whose sum does not depend on their order.
+            lengths = [1024] + [128] * 12 + [512] + [128] * 8
+            holders, heads = [-1] + [0] * 12 + [-1] + [13] * 8, [0] + [896] * 12 + [0] + [384] * 8
+            shared = build_pack(lengths, lengths, holders, heads, 1, max_seqlen=1024, on="cuda")
         hidden = torch.randn(
             sum(lengths), 1, config.hidden_size, device="cuda", dtype=torch.bfloat16
         )
@@ -266,9 +288,9 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
             kv_channels=config.kv_channels, rotary_percent=1.0, cp_group=build_group
         )(max(lengths), packed_seq=True)
         references = {}
-        with _runtime_cp_groups() as groups:
+        with _runtime_cp_groups() if flat else deterministic_algorithms(True) as groups:
             # None exercises the legacy build-time path before and after runtime overrides.
-            for runtime_size in (None, 1, 2, 4, 2, 1, None):
+            for runtime_size in (None, 1, 2, 4, 2, 1, None) if flat else (None,):
                 group = build_group if runtime_size is None else groups[runtime_size]
                 packed = PackedSeqParams(
                     qkv_format="thd",
@@ -282,6 +304,7 @@ def test_packed_attention_runtime_cp_replays(build_cp_size, fused_rope, monkeypa
                     cp_group=None if runtime_size is None else group,
                     tp_cp_group=None if runtime_size is None else group,
                 )
+                packed = packed if flat else shared
                 local = _zigzag_shard(hidden, lengths, group.size(), group.rank())
                 inputs = dict(
                     hidden_states=local.detach().requires_grad_(True),
