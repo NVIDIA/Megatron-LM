@@ -61,6 +61,23 @@ def test_peft_rejects_operations_that_bypass_adapters(run_config, feature, messa
         run_config.validate()
 
 
+@pytest.mark.parametrize("shared_outer", [False, True])
+def test_peft_rejects_embedding_gradient_deferral(run_config, shared_outer):
+    # The frozen output head fails even without an output-layer adapter;
+    # shared-outer FC1 additionally lacks the required activation buffers.
+    run_config.model.peft = LoRAConfig(experts_shared_outer_loras=shared_outer)
+    run_config.checkpoint.pretrained_checkpoint = "/unused/base"
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    transformer = run_config.model.transformer
+    transformer.pipeline_model_parallel_size = 2
+    transformer.pipeline_dtype = torch.float32
+    transformer.gradient_accumulation_fusion = True
+    transformer.defer_embedding_wgrad_compute = True
+    with pytest.raises(ValueError, match="embedding-gradient deferral"):
+        run_config.validate()
+    assert transformer.defer_embedding_wgrad_compute
+
+
 def test_lora_freezes_base_and_updates_only_adapter():
     torch.manual_seed(123)
     model = nn.Sequential(nn.Linear(8, 4))

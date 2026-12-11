@@ -617,6 +617,11 @@ class PretrainConfigContainer(ConfigContainerBase):
                 or transformer.overlap_dispatch_backward_with_experts_wgrad
             ):
                 raise ValueError("Native PEFT does not support deferred weight-gradient computation")
+            if transformer.defer_embedding_wgrad_compute:
+                raise ValueError(
+                    "Native PEFT does not support embedding-gradient deferral; "
+                    "set defer_embedding_wgrad_compute=False"
+                )
             model_dtype = (
                 torch.float16 if transformer.fp16
                 else torch.bfloat16 if transformer.bf16

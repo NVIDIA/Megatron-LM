@@ -192,8 +192,9 @@ checkpoint merge workflow are not provided.
 
 QK clipping is incompatible with a frozen base: it changes weights that an
 adapter-only checkpoint does not save. Deferred weight-gradient computation
-is also not supported by the adapter wrappers. Embedding-gradient deferral may
-remain enabled on the model; adapter linears always compute their gradients normally.
+is also not supported by the adapter wrappers. Set
+`defer_embedding_wgrad_compute=False`: the frozen output head and shared-outer
+adapters do not support embedding-gradient deferral.
 For shared-expert adapters with TP greater than one, disable
 `moe_shared_expert_overlap` or exclude the shared-expert projections. Explicitly
 targeting `output_layer` is not supported with `mtp_detach_heads=True`.
