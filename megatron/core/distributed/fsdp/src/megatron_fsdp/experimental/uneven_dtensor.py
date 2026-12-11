@@ -82,10 +82,7 @@ def _dbuffer_row_range(buffer: DBuffer, index: int) -> tuple[int, int]:
         # equal to what a gather of all shard sizes would produce.
         rows = shape.numel() // row_size
         return (0 if buffer.offset < buffer.layout.tensor_to_offset[index] else rows), 0
-    return (
-        owned_range.tensor_relative_offset // row_size,
-        owned_range.numel // row_size,
-    )
+    return (owned_range.tensor_relative_offset // row_size, owned_range.numel // row_size)
 
 
 def _dbuffer_chunk_metadata(buffer: DBuffer, index: int) -> ChunkStorageMetadata:
