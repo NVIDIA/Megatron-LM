@@ -12,6 +12,8 @@ from megatron.core.transformer.spec_utils import (
     import_module,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 def dummy_method(x: int, y: str) -> dict:
     return {"x": x, "y": y}
