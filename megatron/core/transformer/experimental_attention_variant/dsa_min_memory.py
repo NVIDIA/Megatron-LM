@@ -1207,28 +1207,8 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         query, key, value, hidden_states, linear_q_weight, linear_k_weight, cached_k = (
             ctx.saved_tensors
         )
-        with torch.no_grad():
-            hidden_states = _gather_sequence_parallel_hidden_states(
-                hidden_states, ctx.pg_collection, ctx.sequence_parallel
-            )
         full_k_index = cached_k if cached_k.numel() > 0 else None
         sq, batch_size, num_query_heads, _ = query.shape
-        if full_k_index is None:
-            # Not retained from the forward, so project it once here for the same reason the
-            # forward does: the tile loop below would otherwise reproject the causal prefix per
-            # tile. This is the recompute the empty cached_k asked for, done once rather than
-            # once per tile, and it is released when this backward returns.
-            with torch.no_grad():
-                full_k_index = _build_full_indexer_k(
-                    hidden_states,
-                    linear_k_weight,
-                    ctx.index_head_dim,
-                    ctx.index_rotary_dim,
-                    ctx.rotary_pos_emb,
-                    ctx.rotary_interleaved,
-                    ctx.use_indexer_rope,
-                    ctx.simplified_input_norm,
-                )
         grad_output = grad_output.reshape(sq, batch_size, num_query_heads, value.size(-1))
         grad_query = _grad_accumulator(query) if ctx.needs_input_grad[0] else None
         grad_key = _grad_accumulator(key) if ctx.needs_input_grad[1] else None
@@ -1244,6 +1224,29 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
             and ctx.loss_coeff > 0
             and (grad_linear_q_weight is not None or grad_linear_k_weight is not None)
         )
+        # Skip the SP activation gather (and indexer K rebuild) when sparse indexer loss is off
+        # and routing is cached, since attention backward only reads Q, K, V and topk_indices.
+        if compute_loss_grad or ctx.routing_topk_cache is None:
+            with torch.no_grad():
+                hidden_states = _gather_sequence_parallel_hidden_states(
+                    hidden_states, ctx.pg_collection, ctx.sequence_parallel
+                )
+            if full_k_index is None:
+                # Not retained from the forward, so project it once here for the same reason the
+                # forward does: the tile loop below would otherwise reproject the causal prefix per
+                # tile. This is the recompute the empty cached_k asked for, done once rather than
+                # once per tile, and it is released when this backward returns.
+                with torch.no_grad():
+                    full_k_index = _build_full_indexer_k(
+                        hidden_states,
+                        linear_k_weight,
+                        ctx.index_head_dim,
+                        ctx.index_rotary_dim,
+                        ctx.rotary_pos_emb,
+                        ctx.rotary_interleaved,
+                        ctx.use_indexer_rope,
+                        ctx.simplified_input_norm,
+                    )
         grad_k_linear_sequence = (
             torch.zeros(
                 (sq, batch_size, ctx.index_head_dim), device=query.device, dtype=torch.float32

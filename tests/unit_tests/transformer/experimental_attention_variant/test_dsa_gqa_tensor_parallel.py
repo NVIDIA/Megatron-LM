@@ -355,13 +355,13 @@ def test_training_sequence_parallel_matches_non_sp(backend, sparse_loss, dense_w
 
 def test_training_tp_sp_matches_tp1(tmp_path_dist_ckpt):
     """TP2 + SP training logits and duplicated indexer gradients match TP1."""
+    Utils.initialize_model_parallel(1, 1)
     seq_len, batch_size, topk = 64, 2, 32
     gen = torch.Generator(device="cuda").manual_seed(99)
     tokens = torch.randint(VOCAB_SIZE, (batch_size, seq_len), device="cuda", generator=gen)
     positions = torch.arange(seq_len, device="cuda").unsqueeze(0).expand(batch_size, -1)
     loss_weights = torch.randn(batch_size, seq_len, VOCAB_SIZE, device="cuda", generator=gen)
 
-    Utils.initialize_model_parallel(1, 1)
     results = {}
     with TempNamedDir(tmp_path_dist_ckpt / "dsa_gqa_train_tp_sp") as checkpoint:
         for tp in (1, 2):

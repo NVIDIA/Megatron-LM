@@ -814,11 +814,13 @@ def test_min_memory_sequence_parallel_gathers_sharded_hidden_states(monkeypatch)
     sp_indexer.linear_k.weight.data.copy_(ref_indexer.linear_k.weight.data)
     sp_indexer.pg_collection = SimpleNamespace(tp=_FakeTPGroup(), cp=None)
 
-    monkeypatch.setattr(
-        dsa_min_memory,
-        "gather_from_sequence_parallel_region",
-        lambda tensor, group=None: full_hidden if tensor is sharded_hidden else tensor,
-    )
+    gather_calls = []
+
+    def _fake_gather(tensor, group=None):
+        gather_calls.append(tensor.shape)
+        return full_hidden if tensor is sharded_hidden else tensor
+
+    monkeypatch.setattr(dsa_min_memory, "gather_from_sequence_parallel_region", _fake_gather)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: tensor)
 
     ref_out, ref_loss = dsa_min_memory_gqa(
@@ -933,3 +935,54 @@ def test_min_memory_sequence_parallel_gathers_sharded_hidden_states(monkeypatch)
             sequence_parallel=True,
         )
     assert torch.equal(sp_eval, ref_eval)
+
+    # When sparse indexer loss is off and routing is cached, backward skips the SP gather.
+    gather_calls.clear()
+    q_ref = query.detach().clone().requires_grad_()
+    k_ref = key.detach().clone().requires_grad_()
+    v_ref = value.detach().clone().requires_grad_()
+    ref_cached_out, _ = dsa_min_memory_gqa(
+        q_ref,
+        k_ref,
+        v_ref,
+        full_hidden,
+        ref_indexer,
+        attention_dim**-0.5,
+        0.0,
+        False,
+        query_chunk_size=4,
+        key_chunk_size=4,
+        cache_routing=True,
+        use_triton=False,
+        sequence_parallel=False,
+    )
+    (ref_cached_out * up).sum().backward()
+
+    q_cached = query.detach().clone().requires_grad_()
+    k_cached = key.detach().clone().requires_grad_()
+    v_cached = value.detach().clone().requires_grad_()
+    sp_cached_out, _ = dsa_min_memory_gqa(
+        q_cached,
+        k_cached,
+        v_cached,
+        sharded_hidden,
+        sp_indexer,
+        attention_dim**-0.5,
+        0.0,
+        False,
+        query_chunk_size=4,
+        key_chunk_size=4,
+        cache_routing=True,
+        use_triton=False,
+        sequence_parallel=True,
+    )
+    assert len(gather_calls) == 1
+    (sp_cached_out * up).sum().backward()
+    assert len(gather_calls) == 1
+    assert torch.equal(sp_cached_out, ref_cached_out)
+    for a, b in (
+        (q_cached.grad, q_ref.grad),
+        (k_cached.grad, k_ref.grad),
+        (v_cached.grad, v_ref.grad),
+    ):
+        assert torch.equal(a, b)
