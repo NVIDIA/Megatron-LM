@@ -378,7 +378,7 @@ class TopKRouter(Router):
             self._initialize_hash_routing()
 
     def _initialize_hash_routing(self) -> None:
-        """Initialize the hash lookup table and disable learned-routing expert bias."""
+        """Initialize the hash lookup table and disable learned-routing bias state."""
         if self.tid2eid is None:
             log_single_rank(
                 logger,
@@ -393,10 +393,17 @@ class TopKRouter(Router):
                 torch.int32
             )
 
-        # Dynamic expert bias applies to learned top-k selection, not a fixed lookup table.
+        # Dynamic expert bias and quantile-balancing state apply to learned top-k selection,
+        # not a fixed lookup table.
         self.enable_expert_bias = False
         self.local_tokens_per_expert = None
         self.expert_bias = None
+        self.qb_histogram = None
+        self.qb_bin_bounds = None
+        self.qb_logit_span = None
+        self.qb_beta = None
+        self.qb_beta_accum = None
+        self.qb_beta_count = None
 
     def _maintain_float32_expert_bias(self):
         """
@@ -1424,6 +1431,7 @@ class TopKRouter(Router):
                     -self.qb_beta
                     if self.routing_type == "quantile_balancing"
                     and self.qb_estimation_scope == "micro_batch"
+                    and self.qb_beta is not None
                     else self.expert_bias
                 )
                 actual_routing_map = routing_map
