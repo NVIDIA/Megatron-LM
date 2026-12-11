@@ -59,9 +59,10 @@ _MODEL_ID = "thinkingmachines/Inkling-2-Small"
 def inkling2_small_pretrain_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
     """Return the Inkling 2 Small BF16 text pretraining recipe for 128 GB200 GPUs (TP1, PP2, EP32).
 
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
     Each pipeline stage is 64 GPUs in one NVL72 domain, with two EP32 groups that dispatch the
-    experts with HybridEP. The stages hold 26 and 22 decoder blocks, and every block recomputes
-    its activations.
+    experts with HybridEP. The stages hold 26 and 22 decoder blocks.
     """
     cfg = _pretrain_common()
     cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
