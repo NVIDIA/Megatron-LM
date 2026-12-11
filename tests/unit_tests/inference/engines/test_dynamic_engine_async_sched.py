@@ -49,7 +49,7 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     DynamicBatchControllerStepResult,
     TextGenerationController,
 )
-from megatron.core.resharding import swap_model_weights
+from megatron.core.resharding.refit import clear_plan_cache, swap_model_weights
 from megatron.core.ssm.gated_delta_net import HAVE_FLA
 from megatron.core.ssm.mamba_mixer import _check_mamba_sequence_packing_support
 from megatron.core.transformer.cuda_graphs import CudaGraphManager, delete_cuda_graphs
@@ -1146,6 +1146,7 @@ _ASYNC_PARALLEL_SCENARIOS = (
             "expert_tensor_parallel_size": 2,
             "num_moe_experts": 4,
             "use_moe_layer_spec": True,
+            "moe_token_dispatcher_type": "alltoall",
             "transformer_impl": "transformer_engine",
         },
         signals=("etp", "moe", "parallel", "transformer-engine"),
@@ -1373,7 +1374,8 @@ _STREAMING_SIGNAL_COUNTERS = {
     "inference-optimized": "module-forward:inference-optimized",
     "logprobs": "log-probs-calculations",
     "mamba": "module-forward:mamba",
-    "mxfp8": "fp8-quantized-forwards",
+    # TE MXFP8-recipe forwards or inference-optimized experts holding MXFP8 weights.
+    "mxfp8": "mxfp8-forwards",
     "nvfp4": "nvfp4-kernel-forwards",
     "moe": "module-forward:moe",
     "nccl-dispatch": "nccl-token-dispatches",
@@ -2399,6 +2401,7 @@ def _instrument_scenario_runtime(env, scenario, runtime, teacher_tokens=None):
                 runtime[f"moe-expert-input-width:{inputs[0].shape[-1]}"] += 1
                 runtime[("moe-expert-route-rows", step, routing_map.shape[0])] += 1
                 runtime[f"moe-expert-backend:{_module.inference_grouped_gemm_backend.value}"] += 1
+                runtime["mxfp8-forwards"] += int(bool(_module._uses_mxfp8_weights))
 
             module.register_forward_hook(record_expert, with_kwargs=True)
         if class_name == "InferenceTopKRouter" and "hash-routing" in scenario.signals:
@@ -2495,8 +2498,12 @@ def _instrument_scenario_runtime(env, scenario, runtime, teacher_tokens=None):
                             fp8_enabled and FP8GlobalStateManager.get_fp8_recipe() is not None
                         )
                         if hasattr(_module, "will_execute_quantized"):
-                            runtime["fp8-quantized-forwards"] += int(
-                                _module.will_execute_quantized(fp8_enabled)
+                            quantized = _module.will_execute_quantized(fp8_enabled)
+                            runtime["fp8-quantized-forwards"] += int(quantized)
+                            runtime["mxfp8-forwards"] += int(
+                                quantized
+                                and fp8_enabled
+                                and FP8GlobalStateManager.get_fp8_recipe().mxfp8()
                             )
                     elif _tag == "parallel":
                         name = type(_module).__name__
@@ -2694,6 +2701,9 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
         env = cls._build_test_env(_DynamicEngineTestConfig(**config))
         refit_source = None
         if refit:
+            # Refit plans are cached by parallel sizes alone, so a plan left by another scenario's
+            # model (a GPT plan reused for a VLM) would skip every tensor name it lacks.
+            clear_plan_cache()
             model = env.engine.controller.inference_wrapped_model.model
             refit_env = cls._build_test_env(_DynamicEngineTestConfig(**config))
             refit_source = refit_env.engine.controller.inference_wrapped_model.model
@@ -3648,7 +3658,11 @@ class _AsyncPairwiseHarness(_DynamicInferenceEngineTestBase):
                 for module in controller.inference_wrapped_model.model.modules()
                 if type(module).__name__ == "MoELayer"
             }
-            assert dispatchers == {"MoEAllGatherTokenDispatcher"}
+            expected_dispatcher = {
+                "allgather": "MoEAllGatherTokenDispatcher",
+                "alltoall": "MoEAlltoAllTokenDispatcher",
+            }[model_config.moe_token_dispatcher_type]
+            assert dispatchers == {expected_dispatcher}
             assert runtime["tp-column-partition-forwards"] > 0
             assert runtime["tp-row-partition-forwards"] > 0
         if "hash-routing" in signals:
