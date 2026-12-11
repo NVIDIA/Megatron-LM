@@ -16,9 +16,9 @@ the model -- including the chunked-prefill boundary carry, which lives on the co
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import accumulate
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -85,6 +85,10 @@ class _RejectionPlan:
     draft_rows: Tensor
     rows_gpu: Tensor
     draft_rows_gpu: Tensor
+    # Plan index -> (q [num_mtp_depths, vocab] fp32 GPU, drafts [num_mtp_depths] int64 GPU) for
+    # requests whose drafts were imported from a disaggregated prefill engine; their
+    # `draft_rows` entry is -1 (0 in `draft_rows_gpu`) and unused.
+    imported: Dict[int, Tuple[Tensor, Tensor]] = field(default_factory=dict)
 
 
 def build_mtp_commit_row_indices(max_requests: int, num_speculative_tokens: int, device) -> Tensor:
@@ -162,6 +166,9 @@ class MTPControllerMixin:
         self._mtp_resolved_padded_count = None
         self._mtp_draft_probs = None
         self._mtp_draft_request_ids = None
+        # Request id -> (q, drafts) imported with a disaggregated prefill->decode handoff,
+        # consumed by that request's first rejection-sampling verification.
+        self._imported_mtp_draft_q: Dict[int, Tuple[Tensor, Tensor]] = {}
         if not self.num_speculative_tokens:
             self._sampled_mtp_tokens_cuda = None
             self._accepted_tokens_per_request = None
@@ -340,10 +347,11 @@ class MTPControllerMixin:
         """
         draft_request_ids = getattr(self, "_mtp_draft_request_ids", None)
         self._mtp_draft_request_ids = None
+        has_drafts = draft_request_ids is not None and draft_request_ids.numel() > 0
+        imported = getattr(self, "_imported_mtp_draft_q", None) or {}
         if (
             getattr(self, "_mtp_draft_probs", None) is None
-            or draft_request_ids is None
-            or draft_request_ids.numel() == 0
+            or not (has_drafts or imported)
             or num_decode_requests == 0
             or self.num_mtp_depths == 0
         ):
@@ -353,28 +361,122 @@ class MTPControllerMixin:
         request_ids = context.request_ids[start : start + num_decode_requests]
         is_greedy = context.active_request_metadata["is_greedy"][:num_decode_requests].bool()
 
-        # Stable-sort the draft-loop ids followed by the active ids: a drafted request's id lands
-        # right after its draft row (the last one, should a draft id repeat; active ids are
-        # unique). These element-wise CPU ops stay single-threaded at any batch size, whereas
-        # `torch.searchsorted` starts the intra-op thread pool above ~200 queries.
-        num_drafts = draft_request_ids.numel()
-        ids = torch.cat([draft_request_ids, request_ids]).long()
-        order = torch.sort(ids, stable=True).indices
-        sorted_pos = torch.empty_like(order)
-        sorted_pos[order] = torch.arange(order.numel())
-        request_pos = sorted_pos[num_drafts:]
-        prev = order[(request_pos - 1).clamp_(min=0)]
-        drafted = (request_pos > 0) & (prev < num_drafts) & (ids[prev] == ids[num_drafts:])
-        rows = (drafted & ~is_greedy).nonzero().squeeze(1)
+        if has_drafts:
+            # Stable-sort the draft-loop ids followed by the active ids: a drafted request's id
+            # lands right after its draft row (the last one, should a draft id repeat; active ids
+            # are unique). These element-wise CPU ops stay single-threaded at any batch size,
+            # whereas `torch.searchsorted` starts the intra-op thread pool above ~200 queries.
+            num_drafts = draft_request_ids.numel()
+            ids = torch.cat([draft_request_ids, request_ids]).long()
+            order = torch.sort(ids, stable=True).indices
+            sorted_pos = torch.empty_like(order)
+            sorted_pos[order] = torch.arange(order.numel())
+            request_pos = sorted_pos[num_drafts:]
+            draft_row_of_row = order[(request_pos - 1).clamp_(min=0)]
+            drafted = (
+                (request_pos > 0)
+                & (draft_row_of_row < num_drafts)
+                & (ids[draft_row_of_row] == ids[num_drafts:])
+            )
+        else:
+            drafted = torch.zeros(num_decode_requests, dtype=torch.bool)
+            draft_row_of_row = torch.zeros(num_decode_requests, dtype=torch.int64)
+        selected = drafted & ~is_greedy
+        plan_imported: Dict[int, Tuple[Tensor, Tensor]] = {}
+        import_rows = None
+        if imported:
+            # First verification of a disaggregated import: its drafts came from the prefill
+            # engine's draft loop, and q came with the handoff. Imports are rare, so only the
+            # matching rows are visited one by one.
+            import_ids = torch.tensor(list(imported), dtype=torch.int64)
+            import_rows = (
+                (~is_greedy & ~drafted & torch.isin(request_ids.long(), import_ids))
+                .nonzero()
+                .squeeze(1)
+            )
+            selected[import_rows] = True
+            draft_row_of_row = torch.where(drafted, draft_row_of_row, -1)
+        rows = selected.nonzero().squeeze(1)
+        if imported:
+            plan_index = torch.searchsorted(rows, import_rows).tolist()
+            for index, rid in zip(plan_index, request_ids[import_rows].tolist()):
+                plan_imported[index] = imported.pop(rid)
+        if imported:
+            # Drop imports whose request left the context before its first verification.
+            live = context.request_ids[: context.total_request_count].long()
+            alive = torch.isin(torch.tensor(list(imported), dtype=torch.int64), live).tolist()
+            for rid in [rid for rid, ok in zip(list(imported), alive) if not ok]:
+                del imported[rid]
         if rows.numel() == 0:
             return None
-        draft_rows = prev[rows]
+        draft_rows = draft_row_of_row[rows]
         # One H2D copy for both index vectors (CPU results are pageable: the copy is staged on
-        # the host without a device sync, like any small tensor-from-list copy).
+        # the host without a device sync, like any small tensor-from-list copy). Imported
+        # requests (draft row -1) gather a placeholder row 0, overwritten in
+        # `_apply_mtp_rejection_sampling`.
         device = self._mtp_draft_probs.device
-        both_gpu = torch.stack([rows, draft_rows]).to(device, non_blocking=True)
+        both_gpu = torch.stack([rows, draft_rows.clamp(min=0)]).to(device, non_blocking=True)
         return _RejectionPlan(
-            rows=rows, draft_rows=draft_rows, rows_gpu=both_gpu[0], draft_rows_gpu=both_gpu[1]
+            rows=rows,
+            draft_rows=draft_rows,
+            rows_gpu=both_gpu[0],
+            draft_rows_gpu=both_gpu[1],
+            imported=plan_imported,
+        )
+
+    def _mtp_last_draft_row(self, request_id: int) -> Optional[int]:
+        """Row of `request_id` in the last draft loop, or None if that loop did not draft it."""
+        draft_request_ids = getattr(self, "_mtp_draft_request_ids", None)
+        if draft_request_ids is None:
+            return None
+        hits = (draft_request_ids == request_id).nonzero()
+        return int(hits[-1]) if hits.numel() > 0 else None
+
+    def mtp_draft_q_shape(self) -> Optional[Tuple[int, int]]:
+        """`(num_mtp_depths, vocab)` of the stored draft distributions, or None when MTP
+        rejection-sampling verification is off."""
+        buf = getattr(self, "_mtp_draft_probs", None)
+        if buf is None or self.num_mtp_depths == 0:
+            return None
+        return self.num_mtp_depths, int(buf.shape[-1])
+
+    def export_mtp_draft_q(self, request_id: int) -> Optional[Tuple[Tensor, List[int]]]:
+        """q and drafts of a request drafted by the last draft loop, for a handoff export.
+
+        Side: disaggregated prefill engine, after the step whose draft loop produced the
+        handoff's `resume_tokens` proposals. Returns None when rejection verification is off or
+        the request was not drafted by the last draft loop. Call only for sampled requests.
+        Copies `[num_mtp_depths, vocab]` fp32 to the host (synchronizes the stream).
+        """
+        if getattr(self, "_mtp_draft_probs", None) is None or self.num_mtp_depths == 0:
+            return None
+        draft_row = self._mtp_last_draft_row(request_id)
+        if draft_row is None:
+            return None
+        # The caller skips greedy requests (their rows may hold an unwritten q): the per-row
+        # sampling metadata may already be compacted for the next step here.
+        q = self._mtp_draft_probs[:, draft_row].cpu()
+        drafts = self._sampled_mtp_tokens_cuda[: self.num_mtp_depths, draft_row].tolist()
+        return q, drafts
+
+    def import_mtp_draft_q(self, request_id: int, q: Tensor, drafts: Sequence[int]) -> None:
+        """Register an imported request's draft distributions for its first verification.
+
+        Side: disaggregated decode engine, when the imported request is admitted. Ignored under
+        exact-match verification.
+        """
+        if getattr(self, "_mtp_draft_probs", None) is None:
+            return
+        expected = (self.num_mtp_depths, self._mtp_draft_probs.shape[-1])
+        if tuple(q.shape) != expected or len(drafts) != self.num_mtp_depths:
+            raise ValueError(
+                f"Imported MTP draft q has shape {tuple(q.shape)} / {len(drafts)} drafts; "
+                f"expected {expected} / {self.num_mtp_depths}"
+            )
+        device = self._mtp_draft_probs.device
+        self._imported_mtp_draft_q[int(request_id)] = (
+            q.to(device=device, dtype=torch.float32, non_blocking=True),
+            torch.tensor([int(t) for t in drafts], dtype=torch.int64).to(device, non_blocking=True),
         )
 
     def _sample_speculative_verify_rows(
@@ -482,6 +584,7 @@ class MTPControllerMixin:
         stride = self.num_speculative_tokens + 1
         rows_cpu = plan.rows
         rows_gpu = plan.rows_gpu
+        # Imported requests (draft row -1) gather a placeholder row, overwritten below.
         draft_rows_gpu = plan.draft_rows_gpu
 
         # [num_rows, num_depths + 1] verify rows: target positions of x_1..x_Dm, then the bonus.
@@ -503,6 +606,13 @@ class MTPControllerMixin:
         # Drafts x_1..x_Dm sit on input rows 1..Dm of each request.
         draft_tokens = input_tokens_required[verify_rows[:, 1:]]
         stored_drafts = self._sampled_mtp_tokens_cuda[:num_depths, draft_rows_gpu].transpose(0, 1)
+        if plan.imported:
+            imported_idx = torch.tensor(list(plan.imported), dtype=torch.long).to(
+                device, non_blocking=True
+            )
+            draft_probs[imported_idx] = torch.stack([q for q, _ in plan.imported.values()])
+            stored_drafts = stored_drafts.clone()
+            stored_drafts[imported_idx] = torch.stack([d for _, d in plan.imported.values()])
         consistent = (stored_drafts == draft_tokens).all(dim=1)
         # Point-mass q for inconsistent requests (in place, no host sync).
         draft_probs.mul_(consistent.view(-1, 1, 1))

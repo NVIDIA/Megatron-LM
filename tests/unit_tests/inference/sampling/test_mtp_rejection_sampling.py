@@ -17,6 +17,10 @@ import pytest
 import torch
 
 from megatron.core.inference.config import InferenceConfig
+from megatron.core.inference.disaggregation.mtp_draft_handoff import (
+    decode_mtp_draft_q,
+    encode_mtp_draft_q,
+)
 from megatron.core.inference.inference_request import _GREEDY_SAMPLING_METADATA
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
 from megatron.core.inference.sampling_params import SamplingParams
@@ -108,6 +112,7 @@ class _Controller(MTPControllerMixin):
             else None
         )
         self._mtp_draft_request_ids = None
+        self._imported_mtp_draft_q = {}
 
 
 def _make_sampling(backend, seed):
@@ -447,6 +452,79 @@ class TestControllerRejectionSampling:
             ref_q = _reference_probs(draft_logits[:, src], 1.0, 0, 0.0)
             torch.testing.assert_close(captured["draft_probs"][i], ref_q, atol=1e-5, rtol=1e-4)
 
+    @pytest.mark.parametrize("backend", BACKENDS)
+    def test_imported_draft_q_matches_collocated_verification(self, backend):
+        """Disaggregated handoff: q exported by the prefill controller, encoded, decoded and
+        imported by the decode controller verifies the first drafts exactly like the
+        collocated path (same plan coverage, emitted distribution and acceptance)."""
+        temperature, top_k, top_p = 1.0, 0, 0.9
+        num_spec, n, rounds = 2, 2048, 6
+        stride = num_spec + 1
+        gen = torch.Generator(device=DEVICE).manual_seed(61)
+        target_row = _logits(num_spec + 1, 2.0, gen)
+        draft_row = _logits(num_spec, 2.0, gen)
+        p = _reference_probs(target_row, temperature, top_k, top_p)
+        q = _reference_probs(draft_row, temperature, top_k, top_p)
+        target_logits = target_row.repeat(n, 1)
+        draft_logits = draft_row.unsqueeze(1).expand(num_spec, n, VOCAB).contiguous()
+        base = torch.zeros(n, 1, dtype=torch.long, device=DEVICE)
+        rows = torch.arange(n, device=DEVICE)
+
+        stats = {}
+        for path in ("collocated", "imported"):
+            prefill_ctx = _Ctx([temperature] * n, [top_k] * n, [top_p] * n)
+            prefill = _Controller(
+                prefill_ctx, _make_sampling(backend, 62), num_spec, VOCAB, "rejection"
+            )
+            decode_ctx = _Ctx([temperature] * n, [top_k] * n, [top_p] * n)
+            decode = _Controller(
+                decode_ctx, _make_sampling(backend, 63), num_spec, VOCAB, "rejection"
+            )
+            first, acc = [], []
+            for _ in range(rounds):
+                for depth in range(num_spec):
+                    prefill._sampled_mtp_tokens_cuda[depth] = prefill._sample_mtp_draft(
+                        depth, draft_logits[depth], n
+                    )
+                prefill._record_mtp_draft_rows(prefill_ctx, n)
+                drafts = prefill._sampled_mtp_tokens_cuda.T.clone()
+                verifier = prefill
+                if path == "imported":
+                    verifier = decode
+                    for rid in prefill_ctx.request_ids.tolist():
+                        exported_q, exported_drafts = prefill.export_mtp_draft_q(rid)
+                        imported_q = decode_mtp_draft_q(
+                            encode_mtp_draft_q(exported_q, exported_drafts),
+                            num_depths=num_spec,
+                            vocab=VOCAB,
+                            drafts=exported_drafts,
+                        )
+                        assert torch.equal(imported_q, exported_q)
+                        decode.import_mtp_draft_q(rid, imported_q, exported_drafts)
+                plan = verifier._mtp_rejection_plan(n)
+                assert plan.rows.tolist() == list(range(n))
+                assert len(plan.imported) == (n if path == "imported" else 0)
+                output = verifier._sample_speculative_verify_rows(target_logits, None, n, 0, plan)
+                inputs = torch.cat([base, drafts], dim=1).reshape(-1)
+                verifier._apply_mtp_rejection_sampling(output, target_logits, None, inputs, plan)
+                assert not verifier._imported_mtp_draft_q
+                last_one, mask, _ = verify_speculative_tokens(inputs, output, n, 0, num_spec)
+                a = mask.view(n, stride).sum(1) - 1
+                assert torch.equal(last_one, rows * stride + a)
+                first.append(torch.where(a >= 1, drafts[:, 0], output[last_one]))
+                acc.append(a)
+            stats[path] = (torch.cat(first), torch.cat(acc))
+
+        alpha = torch.minimum(p[0], q[0]).sum().item()
+        for path, (first, acc) in stats.items():
+            assert _tv(_hist(first, VOCAB), p[0]) < _tv_tol(VOCAB, first.numel()), path
+            rate = (acc >= 1).double().mean().item()
+            sigma = math.sqrt(alpha * (1 - alpha) / acc.numel())
+            assert abs(rate - alpha) < 5 * sigma + 1e-3, (path, rate, alpha)
+        rates = {path: (acc >= 1).double().mean().item() for path, (_, acc) in stats.items()}
+        sigma = math.sqrt(2 * alpha * (1 - alpha) / (n * rounds))
+        assert abs(rates["imported"] - rates["collocated"]) < 5 * sigma + 1e-3, rates
+
 
 # ---------------------------------------------------------------------------
 # Rejection plan and verify-row selection vs a per-request reference loop
@@ -577,6 +655,68 @@ class TestRejectionPlanMatchesReference:
         ctrl._record_mtp_draft_rows(_PlanCtx(0, [], []), 0)
         assert ctrl._mtp_rejection_plan(1) is None
 
+    def test_imported_requests_match_reference(self):
+        """Disaggregated imports: consumed by their first sampled, undrafted verification, kept
+        while greedy or drafted, dropped once their request left the context."""
+
+        def reference(draft_ids, ids, greedy, imported, live):
+            row_of_request = {rid: row for row, rid in enumerate(draft_ids)}
+            rows, draft_rows, plan_imported = [], [], {}
+            for row, (rid, is_greedy) in enumerate(zip(ids, greedy)):
+                if is_greedy:
+                    continue
+                draft_row = row_of_request.get(rid)
+                if draft_row is None:
+                    entry = imported.pop(rid, None)
+                    if entry is None:
+                        continue
+                    plan_imported[len(rows)] = entry
+                    draft_row = -1
+                rows.append(row)
+                draft_rows.append(draft_row)
+            for rid in [rid for rid in imported if rid not in live]:
+                del imported[rid]
+            return rows, draft_rows, plan_imported
+
+        gen = torch.Generator().manual_seed(1)
+        num_spec, n = 2, 4
+        ctrl = _Controller(_Ctx([1.0] * n, [0] * n, [0.0] * n), None, num_spec, VOCAB, "rejection")
+        for trial in range(40):
+            size = [1, 5, 64, 512][trial % 4]
+            pool = torch.randperm(8 * size + 8, generator=gen)[: 3 * size + 3].tolist()
+            draft_ids = pool[:size] if trial % 5 else []  # some steps: no draft loop, imports only
+            ids = [rid for rid in pool[: 2 * size] if bool(torch.rand(1, generator=gen) < 0.7)]
+            ids = ids or pool[:1]
+            ids = [ids[i] for i in torch.randperm(len(ids), generator=gen).tolist()]
+            greedy = (torch.rand(len(ids), generator=gen) < 0.3).tolist()
+            paused = int(torch.randint(0, 3, (1,), generator=gen))
+            # Imports among drafted, undrafted and departed requests.
+            import_ids = [rid for rid in pool if bool(torch.rand(1, generator=gen) < 0.3)]
+            entries = {rid: (torch.tensor([rid]), torch.tensor([rid])) for rid in import_ids}
+
+            draft_ctx = _PlanCtx(0, draft_ids, [False] * len(draft_ids))
+            ctrl._record_mtp_draft_rows(draft_ctx, len(draft_ids))
+            ctrl._imported_mtp_draft_q = dict(entries)
+            ctx = _PlanCtx(paused, ids, greedy)
+            ctx.total_request_count = paused + len(ids)
+            ctrl.inference_wrapped_model.inference_context = ctx
+            plan = ctrl._mtp_rejection_plan(len(ids))
+
+            ref_imported = dict(entries)
+            live = set(ctx.request_ids[: ctx.total_request_count].tolist())
+            ref_rows, ref_draft_rows, ref_plan_imported = reference(
+                draft_ids, ids, greedy, ref_imported, live
+            )
+            assert ctrl._imported_mtp_draft_q.keys() == ref_imported.keys()
+            if not ref_rows:
+                assert plan is None
+                continue
+            assert plan.rows.tolist() == ref_rows
+            assert plan.draft_rows.tolist() == ref_draft_rows
+            assert plan.draft_rows_gpu.tolist() == [max(row, 0) for row in ref_draft_rows]
+            assert list(plan.imported) == list(ref_plan_imported)
+            assert all(plan.imported[i] is ref_plan_imported[i] for i in ref_plan_imported)
+
 
 # ---------------------------------------------------------------------------
 # Draft sampling method: greedy (default, one-hot q) vs probabilistic
@@ -696,55 +836,6 @@ class TestDraftSampleMethodConfig:
         InferenceConfig(mtp_draft_sample_method="probabilistic")
         with pytest.raises(ValueError, match="mtp_draft_sample_method"):
             InferenceConfig(mtp_draft_sample_method="argmax")
-
-    @pytest.mark.parametrize("disagg", ["role", "late_role", "shards"])
-    def test_disaggregated_probabilistic_rejection_is_rejected(self, disagg):
-        """Disaggregated serving does not carry draft distributions across the handoff yet, so
-        probabilistic drafts verified by rejection sampling fail loudly instead of silently
-        verifying an imported request's first drafts by exact match."""
-        kwargs = dict(
-            num_speculative_tokens=2,
-            mtp_verification="rejection",
-            mtp_draft_sample_method="probabilistic",
-        )
-        match = "disaggregated MTP draft-distribution handoff"
-        if disagg == "role":
-            with pytest.raises(ValueError, match=match):
-                InferenceConfig(disaggregation_role="decode", **kwargs)
-        elif disagg == "shards":
-            with pytest.raises(ValueError, match=match):
-                InferenceConfig(
-                    disaggregation_shards="tp=1,role=prefill+tp=1,role=decode", **kwargs
-                )
-        else:
-            # Native disaggregation sets the role after construction; the controller re-checks.
-            config = InferenceConfig(**kwargs)
-            config.disaggregation_role = "prefill"
-            with pytest.raises(ValueError, match=match):
-                config.validate_mtp_disaggregation()
-
-    @pytest.mark.parametrize(
-        "verification,draft_method,num_spec",
-        [
-            ("rejection", "greedy", 2),
-            ("exact_match", "probabilistic", 2),
-            ("rejection", "probabilistic", 0),
-        ],
-    )
-    def test_disaggregated_supported_combinations(self, verification, draft_method, num_spec):
-        config = InferenceConfig(
-            num_speculative_tokens=num_spec,
-            mtp_verification=verification,
-            mtp_draft_sample_method=draft_method,
-            disaggregation_role="decode",
-        )
-        config.validate_mtp_disaggregation()
-        # Collocated serving supports every combination.
-        InferenceConfig(
-            num_speculative_tokens=2,
-            mtp_verification="rejection",
-            mtp_draft_sample_method="probabilistic",
-        ).validate_mtp_disaggregation()
 
     def test_cli_flag(self):
         from megatron.training.arguments import _add_inference_args
