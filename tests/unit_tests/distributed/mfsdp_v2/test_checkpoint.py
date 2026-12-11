@@ -634,7 +634,9 @@ def test_ep_fsdp_checkpoint_roundtrip(
             destination, destination_optimizer = build(seed=987)
             raw_model_state = destination.state_dict_for_save_checkpoint()
             raw_optimizer_state = destination_optimizer.sharded_state_dict({}, is_loading=True)
-            state = {"model": raw_model_state, "optimizer": raw_optimizer_state}
+            # Preprocessing drops _extra_state keys in place; keep raw_model_state intact for the
+            # strict load_state_dict below.
+            state = {"model": dict(raw_model_state), "optimizer": raw_optimizer_state}
             with checkpointable_state_dict(
                 state, [destination], destination_optimizer.checkpoint_parameters()
             ):
