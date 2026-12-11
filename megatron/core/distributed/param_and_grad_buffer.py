@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import fnmatch
 import functools
@@ -301,9 +301,7 @@ class _ParamAndGradBucketGroup:
             f"{self.num_optimizer_shards=}",
         )
 
-        global dist_reduce_scatter_func
         if self.ddp_config.reduce_scatter_with_fp32_accumulation:
-            dist_reduce_scatter_func = reduce_scatter_with_fp32_accumulation
             log_single_rank(
                 logger,
                 logging.INFO,
@@ -726,9 +724,31 @@ class _ParamAndGradBucketGroup:
         else:
             communication_group = self.data_parallel_group
 
+        use_fp32_accum_rs = (
+            self.ddp_config.reduce_scatter_with_fp32_accumulation
+            and self.num_optimizer_shards is not None
+            and not force_all_reduce
+        )
+        if use_fp32_accum_rs:
+            assert (
+                len(self.buckets) == 1
+            ), "Only 1 bucket supported with reduce_scatter_with_fp32_accumulation=True"
+
         # Coalesce communication kernels across buckets in the bucket group.
+        # Bypass _coalescing_manager for reduce_scatter_with_fp32_accumulation: it always operates
+        # on a single bucket and dispatches all_to_all_single (or skips collectives at
+        # world_size == 1), neither of which _coalescing_manager coalesces; exiting with an empty
+        # op list trips UnboundLocalError on PyTorch <= 2.6 (#5177).
         grad_reduce_handle = None
-        with stream_context, _coalescing_manager(communication_group, async_ops=async_op) as cm:
+        coalescing_context = (
+            nullcontext()
+            if use_fp32_accum_rs
+            else _coalescing_manager(communication_group, async_ops=async_op)
+        )
+        reduce_scatter_fn = (
+            reduce_scatter_with_fp32_accumulation if use_fp32_accum_rs else dist_reduce_scatter_func
+        )
+        with stream_context, coalescing_context as cm:
             for idx, bucket in enumerate(self.buckets):
                 if self.num_optimizer_shards is not None and not force_all_reduce:
                     if self.cached_grad_buffer_shard_list[idx] is None:
@@ -738,7 +758,7 @@ class _ParamAndGradBucketGroup:
                     local_data_view = self.cached_grad_buffer_shard_list[idx][
                         self.intra_distributed_optimizer_instance_rank
                     ]
-                    grad_reduce_handle = dist_reduce_scatter_func(
+                    grad_reduce_handle = reduce_scatter_fn(
                         local_data_view,
                         bucket.grad_data,
                         op=reduce_op,
@@ -785,16 +805,7 @@ class _ParamAndGradBucketGroup:
 
         if async_op:
             # fp32-accum RS needs the distributed optimizer; else fall through (all-reduce -> cm).
-            if (
-                self.ddp_config.reduce_scatter_with_fp32_accumulation
-                and self.num_optimizer_shards is not None
-                and not force_all_reduce
-            ):
-                assert (
-                    len(self.buckets) == 1
-                ), "Only 1 bucket supported with reduce_scatter_with_fp32_accumulation=True"
-                # torch.distributed._coalescing_manager does not correctly handle calling our custom
-                # collective handle's .wait() method, so we take matters into our own hands here.
+            if use_fp32_accum_rs:
                 assert grad_reduce_handle is not None
                 self.grad_reduce_handle = grad_reduce_handle
             else:
@@ -1922,8 +1933,8 @@ def partition_buckets(
     fp8 buckets lead the grouping below; the others keep their buffer order.
 
     The grouping strategy within each partition is:
-    1. If force_single_bucket_group is True, put all buckets of the partition into a single
-       bucket group.
+    1. If force_single_bucket_group is True (and reduce_scatter_with_fp32_accumulation is False),
+       put all buckets of the partition into a single bucket group.
     2. If force_single_bucket_group is False, when there is no fp8 buffer in the partition,
        let each bucket group have only one bucket.
     3. If force_single_bucket_group is False, when using fp8 params, merge all non-fp8 buckets
@@ -2005,8 +2016,9 @@ def _group_buckets(
             num_optimizer_shards=buffers[0].num_optimizer_shards,
         )
 
-    # Case 1: Put all buckets into a single bucket group if force_single_bucket_group is True.
-    if force_single_bucket_group:
+    # Case 1: Put all buckets into a single bucket group if force_single_bucket_group is True,
+    # unless reduce_scatter_with_fp32_accumulation requires singleton bucket groups.
+    if force_single_bucket_group and not reduce_scatter_with_fp32_accumulation:
         return [new_group([bucket for buffer in buffers for bucket in buffer.buckets])]
 
     # Cases 2 and 3 below branch on whether an fp8 (uint8) buffer is present. An FP4 model with

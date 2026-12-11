@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import contextlib
 import math
@@ -17,6 +17,7 @@ from megatron.core.distributed import (
 )
 from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBuffer, partition_buckets
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import TestModel, Utils
 
@@ -1651,3 +1652,267 @@ def test_fp4_param_gather_rejects_other_quantized_params():
     with pytest.raises(ValueError, match="quantized params must be NVFP4 or MXFP8"):
         _make_fp4_model_ddp(model, _fp4_model_ddp_config())
     Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("overlap_grad_reduce", [False, True])
+@pytest.mark.parametrize("force_all_reduce", [False, True])
+def test_fp32_accum_reduce_scatter_bypasses_coalescing_manager(
+    overlap_grad_reduce, force_all_reduce
+):
+    """FP32-accumulating reduce-scatter must not enter _coalescing_manager or mutate global state.
+
+    Regression test for #5177: _coalescing_manager does not coalesce all_to_all_single (or
+    single-rank no-ops), causing UnboundLocalError on PyTorch <= 2.6, and mutating the module
+    global dist_reduce_scatter_func poisons subsequent bucket groups.
+    """
+    orig_global_rs = param_and_grad_buffer.dist_reduce_scatter_func
+    ddp_config = DistributedDataParallelConfig(
+        grad_reduce_in_fp32=False,
+        overlap_grad_reduce=overlap_grad_reduce,
+        use_distributed_optimizer=True,
+        reduce_scatter_with_fp32_accumulation=True,
+    )
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 2)
+    buffer = _buffer_for_layout_test(torch.bfloat16, False, 2, ddp_config, group)
+    bucket_groups = partition_buckets([buffer], reduce_scatter_with_fp32_accumulation=True)
+    # Constructing a fp32-accum bucket group must never overwrite the module-level global.
+    assert param_and_grad_buffer.dist_reduce_scatter_func is orig_global_rs
+
+    bucket_group = bucket_groups[0]
+    sentinel_handle = mock.MagicMock(name="fp32_accum_handle")
+    cm_entered = False
+
+    @contextlib.contextmanager
+    def _spy_cm(*args, **kwargs):
+        nonlocal cm_entered
+        cm_entered = True
+        yield mock.MagicMock(name="cm")
+
+    with (
+        mock.patch.object(torch.cuda, "current_stream"),
+        mock.patch.object(torch.distributed, "get_rank", return_value=0),
+        mock.patch.object(param_and_grad_buffer, "_coalescing_manager", side_effect=_spy_cm),
+        mock.patch.object(
+            param_and_grad_buffer,
+            "reduce_scatter_with_fp32_accumulation",
+            return_value=sentinel_handle if overlap_grad_reduce else None,
+        ) as mock_fp32_rs,
+        mock.patch.object(torch.distributed, "all_reduce") as mock_all_reduce,
+    ):
+        bucket_group.start_grad_sync(force_all_reduce=force_all_reduce)
+
+    if force_all_reduce:
+        assert cm_entered is True
+        mock_all_reduce.assert_called_once()
+        mock_fp32_rs.assert_not_called()
+    else:
+        assert cm_entered is False
+        mock_fp32_rs.assert_called_once()
+        mock_all_reduce.assert_not_called()
+        if overlap_grad_reduce:
+            assert bucket_group.grad_reduce_handle is sentinel_handle
+        else:
+            assert bucket_group.grad_reduce_handle is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fp32_accum_reduce_scatter_does_not_poison_other_ddp_instances():
+    """Constructing a DDP with reduce_scatter_with_fp32_accumulation=True must not corrupt a
+    coexisting or subsequent DDP with reduce_scatter_with_fp32_accumulation=False (#5177)."""
+    Utils.initialize_model_parallel()
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        rank = Utils.rank
+        world_size = Utils.world_size
+        tf_cfg = TransformerConfig(
+            num_layers=1,
+            hidden_size=32,
+            num_attention_heads=1,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+        )
+
+        class _SingleParamModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(
+                    torch.ones(1024, dtype=torch.bfloat16, device="cuda")
+                )
+
+        expected_avg = float(world_size + 1) / 2.0
+
+        # 1) First DDP uses reduce_scatter_with_fp32_accumulation=True.
+        ddp_fp32_rs = DistributedDataParallel(
+            config=tf_cfg,
+            ddp_config=DistributedDataParallelConfig(
+                grad_reduce_in_fp32=False,
+                overlap_grad_reduce=True,
+                use_distributed_optimizer=True,
+                reduce_scatter_with_fp32_accumulation=True,
+            ),
+            module=_SingleParamModel(),
+            pg_collection=pg,
+        )
+        ddp_fp32_rs.buffers[0].grad_data.fill_(float(rank + 1))
+        ddp_fp32_rs.start_grad_sync()
+        ddp_fp32_rs.finish_grad_sync()
+        shard_len = ddp_fp32_rs.buffers[0].grad_data.numel() // world_size
+        shard1 = ddp_fp32_rs.buffers[0].grad_data[rank * shard_len : (rank + 1) * shard_len]
+        torch.testing.assert_close(
+            shard1.float(), torch.full_like(shard1.float(), expected_avg), rtol=1e-2, atol=1e-2
+        )
+
+        # 2) Subsequent DDPs with reduce_scatter_with_fp32_accumulation=False (both SUM and AVG).
+        for avg_in_coll in (False, True):
+            ddp_std = DistributedDataParallel(
+                config=tf_cfg,
+                ddp_config=DistributedDataParallelConfig(
+                    grad_reduce_in_fp32=False,
+                    overlap_grad_reduce=True,
+                    use_distributed_optimizer=True,
+                    reduce_scatter_with_fp32_accumulation=False,
+                    average_in_collective=avg_in_coll,
+                ),
+                module=_SingleParamModel(),
+                pg_collection=pg,
+            )
+            ddp_std.buffers[0].grad_data.fill_(float(rank + 1))
+            ddp_std.start_grad_sync()
+            ddp_std.finish_grad_sync()
+            shard2 = ddp_std.buffers[0].grad_data[rank * shard_len : (rank + 1) * shard_len]
+            torch.testing.assert_close(
+                shard2.float(), torch.full_like(shard2.float(), expected_avg), rtol=2e-2, atol=2e-2
+            )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fp32_accum_reduce_scatter_disable_bucketing_mixed_dtypes():
+    """disable_bucketing=True with mixed-dtype buffers and reduce_scatter_with_fp32_accumulation
+    must keep singleton bucket groups so start_grad_sync does not fail."""
+    Utils.initialize_model_parallel()
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        rank = Utils.rank
+        world_size = Utils.world_size
+        tf_cfg = TransformerConfig(
+            num_layers=1,
+            hidden_size=32,
+            num_attention_heads=1,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+        )
+
+        class _MixedDtypeModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w_bf16 = torch.nn.Parameter(
+                    torch.ones(1024, dtype=torch.bfloat16, device="cuda")
+                )
+                self.w_fp32 = torch.nn.Parameter(
+                    torch.ones(1024, dtype=torch.float32, device="cuda")
+                )
+
+        ddp_model = DistributedDataParallel(
+            config=tf_cfg,
+            ddp_config=DistributedDataParallelConfig(
+                grad_reduce_in_fp32=False,
+                overlap_grad_reduce=True,
+                use_distributed_optimizer=True,
+                reduce_scatter_with_fp32_accumulation=True,
+            ),
+            module=_MixedDtypeModel(),
+            disable_bucketing=True,
+            pg_collection=pg,
+        )
+        assert len(ddp_model.bucket_groups) == 2
+        assert all(len(bg.buckets) == 1 for bg in ddp_model.bucket_groups)
+
+        for buf in ddp_model.buffers:
+            buf.grad_data.fill_(float(rank + 1))
+        ddp_model.start_grad_sync()
+        ddp_model.finish_grad_sync()
+
+        expected_avg = float(world_size + 1) / 2.0
+        for buf in ddp_model.buffers:
+            shard_len = buf.grad_data.numel() // world_size
+            shard = buf.grad_data[rank * shard_len : (rank + 1) * shard_len]
+            torch.testing.assert_close(
+                shard.float(), torch.full_like(shard.float(), expected_avg), rtol=1e-2, atol=1e-2
+            )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fp32_accum_reduce_scatter_ep_with_single_rank_edp():
+    """MoE model with EP == world_size (EDP == 1, dense DP == world_size) under
+    reduce_scatter_with_fp32_accumulation=True and overlap_grad_reduce=True (#5177 config)."""
+    if Utils.world_size < 2:
+        pytest.skip("Requires at least 2 GPUs for EP >= 2")
+
+    ep_size = Utils.world_size
+    Utils.initialize_model_parallel(expert_model_parallel_size=ep_size)
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        rank = Utils.rank
+        world_size = Utils.world_size
+        tf_cfg = TransformerConfig(
+            num_layers=1,
+            hidden_size=32,
+            num_attention_heads=1,
+            num_moe_experts=ep_size,
+            expert_model_parallel_size=ep_size,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+        )
+        model = TestModelWithExperts(
+            input_dim=32, output_dim=32, num_dense_layers=1, num_expert_layers=1, bias=False
+        ).to(device="cuda", dtype=torch.bfloat16)
+
+        ddp_model = DistributedDataParallel(
+            config=tf_cfg,
+            ddp_config=DistributedDataParallelConfig(
+                grad_reduce_in_fp32=False,
+                overlap_grad_reduce=True,
+                use_distributed_optimizer=True,
+                reduce_scatter_with_fp32_accumulation=True,
+            ),
+            module=model,
+            pg_collection=pg,
+        )
+        for buf in ddp_model.buffers:
+            buf.grad_data.fill_(float(rank + 1))
+        for buf in ddp_model.expert_parallel_buffers:
+            buf.grad_data.fill_(float(rank + 10))
+
+        with mock.patch.object(
+            param_and_grad_buffer,
+            "_coalescing_manager",
+            side_effect=AssertionError("_coalescing_manager must not be entered"),
+        ):
+            ddp_model.start_grad_sync()
+            ddp_model.finish_grad_sync()
+
+        expected_dense = float(world_size + 1) / 2.0
+        dense_buf = ddp_model.buffers[0]
+        dense_shard_len = dense_buf.grad_data.numel() // world_size
+        dense_shard = dense_buf.grad_data[rank * dense_shard_len : (rank + 1) * dense_shard_len]
+        torch.testing.assert_close(
+            dense_shard.float(),
+            torch.full_like(dense_shard.float(), expected_dense),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+        # EDP == 1: expert grad shard is scaled locally without cross-rank reduction.
+        expt_buf = ddp_model.expert_parallel_buffers[0]
+        expected_expt = float(rank + 10) * expt_buf.gradient_scaling_factor
+        torch.testing.assert_close(
+            expt_buf.grad_data.float(),
+            torch.full_like(expt_buf.grad_data.float(), expected_expt),
+            rtol=1e-2,
+            atol=1e-2,
+        )
+    finally:
+        Utils.destroy_model_parallel()
