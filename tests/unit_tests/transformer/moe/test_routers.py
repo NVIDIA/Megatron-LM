@@ -1311,6 +1311,86 @@ class TestTop2Router:
         self.router.config.moe_token_drop_policy = "probs"
         self.router.config.moe_pad_expert_input_to_capacity = False
 
+    @pytest.mark.internal
+    @pytest.mark.parametrize("with_padding_mask", [False, True])
+    @pytest.mark.parametrize("per_token", [False, True])
+    @pytest.mark.parametrize("precomputed_counts", [False, True])
+    @pytest.mark.parametrize("row_layout", ["unpacked_equal", "packed_equal", "packed_uneven"])
+    def test_global_aux_loss_uneven_dp_gradient(
+        self, monkeypatch, with_padding_mask, per_token, precomputed_counts, row_layout
+    ):
+        """Packed and unpacked inputs must match the centralized auxiliary parameter gradient."""
+        config = dataclasses.replace(
+            self.transformer_config,
+            moe_router_load_balancing_type="global_aux_loss",
+            moe_aux_loss_coeff=1.0,
+            moe_router_aux_loss_fusion=False,
+            calculate_per_token_loss=per_token,
+        )
+        router = TopKRouter(config, pg_collection=get_default_pg_collection()).cuda().bfloat16()
+        group = router.tp_dp_cp_group  # TP1, CP1
+        if group.size() < 2:
+            pytest.skip("requires multiple data-parallel ranks")
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
+        # All ranks build the same unsharded example. Different slices enter the router.
+        packed = row_layout != "unpacked_equal"
+        params = PackedSeqParams(qkv_format="thd") if packed else None
+        lengths = [
+            257 + rank if row_layout == "packed_uneven" else 257
+            for rank in range(group.size())
+        ]
+        total = sum(lengths)
+        start = sum(lengths[: group.rank()])
+        valid = lengths[group.rank()]
+        features = torch.arange(total, dtype=torch.float64, device="cuda") / total
+        bias = torch.tensor([1.0, 0.75, -0.25, -0.5], dtype=features.dtype, device="cuda")
+
+        def probabilities(tokens, weight):
+            return (bias + tokens[:, None] * weight).softmax(dim=-1)
+
+        # Independent single-rank Switch loss on exactly the same tokens and weights.
+        weight = torch.zeros_like(bias, requires_grad=True)
+        full_scores = probabilities(features, weight)
+        choices = full_scores.detach().topk(router.topk, dim=1).indices
+        counts = choices.reshape(-1).bincount(minlength=bias.numel())
+        fractions = counts.double() / (total * router.topk)
+        reference_loss = bias.numel() * (fractions * full_scores.mean(dim=0)).sum()
+        (reference_grad,) = torch.autograd.grad(reference_loss, weight)
+
+        tokens = features.narrow(0, start, valid)
+        if with_padding_mask:
+            tokens = torch.nn.functional.pad(tokens, (0, max(lengths) + 1 - valid))
+        scores = probabilities(tokens, weight)
+        mask = torch.arange(tokens.numel(), device=tokens.device) < valid
+        routes = torch.zeros_like(scores, dtype=torch.bool)
+        routes[:valid].scatter_(1, choices.narrow(0, start, valid), True)
+        masked_scores = scores * mask[:, None]
+        _, _, global_count = get_tokens_per_expert_and_token_count(
+            routing_map=None if precomputed_counts else routes,
+            reduce_group=group,
+            topk=router.topk,
+            with_padding_mask=with_padding_mask,
+            local_tokens_per_expert=routes.sum(dim=0) if precomputed_counts else None,
+            num_local_tokens=scores.shape[0],
+            require_exact_counts=packed,
+        )
+        assert global_count == total
+        assert isinstance(global_count, int) == (not with_padding_mask and not packed)
+        attached = router._apply_global_aux_loss(
+            scores,
+            masked_scores,
+            None if precomputed_counts else routes,
+            with_padding_mask,
+            local_tokens_per_expert=routes.sum(dim=0) if precomputed_counts else None,
+            packed_seq_params=params,
+        )
+        (attached.sum() * 0).backward()
+        torch.testing.assert_close(router.global_tokens_per_expert, counts)
+        # Reproduce the optimizer-facing DP reduction for one microbatch (TP=CP=1).
+        torch.distributed.all_reduce(weight.grad, group=group)
+        weight.grad.div_(total if per_token else group.size())
+        torch.testing.assert_close(weight.grad, reference_grad, rtol=1e-6, atol=1e-9)
+
 
 class TestGroupLimitedRouter:
     def setup_method(self, method):

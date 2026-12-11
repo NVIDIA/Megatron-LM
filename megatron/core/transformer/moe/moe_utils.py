@@ -315,6 +315,8 @@ def get_tokens_per_expert_and_token_count(
     with_padding_mask: bool = False,
     local_tokens_per_expert: Optional[torch.Tensor] = None,
     num_local_tokens: Optional[int] = None,
+    *,
+    require_exact_counts: bool = False,
 ) -> torch.Tensor:
     """
     Compute global_tokens_per_expert, local_num_tokens and total_num_tokens with padding mask.
@@ -324,7 +326,8 @@ def get_tokens_per_expert_and_token_count(
 
     ``local_tokens_per_expert`` may be given instead of ``routing_map`` when the caller already
     has ``routing_map.sum(dim=0)`` (e.g. from a fused router kernel); ``num_local_tokens`` is
-    then the number of rows of the routing map it was counted from.
+    then the number of rows of the routing map it was counted from. With require_exact_counts,
+    derive the global count from assignments even when unpadded ranks have different lengths.
     """
     if local_tokens_per_expert is None:
         local_tokens_per_expert = routing_map.sum(dim=0)
@@ -344,9 +347,11 @@ def get_tokens_per_expert_and_token_count(
 
     if with_padding_mask:
         local_num_tokens = local_tokens_per_expert.sum() // topk
-        total_num_tokens = global_tokens_per_expert.sum() // topk
     else:
         local_num_tokens = routing_map.shape[0] if routing_map is not None else num_local_tokens
+    if with_padding_mask or require_exact_counts:
+        total_num_tokens = global_tokens_per_expert.sum() // topk
+    else:
         total_num_tokens = local_num_tokens * reduce_world_size
     return global_tokens_per_expert, local_num_tokens, total_num_tokens
 
