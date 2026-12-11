@@ -16,6 +16,7 @@ from megatron.core.inference.apis._llm_base import _MegatronLLMBase
 from megatron.core.inference.apis.async_llm import MegatronAsyncLLM
 from megatron.core.inference.apis.llm import MegatronLLM
 from megatron.core.inference.apis.serve_config import ServeConfig
+from megatron.core.inference.config import InferenceConfig
 
 
 @pytest.fixture
@@ -100,13 +101,21 @@ class TestConstructorValidation:
     """Constructor-time validation for both ``MegatronLLM`` and ``MegatronAsyncLLM``."""
 
     @pytest.mark.parametrize(
-        "extra_kwargs", [{"coordinator_host": "x"}, {"coordinator_port": 5000}]
+        "extra_kwargs, match",
+        [
+            ({"coordinator_host": "x"}, "coordinator_host/port require use_coordinator=True"),
+            ({"coordinator_port": 5000}, "coordinator_host/port require use_coordinator=True"),
+            (
+                {"inference_config": InferenceConfig(start_suspended=True)},
+                "start_suspended requires use_coordinator=True",
+            ),
+        ],
     )
-    def test_coordinator_host_or_port_without_use_coordinator_raises(
-        self, mock_pipeline, fake_model_and_tokenizer, extra_kwargs
+    def test_direct_mode_rejects_coordinator_only_options(
+        self, mock_pipeline, fake_model_and_tokenizer, extra_kwargs, match
     ):
         model, tok = fake_model_and_tokenizer
-        with pytest.raises(ValueError, match="coordinator_host/port require use_coordinator=True"):
+        with pytest.raises(ValueError, match=match):
             MegatronLLM(model=model, tokenizer=tok, use_coordinator=False, **extra_kwargs)
 
     def test_megatron_llm_direct_mode_succeeds(self, mock_pipeline, fake_model_and_tokenizer):
@@ -181,21 +190,20 @@ class TestLifecycleGuards:
         request, future = MagicMock(), asyncio.get_running_loop().create_future()
         future.set_result(request)
         llm._coord_runtime = MagicMock()
-        llm._coord_runtime.client.add_request.return_value = future
+        llm._coord_runtime.client.add_request_with_id.return_value = (0, future)
         assert await llm._generate_impl(["hello"], MagicMock()) == [request]
         request.finalize_text.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_runtime_teardown_stops_client_when_shutdown_signal_fails(self):
+    async def test_runtime_teardown_releases_client_when_stop_fails(self):
         runtime = base_mod._CoordinatorRuntime.__new__(base_mod._CoordinatorRuntime)
         runtime._is_primary = True
         runtime._engine = MagicMock()
         runtime._client = MagicMock()
-        runtime._client.shutdown_coordinator.side_effect = RuntimeError("coordinator gone")
         runtime._client.stop.side_effect = RuntimeError("client stop failed")
         client = runtime._client
 
-        with pytest.raises(RuntimeError, match="coordinator gone"):
+        with pytest.raises(RuntimeError, match="client stop failed"):
             await runtime.teardown()
 
         client.stop.assert_called_once_with()
@@ -382,6 +390,42 @@ class TestLifecycleGuards:
             with pytest.raises(RuntimeError, match="shut down"):
                 await getattr(async_llm, method)()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["cancelled", "failed"])
+    async def test_interrupted_coordinator_generation_aborts_every_submitted_request(self, outcome):
+        """Neither cancelling a batch nor one member failing midway may leave a sibling running."""
+        llm = _make_worker_instance(MegatronAsyncLLM)
+        llm._is_primary_rank = True
+        futures = [asyncio.get_running_loop().create_future() for _ in range(2)]
+
+        class Client:
+            def __init__(self):
+                self.submitted = 0
+                self.aborted = []
+
+            def add_request_with_id(self, *_args, **_kwargs):
+                index = self.submitted
+                self.submitted += 1
+                return 40 + index, futures[index]
+
+            def abort_request(self, request_id):
+                self.aborted.append(request_id)
+
+        client = Client()
+        llm._coord_runtime = MagicMock()
+        llm._coord_runtime.client = client
+        task = asyncio.create_task(llm._generate_impl(["a", "b"], MagicMock()))
+        await asyncio.sleep(0)
+
+        if outcome == "cancelled":
+            task.cancel()
+        else:
+            futures[1].set_exception(ValueError("test"))
+        with pytest.raises(asyncio.CancelledError if outcome == "cancelled" else ValueError):
+            await task
+
+        assert client.aborted == [40, 41]
+
     def test_bridge_and_serve_raise_in_direct_mode(self, mock_pipeline, fake_model_and_tokenizer):
         model, tok = fake_model_and_tokenizer
         llm = MegatronLLM(model=model, tokenizer=tok, use_coordinator=False)
@@ -491,6 +535,33 @@ class TestLifecycleGuards:
         # by the starter's once the replicas actually exist.
         assert calls == (["start", "stop", "stop"] if shutdown_races else ["start"])
         assert llm._serve_started is (not shutdown_races)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls", [MegatronLLM, MegatronAsyncLLM])
+    async def test_serve_forwards_prefix_caching_routing_settings(self, cls, monkeypatch):
+        """The frontend receives the KV block size and the prefix-caching routing policy."""
+        tgs = pytest.importorskip(
+            "megatron.core.inference.text_generation_server.dynamic_text_gen_server"
+            ".text_generation_server"
+        )
+        import torch.distributed as dist
+
+        llm = _make_worker_instance(cls)
+        llm._is_primary_rank = True
+        llm._coord_runtime = MagicMock()
+        llm._context.block_size_tokens = 256
+        llm._context.enable_prefix_caching = True
+        llm._context.config.prefix_caching_coordinator_policy = "longest_prefix"
+
+        started = {}
+        monkeypatch.setattr(dist, "get_rank", lambda: 0)
+        monkeypatch.setattr(tgs, "start_text_gen_server", lambda **kw: started.update(kw))
+
+        serving = llm.serve(ServeConfig(), blocking=False)
+        if cls is MegatronAsyncLLM:
+            await serving
+        assert started["block_size_tokens"] == 256
+        assert started["prefix_caching_coordinator_policy"] == "longest_prefix"
 
 
 class TestNormalizePrompts:

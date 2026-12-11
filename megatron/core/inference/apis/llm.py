@@ -219,13 +219,19 @@ class MegatronLLM(_MegatronLLMBase):
                 num_replicas=serve_config.frontend_replicas,
                 hostname=serve_config.host,
                 sock=serve_config.sock,
-                multimodal_prompt_config=(
-                    self._controller.inference_wrapped_model.multimodal_prompt_config
+                multimodal_prompt_config=getattr(
+                    self._controller.inference_wrapped_model, "multimodal_prompt_config", None
                 ),
                 default_temperature=serve_config.default_temperature,
                 default_top_p=serve_config.default_top_p,
                 default_top_k=serve_config.default_top_k,
                 eval_mode=serve_config.eval_mode,
+                block_size_tokens=(
+                    self._context.block_size_tokens if self._context.enable_prefix_caching else None
+                ),
+                prefix_caching_coordinator_policy=(
+                    self._context.config.prefix_caching_coordinator_policy
+                ),
             )
             # shutdown() may have run while the replicas were coming up.
             if self._shutdown_called:

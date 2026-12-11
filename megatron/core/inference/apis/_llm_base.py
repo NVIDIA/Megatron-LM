@@ -245,22 +245,10 @@ class _CoordinatorRuntime:
 
         # Happy path: client open -> graceful protocol shutdown.
         if self._client is not None:
-            client = self._client
-            first_error: Optional[BaseException] = None
             try:
-                client.shutdown_coordinator()
-            except BaseException as exc:
-                first_error = exc
-            try:
-                # Closing local resources is mandatory even when the
-                # coordinator has already disappeared.
-                client.stop()
-            except BaseException as exc:
-                if first_error is None:
-                    first_error = exc
-            self._client = None
-            if first_error is not None:
-                raise first_error
+                self._client.stop()
+            finally:
+                self._client = None
             return
 
         # Partial-setup path: client never opened. If the coordinator
@@ -309,6 +297,13 @@ class _MegatronLLMBase:
 
     ``model`` must be in eval mode before construction; this class does not
     modify the model state.
+
+    An ``inference_config`` with ``start_suspended=True`` builds the engine in
+    the ``SUSPENDED`` state (coordinator mode only): ``serve()`` and request
+    submission work immediately, but nothing runs until ``resume()`` and then
+    ``unpause()``. The first ``resume()`` captures the CUDA graphs, so it must
+    occur after the weights are in place; the inference-state buffers are
+    allocated at construction and follow ``kv_cache_management_mode``.
     """
 
     def __init__(
@@ -330,6 +325,8 @@ class _MegatronLLMBase:
             raise ValueError("coordinator_host/port require use_coordinator=True")
         if disaggregated and not use_coordinator:
             raise ValueError("disaggregated inference requires use_coordinator=True")
+        if inference_config.start_suspended and not use_coordinator:
+            raise ValueError("start_suspended requires use_coordinator=True")
 
         if not use_coordinator:
             from megatron.core import parallel_state
@@ -627,13 +624,24 @@ class _MegatronLLMBase:
             # coroutine runs on that same loop, so ``asyncio.gather`` over the
             # returned futures is safe.
             assert self._coord_runtime is not None and self._coord_runtime.client is not None
-            futures = [
-                self._coord_runtime.client.add_request(
-                    p, sp, multi_modal_data=sample_multi_modal_data
-                )
-                for p, sample_multi_modal_data in zip(prompts, multi_modal_data_list, strict=True)
-            ]
-            return list(await asyncio.gather(*futures))
+            from megatron.core.inference.inference_client import abort_requests
+
+            request_ids = []
+            futures = []
+            try:
+                for p, sample_multi_modal_data in zip(prompts, multi_modal_data_list, strict=True):
+                    request_id, future = self._coord_runtime.client.add_request_with_id(
+                        p, sp, multi_modal_data=sample_multi_modal_data
+                    )
+                    request_ids.append(request_id)
+                    futures.append(future)
+                return list(await asyncio.gather(*futures))
+            except BaseException:
+                # Cancellation and one failed batch member must not strand any
+                # sibling in the remote scheduler. abort_requests logs a failed
+                # abort send instead of raising, which preserves the original error.
+                abort_requests(self._coord_runtime.client, request_ids, "batch generation stopped")
+                raise
         if any(multi_modal_data_list):
             raise ValueError("multi_modal_data is only supported with use_coordinator=True.")
         # TODO: replace with an upstream ``engine.async_generate`` so direct-mode
