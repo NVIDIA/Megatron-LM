@@ -212,6 +212,29 @@ def test_muon_qkv_split_shapes():
     assert _get_qkv_split_shapes(gated_config) == [128, 128, 64, 64]
 
 
+@pytest.mark.parametrize("dim", [0, 1])
+def test_muon_all_gather_tensor(monkeypatch, dim):
+    local = torch.arange(6).reshape(3, 2).T
+    peer = local + 10
+    pg = object()
+    monkeypatch.setattr(eo_mod, "get_pg_size", lambda group: 2)
+
+    def gather(output, tensor, group):
+        assert group is pg
+        assert tensor.is_contiguous()
+        assert torch.equal(tensor, local)
+        if dim == 0:
+            assert output.shape == (4, 3)
+            output = output.chunk(2, dim=0)
+        output[0].copy_(local)
+        output[1].copy_(peer)
+
+    collective = "all_gather_into_tensor" if dim == 0 else "all_gather"
+    monkeypatch.setattr(torch.distributed, collective, gather)
+    result = TensorParallelMuon._all_gather_tensor(local, pg, dim)
+    assert torch.equal(result, torch.cat((local, peer), dim=dim))
+
+
 @pytest.mark.parametrize("tp_mode", ["duplicated", "blockwise"])
 @pytest.mark.parametrize("gtp_rank", [0, 1])
 def test_muon_optimizer_gtp_remat_pad_length_scale_correction(monkeypatch, tp_mode, gtp_rank):
@@ -241,11 +264,11 @@ def test_muon_optimizer_gtp_remat_pad_length_scale_correction(monkeypatch, tp_mo
         "megatron.core.optimizer.emerging_optimizers.get_pg_rank", lambda group: gtp_rank
     )
 
-    def fake_all_gather(shards, _local_grad, _group):
-        shards[0].copy_(full_grad[:4])
-        shards[1].copy_(full_grad[4:])
-
-    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_into_tensor",
+        lambda output, local_grad, group=None: output.copy_(full_grad),
+    )
 
     calls = []
 
