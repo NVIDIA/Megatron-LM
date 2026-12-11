@@ -208,7 +208,17 @@ class TestDiffusionGemmaModelConfigFromHF:
         }
         assert {field.name for field in dataclasses.fields(model_config)} - {
             field.name for field in dataclasses.fields(gemma4_config)
-        } == {"canvas_length", "freeze_self_conditioning"}
+        } == {
+            "canvas_length",
+            "freeze_self_conditioning",
+            "diffusion_loss_variant",
+            "diffusion_noise_min",
+            "diffusion_noise_max",
+            "diffusion_weight_clip",
+            "diffusion_self_conditioning_prob",
+            "diffusion_decoder_loss_weight",
+            "diffusion_encoder_loss_weight",
+        }
         assert model_config.text_config.to_dict() == gemma4_config.text_config.to_dict()
         assert model_config.vision_config.to_dict() == gemma4_config.vision_config.to_dict()
 
