@@ -15,6 +15,7 @@ the model -- including the chunked-prefill boundary carry, which lives on the co
 `MTPMetadata` so that it is invalidated alongside every other piece of MTP state.
 """
 
+import logging
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import List, Optional
@@ -39,6 +40,8 @@ from megatron.core.utils import (
     round_up_to_nearest_multiple,
 )
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class _CommitSegments:
@@ -61,6 +64,27 @@ class _CommitSegments:
     starts: Tensor
     hidden: Tensor
     tokens: Tensor
+
+
+@dataclass
+class _RejectionPlan:
+    """Decode requests verified by rejection sampling this step, in ascending active-row order.
+
+    Built on the host from pinned CPU context metadata; the device copies are issued once, with
+    a single non-blocking H2D copy, so later stages index with them directly.
+
+    Args:
+        rows (Tensor): [K] int64 CPU. Active decode row of each request.
+        draft_rows (Tensor): [K] int64 CPU. Its row in the last draft loop
+            (`_mtp_draft_probs` / `_sampled_mtp_tokens_cuda` column).
+        rows_gpu (Tensor): [K] device copy of `rows`.
+        draft_rows_gpu (Tensor): [K] device copy of `draft_rows`.
+    """
+
+    rows: Tensor
+    draft_rows: Tensor
+    rows_gpu: Tensor
+    draft_rows_gpu: Tensor
 
 
 def build_mtp_commit_row_indices(max_requests: int, num_speculative_tokens: int, device) -> Tensor:
@@ -136,6 +160,8 @@ class MTPControllerMixin:
         Addresses must be stable across steps for CUDA graph capture.
         """
         self._mtp_resolved_padded_count = None
+        self._mtp_draft_probs = None
+        self._mtp_draft_request_ids = None
         if not self.num_speculative_tokens:
             self._sampled_mtp_tokens_cuda = None
             self._accepted_tokens_per_request = None
@@ -196,6 +222,301 @@ class MTPControllerMixin:
         )
         self._async_sched_mtp_verification_gpu_ready_event = torch.cuda.Event()
         self._async_sched_accepted_counts_cpu_ready_event = torch.cuda.Event()
+
+        if self._mtp_rejection_enabled() and self.num_mtp_depths > 0:
+            # Rejection sampling of probabilistic drafts needs each depth's full draft
+            # distribution q at verification, one step later. Keep the filtered fp32 q the draft
+            # was sampled from (rather than the logits) so verification neither rebuilds q (a
+            # softmax + top-k/top-p renorm per draft row) nor can see a q that differs from the
+            # sampled one. Written and read eagerly outside every CUDA graph; static address, no
+            # host sync. Greedy drafts keep nothing.
+            self._mtp_draft_probs = torch.empty(
+                [self.num_mtp_depths, max_requests, self.vocab_size],
+                dtype=torch.float32,
+                device=device,
+            )
+            logger.info(
+                "MTP rejection sampling: draft-probability buffer %d x %d x %d fp32 = %.1f MiB",
+                self.num_mtp_depths,
+                max_requests,
+                self.vocab_size,
+                self._mtp_draft_probs.numel() * 4 / 2**20,
+            )
+
+    def _mtp_greedy_drafts(self) -> bool:
+        """Whether MTP drafts are the argmax of each depth's logits (one-hot draft distribution)."""
+        return getattr(self, "mtp_draft_sample_method", "greedy") == "greedy"
+
+    def _mtp_rejection_enabled(self) -> bool:
+        """Whether MTP drafts are verified by the chain rejection sampler with a stored q.
+
+        Only probabilistic drafts need it. A greedy draft's q is one-hot, for which rejection
+        sampling (accept with probability p(x), otherwise emit a sample of p with x removed) is
+        exactly the exact-match verifier, so greedy drafts always take the exact-match path.
+        """
+        return (
+            bool(self.num_speculative_tokens)
+            and getattr(self, "mtp_verification", "exact_match") == "rejection"
+            and not self._mtp_greedy_drafts()
+        )
+
+    def _sample_mtp_draft(self, depth: int, logits_2d: Tensor, num_rows: int) -> Tensor:
+        """Choose one draft depth's tokens, keeping q for rejection-sampling verification.
+
+        Greedy drafting (`mtp_draft_sample_method='greedy'`) returns the argmax; temperature
+        and top-k / top-p filtering do not change it, and nothing is stored. Probabilistic
+        drafting under exact-match verification is the plain sampler. Probabilistic drafting
+        under rejection sampling stores q, the backend's filtered distribution (`probs_kernel`,
+        the request's temperature / top-k / top-p), in `_mtp_draft_probs[depth]` and samples
+        the draft from that stored q, so verification uses exactly the distribution the draft
+        was drawn from. Greedy (`is_greedy`) rows draft their argmax in every mode, and an
+        all-greedy batch keeps the plain sampler, so it is bit-identical across modes.
+
+        Args:
+            depth (int): Draft depth.
+            logits_2d (Tensor): `[num_rows, vocab]` draft logits for the active requests.
+            num_rows (int): Active request count.
+
+        Returns:
+            Tensor: `[num_rows]` draft tokens.
+        """
+        context = self.inference_wrapped_model.inference_context
+        # Pinned CPU metadata: no device sync. An all-greedy batch keeps the plain sampler in
+        # every mode, so its drafts are bit-identical across modes. Greedy rows are flagged by
+        # `is_greedy`; their top_k / top_p / temperature metadata hold neutral values.
+        greedy = context.active_request_metadata["is_greedy"][:num_rows].bool()
+        if num_rows == 0 or bool(greedy.all()):
+            return self._sample_from_logits_2d(logits_2d)
+        if self._mtp_greedy_drafts():
+            return logits_2d.argmax(dim=-1)
+        # getattr: controllers built without `_init_mtp_sampling_tensors` (tests) draft plainly.
+        draft_probs_buf = getattr(self, "_mtp_draft_probs", None)
+        if draft_probs_buf is None:
+            return self._sample_from_logits_2d(logits_2d)
+
+        assert logits_2d.shape[-1] == draft_probs_buf.shape[-1], (
+            f"MTP logits vocab {logits_2d.shape[-1]} != draft buffer vocab "
+            f"{draft_probs_buf.shape[-1]}"
+        )
+        stored = draft_probs_buf[depth, :num_rows]
+        stored.copy_(self._sampling.probs_kernel(logits_2d, context))
+        tokens = self._sampling.sample_from_probs(stored)
+        if bool(greedy.any()):
+            greedy_gpu = greedy.to(tokens.device, non_blocking=True)
+            tokens = torch.where(greedy_gpu, logits_2d.argmax(dim=-1), tokens)
+        return tokens
+
+    def _record_mtp_draft_rows(self, context, num_draft_requests: int) -> None:
+        """Remember which request each draft row belongs to, for the next verification.
+
+        Requests are reordered (finished, paused, compacted) between drafting and verification,
+        so the next verification looks the draft rows up by request id. Keeps a CPU copy of the
+        draft loop's request ids (draft row i drafted for request id `[i]`); `request_ids` is
+        pinned CPU context state, so this is a host-side copy with no device sync.
+        """
+        if getattr(self, "_mtp_draft_probs", None) is None:
+            return
+        start = context.paused_request_count
+        self._mtp_draft_request_ids = context.request_ids[
+            start : start + num_draft_requests
+        ].clone()
+
+    def _mtp_rejection_plan(self, num_decode_requests: int) -> Optional[_RejectionPlan]:
+        """Host-side selection of the decode requests verified by rejection sampling.
+
+        A request qualifies when it is not greedy (greedy keeps exact match, which is identical)
+        and the last draft loop drafted for it (looked up by request id; e.g. a request resumed
+        after a pause carries drafts from an older loop and keeps exact match). Consumes the
+        recorded draft request ids: one verification per draft loop.
+
+        Vectorized over requests: one stable sort matches the active request ids to the draft-loop
+        ids. Everything here is CPU tensor math on the context's
+        pinned CPU metadata (`request_ids`, `active_request_metadata["is_greedy"]`), so it never
+        syncs with the device. The plan's size K -- which the verify-row sampler and the chain
+        sampler need as a host-side shape -- is `rows.numel()` of that CPU result.
+
+        Returns:
+            Optional[_RejectionPlan]: The qualifying rows, or None when there are none.
+        """
+        draft_request_ids = getattr(self, "_mtp_draft_request_ids", None)
+        self._mtp_draft_request_ids = None
+        if (
+            getattr(self, "_mtp_draft_probs", None) is None
+            or draft_request_ids is None
+            or draft_request_ids.numel() == 0
+            or num_decode_requests == 0
+            or self.num_mtp_depths == 0
+        ):
+            return None
+        context = self.inference_wrapped_model.inference_context
+        start = context.paused_request_count
+        request_ids = context.request_ids[start : start + num_decode_requests]
+        is_greedy = context.active_request_metadata["is_greedy"][:num_decode_requests].bool()
+
+        # Stable-sort the draft-loop ids followed by the active ids: a drafted request's id lands
+        # right after its draft row (the last one, should a draft id repeat; active ids are
+        # unique). These element-wise CPU ops stay single-threaded at any batch size, whereas
+        # `torch.searchsorted` starts the intra-op thread pool above ~200 queries.
+        num_drafts = draft_request_ids.numel()
+        ids = torch.cat([draft_request_ids, request_ids]).long()
+        order = torch.sort(ids, stable=True).indices
+        sorted_pos = torch.empty_like(order)
+        sorted_pos[order] = torch.arange(order.numel())
+        request_pos = sorted_pos[num_drafts:]
+        prev = order[(request_pos - 1).clamp_(min=0)]
+        drafted = (request_pos > 0) & (prev < num_drafts) & (ids[prev] == ids[num_drafts:])
+        rows = (drafted & ~is_greedy).nonzero().squeeze(1)
+        if rows.numel() == 0:
+            return None
+        draft_rows = prev[rows]
+        # One H2D copy for both index vectors (CPU results are pageable: the copy is staged on
+        # the host without a device sync, like any small tensor-from-list copy).
+        device = self._mtp_draft_probs.device
+        both_gpu = torch.stack([rows, draft_rows]).to(device, non_blocking=True)
+        return _RejectionPlan(
+            rows=rows, draft_rows=draft_rows, rows_gpu=both_gpu[0], draft_rows_gpu=both_gpu[1]
+        )
+
+    def _sample_speculative_verify_rows(
+        self,
+        sample_logits: Tensor,
+        sample_gather_indices: Optional[Tensor],
+        num_decode_requests: int,
+        num_prefill_requests: int,
+        plan: Optional[_RejectionPlan],
+    ) -> Tensor:
+        """Independent target samples for the verify rows the rejection sampler does not write.
+
+        Without a plan this is the backend's `sample_speculative`. With one, the rows
+        `r * (D + 1) + 0..num_mtp_depths` of each planned request are produced by the chain
+        sampler in `_apply_mtp_rejection_sampling`, so they are skipped here (filled with -1);
+        every other row (exact-match requests, draft positions past `num_mtp_depths`, prefill)
+        is sampled exactly as before.
+
+        Returns:
+            Tensor: `[num_decode * (D + 1) + num_prefill]` sampled tokens.
+        """
+        context = self.inference_wrapped_model.inference_context
+        num_spec = self.num_speculative_tokens
+        if plan is None:
+            return self._sampling.sample_speculative(
+                sample_logits,
+                num_decode_requests,
+                num_prefill_requests,
+                num_spec,
+                context,
+                gather_indices=sample_gather_indices,
+            )
+
+        stride = num_spec + 1
+        num_decode_rows = num_decode_requests * stride
+        total = num_decode_rows + num_prefill_requests
+        device = sample_logits.device
+        # Host-side (CPU) keep mask: drop rows r * stride + 0..num_mtp_depths of each planned
+        # request in one index op. The sampled-row count is a host value from this CPU mask.
+        offsets = torch.arange(self.num_mtp_depths + 1)
+        keep = torch.ones(total, dtype=torch.bool)
+        keep[(plan.rows.unsqueeze(1) * stride + offsets.unsqueeze(0)).reshape(-1)] = False
+        subset = keep.nonzero().squeeze(1)
+
+        output = torch.full((total,), -1, dtype=torch.int64, device=device)
+        if subset.numel() > 0:
+            # Request of each kept row: decode row i -> i // stride, prefill row -> its request.
+            row_request = torch.where(
+                subset < num_decode_rows,
+                subset // stride,
+                subset - num_decode_rows + num_decode_requests,
+            )
+            subset_gpu, row_request_gpu = torch.stack([subset, row_request]).to(
+                device, non_blocking=True
+            )
+            gather = (
+                subset_gpu if sample_gather_indices is None else sample_gather_indices[subset_gpu]
+            )
+            no_top_k, no_top_p = context.active_sampling_filter_flags()
+            output[subset_gpu] = self._sampling.sample_kernel(
+                sample_logits,
+                subset.numel(),
+                context,
+                no_top_k=no_top_k,
+                no_top_p=no_top_p,
+                gather_indices=gather,
+                token_to_request_index=row_request_gpu,
+                eager=True,
+            )
+        return output
+
+    def _apply_mtp_rejection_sampling(
+        self,
+        output_tokens: Tensor,
+        sample_logits: Tensor,
+        sample_gather_indices: Optional[Tensor],
+        input_tokens_required: Tensor,
+        plan: _RejectionPlan,
+    ) -> None:
+        """Write the chain speculative sampling result of each planned request into its rows.
+
+        `output_tokens` holds one token per verify row; request i's rows are `i * (D + 1) + j`,
+        row j predicting the token after input row j (so row k - 1 is the target position of
+        draft x_k). For each planned request this runs chain speculative sampling over its
+        `num_mtp_depths` drafts and writes rows 0..num_mtp_depths: the accepted drafts
+        (j < num_accepted), the replacement / bonus token (j == num_accepted), then -1. The
+        unchanged exact-match verifier downstream then reproduces exactly that acceptance:
+        accepted rows equal their draft, the replacement differs from the rejected draft (the
+        residual max(0, p - q) is zero there), and later rows are masked by the
+        consecutive-acceptance cummin. last_one_indices, the accepted mask/counts, the KV
+        rewind, the commit pass and the next draft inputs therefore need no changes.
+
+        A planned request whose verified draft tokens differ from the stored drafts (they were
+        replaced upstream) is verified against a point-mass q at its actual drafts: acceptance
+        p(x), residual p without x -- exact-match verification expressed as a chain, still
+        target-exact.
+
+        Modifies `output_tokens` in place.
+        """
+        nvtx_range_push("mtp-spec-decoding/verify/rejection")
+        context = self.inference_wrapped_model.inference_context
+        num_depths = self.num_mtp_depths
+        device = output_tokens.device
+        num_rows = plan.rows.numel()
+        stride = self.num_speculative_tokens + 1
+        rows_cpu = plan.rows
+        rows_gpu = plan.rows_gpu
+        draft_rows_gpu = plan.draft_rows_gpu
+
+        # [num_rows, num_depths + 1] verify rows: target positions of x_1..x_Dm, then the bonus.
+        offsets = torch.arange(num_depths + 1, device=device)
+        verify_rows = rows_gpu.unsqueeze(1) * stride + offsets.unsqueeze(0)
+        logit_rows = verify_rows.reshape(-1)
+        if sample_gather_indices is not None:
+            logit_rows = sample_gather_indices[logit_rows].long()
+        vocab = sample_logits.shape[-1]
+
+        target_probs = self._sampling.probs_kernel(
+            sample_logits[logit_rows],
+            context,
+            token_to_request_index=rows_cpu.repeat_interleave(num_depths + 1),
+        ).view(num_rows, num_depths + 1, vocab)
+        # [num_rows, num_depths, vocab] gathered copy of the stored q.
+        draft_probs = self._mtp_draft_probs.transpose(0, 1)[draft_rows_gpu]
+
+        # Drafts x_1..x_Dm sit on input rows 1..Dm of each request.
+        draft_tokens = input_tokens_required[verify_rows[:, 1:]]
+        stored_drafts = self._sampled_mtp_tokens_cuda[:num_depths, draft_rows_gpu].transpose(0, 1)
+        consistent = (stored_drafts == draft_tokens).all(dim=1)
+        # Point-mass q for inconsistent requests (in place, no host sync).
+        draft_probs.mul_(consistent.view(-1, 1, 1))
+        draft_probs.scatter_add_(
+            2,
+            draft_tokens.unsqueeze(-1),
+            (~consistent).to(draft_probs.dtype).view(-1, 1, 1).expand(-1, num_depths, 1),
+        )
+
+        chain_tokens, _ = self._sampling.chain_speculative_sampling(
+            draft_probs, draft_tokens, target_probs
+        )
+        output_tokens[verify_rows.reshape(-1)] = chain_tokens.reshape(-1)
+        nvtx_range_pop("mtp-spec-decoding/verify/rejection")
 
     def _max_mtp_commit_graph_request_count(self, context) -> int:
         """Largest request count a commit-pass CUDA graph is captured for, or 0 if none is.
@@ -1091,13 +1412,17 @@ class MTPControllerMixin:
             if mtp_kv_cache_on and num_mtp_draft_requests < active_request_count:
                 mtp_logits_2d = mtp_logits_2d.clone()
                 mtp_logits_2d[num_mtp_draft_requests:] = 0
-            spec_tokens = self._sample_from_logits_2d(mtp_logits_2d)
+            spec_tokens = self._sample_mtp_draft(depth, mtp_logits_2d, active_request_count)
             self._sampled_mtp_tokens_cuda[depth, :active_request_count] = spec_tokens
             nvtx_range_pop(f"mtp-spec-decoding/depth-{depth}/sample")
 
             # Use sampled token as input for the next depth.
             next_token_ids = spec_tokens
             nvtx_range_pop(f"mtp-spec-decoding/depth-{depth}")
+
+        # Rejection-sampling verification of these drafts looks their rows up by request id.
+        # The dropped chunked-prefill row (drafted from masked logits) is not recorded.
+        self._record_mtp_draft_rows(context, num_mtp_draft_requests)
 
         # The final sampled token needs no additional MTP forward. On the next step, its
         # position is either refreshed from a main hidden by the commit pass (if accepted),
