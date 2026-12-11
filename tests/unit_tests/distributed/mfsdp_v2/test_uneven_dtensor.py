@@ -38,7 +38,6 @@ class _Model(nn.Module):
 def _assert_full_parameters_equal(model: nn.Module, expected: dict[str, torch.Tensor]) -> None:
     """Assert every sharded parameter of ``model`` gathers to exactly ``expected[name]``."""
     for name, parameter in model.named_parameters():
-        assert isinstance(parameter, DTensor), name
         full = uneven_dtensor_to_full_tensor(parameter)
         torch.testing.assert_close(full, expected[name], rtol=0, atol=0, msg=name)
 
@@ -69,7 +68,7 @@ def test_zero3(distributed_setup, shard_layout):
     # An optimizer updates the sharded parameters in place; the gather must see the update.
     with torch.no_grad():
         for parameter in model.parameters():
-            parameter.to_local().add_(1.0)
+            parameter.add_(1.0)
     _assert_full_parameters_equal(model, {name: tensor + 1.0 for name, tensor in expected.items()})
 
 
@@ -204,7 +203,7 @@ def test_rejects_tensors_not_sharded_by_megatron_fsdp(distributed_setup):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
 
-    with pytest.raises(TypeError, match="must be a DTensor"):
+    with pytest.raises(TypeError, match="owned by Megatron-FSDP"):
         uneven_dtensor_to_full_tensor(torch.ones(2, device=device))
 
     plain = DTensor.from_local(torch.ones(2, device=device), mesh, [Replicate()])

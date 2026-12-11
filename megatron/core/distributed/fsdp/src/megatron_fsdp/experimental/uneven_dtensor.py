@@ -144,7 +144,7 @@ def attach_uneven_dtensor_metadata(
     _attach_by_fqn(optimizer_state_dict[_OPTIMIZER_STATE_KEY], metadata_by_fqn)
 
 
-def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
+def uneven_dtensor_to_full_tensor(dtensor: nn.Parameter) -> torch.Tensor:
     """Gather a Megatron-FSDP sharded parameter into a full tensor.
 
     Drop-in counterpart of the Megatron-FSDP v1 function of the same name, for parameters
@@ -167,22 +167,13 @@ def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
     Raises:
         TypeError: If ``dtensor`` is not a sharded parameter owned by Megatron-FSDP.
     """
-    if not isinstance(dtensor, DTensor):
-        raise TypeError(f"Input must be a DTensor, got {type(dtensor).__name__}.")
     parameter_group = get_containing_parameter_group(dtensor)
     if parameter_group is None:
         raise TypeError(
             "[Megatron-FSDP] uneven_dtensor_to_full_tensor() expects a sharded parameter owned "
             "by Megatron-FSDP."
         )
-    index = next(
-        (
-            index
-            for index, fsdp_parameter in enumerate(parameter_group.fsdp_parameters)
-            if fsdp_parameter.sharded is dtensor
-        ),
-        None,
-    )
+    index = parameter_group._sharded_parameter_to_index.get(dtensor)
     if index is None:
         raise TypeError(
             "[Megatron-FSDP] uneven_dtensor_to_full_tensor() expects the sharded parameter, "
