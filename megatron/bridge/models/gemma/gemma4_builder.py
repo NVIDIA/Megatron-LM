@@ -192,12 +192,18 @@ class Gemma4ModelBuilder(GPTModelBuilder):
 
         config = model_config.transformer
         if hasattr(model, "embedding"):
+            model_pg_collection = getattr(model, "pg_collection", pg_collection)
+            tp_group = getattr(
+                model_pg_collection, "tp", getattr(model.embedding, "tp_group", None)
+            )
             model.embedding = Gemma3LanguageModelEmbedding(
                 config=config,
                 vocab_size=model.vocab_size,
                 max_sequence_length=model_config.seq_length,
                 position_embedding_type=model_config.position_embedding_type,
                 scatter_to_sequence_parallel=model_config.scatter_embedding_sequence_parallel,
+                tp_group=tp_group,
+                pg_collection=model_pg_collection,
             )
 
         model.rotary_pos_emb = Gemma4RotaryEmbedding(
