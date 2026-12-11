@@ -24,11 +24,12 @@ from megatron.training.argument_utils import (
     core_transformer_config_from_args,
     gpt_data_config_from_args,
     hybrid_config_from_args,
+    model_config_from_args,
     pretrain_cfg_container_from_args,
 )
 from megatron.training.arguments import add_megatron_arguments, parse_args, validate_args
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.models import BertModelConfig
+from megatron.training.models import BertModelConfig, HybridModelConfig
 from megatron.training.models.deepseek_v4 import normalize_dsv4_hybrid_csa_compress_ratios
 from megatron.training.yaml_arguments import core_transformer_config_from_yaml
 
@@ -100,6 +101,30 @@ def test_sft_context_parallel_checks_pack_width_not_truncation_limit(monkeypatch
     cfg.validate()
     assert cfg.data.dataset.sequence_length == 33
     assert cfg.model.transformer.max_seq_length_per_sample == 64
+
+
+@pytest.mark.parametrize("is_hybrid", [False, True], ids=["uniform", "hybrid-config-list"])
+def test_uneven_pipeline_split_requires_hybrid_model(monkeypatch, is_hybrid):
+    args = _minimal_training_args(monkeypatch)
+    args.world_size = 2
+    args.rank = 0
+    args.pipeline_model_parallel_size = 2
+    args.num_layers = 3
+    args.is_hybrid_model = is_hybrid
+
+    with nullcontext() if is_hybrid else pytest.raises(AssertionError, match="divisible by"):
+        validate_args(args)
+
+    if is_hybrid:
+        assert isinstance(model_config_from_args(args), HybridModelConfig)
+
+
+def test_hybrid_cli_rejects_inferring_virtual_stages_from_layer_count(monkeypatch):
+    args = _minimal_training_args(monkeypatch)
+    args.is_hybrid_model = True
+    args.num_layers_per_virtual_pipeline_stage = 1
+    with pytest.raises(ValueError, match="--num-virtual-stages-per-pipeline-rank"):
+        validate_args(args)
 
 
 @pytest.mark.parametrize("version", [1, 2])
@@ -1537,7 +1562,8 @@ def test_optimizer_model_constraints_use_the_model_owner(native_model, valid, co
     args = _make_args(moe_grouped_gemm=True, moe_use_grouped_tensor=True)
     args.micro_batch_size = 1
     args.global_batch_size = 1
-    args.ckpt_format = "torch"
+    # The step-overlap path needs the torch format; the layer-wise optimizer rejects it.
+    args.ckpt_format = "torch" if constraint == "vpp" else "torch_dist"
     args.use_distributed_optimizer = True
     args.optimizer = "adam" if constraint == "vpp" else "muon"
     args.overlap_param_gather = constraint == "vpp"
@@ -1566,6 +1592,40 @@ def test_optimizer_model_constraints_use_the_model_owner(native_model, valid, co
         cfg.validate()
 
 
+@pytest.mark.parametrize("layout", [None, "padded", "compact"])
+def test_layer_wise_param_layout_cli(monkeypatch, layout):
+    argv = ["train", "--optimizer", "muon", "--use-distributed-optimizer"]
+    if layout is not None:
+        argv.extend(["--layer-wise-param-layout", layout])
+    monkeypatch.setattr(sys, "argv", argv)
+    config = _default_config_from_args(OptimizerConfig, parse_args())
+    assert config.layer_wise_param_layout == (layout or "padded")
+
+
+@pytest.mark.parametrize("param_gather,step_overlap", [(True, True), (True, False), (False, True)])
+def test_mxfp8_param_gather_optimizer_step_overlap(monkeypatch, param_gather, step_overlap):
+    args = _minimal_training_args(monkeypatch)
+    args.optimizer = "adam"
+    args.use_distributed_optimizer = True
+    args.bf16 = True
+    args.fp8 = "e4m3"
+    args.fp8_recipe = "mxfp8"
+    args.fp8_param_gather = param_gather
+    args.overlap_grad_reduce = True
+    args.overlap_param_gather = True
+    args.overlap_param_gather_with_optimizer_step = step_overlap
+
+    if param_gather and step_overlap:
+        message = (
+            r"--overlap-param-gather-with-optimizer-step.*--fp8-recipe mxfp8.*--fp8-param-gather"
+        )
+        with pytest.raises(ValueError, match=message):
+            validate_args(args)
+    else:
+        validate_args(args)
+        assert args.reuse_grad_buf_for_mxfp8_param_ag is param_gather
+
+
 @pytest.mark.parametrize("optimizer", ["adam", "sgd", "muon", "dist_muon"])
 def test_legacy_checkpoint_gloo_requirement_uses_effective_optimizer(monkeypatch, optimizer):
     args = _minimal_training_args(monkeypatch)
@@ -1573,32 +1633,33 @@ def test_legacy_checkpoint_gloo_requirement_uses_effective_optimizer(monkeypatch
     args.use_distributed_optimizer = True
     args.use_gloo_process_groups = False
     args.ckpt_format = "torch"
-    args.use_layer_wise_param_layout = False
     with pytest.raises(AssertionError) if optimizer in ("adam", "sgd") else nullcontext():
         validate_args(args)
 
 
-@pytest.mark.parametrize("use_layer_wise_param_layout", [False, True])
-@pytest.mark.parametrize("optimizer", ["adam", "muon", "dist_muon"])
+@pytest.mark.parametrize(
+    ("optimizer", "distributed", "layer_wise"),
+    [
+        ("adam", True, False),
+        ("muon", True, False),
+        ("dist_muon", False, False),
+        ("muon", False, True),
+    ],
+)
 def test_mem_efficient_reshardable_checkpoint_gloo_requirement(
-    monkeypatch, optimizer, use_layer_wise_param_layout
+    monkeypatch, optimizer, distributed, layer_wise
 ):
     """Every optimizer that builds a DistributedOptimizer needs Gloo for the mem-efficient
     fully reshardable format, including the one the layer-wise path builds for Muon."""
     args = _minimal_training_args(monkeypatch)
     args.optimizer = optimizer
-    args.use_distributed_optimizer = True
+    args.use_distributed_optimizer = distributed
+    args.use_layer_wise_distributed_optimizer = layer_wise
     args.use_gloo_process_groups = False
     args.ckpt_format = "torch_dist"
     args.dist_ckpt_optim_fully_reshardable = True
     args.distrib_optim_fully_reshardable_mem_efficient = True
-    args.use_layer_wise_param_layout = use_layer_wise_param_layout
-    builds_distributed_optimizer = optimizer == "adam" or use_layer_wise_param_layout
-    with (
-        pytest.raises(AssertionError, match="fully-reshardable-mem-efficient")
-        if builds_distributed_optimizer
-        else nullcontext()
-    ):
+    with pytest.raises(AssertionError, match="fully-reshardable-mem-efficient"):
         validate_args(args)
 
 
