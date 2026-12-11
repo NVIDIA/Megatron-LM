@@ -686,7 +686,7 @@ class TestDeepSeekV41ToyConversion:
             assert tensor.dtype == source[name].dtype, name
             torch.testing.assert_close(tensor, source[name], rtol=0, atol=0, msg=name)
 
-    def test_quantized_checkpoint_round_trips_to_the_same_values(self, tmp_path_dist_ckpt):
+    def test_quantized_checkpoint_round_trips_to_the_same_bytes(self, tmp_path_dist_ckpt):
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_quantized_round_trip") as directory:
             if torch.distributed.get_rank() == 0:
                 _toy_checkpoint(directory, quantized=True)
@@ -702,9 +702,10 @@ class TestDeepSeekV41ToyConversion:
         assert set(exported) == set(source)
         for name, tensor in exported.items():
             assert tensor.dtype == source[name].dtype and tensor.shape == source[name].shape, name
-        restored, expected = _dequantized(exported), _dequantized(source)
-        for name, tensor in restored.items():
-            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
+            # Nothing was trained, so the export is the released bytes, scales included.
+            assert torch.equal(
+                tensor.contiguous().view(torch.uint8), source[name].contiguous().view(torch.uint8)
+            ), name
 
     def test_frozen_engram_tables_export_the_source_tensor(self, tmp_path_dist_ckpt):
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_frozen_engram") as directory:

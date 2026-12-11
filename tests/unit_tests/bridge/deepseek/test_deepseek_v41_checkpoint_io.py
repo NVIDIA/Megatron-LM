@@ -80,6 +80,47 @@ def test_routed_experts_use_packed_fp4_with_row_tiles_and_round_trip():
     _assert_same_values(name, checkpoint_io.quantize_like_release(name, restored, state), state)
 
 
+def _bytes(tensor):
+    return tensor.contiguous().view(torch.uint8)
+
+
+@pytest.mark.parametrize(
+    ("name", "shape", "scale_shape"),
+    [
+        ("layers.3.attn.wq_a.weight", (64, 96), (2, 3)),
+        ("layers.0.ffn.experts.7.w1.weight", (6, 64), (6, 2)),
+        ("layers.1.engram.embed.weight", (40, 64), (40, 2)),
+    ],
+    ids=["fp8-blocks", "packed-fp4", "engram-table"],
+)
+def test_untouched_weights_export_the_released_bytes(name, shape, scale_shape):
+    torch.manual_seed(4)
+    state = _quantized_state(name, torch.randn(shape), scale_shape)
+    scale_name = name.removesuffix(".weight") + ".scale"
+    if state[name].dtype == torch.float8_e4m3fn:
+        # Store the same values under scales a requantization would not choose: half the
+        # mantissas under twice the scales.
+        state[name] = (state[name].float() * 0.5).to(torch.float8_e4m3fn)
+        state[scale_name] = (state[scale_name].float() * 2).to(E8M0)
+    imported = checkpoint_io.dequantize_released_weight(name, state)
+
+    exported = checkpoint_io.quantize_like_release(name, imported, state)
+    assert set(exported) == {name, scale_name}
+    for key, tensor in exported.items():
+        assert tensor.dtype == state[key].dtype and torch.equal(_bytes(tensor), _bytes(state[key]))
+    # The comparison is with what import produces, whatever the parameter dtype.
+    as_fp32 = checkpoint_io.quantize_like_release(name, imported.float(), state)
+    assert torch.equal(_bytes(as_fp32[name]), _bytes(state[name]))
+
+    # A weight that training changed is requantized from its new values.
+    changed = imported.clone()
+    changed[0, :32] *= 4
+    requantized = checkpoint_io.quantize_like_release(name, changed, state)
+    assert not torch.equal(_bytes(requantized[scale_name]), _bytes(state[scale_name]))
+    restored = checkpoint_io.dequantize_released_weight(name, requantized)
+    torch.testing.assert_close(restored[1:].float(), changed[1:].float(), rtol=0, atol=0)
+
+
 def test_shared_experts_stay_fp8_even_with_fp4_like_shapes():
     name = "layers.0.ffn.shared_experts.w1.weight"
     state = _quantized_state(name, torch.randn(32, 64), (1, 2))

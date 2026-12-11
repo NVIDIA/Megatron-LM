@@ -78,11 +78,16 @@ def quantize_like_release(
 
     Returns:
         The weight under ``name``, and its scale under the companion name when the released
-        tensor is quantized. A tensor without a released scale is returned unchanged.
+        tensor is quantized. A tensor without a released scale is returned unchanged. A weight
+        that still equals the dequantized release is returned as the released tensors
+        themselves, byte for byte; a weight that changed gets scales recomputed from its values.
     """
     scale_name = names.scale_name(name)
     if scale_name is None or scale_name not in hf_state_dict:
         return {name: weight}
+    if _equals_release(name, weight, hf_state_dict):
+        # Untouched since import: the released bytes are the exact export.
+        return {name: hf_state_dict[name], scale_name: hf_state_dict[scale_name]}
     source_scale = hf_state_dict[scale_name]
     if ".ffn.experts." in name and quantization_utils.is_mxfp4_e2m1_scale_geometry(
         weight, source_scale
@@ -99,6 +104,33 @@ def quantize_like_release(
             weight, source_scale, name=name, block_size=FP8_BLOCK_SIZE, block_scales=True
         )
     return {name: quantized, scale_name: scale}
+
+
+def _equals_release(name: str, weight: Tensor, hf_state_dict: Mapping[str, Tensor]) -> bool:
+    """Whether ``weight`` is what importing the released tensor ``name`` gives.
+
+    Import dequantizes to BF16 and casts to the parameter dtype, so that is the comparison. An
+    Engram table is compared in row chunks; it does not fit in memory twice.
+    """
+    if name not in hf_state_dict:
+        return False
+    released = hf_state_dict[name]
+    if not names.is_engram_table(name):
+        imported = dequantize_released_weight(name, hf_state_dict)
+        return imported.shape == weight.shape and torch.equal(
+            imported.to(device=weight.device, dtype=weight.dtype), weight
+        )
+    if released.ndim != 2 or tuple(released.shape) != tuple(weight.shape):
+        return False
+    source = EngramRowSource(hf_state_dict, name)
+    chunk_rows = max(1, ENGRAM_CHUNK_BYTES // (weight.size(1) * 4))
+    buffer = torch.empty(chunk_rows, weight.size(1), dtype=torch.bfloat16)
+    for start in range(0, weight.size(0), chunk_rows):
+        rows = buffer[: min(chunk_rows, weight.size(0) - start)]
+        source.copy_rows_into(rows, start)
+        if not torch.equal(rows.to(weight.dtype), weight[start : start + rows.size(0)].cpu()):
+            return False
+    return True
 
 
 class EngramRowSource:
