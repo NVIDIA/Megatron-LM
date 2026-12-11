@@ -21,10 +21,6 @@ from megatron.bridge.data.builders.direct_hf_sft import (
     DirectHFSFTDatasetConfig,
     direct_hf_sft_train_valid_test_datasets_provider,
 )
-from megatron.bridge.data.builders.dpo import (
-    DPODatasetConfig,
-    dpo_train_valid_test_datasets_provider,
-)
 from megatron.bridge.data.builders.energon import (
     EnergonDatasetConfig,
     energon_train_valid_test_datasets_provider,
@@ -116,7 +112,6 @@ _REGISTRY: dict[type[Any], Callable[..., Any]] = {
     EnergonDatasetConfig: energon_train_valid_test_datasets_provider,
     MockVLMSFTDatasetConfig: mock_vlm_sft_train_valid_test_datasets_provider,
     MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
-    DPODatasetConfig: dpo_train_valid_test_datasets_provider,
 }
 
 
@@ -128,7 +123,6 @@ def get_dataset_provider(
         | EnergonDatasetConfig
         | MockVLMSFTDatasetConfig
         | MockGPTSFTDatasetConfig
-        | DPODatasetConfig
         | DatasetProvider
     ),
 ) -> Callable[..., Any]:

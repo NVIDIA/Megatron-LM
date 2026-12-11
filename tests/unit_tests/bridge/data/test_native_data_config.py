@@ -149,3 +149,50 @@ def test_packed_sft_native_microbatch_loader_resumes_exactly(tmp_path, monkeypat
                 assert torch.equal(expected[key], actual[key]), key
     assert len(set(first_rows)) == 4  # The DP shards do not overlap.
     assert torch.equal(torch.get_rng_state(), saved_rng)
+
+    # Global packing must run the SFT collator before the Core scheduler sees samples.
+    dataset.enable_global_batch_packing = True
+    cfg.data.dataset.enable_global_batch_packing = True
+    cfg.model.transformer.sequence_packing_scheduler = "dp_balanced"
+    samples = next(iter(data_samplers.build_pretraining_data_loader(dataset, 0)))
+    assert len(samples) == 2  # The two documents in the first physical packed row.
+    for sample in samples:
+        assert sample["tokens"].ndim == 1
+        assert sample["tokens"].shape == sample["labels"].shape == sample["loss_mask"].shape
+        assert sample["original_seq_len"] == 4
+        assert torch.equal(sample["labels"], sample["tokens"] + 1)
+
+
+def test_offline_packing_rejects_unpacked_test_split():
+    cfg = _sft_common()
+    cfg.data.dataset = GPTSFTDatasetConfig(
+        seq_length=cfg.data.dataset.seq_length,
+        dataset_root="/data",
+        enable_offline_packing=True,
+        offline_packing_specs=cfg.data.dataset.offline_packing_specs,
+        do_test=True,
+    )
+    with pytest.raises(ValueError, match="do_test=False"):
+        cfg.data.dataset.validate()
+
+
+def test_explicit_packed_alignment_is_not_rewritten(tmp_path):
+    path = tmp_path / "train.parquet"
+    write_packed_parquet(
+        [{"input_ids": [1, 2, 3, 4, 5], "loss_mask": [1] * 5, "seq_start_id": [0]}], path
+    )
+    cfg = _sft_common()
+    cfg.model = GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2, hidden_size=32, num_attention_heads=4, context_parallel_size=2
+        ),
+        vocab_size=128,
+        seq_length=2048,
+    )
+    cfg.tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128)
+    specs = cfg.data.dataset.offline_packing_specs
+    specs.packed_train_data_path = str(path)
+    specs.pad_seq_to_mult = 1
+    with pytest.raises(ValueError, match="Explicit packed artifacts"):
+        cfg.validate()
+    assert specs.pad_seq_to_mult == 1

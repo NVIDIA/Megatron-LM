@@ -378,6 +378,12 @@ class GPTSFTDatasetConfig(DatasetConfig):
             raise ValueError("global_batch_packing_pad_to_multiple_of must be greater than 0.")
         if self.enable_offline_packing and self.offline_packing_specs is None:
             raise ValueError("offline_packing_specs must be set when enable_offline_packing=True.")
+        if self.enable_offline_packing and self.do_test:
+            raise ValueError(
+                "Offline packed SFT requires do_test=False: the test split is unpacked, "
+                "but native training uses one packed-batch contract for all splits. "
+                "Evaluate the test split in a separate unpacked run."
+            )
         if self.offline_packing_specs is not None and not self.enable_offline_packing:
             raise ValueError(
                 "enable_offline_packing must be True when offline_packing_specs is set."

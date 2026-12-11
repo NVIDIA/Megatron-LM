@@ -170,8 +170,6 @@ class EnergonDatasetConfig(DatasetConfig):
                 "Energon native sequence packing is incompatible with defer_in_batch_packing_to_step=True; "
                 "use the canonical vlm_step path."
             )
-        if self.packing_buffer_size is not None and self.micro_batch_size != 1:
-            raise ValueError("Energon native sequence packing requires micro_batch_size=1.")
         if self.pad_to_multiple_of <= 0:
             raise ValueError("pad_to_multiple_of must be greater than 0.")
         if self.in_batch_packing_pad_to_multiple_of <= 0:
@@ -295,6 +293,10 @@ class EnergonDatasetBuilder:
             raise ValueError("Energon needs the native dataloader config in DatasetBuildContext.")
         if context.micro_batch_size is None or context.micro_batch_size <= 0:
             raise ValueError("Energon needs the run micro_batch_size in DatasetBuildContext.")
+        if self.config.packing_buffer_size is not None and context.micro_batch_size != 1:
+            raise ValueError("Energon native sequence packing requires micro_batch_size=1.")
+        if self.config.do_validation and context.valid_samples is None:
+            raise ValueError("Energon does not expose a finite full-validation split; use eval_iters.")
         build_train = context.train_samples > 0
         build_validation = self.config.do_validation and context.valid_samples > 0
         task_encoder = (

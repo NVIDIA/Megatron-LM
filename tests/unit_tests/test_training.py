@@ -978,7 +978,13 @@ class TestStepBatchSizeScheduleIterationHorizon:
             run_config.model.seq_length = 64
             run_config.model.transformer.max_seq_length_per_sample = 32
             run_config.data = DataConfig(
-                dataset=SFTDatasetConfig(random_seed=1234, sequence_length=16),
+                dataset=SFTDatasetConfig(
+                    random_seed=1234,
+                    sequence_length=16,
+                    reset_position_ids=False,
+                    reset_attention_mask=False,
+                    eod_mask_loss=False,
+                ),
                 dataset_type=MockSFTDataset,
             )
         run_config.train.micro_batch_size = 1

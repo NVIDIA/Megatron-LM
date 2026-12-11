@@ -129,8 +129,9 @@ def _print_effective_configuration(
 def core_gpt_dataset_config_from_args(args: Any) -> MCoreGPTDatasetConfig:
     """Build the Megatron Core GPTDatasetConfig used for offline cache preparation.
 
-    There is no model or training container here. Only indexed GPT settings are needed;
-    bind a local tokenizer before building the cache.
+    There is no model or training container here. Use the target training topology resolved
+    by validate_args, which may differ from the process running this tool, and bind a local
+    tokenizer before building the cache.
     """
     _reject_unsupported_modes(args)
     # This tool has always built indexed GPT caches, even for a command line carrying
@@ -140,6 +141,10 @@ def core_gpt_dataset_config_from_args(args: Any) -> MCoreGPTDatasetConfig:
     data = argument_utils.gpt_data_config_from_args(args)
     data.dataset_type = GPTDataset
     config = data.dataset
+    config.data_parallel_size = args.data_parallel_size
+    config.context_parallel_size = args.context_parallel_size
+    config.sequence_parallel_size = args.tensor_model_parallel_size * int(bool(args.sequence_parallel))
+    config.dynamic_context_parallel = args.dynamic_context_parallel
     config.full_validation = args.full_validation
     config.multiple_validation_sets = args.multiple_validation_sets
     data.validate()

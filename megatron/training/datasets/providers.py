@@ -115,12 +115,16 @@ def build_gpt_datasets(
             ),
         )
         datasets = data_config.dataset.build_datasets(context)
+        if data_config.dataloader.dataloader_type == "external":
+            # External VLM loaders own their rank layout. vlm_step consumes a batch
+            # on every model-parallel rank; GPT's TP0-only broadcast rule does not apply.
+            return datasets
         if not built_on_rank(vp_stage=vp_stage, is_packed_sequence=data_config.has_cu_seqlens()):
             return None, None, None
         from megatron.core.datasets.utils import Split
 
         for dataset, split in zip(datasets, (Split.train, Split.valid, Split.test)):
-            if dataset is not None and data_config.dataloader.dataloader_type != "external":
+            if dataset is not None:
                 dataset.index_split = split
         return datasets
     dataset_type, config, is_packed_sequence = data_config.builder_inputs()

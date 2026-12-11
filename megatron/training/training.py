@@ -5984,7 +5984,7 @@ def build_train_valid_test_data_iterators(
 
     # Build iterators.
     dl_type = cfg.data.dataloader.dataloader_type or 'single'  # unset selects single
-    assert dl_type in ['single', 'cyclic', 'batch', 'external']
+    assert dl_type in ['single', 'cyclic', 'external']
 
     def _get_iterator(dataloader_type, dataloader):
         """Return dataset iterator."""

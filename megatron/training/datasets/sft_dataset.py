@@ -10,16 +10,16 @@ from typing import Any, Dict, List, Literal, Optional, Union
 import numpy as np
 import torch
 
+from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.core.datasets.megatron_dataset import LowLevelDataset, MegatronDataset
 from megatron.core.datasets.utils import Split
-from megatron.training.datasets.online_tokenized_dataset_config import OnlineTokenizedDatasetConfig
 from megatron.training.datasets.utils import get_dataset_input_length, load_json_arg
 
 IGNORE_INDEX = -100
 
 
 @dataclass
-class SFTDatasetConfig(OnlineTokenizedDatasetConfig):
+class SFTDatasetConfig(GPTDatasetConfig):
     """SFT dataset settings and physical pack width."""
 
     packed_sequence_length: Optional[int] = None
@@ -30,9 +30,6 @@ class SFTDatasetConfig(OnlineTokenizedDatasetConfig):
     sft_loss_log_mode: Literal["token-weighted", "microbatch"] = "token-weighted"
     """Report loss over all trainable tokens or average valid per-microbatch losses.
     This does not change gradient normalization."""
-
-    sft_mock_dataset_config_json: Optional[str] = None
-    """JSON string or file configuring MockSFTDataset sequence-length sampling."""
 
     def validate_without_tokenizer(self) -> None:
         """Validate SFT settings without requiring a tokenizer."""
@@ -85,7 +82,7 @@ class SFTDataset(MegatronDataset):
         indices: np.ndarray,
         num_samples: Optional[int],
         index_split: Split,
-        config: OnlineTokenizedDatasetConfig,
+        config: GPTDatasetConfig,
     ) -> None:
         super().__init__(dataset, dataset_path, indices, num_samples, index_split, config)
         # Pre-calculate padding divisor to avoid redundant computation in get_item
@@ -166,9 +163,11 @@ class SFTDataset(MegatronDataset):
             tokens_list = tokens.tolist()
             targets_list = targets.tolist()
 
+
             pack_tokens.extend(tokens_list)
             pack_targets.extend(targets_list)
 
+            assert not self.config.reset_position_ids
             pack_positions.extend(range(len(tokens_list)))
 
             pad_granularity = self.padding_divisor
@@ -215,6 +214,10 @@ class SFTDataset(MegatronDataset):
         loss_mask = torch.ones(pack_length, dtype=torch.float32)
         loss_mask[labels == pad] = 0.0  # Mask paddings
         loss_mask[labels == IGNORE_INDEX] = 0.0  # mask prompts
+
+        # TODO(duncan): Optionally create an attention mask
+        assert not self.config.create_attention_mask and not self.config.reset_attention_mask
+        # attention_mask = None
 
         assert len(cu_seqlens) >= 2
         cu_seqlens = torch.tensor(cu_seqlens, dtype=torch.int32)
@@ -322,7 +325,7 @@ class MockSFTDataset(SFTDataset):
         indices: np.ndarray,
         num_samples: Optional[int],
         index_split: Split,
-        config: OnlineTokenizedDatasetConfig,
+        config: GPTDatasetConfig,
     ) -> None:
         super().__init__(dataset, dataset_path, indices, num_samples, index_split, config)
 

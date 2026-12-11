@@ -48,11 +48,6 @@ class DatasetConfig(NativeDatasetConfig):
     allowed_dataloader_types = ("single", "cyclic")
 
     @property
-    def requires_drop_last(self) -> bool:
-        """MIMO routing needs equal-sized shards on every rank."""
-        return getattr(self, "megatron_mimo_scalable_dp", False)
-
-    @property
     def has_cu_seqlens(self) -> bool:
         """Packed datasets emit document boundaries."""
         return (
@@ -75,6 +70,9 @@ class DatasetConfig(NativeDatasetConfig):
     def collate_batch(self, dataset: Any, samples: list) -> Any:
         """Keep Bridge metadata and expose the native GPT batch names and mask dtype."""
         batch = dataset.collate_fn(samples)
+        if isinstance(batch, list):
+            # Global packing consumes converted per-sequence records, not raw source rows.
+            return batch
         if batch.get("loss_mask") is not None:
             batch["loss_mask"] = batch["loss_mask"].float()
         if batch.get("cu_seqlens_q") is not None:

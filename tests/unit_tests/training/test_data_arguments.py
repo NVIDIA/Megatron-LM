@@ -220,9 +220,6 @@ def test_loader_options_are_generated_from_the_dataloader_config():
         "data_sharding": "Shard the dataset per data-parallel rank",
         "pin_memory": "Pin host memory in the torch DataLoader",
         "persistent_workers": "Keep DataLoader workers alive between epochs.",
-        "prefetch_factor": "Batches prefetched per worker;",
-        "multiprocessing_context": "Worker start method;",
-        "num_val_workers": "Optional validation-worker override",
     }
     assert {f.name for f in fields(DataloaderConfig)} == set(helps) | {"drop_last"}
     for dest, prefix in helps.items():

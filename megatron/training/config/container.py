@@ -8,13 +8,9 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
-import torch
-
 from megatron.training.config.comm_overlap import CommOverlapConfig
-from megatron.training.config.mixed_precision import (
-    MixedPrecisionConfig,
-    get_mixed_precision_config,
-)
+from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
+import torch
 
 try:
     import yaml
@@ -68,7 +64,6 @@ from megatron.training.config.utils import (
 )
 from megatron.training.config.yaml_utils import safe_yaml_representers
 from megatron.training.datasets.base import DatasetConfig
-from megatron.training.datasets.online_tokenized_dataset_config import OnlineTokenizedDatasetConfig
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import (
@@ -883,6 +878,16 @@ class PretrainConfigContainer(ConfigContainerBase):
         execution_bound = self.model.transformer.max_seq_length_per_sample
         if isinstance(dataset, DatasetConfig):
             width = dataset.output_sequence_length
+            if self.data.dataloader.dataloader_type == "external":
+                if self.validation.full_validation:
+                    raise ValueError(
+                        "External SFT loaders do not expose a finite full-validation split; "
+                        "use validation.eval_iters."
+                    )
+                if self.validation.eval_micro_batch_size not in (None, self.train.micro_batch_size):
+                    raise ValueError(
+                        "External SFT loaders require matching training and evaluation microbatch sizes."
+                    )
             if execution_bound is not None and execution_bound < width:
                 raise ValueError("The model execution width must cover the dataset output width.")
             if (
@@ -895,9 +900,27 @@ class PretrainConfigContainer(ConfigContainerBase):
                 and transformer.sequence_packing_scheduler is None
             ):
                 raise ValueError("Unpacked samples require a model sequence_packing_scheduler.")
+            if (
+                transformer.sequence_packing_scheduler is not None
+                and not self.data.yields_unpacked_samples()
+            ):
+                raise ValueError(
+                    "A sequence_packing_scheduler requires unpacked SFT samples; "
+                    "enable dataset.enable_global_batch_packing."
+                )
             cp = transformer.context_parallel_size
             tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
-            alignment = math.lcm(2 * cp if cp > 1 else 1, cp * tp)
+            pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
+            alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
+            specs = getattr(dataset, "offline_packing_specs", None)
+            if specs is not None and (
+                specs.packed_train_data_path is not None or specs.packed_val_data_path is not None
+            ):
+                if (specs.pad_seq_to_mult or 1) % alignment:
+                    raise ValueError(
+                        "Explicit packed artifacts must already satisfy CP/SP padding alignment; "
+                        "rebuild them with a compatible offline_packing_specs.pad_seq_to_mult."
+                    )
             if not self.data.yields_unpacked_samples() and width % alignment:
                 raise ValueError("The dataset output width must satisfy CP/SP padding alignment.")
             return
@@ -925,8 +948,21 @@ class PretrainConfigContainer(ConfigContainerBase):
                 "data.dataset.sequence_length for fixed GPT/FIM/SBHD rows; it describes this run's "
                 "execution width, not the model's position capacity."
             )
-        if family == "sft":
-            pack_length = execution_bound or dataset.sequence_length
+        if dataset_family_from_type(dataset_type)[0] == "sft":
+            if (
+                not isinstance(dataset, SFTDatasetConfig)
+                and execution_bound is not None
+                and execution_bound != dataset.sequence_length
+            ):
+                raise ValueError(
+                    "Use SFTDatasetConfig for a model execution width distinct from "
+                    "dataset.sequence_length; GPTDatasetConfig emits sequence_length tokens."
+                )
+            pack_length = (
+                (execution_bound or dataset.sequence_length)
+                if isinstance(dataset, SFTDatasetConfig)
+                else dataset.sequence_length
+            )
             transformer = self.model.transformer
             cp_multiple = (
                 2 * transformer.context_parallel_size
@@ -992,34 +1028,33 @@ class PretrainConfigContainer(ConfigContainerBase):
                 "container writes this field at finalize(), leave it unset."
             )
         transformer = self.model.transformer
-        if isinstance(dataset, OnlineTokenizedDatasetConfig):
-            if (
-                dataset.context_parallel_size is not None
-                and dataset.context_parallel_size != transformer.context_parallel_size
-            ):
-                raise ValueError(
-                    f"data.dataset.context_parallel_size={dataset.context_parallel_size} disagrees "
-                    "with model.transformer.context_parallel_size="
-                    f"{transformer.context_parallel_size}; the container writes this field at "
-                    "finalize(), leave it unset."
-                )
-            sequence_parallel_size = transformer.tensor_model_parallel_size * int(
-                bool(transformer.sequence_parallel)
+        if (
+            dataset.context_parallel_size is not None
+            and dataset.context_parallel_size != transformer.context_parallel_size
+        ):
+            raise ValueError(
+                f"data.dataset.context_parallel_size={dataset.context_parallel_size} disagrees "
+                "with model.transformer.context_parallel_size="
+                f"{transformer.context_parallel_size}; the container writes this field at "
+                "finalize(), leave it unset."
             )
-            if dataset.sequence_parallel_size not in (0, sequence_parallel_size):
-                raise ValueError(
-                    f"data.dataset.sequence_parallel_size={dataset.sequence_parallel_size} disagrees "
-                    "with the model layout (tensor_model_parallel_size * sequence_parallel = "
-                    f"{sequence_parallel_size}); the container writes this field at finalize(), leave "
-                    "it unset."
-                )
-            dynamic_context_parallel = bool(getattr(transformer, "dynamic_context_parallel", False))
-            if dataset.dynamic_context_parallel and not dynamic_context_parallel:
-                raise ValueError(
-                    "data.dataset.dynamic_context_parallel=True disagrees with "
-                    "model.transformer.dynamic_context_parallel=False; the container writes this field "
-                    "at finalize(), leave it unset."
-                )
+        sequence_parallel_size = transformer.tensor_model_parallel_size * int(
+            bool(transformer.sequence_parallel)
+        )
+        if dataset.sequence_parallel_size not in (0, sequence_parallel_size):
+            raise ValueError(
+                f"data.dataset.sequence_parallel_size={dataset.sequence_parallel_size} disagrees "
+                "with the model layout (tensor_model_parallel_size * sequence_parallel = "
+                f"{sequence_parallel_size}); the container writes this field at finalize(), leave "
+                "it unset."
+            )
+        dynamic_context_parallel = bool(getattr(transformer, "dynamic_context_parallel", False))
+        if dataset.dynamic_context_parallel and not dynamic_context_parallel:
+            raise ValueError(
+                "data.dataset.dynamic_context_parallel=True disagrees with "
+                "model.transformer.dynamic_context_parallel=False; the container writes this field "
+                "at finalize(), leave it unset."
+            )
         family, _mock = dataset_family_from_type(
             resolve_dataset_class(dataset, self.data.dataset_type)
         )
@@ -1094,9 +1129,7 @@ class PretrainConfigContainer(ConfigContainerBase):
                         f"SFT pack width ({pack_length}) must be divisible by the dynamic "
                         f"CP/SP padding alignment ({divisor})"
                     )
-            if isinstance(
-                dataset, OnlineTokenizedDatasetConfig
-            ) and dataset.data_parallel_size not in (1, data_parallel_size):
+            if dataset.data_parallel_size not in (1, data_parallel_size):
                 raise ValueError(
                     f"data.dataset.data_parallel_size={dataset.data_parallel_size} disagrees with "
                     "the model layout and the world size "
@@ -1261,7 +1294,9 @@ class PretrainConfigContainer(ConfigContainerBase):
                 if hasattr(dataset, name):
                     setattr(dataset, name, math.lcm(getattr(dataset, name), alignment))
             specs = getattr(dataset, "offline_packing_specs", None)
-            if specs is not None:
+            if specs is not None and (
+                specs.packed_train_data_path is None and specs.packed_val_data_path is None
+            ):
                 specs.pad_seq_to_mult = math.lcm(specs.pad_seq_to_mult or 1, alignment)
         elif dataset is not None:
             # Fields other sections own (CONTAINER_WRITTEN_FIELDS): the validation flags
@@ -1272,15 +1307,14 @@ class PretrainConfigContainer(ConfigContainerBase):
                 dataset.packed_sequence_length = transformer.max_seq_length_per_sample
             dataset.full_validation = self.validation.full_validation
             dataset.multiple_validation_sets = self.validation.multiple_validation_sets
-            if isinstance(dataset, OnlineTokenizedDatasetConfig):
-                dataset.data_parallel_size = data_parallel_size
-                dataset.context_parallel_size = transformer.context_parallel_size
-                dataset.sequence_parallel_size = transformer.tensor_model_parallel_size * int(
-                    bool(transformer.sequence_parallel)
-                )
-                dataset.dynamic_context_parallel = bool(
-                    getattr(transformer, "dynamic_context_parallel", False)
-                )
+            dataset.data_parallel_size = data_parallel_size
+            dataset.context_parallel_size = transformer.context_parallel_size
+            dataset.sequence_parallel_size = transformer.tensor_model_parallel_size * int(
+                bool(transformer.sequence_parallel)
+            )
+            dataset.dynamic_context_parallel = bool(
+                getattr(transformer, "dynamic_context_parallel", False)
+            )
         # After the dataset fields: a token-based batch size schedule reads the SFT pack width.
         self._resolve_scheduler_step_fields()
         self.data.finalize()

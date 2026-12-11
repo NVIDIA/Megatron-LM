@@ -1,71 +1,41 @@
-# Shared dataset pipelines
+# SFT and Energon datasets
 
-This package ports Megatron Bridge's model-agnostic dataset builders, processing,
-collation, packing, and sampling utilities into Megatron-LM. It includes text SFT,
-preference/DPO data, HF multimodal data, Energon, and MIMO data utilities. GPT
-pretraining and FIM reuse Megatron Core's existing datasets.
+Put dataset settings in `cfg.data.dataset` and loader settings in MLM's native
+`cfg.data.dataloader`. These builders do not require a separate Megatron Bridge
+installation or change the existing GPT/SFT/Varlen config hierarchy.
 
-Dataset settings live in `cfg.data.dataset`; loader settings live in MLM's native
-`cfg.data.dataloader`. Bridge has no dataloader config subclass. SFT source,
-preprocessing and packing settings remain here. Worker counts, prefetching,
-worker start methods and sampler selection are owned by MLM. Packing/sampler
-compatibility is checked by `DataConfig.validate()` without changing the config.
+- `GPTSFTDatasetConfig` reads local JSONL or Hugging Face text/chat data and can
+  prepare offline packed Parquet. Use the native `single` or `cyclic` loader.
+  `megatron.training.recipes.sft._sft_common()` provides an editable SQuAD
+  template; supply your model and tokenizer.
+- `DirectHFSFTDatasetConfig` reads Hugging Face SFT data directly, including
+  multimodal conversations with an application-provided collator.
+- `EnergonDatasetConfig` reads WebDataset tar shards through an application
+  task encoder. Select `DataloaderConfig(dataloader_type="external")`.
+  Worker counts come from that loader config and batch size from `cfg.train`.
+  Training and evaluation use the same microbatch size; use `validation.eval_iters`
+  rather than full-validation mode for its streaming validation loader.
 
-`megatron.training.recipes.sft._sft_common()` supplies an editable, argument-free
-SQuAD SFT template. Model-specific recipes must set the model and tokenizer.
-The native dataset provider can dispatch these builders, and the native loader
-collates one microbatch at a time. Bridge's global-batch sampler and subsequent
-microbatch splitting are not ported. The SFT template uses the native cyclic
-sampler and fixed-width offline packs. Variable-width PP requires Core's
-dynamic-shape communication and a compatible batch path. Core's online
-global-batch packing scheduler is separate and remains supported by the data
-interfaces. Existing indexed GPT/FIM/SFT/Varlen selection is unchanged.
+For offline SFT, `seq_length` is the content limit and
+`offline_packing_specs.packed_sequence_size` is the output pack width. The run
+container uses the output width for model execution. Supplied packed artifacts
+must already have the declared CP/SP-compatible per-sequence alignment.
+Use `do_test=False` with offline packing: this builder's separate test split
+is unpacked and must be evaluated in an unpacked run.
 
-Native SFT and Varlen now use separate configs derived from
-`OnlineTokenizedDatasetConfig`, not `GPTDatasetConfig`. Core keeps indexed GPT/FIM
-options; the online-tokenized base carries padding topology. Bridge's builder
-configs remain independent of this indexed/blended-data hierarchy. All families
-share the same `DataConfig` and native `DataloaderConfig`.
+The cyclic loader uses the prepared dataset's actual epoch length. Consumed-sample
+resume preserves its sample order; incomplete distributed microbatches are dropped.
+Energon loader-state checkpoint integration and model-specific recipes/encoders
+are separate follow-ups.
 
-For Bridge configs, `sequence_length` describes the content length before offline
-packing, and `output_sequence_length` describes the emitted row/pack width.
-The run container and token accounting use the output width, so selecting a
-larger offline pack does not increase the content truncation limit.
+For direct builder use, pass `DatasetBuildContext` with the runtime tokenizer,
+loader config, and microbatch size. You can inject a VLM collator through
+`DirectHFSFTDatasetBuilder(..., collate_impl=...)` or
+`EnergonDatasetBuilder(..., collate_fn=...)`. Custom Energon task-encoder configs
+implement `build_task_encoder`; this port has no built-in model collator registrations.
 
-This remains a preparatory port, not end-to-end model recipe validation. Model-specific
-forward steps (VLM/MIMO/DPO), distributed packing integration and automatic external
-loader-state checkpoint/resume integration remain follow-up work. DPO's unused
-global-batch loader helper is omitted; native loading is rejected until a
-pair-aware loader is integrated. Unused loader-state
-path fields are not copied into the native loader config.
+HF data requires `datasets`, `transformers`, and Pillow; packed Parquet requires
+PyArrow; Energon requires `megatron-energon`. No package dependencies are changed.
 
-For direct use, construct a builder with its dataset config and call
-`builder.build(DatasetBuildContext(...))`. Model-specific processors, collators,
-task encoders, and recipes are not included. Supply a runtime collator through
-`DirectHFSFTDatasetBuilder(..., collate_impl=...)`,
-`MockVLMSFTDatasetBuilder(..., collate_impl=...)`, or
-`EnergonDatasetBuilder(..., collate_fn=...)` with `HFEnergonTaskEncoderConfig`.
-Custom Energon task-encoder configs can instead implement `build_task_encoder`.
-There are no built-in model collator registrations in this port.
-
-Direct-HF SFT uses the prepared split length with the native cyclic loader, so
-reshuffling and consumed-sample resume follow dataset epochs. The single loader
-keeps the requested schedule length, repeating examples as needed. A `None`
-sample request selects the complete split (including native full validation);
-zero disables it. Use the native dataset-owned `build_datasets(context)` path or
-pass the native loader config in `DatasetBuildContext.dataloader` when calling
-the builder directly. Cyclic sampling drops incomplete distributed microbatches
-and requires at least one complete microbatch across DP ranks. Checkpoints made
-with the previous schedule-sized cyclic dataset retain their consumed count,
-but their future sample order changes when the corrected epoch length is used.
-
-Energon builders receive the native loader config and the run's microbatch size
-through `DatasetBuildContext` rather than storing them in the dataset config.
-
-The HF pipelines require `datasets`, `transformers`, and Pillow. Packed Parquet
-data requires PyArrow; Energon pipelines require `megatron-energon`. These are
-available in MLM's development environment; this port does not change package
-dependencies or require a separate Megatron Bridge installation.
-
-Source: [Megatron Bridge at c0d0e9aed](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/c0d0e9aed1c15cbcf44d53eca6ba6c5d0dec2a0c/src/megatron/bridge/data).
+Source: [Megatron Bridge](https://github.com/NVIDIA-NeMo/Megatron-Bridge/tree/c0d0e9aed1c15cbcf44d53eca6ba6c5d0dec2a0c/src/megatron/bridge/data).
 Copied files retain their source and license notices.

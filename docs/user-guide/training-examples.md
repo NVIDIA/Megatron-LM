@@ -103,21 +103,11 @@ recipes should set the model bound rather than this derived dataset field. Exist
 The SFT-specific config lives alongside `SFTDataset`; Core's `GPTDatasetConfig`
 has no pack-width field.
 
-The native dataset configs share `BlendedMegatronDatasetConfig`:
-
-- Core's `GPTDatasetConfig` owns indexed-file and GPT masking settings;
-  `GPTFIMDatasetConfig` extends it with FIM settings.
-- Training's `OnlineTokenizedDatasetConfig` owns runtime-derived padding topology.
-  `SFTDatasetConfig` and `VarlenDatasetConfig` extend it with their own mock-data
-  settings and packing behavior. Neither inherits GPT's indexed-file or masking fields.
-
-Bridge dataset configs implement `megatron.training.datasets.base.DatasetConfig`
-for source building and collation, without inheriting indexed/blended-data settings.
-They still live at `cfg.data.dataset`; every family uses the native
-`cfg.data.dataloader`. Their `sequence_length` describes content, while
-`output_sequence_length` supplies the physical row/pack width for model buffers
-and token accounting. Offline packing can therefore retain a content limit smaller
-than the output pack.
+Core's existing `GPTDatasetConfig` remains shared by the GPT, SFT, and Varlen
+dataset implementations. `GPTFIMDatasetConfig` adds FIM settings. The small training-side
+`SFTDatasetConfig(GPTDatasetConfig)` subclass adds only the derived physical pack
+width; Varlen continues to use `GPTDatasetConfig` with an explicit dataset class.
+Separating the remaining family-specific fields is deferred to a follow-up.
 
 Fixed GPT/FIM dataset rows must match the run's execution length; an explicit
 different value is rejected rather than silently selecting another runtime length.
@@ -132,13 +122,11 @@ ModelOpt callbacks reject bounds inconsistent with the rows they actually emit.
 
 ### Python API compatibility
 
-Python SFT and Varlen callers use `SFTDatasetConfig` and `VarlenDatasetConfig`,
-respectively. The CLI flag names are unchanged; the adapter forwards each family's
-fields and rejects unsupported real-SFT/Varlen masking flags before discarding them.
-Container loading upgrades old GPT-union and SFT-subclass sections using the saved
-`dataset_type`. Relevant fields are retained; known unused fields are dropped with
-a warning. Unknown fields still fail strict loading. Older real-SFT/Varlen configs
-with unsupported masking enabled are rejected rather than silently changed.
+Python SFT callers use `SFTDatasetConfig` for a pack width distinct from the
+legacy `sequence_length` value. Container deserialization upgrades saved SFT sections from
+`GPTDatasetConfig` to this subclass using the saved `dataset_type`, preserving
+all fields. Unknown fields still fail strict loading. Varlen callers and CLI flag
+names are unchanged.
 
 For LLaVA, set the resolved text + image + padding width in
 `model.transformer.max_seq_length_per_sample` before startup.

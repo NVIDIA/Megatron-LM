@@ -2,6 +2,7 @@
 
 """Dataloaders."""
 
+
 import os
 import random
 import sys
@@ -72,16 +73,13 @@ def build_pretraining_data_loader(dataset, consumed_samples):
 
     # Use eval-specific batch sizes for validation/test splits
     is_eval = split in (Split.valid, Split.test)
-    micro_batch_size = (
-        cfg.validation.eval_micro_batch_size if is_eval else cfg.train.micro_batch_size
-    )
+    micro_batch_size = cfg.validation.eval_micro_batch_size if is_eval else cfg.train.micro_batch_size
 
     if split == Split.valid and cfg.validation.full_validation:
         batch_sampler = MegatronFullValidationSampler(
             total_samples=len(dataset),
             data_parallel_rank=mpu.get_data_parallel_rank(),
-            data_parallel_size=mpu.get_data_parallel_world_size(),
-        )
+            data_parallel_size=mpu.get_data_parallel_world_size())
     elif dataloader_type == 'single':
         # Packing schedulers consume one microbatch at a time and form
         # global/DCP batches themselves.
@@ -111,16 +109,16 @@ def build_pretraining_data_loader(dataset, consumed_samples):
             _worker_init_fn,
             exit_signal_handler=cfg.train.exit_signal_handler,
             exit_signal=cfg.train.exit_signal,
-        )
-        if dataloader_cfg.num_workers > 0
-        else None
+        ) if dataloader_cfg.num_workers > 0 else None
     )
     # Identity collate for the datasets that emit one variable-length dict per sample for an
     # upstream packing scheduler (the varlen family without SBHD validation: the section's
     # yields_unpacked_samples) and for the dynamic-CP and packing-scheduler paths. SFT samples
     # are packed but fixed-width and take the default collate. The model-owned half comes from
     # the model section.
-    if (
+    if isinstance(cfg.data.dataset, DatasetConfig):
+        extra_kwargs = {"collate_fn": partial(cfg.data.dataset.collate_batch, dataset)}
+    elif (
         cfg.data.yields_unpacked_samples()
         or cfg.model.transformer.dynamic_context_parallel
         or cfg.model.transformer.sequence_packing_scheduler is not None
@@ -128,8 +126,6 @@ def build_pretraining_data_loader(dataset, consumed_samples):
         extra_kwargs = {"collate_fn": _identity_collate}
     else:
         extra_kwargs = {"collate_fn": getattr(dataset, "collate_fn", None)}
-        if isinstance(cfg.data.dataset, DatasetConfig):
-            extra_kwargs["collate_fn"] = partial(cfg.data.dataset.collate_batch, dataset)
     if dataloader_cfg.num_workers > 0:
         if dataloader_cfg.prefetch_factor is not None:
             extra_kwargs["prefetch_factor"] = dataloader_cfg.prefetch_factor
@@ -145,14 +141,11 @@ def build_pretraining_data_loader(dataset, consumed_samples):
         batch_sampler=batch_sampler,
         num_workers=dataloader_cfg.num_workers,
         pin_memory=dataloader_cfg.pin_memory,
-        persistent_workers=(
-            dataloader_cfg.persistent_workers if dataloader_cfg.num_workers > 0 else False
-        ),
+        persistent_workers=dataloader_cfg.persistent_workers if dataloader_cfg.num_workers > 0 else False,
         worker_init_fn=maybe_worker_init_fn,
         generator=loader_generator,
         **extra_kwargs,
     )
-
 
 class MegatronPretrainingSampler:
     """
@@ -232,7 +225,6 @@ class MegatronPretrainingSampler:
             start_idx, end_idx = self.get_start_end_idx()
             yield batch[start_idx:end_idx]
 
-
 class MegatronFullValidationSampler:
     """Sampler for full validation that handles small datasets gracefully.
 
@@ -251,9 +243,8 @@ class MegatronFullValidationSampler:
         # Sanity checks
         assert self.total_samples > 0, f'no sample to consume: {self.total_samples}'
         assert data_parallel_size > 0
-        assert (
-            self.data_parallel_rank < data_parallel_size
-        ), f'data_parallel_rank should be smaller than data size: {self.data_parallel_rank}, {data_parallel_size}'
+        assert self.data_parallel_rank < data_parallel_size, \
+            f'data_parallel_rank should be smaller than data size: {self.data_parallel_rank}, {data_parallel_size}'
 
     def __len__(self):
         """Returns the number of batches this rank will yield."""
