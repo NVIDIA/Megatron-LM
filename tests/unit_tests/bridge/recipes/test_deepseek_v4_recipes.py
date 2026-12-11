@@ -332,6 +332,7 @@ def test_recipe_keeps_bridge_precision(name, launch_size):
         assert (model.dsa_indexer_loss_coeff, model.dsa_indexer_use_sparse_loss) == (0.01, True)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="TE's model-init context needs a GPU")
 @pytest.mark.parametrize("outer_fp8_storage", [True, False])
 @pytest.mark.parametrize("name", sorted(MXFP8))
 def test_mxfp8_quant_recipe_keeps_model_parameter_storage(name, outer_fp8_storage, launch_size):
