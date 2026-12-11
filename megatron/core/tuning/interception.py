@@ -1,4 +1,4 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 """Carrying out an :class:`AutotunePolicy` against Triton's autotuner.
 
@@ -18,12 +18,16 @@ import math
 import os
 from collections.abc import Mapping
 from functools import wraps
+from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary, WeakSet
 
 from megatron.core._rank_utils import log_single_rank, safe_get_rank
 from megatron.core.tuning import cutile, selection
 from megatron.core.tuning import table as table_mod
 from megatron.core.tuning.policy import AutotunePolicy, coerce_policy
+
+if TYPE_CHECKING:
+    from triton.runtime.autotuner import Autotuner
 
 logger = logging.getLogger(__name__)
 
@@ -287,17 +291,13 @@ def _benchmark_failed(timings) -> bool:
         return False
 
 
-def _install_bench_collector() -> None:
+def _install_bench_collector(autotuner_class: type[Autotuner]) -> None:
     """Run a young-generation collection after each failed autotune candidate.
 
     ``Autotuner._bench`` swallows the exception of a config that cannot run (typically
     ``OutOfResources``). The exception and its traceback form a reference cycle that keeps
     the kernel arguments alive until the next cyclic collection, which ``--manual-gc`` delays.
     """
-    try:
-        autotuner_class = _autotuner_class()
-    except ImportError:
-        return
     original = getattr(autotuner_class, "_bench", None)
     if original is None or getattr(original, "_mcore_collects_after_failure", False):
         return
@@ -316,11 +316,15 @@ def _install_bench_collector() -> None:
 def _install(policy: AutotunePolicy) -> None:
     global _installed, _policy
 
-    _install_bench_collector()  # for every policy, also one that patches nothing else
-
     # Look the autotuner up before changing any state, so that a policy which
     # cannot be carried out leaves the previous one in place.
-    autotuner_class = _autotuner_class() if policy.intercepts and not _installed else None
+    install_run = policy.intercepts and not _installed
+    try:
+        autotuner_class = _autotuner_class()
+    except ImportError:
+        if install_run:
+            raise
+        autotuner_class = None
 
     previous = _policy
     changed = policy != previous
@@ -341,6 +345,9 @@ def _install(policy: AutotunePolicy) -> None:
         cutile.apply(policy, drop_cache=changed)
 
     if autotuner_class is None:
+        return
+    _install_bench_collector(autotuner_class)
+    if not install_run:
         return
 
     original_run = autotuner_class.run

@@ -1,4 +1,4 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 """Test Triton's real Autotuner, with focused CUDA and distributed coverage."""
 
@@ -100,6 +100,7 @@ def lingering_out_of_resources():
 def test_failed_benchmark_garbage_is_collected(isolated_policy):
     """A swallowed ``OutOfResources`` must not outlive the tuning run."""
     gc.collect()
+    was_enabled = gc.isenabled()
     gc.disable()  # as under --manual-gc
     try:
         tuner = make_out_of_resources_tuner()
@@ -114,7 +115,8 @@ def test_failed_benchmark_garbage_is_collected(isolated_policy):
         assert result == 128
         assert not lingering_out_of_resources()
     finally:
-        gc.enable()
+        if was_enabled:
+            gc.enable()
 
 
 def test_install_is_cuda_lazy(isolated_policy, monkeypatch):
@@ -600,13 +602,20 @@ def test_record_mode_does_not_record_forced_singletons(isolated_policy, monkeypa
     assert interception._tune_records == {}
 
 
-def test_record_path_is_checked_when_installed(isolated_policy, monkeypatch, tmp_path):
-    interception.install(AutotunePolicy(mode="pinned"))
+@pytest.mark.parametrize("already_installed", [False, True])
+def test_record_path_is_checked_when_installed(
+    isolated_policy, monkeypatch, tmp_path, already_installed
+):
+    if already_installed:
+        interception.install(AutotunePolicy(mode="pinned"))
+    previous = interception.active_policy()
+    original_bench = Autotuner._bench
     monkeypatch.setattr(os, "access", lambda path, mode: False)
     with pytest.raises(PermissionError, match="Cannot write Triton autotune recordings"):
         interception.install(AutotunePolicy(mode="record", record_path=str(tmp_path / "rec")))
     # A policy that could not be installed changes nothing.
-    assert interception.active_policy().mode == "pinned"
+    assert interception.active_policy() is previous
+    assert Autotuner._bench is original_bench
 
 
 def test_failed_record_dump_is_logged_not_raised(isolated_policy, monkeypatch, tmp_path, caplog):

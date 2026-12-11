@@ -1,4 +1,4 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 """Resetting the process-wide autotune adapter between tests, shared by the CPU and GPU suites."""
 
@@ -16,7 +16,8 @@ def reset_tuning_state(monkeypatch) -> None:
         Autotuner = None
     if Autotuner is not None:
         monkeypatch.setattr(Autotuner, "run", inspect.unwrap(Autotuner.run))
-        monkeypatch.setattr(Autotuner, "_bench", inspect.unwrap(Autotuner._bench))
+        if hasattr(Autotuner, "_bench"):
+            monkeypatch.setattr(Autotuner, "_bench", inspect.unwrap(Autotuner._bench))
     for name, value in {
         "_installed": False,
         "_policy": None,
