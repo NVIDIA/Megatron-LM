@@ -14,6 +14,9 @@ from torch.nn import functional as F
 from megatron.core import dist_checkpointing
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedLinear, TELinear
+from megatron.core.inference.utils import InferenceMode
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -646,6 +649,81 @@ def test_tied_output_adapter_matches_base_plus_one_delta(gather, runtime_gather,
         assert wrapper.adapter.linear_out.weight.grad.abs().sum() > 0
     finally:
         torch.set_float32_matmul_precision(previous_precision)
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["full_logits", "last_tokens_with_sp"])
+@torch.inference_mode()
+def test_gpt_inference_output_head_lora(dynamic):
+    if Utils.world_size < 2:
+        pytest.skip("Requires two TP ranks")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=64,
+            num_attention_heads=4,
+            tensor_model_parallel_size=2,
+            sequence_parallel=dynamic,
+            gradient_accumulation_fusion=False,
+        )
+        model = GPTModel(
+            config=config,
+            transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+            vocab_size=128,
+            max_sequence_length=8,
+            share_embeddings_and_output_weights=False,
+            pg_collection=groups,
+        ).cuda()
+        model.output_layer.weight.zero_()
+        apply_lora(
+            model,
+            LoRAConfig(target_modules=["output_layer"], dim=2, alpha=2),
+            pg_collection=groups,
+            training=False,
+        )
+        model.cuda()
+        head = model.output_layer
+        head.adapter.linear_in.weight.fill_(0.125)
+        head.adapter.linear_out.weight.fill_(0.25)
+        hidden = (torch.arange(256, device="cuda", dtype=torch.float32) / 256).reshape(4, 1, 64)
+        context = None
+        local_hidden = hidden
+        selected = hidden
+        if dynamic:
+            # Two requests end at token indices 1 and 3. Exercise GPT's real gather,
+            # selection, temporary SP override, and restoration without a KV cache.
+            context = SimpleNamespace(
+                config=SimpleNamespace(materialize_only_last_token_logits=True),
+                is_static_batching=lambda: False,
+                is_dynamic_batching=lambda: True,
+                num_speculative_tokens=0,
+                last_token_logits=lambda value: value[0, [1, 3]],
+            )
+            local_hidden = hidden.chunk(2)[groups.tp.rank()].contiguous()
+            selected = hidden[[1, 3]]
+        with InferenceMode.active():
+            logits = model._postprocess(
+                local_hidden,
+                input_ids=None,
+                position_ids=None,
+                labels=None,
+                rotary_pos_emb=None,
+                rotary_pos_cos=None,
+                rotary_pos_sin=None,
+                inference_context=context,
+                runtime_gather_output=True,
+            )
+        expected = (selected.sum(-1, keepdim=True) * 0.0625).expand(-1, 1, 128)
+        torch.testing.assert_close(logits, expected.transpose(0, 1), rtol=0, atol=0)
+        assert logits.dtype == torch.float32
+        assert head.config is config
+        assert head.sequence_parallel == head.to_wrap.sequence_parallel == dynamic
+        assert head.adapter.disable_sequence_parallel_comm == (not dynamic)
+        assert config.sequence_parallel == dynamic
+    finally:
         Utils.destroy_model_parallel()
 
 

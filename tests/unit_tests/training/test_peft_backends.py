@@ -265,13 +265,14 @@ def test_shared_expert_lora_rejects_grouped_fusion(groups):
         apply_lora(model, LoRAConfig(target_modules=["linear_fc1"]), pg_collection=groups)
 
 
-def make_te_lora_output_head(groups, gather_output=True):
+def make_te_lora_output_head(groups, gather_output=True, sequence_parallel=False):
     """Build the real TE output-head wrapper; callers choose its compute context."""
     config = TransformerConfig(
         num_layers=1,
         hidden_size=64,
         num_attention_heads=4,
         tensor_model_parallel_size=groups.tp.size(),
+        sequence_parallel=sequence_parallel,
         gradient_accumulation_fusion=False,
         fp8="e4m3",
         fp8_recipe="mxfp8",

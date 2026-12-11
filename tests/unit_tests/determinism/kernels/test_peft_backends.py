@@ -17,7 +17,8 @@ from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.training.test_peft_backends import make_fused_layer, make_te_lora_output_head
 
 
-def test_te_output_head_adapter_gather_replay(monkeypatch):
+@pytest.mark.parametrize("sequence_parallel_override", [False, True])
+def test_te_output_head_adapter_gather_replay(monkeypatch, sequence_parallel_override):
     if Utils.world_size < 2:
         pytest.skip("Requires two TP ranks")
     Utils.initialize_model_parallel(tensor_model_parallel_size=2)
@@ -29,9 +30,15 @@ def test_te_output_head_adapter_gather_replay(monkeypatch):
         monkeypatch.setattr(
             "megatron.core.fp8_utils.get_fp8_context", lambda *a, **k: nullcontext()
         )
-        layer = make_te_lora_output_head(groups)
+        layer = make_te_lora_output_head(groups, sequence_parallel=sequence_parallel_override)
+        if sequence_parallel_override:
+            # Inference already gathered/sliced these inputs before the head.
+            layer.sequence_parallel = False
         x = torch.randn(16, 1, 64, device="cuda", requires_grad=True)
         assert_module_replays_bit_exact(layer, (x,), contention=True, what="TE head LoRA gather")
+        if sequence_parallel_override:
+            layer.sequence_parallel = True
+            assert not layer.adapter.disable_sequence_parallel_comm
     finally:
         Utils.destroy_model_parallel()
 

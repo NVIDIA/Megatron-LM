@@ -126,6 +126,24 @@ class AdapterWrapper(nn.Module):
         self._adapter_enabled = False
 
     @property
+    def config(self):
+        """Expose the base configuration to inference's output-head capability checks."""
+        return self.to_wrap.config
+
+    @property
+    def sequence_parallel(self) -> bool:
+        """Expose the output head's current sequence-parallel execution setting."""
+        return self.to_wrap.sequence_parallel
+
+    @sequence_parallel.setter
+    def sequence_parallel(self, enabled: bool) -> None:
+        # Dynamic inference gathers and slices the hidden states before the head.
+        # Both branches must skip their gather until inference restores this flag.
+        self.to_wrap.sequence_parallel = enabled
+        if hasattr(self.adapter, "disable_sequence_parallel_comm"):
+            self.adapter.disable_sequence_parallel_comm = not enabled
+
+    @property
     def gather_output(self) -> bool:
         """Report whether the wrapped layer gathers its tensor-parallel output.
 
