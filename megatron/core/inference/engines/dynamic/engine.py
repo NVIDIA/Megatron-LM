@@ -1,7 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
-import gc
 import logging
 import time
 from collections import OrderedDict, deque
@@ -12,6 +11,10 @@ import torch
 
 from megatron.core.inference.config import AsyncScheduleMode, KVCacheManagementMode
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+from megatron.core.inference.cpu_affinity import (
+    cpu_affinity_check_enabled,
+    validate_inference_cpu_affinity,
+)
 from megatron.core.inference.disaggregation.coordinator_setup import NativeDisaggregationConfig
 from megatron.core.inference.engines.abstract_engine import AbstractEngine
 from megatron.core.inference.inference_request import (
@@ -25,8 +28,12 @@ from megatron.core.inference.text_generation_controllers.text_generation_control
     DecodeOnly,
     TextGenerationController,
 )
-from megatron.core.inference.utils import Counter, InferenceMode, mtp_cuda_graph_key
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.inference.utils import (
+    Counter,
+    DeferredFullGC,
+    InferenceMode,
+    mtp_cuda_graph_key,
+)
 from megatron.core.transformer.cuda_graphs import CudaGraphManager, delete_cuda_graphs
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
@@ -166,6 +173,8 @@ class DynamicInferenceEngine(
     # object.__new__), and admitting a request reads this. An int is immutable, so
     # the += in resume() still rebinds onto the instance.
     _weight_epoch: int = 0
+    # True while a start_suspended engine awaits its first resume().
+    _deferred_cuda_graph_capture: bool = False
 
     # Defaults for instances created without __init__ (tests build the engine via __new__).
     payload_stager: Optional[RequestPayloadStager] = None
@@ -176,8 +185,6 @@ class DynamicInferenceEngine(
     # Instances created without __init__ run in the default gc mode whatever the config default
     # is, so their suspend, resume, step and idle hooks leave Python GC unchanged.
     gc_mode: str = "default"
-    _in_custom_gc_mode: bool = False
-    _gc_freeze_pending: bool = False
 
     @deprecate_args(
         *DEPRECATED_ARGS,
@@ -194,6 +201,13 @@ class DynamicInferenceEngine(
 
         model_config = controller.inference_wrapped_model.model.config
         inference_config = context.config
+
+        check_cpu_affinity = cpu_affinity_check_enabled(
+            inference_config.require_gpu_local_cpu_affinity
+        )
+        if check_cpu_affinity:
+            validate_inference_cpu_affinity()
+
         if inference_config.inference_shortcut_moe_overlap:
             inference_config.validate_shortcut_moe_model(model_config)
             from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
@@ -202,10 +216,7 @@ class DynamicInferenceEngine(
                 if isinstance(module, ShortcutMoEBlock):
                     module.setup_inference_overlap()
 
-        if inference_config.pg_collection is not None:
-            self.pg_collection = inference_config.pg_collection
-        else:
-            self.pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        self.pg_collection = inference_config.resolve_pg_collection()
 
         # Initialization options.
         self.controller = controller
@@ -230,7 +241,9 @@ class DynamicInferenceEngine(
         self.metrics_writer = inference_config.metrics_writer
         self.logging_step_interval = inference_config.logging_step_interval
         self.unified_memory_level = inference_config.unified_memory_level
+        start_suspended = inference_config.start_suspended
         self.use_synchronous_zmq_collectives = inference_config.use_synchronous_zmq_collectives
+        self.coordinator_host = inference_config.coordinator_host
         self.ep_consensus_interval = inference_config.ep_consensus_interval
         self.gc_mode = inference_config.gc_mode
         self.vision_embedding_cache_max_bytes = int(
@@ -241,7 +254,9 @@ class DynamicInferenceEngine(
         )
         if self.vision_embedding_cache_max_bytes < 0:
             raise ValueError("vision_embedding_cache_max_bytes must be non-negative.")
-        self._vision_embedding_cache: OrderedDict[str, _VisionCacheEntry] = OrderedDict()
+        self._vision_embedding_cache: OrderedDict[tuple[str, ...], _VisionCacheEntry] = (
+            OrderedDict()
+        )
         self._vision_embedding_cache_bytes = 0
         self.cuda_graph_impl = model_config.cuda_graph_impl
         self.inference_cuda_graph_scope = model_config.inference_cuda_graph_scope
@@ -295,13 +310,35 @@ class DynamicInferenceEngine(
                             max_step = int(val)
                     self.inference_step_offset = int(max_step)
 
-        # Mark the inference engine as active. Cleared in `suspend()` and re-set in `resume()`.
-        InferenceMode.set_active()
+        if start_suspended:
+            # The weights may not be present yet, so CUDA-graph capture waits for the first
+            # resume(), and gc_mode entry follows capture as on every resume(). Requests can
+            # still be queued. The buffers follow kv_cache_management_mode, as after a suspend().
+            self._deferred_cuda_graph_capture = True
+            InferenceMode.unset_active()
+            self.context.deallocate_inference_state_buffers()
+            self.resume_request_ids = []
+            self.state = EngineState.SUSPENDED
+            self._state_events[EngineState.RUNNING].clear()
+            # PAUSED too, as after pause() then suspend(), so a pause() before resume() returns.
+            self._state_events[EngineState.PAUSED].set()
+            self._state_events[EngineState.SUSPENDED].set()
+            logger.info(
+                "> dynamic_engine.py: constructed suspended; "
+                "the first resume() captures cuda graphs."
+            )
+        else:
+            # Mark the inference engine as active. Cleared in `suspend()` and re-set in `resume()`.
+            InferenceMode.set_active()
 
-        # Create cuda graphs.
-        self.create_cuda_graphs()
+            # Create cuda graphs.
+            self.create_cuda_graphs()
 
-        self._enter_custom_gc_mode()
+            if check_cpu_affinity:
+                # Library threads may set their own affinity, so only warn for those.
+                validate_inference_cpu_affinity(all_threads=True, warn_for_helper_threads=True)
+
+            self._enter_custom_gc_mode()
 
     def _initialize_disaggregation_state(self) -> None:
         """Hook overridden by the KV-handoff engine composition."""
@@ -542,6 +579,10 @@ class DynamicInferenceEngine(
         context = self.context
         controller = self.controller
 
+        # Pre-compile the ReplaySSM commit kernel, which runs eagerly outside the graphs.
+        if getattr(context, "mamba_replay", None) is not None:
+            context.mamba_replay.warmup_commit()
+
         time_start = time.time()
         mem_stats_start = torch.cuda.memory_stats()
 
@@ -599,61 +640,7 @@ class DynamicInferenceEngine(
             mtp_pass_depth = not unwrapped.mtp.mtp_use_repeated_layer
             mtp_warmup_depths = range(controller.num_mtp_depths) if mtp_pass_depth else [None]
             mtp_seen_batch_sizes = set()
-
-            def mtp_graph_size(graph):
-                n = graph.req_count
-                return round_up_to_nearest_multiple(n, tp_size) if sp_enabled else n
-
-            def capture_mtp_graphs(n):
-                """Capture the MTP draft graphs of `n` requests, with the bound drafts use."""
-                if n == 0 or n in mtp_seen_batch_sizes:
-                    return
-                mtp_seen_batch_sizes.add(n)
-                device = torch.cuda.current_device()
-                batch_dim = n // tp_size if sp_enabled else n
-                # Cache-free MTP graph, replayed only when the MTP KV cache is off; with
-                # it on, real and EP dummy forwards both replay the KV-aware graph below.
-                if not context.enable_mtp_kv_cache:
-                    with InferenceMode.bounded_mxfp8_rows(context.mtp_draft_moe_rows_bounded):
-                        # Use zeros (not empty) — garbage token IDs cause OOB embedding lookups during graph capture/replay.
-                        for depth in mtp_warmup_depths:
-                            unwrapped.compute_mtp_single_step(
-                                hidden_states=torch.zeros(
-                                    (batch_dim, 1, model_config.hidden_size),
-                                    device=device,
-                                    dtype=model_config.params_dtype,
-                                ),
-                                next_token_ids=torch.zeros((1, n), device=device, dtype=torch.long),
-                                position_ids=torch.zeros((1, n), device=device, dtype=torch.int64),
-                                depth=depth,
-                                cache_key=mtp_cuda_graph_key("mtp", n, depth),
-                            )
-
-                # KV-aware MTP graph: when the MTP KV cache is enabled, capture a graph
-                # that includes the draft-attention KV append+attend under a distinct
-                # ("mtp_kv", n, depth, bounded) key, replayed by the real spec-decode path and
-                # the EP dummy path (which stages the same dummy-block metadata).
-                # Uses synthetic scratch metadata (all dummy_block_idx / position 0); graph
-                # replay overwrites it from gpu_view each step, so only shapes/bounds count.
-                if context.enable_mtp_kv_cache:
-                    context.mtp_metadata.begin_decode_for_capture(n)
-                    with InferenceMode.bounded_mxfp8_rows(context.mtp_draft_moe_rows_bounded):
-                        for depth in mtp_warmup_depths:
-                            context._mtp_setup_decode_step()
-                            unwrapped.compute_mtp_single_step(
-                                hidden_states=torch.zeros(
-                                    (batch_dim, 1, model_config.hidden_size),
-                                    device=device,
-                                    dtype=model_config.params_dtype,
-                                ),
-                                next_token_ids=torch.zeros((1, n), device=device, dtype=torch.long),
-                                position_ids=torch.zeros((1, n), device=device, dtype=torch.int64),
-                                depth=depth,
-                                mtp_inference_context=context,
-                                cache_key=mtp_cuda_graph_key("mtp_kv", n, depth),
-                            )
-                            context.mtp_metadata.advance_decode_step()
-                    context.mtp_metadata.end_forward()
+            mtp_commit_seen_batch_sizes = set()
 
         tbar = enumerate(cuda_graphs)
         if HAVE_TQDM:
@@ -687,11 +674,89 @@ class DynamicInferenceEngine(
                     else:
                         controller._dynamic_step_sample_logits()
 
-                # MTP CUDA graph warmup for this batch dimension's request count. Drafts use one
-                # bound in every step, so the graphs that add bounded base graphs add none.
+                # MTP CUDA graph warmup for this batch dimension. Drafts use one bound in every
+                # step, so the pass that adds bounded base graphs adds no MTP graphs.
                 if mtp_warmup_enabled and not bounded_moe_rows_only:
+                    n = cuda_graph_batch_dimension.req_count
                     # pylint: disable-next=possibly-used-before-assignment
-                    capture_mtp_graphs(mtp_graph_size(cuda_graph_batch_dimension))
+                    if sp_enabled:
+                        n = round_up_to_nearest_multiple(n, tp_size)
+                    # pylint: disable-next=possibly-used-before-assignment
+                    if n > 0 and n not in mtp_seen_batch_sizes:
+                        mtp_seen_batch_sizes.add(n)
+                        device = torch.cuda.current_device()
+                        batch_dim = n // tp_size if sp_enabled else n
+                        # Cache-free MTP graph, replayed only when the MTP KV cache is off; with
+                        # it on, real and EP dummy forwards both replay the KV-aware graph below.
+                        if not context.enable_mtp_kv_cache:
+                            with InferenceMode.bounded_mxfp8_rows(
+                                context.mtp_draft_moe_rows_bounded
+                            ):
+                                # Use zeros (not empty) — garbage token IDs cause OOB embedding lookups during graph capture/replay.
+                                for depth in mtp_warmup_depths:
+                                    unwrapped.compute_mtp_single_step(
+                                        hidden_states=torch.zeros(
+                                            (batch_dim, 1, model_config.hidden_size),
+                                            device=device,
+                                            dtype=model_config.params_dtype,
+                                        ),
+                                        next_token_ids=torch.zeros(
+                                            (1, n), device=device, dtype=torch.long
+                                        ),
+                                        position_ids=torch.zeros(
+                                            (1, n), device=device, dtype=torch.int64
+                                        ),
+                                        depth=depth,
+                                        cache_key=mtp_cuda_graph_key("mtp", n, depth),
+                                    )
+
+                        # KV-aware MTP graph: when the MTP KV cache is enabled, capture a graph
+                        # that includes the draft-attention KV append+attend under a distinct
+                        # ("mtp_kv", n, depth, bounded) key, replayed by the real spec-decode
+                        # path and the EP dummy path (which stages the same dummy-block metadata).
+                        # Uses synthetic scratch metadata (all dummy_block_idx / position 0); graph
+                        # replay overwrites it from gpu_view each step, so only shapes/bounds count.
+                        if context.enable_mtp_kv_cache:
+                            context.mtp_metadata.begin_decode_for_capture(n)
+                            with InferenceMode.bounded_mxfp8_rows(
+                                context.mtp_draft_moe_rows_bounded
+                            ):
+                                for depth in mtp_warmup_depths:
+                                    context._mtp_setup_decode_step()
+                                    unwrapped.compute_mtp_single_step(
+                                        hidden_states=torch.zeros(
+                                            (batch_dim, 1, model_config.hidden_size),
+                                            device=device,
+                                            dtype=model_config.params_dtype,
+                                        ),
+                                        next_token_ids=torch.zeros(
+                                            (1, n), device=device, dtype=torch.long
+                                        ),
+                                        position_ids=torch.zeros(
+                                            (1, n), device=device, dtype=torch.int64
+                                        ),
+                                        depth=depth,
+                                        mtp_inference_context=context,
+                                        cache_key=mtp_cuda_graph_key("mtp_kv", n, depth),
+                                    )
+                                    context.mtp_metadata.advance_decode_step()
+                            context.mtp_metadata.end_forward()
+
+                    # Fixed-shape commit-pass graph: num_speculative_tokens rows per request,
+                    # every row on the dummy block (see `_mtp_commit_pass_graphed`). It is replayed
+                    # only on graphed decode-only steps (`_mtp_commit_graphed_this_step` needs the
+                    # padded step to have no prefill requests), keyed by the decode-only bucket's
+                    # request count, so mixed and prefill buckets do not capture it. The EP-dummy
+                    # commit captures it, on the static inputs every commit graph shares.
+                    if (
+                        context.enable_mtp_kv_cache
+                        and controller._mtp_commit_graph_supported()
+                        and cuda_graph_batch_dimension.prefill_req_count == 0
+                        and n > 0
+                        and n not in mtp_commit_seen_batch_sizes
+                    ):
+                        mtp_commit_seen_batch_sizes.add(n)
+                        controller._mtp_dummy_commit_graphed_forward(context, unwrapped, n)
 
                 context.reset()
 
@@ -714,6 +779,11 @@ class DynamicInferenceEngine(
         # pylint: disable-next=possibly-used-before-assignment
         if mtp_warmup_enabled and mtp_seen_batch_sizes:
             logger.info("> MTP CUDA graph warmup: %d batch size(s)", len(mtp_seen_batch_sizes))
+
+        # Warmup ran the speculative verify path on dummy decode requests without the end of a
+        # real step, so dummy drafts that happened to match their sampled token are still marked
+        # accepted. Leave the controller as a completed step would.
+        controller._reset_mtp_step_state()
 
         # Memory usage.
         time_end = time.time()
@@ -807,69 +877,24 @@ class DynamicInferenceEngine(
             )
 
     def _enter_custom_gc_mode(self) -> None:
-        """Apply `gc_mode` after CUDA graph capture during engine start or resume.
+        """Apply `gc_mode` during engine start or resume (see `DeferredFullGC`)."""
+        if self.gc_mode == "defer_full":
+            DeferredFullGC.set_active()
 
-        On PyTorch < 2.9 (`FREEZE_GC` in `cuda_graphs.py`), each capture is bracketed with a
-        process-wide `gc.freeze()` and `gc.unfreeze()`, so a graph captured inline later, for
-        a batch shape that `create_cuda_graphs` skipped, would unfreeze the heap frozen here.
-        Serving is not expected to hit that path.
-        """
-        if self.gc_mode == "default":
-            return
-        self._in_custom_gc_mode = True
-        self._collect_and_freeze_gc()
-        # freeze_pending=True means we want to freeze again when the engine first drains,
-        # after the first requests have built their long-lived state. A drain only counts
-        # after an engine step has run, so we need to record the _gc_mode_entry_step.
-        self._gc_freeze_pending = True
-        self._gc_mode_entry_step = self.context.step_count
-
-    def _freeze_gc_after_first_request_drain(self) -> None:
-        """Freeze the state built by the first requests, then start scheduled collection."""
-        self._gc_freeze_pending = False
-        self._collect_and_freeze_gc()
-        if self.gc_mode == "freeze_overlap":
-            # Automatic GC stays on until here. Disabling it from engine setup left all garbage
-            # from first-use kernel compilation for one long collection after the first forward.
-            self._gc_was_enabled = gc.isenabled()
-            gc.disable()
-            self.controller._overlap_gc = True
-
-    def _collect_and_freeze_gc(self) -> None:
-        """Collect, then exclude long-lived engine objects from later GC scans."""
-        gc.collect()
-        gc.freeze()
-        # A second collect() is needed for freeze() to take effect.
-        gc.collect()
-
-    def _collect_gc_while_idle(self, drained: bool) -> None:
-        """Do the GC work `gc_mode` owes while every EP rank is idle."""
-        if not self._in_custom_gc_mode:
-            return
-        if self._gc_freeze_pending:
-            if drained and self.context.step_count > self._gc_mode_entry_step:
-                self._freeze_gc_after_first_request_drain()
-        elif self.controller._overlap_gc:
-            self.controller._trigger_gc_now()
+    def _collect_gc_while_idle(self) -> None:
+        """Run the full collection `gc_mode` deferred, if one is due, while the engine is idle."""
+        if self.gc_mode == "defer_full":
+            DeferredFullGC.collect_if_due()
 
     def _exit_custom_gc_mode(self) -> None:
-        """Stop using custom `gc_mode` and go back to the Python default GC mode."""
-        if not self._in_custom_gc_mode:
+        """Restore CPython's automatic full collections and run the one `gc_mode` deferred."""
+        if self.gc_mode != "defer_full":
             return
-        self._in_custom_gc_mode = False
-        self._gc_freeze_pending = False
-        if self.controller._overlap_gc:
-            self.controller._overlap_gc = False
-            if self._gc_was_enabled:
-                gc.enable()
-        gc.collect()
-        gc.unfreeze()
-        # Anything collected now became cyclic garbage while frozen, so freezing kept it alive.
         allocated = torch.cuda.memory_allocated()
-        collected = gc.collect()
+        collected = DeferredFullGC.unset_active()
         if collected:
             logger.info(
-                f"gc_mode={self.gc_mode} retained {collected} garbage objects holding "
+                f"gc_mode={self.gc_mode} deferred {collected} garbage objects holding "
                 f"{allocated - torch.cuda.memory_allocated()} bytes of CUDA memory until now"
             )
 
@@ -1004,12 +1029,18 @@ class DynamicInferenceEngine(
             alloc_time = time.time() - alloc_time
 
             capture_time = time.time()
-            if (
+            if self._deferred_cuda_graph_capture or (
                 self.context.kv_cache_management_mode != KVCacheManagementMode.PERSIST
                 and not self.context.static_kv_memory_pointers
             ):
                 self.create_cuda_graphs()
             capture_time = time.time() - capture_time
+
+            if self._deferred_cuda_graph_capture:
+                # Media queued before the first resume() was encoded without the weights, and
+                # the capture cleared its context entries: re-encode it in the refresh below.
+                self._invalidate_vision_state(ignore_allow_stale=True)
+                self._deferred_cuda_graph_capture = False
 
             # Request records outlive the context buffers. Refresh every stale
             # VLM record, including PERSIST/OFFLOAD requests that need not be
@@ -1084,12 +1115,14 @@ class DynamicInferenceEngine(
                 or request.request_id == self.context.chunked_prefill_request_id
             ):
                 continue
-            # Same scoping as add_request: VLM requests are image-bearing, so
-            # they are salted by their media identity as well.
-            media_cache_key = (
-                request.media_cache_key if isinstance(request, DynamicVLMInferenceRequest) else None
+            media_block_hash_index = (
+                request.media_block_hash_index
+                if isinstance(request, DynamicVLMInferenceRequest)
+                else None
             )
-            request.resalt_block_hashes(_weight_scoped_salt(self._weight_epoch, media_cache_key))
+            request.resalt_block_hashes(
+                _weight_scoped_salt(self._weight_epoch, media_block_hash_index)
+            )
 
     def _validate_async_sched_support_for_config(self) -> None:
         """Validate config-level restrictions for async scheduling.

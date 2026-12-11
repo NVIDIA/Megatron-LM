@@ -42,6 +42,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
@@ -115,6 +116,42 @@ def _hybrid_pattern(num_layers, mtp_num_layers):
     return "*" * num_layers + "/*" * mtp_num_layers
 
 
+def _assert_mtp_cuda_graphs_were_replayed(model, expect_replayed):
+    """Assert that MTP CUDA graphs were (or were not) replayed.
+
+    MTP runners are stored in the CudaGraphManager's lookup table
+    rather than the global inference record.  A runner with
+    `fwd_graph_recorded=True` confirms the graph was captured and
+    replayed. Both families count: the cache-free ("mtp", ...) graphs, and
+    the KV-aware ("mtp_kv", ...) graphs used when the MTP KV cache is on.
+    """
+    unwrapped = unwrap_model(model)
+    manager = getattr(unwrapped, '_mtp_cudagraph_manager', None)
+    if manager is None:
+        assert not expect_replayed, "No MTP CudaGraphManager found on the model"
+        return
+    table = manager.custom_cudagraphs_lookup_table
+    mtp_runners = [
+        v for k, v in table.items() if isinstance(k, tuple) and k[0] in ('mtp', 'mtp_kv')
+    ]
+    if expect_replayed:
+        assert (
+            len(mtp_runners) > 0
+        ), "Expected MTP CUDA graphs to be replayed, but no MTP runners found"
+        for runner in mtp_runners:
+            assert runner.fwd_graph_recorded, (
+                "Expected MTP CUDA graph to be recorded and replayed, "
+                f"but runner for {runner.base_module.__class__.__name__} "
+                "has fwd_graph_recorded=False"
+            )
+    else:
+        recorded = [r for r in mtp_runners if r.fwd_graph_recorded]
+        assert len(recorded) == 0, (
+            f"Expected no MTP CUDA graph replay, but {len(recorded)} "
+            "runners have fwd_graph_recorded=True"
+        )
+
+
 # --------------------------------------------------------------------------- #
 #  TestMTPCudaGraphInference (TP = 2)
 # --------------------------------------------------------------------------- #
@@ -159,6 +196,7 @@ class TestMTPCudaGraphInference:
         mtp_num_layers=2,
         mtp_use_repeated_layer=False,
         model_type='gpt',
+        scatter_embedding_sequence_parallel=True,
     ):
         """Build a GPT or Hybrid model with MTP layers and local CUDA graph support."""
         model_parallel_cuda_manual_seed(123, inference_rng_tracker=True, force_reset_rng=True)
@@ -193,6 +231,8 @@ class TestMTPCudaGraphInference:
                 post_process=True,
                 mtp_block_spec=mtp_block_spec,
                 position_embedding_type="none",
+                scatter_embedding_sequence_parallel=scatter_embedding_sequence_parallel,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         elif model_type == 'hybrid':
             model = HybridModel(
@@ -207,6 +247,8 @@ class TestMTPCudaGraphInference:
                 # GPTModel defaults to learned_absolute; HybridModel defaults to 'none'.
                 # Pin it so both arms build the same position-embedding stack.
                 position_embedding_type='none',
+                scatter_embedding_sequence_parallel=scatter_embedding_sequence_parallel,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         else:
             raise ValueError(f"Unknown model_type: {model_type!r}")
@@ -224,6 +266,7 @@ class TestMTPCudaGraphInference:
         num_speculative_tokens=2,
         max_requests=16,
         model_type='gpt',
+        scatter_embedding_sequence_parallel=True,
     ):
         """Build a DynamicInferenceEngine with automatic MTP CUDA graph warmup.
 
@@ -236,6 +279,7 @@ class TestMTPCudaGraphInference:
             mtp_num_layers=mtp_num_layers,
             mtp_use_repeated_layer=mtp_use_repeated_layer,
             model_type=model_type,
+            scatter_embedding_sequence_parallel=scatter_embedding_sequence_parallel,
         )
         config = model.config
         context = DynamicInferenceContext(
@@ -290,42 +334,6 @@ class TestMTPCudaGraphInference:
         if use_graph:
             return {"cache_key": ("mtp", batch_size, mtp_depth, False)}
         return {"eager": True}
-
-    @staticmethod
-    def _assert_mtp_cuda_graphs_were_replayed(model, expect_replayed):
-        """Assert that MTP CUDA graphs were (or were not) replayed.
-
-        MTP runners are stored in the CudaGraphManager's lookup table
-        rather than the global inference record.  A runner with
-        `fwd_graph_recorded=True` confirms the graph was captured and
-        replayed. Both families count: the cache-free ("mtp", ...) graphs, and
-        the KV-aware ("mtp_kv", ...) graphs used when the MTP KV cache is on.
-        """
-        unwrapped = unwrap_model(model)
-        manager = getattr(unwrapped, '_mtp_cudagraph_manager', None)
-        if manager is None:
-            assert not expect_replayed, "No MTP CudaGraphManager found on the model"
-            return
-        table = manager.custom_cudagraphs_lookup_table
-        mtp_runners = [
-            v for k, v in table.items() if isinstance(k, tuple) and k[0] in ('mtp', 'mtp_kv')
-        ]
-        if expect_replayed:
-            assert (
-                len(mtp_runners) > 0
-            ), "Expected MTP CUDA graphs to be replayed, but no MTP runners found"
-            for runner in mtp_runners:
-                assert runner.fwd_graph_recorded, (
-                    "Expected MTP CUDA graph to be recorded and replayed, "
-                    f"but runner for {runner.base_module.__class__.__name__} "
-                    "has fwd_graph_recorded=False"
-                )
-        else:
-            recorded = [r for r in mtp_runners if r.fwd_graph_recorded]
-            assert len(recorded) == 0, (
-                f"Expected no MTP CUDA graph replay, but {len(recorded)} "
-                "runners have fwd_graph_recorded=True"
-            )
 
     # ---- Test 1: graph output matches eager (no additional padding) ------- #
 
@@ -383,7 +391,7 @@ class TestMTPCudaGraphInference:
                 logits_graph, logits_eager, msg=f"Logits mismatch at batch_size={batch_size}"
             )
 
-        self._assert_mtp_cuda_graphs_were_replayed(model, True)
+        _assert_mtp_cuda_graphs_were_replayed(model, True)
 
     # ---- Test 2: graph matches eager with sequence parallelism ------------ #
 
@@ -446,7 +454,63 @@ class TestMTPCudaGraphInference:
                 logits_graph, logits_eager, msg=f"Logits mismatch at batch_size={batch_size}"
             )
 
-        self._assert_mtp_cuda_graphs_were_replayed(model, True)
+        _assert_mtp_cuda_graphs_were_replayed(model, True)
+
+    @pytest.mark.parametrize("model_type", ["gpt", "hybrid"])
+    @torch.inference_mode()
+    def test_sp_with_unscattered_embedding(self, model_type):
+        """MTP under SP works when the embedding does not scatter (multimodal LMs).
+
+        Multimodal LMs build the embedding with `scatter_embedding_sequence_parallel=False`
+        and scatter after inserting media. The engine's MTP graph warmup must still boot,
+        and every MTP step must match the same model with a scattering embedding.
+        """
+        engine = self._build_engine(
+            sequence_parallel=True, model_type=model_type, scatter_embedding_sequence_parallel=False
+        )
+        model = engine.controller.inference_wrapped_model.model
+        unwrapped = unwrap_model(model)
+        assert not unwrapped.embedding.scatter_to_sequence_parallel
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        batch_sizes = self._get_mtp_warmed_batch_sizes(engine)
+        assert len(batch_sizes) > 0, "Engine did not warm up any MTP CUDA graphs"
+
+        for batch_size in batch_sizes[:3]:
+            hidden = torch.randn(
+                batch_size, 1, self.HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16
+            )
+            dist.broadcast(hidden, src=0)
+            hidden_sp = scatter_to_sequence_parallel_region(hidden, group=tp_group)
+            token_ids = torch.randint(0, self.VOCAB_SIZE, (1, batch_size), device="cuda")
+            dist.broadcast(token_ids, src=0)
+            position_ids = torch.arange(batch_size, device="cuda", dtype=torch.int64).unsqueeze(0)
+
+            def mtp_step(**kwargs):
+                h, logits = unwrapped.compute_mtp_single_step(
+                    hidden_states=hidden_sp.clone(),
+                    next_token_ids=token_ids.clone(),
+                    position_ids=position_ids.clone(),
+                    depth=0,
+                    **kwargs,
+                )
+                return h.clone(), logits.clone()
+
+            h_graph, logits_graph = mtp_step(**self._mtp_kwargs(True, batch_size, 0))
+            h_eager, logits_eager = mtp_step(eager=True)
+            # Reference: the text-model path, where the embedding itself scatters.
+            unwrapped.embedding.scatter_to_sequence_parallel = True
+            try:
+                h_ref, logits_ref = mtp_step(eager=True)
+            finally:
+                unwrapped.embedding.scatter_to_sequence_parallel = False
+
+            assert h_graph.shape == hidden_sp.shape
+            torch.testing.assert_close(h_eager, h_ref, rtol=0, atol=0)
+            torch.testing.assert_close(logits_eager, logits_ref, rtol=0, atol=0)
+            torch.testing.assert_close(h_graph, h_eager)
+            torch.testing.assert_close(logits_graph, logits_eager)
+
+        _assert_mtp_cuda_graphs_were_replayed(model, True)
 
     # ---- Test 3: end-to-end _compute_serial_mtp_and_sample with SP ------- #
 
@@ -530,6 +594,7 @@ class TestMTPCudaGraphInference:
             context.active_request_metadata["temperature"][:active_request_count] = 1.0
             context.active_request_metadata["top_k"][:active_request_count] = 1
             context.active_request_metadata["top_p"][:active_request_count] = 0.0
+            context.active_request_metadata["is_greedy"][:active_request_count] = True
 
             ctrl._compute_serial_mtp_and_sample()
 
@@ -543,7 +608,7 @@ class TestMTPCudaGraphInference:
 
             assert context.mtp_decoder_hidden_states is None
 
-        self._assert_mtp_cuda_graphs_were_replayed(model, True)
+        _assert_mtp_cuda_graphs_were_replayed(model, True)
 
     # ---- Test 4: SP padding graph vs eager produces same MTP tokens ------- #
 
@@ -632,6 +697,7 @@ class TestMTPCudaGraphInference:
                 context.active_request_metadata["temperature"][:active_request_count] = 1.0
                 context.active_request_metadata["top_k"][:active_request_count] = 1
                 context.active_request_metadata["top_p"][:active_request_count] = 0.0
+                context.active_request_metadata["is_greedy"][:active_request_count] = True
 
                 ctrl._compute_serial_mtp_and_sample()
                 # CUDA graph replay is asynchronous, and this test reuses the controller's
@@ -644,7 +710,7 @@ class TestMTPCudaGraphInference:
                 ]
 
             graph_tokens = _run_mtp(use_cuda_graph=True)
-            self._assert_mtp_cuda_graphs_were_replayed(model, True)
+            _assert_mtp_cuda_graphs_were_replayed(model, True)
             eager_tokens = _run_mtp(use_cuda_graph=False)
 
             for depth in range(num_spec):
@@ -711,7 +777,7 @@ class TestMTPCudaGraphInference:
                 torch.isfinite(logits)
             ), f"Depth {depth}: logits contain non-finite values"
 
-        self._assert_mtp_cuda_graphs_were_replayed(model, True)
+        _assert_mtp_cuda_graphs_were_replayed(model, True)
 
     # ---- Test 6: caller-driven eager bypass for non-warmed shapes --------- #
 
@@ -773,7 +839,7 @@ class TestMTPCudaGraphInference:
         engine = self._build_engine(model_type=model_type)
         model = engine.controller.inference_wrapped_model.model
 
-        self._assert_mtp_cuda_graphs_were_replayed(model, True)
+        _assert_mtp_cuda_graphs_were_replayed(model, True)
 
         unwrapped = unwrap_model(model)
         manager = getattr(unwrapped, '_mtp_cudagraph_manager', None)
@@ -924,12 +990,12 @@ _STATE_DIMS = {
 def _reset_moe_layer_cache():
     """Drop the process-global MoE layer cache in `megatron.core.inference.utils`.
 
-    That cache is built once from the first model it is handed, which is correct in production
-    (one model per process) but wrong here, where every test builds a fresh model. With a stale
-    cache, `set_decode_expert_padding` flips `drop_and_pad` on the *previous* model's dispatchers
-    while writing `moe_expert_capacity_factor` onto the *current* model's config. The live
-    dispatchers then reach `preprocess` with `drop_and_pad=False` under a non-None capacity
-    factor, which lowers the sync point to "before_permutation_1" and trips the token
+    The production cache follows the current model, but each test still clears its strong
+    layer references so teardown can release the prior model promptly. Historically a stale
+    cache made `set_decode_expert_padding` flip `drop_and_pad` on the previous model's
+    dispatchers while writing `moe_expert_capacity_factor` onto the current model config.
+    Live dispatchers then reached `preprocess` with `drop_and_pad=False` under a non-None
+    capacity factor, lowering the sync point to "before_permutation_1" and tripping the
     dispatcher's "cuda_sync_point must be after cuda_dtoh_point" assertion.
     """
     from megatron.core.inference import utils as inference_utils
@@ -1014,6 +1080,7 @@ class TestMTPCudaGraphExpertParallel:
                 post_process=True,
                 mtp_block_spec=mtp_block_spec,
                 position_embedding_type="none",
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         elif model_type == 'hybrid':
             model = HybridModel(
@@ -1026,6 +1093,7 @@ class TestMTPCudaGraphExpertParallel:
                 post_process=True,
                 hybrid_layer_pattern=_hybrid_pattern(self.NUM_LAYERS, mtp_num_layers),
                 position_embedding_type='none',
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         else:
             raise ValueError(f"Unknown model_type: {model_type!r}")
@@ -1355,6 +1423,7 @@ class TestMtpKvCacheIdleExpertParallelRank:
                 post_process=True,
                 mtp_block_spec=mtp_block_spec,
                 position_embedding_type="none",
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         elif model_type == 'hybrid':
             # A single-`*` MTP block keeps the head one non-recurrent attention layer, which
@@ -1369,6 +1438,7 @@ class TestMtpKvCacheIdleExpertParallelRank:
                 post_process=True,
                 hybrid_layer_pattern=_hybrid_pattern(self.NUM_LAYERS, mtp_num_layers),
                 position_embedding_type='none',
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         else:
             raise ValueError(f"Unknown model_type: {model_type!r}")
@@ -1417,6 +1487,7 @@ class TestMtpKvCacheIdleExpertParallelRank:
         context.active_request_metadata["temperature"][:active_request_count] = 1.0
         context.active_request_metadata["top_k"][:active_request_count] = 1
         context.active_request_metadata["top_p"][:active_request_count] = 0.0
+        context.active_request_metadata["is_greedy"][:active_request_count] = True
 
         token_count = context.padded_active_token_count
         context.mtp_decoder_hidden_states = torch.randn(
@@ -1596,6 +1667,7 @@ class TestMTPBlockScopeCudaGraph:
                 pre_process=True,
                 post_process=True,
                 position_embedding_type='none',
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         elif model_type == 'hybrid':
             hybrid_stack_spec = _build_hybrid_stack_spec()
@@ -1609,6 +1681,7 @@ class TestMTPBlockScopeCudaGraph:
                 post_process=True,
                 hybrid_layer_pattern="****/*",
                 position_embedding_type='none',
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         else:
             raise ValueError(f"Unknown model_type: {model_type!r}")
@@ -1771,6 +1844,7 @@ class TestMTPBlockScopeCudaGraph:
             context.active_request_metadata["temperature"][:active_request_count] = 1.0
             context.active_request_metadata["top_k"][:active_request_count] = 1
             context.active_request_metadata["top_p"][:active_request_count] = 0.0
+            context.active_request_metadata["is_greedy"][:active_request_count] = True
 
             ctrl._compute_serial_mtp_and_sample()
 

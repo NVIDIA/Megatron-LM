@@ -4,7 +4,6 @@ import asyncio
 import concurrent
 import copy
 import functools
-import gc
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -318,26 +317,26 @@ class TextGenerationController(MTPControllerMixin):
 
         self.model_is_pipeline_parallel = self.model_config.pipeline_model_parallel_size > 1
 
-        # Default False, unless overridden by gc_mode="freeze_overlap" in the engine.
-        self._overlap_gc = False
-
         # The language model holds the vocab, the MTP block and the embedding; a multimodal
         # wrapper keeps it under `language_model`.
         self._language_model = get_language_model(unwrap_model(self.inference_wrapped_model.model))
         # Use padded vocab size because tokenizer vocab size might pad to nearest power of 2.
         self.vocab_size = self._language_model.vocab_size
 
-        if getattr(self.inference_wrapped_model.inference_context, "enable_mtp_kv_cache", False):
-            language_model = self._language_model
-            if language_model.position_embedding_type != "none":
+        inference_context = self.inference_wrapped_model.inference_context
+        multi_latent_attention = getattr(
+            self._language_model.config, "multi_latent_attention", False
+        )
+        enable_mtp_kv_cache = getattr(inference_context, "enable_mtp_kv_cache", False)
+        if enable_mtp_kv_cache:
+            # The draft forwards give attention no rotary embeddings, and the commit pass gives the
+            # embedding zero positions. MLA applies its own RoPE from the context's token
+            # positions, and the model builds no other position embedding for it under 'rope'.
+            position_embedding_types = ("none", "rope") if multi_latent_attention else ("none",)
+            if self._language_model.position_embedding_type not in position_embedding_types:
                 raise ValueError(
-                    "MTP KV caching requires position_embedding_type='none'; positional "
-                    "embeddings are not supported."
-                )
-            if language_model.config.multi_latent_attention:
-                # MLA constructs its own RoPE/YaRN, independently of the model's position type.
-                raise ValueError(
-                    "MTP KV caching does not support MLA's rotary position embeddings."
+                    "MTP KV caching requires position_embedding_type='none' (or 'rope' with MLA, "
+                    "which applies its own RoPE); positional embeddings are not supported."
                 )
 
         # Build and seed sampling RNG. Optionally offset by DP rank so each rank gets a
@@ -367,6 +366,22 @@ class TextGenerationController(MTPControllerMixin):
                 self.num_mtp_depths = min(
                     self.num_speculative_tokens, self.model_config.mtp_num_layers
                 )
+
+        # Dynamic-batching MLA attends over its latent cache, so an MLA head drafts only on the
+        # draft KV plane; without one, a draft would attend over none of the request's history.
+        if (
+            self.num_mtp_depths > 0
+            and multi_latent_attention
+            and inference_context.is_dynamic_batching()
+            and not enable_mtp_kv_cache
+        ):
+            raise ValueError(
+                "MLA MTP heads need the MTP draft KV cache (one plain MLA layer drafting every "
+                "depth: mtp_use_repeated_layer=True or mtp_num_layers=1, and in a hybrid head no "
+                "other attention or recurrent layer). This head gets none: mtp_num_layers="
+                f"{self.model_config.mtp_num_layers}, mtp_use_repeated_layer="
+                f"{self.model_config.mtp_use_repeated_layer}."
+            )
 
         if (
             self.model_config.cuda_graph_impl == "local"
@@ -416,6 +431,7 @@ class TextGenerationController(MTPControllerMixin):
             self._all_logits_cuda = torch.zeros(
                 (1, max_logits, self.vocab_size), dtype=logits_dtype, device=device
             )
+            context.logits_output_buffer = self._all_logits_cuda
         else:
             self._all_logits_cuda = None
         self._async_sched_forward = AsyncScheduleForwardState()
@@ -718,6 +734,9 @@ class TextGenerationController(MTPControllerMixin):
                         top_n_logprobs_dict,
                     )
 
+        if sampling_params.is_greedy:
+            return torch.argmax(last_token_logits, dim=-1)
+
         top_p = sampling_params.top_p
         top_k = sampling_params.top_k
         temperature = sampling_params.temperature
@@ -856,6 +875,7 @@ class TextGenerationController(MTPControllerMixin):
         # Remove Float16Module wrapper if it exists
         unwrapped_model = unwrap_model(self.inference_wrapped_model.model)
         model_config = get_model_config(unwrapped_model)
+        set_moe_metadata_sync(unwrapped_model)
 
         # Initialize attention state and optionally publish CPU bookkeeping to GPU.
         range_push("initialize_attention_state")
@@ -867,8 +887,6 @@ class TextGenerationController(MTPControllerMixin):
             record_bookkeeping_done_event=record_bookkeeping_done_event,
         )
         range_pop()
-
-        set_moe_metadata_sync(unwrapped_model)
 
         # Derive the MTP padded batch size from the existing padded graph dimensions.
         # For MoE models this is post EP sync. In eager mode MTP uses locally SP-aligned
@@ -1010,27 +1028,18 @@ class TextGenerationController(MTPControllerMixin):
 
             if is_pipeline_last_stage(self.pp_group):
                 assert logits is not None and torch.Size(logits_shape) == logits.shape
+            elif self._enable_cuda_graph:
+                logits = self._all_logits_cuda[:, :logits_seq_len, :]
 
             logits = broadcast_from_last_pipeline_stage(
                 logits_shape, dtype=self._logits_dtype, tensor=logits, pp_group=self.pp_group
             )
 
-        # Copy logits to contiguous buffer.
         if self._enable_cuda_graph:
-            self._all_logits_cuda[:, :logits_seq_len, :].copy_(logits[:, :logits_seq_len, :])
+            # Ensure that the model wrote the logits into the correct buffer.
+            assert logits.data_ptr() == self._all_logits_cuda.data_ptr()
         else:
             self._all_logits_cuda = logits
-
-        # The forward is queued on the GPU. Collect now, while it runs, instead of letting
-        # automatic collection start right before the next launch.
-        if self._overlap_gc:
-            self._trigger_gc_now()
-
-    def _trigger_gc_now(self) -> None:
-        """Trigger GC now by CPython's thresholds."""
-        count, threshold = gc.get_count(), gc.get_threshold()
-        if threshold[0] and count[0] > threshold[0]:
-            gc.collect(next(gen for gen in (2, 1, 0) if count[gen] > threshold[gen]))
 
     def _rewind_kv_cache(self, accepted_counts_cpu: Optional[Tensor] = None) -> tuple:
         """Update the KV cache bookkeeping for speculative decoding.
@@ -1085,6 +1094,7 @@ class TextGenerationController(MTPControllerMixin):
             mamba_state_idx = context.mamba_metadata.request_to_mamba_state_idx[
                 active_request_slice
             ].to(cuda_device, non_blocking=True)
+            # Conv state rollback (full-window checkpoint copy).
             mamba_state_selective_copy(
                 intermediate_states=context.mamba_intermediate_conv_states,
                 current_states=context.mamba_conv_states,
@@ -1093,14 +1103,26 @@ class TextGenerationController(MTPControllerMixin):
                 accepted_counts=accepted_counts_gpu,
                 num_layers=context.num_mamba_layers,
             )
-            mamba_state_selective_copy(
-                intermediate_states=context.mamba_intermediate_ssm_states,
-                current_states=context.mamba_ssm_states,
-                prefill_status=prefill_status_gpu,
-                state_idx=mamba_state_idx,
-                accepted_counts=accepted_counts_gpu,
-                num_layers=context.num_mamba_layers,
-            )
+            # SSM state rollback: ReplaySSM ring-pointer commit, or the full
+            # intermediate-state copy.
+            if context.mamba_replay is not None:
+                # ReplaySSM: no state copy at all. Advance each slot's ring cursor by
+                # (accepted drafts + bonus token); rejected drafts are simply left
+                # behind the new write_pos and get overwritten next step.
+                context.mamba_replay.commit(
+                    accepted_draft_counts=accepted_counts_gpu,
+                    prefill_status=prefill_status_gpu,
+                    state_batch_indices=mamba_state_idx,
+                )
+            else:
+                mamba_state_selective_copy(
+                    intermediate_states=context.mamba_intermediate_ssm_states,
+                    current_states=context.mamba_ssm_states,
+                    prefill_status=prefill_status_gpu,
+                    state_idx=mamba_state_idx,
+                    accepted_counts=accepted_counts_gpu,
+                    num_layers=context.num_mamba_layers,
+                )
 
         return blocks_to_release, remove_mask
 
@@ -1751,6 +1773,8 @@ class TextGenerationController(MTPControllerMixin):
             input_ids (Tensor): Dummy input token IDs.
             position_ids (Tensor): Dummy input position IDs.
         """
+        # The forward overwrites `_all_logits_cuda`: nothing pending may still await sampling.
+        assert not self._async_sched_forward.is_valid
         self._dynamic_step_forward_logits(input_ids, position_ids)
 
     def _run_dummy_legacy_step(self, input_ids: Tensor, position_ids: Tensor) -> None:
@@ -2252,9 +2276,11 @@ class TextGenerationController(MTPControllerMixin):
         compacted_temperature = gpu_view.temperature[survivor_idxs_cuda].contiguous()
         compacted_top_k = gpu_view.top_k[survivor_idxs_cuda].contiguous()
         compacted_top_p = gpu_view.top_p[survivor_idxs_cuda].contiguous()
+        compacted_is_greedy = gpu_view.is_greedy[survivor_idxs_cuda].contiguous()
         gpu_view.temperature[:survivor_count].copy_(compacted_temperature)
         gpu_view.top_k[:survivor_count].copy_(compacted_top_k)
         gpu_view.top_p[:survivor_count].copy_(compacted_top_p)
+        gpu_view.is_greedy[:survivor_count].copy_(compacted_is_greedy)
 
         self._async_sched_forward.token_row_indices = survivor_token_row_indices
 
@@ -2462,7 +2488,9 @@ class TextGenerationController(MTPControllerMixin):
         base_position = (context.gpu_view.token_to_pos_ids[self._last_accepted_seq_indices] + 1).to(
             torch.int64
         )
-        self._compute_serial_mtp_and_sample(base_position=base_position)
+        self._compute_serial_mtp_and_sample(
+            base_position=base_position, token_row_indices=token_row_indices
+        )
         self._replace_partial_prefill_sample_with_prompt_token()
         sampled_tokens_gpu = self._sampled_tokens_cuda[:active_request_count]
         sampled_mtp_tokens_gpu = self._sampled_mtp_tokens_cuda[:, :active_request_count]
@@ -2906,7 +2934,7 @@ class TextGenerationController(MTPControllerMixin):
             input_ids_gpu_view, position_ids_gpu_view, bookkeeping_done_event = (
                 self._dynamic_step_context_init(record_bookkeeping_done_event=True)
             )
-            if self.num_speculative_tokens > 0 and get_moe_dp_replica_count(self.model_config) > 1:
+            if self.num_speculative_tokens > 0 and self._moe_dispatch_spans_ranks():
                 self._run_dummy_serial_mtp_forward()
             self._run_async_sched_forward(input_ids_gpu_view, position_ids_gpu_view)
 
@@ -3243,7 +3271,7 @@ class TextGenerationController(MTPControllerMixin):
                     assert primer_launched, "Initial no-overlap step must launch a forward primer."
                     launched_decode_only = context.is_decode_only()
                     self._synchronize_async_sched_event(bookkeeping_done_event)
-            elif had_pending_forward and get_moe_dp_replica_count(self.model_config) > 1:
+            elif had_pending_forward and self._moe_dispatch_spans_ranks():
                 self._run_dummy_async_sched_base_step()
 
         decode_only = DecodeOnly(consumed=consumed_decode_only, launched=launched_decode_only)
@@ -3629,9 +3657,7 @@ class TextGenerationController(MTPControllerMixin):
                 "top_n_logprobs": top_n_logprobs,
                 "cuda_graph_request_count": cuda_graph_request_count,
             }
-            if self.num_speculative_tokens > 0:
-                self._accepted_tokens_per_request.fill_(-1)
-                self._accepted_token_counts_per_request.fill_(0)
+            self._reset_mtp_step_state()
             ret.update(request_bookkeeping)
             return DynamicBatchControllerStepResult(
                 decode_only=DecodeOnly(consumed=is_decode_only, launched=is_decode_only), output=ret
