@@ -27,6 +27,7 @@ from typing import Callable
 import torch
 import torch.nn.functional as F
 
+from megatron.bridge.models.apertus.modeling.xielu import xielu
 from megatron.core.activations import fast_gelu, squared_relu
 
 try:
@@ -49,6 +50,7 @@ ACTIVATION_FUNC_MAP: dict[str, Callable] = {
     "gelu_pytorch_tanh": fast_gelu,  # alias; canonical is fast_gelu (below)
     "fast_gelu": fast_gelu,
     "quick_gelu": quick_gelu,
+    "xielu": xielu,
 }
 
 # Add fully-qualified torch.nn.functional aliases

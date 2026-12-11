@@ -110,6 +110,13 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="apertus_xielu",
+        sources=("megatron/bridge/models/apertus/modeling/xielu.py",),
+        tests=(K + "test_apertus_xielu.py",),
+        kind="dispatch",
+        notes="Optional xielu CUDA extension uses atomic parameter gradients; deterministic mode selects eager PyTorch.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),

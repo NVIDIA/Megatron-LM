@@ -428,8 +428,21 @@ class TestColumnParallelMapping:
         mock_distributed_env(tp_size=2, tp_rank=0)
         mapping = ColumnParallelMapping(megatron_param, "hf.weight")
         module = self._module_with_param(megatron_param, torch.empty(1280, 4))
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError, match="Only vocabulary padding"):
             mapping.hf_to_megatron(torch.randn(1280, 4), module)
+
+    def test_tp1_vocab_padding_preserves_tail_and_rejects_truncation(self, mock_distributed_env):
+        mock_distributed_env(tp_size=1)
+        mapping = ColumnParallelMapping(
+            "embedding.word_embeddings.weight", "model.embed_tokens.weight"
+        )
+        module = self._module_with_param("embedding.word_embeddings.weight", torch.empty(8, 4))
+        weight = torch.arange(28, dtype=torch.float32).view(7, 4)
+        padded = mapping.hf_to_megatron(weight, module)
+        torch.testing.assert_close(padded[:7], weight, rtol=0, atol=0)
+        assert torch.count_nonzero(padded[7:]) == 0
+        with pytest.raises(ValueError, match="source rows cannot be discarded"):
+            mapping.hf_to_megatron(torch.ones(9, 4), module)
 
     def test_current_pp_stage_only_export_keeps_tp_gather(self, mock_distributed_env):
         _, mock_dist = mock_distributed_env(tp_size=2, pp_size=2)
