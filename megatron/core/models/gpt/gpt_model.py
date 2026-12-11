@@ -1045,6 +1045,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             mtp_input_mask (Optional[Tensor], optional): Mask of valid MTP conditioning tokens.
             output_processor (Callable, optional): Custom postprocess hook to run in the
                 schedule-plan postprocess node instead of the default logits/loss path.
+                May return a ``Tensor`` or a nested ``dict``/``list``/``tuple`` (including
+                ``namedtuple``) containing tensor leaves and non-tensor metadata; the
+                structured result is passed directly as the single argument to ``loss_func``
+                and its differentiable tensor leaves preserve autograd edges through
+                combined 1F1B backward.
             output_processor_context (Any, optional): User-defined context object forwarded to
                 `output_processor`.
 

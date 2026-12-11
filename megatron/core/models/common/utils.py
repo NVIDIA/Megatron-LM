@@ -17,7 +17,11 @@ from typing import Callable
 import torch
 
 from megatron.core.extensions.te_cuda_graphs import _TECudaGraphBackwardDWWrapperMixin
-from megatron.core.pipeline_parallel.utils import ScheduleNode, make_viewless
+from megatron.core.pipeline_parallel.utils import (
+    ScheduleNode,
+    get_schedule_gradient_edge,
+    make_viewless,
+)
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.module import float16_to_fp32
 from megatron.core.utils import internal_api, make_viewless_tensor, nvtx_range_pop, nvtx_range_push
@@ -302,9 +306,7 @@ class TransformerLayerNode(ScheduleNode):
     def detach(self, t):
         """Detach a saved side output and retain only its producer gradient edge."""
         t = make_viewless(t)
-        before_detached_edge = (
-            torch.autograd.graph.get_gradient_edge(t) if t.requires_grad else None
-        )
+        before_detached_edge = get_schedule_gradient_edge(t)
         detached = t.detach()
         detached.requires_grad_(t.requires_grad)
         if before_detached_edge is not None:

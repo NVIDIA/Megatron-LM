@@ -258,10 +258,30 @@ def custom_backward(output, grad_output):
     )
 
 
+def _find_first_tensor(value):
+    """Return the first ``torch.Tensor`` leaf in a tensor or nested dict/list/tuple."""
+    if isinstance(value, torch.Tensor):
+        return value
+    if isinstance(value, dict):
+        for item in value.values():
+            found = _find_first_tensor(item)
+            if found is not None:
+                return found
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found = _find_first_tensor(item)
+            if found is not None:
+                return found
+    return None
+
+
 def get_tensor_device(tensor: Union[torch.Tensor, Dict[str, torch.Tensor]]):
-    """Get the device of a tensor or a dictionary of tensors."""
-    if isinstance(tensor, dict):
-        return next(iter(tensor.values())).device
+    """Get the device of a tensor or a structured container of tensors."""
+    if isinstance(tensor, torch.Tensor):
+        return tensor.device
+    found = _find_first_tensor(tensor)
+    if found is not None:
+        return found.device
     return tensor.device
 
 
