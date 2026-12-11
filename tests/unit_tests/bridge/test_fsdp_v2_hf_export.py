@@ -13,9 +13,9 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import Shard
+from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.debug import _clear_sharding_prop_cache
-from transformers import ExaoneMoeConfig, LlamaConfig
+from transformers import ExaoneMoeConfig, LlamaConfig, LlamaForCausalLM
 
 from megatron.bridge import AutoBridge
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
@@ -30,11 +30,17 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard,
     fully_shard_context,
 )
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     sync_model_weights_from_main_weights,
 )
+from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.enums import AttnBackend
+from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
+    run_forward_backward_on_microbatches,
+)
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -156,6 +162,144 @@ def test_hyper_connection_export_saves_current_v2_weights(tmp_path):
                 path = tmp_path / "model.safetensors"
                 save_file(exported, path)
                 _assert_equal(load_file(path), expected)
+    finally:
+        _clear_sharding_prop_cache()
+        Utils.destroy_model_parallel()
+
+
+def test_training_then_export_keeps_v2_weights_sharded(tmp_path, record_property):
+    """Train, refit HF weights from sharded storage, and resume training twice."""
+    Utils.initialize_model_parallel(1, 1)
+    if torch.distributed.get_world_size() < 2:
+        Utils.destroy_model_parallel()
+        pytest.skip("Requires at least two data-parallel ranks")
+    model_parallel_cuda_manual_seed(1234)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        hf_config = _hf_config(False, False)
+        bridge = AutoBridge.from_hf_config(hf_config)
+
+        def config():
+            result = bridge.get_model_config()
+            result.transformer.gradient_accumulation_fusion = False
+            result.transformer.attention_backend = AttnBackend.unfused
+            return result
+
+        reference = bridge.get_model(
+            config(), load_weights=False, wrap_with_ddp=False, pg_collection=groups
+        )
+        cached_compute_tasks = []
+        fsdp_config = config()
+
+        def capture_tasks(models):
+            cached_compute_tasks.extend(
+                bridge._model_bridge.build_conversion_tasks(bridge.hf_pretrained, models)
+            )
+            return models
+
+        fsdp_config.pre_wrap_hooks.append(capture_tasks)
+        models = bridge.get_model(
+            fsdp_config,
+            load_weights=False,
+            pg_collection=groups,
+            use_megatron_fsdp=True,
+            ddp_config=DistributedDataParallelConfig(
+                use_megatron_fsdp=True,
+                megatron_fsdp_version=2,
+                use_distributed_optimizer=False,
+                data_parallel_sharding_strategy="optim_grads_params",
+            ),
+        )
+        model = models[0]
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                optimizer="adam",
+                lr=1.0e-3,
+                weight_decay=0.0,
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                use_distributed_optimizer=False,
+                clip_grad=0.0,
+            ),
+            models,
+            use_gloo_process_groups=False,
+        )
+        cached_sharded_tasks = bridge._model_bridge.build_conversion_tasks(
+            bridge.hf_pretrained, models
+        )
+        parameters = list(model.parameters())
+        parameter_groups = {_get_v2_parameter_group(param) for param in parameters}
+        assert None not in parameter_groups
+        fsdp_modules = [module for module in model.modules() if isinstance(module, FsdpModule)]
+        hf_model = LlamaForCausalLM(hf_config).to(dtype=torch.bfloat16).eval()
+        previous = _export(bridge, models)
+        tokens = (
+            torch.arange(16, device="cuda").unsqueeze(0) + groups.dp.rank()
+        ) % hf_config.vocab_size
+        positions = torch.arange(16, device="cuda").unsqueeze(0)
+
+        for step in range(2):
+            optimizer.zero_grad()
+
+            def forward():
+                return (
+                    model(
+                        input_ids=tokens,
+                        position_ids=positions,
+                        attention_mask=None,
+                        labels=(tokens + step + 1) % hf_config.vocab_size,
+                    )
+                    .float()
+                    .mean()
+                )
+
+            losses = run_forward_backward_on_microbatches(model, forward)
+            assert all(torch.isfinite(loss) for loss in losses)
+            success, _, _ = optimizer.step()
+            assert success
+
+            def assert_sharded():
+                assert all(actual is saved for actual, saved in zip(model.parameters(), parameters))
+                assert all(isinstance(param, DTensor) for param in parameters)
+                assert all(
+                    parameter.unsharded.untyped_storage().nbytes() == 0
+                    for group in parameter_groups
+                    for parameter in group.fsdp_parameters
+                )
+                assert sum(param.to_local().numel() for param in parameters) < sum(
+                    param.numel() for param in parameters
+                )
+
+            assert_sharded()
+            shards = [param.to_local().clone() for param in parameters]
+            actual = _export(bridge, models, cached_sharded_tasks)
+            _assert_equal(_export(bridge, models, cached_compute_tasks), actual)
+            assert_sharded()
+            for param, saved in zip(parameters, shards):
+                torch.testing.assert_close(param.to_local(), saved, rtol=0, atol=0)
+            changed = sum(not torch.equal(actual[name], previous[name]) for name in actual)
+            assert changed > 0
+            record_property(f"step_{step}_loss", losses[0].item())
+            record_property(f"step_{step}_changed_hf_tensors", changed)
+            record_property(f"step_{step}_exported_hf_tensors", len(actual))
+
+            # Only after the sharded exports, gather compute weights through the
+            # training runtime to build an independent plain-model reference.
+            model.module.context.allgather_stream.wait_stream(torch.cuda.current_stream())
+            for module in fsdp_modules:
+                module.unshard()
+            with torch.no_grad():
+                computed = dict(model.module.named_parameters())
+                for name, param in reference[0].named_parameters():
+                    param.copy_(computed[name])
+            for module in fsdp_modules:
+                module.reshard()
+            _assert_equal(actual, _export(bridge, reference))
+            path = tmp_path / "trained.safetensors"
+            save_file(actual, path)
+            hf_model.load_state_dict(load_file(path), strict=True)
+            _assert_equal(hf_model.state_dict(), actual)
+            previous = actual
     finally:
         _clear_sharding_prop_cache()
         Utils.destroy_model_parallel()
