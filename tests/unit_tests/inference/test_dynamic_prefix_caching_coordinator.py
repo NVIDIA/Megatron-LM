@@ -10,9 +10,9 @@ prefix match, and maintains per-rank shadow state (cached hashes and timestamps)
 import asyncio
 import itertools
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Dict, Optional
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import msgpack
 import numpy as np
@@ -219,6 +219,7 @@ def make_coordinator_direct(
     media_policy=MediaCacheCoordinatorPolicy.AFFINITY,
     vision_embedding_cache_enabled=True,
     max_requests=10,
+    expandable_token_ids=None,
 ):
     """Create a coordinator with mock ZMQ, for unit testing routing logic.
 
@@ -240,6 +241,7 @@ def make_coordinator_direct(
         vision_embedding_cache_enabled=vision_embedding_cache_enabled,
         max_requests=max_requests,
         tokenizer=DummyTokenizer(),
+        expandable_token_ids=expandable_token_ids,
     )
 
 
@@ -296,6 +298,93 @@ class TestCoordinatorHashComputation:
         assert h1[0] != h2[0]
         # Block 2 hashes also differ due to parent chaining.
         assert h1[1] != h2[1]
+
+
+class TestMultimodalPrefixBlockHashing:
+    """Hashing collapses runs of engine-expandable media placeholders.
+
+    A compact prompt carries one placeholder per media item, but a later turn that stitches the
+    previous turn's tokens carries the engine-expanded run. Both must hash alike, or the
+    follow-up turn would not be routed to the rank that cached the first turn.
+    """
+
+    IMAGE = 9
+    VIDEO = 8
+
+    def _hashes(self, tokens, expandable=(IMAGE, VIDEO)):
+        return make_coordinator_direct(expandable_token_ids=expandable).compute_request_hashes(
+            tokens
+        )
+
+    def test_text_only_model_hashes_every_token(self):
+        """Without expandable tokens, repeated tokens are real tokens and stay in the hash."""
+        coordinator = make_coordinator_direct()
+        assert coordinator.expandable_token_ids == set()
+        repeated = [7, 7, 7, 7, 1, 2, 3, 4]
+        assert coordinator.compute_request_hashes(repeated) == compute_block_hashes_batched(
+            torch.tensor(repeated, dtype=torch.int64), BLOCK_SIZE
+        )
+
+    def test_expanded_run_hashes_like_compact_placeholder(self):
+        compact = [1, self.IMAGE, 2, 3, 4, 5, 6, 7]
+        expanded = [1, self.IMAGE, self.IMAGE, self.IMAGE, self.IMAGE, 2, 3, 4, 5, 6, 7]
+        assert self._hashes(expanded) == self._hashes(compact)
+        # The collapsed prompt is what is hashed, and it does fill blocks.
+        assert self._hashes(compact) == compute_block_hashes_batched(
+            torch.tensor(compact, dtype=torch.int64), BLOCK_SIZE
+        )
+        assert len(self._hashes(compact)) == 2
+
+    def test_collapse_uses_the_reduced_length_for_block_boundaries(self):
+        """Only the reduced tokens count toward a full block."""
+        # Reduced: [1, IMAGE, 2], which is below one block even though 6 tokens were sent.
+        assert self._hashes([1, self.IMAGE, self.IMAGE, self.IMAGE, self.IMAGE, 2]) == []
+
+    def test_leading_placeholder_run_is_kept_once(self):
+        assert self._hashes([self.IMAGE, self.IMAGE, self.IMAGE, 1, 2, 3]) == self._hashes(
+            [self.IMAGE, 1, 2, 3]
+        )
+
+    def test_adjacent_different_modalities_are_not_merged(self):
+        """An image run next to a video run keeps one token of each."""
+        expanded = [self.IMAGE, self.IMAGE, self.VIDEO, self.VIDEO, 1, 2]
+        assert self._hashes(expanded) == self._hashes([self.IMAGE, self.VIDEO, 1, 2])
+        assert self._hashes([self.IMAGE, self.VIDEO, 1, 2]) != self._hashes(
+            [self.IMAGE, 1, 2, self.VIDEO]
+        )
+
+    def test_separate_placeholder_runs_stay_separate(self):
+        """Two media items split by text keep one placeholder each."""
+        expanded = [self.IMAGE, self.IMAGE, 1, self.IMAGE, self.IMAGE, 2]
+        assert self._hashes(expanded) == self._hashes([self.IMAGE, 1, self.IMAGE, 2])
+        assert self._hashes(expanded) != self._hashes([self.IMAGE, 1, 2, 3])
+
+    def test_only_expandable_tokens_are_collapsed(self):
+        """A repeated ordinary token is not a media placeholder and is hashed as is."""
+        repeated = [5, 5, 5, 5, 1, 2, 3, 4]
+        assert self._hashes(repeated) == compute_block_hashes_batched(
+            torch.tensor(repeated, dtype=torch.int64), BLOCK_SIZE
+        )
+
+    def test_expanded_later_turn_routes_to_rank_with_compact_first_turn(self):
+        """The turn-lag the collapse prevents: turn two finds the rank that cached turn one."""
+        coordinator = make_coordinator_direct(expandable_token_ids={self.IMAGE})
+        turn_one = [1, self.IMAGE, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1]
+        turn_two = [1, self.IMAGE, self.IMAGE, self.IMAGE, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3]
+        first_hashes = coordinator.compute_request_hashes(turn_one)
+        assert len(first_hashes) >= 2
+
+        rank_0 = coordinator.identities_of_data_parallel_ranks[0]
+        rank_1 = coordinator.identities_of_data_parallel_ranks[1]
+        # Keep both ranks busy so affinity, not idleness, decides.
+        coordinator._pending_counts[coordinator.identity_to_rank_index[rank_0]] = 1
+        coordinator._pending_counts[coordinator.identity_to_rank_index[rank_1]] = 1
+        for block_hash in first_hashes:
+            _set_hash_rank(coordinator, block_hash, rank_1, 1)
+
+        second_hashes = coordinator.compute_request_hashes(turn_two)
+        assert second_hashes[: len(first_hashes)] == first_hashes
+        assert coordinator.get_best_data_parallel_rank(second_hashes) == rank_1
 
 
 class TestSubmitDoesNotDecodePrompt:
@@ -405,7 +494,7 @@ class TestSubmitDoesNotDecodePrompt:
             Headers.SUBMIT_REQUEST.value,
             7,
             {"temperature": 1.0},
-            {"media_cache_key": "img-1"},
+            {"media_hash_keychain": ["img-1"]},
         ]
         prompt = msgpack.packb([1, 2, 3], use_bin_type=True)
         handle_submit_request(
@@ -420,8 +509,8 @@ class TestSubmitDoesNotDecodePrompt:
             ],
         )
 
-        # Decoded here, and salted with whatever media key the metadata carried.
-        coordinator.compute_request_hashes.assert_called_once_with([1, 2, 3], cache_salt="img-1")
+        # Text-prefix and media affinity are computed independently.
+        coordinator.compute_request_hashes.assert_called_once_with([1, 2, 3])
 
     def test_empty_hash_list_is_not_a_fallback(self):
         """An empty list means "hashed, no complete blocks" -- do not re-hash.
@@ -453,7 +542,7 @@ class TestSubmitDoesNotDecodePrompt:
             PrefixCachingCoordinatorPolicy.LONGEST_PREFIX
         )
         _identity, _metadata, _prompt, media_frame, _offload = self._submit(
-            coordinator, block_hashes=[11, 22], media_meta={"media_cache_key": "img-1"}
+            coordinator, block_hashes=[11, 22], media_meta={"media_hash_keychain": ["img-1"]}
         )
         assert media_frame is self.UNDECODABLE_MEDIA
 
@@ -476,9 +565,9 @@ class TestSubmitDoesNotDecodePrompt:
         coordinator = make_coordinator_direct(data_parallel_size=2)
         coordinator.prefix_caching_coordinator_policy = PrefixCachingCoordinatorPolicy.LOAD_BALANCED
         identity, _m, _p, _md, _o = self._submit(
-            coordinator, block_hashes=[], media_meta={"media_cache_key": "img-1"}
+            coordinator, block_hashes=[], media_meta={"media_hash_keychain": ["img-1"]}
         )
-        assert coordinator._media_cache_affinity["img-1"] == identity
+        assert set(coordinator._media_cache_affinity[("img-1",)]) == {identity}
 
     def test_metadata_frame_is_rewritten_with_server_request_id(self):
         """The client's request id is swapped for the coordinator's own."""
@@ -583,32 +672,106 @@ class TestCoordinatorPrefixRouting:
 class TestMultimodalAffinityRouting:
     """Media and prompt-prefix reuse participate in one routing score."""
 
-    def test_media_salt_partitions_prompt_affinity(self):
-        coordinator = make_coordinator_direct()
-        tokens = [1, 2, 3, 4, 5, 6, 7, 8]
-        image_a = coordinator.compute_request_hashes(tokens, cache_salt="image-a")
-        image_b = coordinator.compute_request_hashes(tokens, cache_salt="image-b")
-        assert image_a != image_b
-        assert image_a == coordinator.compute_request_hashes(tokens, cache_salt="image-a")
-
     def test_media_affinity_works_without_prefix_caching(self):
         coordinator = make_coordinator_direct(
             enable_prefix_caching=False, prefix_caching_routing_alpha=1.0
         )
         media_rank = coordinator._identities_list[1]
-        coordinator._update_media_affinity("image-a", media_rank)
-        assert coordinator.get_best_data_parallel_rank([], media_cache_key="image-a") == media_rank
+        coordinator._update_media_affinity(("image-a",), media_rank)
+        assert (
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("image-a",))
+            == media_rank
+        )
+
+    def test_media_affinity_requires_the_complete_keychain(self):
+        coordinator = make_coordinator_direct(enable_prefix_caching=False)
+        media_rank = coordinator._identities_list[1]
+        coordinator._update_media_affinity(("image-a", "image-b"), media_rank)
+
+        assert coordinator.get_routing_affinity(
+            coordinator._identities_list,
+            coordinator._pending_counts,
+            [],
+            media_hash_keychain=("image-a", "image-b"),
+        ).tolist() == [0.0, 1.0]
+        assert (
+            coordinator.get_routing_affinity(
+                coordinator._identities_list,
+                coordinator._pending_counts,
+                [],
+                media_hash_keychain=("image-a", "image-c"),
+            )
+            is None
+        )
 
     def test_removing_engine_prunes_its_media_affinity(self):
         coordinator = make_coordinator_direct()
         removed_rank, retained_rank = coordinator._identities_list
-        coordinator._update_media_affinity("removed-image", removed_rank)
-        coordinator._update_media_affinity("retained-image", retained_rank)
+        coordinator._update_media_affinity(("removed-image",), removed_rank)
+        coordinator._update_media_affinity(("retained-image",), retained_rank)
 
         coordinator._remove_engine(removed_rank)
 
-        assert "removed-image" not in coordinator._media_cache_affinity
-        assert coordinator._media_cache_affinity["retained-image"] == retained_rank
+        assert ("removed-image",) not in coordinator._media_cache_affinity
+        assert set(coordinator._media_cache_affinity[("retained-image",)]) == {retained_rank}
+
+    def test_media_affinity_tracks_every_assigned_rank(self):
+        coordinator = make_coordinator_direct(enable_prefix_caching=False)
+        first_rank, second_rank = coordinator._identities_list
+        coordinator._update_media_affinity(("shared-image",), first_rank)
+        coordinator._update_media_affinity(("shared-image",), second_rank)
+
+        assert set(coordinator._media_cache_affinity[("shared-image",)]) == {
+            first_rank,
+            second_rank,
+        }
+        assert coordinator.get_routing_affinity(
+            coordinator._identities_list,
+            coordinator._pending_counts,
+            [],
+            media_hash_keychain=("shared-image",),
+        ).tolist() == [1.0, 1.0]
+
+    def test_media_affinity_expires_each_assignment_on_its_own_clock(self):
+        coordinator = make_coordinator_direct(
+            enable_prefix_caching=False, prefix_cache_ttl_seconds=300.0
+        )
+        first_rank, second_rank = coordinator._identities_list
+        monotonic = (
+            "megatron.core.inference.data_parallel_inference_coordinator.coordinator."
+            "time.monotonic"
+        )
+        with patch(monotonic, side_effect=[0.0, 100.0, 250.0, 401.0, 551.0]):
+            coordinator._update_media_affinity(("image",), first_rank)
+            coordinator._update_media_affinity(("image",), second_rank)
+            coordinator._update_media_affinity(("image",), first_rank)
+            assert coordinator._media_cache_affinity[("image",)] == {
+                first_rank: 250.0,
+                second_rank: 100.0,
+            }
+            coordinator._update_media_affinity(("other",), second_rank)
+            assert coordinator._media_cache_affinity[("image",)] == {first_rank: 250.0}
+            coordinator._update_media_affinity(("other",), second_rank)
+            assert ("image",) not in coordinator._media_cache_affinity
+            assert coordinator._media_cache_affinity[("other",)] == {second_rank: 551.0}
+
+    def test_media_affinity_update_does_not_scan_the_table(self):
+        class _NoScanTable(OrderedDict):
+            def items(self):
+                raise AssertionError("the media affinity table was scanned")
+
+            def __iter__(self):
+                raise AssertionError("the media affinity table was scanned")
+
+        coordinator = make_coordinator_direct(enable_prefix_caching=False)
+        rank = coordinator._identities_list[0]
+        for key in range(1000):
+            coordinator._update_media_affinity((f"image-{key}",), rank)
+        coordinator._media_cache_affinity = _NoScanTable(coordinator._media_cache_affinity)
+
+        coordinator._update_media_affinity(("fresh",), rank)
+
+        assert len(coordinator._media_cache_affinity) == 1001
 
     def test_cold_media_falls_back_to_least_loaded_rank(self):
         coordinator = make_coordinator_direct(
@@ -618,7 +781,8 @@ class TestMultimodalAffinityRouting:
         coordinator._pending_counts[coordinator.identity_to_rank_index[busy_rank]] = 5
         coordinator._pending_counts[coordinator.identity_to_rank_index[free_rank]] = 1
         assert (
-            coordinator.get_best_data_parallel_rank([], media_cache_key="unseen-image") == free_rank
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("unseen-image",))
+            == free_rank
         )
 
     def test_media_affinity_is_ignored_when_vision_cache_is_disabled(self):
@@ -629,16 +793,22 @@ class TestMultimodalAffinityRouting:
         )
         load_rank, media_rank = coordinator._identities_list
         coordinator._pending_counts[coordinator.identity_to_rank_index[media_rank]] = 1
-        coordinator._update_media_affinity("image-a", media_rank)
-        assert coordinator.get_best_data_parallel_rank([], media_cache_key="image-a") == load_rank
+        coordinator._update_media_affinity(("image-a",), media_rank)
+        assert (
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("image-a",))
+            == load_rank
+        )
 
     def test_prefix_load_balanced_policy_still_uses_media_affinity(self):
         coordinator = make_coordinator_direct(enable_prefix_caching=False)
         coordinator.prefix_caching_coordinator_policy = PrefixCachingCoordinatorPolicy.LOAD_BALANCED
         _, media_rank = coordinator._identities_list
         coordinator._pending_counts[coordinator.identity_to_rank_index[media_rank]] = 1
-        coordinator._update_media_affinity("image-a", media_rank)
-        assert coordinator.get_best_data_parallel_rank([], media_cache_key="image-a") == media_rank
+        coordinator._update_media_affinity(("image-a",), media_rank)
+        assert (
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("image-a",))
+            == media_rank
+        )
 
     def test_both_load_balanced_policies_ignore_media_affinity(self):
         coordinator = make_coordinator_direct(
@@ -647,34 +817,38 @@ class TestMultimodalAffinityRouting:
         coordinator.prefix_caching_coordinator_policy = PrefixCachingCoordinatorPolicy.LOAD_BALANCED
         load_rank, media_rank = coordinator._identities_list
         coordinator._pending_counts[coordinator.identity_to_rank_index[media_rank]] = 1
-        coordinator._update_media_affinity("image-a", media_rank)
-        assert coordinator.get_best_data_parallel_rank([], media_cache_key="image-a") == load_rank
+        coordinator._update_media_affinity(("image-a",), media_rank)
+        assert (
+            coordinator.get_best_data_parallel_rank([], media_hash_keychain=("image-a",))
+            == load_rank
+        )
 
     def test_long_prefix_can_outweigh_media_hit(self):
         coordinator = make_coordinator_direct(prefix_caching_routing_alpha=1.0)
         coordinator.media_cache_routing_weight = 1.0
-        hashes = coordinator.compute_request_hashes([1, 2, 3, 4, 5, 6, 7, 8], cache_salt="image-a")
+        hashes = coordinator.compute_request_hashes([1, 2, 3, 4, 5, 6, 7, 8])
         media_rank, prefix_rank = coordinator._identities_list
-        coordinator._update_media_affinity("image-a", media_rank)
+        coordinator._update_media_affinity(("image-a",), media_rank)
         for block_hash in hashes:
             _set_hash_rank(coordinator, block_hash, prefix_rank, 1)
 
         assert (
-            coordinator.get_best_data_parallel_rank(hashes, media_cache_key="image-a")
+            coordinator.get_best_data_parallel_rank(hashes, media_hash_keychain=("image-a",))
             == prefix_rank
         )
 
     def test_expensive_media_can_outweigh_long_prefix(self):
         coordinator = make_coordinator_direct(prefix_caching_routing_alpha=1.0)
         coordinator.media_cache_routing_weight = 3.0
-        hashes = coordinator.compute_request_hashes([1, 2, 3, 4, 5, 6, 7, 8], cache_salt="image-a")
+        hashes = coordinator.compute_request_hashes([1, 2, 3, 4, 5, 6, 7, 8])
         media_rank, prefix_rank = coordinator._identities_list
-        coordinator._update_media_affinity("image-a", media_rank)
+        coordinator._update_media_affinity(("image-a",), media_rank)
         for block_hash in hashes:
             _set_hash_rank(coordinator, block_hash, prefix_rank, 1)
 
         assert (
-            coordinator.get_best_data_parallel_rank(hashes, media_cache_key="image-a") == media_rank
+            coordinator.get_best_data_parallel_rank(hashes, media_hash_keychain=("image-a",))
+            == media_rank
         )
 
 
