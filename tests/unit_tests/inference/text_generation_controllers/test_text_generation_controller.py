@@ -1108,6 +1108,7 @@ def test_async_sched_primer_matches_dummy_mtp_order(
         moe_enable_routing_replay=False,
     )
     controller = _make_async_sched_controller(context, model_config)
+    controller._tp_size = tp_size
     controller.num_speculative_tokens = num_speculative_tokens
     controller._async_sched_forward = AsyncScheduleForwardState()
     controller._dynamic_step_context_init = mock.Mock(
@@ -2173,12 +2174,14 @@ def test_async_sched_no_overlap_updates_before_admission(
         (1, 2, 1, True),
         # The MoE collectives stay inside one attention TP group: no other replica to match.
         (2, 2, 1, False),
+        (2, 1, 2, False),
     ],
 )
 def test_async_sched_no_overlap_finishes_with_matching_ep_base_forward(
     tp_size, etp_size, ep_size, matches_peer
 ):
-    """A rank that resolves its last request still matches the peer base collective."""
+    """A rank that resolves its last request still matches the peer base collective, which
+    only another replica in its tp_ep group can launch."""
     context = _make_async_sched_context(total_request_count=1)
     context.num_prefill_requests = 1
     model_config = SimpleNamespace(
@@ -2190,6 +2193,7 @@ def test_async_sched_no_overlap_finishes_with_matching_ep_base_forward(
         moe_enable_routing_replay=False,
     )
     controller = _make_async_sched_controller(context, model_config)
+    controller._tp_size = tp_size
     controller._async_sched_forward = AsyncScheduleForwardState(is_valid=True)
     sampled_tokens = torch.tensor([1])
     sample_result = SimpleNamespace(

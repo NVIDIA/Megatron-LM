@@ -1738,7 +1738,8 @@ class TransformerConfig(ModelParallelConfig):
 
     Decode-only dynamic-inference steps process only this prefix of the tokens that
     the NVLS dispatcher gathers over the expert tensor-and-model-parallel group, which
-    holds the decode tokens of R = max(1, ETP * EP / TP) data-parallel replicas. The
+    holds the decode tokens of R data-parallel replicas (ETP * EP / TP, or 1 when the
+    group lies inside one TP group; see get_moe_dp_replica_count). The
     prefix is used only when R * max_requests * (num_speculative_tokens + 1) <= capacity
     (e.g. TP 1, ETP 2, EP 2 and max_requests 64 need 256). With R > 1 a step uses it
     only when every replica's step is decode-only, which the replicas agree on each step

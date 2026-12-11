@@ -14,7 +14,6 @@ collective.
 """
 
 import contextlib
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -52,28 +51,16 @@ NUM_EXPERTS = 4
         (2, 2, 1, 1),
         (2, 1, 2, 1),
         (4, 1, 2, 1),
+        # Neither size divides the other, e.g. with TP 4 and EP 3 the tp_ep group [3, 4, 5]
+        # holds parts of the TP groups {0..3} and {4..7}: at least two replicas.
+        (4, 1, 3, 2),
+        (2, 1, 3, 2),
+        (4, 2, 3, 2),
+        (4, 5, 2, 3),
     ],
 )
 def test_moe_dp_replica_count(tp, etp, ep, replicas):
-    config = SimpleNamespace(
-        tensor_model_parallel_size=tp,
-        expert_tensor_parallel_size=etp,
-        expert_model_parallel_size=ep,
-    )
-    assert get_moe_dp_replica_count(config) == replicas
-
-
-@pytest.mark.parametrize("tp, etp, ep", [(4, 1, 3), (2, 1, 3), (4, 3, 2), (4, 2, 3)])
-def test_moe_dp_replica_count_rejects_tp_ep_groups_straddling_tp_groups(tp, etp, ep):
-    """With TP 4 and EP 3 the tp_ep group [3, 4, 5] holds parts of the TP groups {0..3} and
-    {4..7}, whose ranks would join different engine consensus groups."""
-    config = SimpleNamespace(
-        tensor_model_parallel_size=tp,
-        expert_tensor_parallel_size=etp,
-        expert_model_parallel_size=ep,
-    )
-    with pytest.raises(ValueError, match="must divide one another"):
-        get_moe_dp_replica_count(config)
+    assert get_moe_dp_replica_count(tp, etp * ep) == replicas
 
 
 def _require_rank_pairs():

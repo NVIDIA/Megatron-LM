@@ -25,7 +25,11 @@ from torch import Tensor
 
 from megatron.core.inference.communication_utils import broadcast_from_last_pipeline_stage
 from megatron.core.inference.text_generation_controllers.mtp_utils_triton import HAVE_TRITON
-from megatron.core.inference.utils import InferenceMode, mtp_cuda_graph_key
+from megatron.core.inference.utils import (
+    InferenceMode,
+    get_moe_dp_replica_count,
+    mtp_cuda_graph_key,
+)
 from megatron.core.tensor_parallel.mappings import (
     gather_from_sequence_parallel_region,
     scatter_to_sequence_parallel_region,
@@ -99,22 +103,32 @@ class MTPControllerMixin:
     """MTP speculative-decoding paths for `TextGenerationController`."""
 
     def _moe_dispatch_spans_ranks(self) -> bool:
-        """Whether MoE token dispatch spans other ranks, which must then issue matching forwards.
+        """Whether MoE token dispatch spans other replicas, which must issue matching forwards.
 
         The inference dispatchers gather tokens over the expert tensor-and-model-parallel (tp_ep)
         group, which is the EP group when expert TP is 1 and also includes the expert-TP peers
-        when it is not. A rank with no work must run dummy forwards whenever that group has
-        more than one rank, so gating on the EP size alone hangs EP == 1, ETP > 1 deployments.
+        when it is not. A rank with no work must run dummy forwards whenever that group holds
+        more than one data-parallel replica, so gating on the EP size alone hangs EP == 1,
+        ETP > TP deployments. A group inside one attention TP group (e.g. TP 2 with EP 2 and
+        ETP 1) holds a single replica: its ranks share every schedule, so none is idle while
+        another runs a forward, and dummy forwards there would only add work.
         """
         wrapped = getattr(self, "inference_wrapped_model", None)
         context = getattr(wrapped, "inference_context", None)
         group = getattr(context, "expert_tensor_and_model_parallel_group", None)
-        if group is not None:
-            return get_pg_size(group) > 1
         config = self.model_config
-        ep_size = getattr(config, "expert_model_parallel_size", None) or 1
-        etp_size = getattr(config, "expert_tensor_parallel_size", None) or 1
-        return ep_size * etp_size > 1
+        if group is not None:
+            tp_ep_size = get_pg_size(group)
+        else:
+            ep_size = getattr(config, "expert_model_parallel_size", None) or 1
+            etp_size = getattr(config, "expert_tensor_parallel_size", None) or 1
+            tp_ep_size = ep_size * etp_size
+        tp_size = (
+            getattr(self, "_tp_size", None)
+            or getattr(config, "tensor_model_parallel_size", None)
+            or 1
+        )
+        return get_moe_dp_replica_count(tp_size, tp_ep_size) > 1
 
     def _reset_mtp_step_state(self) -> None:
         """Return the per-step speculative-decoding buffers to their idle state.

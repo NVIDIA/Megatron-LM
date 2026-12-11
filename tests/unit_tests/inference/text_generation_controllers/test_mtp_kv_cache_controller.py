@@ -2427,6 +2427,41 @@ class TestMoeDispatchSpansRanks:
         ):
             assert MTPControllerMixin._moe_dispatch_spans_ranks(controller) is expected
 
+    @pytest.mark.parametrize(
+        "tp_size, ep_size, etp_size, group_size, expected",
+        [
+            (2, 2, 1, None, False),
+            (2, 1, 2, None, False),
+            (4, 2, 1, None, False),
+            (2, 2, 1, 2, False),
+            (2, 2, 2, None, True),
+            (2, 2, 2, 4, True),
+            (2, 1, 4, None, True),
+            (2, 3, 1, None, True),
+        ],
+        ids=[
+            "ep-inside-tp",
+            "etp-equals-tp",
+            "ep-inside-larger-tp",
+            "group-inside-tp",
+            "two-tp-groups",
+            "group-of-two-tp-groups",
+            "etp-gt-tp",
+            "group-straddles-tp-groups",
+        ],
+    )
+    def test_counts_replicas_not_ranks(self, tp_size, ep_size, etp_size, group_size, expected):
+        """A tp_ep group inside one attention TP group holds a single data-parallel replica: its
+        ranks share every schedule, so none is idle while another runs a forward, and no rank
+        runs dummy forwards. Groups that span TP groups hold several replicas."""
+        controller = self._controller(ep_size, etp_size, group=group_size and object())
+        controller._tp_size = tp_size
+        with mock.patch(
+            "megatron.core.inference.text_generation_controllers.mtp_controller_mixin.get_pg_size",
+            return_value=group_size,
+        ):
+            assert MTPControllerMixin._moe_dispatch_spans_ranks(controller) is expected
+
     @pytest.mark.parametrize("kv_cache_on", [False, True])
     def test_idle_rank_runs_dummy_forwards_under_expert_tp_only(self, kv_cache_on):
         """EP == 1, ETP > 1: the idle rank must still issue its dummy MTP forwards."""

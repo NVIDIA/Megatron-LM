@@ -1154,7 +1154,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         # replicas must also agree that all of them are decode-only (agree_on_moe_decode_only),
         # and CUDA graphs of decode-only steps are captured both with and without the bound.
         token_capacity = model_config.inference_flashinfer_mxfp8_token_capacity
-        moe_dp_replicas = get_moe_dp_replica_count(model_config)
+        moe_dp_replicas = get_moe_dp_replica_count(
+            tp_size,
+            model_config.expert_tensor_parallel_size * model_config.expert_model_parallel_size,
+        )
         self._moe_decode_rows_fit_capacity = (
             token_capacity is not None and moe_dp_replicas * decode_bound <= token_capacity
         )
