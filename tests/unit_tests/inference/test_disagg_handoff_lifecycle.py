@@ -2719,7 +2719,6 @@ class _CoordinatorLoopPrefillEngine(DisaggDynamicInferenceEngine):
         self.step_start_event = mock.Mock()
         self.step_end_event = mock.Mock()
         self._step_timing_events = [(mock.Mock(), mock.Mock()) for _ in range(2)]
-        self._timed_steps = [None, None]
         self.step_calls = 0
         self.all_reduce_inputs = []
         self._peer_work = peer_work
