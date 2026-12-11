@@ -389,12 +389,14 @@ Megatron-FSDP accepts a list of `str` or `class` paths representing FSDP unit mo
 
 Once a model is partitioned into unit modules, computation is overlapped with communication based on the granularity of the FSDP unit module. Depending on the size of the compute and communication kernels, fine-tuning the unit module size and grouping configuration can impact performance and elicit trade-offs between overlap and memory when using FSDP.
 
-During training with the standard MCore hooks, Megatron-FSDP v2 prefetches the
-next unit by default. When a MoE layer and its routed experts are consecutive in
-the execution order for the same phase, it prefetches both with their respective
-data-parallel groups.
-Set `--suggested-communication-unit-size` to use an explicit all-gather prefetch
-budget in parameter elements. A budget of zero disables prefetching in v2.
+During training with the standard MCore hooks, Megatron-FSDP v2 derives a prefetch
+budget for model chunks with sharded routed experts. The budget is one element
+larger than the largest dense portion of a MoE layer on that chunk. This lets
+the scheduler launch the expert all-gather when it follows the dense all-gather
+in execution order. Smaller units can allow the same budget to reach further
+ahead. Other chunks default to one successor. Set
+`--suggested-communication-unit-size` to override the budget in parameter elements
+or set it to zero to disable prefetching.
 
 ![FSDP Streams](../../images/megatron_fsdp/fsdp_streams.png)
 

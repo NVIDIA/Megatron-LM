@@ -81,7 +81,7 @@ def process_group_collections(distributed_setup):
     destroy_model_parallel()
 
 
-@pytest.mark.parametrize("prefetch_size", [None, 1, 0], ids=["layer", "one-unit", "disabled"])
+@pytest.mark.parametrize("prefetch_size", [None, 1, 0], ids=["auto", "one-unit", "disabled"])
 def test_full_recompute_prefetches_routed_experts(process_group_collections, prefetch_size):
     """Launch the expert weight all-gather before the first checkpoint replay by default."""
     pg_collection, _ = process_group_collections
@@ -90,14 +90,16 @@ def test_full_recompute_prefetches_routed_experts(process_group_collections, pre
         pytest.skip("Expert parameter all-gathers require at least two expert DP ranks.")
 
     config = TransformerConfig(
-        num_layers=2,
+        num_layers=3,
         hidden_size=64,
         num_attention_heads=4,
         attention_backend=AttnBackend.unfused,
         num_moe_experts=4,
+        moe_layer_freq=[0, 1, 1],
         expert_model_parallel_size=2,
         moe_router_topk=2,
         moe_ffn_hidden_size=128,
+        moe_shared_expert_intermediate_size=128,
         moe_grouped_gemm=True,
         moe_token_dispatcher_type="alltoall",
         hidden_dropout=0.0,

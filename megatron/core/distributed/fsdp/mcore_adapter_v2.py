@@ -131,6 +131,34 @@ def _initialize_symmetric_memory_communicators(
         dist.barrier(group=group, device_ids=[device.index])
 
 
+def _moe_prefetch_size(
+    module: nn.Module, units: list[nn.Module], collector: FsdpUnitCollector
+) -> int | None:
+    """Size the prefetch budget to reach the experts after a MoE layer's dense unit."""
+    unit_set = set(units)
+    dense_sizes = []
+    for unit in units:
+        if unit is module:
+            continue
+        owned_modules = list(collector.owned_modules(unit))
+        expert_size = sum(
+            parameter.numel()
+            for submodule in owned_modules
+            if isinstance(submodule, MoELayer) and submodule.experts in unit_set
+            for parameter in submodule.experts.parameters()
+        )
+        if expert_size:
+            dense_parameters = {
+                parameter
+                for submodule in owned_modules
+                for parameter in submodule.parameters(recurse=False)
+            }
+            dense_sizes.append(sum(parameter.numel() for parameter in dense_parameters))
+
+    # The scheduler launches the entire expert gather as long as any budget remains.
+    return max(dense_sizes) + 1 if dense_sizes else None
+
+
 class FullyShardedDataParallelV2(_BaseDataParallel):
     """MFSDP v2 wrapper for the Megatron model.
 
@@ -265,11 +293,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         # without symmetric memory: it uses ncclCommRegister rather than the more performant
         # ncclCommWindowRegister:
         # https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/bufferreg.html#window-registration
-        schedule_policy = SchedulePolicy(
-            forward_prefetch_size=ddp_config.suggested_communication_unit_size,
-            backward_prefetch_size=ddp_config.suggested_communication_unit_size,
-            register_hooks=not config.overlap_moe_expert_parallel_comm,
-        )
         common_fully_shard_kwargs = dict(
             mixed_precision_policy=self.mp_policy,
             shard_layout=(
@@ -315,7 +338,25 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             construction_context = nullcontext(active_context)
         with construction_context:
             collector = FsdpUnitCollector(fsdp_unit_modules)
-            for submodule in collector.collect(module):
+            units = collector.collect(module)
+            prefetch_size = ddp_config.suggested_communication_unit_size
+            if (
+                prefetch_size is None
+                and not config.overlap_moe_expert_parallel_comm
+                and expert_dp_mesh is not None
+                and expert_placements is not None
+                and any(
+                    placement.is_shard() and expert_dp_mesh.size(axis) > 1
+                    for axis, placement in enumerate(expert_placements.parameter)
+                )
+            ):
+                prefetch_size = _moe_prefetch_size(module, units, collector)
+            schedule_policy = SchedulePolicy(
+                forward_prefetch_size=prefetch_size,
+                backward_prefetch_size=prefetch_size,
+                register_hooks=not config.overlap_moe_expert_parallel_comm,
+            )
+            for submodule in units:
                 is_expert = isinstance(submodule, (TEGroupedMLP, SequentialMLP))
                 if config.init_model_with_meta_device:
                     _materialize_owned_meta_modules(submodule, device)
@@ -327,7 +368,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     schedule_policy=replace(
                         schedule_policy,
                         unshard_all_planes_in_backward=collector.is_partially_recomputed(submodule),
-                        prefetch_group=collector.prefetch_group(submodule),
                     ),
                     **common_fully_shard_kwargs,
                 )

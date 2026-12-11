@@ -23,9 +23,9 @@ class SchedulePolicy:
 
     Attributes:
         forward_prefetch_size: Forward prefetch budget in parameter elements.
-            None prefetches one successor and its group. 0 disables prefetching.
+            None prefetches one successor; 0 disables prefetching.
         backward_prefetch_size: Backward prefetch budget in parameter elements.
-            None prefetches one successor and its group. 0 disables prefetching.
+            None prefetches one successor; 0 disables prefetching.
         register_hooks: Register automatic forward/backward execution hooks.
             Disable when an external scheduler drives the FSDP lifecycle explicitly.
             The state-dict safety hook remains registered independently.
@@ -35,16 +35,12 @@ class SchedulePolicy:
             re-entering this module's forward hooks, e.g. a checkpointed submodule.
             Otherwise, backward unshards gather only columnwise planes, and the
             recomputation fails in Transformer Engine.
-        prefetch_group: Shared identity for modules to prefetch together when no size is
-            specified. Group members must be consecutive in the execution order and
-            require weights for the same phase.
     """
 
     forward_prefetch_size: int | None = None
     backward_prefetch_size: int | None = None
     register_hooks: bool = True
     unshard_all_planes_in_backward: bool = False
-    prefetch_group: object | None = None
 
     def __post_init__(self) -> None:
         """Validate non-negative prefetch budgets."""

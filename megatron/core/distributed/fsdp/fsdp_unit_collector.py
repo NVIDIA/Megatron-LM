@@ -70,13 +70,11 @@ class FsdpUnitCollector:
         self._fsdp_unit_module_types = tuple(fsdp_unit_module_types)
         self._units: list[nn.Module] = []
         self._partially_recomputed_units: set[nn.Module] = set()
-        self._prefetch_groups: dict[nn.Module, object] = {}
 
     def collect(self, module: nn.Module) -> list[nn.Module]:
         """Return selected modules children before parents, including the root last."""
         self._units = []
         self._partially_recomputed_units = set()
-        self._prefetch_groups = {}
 
         # Collect FSDP units.
         self._visit(module)
@@ -101,14 +99,10 @@ class FsdpUnitCollector:
         """
         return unit in self._partially_recomputed_units
 
-    def prefetch_group(self, unit: nn.Module) -> object | None:
-        """Return the shared prefetch group for a sharded layer and its routed experts."""
-        return self._prefetch_groups.get(unit)
-
     def _collect_owned_parameters(self, unit: nn.Module) -> set[nn.Parameter]:
         """Collect this unit's parameters, excluding nested FSDP units."""
         parameters = set()
-        for owned in self._owned_modules(unit):
+        for owned in self.owned_modules(unit):
             parameters.update(owned.parameters(recurse=False))
         return parameters
 
@@ -118,12 +112,12 @@ class FsdpUnitCollector:
         Region parameters include nested units' weights; the caller filters by ownership.
         """
         recomputed = set()
-        for owned in self._owned_modules(unit):
+        for owned in self.owned_modules(unit):
             for region in _rerun_submodules(owned):
                 recomputed.update(region.parameters())
         return recomputed
 
-    def _owned_modules(self, unit: nn.Module) -> Iterator[nn.Module]:
+    def owned_modules(self, unit: nn.Module) -> Iterator[nn.Module]:
         """Yield this unit and its descendants outside independent child units."""
         units = set(self._units)
         stack = [unit]
@@ -152,7 +146,7 @@ class FsdpUnitCollector:
             self._units.append(module)
 
     def _visit_transformer(self, layer: TransformerLayer) -> None:
-        self._collect_routed_experts(layer, owner=layer)
+        self._collect_routed_experts(layer)
         self._collect(layer)
 
     def _visit_mamba(self, layer: MambaLayer) -> None:
@@ -164,7 +158,7 @@ class FsdpUnitCollector:
 
     def _visit_shortcut(self, block: ShortcutMoEBlock) -> None:
         # Helpers bypass both inner layers' __call__, but experts run normally.
-        self._collect_routed_experts(block.moe_layer, owner=block)
+        self._collect_routed_experts(block.moe_layer)
         self._collect(block)
 
     def _visit_mhc(self, mhc_layer: HyperConnectionHybridLayer) -> None:
@@ -179,18 +173,12 @@ class FsdpUnitCollector:
                 for norm in (inner_layer.input_layernorm, inner_layer.pre_mlp_layernorm):
                     if next(norm.parameters(), None) is not None:
                         self._units.append(norm)
-            self._collect_routed_experts(inner_layer, owner=mhc_layer)
+            self._collect_routed_experts(inner_layer)
         self._collect(mhc_layer)
 
-    def _collect_routed_experts(self, layer: TransformerLayer, *, owner: nn.Module) -> None:
-        if not layer.is_moe_layer:
-            return
-        experts = layer.mlp.experts
-        self._units.append(experts)
-        if isinstance(owner, self._fsdp_unit_module_types):
-            group = object()
-            self._prefetch_groups[owner] = group
-            self._prefetch_groups[experts] = group
+    def _collect_routed_experts(self, layer: TransformerLayer) -> None:
+        if layer.is_moe_layer:
+            self._units.append(layer.mlp.experts)
 
 
 def _rerun_submodules(module: nn.Module) -> list[nn.Module]:
