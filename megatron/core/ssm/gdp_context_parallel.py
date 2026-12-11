@@ -30,22 +30,15 @@ import torch.nn.functional as F
 
 from megatron.core.packed_seq_params import PackedSeqParams
 
-try:
-    from einops import repeat
-
-    HAVE_EINOPS = True
-except ImportError:
-    HAVE_EINOPS = False
-
 # Re-use the load balancing and all-to-all helpers from the existing module.
 # The load-balancing helpers already handle packed (THD) input via their
 # ``packed_seq_params`` argument, so GDP just threads it through below.
 from megatron.core.ssm.mamba_context_parallel import (
-    _all_to_all_cp2hp,
     _all_to_all_hp2cp,
     _redo_attention_load_balancing,
     _undo_attention_load_balancing,
 )
+from megatron.core.tensor_parallel.mappings import all_to_all
 
 
 class GDPContextParallel:
@@ -88,9 +81,6 @@ class GDPContextParallel:
         D_has_hdim: bool,
         sequence_is_contiguous: bool = False,
     ) -> None:
-        if not HAVE_EINOPS:
-            raise ImportError("einops is required but cannot be imported")
-
         self.cp_group = cp_group
         self.d_inner_local_tp = d_inner_local_tp
         self.nheads_local_tp = nheads_local_tp
@@ -185,6 +175,7 @@ class GDPContextParallel:
             return input_
 
         M = self.num_householder
+        cp = self.cp_size
         l, b, _ = input_.shape
 
         z, V, K, Q, b_proj, a = torch.split(
@@ -200,57 +191,44 @@ class GDPContextParallel:
             dim=-1,
         )
 
-        # z: [l, b, d_inner] -> [l*cp, b, d_inner/cp]
-        z = _all_to_all_cp2hp(z, self.cp_group)
+        # Pack all six projection slices into one [cp, l, b, local_proj_dim] buffer
+        # so forward and backward each issue a single all-to-all collective.
+        z_v = z.view(l, b, cp, self.d_inner_local_tpcp).permute(2, 0, 1, 3)
 
-        # V: [l, b, M * d_inner] -> fold M into batch -> all-to-all -> unfold
-        # Layout within last dim is (m, h, p). Folding M into batch ensures each
-        # householder copy is independently split by heads.
-        V = V.view(l, b, M, self.d_inner_local_tp)
-        V = V.reshape(l, b * M, self.d_inner_local_tp)
-        V = _all_to_all_cp2hp(V, self.cp_group)  # (l*cp, b*M, d_inner/cp)
-        V = V.reshape(l * self.cp_size, b, M * self.d_inner_local_tpcp)
+        V_v = V.view(l, b, M, cp, self.d_inner_local_tpcp).permute(3, 0, 1, 2, 4)
+        V_views = [V_v[:, :, :, i, :] for i in range(M)]
 
-        # K: [l, b, M * ngroups * d_state] -> group repeat each copy -> fold M -> all-to-all
-        K = K.view(l, b, M, self.ngroups_local_tp * self.d_state)
-        K_parts = []
-        for i in range(M):
-            Ki = K[:, :, i, :]  # (l, b, ngroups_tp * d_state)
-            Ki = repeat(
-                Ki,
-                "l b (g n) -> l b (g r n)",
-                g=self.ngroups_local_tp,
-                n=self.d_state,
-                r=self.group_repeat_count,
+        k_dim = self.ngroups_local_tpcp * self.d_state
+        if self.group_repeat_count > 1:
+            K_v = (
+                K.view(l, b, M, self.ngroups_local_tp, 1, self.d_state)
+                .expand(-1, -1, -1, -1, self.group_repeat_count, -1)
+                .reshape(l, b, M, cp, k_dim)
+                .permute(3, 0, 1, 2, 4)
             )
-            K_parts.append(Ki)
-        K = torch.stack(K_parts, dim=2)  # (l, b, M, ngroups_tp * r * d_state)
-        K = K.reshape(l, b * M, -1)
-        K = _all_to_all_cp2hp(K, self.cp_group)  # (l*cp, b*M, ngroups_tpcp * d_state)
-        K = K.reshape(l * self.cp_size, b, M * self.ngroups_local_tpcp * self.d_state)
+            Q_v = (
+                Q.view(l, b, self.ngroups_local_tp, 1, self.d_state)
+                .expand(-1, -1, -1, self.group_repeat_count, -1)
+                .reshape(l, b, cp, k_dim)
+                .permute(2, 0, 1, 3)
+            )
+        else:
+            K_v = K.view(l, b, M, cp, k_dim).permute(3, 0, 1, 2, 4)
+            Q_v = Q.view(l, b, cp, k_dim).permute(2, 0, 1, 3)
+        K_views = [K_v[:, :, :, i, :] for i in range(M)]
 
-        # Q: [l, b, ngroups * d_state] -> group repeat -> all-to-all (single copy, no M)
-        Q = repeat(
-            Q,
-            "l b (g n) -> l b (g r n)",
-            g=self.ngroups_local_tp,
-            n=self.d_state,
-            r=self.group_repeat_count,
+        b_v = b_proj.view(l, b, M, cp, self.nheads_local_tpcp).permute(3, 0, 1, 2, 4)
+        b_views = [b_v[:, :, :, i, :] for i in range(M)]
+
+        a_v = a.view(l, b, cp, self.nheads_local_tpcp).permute(2, 0, 1, 3)
+
+        send_buf = torch.cat([z_v, *V_views, *K_views, Q_v, *b_views, a_v], dim=-1)
+        local_proj_dim = send_buf.shape[-1]
+        output = all_to_all(self.cp_group, send_buf.reshape(cp * l * b, local_proj_dim)).reshape(
+            l * cp, b, local_proj_dim
         )
-        Q = _all_to_all_cp2hp(Q, self.cp_group)  # (l*cp, b, ngroups_tpcp * d_state)
-
-        # b_proj (beta): [l, b, M * nheads] -> fold M -> all-to-all -> unfold
-        b_proj = b_proj.view(l, b, M, self.nheads_local_tp)
-        b_proj = b_proj.reshape(l, b * M, self.nheads_local_tp)
-        b_proj = _all_to_all_cp2hp(b_proj, self.cp_group)  # (l*cp, b*M, nheads/cp)
-        b_proj = b_proj.reshape(l * self.cp_size, b, M * self.nheads_local_tpcp)
-
-        # a: [l, b, nheads] -> [l*cp, b, nheads/cp]
-        a = _all_to_all_cp2hp(a, self.cp_group)
-
-        output = torch.cat([z, V, K, Q, b_proj, a], dim=-1)
         if not self.sequence_is_contiguous:
-            output = _undo_attention_load_balancing(output, self.cp_size, packed_seq_params)
+            output = _undo_attention_load_balancing(output, cp, packed_seq_params)
 
         return output
 
@@ -263,6 +241,19 @@ class GDPContextParallel:
         if not self.sequence_is_contiguous:
             input_ = _redo_attention_load_balancing(input_, self.cp_size, packed_seq_params)
         return _all_to_all_hp2cp(input_, self.cp_group)
+
+    def post_conv_ssm_pair(
+        self, y: torch.Tensor, z: torch.Tensor, packed_seq_params: Optional[PackedSeqParams] = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Coalesce post_conv_ssm for (y, z) into one load-balancing permute and one all-to-all."""
+        if self.cp_size == 1:
+            return y, z
+        yz = torch.cat([y, z], dim=1)
+        if not self.sequence_is_contiguous:
+            yz = _redo_attention_load_balancing(yz, self.cp_size, packed_seq_params)
+        yz = _all_to_all_hp2cp(yz, self.cp_group)
+        y_out, z_out = yz.chunk(2, dim=1)
+        return y_out.contiguous(), z_out.contiguous()
 
     def conv1d(self, input_: torch.Tensor) -> torch.Tensor:
         """Performs conv1d using sliced weights for the current CP rank."""

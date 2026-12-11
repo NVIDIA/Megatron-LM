@@ -12,7 +12,11 @@ import torch
 from torch.distributed.distributed_c10d import _world
 
 from megatron.core.activations import squared_relu
-from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.models.hybrid.hybrid_layer_specs import (
+    gated_delta_product_inference_stack_spec,
+    gated_delta_product_stack_spec,
+    hybrid_stack_spec,
+)
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -73,6 +77,32 @@ SHAPES = {
             add_bias_linear=False,
         ),
     ),
+    "gdp": dict(
+        pattern="M*E",
+        stack_spec=gated_delta_product_stack_spec,
+        config=dict(
+            hidden_size=512,
+            num_attention_heads=8,
+            num_query_groups=2,
+            kv_channels=128,
+            mamba_num_heads=16,
+            mamba_head_dim=32,
+            mamba_num_groups=4,
+            mamba_state_dim=32,
+            gdp_num_householder=3,
+            gdp_batch_invariant_block_size=16,
+            num_moe_experts=8,
+            moe_router_topk=2,
+            moe_ffn_hidden_size=512,
+            moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
+            moe_router_load_balancing_type="none",
+            moe_router_dtype="fp32",
+            gated_linear_unit=False,
+            activation_func=squared_relu,
+            add_bias_linear=False,
+        ),
+    ),
 }
 
 
@@ -105,7 +135,7 @@ def _build_model(cp_size: int, shape: str, num_query_groups=None, tp_size=1):
     config = _config(cp_size, shape, num_query_groups, tp_size)
     model = HybridModel(
         config=config,
-        hybrid_stack_spec=hybrid_stack_spec,
+        hybrid_stack_spec=SHAPES[shape].get("stack_spec", hybrid_stack_spec),
         vocab_size=VOCAB_SIZE,
         max_sequence_length=SEQ_LEN,
         hybrid_layer_pattern=SHAPES[shape]["pattern"],
@@ -287,11 +317,17 @@ class TestBatchInvariantAllGatherContextParallel:
         os.environ["NVTE_FUSED_ATTN"] = "0"
         os.environ["NVTE_FLASH_ATTN"] = "1"
         os.environ["NVTE_UNFUSED_ATTN"] = "0"
+        self._incoming_conv1d_det = os.environ.get("CAUSAL_CONV1D_DETERMINISTIC")
+        os.environ["CAUSAL_CONV1D_DETERMINISTIC"] = "1"
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
         set_deterministic_mode(self._incoming_deterministic_mode)
         install(self._incoming_policy)
+        if self._incoming_conv1d_det is None:
+            os.environ.pop("CAUSAL_CONV1D_DETERMINISTIC", None)
+        else:
+            os.environ["CAUSAL_CONV1D_DETERMINISTIC"] = self._incoming_conv1d_det
         if torch.distributed.is_initialized():
             # Model-parallel teardown drops MCore's references, but PyTorch keeps the NCCL
             # subgroups of both model setups in every case alive for the rest of the
@@ -312,8 +348,8 @@ class TestBatchInvariantAllGatherContextParallel:
     @pytest.mark.parametrize(
         "shape,num_query_groups,cp_size,tp_size",
         [("small", g, cp, 1) for g in (8, 2, 1) for cp in (2, 4)]
-        + [("nano", None, 4, 1)]
-        + [("small", 8, 2, 2), ("small", 2, 2, 2), ("nano", None, 2, 2)],
+        + [("nano", None, 4, 1), ("gdp", None, 4, 1)]
+        + [("small", 8, 2, 2), ("small", 2, 2, 2), ("nano", None, 2, 2), ("gdp", None, 2, 2)],
     )
     @pytest.mark.parametrize("qkv_format", ["sbhd", "thd"])
     def test_forward_matches_cp1_bitwise(
@@ -367,9 +403,10 @@ class TestBatchInvariantAllGatherContextParallel:
             f"{mismatched} token positions; first diverging stage: {first_diverging_stage}"
         )
 
+    @pytest.mark.parametrize("shape", ["nano", "gdp"])
     @pytest.mark.parametrize("cp_size,tp_size", [(4, 1), (2, 2)])
     @pytest.mark.parametrize("qkv_format", ["sbhd", "thd"])
-    def test_nano_grads_match_cp1(self, cp_size, tp_size, qkv_format):
+    def test_nano_grads_match_cp1(self, shape, cp_size, tp_size, qkv_format):
         """Parameter gradients reduced over CP must match the CP=1 gradients at the same TP.
 
         Gradients of weights replicated across TP are also summed over TP in both models, since
@@ -411,7 +448,7 @@ class TestBatchInvariantAllGatherContextParallel:
             return reduced_grads(reference_model, [])
 
         reference_grads, model = _run_reference_then_build_cp(
-            run_reference, cp_size, "nano", tp_size=tp_size
+            run_reference, cp_size, shape, tp_size=tp_size
         )
         model.train()
 
@@ -449,6 +486,199 @@ class TestBatchInvariantAllGatherContextParallel:
         ), f"TP{tp_size}xCP{cp_size} gradients differ from TP{tp_size}xCP1:\n" + "\n".join(
             mismatched
         )
+
+    @pytest.mark.launch_on_gb200
+    def test_gdp_cp_matches_dynamic_inference_logprobs(self):
+        """Training forward at CP=4 on packed THD matches CP=1 dynamic prefill+decode bitwise."""
+        from megatron.core import parallel_state
+        from megatron.core.inference.config import InferenceConfig, MambaInferenceStateConfig
+        from megatron.core.inference.contexts import DynamicInferenceContext
+        from megatron.core.inference.inference_request import DynamicInferenceRequest
+        from megatron.core.inference.sampling_params import SamplingParams
+        from megatron.core.inference.utils import InferenceMode
+
+        if Utils.world_size < 4:
+            pytest.skip(f"requires 4 ranks, got {Utils.world_size}")
+
+        vocab = 128
+        prompts = [
+            torch.randint(
+                0,
+                vocab,
+                (1, length),
+                device="cuda",
+                generator=torch.Generator("cuda").manual_seed(10 + i),
+            )
+            for i, length in enumerate((16, 24))
+        ]
+        continuations = torch.randint(
+            0, vocab, (2, 8), device="cuda", generator=torch.Generator("cuda").manual_seed(99)
+        )
+        complete = [torch.cat([p, continuations[i : i + 1]], dim=1) for i, p in enumerate(prompts)]
+        cu = torch.tensor(
+            [0] + [p.shape[1] for p in complete], dtype=torch.int32, device="cuda"
+        ).cumsum(0, dtype=torch.int32)
+        packed = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=cu,
+            cu_seqlens_kv=cu,
+            cu_seqlens_q_padded=cu,
+            cu_seqlens_kv_padded=cu,
+            max_seqlen_q=max(p.shape[1] for p in complete),
+            max_seqlen_kv=max(p.shape[1] for p in complete),
+        )
+        packed_ids = torch.cat(complete, dim=1)
+        packed_pos = torch.cat(
+            [torch.arange(p.shape[1], device="cuda").unsqueeze(0) for p in complete], dim=1
+        )
+
+        def _make_cfg(cp_size: int):
+            return TransformerConfig(
+                num_layers=3,
+                context_parallel_size=cp_size,
+                cp_comm_type="all_gather" if cp_size > 1 else None,
+                hidden_size=256,
+                num_attention_heads=8,
+                num_query_groups=2,
+                kv_channels=64,
+                mamba_num_heads=16,
+                mamba_head_dim=16,
+                mamba_num_groups=4,
+                mamba_state_dim=32,
+                gdp_num_householder=3,
+                gdp_batch_invariant_block_size=16,
+                ffn_hidden_size=512,
+                normalization="RMSNorm",
+                bf16=True,
+                params_dtype=torch.bfloat16,
+                is_hybrid_model=True,
+                batch_invariant_mode=True,
+                batch_invariant_backend="te_native",
+                attention_backend=AttnBackend.flash,
+                flash_attention_version=4,
+                attention_dropout=0.0,
+                hidden_dropout=0.0,
+                use_cpu_initialization=True,
+            )
+
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+        inf_cfg = _make_cfg(1)
+        inf_model = (
+            HybridModel(
+                config=inf_cfg,
+                hybrid_stack_spec=gated_delta_product_inference_stack_spec,
+                vocab_size=vocab,
+                max_sequence_length=128,
+                hybrid_layer_pattern="M*M",
+            )
+            .cuda()
+            .bfloat16()
+            .eval()
+        )
+        _sync_weights(inf_model)
+        state_dict = {
+            k: v.clone() if isinstance(v, torch.Tensor) else v
+            for k, v in inf_model.state_dict().items()
+        }
+        ctx = DynamicInferenceContext(
+            model_config=inf_cfg,
+            inference_config=InferenceConfig(
+                max_sequence_length=128,
+                buffer_size_gb=0.1,
+                block_size_tokens=256,
+                materialize_only_last_token_logits=False,
+                mamba_inference_state_config=MambaInferenceStateConfig.from_model(inf_model),
+                num_cuda_graphs=0,
+                use_cuda_graphs_for_non_decode_steps=False,
+                max_requests=4,
+                max_tokens=128,
+                enable_prefix_caching=False,
+            ),
+        )
+        for i, prompt in enumerate(prompts):
+            ctx.add_request(
+                DynamicInferenceRequest(
+                    request_id=i,
+                    prompt_tokens=prompt[0].cpu(),
+                    sampling_params=SamplingParams(num_tokens_to_generate=16, termination_id=-1),
+                )
+            )
+        ctx.initialize_attention_state()
+        ids, pos = ctx.current_input_and_position_ids()
+        with (
+            set_batch_invariant_mode(True, backend="te_native"),
+            torch.inference_mode(),
+            InferenceMode.active(),
+        ):
+            prefill_logits = inf_model(
+                ids, pos, None, inference_context=ctx, runtime_gather_output=True
+            )
+            p0_len, p1_len = prompts[0].shape[1], prompts[1].shape[1]
+            seq_logits = [
+                [prefill_logits[:, :p0_len]],
+                [prefill_logits[:, p0_len : p0_len + p1_len]],
+            ]
+            for step in range(continuations.shape[1]):
+                ctx.update_requests(
+                    active_requests_mask=torch.ones(2, dtype=torch.int32),
+                    new_tokens=continuations[:, step],
+                )
+                ctx.initialize_attention_state()
+                ids, pos = ctx.current_input_and_position_ids()
+                dec = inf_model(ids, pos, None, inference_context=ctx, runtime_gather_output=True)[
+                    :, :2
+                ]
+                seq_logits[0].append(dec[:, 0:1])
+                seq_logits[1].append(dec[:, 1:2])
+            gen_logits = torch.cat(
+                [torch.cat(seq_logits[0], dim=1), torch.cat(seq_logits[1], dim=1)], dim=1
+            ).float()
+            gen_logprobs = torch.log_softmax(gen_logits, dim=-1)
+        del inf_model, ctx
+        Utils.destroy_model_parallel()
+
+        Utils.initialize_model_parallel(1, 1, context_parallel_size=4)
+        model_parallel_cuda_manual_seed(123)
+        tr_cfg = _make_cfg(4)
+        tr_model = (
+            HybridModel(
+                config=tr_cfg,
+                hybrid_stack_spec=gated_delta_product_inference_stack_spec,
+                vocab_size=vocab,
+                max_sequence_length=128,
+                hybrid_layer_pattern="M*M",
+            )
+            .cuda()
+            .bfloat16()
+            .eval()
+        )
+        tr_model.load_state_dict(state_dict)
+        cp_group = parallel_state.get_context_parallel_group()
+        total_len = packed_ids.shape[1]
+        index = tex.thd_get_partitioned_indices(
+            packed.cu_seqlens_q_padded, total_len, 4, cp_group.rank()
+        ).long()
+        with set_batch_invariant_mode(True, backend="te_native"), torch.no_grad():
+            tr_shard = tr_model(
+                input_ids=packed_ids[:, index],
+                position_ids=packed_pos[:, index],
+                attention_mask=None,
+                packed_seq_params=packed,
+                runtime_gather_output=True,
+            ).float()
+            shards = [torch.empty_like(tr_shard) for _ in range(4)]
+            torch.distributed.all_gather(shards, tr_shard.contiguous(), group=cp_group)
+            tr_logits = torch.empty_like(gen_logits)
+            for rank, rank_shard in enumerate(shards):
+                rank_idx = tex.thd_get_partitioned_indices(
+                    packed.cu_seqlens_q_padded, total_len, 4, rank
+                ).long()
+                tr_logits.index_copy_(1, rank_idx, rank_shard)
+            tr_logprobs = torch.log_softmax(tr_logits, dim=-1)
+
+        assert torch.equal(tr_logits, gen_logits)
+        assert torch.equal(tr_logprobs, gen_logprobs)
 
 
 class TestBatchInvariantContextParallelConfig:
