@@ -4471,6 +4471,23 @@ try:
             past_last = _rows_past_last_sequence(grad_output, cu_seqlens, ctx.cp_size)
             return grad_output.masked_fill(past_last, 0), None, None
 
+    class _ZeroRowsPastLastSequence(torch.autograd.Function):
+        """Zeroes the rows at or past cu_seqlens[-1] // cp_size, with a pass-through backward.
+
+        TE's fused THD RoPE leaves those output rows unwritten. Its backward never reads their
+        gradient, so passing it through equals zeroing it and saves a pass.
+        """
+
+        @staticmethod
+        def forward(ctx, out, cu_seqlens, cp_size):
+            """Return out with the rows past the last sequence zeroed."""
+            return out.masked_fill(_rows_past_last_sequence(out, cu_seqlens, cp_size), 0)
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            """Pass the gradient through."""
+            return grad_output, None, None
+
     def fused_apply_rotary_pos_emb_thd(
         t: torch.Tensor,
         cu_seqlens: torch.Tensor,
@@ -4520,7 +4537,7 @@ try:
             )
         # TE leaves the output rows past the last sequence unwritten as well. FP8 attention
         # quantizes them along with the real rows, so zero them.
-        return out.masked_fill(_rows_past_last_sequence(out, cu_seqlens, cp_size), 0)
+        return _ZeroRowsPastLastSequence.apply(out, cu_seqlens, cp_size)
 
 except ImportError:
     pass
