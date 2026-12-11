@@ -9,7 +9,7 @@ import warnings
 from abc import ABC, abstractmethod
 from itertools import chain
 from logging import getLogger
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 import torch
 from typing_extensions import override
@@ -342,6 +342,8 @@ class MegatronOptimizer(ABC):
         self.config = config
         self.init_state_fn = init_state_fn
         self._last_dsa_split_grad_norms = None
+        self._offloaded_main_params: List[Tuple[torch.Tensor, torch.device]] = []
+        self._offloaded_state_tensors: List[Tuple[dict, Any, torch.device]] = []
 
     def get_parameters(self) -> List[torch.nn.Parameter]:
         """
@@ -792,6 +794,32 @@ class MegatronOptimizer(ABC):
         for param_idx, param_state in state_dict['state'].items():
             param_state['step'] = copy.deepcopy(step)
 
+    def _get_offloadable_main_params(self) -> Iterator[torch.Tensor]:
+        """Yield optimizer-owned main parameter tensors safe to offload to CPU.
+
+        Subclasses whose inner ``param_groups`` contain independent optimizer-owned
+        master copies (not live model parameters or views into DDP buffers) override
+        this method to yield those tensors.
+        """
+        return iter(())
+
+    def _iter_offloadable_params(self) -> Iterator[torch.Tensor]:
+        """Yield all optimizer-owned main params (outer wrapper and inner optimizer)."""
+        yield from self._get_offloadable_main_params()
+        iter_inner = getattr(self.optimizer, 'iter_offloadable_params', None)
+        if iter_inner is not None:
+            yield from iter_inner()
+
+    def _iter_offloadable_state_entries(self) -> Iterator[Tuple[dict, Any]]:
+        """Yield ``(state_dict, key)`` entries eligible for CPU offload."""
+        iter_inner = getattr(self.optimizer, 'iter_offloadable_state_entries', None)
+        if iter_inner is not None:
+            yield from iter_inner()
+            return
+        for state_dict in self.optimizer.state.values():
+            for k in state_dict:
+                yield state_dict, k
+
     def offload_to_cpu(self):
         """Function used for RL training.
         Move optimizer state tensors to CPU to free GPU memory during inference."""
@@ -799,16 +827,21 @@ class MegatronOptimizer(ABC):
             self, 'is_stub_optimizer', False
         ):
             log_single_rank(logger, logging.INFO, '[OFFLOAD] moving optimizer state to CPU')
-            # Move all optimizer tensors to CPU while keeping the optimizer instance
-            for param_group in self.optimizer.param_groups:
-                for p in param_group['params']:
-                    if isinstance(p, torch.Tensor) and p.is_cuda:
+            # Move only optimizer-owned main params (not live model params or DDP views).
+            for p in self._iter_offloadable_params():
+                if isinstance(p, torch.Tensor):
+                    # Drop stale main-param grads so they do not stay resident during inference;
+                    # the next training step repopulates them before optimizer.step().
+                    p.grad = None
+                    if p.is_cuda:
+                        self._offloaded_main_params.append((p, p.device))
                         p.data = p.data.cpu()
 
-            for state_dict in self.optimizer.state.values():
-                for k, v in state_dict.items():
-                    if isinstance(v, torch.Tensor) and v.is_cuda:
-                        state_dict[k] = v.cpu()
+            for state_dict, k in self._iter_offloadable_state_entries():
+                v = state_dict.get(k)
+                if isinstance(v, torch.Tensor) and v.is_cuda:
+                    self._offloaded_state_tensors.append((state_dict, k, v.device))
+                    state_dict[k] = v.cpu()
 
             torch.cuda.empty_cache()
 
@@ -819,16 +852,17 @@ class MegatronOptimizer(ABC):
             self, 'is_stub_optimizer', False
         ):
             log_single_rank(logger, logging.INFO, '[RESTORE] moving optimizer state back to GPU')
-            # Move all optimizer tensors back to GPU
-            for param_group in self.optimizer.param_groups:
-                for p in param_group['params']:
-                    if isinstance(p, torch.Tensor) and not p.is_cuda:
-                        p.data = p.data.cuda()
+            # Restore only tensors that were moved to CPU by offload_to_cpu().
+            for p, device in self._offloaded_main_params:
+                if isinstance(p, torch.Tensor) and not p.is_cuda:
+                    p.data = p.data.to(device)
+            self._offloaded_main_params.clear()
 
-            for state_dict in self.optimizer.state.values():
-                for k, v in state_dict.items():
-                    if isinstance(v, torch.Tensor) and not v.is_cuda:
-                        state_dict[k] = v.cuda()
+            for state_dict, k, device in self._offloaded_state_tensors:
+                v = state_dict.get(k)
+                if isinstance(v, torch.Tensor) and not v.is_cuda:
+                    state_dict[k] = v.to(device)
+            self._offloaded_state_tensors.clear()
 
     @staticmethod
     def _filter_and_reorder_param_groups(
@@ -1345,6 +1379,14 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             self.is_stub_optimizer = False
         else:
             self.is_stub_optimizer = True
+
+    def _get_offloadable_main_params(self) -> Iterator[torch.Tensor]:
+        # Only fp32_from_float16_groups are independent optimizer-owned copies;
+        # fp32_from_fp32_groups reference live model nn.Parameters directly.
+        for group in self.fp32_from_float16_groups:
+            for param in group:
+                if param is not None:
+                    yield param
 
     def zero_grad(self, set_to_none=True):
         """We only need to zero the model related parameters, i.e.,
