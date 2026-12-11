@@ -909,9 +909,7 @@ class TestGroupedRollouts:
                 return await super().base_generate(request)
 
         request = GroupedRolloutRequest(
-            num_groups=2,
-            rollouts_per_group=rollouts_per_group,
-            inference_interface=LateInference(),
+            num_groups=2, rollouts_per_group=rollouts_per_group, inference_interface=LateInference()
         )
         # One batch of generation lag: batch 2 is in flight when batch 1 is consumed.
         pipeline = RolloutPipeline(MockGenerator(), request, parallel_generation_tasks=2)
