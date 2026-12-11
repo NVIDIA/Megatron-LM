@@ -17,6 +17,7 @@ from megatron.core.inference.disaggregation.engine import (
 )
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import Status
+from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 
 
 class _DynamicEngine:
@@ -97,6 +98,13 @@ def mock_pipeline(monkeypatch):
     monkeypatch.setattr(factory_module, "DisaggDynamicInferenceEngine", _DisaggEngine)
     configure = MagicMock()
     monkeypatch.setattr(factory_module, "configure_prebuilt_disagg_engine", configure)
+    monkeypatch.setattr(
+        factory_module,
+        "dist",
+        SimpleNamespace(
+            get_world_size=MagicMock(return_value=2), get_rank=MagicMock(return_value=0)
+        ),
+    )
     return context, wrapper_cls, controller, configure
 
 
@@ -125,6 +133,73 @@ def test_builds_and_configures_engine(mock_pipeline, disaggregated):
         configure.assert_called_once_with(engine)
     else:
         configure.assert_not_called()
+    assert config.disaggregation_role == ("prefill" if disaggregated else None)
+
+
+@pytest.mark.parametrize("rank, role", [(0, "prefill"), (1, "decode")])
+def test_disaggregation_role_is_set_before_the_context_is_built(
+    mock_pipeline, monkeypatch, rank, role
+):
+    """The context sizes role-specific buffers (the Mamba prefix cache) from the role."""
+    monkeypatch.setattr(factory_module.dist, "get_rank", MagicMock(return_value=rank))
+    roles_at_build = []
+    monkeypatch.setattr(
+        factory_module,
+        "DynamicInferenceContext",
+        lambda _model_config, inference_config: roles_at_build.append(
+            inference_config.disaggregation_role
+        ),
+    )
+    config = InferenceConfig(
+        disaggregation_shards="tp=1,role=prefill+tp=1,role=decode", enable_prefix_caching=True
+    )
+
+    factory_module.build_dynamic_inference_engine(
+        model=SimpleNamespace(config=MagicMock()),
+        tokenizer="tokenizer",
+        inference_config=config,
+        inference_wrapper_cls=MagicMock(),
+    )
+
+    assert roles_at_build == [role]
+
+
+@pytest.mark.parametrize("default_config", [True, False])
+def test_context_gets_the_hybrid_layer_types(mock_pipeline, default_config):
+    """A config without layer types takes the model's, so a hybrid model's KV cache has planes
+    for its attention layers only."""
+    layer_types = [Symbols.ATTENTION, Symbols.MOE, Symbols.ATTENTION, Symbols.MOE]
+    model = SimpleNamespace(
+        config=MagicMock(), decoder=SimpleNamespace(layer_type_list=layer_types)
+    )
+
+    factory_module.build_dynamic_inference_engine(
+        model=model,
+        tokenizer="tokenizer",
+        inference_config=None if default_config else InferenceConfig(),
+        inference_wrapper_cls=MagicMock(),
+    )
+
+    context_config = factory_module.DynamicInferenceContext.call_args.args[1]
+    assert context_config.layer_type_list == layer_types
+
+
+def test_context_keeps_explicit_layer_types(mock_pipeline):
+    """A config that sets its layer types keeps them."""
+    config = InferenceConfig(layer_type_list=[Symbols.ATTENTION])
+    model = SimpleNamespace(
+        config=MagicMock(), decoder=SimpleNamespace(layer_type_list=[Symbols.MLA])
+    )
+
+    factory_module.build_dynamic_inference_engine(
+        model=model,
+        tokenizer="tokenizer",
+        inference_config=config,
+        inference_wrapper_cls=MagicMock(),
+    )
+
+    context_config = factory_module.DynamicInferenceContext.call_args.args[1]
+    assert context_config.layer_type_list == [Symbols.ATTENTION]
 
 
 def test_disaggregation_rejects_incompatible_engine_override(mock_pipeline):
@@ -148,3 +223,26 @@ def test_disaggregation_rejects_disabled_prefix_caching(mock_pipeline):
             tokenizer="tokenizer",
             inference_config=config,
         )
+
+
+@pytest.mark.parametrize("rank, expected_mamba_gb", [(0, 8.0), (1, None)])
+def test_disaggregation_drops_mamba_prefix_cache_on_decode_shards(
+    mock_pipeline, monkeypatch, rank, expected_mamba_gb
+):
+    """A shared launch's mamba prefix-cache budget applies to prefill, not decode, shards."""
+    _, wrapper_cls, _, _ = mock_pipeline
+    monkeypatch.setattr(
+        factory_module, "dist", SimpleNamespace(get_world_size=lambda: 2, get_rank=lambda: rank)
+    )
+    config = InferenceConfig(
+        disaggregation_shards="tp=1,role=prefill+tp=1,role=decode",
+        enable_prefix_caching=True,
+        prefix_caching_mamba_gb=8.0,
+    )
+    factory_module.build_dynamic_inference_engine(
+        model=SimpleNamespace(config=MagicMock()),
+        tokenizer="tokenizer",
+        inference_config=config,
+        inference_wrapper_cls=wrapper_cls,
+    )
+    assert config.prefix_caching_mamba_gb == expected_mamba_gb
