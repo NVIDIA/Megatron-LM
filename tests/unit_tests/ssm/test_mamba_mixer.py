@@ -1,10 +1,13 @@
 # Copyright (c) 2024-2026, NVIDIA CORPORATION. All rights reserved.
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 from einops import rearrange
 
+from megatron.core.inference.contexts.mamba_replay_metadata import MambaReplayMetadata
 from megatron.core.inference.contexts.static_context import StaticInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_block import HybridStackSubmodules
@@ -386,16 +389,16 @@ class TestMambaMixerDecode:
         return y.reshape(b, 1, H * P), conv_state, ssm_state
 
     @pytest.mark.parametrize(
-        "seq_len, slot_map",
-        [(1, False), (1, True), (3, True)],
-        ids=["batch_order", "slot_map", "speculative"],
+        "seq_len, slot_map, replay",
+        [(1, False, False), (1, True, False), (3, True, False), (3, True, True)],
+        ids=["batch_order", "slot_map", "speculative", "replay_ssm"],
     )
     @pytest.mark.parametrize(
         "D_has_hdim, uniform_D",
         [(False, False), (True, True), (True, False)],
         ids=["per_head_D", "per_channel_uniform_D", "per_channel_D"],
     )
-    def test_decode_matches_reference(self, D_has_hdim, uniform_D, seq_len, slot_map):
+    def test_decode_matches_reference(self, D_has_hdim, uniform_D, seq_len, slot_map, replay):
         config = TransformerConfig(
             hidden_size=256, num_layers=1, num_attention_heads=1, use_cpu_initialization=True
         )
@@ -445,6 +448,23 @@ class TestMambaMixerDecode:
         if speculative:
             int_conv_state = torch.zeros(num_slots, seq_len, *conv_shape, device="cuda")
             int_ssm_state = torch.zeros(num_slots, seq_len, *ssm_shape, device="cuda")
+        # ReplaySSM instead keeps the SSM state as a checkpoint plus a per-slot ring of the
+        # inputs cached since, and computes the outputs from both. The rings start empty. It
+        # keeps no SSM state per token, and a step that does not flush, like this one, leaves
+        # the checkpoint untouched.
+        replay_context = ssm_state_before = None
+        if replay:
+            mamba_replay = MambaReplayMetadata(
+                num_speculative_tokens=seq_len - 1,
+                buffer_len=8,
+                conv_states_shape=conv_shape,
+                ssm_states_shape=ssm_shape,
+                conv_states_dtype=conv_state.dtype,
+            )
+            mamba_replay.allocate(num_layers=1, num_slots=num_slots, device=conv_state.device)
+            replay_context = SimpleNamespace(mamba_replay=mamba_replay, layer_map={0: 0})
+            int_ssm_state = None
+            ssm_state_before = ssm_state.clone()
 
         # The reference decodes one token at a time on each request's slot.
         conv_state_ref, ssm_state_ref = conv_state.double(), ssm_state.double()
@@ -466,17 +486,22 @@ class TestMambaMixerDecode:
                 batch_indices=batch_indices,
                 intermediate_conv_state=int_conv_state,
                 intermediate_ssm_state=int_ssm_state,
+                replay_context=replay_context,
             )
 
         # fp32 kernels against the float64 reference. The whole state pool is compared, so a
         # write to a slot outside the step is caught too.
         tols = dict(atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(conv_state.double(), conv_state_ref, **tols)
-        torch.testing.assert_close(ssm_state.double(), ssm_state_ref, **tols)
+        if replay:
+            assert torch.equal(ssm_state, ssm_state_before)
+        else:
+            torch.testing.assert_close(ssm_state.double(), ssm_state_ref, **tols)
         if speculative:
             torch.testing.assert_close(
                 int_conv_state[slots].double(), torch.stack(int_conv_state_ref, dim=1), **tols
             )
+        if int_ssm_state is not None:
             torch.testing.assert_close(
                 int_ssm_state[slots].double(), torch.stack(int_ssm_state_ref, dim=1), **tols
             )

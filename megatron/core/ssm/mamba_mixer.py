@@ -1612,7 +1612,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
                 d_inner=self.d_inner_local_tp,
                 ngroups=self.ngroups_local_tp,
                 dstate=self.d_state,
-                D=self.D.unsqueeze(-1).expand(self.nheads_local_tp, self.headdim),
+                D=self.get_ssm_D(self.D, per_channel=True),
                 z=z_replay,
                 dt_bias=self.dt_bias,
                 dt_softplus=True,
