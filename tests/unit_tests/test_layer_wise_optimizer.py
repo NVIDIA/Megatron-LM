@@ -1,4 +1,4 @@
-# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import os
 from contextlib import nullcontext
@@ -220,9 +220,9 @@ def test_layerwise_offload_rejects_multiple_nonempty_muon_children():
 def test_layerwise_offload_rejects_padded_param_layout(monkeypatch):
     """Chunked optimizer-state offload is wired for the compact LayerWise layout only.
 
-    ``OptimizerConfig`` already rejects the padded layout with Muon offload; the optimizer
-    rejects it explicitly as well so a config assembled past ``__post_init__`` cannot reach
-    the offload lifecycle with a layout that has no fp32-master staging point.
+    ``OptimizerConfig.validate()`` already rejects the padded layout with Muon offload; the
+    optimizer rejects it explicitly as well so an unvalidated config cannot reach the offload
+    lifecycle with a layout that has no fp32-master staging point.
     """
 
     from megatron.core.optimizer.emerging_optimizers import TensorParallelMuon
@@ -234,12 +234,12 @@ def test_layerwise_offload_rejects_padded_param_layout(monkeypatch):
             self.fp32_from_float16_groups = [[]]
             self._optimizer_state_offloader = None
 
-    def fake_shard_params(self, optimizers, full_param_layouts=None, model_chunks=None):
+    def fake_shard_params(self, optimizers, full_param_layouts=None, param_sort_keys=None):
         self.dp_cp_params_list = []
         self.expt_dp_params_list = []
 
     raw_optimizer = object.__new__(TensorParallelMuon)
-    raw_optimizer.param_groups = [{"params": [object()]}]
+    raw_optimizer.param_groups = [{"params": [torch.nn.Parameter(torch.empty(1))]}]
 
     monkeypatch.setattr(
         "megatron.core.optimizer.layer_wise_optimizer.Float16OptimizerWithFloat16Params",
@@ -253,35 +253,104 @@ def test_layerwise_offload_rejects_padded_param_layout(monkeypatch):
         chunked_optimizer_state_offload=True,
         optimizer_state_offload_fraction=1.0,
         overlap_param_gather=False,
-        use_layer_wise_param_layout=False,
+        layer_wise_param_layout="padded",
     )
-    # Flip the layout after construction: __post_init__ rejects the combination itself.
-    config.use_layer_wise_param_layout = True
+    # The layout follows the DDP wrapping: a chunk wrapped with the distributed optimizer and
+    # without compact LayerWise buffers is padded. Direct construction is always compact.
+    model_chunk = SimpleNamespace(
+        ddp_config=SimpleNamespace(
+            use_distributed_optimizer=True,
+            overlap_param_gather=False,
+            reuse_grad_buf_for_mxfp8_param_ag=False,
+        ),
+        full_param_layout=None,
+        config=SimpleNamespace(cuda_graph_impl="none"),
+    )
 
     with pytest.raises(ValueError, match="requires the compact LayerWise layout"):
-        LayerWiseDistributedOptimizer([raw_optimizer], config)
+        LayerWiseDistributedOptimizer([raw_optimizer], config, model_chunks=[model_chunk])
 
 
 def test_layerwise_param_sync_subset_excludes_distopt_buckets():
-    """Forced pre-forward sync must leave sibling DistributedOptimizer buckets untouched."""
+    """Forced pre-forward sync must leave sibling DistributedOptimizer buckets untouched
+    and pin force-synced LayerWise buckets against aligned VPP re-dispatch."""
 
     layerwise_param = SimpleNamespace(is_managed_by_layer_wise_optimizer=True)
     distopt_param = SimpleNamespace(is_managed_by_layer_wise_optimizer=False)
-    layerwise_group = SimpleNamespace(buckets=[SimpleNamespace(params_list=[layerwise_param])])
-    distopt_group = SimpleNamespace(buckets=[SimpleNamespace(params_list=[distopt_param])])
+    layerwise_group = SimpleNamespace(
+        buckets=[SimpleNamespace(params_list=[layerwise_param])],
+        param_gather_pinned_before_master_offload=False,
+    )
+    distopt_group = SimpleNamespace(
+        buckets=[SimpleNamespace(params_list=[distopt_param])],
+        param_gather_pinned_before_master_offload=False,
+    )
     calls = []
     model_chunk = SimpleNamespace(
         bucket_groups=[layerwise_group, distopt_group],
         expert_parallel_bucket_groups=[],
         _start_bucket_group_param_sync=lambda group, force_sync: calls.append((group, force_sync)),
     )
-    optimizer = SimpleNamespace(model_chunks=[model_chunk])
+    optimizer = SimpleNamespace(
+        model_chunks=[model_chunk],
+        optimizer_state_offload_requires_pre_forward_param_sync=lambda: True,
+    )
 
     LayerWiseDistributedOptimizer.start_param_sync_for_bucket_group_subset(
         optimizer, force_sync=True
     )
 
     assert calls == [(layerwise_group, True)]
+    assert layerwise_group.param_gather_pinned_before_master_offload is True
+    assert distopt_group.param_gather_pinned_before_master_offload is False
+
+
+def test_ddp_start_param_sync_skips_pinned_layerwise_buckets_and_selective_reset():
+    """Pinned LayerWise buckets stay skipped on regular start_param_sync and survive
+    a sibling optimizer's selective reset_param_sync_dispatch_state(bucket_groups=...)."""
+
+    pinned_layerwise = SimpleNamespace(
+        param_gather_pinned_before_master_offload=True,
+        param_gather_dispatched=True,
+        param_gather_handle=None,
+    )
+    distopt_group = SimpleNamespace(
+        param_gather_pinned_before_master_offload=False,
+        param_gather_dispatched=True,
+        param_gather_handle=None,
+    )
+    dispatched = []
+    ddp = SimpleNamespace(
+        bucket_groups=[pinned_layerwise, distopt_group],
+        expert_parallel_bucket_groups=[],
+        _start_bucket_group_param_sync=lambda group, force_sync=False: dispatched.append(
+            (group, force_sync)
+        ),
+    )
+
+    # Selective reset clears only DistOpt; LayerWise stays dispatched and pinned.
+    DistributedDataParallel.reset_param_sync_dispatch_state(ddp, bucket_groups=[distopt_group])
+    assert distopt_group.param_gather_dispatched is False
+    assert pinned_layerwise.param_gather_dispatched is True
+    assert pinned_layerwise.param_gather_pinned_before_master_offload is True
+
+    # Regular start_param_sync skips pinned completed LayerWise bucket, dispatches DistOpt.
+    DistributedDataParallel.start_param_sync(ddp)
+    assert dispatched == [(distopt_group, False)]
+
+    # Explicit force_sync and force_dispatch still visit pinned buckets.
+    dispatched.clear()
+    DistributedDataParallel.start_param_sync(ddp, force_sync=True)
+    assert dispatched == [(pinned_layerwise, True), (distopt_group, True)]
+
+    dispatched.clear()
+    DistributedDataParallel.start_param_sync(ddp, force_dispatch=True)
+    assert dispatched == [(pinned_layerwise, False), (distopt_group, False)]
+
+    # Unfiltered reset clears pin as well.
+    DistributedDataParallel.reset_param_sync_dispatch_state(ddp)
+    assert pinned_layerwise.param_gather_dispatched is False
+    assert pinned_layerwise.param_gather_pinned_before_master_offload is False
 
 
 def test_outer_chain_only_syncs_children_requiring_master_before_offload():

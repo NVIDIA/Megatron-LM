@@ -3236,10 +3236,23 @@ def train_step(
         chunked_optimizer_state_offload
         and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
     )
-    delay_master_offload_for_param_buffer = (
-        chunked_optimizer_state_offload
-        and args.reuse_grad_buf_for_mxfp8_param_ag
-        and args.overlap_param_gather
+    # A model component's DDP config may differ from the global args. Check the
+    # DistributedOptimizer config that owns the buffers and hooks; non-overlapped
+    # optimizers stage during optimizer.step().
+    optimizer_instances = getattr(optimizer, 'chained_optimizers', [optimizer])
+    mxfp8_overlap_optimizers = [
+        optim_instance
+        for optim_instance in optimizer_instances
+        if (
+            isinstance(optim_instance, DistributedOptimizer)
+            and optim_instance.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+            and optim_instance.ddp_config.overlap_param_gather
+        )
+    ]
+    # The MXFP8 param-buffer staging of a DistributedOptimizer reads its masters after the grad
+    # buffers are zeroed; follow each optimizer's own DDP config, like that staging does.
+    delay_master_offload_for_param_buffer = chunked_optimizer_state_offload and bool(
+        mxfp8_overlap_optimizers
     )
     if chunked_optimizer_state_offload:
         # Prefetch masters and the first state chunk as late as possible so H2D overlaps
@@ -3343,19 +3356,6 @@ def train_step(
         # and subsequent param_data zero are baked into the graph and replay
         # unconditionally. We must populate param_data so the replayed AG gathers
         # correct weights, even when forward pre-hooks are disabled.
-        # A model component's DDP config may differ from the global args. Check the
-        # DistributedOptimizer config that owns the buffers and hooks; non-overlapped
-        # optimizers stage during optimizer.step().
-        optimizer_instances = getattr(optimizer, 'chained_optimizers', [optimizer])
-        mxfp8_overlap_optimizers = [
-            optim_instance
-            for optim_instance in optimizer_instances
-            if (
-                isinstance(optim_instance, DistributedOptimizer)
-                and optim_instance.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
-                and optim_instance.ddp_config.overlap_param_gather
-            )
-        ]
         if mxfp8_overlap_optimizers:
             # Check if forward_pre_hook is enabled by checking if hooks are registered.
             forward_pre_hook_enabled = len(model[0].remove_forward_pre_hook_handles) > 0

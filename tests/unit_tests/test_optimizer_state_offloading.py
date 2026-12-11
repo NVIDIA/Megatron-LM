@@ -2,7 +2,6 @@
 
 """Unit tests for chunked optimizer state and master-weight offload."""
 
-import dataclasses
 import logging
 import sys
 from contextlib import nullcontext
@@ -69,48 +68,19 @@ def model_parallel_context():
         Utils.destroy_model_parallel()
 
 
-def test_legacy_flag_warns_and_enables_chunked_offload():
-    """OptimizerConfig retains and normalizes the deprecated compatibility field."""
-
-    with pytest.warns(FutureWarning, match='offload_optimizer_states is deprecated'):
-        config = OptimizerConfig(
-            optimizer='adam', use_distributed_optimizer=True, offload_optimizer_states=True
-        )
-
-    assert not config.offload_optimizer_states
-    assert config.chunked_optimizer_state_offload
-
-    with mock.patch("megatron.core.optimizer.optimizer_config.warnings.warn") as warn:
-        copied_config = dataclasses.replace(config)
-
-    warn.assert_not_called()
-    assert not copied_config.offload_optimizer_states
-    assert copied_config.chunked_optimizer_state_offload
-
-
-def test_legacy_flag_uses_user_facing_optimizer_error():
-    """An unsupported legacy invocation names the deprecated CLI alias in its failure."""
-
-    with (
-        pytest.warns(FutureWarning, match='offload_optimizer_states is deprecated'),
-        pytest.raises(AssertionError, match='deprecated --offload-optimizer-states alias'),
-    ):
-        OptimizerConfig(optimizer='sgd', offload_optimizer_states=True)
-
-
 def test_chunked_optimizer_state_offload_config_accepts_supported_optimizers():
     """OptimizerConfig accepts the supported Adam and compact LayerWise Muon modes."""
 
     OptimizerConfig(
         optimizer='adam', use_distributed_optimizer=True, chunked_optimizer_state_offload=True
-    )
+    ).validate()
     OptimizerConfig(
         optimizer='muon',
         bf16=True,
         use_layer_wise_distributed_optimizer=True,
-        use_layer_wise_param_layout=False,
+        layer_wise_param_layout='compact',
         chunked_optimizer_state_offload=True,
-    )
+    ).validate()
 
 
 def test_chunked_optimizer_state_offload_fraction_zero_is_a_noop():
@@ -119,6 +89,7 @@ def test_chunked_optimizer_state_offload_fraction_zero_is_a_noop():
     config = OptimizerConfig(
         optimizer='sgd', chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=0.0
     )
+    config.validate()
 
     assert config.chunked_optimizer_state_offload
     assert config.optimizer_state_offload_fraction == 0.0
@@ -130,24 +101,67 @@ def test_chunked_optimizer_state_offload_fraction_zero_is_a_noop():
         ({'optimizer': 'sgd'}, 'currently supports Adam and Muon'),
         ({'use_distributed_optimizer': False}, 'requires use_distributed_optimizer'),
         (
-            {'optimizer': 'muon', 'use_layer_wise_distributed_optimizer': True},
+            {
+                'optimizer': 'muon',
+                'use_layer_wise_distributed_optimizer': True,
+                'layer_wise_param_layout': 'compact',
+            },
             'currently requires bf16',
         ),
-        (
-            {'use_layer_wise_distributed_optimizer': True},
-            'Adam optimizer state offload does not support',
-        ),
-        ({'optimizer': 'muon', 'bf16': True}, 'requires LayerWiseDistributedOptimizer'),
         (
             {
                 'optimizer': 'muon',
                 'bf16': True,
                 'use_layer_wise_distributed_optimizer': True,
-                'use_layer_wise_param_layout': True,
+                'layer_wise_param_layout': 'padded',
             },
-            '--use-layer-wise-param-layout to be disabled',
+            'requires the compact LayerWise layout',
         ),
-        ({'optimizer_cpu_offload': True}, 'optimizer_cpu_offload are mutually exclusive'),
+        (
+            {
+                'optimizer': 'muon',
+                'bf16': True,
+                'use_layer_wise_distributed_optimizer': True,
+                'layer_wise_param_layout': 'compact',
+                'muon_tp_mode': 'layer_sharded',
+                'muon_split_qkv': False,
+            },
+            'does not support.*layer_sharded',
+        ),
+        (
+            {
+                'optimizer': 'muon',
+                'bf16': True,
+                'use_layer_wise_distributed_optimizer': True,
+                'layer_wise_param_layout': 'compact',
+                'muon_tp_mode': 'duplicated',
+                'muon_expert_tp_mode': 'layer_sharded',
+            },
+            'does not support.*layer_sharded',
+        ),
+        (
+            {
+                'optimizer': 'muon',
+                'bf16': True,
+                'use_layer_wise_distributed_optimizer': True,
+                'layer_wise_param_layout': 'compact',
+                'muon_tp_mode': 'duplicated',
+                'muon_expert_tp_mode': 'distributed',
+            },
+            'does not support hybrid Muon TP modes',
+        ),
+        (
+            {'use_layer_wise_distributed_optimizer': True},
+            'Adam optimizer state offload does not support',
+        ),
+        (
+            {'optimizer': 'muon', 'bf16': True, 'use_distributed_optimizer': False},
+            'requires LayerWiseDistributedOptimizer',
+        ),
+        (
+            {'optimizer_cpu_offload': True, 'use_precision_aware_optimizer': True},
+            'optimizer_cpu_offload are mutually exclusive',
+        ),
         ({'optimizer_state_offload_chunk_size_mb': -1}, 'must be non-negative'),
         ({'optimizer_state_offload_fraction': 1.1}, 'must be in'),
         ({'optimizer_cuda_graph': True}, 'does not support optimizer CUDA graphs'),
@@ -163,15 +177,14 @@ def test_chunked_optimizer_state_offload_config_rejects_unsupported_modes(overri
     }
     config_kwargs.update(overrides)
     with pytest.raises(AssertionError, match=error):
-        OptimizerConfig(**config_kwargs)
+        OptimizerConfig(**config_kwargs).validate()
 
 
 @pytest.mark.parametrize(
-    ("flag_name", "chunk_size_mb", "expects_unbounded_window_warning"),
-    [("chunked_optimizer_state_offload", 1, False), ("offload_optimizer_states", 0, True)],
+    ("chunk_size_mb", "expects_unbounded_window_warning"), [(1, False), (0, True)]
 )
 def test_training_args_reject_async_save_with_chunked_state_offload(
-    monkeypatch, flag_name, chunk_size_mb, expects_unbounded_window_warning
+    monkeypatch, chunk_size_mb, expects_unbounded_window_warning
 ):
     """Reusable canonical CPU buffers cannot be handed to a background checkpoint writer."""
 
@@ -189,7 +202,7 @@ def test_training_args_reject_async_save_with_chunked_state_offload(
     args.tokenizer_type = 'NullTokenizer'
     args.optimizer = 'adam'
     args.use_distributed_optimizer = True
-    setattr(args, flag_name, True)
+    args.chunked_optimizer_state_offload = True
     args.optimizer_state_offload_chunk_size_mb = chunk_size_mb
     args.ckpt_format = 'torch_dist'
     args.async_save = True
@@ -276,13 +289,64 @@ def test_training_args_accept_deprecated_dist_muon_offload(monkeypatch):
     args.optimizer = 'dist_muon'
     args.use_distributed_optimizer = False
     args.chunked_optimizer_state_offload = True
+    args.layer_wise_param_layout = 'compact'
     args.ckpt_format = 'torch_dist'
 
     validated_args = validate_args(args)
 
-    assert validated_args.optimizer == 'muon'
-    assert validated_args.use_layer_wise_distributed_optimizer
-    assert not validated_args.use_distributed_optimizer
+    assert validated_args.optimizer == 'dist_muon'
+    opt_config = OptimizerConfig(
+        optimizer=validated_args.optimizer,
+        bf16=True,
+        use_distributed_optimizer=validated_args.use_distributed_optimizer,
+        layer_wise_param_layout=validated_args.layer_wise_param_layout,
+        chunked_optimizer_state_offload=validated_args.chunked_optimizer_state_offload,
+    )
+    opt_config.validate()
+    opt_config.finalize_optimizer_config()
+    assert opt_config.optimizer == 'muon'
+    assert opt_config.use_layer_wise_distributed_optimizer
+
+
+@pytest.mark.parametrize(
+    ("mutate", "error"),
+    [
+        (
+            lambda cfg: setattr(cfg.checkpoint, "async_save", True)
+            or setattr(cfg.checkpoint, "use_persistent_ckpt_worker", True),
+            "does not support --async-save",
+        ),
+        (
+            lambda cfg: setattr(cfg.checkpoint, "ckpt_format", "torch"),
+            "requires --ckpt-format torch_dist",
+        ),
+        (
+            lambda cfg: setattr(cfg.checkpoint, "ckpt_convert_format", "torch")
+            or setattr(cfg.checkpoint, "ckpt_convert_save", "/tmp/convert")
+            or setattr(cfg.checkpoint, "load", "/tmp/load"),
+            "requires --ckpt-convert-format torch_dist",
+        ),
+        (
+            lambda cfg: setattr(cfg.model.transformer, "cuda_graph_impl", "full_iteration"),
+            "does not support full-iteration CUDA graphs",
+        ),
+    ],
+)
+def test_config_container_validates_chunked_state_offload_cross_config_rules(
+    run_config, mutate, error
+):
+    """Native PretrainConfigContainer validation enforces the same offload invariants."""
+
+    run_config.optimizer.optimizer = "adam"
+    run_config.optimizer.use_distributed_optimizer = True
+    run_config.optimizer.chunked_optimizer_state_offload = True
+    run_config.optimizer.optimizer_state_offload_chunk_size_mb = 1
+    run_config.checkpoint.ckpt_format = "torch_dist"
+    run_config.validate()
+
+    mutate(run_config)
+    with pytest.raises(AssertionError, match=error):
+        run_config.validate()
 
 
 @pytest.mark.parametrize(
