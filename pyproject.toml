@@ -258,9 +258,13 @@ link-mode = "copy"
 # For instance, when installing into a PyTorch base image, we don't want to install torch,
 # torchvision, and triton.
 override-dependencies = [
-    "torch; sys_platform == 'never'",
+    # torch and triton come from the NGC PyTorch base image and are never installed by uv. Pin
+    # their lock entries to the public releases matching docker/.ngc_version.dev (26.11 ships
+    # torch 2.15.0a0 and triton 3.9.0) so uv.lock records what runs. Update with the base image.
+    "torch==2.15.0; sys_platform == 'never'",
+    # The 26.11 base image ships torchvision 0.30.0a0, which has no public release to pin.
     "torchvision; sys_platform == 'never'",
-    "triton; sys_platform == 'never'",
+    "triton==3.9.0; sys_platform == 'never'",
     "filelock>=4.2.1",  # CVE-2026-112940; multi-storage-client 0.51 caps filelock below 4
     "tilelang==0.1.13",
     "apache-tvm-ffi==0.1.12",
