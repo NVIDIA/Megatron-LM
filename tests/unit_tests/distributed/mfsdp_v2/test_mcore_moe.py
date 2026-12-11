@@ -100,6 +100,7 @@ def test_full_recompute_prefetches_routed_experts(process_group_collections, pre
         moe_router_topk=2,
         moe_ffn_hidden_size=128,
         moe_shared_expert_intermediate_size=128,
+        add_bias_linear=False,
         moe_grouped_gemm=True,
         moe_token_dispatcher_type="alltoall",
         hidden_dropout=0.0,
