@@ -204,3 +204,80 @@ def test_sparse_indexer_backward_requests_global_ids(monkeypatch, keyword_style)
             return {"topk_indices_global": kwargs.get("topk_indices_global", False)}
 
     assert _sparse_backward_call(monkeypatch, wrapper) == {"topk_indices_global": True}
+
+
+def test_topk_tie_break_keeps_historical_call_when_unset(monkeypatch):
+    """A wrapper without tie_break still works when policy is unset and resolved mode is 0."""
+    seen = {}
+
+    def historical(scores, seq_lens, top_k, next_n=1, return_val=True):
+        del scores, seq_lens, next_n, return_val
+        seen["called"] = True
+        return {"indices": torch.zeros((1, top_k), dtype=torch.int32), "values": None}
+
+    monkeypatch.setattr(
+        dsa_cudnn_kernels, "_cudnn_dsa", types.SimpleNamespace(indexer_top_k_wrapper=historical)
+    )
+    result = dsa_cudnn_kernels._indexer_top_k_wrapper_chunked(
+        torch.zeros((1, 4), dtype=torch.float32),
+        torch.tensor([4], dtype=torch.int32),
+        topk_k=4,
+        return_topk_scores=False,
+        topk_tie_break=None,
+    )
+    assert seen["called"] is True
+    assert result["indices"].shape == (1, 4)
+
+
+@pytest.mark.parametrize(("topk_k", "topk_tie_break"), [(2, None), (4, 0), (4, 1), (4, 2)])
+def test_topk_tie_break_fails_closed_on_historical_wrapper(monkeypatch, topk_k, topk_tie_break):
+    """Explicit or non-zero tie-break policies fail closed when wrapper lacks tie_break."""
+
+    def historical(scores, seq_lens, top_k, next_n=1, return_val=True):
+        raise AssertionError("must not be called")
+
+    monkeypatch.setattr(
+        dsa_cudnn_kernels, "_cudnn_dsa", types.SimpleNamespace(indexer_top_k_wrapper=historical)
+    )
+    with pytest.raises(RuntimeError, match="nvidia-cudnn-frontend >= 1.31.0"):
+        dsa_cudnn_kernels._indexer_top_k_wrapper_chunked(
+            torch.zeros((1, 4), dtype=torch.float32),
+            torch.tensor([4], dtype=torch.int32),
+            topk_k=topk_k,
+            return_topk_scores=False,
+            topk_tie_break=topk_tie_break,
+        )
+
+
+@pytest.mark.parametrize("keyword_style", ["named", "var_keyword"])
+@pytest.mark.parametrize("topk_tie_break", [0, 1, 2])
+def test_topk_tie_break_forwards_policy_to_supported_wrapper(
+    monkeypatch, keyword_style, topk_tie_break
+):
+    """Wrappers that declare tie_break or **kwargs receive the resolved tie_break policy."""
+    seen = {}
+    if keyword_style == "named":
+
+        def wrapper(scores, seq_lens, top_k, next_n=1, return_val=True, tie_break=0):
+            del scores, seq_lens, next_n, return_val
+            seen["tie_break"] = tie_break
+            return {"indices": torch.zeros((1, top_k), dtype=torch.int32), "values": None}
+
+    else:
+
+        def wrapper(scores, seq_lens, top_k, **kwargs):
+            del scores, seq_lens
+            seen["tie_break"] = kwargs["tie_break"]
+            return {"indices": torch.zeros((1, top_k), dtype=torch.int32), "values": None}
+
+    monkeypatch.setattr(
+        dsa_cudnn_kernels, "_cudnn_dsa", types.SimpleNamespace(indexer_top_k_wrapper=wrapper)
+    )
+    dsa_cudnn_kernels._indexer_top_k_wrapper_chunked(
+        torch.zeros((1, 4), dtype=torch.float32),
+        torch.tensor([4], dtype=torch.int32),
+        topk_k=2,
+        return_topk_scores=False,
+        topk_tie_break=topk_tie_break,
+    )
+    assert seen["tie_break"] == topk_tie_break
