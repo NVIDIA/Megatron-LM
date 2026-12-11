@@ -29,6 +29,7 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling.model import DeepSeek
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 from tests.unit_tests.bridge.deepseek import deepseek_v41_reference as reference
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
@@ -534,11 +535,60 @@ class TestDeepSeekV41ToyConversion:
             # The replay repeats the same operations, up to Transformer Engine's GEMM noise.
             assert _relative_max_diff(recomputed[name].float(), gradient.float()) < 1e-3, name
 
+    @pytest.mark.parametrize("recompute", [False, True], ids=["plain", "recompute"])
+    @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+    def test_indexer_loss_trains_the_indexer_through_the_stack(
+        self, tmp_path_dist_ckpt, monkeypatch, recompute, sparse
+    ):
+        """The supervision loss rides on the activations and reaches only the indexers."""
+        # Core keeps the loss scale on the class; without a schedule it defaults to one.
+        monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
+        name = f"deepseek_v41_indexer_{int(recompute)}{int(sparse)}"
+        with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            gradients = []
+            for coefficient in (0.0, 0.5):
+                config = bridge.get_model_config()
+                config.params_dtype = torch.float32
+                config.bf16 = config.fp16 = False
+                config.pipeline_dtype = config.autocast_dtype = torch.float32
+                config.gradient_accumulation_fusion = False
+                config.dsa_indexer_loss_coeff = coefficient
+                config.dsa_indexer_use_sparse_loss = sparse
+                if recompute:
+                    config.recompute_granularity, config.recompute_method = "full", "uniform"
+                    config.recompute_num_layers = 3
+                model = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)[
+                    0
+                ].train()
+                torch.manual_seed(7)
+                input_ids = torch.randint(0, VOCAB, (2, 21), device="cuda")
+                position_ids = torch.arange(21, device="cuda").unsqueeze(0).expand(2, -1)
+                logits = model(input_ids, position_ids, None, runtime_gather_output=True)
+                logits.float().square().mean().backward()
+                gradients.append(
+                    {name: parameter.grad for name, parameter in model.named_parameters()}
+                )
+        frozen, trained = gradients
+        indexer = [name for name in trained if ".indexer." in name]
+        assert len(indexer) == 10  # two Full layers (four tensors each) and one Reindex layer (two)
+        for name in indexer:
+            assert frozen[name] is None
+            assert torch.isfinite(trained[name]).all() and bool(trained[name].abs().sum() > 0)
+        for name, gradient in frozen.items():
+            if name not in indexer:
+                assert _relative_max_diff(trained[name].float(), gradient.float()) < 1e-3, name
+
     @pytest.mark.parametrize(("pp_size", "vpp_size"), [(2, None), (2, 2)], ids=["pp2", "pp2-vpp2"])
     def test_pipeline_stages_match_the_reference(
         self, tmp_path_dist_ckpt, monkeypatch, pp_size, vpp_size
     ):
         """The state crosses real pipeline stages: losses and gradients match one stage."""
+        # The schedule publishes the indexer loss scale; start from Core's unset state.
+        monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
         world_size, rank = torch.distributed.get_world_size(), torch.distributed.get_rank()
         if world_size % pp_size:
             pytest.skip(f"needs a world size that is a multiple of {pp_size}, got {world_size}")
@@ -557,6 +607,8 @@ class TestDeepSeekV41ToyConversion:
             config.gradient_accumulation_fusion = False
             config.pipeline_model_parallel_size = pp_size
             config.virtual_pipeline_model_parallel_size = vpp_size
+            # Every stage also trains its indexers; that must not disturb the trunk.
+            config.dsa_indexer_loss_coeff = 0.1
             models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
         assert len(models) == (vpp_size or 1)
         for model in models:

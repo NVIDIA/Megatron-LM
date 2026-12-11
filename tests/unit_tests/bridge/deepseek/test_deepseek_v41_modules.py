@@ -141,6 +141,7 @@ class _LocalStack(torch.nn.Module):
         n = config.mhc_num_residual_streams
         streams = sd["embed.weight"][input_ids].repeat(1, 1, n)
         state, pre_mix = sparse_attention.CSA2State(), None
+        self.last_state = state
         for block in range(reference.depth(config)):
             prefix = f"layers.{block}."
             if str(block) in self.engrams:
@@ -198,6 +199,47 @@ def test_gradients_reach_every_trainable_parameter_and_skip_the_indexer(stack):
             assert not parameter.requires_grad and parameter.grad is None, name
         else:
             assert parameter.grad is not None and bool(parameter.grad.abs().sum() > 0), name
+
+
+@pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
+def test_indexer_loss_trains_the_indexer_and_nothing_else(sparse):
+    torch.manual_seed(7)
+    config = _config()
+    constants = reference.engram_constants(config, torch.randint(0, VOCAB // 2, (VOCAB,)))
+    sd = reference.released_state(config, VOCAB, constants, dense_ffn_width=64)
+    frozen = _LocalStack(config, constants, sd)
+    config.dsa_indexer_loss_coeff, config.dsa_indexer_use_sparse_loss = 0.5, sparse
+    trained = _LocalStack(config, constants, sd)
+    input_ids = torch.randint(0, VOCAB, (2, 13))
+
+    output = trained(input_ids)
+    # Supervising the indexer does not change what it selects.
+    torch.testing.assert_close(output, frozen(input_ids), rtol=0, atol=0)
+    assert frozen.last_state.indexer_loss is None
+    loss = trained.last_state.indexer_loss
+    assert loss.dtype == torch.float32 and loss.ndim == 0 and float(loss) > 0
+
+    loss.backward()
+    for name, parameter in trained.named_parameters():
+        if ".indexer." in name:
+            # Reindex layers reach the index keys of their KV source through the shared state.
+            assert parameter.grad is not None and bool(parameter.grad.abs().sum() > 0), name
+        else:
+            assert parameter.grad is None, name
+
+    # The loss leaves the gradients of the language-model objective alone.
+    trained.zero_grad(set_to_none=True)
+    trained(input_ids).square().mean().backward()
+    frozen(input_ids).square().mean().backward()
+    for (name, parameter), reference_parameter in zip(
+        trained.named_parameters(), frozen.parameters()
+    ):
+        if ".indexer." not in name:
+            torch.testing.assert_close(parameter.grad, reference_parameter.grad, rtol=0, atol=0)
+
+    with torch.no_grad():
+        trained(input_ids)
+    assert trained.last_state.indexer_loss is None
 
 
 def test_reuse_layer_requires_a_published_source():

@@ -325,3 +325,60 @@ def test_compressed_token_map_merges_tokens_that_normalize_alike():
     assert lookup[5] == lookup[6]
     assert len({lookup[0], lookup[3], lookup[4], lookup[5]}) == 4
     assert size == 4 and len(lookup) == len(vocab)
+
+
+@pytest.mark.parametrize("with_padding", [False, True])
+def test_indexer_supervision_loss_matches_the_definition(with_padding):
+    """KL from the attention's mass on the supervised compressed keys to the indexer's softmax."""
+    torch.manual_seed(21)
+    batch, seq, heads, dim, positions, window, scale = 2, 9, 3, 6, 4, 3, 0.4
+    scores = torch.randn(batch, seq, positions, requires_grad=True)
+    supervised = torch.rand(batch, seq, positions) < 0.6
+    supervised[0, 0] = False  # a query with nothing to learn from
+    supervised[1, 3] = True  # and one supervised on everything
+    query = torch.randn(batch, seq, heads, dim)
+    window_kv = torch.randn(batch, seq, dim)
+    compressed_kv = torch.randn(batch, positions, dim)
+    sink = torch.randn(heads)
+    valid = torch.ones(batch, seq, dtype=torch.bool)
+    if with_padding:
+        valid[1, 6:] = False
+
+    expected = torch.zeros(())
+    for b in range(batch):
+        for t in range(seq):
+            keys = supervised[b, t].nonzero().flatten()
+            if not keys.numel() or not valid[b, t]:
+                continue
+            target = torch.zeros(keys.numel())
+            for h in range(heads):
+                to_keys = scale * compressed_kv[b, keys] @ query[b, t, h]
+                to_window = scale * window_kv[b, max(0, t - window + 1) : t + 1] @ query[b, t, h]
+                denominator = sink[h].exp() + to_window.exp().sum() + to_keys.exp().sum()
+                target += to_keys.exp() / denominator
+            target = target / target.sum()
+            student = scores[b, t, keys].log_softmax(dim=0)
+            expected = expected + (target * (target.clamp_min(1e-10).log() - student)).sum()
+
+    actual = ops.indexer_supervision_loss(
+        scores,
+        supervised,
+        query,
+        window_kv,
+        compressed_kv,
+        sink,
+        window,
+        scale,
+        valid if with_padding else None,
+    )
+    torch.testing.assert_close(actual, expected.detach(), rtol=1e-5, atol=1e-5)
+    (gradient,) = torch.autograd.grad(actual, scores)
+    (expected_gradient,) = torch.autograd.grad(expected, scores)
+    assert torch.isfinite(gradient).all()
+    torch.testing.assert_close(gradient, expected_gradient, rtol=1e-4, atol=1e-6)
+
+
+def test_selected_positions_mask_marks_the_kept_positions():
+    selected = torch.tensor([[[7, 9, -1], [-1, -1, -1]]])
+    mask = ops.selected_positions_mask(selected, offset=6, positions=5)
+    assert mask.tolist() == [[[False, True, False, True, False], [False] * 5]]

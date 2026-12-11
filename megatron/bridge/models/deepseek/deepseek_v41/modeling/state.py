@@ -77,6 +77,13 @@ class DocumentLayout:
             return input_ids
         return ops.unpack_documents(input_ids[0], self.rows, self.columns, self.shape)
 
+    def real_tokens(self) -> Tensor | None:
+        """``[documents, length]`` bool of the real tokens; None when there is no padding."""
+        if not self.packed:
+            return None
+        ones = torch.ones(self.rows.numel(), dtype=torch.bool, device=self.rows.device)
+        return ops.unpack_documents(ones, self.rows, self.columns, self.shape)
+
 
 class V41State(NamedTuple):
     """What the layers of one forward pass hand to the layers after them.
@@ -105,6 +112,9 @@ class V41State(NamedTuple):
 
     meta: Tensor
     """int64 ``[ratio, has_kv, has_keys, has_topk, has_candidates]``."""
+
+    indexer_loss: Tensor
+    """FP32 scalar: the indexer supervision losses of this stage's layers so far."""
 
 
 def initial_state(
@@ -139,11 +149,17 @@ def initial_state(
         candidates=torch.empty(documents, length, 0, dtype=torch.bool, device=device),
         token_ids=token_ids,
         meta=torch.zeros(5, dtype=torch.long, device=device),
+        indexer_loss=torch.zeros((), dtype=torch.float32, device=device),
     )
 
 
-def csa2_state(state: V41State) -> CSA2State:
-    """The mutable view of the CSA2 fields that an attention layer reads and updates."""
+def csa2_state(state: V41State, layout: DocumentLayout | None = None) -> CSA2State:
+    """The mutable view of the CSA2 fields that an attention layer reads and updates.
+
+    Args:
+        state: State handed to the layer.
+        layout: Document layout of the forward pass; it tells the real tokens from padding.
+    """
     ratio, has_kv, has_keys, has_topk, has_candidates = state.meta.tolist()
     return CSA2State(
         compressed_kv=state.compressed_kv if has_kv else None,
@@ -151,6 +167,7 @@ def csa2_state(state: V41State) -> CSA2State:
         topk_indices=state.topk_indices if has_topk else None,
         candidates=state.candidates if has_candidates else None,
         compress_ratio=ratio,
+        valid_tokens=layout.real_tokens() if layout is not None else None,
     )
 
 
@@ -169,6 +186,11 @@ def with_csa2(state: V41State, csa2: CSA2State) -> V41State:
         candidates=state.candidates if csa2.candidates is None else csa2.candidates,
         meta=torch.tensor(
             [csa2.compress_ratio, *present], dtype=torch.long, device=state.meta.device
+        ),
+        indexer_loss=(
+            state.indexer_loss
+            if csa2.indexer_loss is None
+            else state.indexer_loss + csa2.indexer_loss
         ),
     )
 
@@ -378,5 +400,7 @@ def unpack_boundary(
         candidates=candidates,
         token_ids=token_ids,
         meta=torch.tensor(meta, dtype=torch.long, device=packed.device),
+        # Each stage hands its own indexer loss to the backward pass before it sends on.
+        indexer_loss=torch.zeros((), dtype=torch.float32, device=packed.device),
     )
     return streams, state

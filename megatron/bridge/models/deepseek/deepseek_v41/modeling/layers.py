@@ -204,7 +204,7 @@ class V41AttentionLayer(_V41HybridLayer):
             if not state.token_ids.size(1):
                 raise ValueError("DeepSeek-V4.1 Engram layers need the token IDs of the batch.")
             streams = layout.sequence(self.engram(layout.documents(streams), state.token_ids))
-        csa2 = csa2_state(state)
+        csa2 = csa2_state(state, layout)
 
         def attention(collapsed: Tensor) -> Tensor:
             return layout.sequence(self.inner_layer(layout.documents(collapsed), csa2))

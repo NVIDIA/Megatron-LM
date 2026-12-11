@@ -22,6 +22,10 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel import checkpoint
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    DSAIndexerLossAutoScaler,
+    DSAIndexerLossLoggingHelper,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.utils import WrappedTensor, make_viewless_tensor
 
@@ -172,6 +176,14 @@ class DeepSeekV41Stack(HybridStack):
             state = V41State(*fields)
             start = end
 
+        if state.indexer_loss.requires_grad:
+            # The indexer objective rides on the activations: identity in forward, and in
+            # backward it starts the loss's own gradient with the scale of the main loss.
+            DSAIndexerLossLoggingHelper.save_loss_to_tracker(
+                state.indexer_loss, first_layer + len(self.layers), config.num_layers
+            )
+            # One element, the shape of the loss scale that the schedule publishes.
+            streams = DSAIndexerLossAutoScaler.apply(streams, state.indexer_loss.reshape(1))
         if not self.post_process:
             next_layer = first_layer + len(self.layers)
             if not self._token_ids_needed_from(next_layer):

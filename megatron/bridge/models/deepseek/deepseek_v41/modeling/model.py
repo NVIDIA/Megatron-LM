@@ -13,6 +13,7 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling.stack import (
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 
 
 class DeepSeekV41HybridModel(HybridModel):
@@ -36,6 +37,11 @@ class DeepSeekV41HybridModel(HybridModel):
         pg_collection: ProcessGroupCollection,
         **kwargs: object,
     ) -> None:
+        if (config.dsa_indexer_loss_coeff or 0.0) > 0:
+            # The pipeline schedule gives the indexer loss the backward scale of the main loss.
+            config.experimental_attention_variant_loss_scale_func = (
+                DSAIndexerLossAutoScaler.set_loss_scale
+            )
         super().__init__(
             config=config,
             hybrid_stack_spec=get_deepseek_v41_hybrid_stack_spec(),

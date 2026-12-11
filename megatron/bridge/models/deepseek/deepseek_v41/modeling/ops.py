@@ -236,6 +236,91 @@ def select_topk_positions(
     return torch.where(idxs < scores.size(-1), idxs + offset, -1)
 
 
+def selected_positions_mask(selected: Tensor, offset: int, positions: int) -> Tensor:
+    """Mask of the compressed positions named by a selection.
+
+    Args:
+        selected: ``[batch, sequence, slots]`` rows from :func:`select_topk_positions`.
+        offset: The offset that selection added to every position.
+        positions: Number of compressed positions.
+
+    Returns:
+        ``[batch, sequence, positions]`` bool.
+    """
+    mask = torch.zeros(*selected.shape[:2], positions + 1, dtype=torch.bool, device=selected.device)
+    mask.scatter_(-1, torch.where(selected < 0, positions, selected - offset), True)
+    return mask[..., :positions]
+
+
+def indexer_supervision_loss(
+    scores: Tensor,
+    supervised: Tensor,
+    query: Tensor,
+    window_kv: Tensor,
+    compressed_kv: Tensor,
+    attn_sink: Tensor,
+    window: int,
+    scale: float,
+    valid: Tensor | None = None,
+) -> Tensor:
+    """KL divergence from the attention's distribution over compressed keys to the indexer's.
+
+    The teacher is what the attention would do with every supervised key in reach: per head, a
+    softmax over the sink, the query's window and the supervised compressed keys; the mass on
+    the compressed keys, summed over the heads and renormalized over the supervised set, is the
+    target. The student is the softmax of the indexer scores over the same set. Nothing flows
+    into the teacher: the caller passes detached attention tensors.
+
+    Args:
+        scores: ``[batch, sequence, positions]`` indexer scores, with gradient.
+        supervised: ``[batch, sequence, positions]`` bool, the keys each query is trained on.
+        query: ``[batch, sequence, heads, dim]`` rotated attention queries.
+        window_kv: ``[batch, sequence, dim]`` rotated per-token keys/values.
+        compressed_kv: ``[batch, positions, dim]`` rotated compressed keys/values.
+        attn_sink: ``[heads]`` sink logits.
+        window: Sliding-window length.
+        scale: Multiplier of the attention logits.
+        valid: ``[batch, sequence]`` bool of the real tokens; None counts every token.
+
+    Returns:
+        The FP32 scalar sum over the real tokens.
+    """
+    batch, seq_len, heads, dim = query.shape
+    positions = compressed_kv.size(1)
+    per_query = max(batch * heads * (positions + window) * 8, 1)
+    chunk = max(1, _SCORE_CHUNK_BYTES // per_query)
+    keys = compressed_kv.float()
+    window_kv = window_kv.float()
+    sink = attn_sink.float().view(1, 1, heads, 1)
+    total = scores.new_zeros((), dtype=torch.float32)
+    for start in range(0, seq_len, chunk):
+        stop = min(start + chunk, seq_len)
+        mask = supervised[:, start:stop]
+        q = query[:, start:stop].float()
+        to_keys = torch.einsum("bshd,bpd->bshp", q, keys) * scale
+        to_keys = to_keys.masked_fill(~mask.unsqueeze(2), -torch.inf)
+        ids = window_indices(seq_len, window, query.device)[start:stop]
+        to_window = torch.einsum("bshd,bswd->bshw", q, window_kv[:, ids.clamp(min=0)]) * scale
+        to_window = to_window.masked_fill((ids < 0).view(1, stop - start, 1, -1), -torch.inf)
+        denominator = torch.cat(
+            [to_keys, to_window, sink.expand(batch, stop - start, heads, 1)], dim=-1
+        ).logsumexp(dim=-1, keepdim=True)
+        target = (to_keys - denominator).exp().sum(dim=2)
+        target = target / target.sum(dim=-1, keepdim=True).clamp_min(
+            torch.finfo(torch.float32).tiny
+        )
+        # A query with nothing to supervise contributes zero; keep its row finite for autograd.
+        some = mask.any(dim=-1, keepdim=True)
+        student = scores[:, start:stop].float().masked_fill(~mask & some, -torch.inf)
+        student = student.log_softmax(dim=-1)
+        terms = target * (target.clamp_min(1e-10).log() - student)
+        tokens = torch.where(mask, terms, 0.0).sum(dim=-1)
+        if valid is not None:
+            tokens = torch.where(valid[:, start:stop], tokens, 0.0)
+        total = total + tokens.sum()
+    return total
+
+
 def sparse_attention(
     query: Tensor, kv: Tensor, attn_sink: Tensor, indices: Tensor, scale: float
 ) -> Tensor:

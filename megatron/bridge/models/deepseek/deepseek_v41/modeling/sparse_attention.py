@@ -92,6 +92,12 @@ class CSA2State:
     compress_ratio: int = 0
     """Compression ratio of the published keys/values."""
 
+    valid_tokens: Tensor | None = None
+    """``[batch, sequence]`` bool of the real tokens; None when every token is real."""
+
+    indexer_loss: Tensor | None = None
+    """Sum of the indexer supervision losses of the layers run so far, already scaled."""
+
 
 class V41RMSNorm(nn.Module):
     """RMS normalization computed in FP32, with the epsilon inside the square root."""
@@ -146,8 +152,10 @@ class V41Compressor(nn.Module):
 class V41Indexer(nn.Module):
     """Select the compressed positions each query attends to.
 
-    The selection is not differentiable and this port has no indexer objective, so the indexer
-    runs without gradients and its parameters are frozen.
+    The selection itself is not differentiable. With ``dsa_indexer_loss_coeff`` the indexer is
+    trained to rank compressed keys the way the attention weighs them (see
+    :func:`~.ops.indexer_supervision_loss`); without it the indexer is frozen. Either way the
+    indexer reads detached inputs, so it never shapes the rest of the model.
     """
 
     def __init__(
@@ -161,6 +169,8 @@ class V41Indexer(nn.Module):
         self.topk = config.dsa_indexer_topk
         self.candidate_topk_blocks = config.csa2_candidate_topk_blocks
         self.candidate_block_size = config.csa2_candidate_block_size
+        self.loss_coeff = float(getattr(config, "dsa_indexer_loss_coeff", None) or 0.0)
+        self.sparse_loss = bool(getattr(config, "dsa_indexer_use_sparse_loss", False))
         self.linear_wq_b = _linear(config.q_lora_rank, self.n_heads * self.head_dim, init_method)
         self.linear_weights_proj = _linear(config.hidden_size, self.n_heads, init_method)
         # Index keys derive from the compressor's latent, so only a KV source owns them.
@@ -168,9 +178,9 @@ class V41Indexer(nn.Module):
         if role.is_kv_source:
             self.linear_wk = _linear(config.v_head_dim, self.head_dim, init_method)
             self.k_norm = V41RMSNorm(self.head_dim, config.layernorm_epsilon)
-        self.requires_grad_(False)
+        if self.loss_coeff <= 0:
+            self.requires_grad_(False)
 
-    @torch.no_grad()
     def forward(
         self,
         x: Tensor,
@@ -180,8 +190,8 @@ class V41Indexer(nn.Module):
         group_freqs: Tensor,
         state: CSA2State,
         offset: int,
-    ) -> Tensor:
-        """Return ``[batch, sequence, slots]`` rows of the selected compressed positions.
+    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
+        """Select compressed positions and, when the indexer trains, keep what its loss needs.
 
         Args:
             x: ``[batch, sequence, hidden]`` attention input.
@@ -192,33 +202,56 @@ class V41Indexer(nn.Module):
             state: Shared CSA2 state; a KV source publishes its index keys and a candidate
                 source its candidate blocks.
             offset: Row of the first compressed position in the attention's key/value tensor.
+
+        Returns:
+            ``[batch, sequence, slots]`` rows of the selected compressed positions; then, only
+            while the indexer trains, its ``[batch, sequence, positions]`` scores with gradient
+            and the bool mask of the positions each query is supervised on.
         """
         ratio = self.role.compress_ratio
         seq_len = x.size(1)
-        if self.linear_wk is not None:
-            if kv_latent is None:
-                raise ValueError("A CSA2 KV source must compress its input before indexing.")
-            keys = self.k_norm(self.linear_wk(kv_latent))
-            state.index_keys = ops.rotate_tail(keys, group_freqs, self.rope_dim)
-        if state.index_keys is None:
-            raise ValueError("A CSA2 index source needs index keys from an earlier KV source.")
-
-        query = self.linear_wq_b(query_latent).unflatten(-1, (self.n_heads, self.head_dim))
-        query = ops.rotate_tail(query, freqs, self.rope_dim)
-        head_weights = self.linear_weights_proj(x) * (self.head_dim**-0.5 * self.n_heads**-0.5)
-        visible = ops.visible_compressed_lengths(seq_len, ratio, x.device)
-        scores = ops.indexer_scores(
-            query, state.index_keys[:, : seq_len // ratio], head_weights, visible
-        )
-        if self.role.is_candidate_source:
-            state.candidates = ops.select_candidate_blocks(
-                scores, visible, self.candidate_topk_blocks, self.candidate_block_size
+        positions = seq_len // ratio
+        supervised = self.loss_coeff > 0 and torch.is_grad_enabled()
+        with torch.set_grad_enabled(supervised):
+            # The loss trains the index keys but must not reach the compressor or the trunk.
+            if self.linear_wk is not None:
+                if kv_latent is None:
+                    raise ValueError("A CSA2 KV source must compress its input before indexing.")
+                keys = self.k_norm(self.linear_wk(kv_latent.detach()))
+                state.index_keys = ops.rotate_tail(keys, group_freqs, self.rope_dim)
+            if state.index_keys is None:
+                raise ValueError("A CSA2 index source needs index keys from an earlier KV source.")
+            query = self.linear_wq_b(query_latent.detach())
+            query = ops.rotate_tail(
+                query.unflatten(-1, (self.n_heads, self.head_dim)), freqs, self.rope_dim
             )
-        elif self.role.uses_candidates:
-            if state.candidates is None:
-                raise ValueError("The CSA2 candidate source must run before its consumers.")
-            scores = scores.masked_fill(~state.candidates, -torch.inf)
-        return ops.select_topk_positions(scores, visible, self.topk, offset)
+            head_weights = self.linear_weights_proj(x.detach()) * (
+                self.head_dim**-0.5 * self.n_heads**-0.5
+            )
+            visible = ops.visible_compressed_lengths(seq_len, ratio, x.device)
+            scores = ops.indexer_scores(
+                query, state.index_keys[:, :positions], head_weights, visible
+            )
+
+        with torch.no_grad():
+            ranking = scores.detach()
+            if self.role.is_candidate_source:
+                state.candidates = ops.select_candidate_blocks(
+                    ranking, visible, self.candidate_topk_blocks, self.candidate_block_size
+                )
+            elif self.role.uses_candidates:
+                if state.candidates is None:
+                    raise ValueError("The CSA2 candidate source must run before its consumers.")
+                ranking = ranking.masked_fill(~state.candidates, -torch.inf)
+            selected = ops.select_topk_positions(ranking, visible, self.topk, offset)
+            if not supervised:
+                return selected, None, None
+            if self.sparse_loss:
+                target_set = ops.selected_positions_mask(selected, offset, positions)
+            else:
+                # Every key in reach; a Reindex layer inside the candidates only sees those.
+                target_set = ranking > -torch.inf
+        return selected, scores, target_set
 
 
 class V41CoreAttention(nn.Module):
@@ -238,7 +271,7 @@ class V41CoreAttention(nn.Module):
 
     def compressed_inputs(
         self, x: Tensor, query_latent: Tensor, freqs: Tensor, state: CSA2State, offset: int
-    ) -> tuple[Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor] | None]:
         """Return this layer's compressed keys/values and the rows its queries select from them.
 
         Args:
@@ -249,8 +282,9 @@ class V41CoreAttention(nn.Module):
             offset: Row of the first compressed position in the attention's key/value tensor.
 
         Returns:
-            ``[batch, sequence // ratio, head_dim]`` keys/values and
-            ``[batch, sequence, slots]`` selected rows.
+            ``[batch, sequence // ratio, head_dim]`` keys/values,
+            ``[batch, sequence, slots]`` selected rows, and, on an index source whose indexer
+            trains, its scores and supervised positions (see :class:`V41Indexer`).
         """
         ratio = self.role.compress_ratio
         batch, seq_len, _ = x.shape
@@ -260,9 +294,14 @@ class V41CoreAttention(nn.Module):
 
         latent = self.compressor(x) if self.compressor is not None else None
         # The indexer reads the latent before RoPE, so it runs before the latent is published.
+        supervision = None
         if self.indexer is not None:
             if positions:
-                selected = self.indexer(x, query_latent, latent, freqs, group_freqs, state, offset)
+                selected, scores, target_set = self.indexer(
+                    x, query_latent, latent, freqs, group_freqs, state, offset
+                )
+                if scores is not None:
+                    supervision = (scores, target_set)
             else:
                 selected = torch.empty(batch, seq_len, 0, dtype=torch.long, device=x.device)
             state.topk_indices = selected
@@ -280,7 +319,7 @@ class V41CoreAttention(nn.Module):
                 f"A CSA2 layer with ratio {ratio} cannot read keys/values compressed with ratio "
                 f"{state.compress_ratio}."
             )
-        return state.compressed_kv[:, :positions], state.topk_indices
+        return state.compressed_kv[:, :positions], state.topk_indices, supervision
 
 
 class V41SelfAttention(nn.Module):
@@ -298,6 +337,7 @@ class V41SelfAttention(nn.Module):
         self.o_lora_rank = config.output_projection_lora_rank
         self.window = config.csa_window_size
         self.scale = self.head_dim**-0.5
+        self.per_token_loss = bool(getattr(config, "calculate_per_token_loss", False))
         if self.n_heads % self.n_groups:
             raise ValueError("The attention heads must divide evenly into output groups.")
 
@@ -355,9 +395,11 @@ class V41SelfAttention(nn.Module):
         kv = ops.rotate_tail(kv, freqs, self.rope_dim)
         indices = ops.window_indices(seq_len, self.window, x.device).expand(batch, -1, -1)
         if self.role.compress_ratio:
-            compressed, selected = self.core_attention.compressed_inputs(
+            compressed, selected, supervision = self.core_attention.compressed_inputs(
                 x, query_latent, freqs, state, offset=seq_len
             )
+            if supervision is not None:
+                self._supervise_indexer(*supervision, query, kv, compressed, state)
             kv = torch.cat([kv, compressed], dim=1)
             indices = torch.cat([indices, selected], dim=-1)
 
@@ -368,6 +410,35 @@ class V41SelfAttention(nn.Module):
         group_weight = self.linear_o_group_proj.view(self.n_groups, self.o_lora_rank, -1)
         output = torch.einsum("bsgd,grd->bsgr", output, group_weight)
         return self.linear_proj(output.flatten(2))
+
+    def _supervise_indexer(
+        self,
+        scores: Tensor,
+        target_set: Tensor,
+        query: Tensor,
+        window_kv: Tensor,
+        compressed: Tensor,
+        state: CSA2State,
+    ) -> None:
+        """Add this layer's indexer loss, per real token and scaled, to the shared state."""
+        loss = ops.indexer_supervision_loss(
+            scores,
+            target_set,
+            query.detach(),
+            window_kv.detach(),
+            compressed.detach(),
+            self.core_attention.attn_sink.detach(),
+            self.window,
+            self.scale,
+            state.valid_tokens,
+        )
+        if not self.per_token_loss:
+            tokens = (
+                scores[..., 0].numel() if state.valid_tokens is None else state.valid_tokens.sum()
+            )
+            loss = loss / tokens
+        loss = loss * self.core_attention.indexer.loss_coeff
+        state.indexer_loss = loss if state.indexer_loss is None else state.indexer_loss + loss
 
 
 class V41AttentionBranch(nn.Module):

@@ -57,6 +57,7 @@ def _random_state(layout, hidden, dtype, *, ratio=2, with_candidates=True, with_
             else torch.empty(documents, 0, dtype=torch.long)
         ),
         meta=torch.tensor([ratio, 1, 1, 1, int(with_candidates)]),
+        indexer_loss=torch.zeros(()),
     )
 
 
@@ -156,3 +157,9 @@ def test_layer_state_round_trips_through_the_attention_view():
     assert torch.equal(updated.topk_indices, state.topk_indices + 1)
     assert updated.compressed_kv is state.compressed_kv and updated.pre_mix is state.pre_mix
     assert updated.meta.tolist() == [2, 1, 1, 1, 1]
+    # A layer's indexer loss accumulates; a stage boundary does not carry it.
+    csa2.indexer_loss = torch.tensor(0.25)
+    assert (
+        v41_state.with_csa2(updated._replace(indexer_loss=torch.tensor(0.5)), csa2).indexer_loss
+        == 0.75
+    )
