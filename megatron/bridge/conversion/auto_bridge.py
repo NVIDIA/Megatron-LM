@@ -926,8 +926,10 @@ class AutoBridge(Generic[MegatronModelT]):
         Megatron-FSDP v2 export requires the Core gather API from NVIDIA/Megatron-LM#10324.
         It gathers current main weights, restores the floating compute dtype, and then applies
         TP/PP/EP mappings. All ranks must participate in the same conversion-task order.
-        Cached tasks may hold either the group's sharded or compute parameter. Native quantized
-        local views and HF import into an already wrapped v2 model remain unsupported.
+        Cached tasks may hold either the group's sharded or compute parameter. Tasks captured
+        on the meta device must be rebuilt after materialization and wrapping. Raw FP8 export,
+        native quantized local views, and HF import into an already wrapped v2 model remain
+        unsupported.
         The Core v2 wrapper at that dependency still rejects TP > 1; export support does not
         relax the wrapper's supported configurations.
 

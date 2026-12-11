@@ -79,7 +79,9 @@ from megatron.bridge.conversion.transformers_compat import (
 )
 from megatron.bridge.conversion.utils import (
     _materialize_full_weight,
+    _megatron_fsdp_version,
     _reject_fsdp_v2_import,
+    _reject_meta_parameters,
     extract_sort_key,
     get_module_and_param_from_name,
     persistent_buffers,
@@ -375,13 +377,15 @@ def _get_pg_collection_from_model(megatron_model: MegatronModule | List[Megatron
     return getattr(unwrapped, "pg_collection", None)
 
 
-def _get_pp_group(megatron_model: MegatronModule | List[MegatronModule] | None):
+def _get_pp_group(
+    megatron_model: MegatronModule | List[MegatronModule] | None, *, check_initialized: bool = True
+):
     """Return the pipeline-parallel group, preferring the model's pg_collection."""
     pg = _get_pg_collection_from_model(megatron_model)
     pp_group = getattr(pg, "pp", None) if pg is not None else None
     if pp_group is not None:
         return pp_group
-    return parallel_state.get_pipeline_model_parallel_group()
+    return parallel_state.get_pipeline_model_parallel_group(check_initialized=check_initialized)
 
 
 def _get_pp_rank(megatron_model: MegatronModule | List[MegatronModule] | None) -> int:
@@ -2022,6 +2026,14 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 if task.param_weight is not None and _canonical_owner(task) == current_pp_rank
             ]
 
+        _reject_meta_parameters(
+            (task.param_weight for task in conversion_tasks),
+            pp_group=(
+                None
+                if current_pp_stage_only
+                else _get_pp_group(megatron_model, check_initialized=False)
+            ),
+        )
         megatron_to_hf_tasks = conversion_tasks
         unwrapped_model = unwrapped_model_list[0]
         model_config = unwrapped_model.config
@@ -2679,7 +2691,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         Returns:
             Dictionary mapping global parameter names to FP8 export layouts.
         """
-        local_fp8_layouts: Dict[str, FP8ExportLayout | Literal[-1]] = {}
+        local_fp8_layouts: Dict[str, FP8ExportLayout | Literal[-1, -2]] = {}
         global_name_set = set(sorted_global_param_names_all_pp_ranks)
 
         for vp_stage, model in enumerate(megatron_model):
@@ -2702,6 +2714,12 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 if local_weights is None:
                     continue
 
+                if _megatron_fsdp_version(local_weights) == 2:
+                    # V2's bound main weights do not carry compute FP8 scales.
+                    # Propagate rejection even when no FP8 metadata is visible.
+                    local_fp8_layouts[global_name] = -2
+                    continue
+
                 layout = detect_fp8_export_layout(
                     local_weights,
                     fp8_recipe=getattr(model_config, "fp8_recipe", None),
@@ -2713,7 +2731,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                     local_fp8_layouts[global_name] = -1 if _is_gtp_param(local_weights) else layout
 
         # Gather across PP ranks to ensure consistent insertion decisions
-        fp8_layouts_list: list[Dict[str, FP8ExportLayout | Literal[-1]] | None] = [
+        fp8_layouts_list: list[Dict[str, FP8ExportLayout | Literal[-1, -2]] | None] = [
             None
         ] * get_pg_size(pp_group)
         torch.distributed.all_gather_object(fp8_layouts_list, local_fp8_layouts, group=pp_group)
@@ -2723,6 +2741,11 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 continue
             # Validate only after every PP rank has completed the collective.
             for global_name, layout in layouts.items():
+                if layout == -2:
+                    raise ValueError(
+                        f"{global_name}: raw FP8 export does not support Megatron-FSDP v2; "
+                        "use gathered dequantized export instead"
+                    )
                 if layout == -1:
                     raise ValueError(
                         f"{global_name}: raw FP8 export does not support GTP sharding; "

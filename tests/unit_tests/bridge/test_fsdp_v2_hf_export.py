@@ -305,6 +305,77 @@ def test_training_then_export_keeps_v2_weights_sharded(tmp_path, record_property
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("pp", [1, 2])
+def test_meta_initialized_v2_requires_fresh_export_tasks(pp):
+    """Meta materialization replaces parameters; fresh tasks still export normally."""
+    Utils.initialize_model_parallel(1, pp)
+    model_parallel_cuda_manual_seed(1234)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        bridge = AutoBridge.from_hf_config(_hf_config(False, False))
+        config = bridge.get_model_config()
+        config.transformer.gradient_accumulation_fusion = False
+        config.transformer.init_model_with_meta_device = True
+        config.transformer.pipeline_model_parallel_size = pp
+        stale_tasks = []
+
+        def capture_tasks(models):
+            stale_tasks.extend(
+                bridge._model_bridge.build_conversion_tasks(bridge.hf_pretrained, models)
+            )
+            return models
+
+        config.pre_wrap_hooks.append(capture_tasks)
+        models = bridge.get_model(
+            config,
+            load_weights=False,
+            pg_collection=groups,
+            use_megatron_fsdp=True,
+            ddp_config=DistributedDataParallelConfig(
+                use_megatron_fsdp=True,
+                megatron_fsdp_version=2,
+                use_distributed_optimizer=False,
+                data_parallel_sharding_strategy="optim_grads_params",
+            ),
+        )
+        assert any(
+            task.param_weight is not None and task.param_weight.is_meta for task in stale_tasks
+        )
+        fresh_tasks = bridge._model_bridge.build_conversion_tasks(bridge.hf_pretrained, models)
+        # Only stage zero retains stale bindings: every stage must still fail
+        # before another stage enters a weight broadcast.
+        tasks = stale_tasks if groups.pp.rank() == 0 else fresh_tasks
+        for cpu in (False, True):
+            with pytest.raises(ValueError, match="rebuild conversion tasks after wrapping"):
+                list(
+                    bridge.export_hf_weights(
+                        models, conversion_tasks=tasks, cpu=cpu, show_progress=False
+                    )
+                )
+        actual = _export(bridge, models)
+        assert actual and all(torch.isfinite(weight).all() for weight in actual.values())
+        if pp == 2:
+            local_export = bridge.export_hf_weights(
+                models, conversion_tasks=tasks, current_pp_stage_only=True, show_progress=False
+            )
+            if groups.pp.rank() == 0:
+                with pytest.raises(ValueError, match="rebuild conversion tasks after wrapping"):
+                    list(local_export)
+            else:
+                assert dict(local_export)
+        with pytest.raises(ValueError, match="raw FP8 export does not support Megatron-FSDP v2"):
+            bridge._model_bridge._detect_fp8_params(
+                models,
+                models[0].config,
+                [task.global_param_name for task in stale_tasks],
+                groups.pp,
+                "rowwise_scale_inv",
+            )
+    finally:
+        _clear_sharding_prop_cache()
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize(
     "tp,pp,ep,instances,tied,min_ranks,storage_api",
     [

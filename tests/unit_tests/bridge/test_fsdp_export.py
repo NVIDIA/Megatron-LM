@@ -90,11 +90,37 @@ def test_materialize_v1_and_plain(monkeypatch):
     from megatron.core.distributed.fsdp.src.megatron_fsdp import uneven_dtensor
 
     v1 = Mock(spec=DTensor)
+    v1.is_meta = False
     expected = torch.arange(4)
     monkeypatch.setattr(uneven_dtensor, "uneven_dtensor_to_full_tensor", lambda p: expected)
     assert utils._materialize_full_weight(v1) is expected
     assert utils._materialize_full_weight(expected) is expected
     assert utils._materialize_full_weight(None) is None
+
+
+def test_materialize_rejects_cached_meta_parameter():
+    param = torch.nn.Parameter(torch.empty(2, device="meta"))
+    with pytest.raises(ValueError, match="rebuild conversion tasks after wrapping"):
+        utils._materialize_full_weight(param)
+
+
+@pytest.mark.parametrize("remote_pp", [False, True])
+def test_raw_fp8_detection_rejects_v2_without_scale_metadata(monkeypatch, remote_pp):
+    model = torch.nn.Linear(2, 2, bias=False)
+    monkeypatch.setattr(utils, "_get_v2_parameter_group", lambda param: object())
+    path = "megatron.bridge.conversion.model_bridge"
+    monkeypatch.setattr(f"{path}._megatron_local_name_to_global", lambda *args: "weight")
+    monkeypatch.setattr(f"{path}.get_pg_size", lambda group: 2)
+
+    def gather(layouts, local, **kwargs):
+        assert local == ({} if remote_pp else {"weight": -2})
+        layouts[:] = [{"weight": -2}, {}]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    with pytest.raises(ValueError, match="raw FP8 export does not support Megatron-FSDP v2"):
+        _Bridge()._detect_fp8_params(
+            [] if remote_pp else [model], SimpleNamespace(), ["weight"], None, "rowwise_scale_inv"
+        )
 
 
 @pytest.mark.parametrize("version", [1, 2])

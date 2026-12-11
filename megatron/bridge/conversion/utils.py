@@ -567,6 +567,22 @@ def _megatron_fsdp_version(param: torch.Tensor | None) -> int:
     return 0
 
 
+def _reject_meta_parameters(
+    params: Iterable[torch.Tensor | None], pp_group: torch.distributed.ProcessGroup | None = None
+) -> None:
+    """Reject stale meta bindings on every PP rank before weight collectives."""
+    has_meta = any(param is not None and param.is_meta for param in params)
+    if pp_group is not None and pp_group.size() > 1:
+        flags = [False] * pp_group.size()
+        torch.distributed.all_gather_object(flags, has_meta, group=pp_group)
+        has_meta = any(flags)
+    if has_meta:
+        raise ValueError(
+            "Cannot export a meta parameter. Materialize and wrap the model, then rebuild "
+            "conversion tasks after wrapping; cached tasks may refer to replaced meta parameters."
+        )
+
+
 def _materialize_full_weight(param: torch.Tensor | None) -> torch.Tensor | None:
     """Gather storage shards; v2 and GTP results retain their TP/EP-local shape.
 
@@ -574,6 +590,7 @@ def _materialize_full_weight(param: torch.Tensor | None) -> torch.Tensor | None:
     Always read v2 main weights so repeated exports observe optimizer updates,
     including when a conversion task captured an unsharded compute parameter.
     """
+    _reject_meta_parameters((param,))
     group = _get_v2_parameter_group(param)
     if group is not None:
         try:
