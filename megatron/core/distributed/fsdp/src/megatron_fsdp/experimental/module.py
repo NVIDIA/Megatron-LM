@@ -264,9 +264,9 @@ class FsdpModule:
             )
 
     def pre_forward(self) -> None:
-        """Prepare full parameters for forward compute and prefetch the next FsdpModule.
+        """Prepare full parameters for forward compute and prefetch successor weights.
 
-        While this FsdpModule computes, we issue the next FsdpModule's all-gather
+        While this FsdpModule computes, we issue the successors' all-gathers
         on the comm stream, so ``AG_{i+1}`` is launched before ``F_i`` finishes.
         """
         context = self.context
@@ -360,11 +360,21 @@ class FsdpModule:
 
         successors = weight_successors()
         if prefetch_size is None:
-            # An unspecified budget prefetches just one successor.
+            # Prefetch one logical layer. Its MoE experts may use their own FSDP unit.
             successor = next(successors, None)
-            if successor is not None:
-                module, phase = successor
-                module.unshard(phase, wait=False)
+            if successor is None:
+                return
+            module, phase = successor
+            module.unshard(phase, wait=False)
+            group = module._schedule_policy.prefetch_group
+            if group is not None:
+                for next_module, next_phase in successors:
+                    if (
+                        next_phase is not phase
+                        or next_module._schedule_policy.prefetch_group is not group
+                    ):
+                        break
+                    next_module.unshard(phase, wait=False)
             return
 
         while prefetch_size > 0:
@@ -447,7 +457,7 @@ class FsdpModule:
                 group.release_unsharded_storage(rowwise_only=rowwise_only)
 
     def pre_backward(self) -> None:
-        """Prepare full parameters and prefetch the next FsdpModule in backward order."""
+        """Prepare full parameters and prefetch successor weights during backward."""
         if self.phase is Phase.BACKWARD:
             # A shared invocation may still be awaiting the final callback.
             return

@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""MoE training and gradient clipping tests for the MFSDP v2 adapter."""
+"""MoE training, parameter prefetch, and gradient clipping tests for MFSDP v2."""
 
 import logging
 from copy import deepcopy
@@ -79,6 +79,91 @@ def process_group_collections(distributed_setup):
     model_parallel_cuda_manual_seed(1234)
     yield process_group_collection, reference_process_group_collection
     destroy_model_parallel()
+
+
+@pytest.mark.parametrize("prefetch_size", [None, 1, 0], ids=["layer", "one-unit", "disabled"])
+def test_full_recompute_prefetches_routed_experts(process_group_collections, prefetch_size):
+    """Launch the expert weight all-gather before the first checkpoint replay by default."""
+    pg_collection, _ = process_group_collections
+    expert_dp_size = pg_collection.expt_dp.size()
+    if expert_dp_size < 2:
+        pytest.skip("Expert parameter all-gathers require at least two expert DP ranks.")
+
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=64,
+        num_attention_heads=4,
+        attention_backend=AttnBackend.unfused,
+        num_moe_experts=4,
+        expert_model_parallel_size=2,
+        moe_router_topk=2,
+        moe_ffn_hidden_size=128,
+        moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        gradient_accumulation_fusion=False,
+        recompute_granularity="full",
+        recompute_method="uniform",
+        recompute_num_layers=1,
+    )
+    model = GPTModel(
+        config=config,
+        transformer_layer_spec=get_gpt_decoder_block_spec(config, use_transformer_engine=True),
+        vocab_size=128,
+        max_sequence_length=8,
+        pg_collection=pg_collection,
+    ).cuda()
+    wrapped = FullyShardedDataParallel(
+        config=config,
+        ddp_config=DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            data_parallel_sharding_strategy="optim_grads_params",
+            suggested_communication_unit_size=prefetch_size,
+        ),
+        module=model,
+        pg_collection=pg_collection,
+    )
+
+    input_ids = torch.randint(0, 128, (1, 8), device="cuda")
+    position_ids = torch.arange(8, device="cuda").unsqueeze(0)
+
+    def forward():
+        with torch.profiler.record_function("moe_forward"):
+            return wrapped(input_ids, position_ids, attention_mask=None, labels=input_ids).mean()
+
+    run_forward_backward_on_microbatches(wrapped, forward)
+    wrapped.zero_grad(set_to_none=True)
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True
+    ) as prof:
+        (loss,) = run_forward_backward_on_microbatches(wrapped, forward)
+    assert torch.isfinite(loss)
+
+    events = prof.events()
+    (original_forward,) = [event for event in events if event.name == "moe_forward"]
+    replays = [event.time_range for event in events if event.name == "CheckpointFunctionBackward"]
+    assert len(replays) == config.num_layers
+    first_replay = min(replays, key=lambda replay: replay.start)
+
+    # Expert DP has fewer ranks than dense DP. The weight tensor size distinguishes
+    # expert weight gathers from the token dispatcher gathering per-expert counts.
+    min_expert_weights = config.hidden_size * config.moe_ffn_hidden_size
+    expert_weight_gathers = []
+    for event in events:
+        if event.name != "c10d::_allgather_base_":
+            continue
+        output, shard, *_ = event.input_shapes
+        if (
+            len(output) == len(shard) == 1
+            and output[0] >= min_expert_weights
+            and output[0] == expert_dp_size * shard[0]
+            and original_forward.time_range.end <= event.time_range.start < first_replay.end
+        ):
+            expert_weight_gathers.append(event.time_range.start)
+    assert expert_weight_gathers, "Expected expert weight all-gather for the first replay."
+    assert (min(expert_weight_gathers) < first_replay.start) == (prefetch_size is None)
 
 
 @pytest.mark.parametrize(

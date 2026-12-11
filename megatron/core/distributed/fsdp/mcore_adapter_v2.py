@@ -327,6 +327,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     schedule_policy=replace(
                         schedule_policy,
                         unshard_all_planes_in_backward=collector.is_partially_recomputed(submodule),
+                        prefetch_group=collector.prefetch_group(submodule),
                     ),
                     **common_fully_shard_kwargs,
                 )
