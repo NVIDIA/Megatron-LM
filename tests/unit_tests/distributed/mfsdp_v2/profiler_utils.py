@@ -42,27 +42,35 @@ def collect_linked_event_groups(
     Each group contains the CUDA events linked to one matching CPU event, including kernels
     and memcpys.
     """
-    # A correlation id is shared by a device event and the leaf runtime op that issued it,
-    # not the enclosing matched op, so walk cpu_parent up from each correlated leaf. Id 0
-    # is the "no device correlation" sentinel and is skipped.
+    # A CPU operation can issue several correlated runtime calls (including event
+    # recording calls with no device event). Group by the enclosing operation,
+    # not by each leaf correlation, or those calls inflate the collective count.
     events = prof.events()
-    groups_by_correlation: dict[int, EventGroup] = {}
+    operation_by_correlation: dict[int, int] = {}
     for event in events:
         if event.device_type != DeviceType.CPU or not event.linked_correlation_id:
             continue
         node = event
+        operation = None
         while node is not None:
             if cpu_event_name_substring in node.name:
-                groups_by_correlation[event.linked_correlation_id] = EventGroup()
-                break
+                operation = node
             node = node.cpu_parent
+        if operation is None:
+            continue
+        operation_by_correlation[event.linked_correlation_id] = operation.id
+
+    # Keep groups for correlated CPU operations even if they have no CUDA events.
+    group_by_operation: dict[int, EventGroup] = {}
+    for operation_id in operation_by_correlation.values():
+        group_by_operation.setdefault(operation_id, EventGroup())
 
     for event in events:
         if event.device_type != DeviceType.CUDA:
             continue
-        group = groups_by_correlation.get(event.linked_correlation_id)
-        if group is None:
+        linked_operation_id = operation_by_correlation.get(event.linked_correlation_id)
+        if linked_operation_id is None:
             continue
-        group.append(event)
+        group_by_operation[linked_operation_id].append(event)
 
-    return list(groups_by_correlation.values())
+    return list(group_by_operation.values())

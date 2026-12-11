@@ -1,11 +1,12 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
-import socket
 import struct
 from collections.abc import Iterable
 
 import torch.distributed as dist
+
+from megatron.core.inference.bind_address import advertised_endpoint, resolve_bind_host
 
 try:
     import zmq
@@ -95,8 +96,8 @@ class AsyncZMQCommunicator:
         Args:
             zmq_context (zmq.Context): ZMQ context to create sockets.
             process_group (dist.ProcessGroup): Process group for communication.
-            hostname (str | None): Hostname or IP address to use for ZMQ socket binding.
-                If None, defaults to socket.gethostname().
+            hostname (str | None): Address to bind the ZMQ sockets to. Defaults to loopback;
+                see `megatron.core.inference.bind_address`.
         """
         # Normalize None to the default (world) group. get_rank/get_world_size
         # already treat None this way, but get_process_group_ranks below does
@@ -112,14 +113,18 @@ class AsyncZMQCommunicator:
         src_rank = dist.get_process_group_ranks(process_group)[0]
 
         if self.is_leader:
-            local_ip = hostname or socket.gethostname()
+            local_ip = resolve_bind_host(hostname)
             self.gather_sock = zmq_context.socket(zmq.PULL)
             self.gather_sock.bind_to_random_port(f"tcp://{local_ip}")
-            gather_socket_addr = self.gather_sock.getsockopt_string(zmq.LAST_ENDPOINT)
+            gather_socket_addr = advertised_endpoint(
+                self.gather_sock.getsockopt_string(zmq.LAST_ENDPOINT), local_ip
+            )
 
             self.bcast_sock = broadcast_pub_sub.create_publisher(zmq_context)
             self.bcast_sock.bind_to_random_port(f"tcp://{local_ip}")
-            bcast_socket_addr = self.bcast_sock.getsockopt_string(zmq.LAST_ENDPOINT)
+            bcast_socket_addr = advertised_endpoint(
+                self.bcast_sock.getsockopt_string(zmq.LAST_ENDPOINT), local_ip
+            )
 
             # Share the socket addresses with all peers
             dist.broadcast_object_list(

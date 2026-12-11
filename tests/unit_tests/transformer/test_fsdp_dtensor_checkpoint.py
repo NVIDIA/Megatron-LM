@@ -64,6 +64,8 @@ from megatron.core.transformer.fsdp_dtensor_checkpoint import (
     validate_fsdp_dtensor_model_load,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 # ============================================================================
 # Test the slice/path helpers shared by the SwiGLU, GDN and MLA handlers
