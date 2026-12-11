@@ -81,7 +81,7 @@ def _initialize_native_fp8_moe_model(
         num_moe_experts=expert_num,
         sequence_parallel=use_sp,
         moe_grouped_gemm=use_grouped_mlp,
-        moe_token_dispatcher_type='alltoall',
+        moe_token_dispatcher_type="alltoall",
         add_bias_linear=False,
         fp8='e4m3',
         fp8_recipe='mxfp8',

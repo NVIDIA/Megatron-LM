@@ -1275,8 +1275,8 @@ def test_hybridep_dispatch_passes_dense_routing_metadata(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not is_deep_ep_v2_available() and not is_hybrid_ep_available(),
-    reason="Deep EP v2 and Hybrid EP are not available",
+    not is_deep_ep_v2_available() and not is_hybrid_ep_available() and not is_nccl_ep_available(),
+    reason="Deep EP v2, Hybrid EP and NCCL EP are not available",
 )
 class TestFlexDispatcher:
     def setup_method(self, method):
