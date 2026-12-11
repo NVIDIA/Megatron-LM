@@ -14,6 +14,7 @@ POOL_SIZE = 10
 PAUSED_LIMIT = 2
 MAX_REQUESTS = 8
 MAX_BLOCKS_PER_REQ = 4
+BLOCK_SIZE_TOKENS = 4
 
 
 def _make_context(
@@ -34,6 +35,7 @@ def _make_context(
         request_kv_block_counts=request_kv_block_counts,
         request_to_kv_block_ids=request_to_kv_block_ids,
         prefix_cache_lru_clock=prefix_cache_lru_clock,
+        block_size_tokens=BLOCK_SIZE_TOKENS,
     )
 
 
@@ -108,7 +110,7 @@ def test_allocate_release_reset_round_trip_no_prefix_caching():
     assert a.pool_avail == POOL_SIZE - 1
     assert a.get_allocatable_count() == POOL_SIZE - 1
     assert a.block_bag.tolist() == list(range(POOL_SIZE))
-    assert a.block_routing == {}
+    assert not a.routing_replay.has_data()
 
 
 @pytest.mark.parametrize("policy", list(PrefixCachingEvictionPolicy))
@@ -351,6 +353,41 @@ def test_release_shared_block_decrements_once_per_owner():
     assert lru.pc_state.block_ref_counts[lshared].item() == 0
     assert int(lru.get_evictable_block_count()) == 1
     assert lru.pc_state.block_hashes[lshared].item() == 333  # kept cached, not pool-returned
+
+
+def test_block_generation_advances_when_a_block_returns_to_the_free_pool():
+    """Work deferred for a block's owner, such as the context's queued page zeroing, is keyed
+    by the block's generation, which every path back to the free pool advances, and only
+    those paths."""
+    # Without prefix caching, a release returns the blocks.
+    plain = KVBlockAllocator(_make_context(), pool_size=8, paused_limit=0)
+    blocks = plain.allocate_memory_blocks(2).clone()
+    assert plain.block_generation[blocks].tolist() == [0, 0]
+    plain.release_memory_blocks(blocks)
+    assert plain.block_generation[blocks].tolist() == [1, 1]
+
+    # REF_ZERO: a block returns when its last reference is released.
+    rz = _pc_allocator(_make_context(), 8, 0, PrefixCachingEvictionPolicy.REF_ZERO)
+    shared = rz.allocate_memory_blocks(1).clone()
+    rz.retain_memory_blocks(shared.tolist())
+    rz.release_memory_blocks(shared)
+    assert rz.block_generation[shared].item() == 0
+    rz.release_memory_blocks(shared)
+    assert rz.block_generation[shared].item() == 1
+
+    # LRU: an unregistered block returns on release; a registered one stays cached until it
+    # is evicted.
+    lru = _lru_allocator(pool_size=4, paused_limit=0)
+    private, cached = (int(block) for block in lru.allocate_memory_blocks(2))
+    lru.register_kv_block_hashes([cached], [111], [0])
+    lru.release_memory_blocks(torch.tensor([private, cached], dtype=torch.int32))
+    assert lru.block_generation[[private, cached]].tolist() == [1, 0]
+    assert lru.allocate_memory_blocks(3) is not None  # evicts the cached block
+    assert lru.block_generation[cached].item() == 1
+
+    # A reset returns every block.
+    lru.reset()
+    assert lru.block_generation[[private, cached]].tolist() == [2, 2]
 
 
 # ---------------------------------------------------------------------------

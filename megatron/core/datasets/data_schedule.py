@@ -18,7 +18,7 @@ from megatron.core.datasets.data_schedule_utils import (
     get_global_real_seqlen_stats,
     get_packed_sequence_alignment,
     get_packed_sequence_length,
-    next_hdp_group_packing_aware,
+    next_dynamic_cp_group_packing_aware,
     pad_packed_batch_before_cp_slice,
     reroute_samples_to_dcp_ranks,
 )
@@ -321,6 +321,15 @@ class DpBalancedScheduler(BasePackingScheduler):
         if data_iterator is not None:
             assert tp_group.rank() == 0, "Only TP rank 0 should have a packed data iterator"
 
+            # Read FLOPs metadata before unpacking discards the original SFT pack.
+            samples = (
+                sample
+                for item in batch_list
+                for sample in (item if isinstance(item, list) else [item])
+            )
+            seqlen_sum_this_global_batch, seqlen_squared_sum_this_global_batch = (
+                get_global_real_seqlen_stats(samples, dp_group, dev)
+            )
             # Step 1: Gather global sequence lengths for the fetched batches
             batch, global_id_seqlens, global_ids_this_rank, offsets, _ = (
                 get_batch_and_global_seqlens(iter(batch_list), num_microbatches, dp_group)
@@ -380,11 +389,6 @@ class DpBalancedScheduler(BasePackingScheduler):
                 is_dynamic_cp=self.is_dynamic_cp,
             )
 
-            # Step 6: Calculate FLOPs info from real tokens. Padded lengths only size
-            # the schedule and the packed buffers.
-            seqlen_sum_this_global_batch, seqlen_squared_sum_this_global_batch = (
-                get_global_real_seqlen_stats(batch, dp_group, dev)
-            )
         else:
             (
                 new_samples,
@@ -463,7 +467,7 @@ class DefaultDynamicCPScheduler(DpBalancedScheduler):
         sample_id_groups = []
 
         while sample_id_seqlens:
-            _, sample_id_seqlens, _, sample_ids = next_hdp_group_packing_aware(
+            _, sample_id_seqlens, _, sample_ids = next_dynamic_cp_group_packing_aware(
                 sample_id_seqlens,
                 self.total_dpxcp_ranks,
                 max_seq_len_per_rank=self.max_seqlen_per_dp_cp_rank,
@@ -594,14 +598,15 @@ def _sequence_parallel_tp_cp_group(
     config,
     tp_group: torch.distributed.ProcessGroup,
     dynamic_cp: bool,
-    local_cp_size: int,
+    local_cp_size: int | None,
     dynamic_tp_cp_group_func: Optional[Callable[..., torch.distributed.ProcessGroup]],
     tp_cp_group: Optional[torch.distributed.ProcessGroup],
 ) -> Optional[torch.distributed.ProcessGroup]:
     """Return the TP x CP group sequence parallelism needs, or None without it."""
-    if not (config.sequence_parallel and tp_group.size() > 1):
+    if not (getattr(config, "sequence_parallel", False) and tp_group.size() > 1):
         return None
     if dynamic_cp:
+        assert local_cp_size is not None, "dynamic CP requires a runtime CP size"
         if dynamic_tp_cp_group_func is None:
             raise ValueError(
                 "dynamic_tp_cp_group_func is required for dynamic CP with sequence parallelism"
@@ -650,6 +655,8 @@ def get_batch_on_this_rank_for_sequence_packing(
 
     if pg_collection is None:
         raise ValueError("pg_collection is required for sequence packing")
+    if dynamic_cp and config is None:
+        raise ValueError("config is required for dynamic CP")
     tp_group = pg_collection.tp
     pp_group = pg_collection.pp
     cp_group = pg_collection.cp
@@ -834,7 +841,7 @@ def get_batch_on_this_rank_for_sequence_packing(
             if dynamic_cp
             else cp_group
         )
-        batch['hybrid_cp_group'] = runtime_cp_group if dynamic_cp else None
+        batch['dynamic_cp_group'] = runtime_cp_group if dynamic_cp else None
         # The CP batch sharders expect (1, num_seqs + 1) cu_seqlens, as returned by
         # flatten_batch_for_packed_sequences; the per-document sharder reads row 0.
         batch['cu_seqlens'] = batch['cu_seqlens'].unsqueeze(0)
@@ -886,6 +893,13 @@ def get_batch_on_this_rank_for_sequence_packing(
     max_seqlen = batch['max_seqlen'].item()
     local_cp_size = int(batch['local_cp_size'].item()) if dynamic_cp else None
     runtime_cp_group = dynamic_cp_group_func(group_size=local_cp_size) if dynamic_cp else None
+    runtime_tp_cp_group = (
+        _sequence_parallel_tp_cp_group(
+            config, tp_group, dynamic_cp, local_cp_size, dynamic_tp_cp_group_func, tp_cp_group
+        )
+        if dynamic_cp and config is not None
+        else None
+    )
 
     packed_seq_params = PackedSeqParams(
         qkv_format="thd",
@@ -897,6 +911,7 @@ def get_batch_on_this_rank_for_sequence_packing(
         max_seqlen_kv=max_seqlen,
         local_cp_size=local_cp_size,
         cp_group=runtime_cp_group,
+        tp_cp_group=runtime_tp_cp_group,
         total_tokens=int(cu_seqlens_padded[-1].item()),
         pad_between_seqs=not torch.equal(cu_seqlens, cu_seqlens_padded),
     )

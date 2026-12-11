@@ -13,13 +13,13 @@ from torch.distributed.tensor import Partial, Replicate, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
+    GradientFinalizationMode,
     Placements,
     RuntimePolicy,
     SchedulePolicy,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
-    microbatch,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
 from tests.unit_tests.distributed.mfsdp_v2.profiler_utils import (
@@ -106,8 +106,8 @@ def test_overlaps_communication_and_compute(
     # launch-bound: the host issues kernels with gaps (amplified by CI's
     # `coverage run` wrapper), so with short GEMMs a collective can land in a
     # gap between GEMMs instead of running alongside one, making the count jitter
-    # run to run. At dim=16384 the GEMMs dominate that launch jitter and the
-    # overlap becomes deterministic. (dim=8192 was flaky under coverage.)
+    # run to run. Use dim=16384 to reduce that launch jitter; dim=8192 was
+    # flaky under coverage. Rank startup skew is handled separately below.
     dim = 16384
     num_children = 4
     dtype = torch.bfloat16
@@ -161,7 +161,13 @@ def test_overlaps_communication_and_compute(
         """Run one optimizer step consuming two microbatches."""
         optimizer.zero_grad(set_to_none=True)
         for microbatch_index in range(2):
-            with microbatch(context, is_last=microbatch_index == 1):
+            with context.finalize_gradients(
+                mode=(
+                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                    if microbatch_index == 1
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
+                )
+            ):
                 model(x).sum().backward()
         optimizer.step()
 
@@ -169,6 +175,11 @@ def test_overlaps_communication_and_compute(
     torch.cuda.synchronize(device)
 
     with torch.profiler.profile() as prof:
+        # Profiler startup can take different amounts of time on each rank.
+        # Align after startup so a late rank cannot delay collectives until
+        # the other ranks have already finished their independent GEMMs.
+        dist.barrier(group=dp_group, device_ids=[device.index])
+        torch.cuda.synchronize(device)
         train_one_step()
         # Synchronize inside the profiler context so in-flight device kernels
         # complete and get recorded before the profiler stops on __exit__.
@@ -291,7 +302,13 @@ def test_prefetch_size_zero_disables_allgather_overlap(distributed_setup):
     def train_one_step() -> None:
         optimizer.zero_grad(set_to_none=True)
         for microbatch_index in range(2):
-            with microbatch(context, is_last=microbatch_index == 1):
+            with context.finalize_gradients(
+                mode=(
+                    GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
+                    if microbatch_index == 1
+                    else GradientFinalizationMode.REDUCE_INNER_ONLY
+                )
+            ):
                 model(x).sum().backward()
         optimizer.step()
 

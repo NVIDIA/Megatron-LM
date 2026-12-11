@@ -12,7 +12,7 @@ from megatron.core.inference.moe.sigmoid_topk import HAVE_TRITON as HAVE_SIGMOID
 from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, sigmoid_topk_routing
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
@@ -21,6 +21,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP_DENSE_ROUTING
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.moe_utils import (
+    COMPACT_ROUTE_PROBS_FLEX_BACKENDS,
     MoEAuxLossAutoScaler,
     ProcessGroupCollection,
     apply_biased_logits,
@@ -28,6 +29,7 @@ from megatron.core.transformer.moe.moe_utils import (
     apply_router_token_dropping,
     compute_normalized_router_scores,
     compute_routing_scores_for_aux_loss,
+    fused_topk_with_aux_loss_scores,
     fused_topk_with_score_function_supports_topk_indices,
     get_tokens_per_expert_and_token_count,
     qb_dual_update,
@@ -221,6 +223,8 @@ class TopKRouter(Router):
         self.input_jitter = None
         self.frozen_expert_bias = False
         self.qb_estimation_scope = self.config.moe_router_quantile_balancing_estimation_scope
+        self.qb_bias_space = self.config.moe_router_qb_bias_space
+        self.register_buffer("qb_logit_span", None, persistent=False)
         self.mtp_layer_number: Optional[int] = None
         self.is_hash_layer = False
         self.register_buffer('tid2eid', None)
@@ -293,10 +297,23 @@ class TopKRouter(Router):
                 ),
                 persistent=False,
             )
+            initial_bound = (
+                self.config.moe_router_qb_logit_initial_bound
+                if self.qb_bias_space == "logit"
+                else 1.0
+            )
             self.register_buffer(
                 'qb_bin_bounds',
-                torch.tensor([-1.0, 1.0], dtype=torch.float32, device=torch.cuda.current_device()),
+                torch.tensor(
+                    [-initial_bound, initial_bound],
+                    dtype=torch.float32,
+                    device=torch.cuda.current_device(),
+                ),
             )
+            if self.qb_bias_space == "logit":
+                self.qb_logit_span = torch.zeros(
+                    (), dtype=torch.float32, device=torch.cuda.current_device()
+                )
         # Quantile balancing replaces the aux loss with a per-expert bias `qb_beta`.
         # `qb_beta_accum`/`qb_beta_count` collect the per-microbatch quantile, reduced
         # and reset each global batch.
@@ -401,6 +418,9 @@ class TopKRouter(Router):
         if hasattr(self, 'qb_bin_bounds') and self.qb_bin_bounds is not None:
             if self.qb_bin_bounds.dtype != torch.float32:
                 self.qb_bin_bounds.data = self.qb_bin_bounds.data.to(torch.float32)
+        if getattr(self, "qb_logit_span", None) is not None:
+            if self.qb_logit_span.dtype != torch.float32:
+                self.qb_logit_span.data = self.qb_logit_span.data.to(torch.float32)
 
     def sinkhorn_load_balancing(self, logits: torch.Tensor):
         """Apply sinkhorn routing to the logits tensor.
@@ -436,7 +456,10 @@ class TopKRouter(Router):
         return scores, map
 
     def quantile_balancing(
-        self, logits: torch.Tensor, dense_output: bool = False
+        self,
+        logits: torch.Tensor,
+        dense_output: bool = False,
+        packed_seq_params: Optional[PackedSeqParams] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply quantile-balancing (QB) routing to the logits tensor.
 
@@ -449,6 +472,7 @@ class TopKRouter(Router):
             logits (torch.Tensor): The logits tensor, shape ``[num_tokens, num_experts]``.
             dense_output (bool): Return selected probabilities and expert IDs as
                 ``[num_tokens, topk]`` tensors.
+            packed_seq_params: Context-parallel metadata for the current pack.
 
         Returns:
             Tuple[torch.Tensor, torch.Tensor]: Routing probabilities and either a boolean
@@ -460,17 +484,42 @@ class TopKRouter(Router):
             accumulate_histogram = (
                 self.training and torch.is_grad_enabled() and not self.frozen_expert_bias
             )
-            return topk_routing_with_score_function(
+            # Match ordinary top-k routing: older TE versions need the unfused path
+            # when the dispatcher requests compact expert IDs.
+            fused = self.config.moe_router_fusion and (
+                not dense_output or fused_topk_with_score_function_supports_topk_indices
+            )
+            topk_indices = (
+                torch.empty(
+                    (logits.shape[0], self.topk),
+                    dtype=self._dense_route_indices_dtype() or torch.int64,
+                    device=logits.device,
+                )
+                if dense_output and fused
+                else None
+            )
+            probs, routing_map = topk_routing_with_score_function(
                 logits,
                 self.topk,
                 use_pre_softmax=self.config.moe_router_pre_softmax,
                 scaling_factor=self.config.moe_router_topk_scaling_factor,
                 score_function=self.score_function,
                 expert_bias=self.expert_bias,
-                fused=self.config.moe_router_fusion,
+                fused=fused,
+                topk_indices=topk_indices,
+                dense_output=dense_output and not fused,
                 qb_histogram=self.qb_histogram if accumulate_histogram else None,
                 qb_bin_bounds=self.qb_bin_bounds if accumulate_histogram else None,
+                # The histogram is only supplied while accumulating, so every pass must
+                # use the reference router to stay bitwise identical across passes.
+                allow_batch_invariant_sigmoid_topk=False,
+                qb_bias_space=self.qb_bias_space,
+                qb_logit_span=self.qb_logit_span if accumulate_histogram else None,
             )
+            if fused and self._compact_route_probs(dense_output):
+                # TE returns compact IDs but full-width probabilities; normalize the pair.
+                probs = probs.gather(1, routing_map)
+            return probs, routing_map
 
         assert (
             not self.config.moe_router_fusion
@@ -484,6 +533,17 @@ class TopKRouter(Router):
         # The DP reduction and qb_beta update run at the global-batch boundary in
         # finalize_model_grads._update_router_qb_beta.
         gather_group = self.tp_cp_group
+        if packed_seq_params is not None and packed_seq_params.local_cp_size is not None:
+            # DCP can put unrelated packs inside a static TP/CP group. Gather
+            # only this pack; include TP when sequence parallelism shards its tokens.
+            gather_group = resolve_cp_group(self.cp_group, packed_seq_params)
+            if self.config.sequence_parallel and self.tp_group.size() > 1:
+                gather_group = resolve_tp_cp_group(
+                    self.tp_cp_group,
+                    packed_seq_params,
+                    sequence_parallel=True,
+                    tp_group=self.tp_group,
+                )
         gather_size = gather_group.size() if gather_group is not None else 1
 
         should_update_beta = self.training and torch.is_grad_enabled()
@@ -575,7 +635,7 @@ class TopKRouter(Router):
         if config.moe_virtual_expert_load_balance:
             # The MoonEP planner consumes int64 IDs for every routing mode.
             return torch.int64
-        elif fused_dense_routing and backend in ("deepep", "ncclep"):
+        elif fused_dense_routing and backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS:
             return torch.int64
         elif (
             fused_dense_routing
@@ -588,15 +648,32 @@ class TopKRouter(Router):
         else:
             return None
 
+    def _compact_route_probs(self, dense_output: bool) -> bool:
+        """Whether dense top-k indices come with compact [num_tokens, topk] probs.
+
+        MoonEP and the 'deepep' / 'ncclep' flex backends (COMPACT_ROUTE_PROBS_FLEX_BACKENDS)
+        take per-route probs aligned with the dense indices; HybridEP keeps the full-width
+        [num_tokens, num_experts] probs. The layout follows from the config alone.
+        """
+        return dense_output and (
+            self.config.moe_virtual_expert_load_balance
+            or self.config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
+        )
+
     def _apply_aux_loss(
         self,
         probs: torch.Tensor,
         scores_for_aux_loss: torch.Tensor,
-        routing_map: torch.Tensor,
+        routing_map: Optional[torch.Tensor],
         with_padding_mask: bool = False,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        local_tokens_per_expert: Optional[torch.Tensor] = None,
     ):
-        """Apply the auxiliary loss for the given scores and routing map."""
+        """Apply the auxiliary loss for the given scores and routing map.
+
+        local_tokens_per_expert, if given, is ``routing_map.sum(dim=0)`` computed by the fused
+        router; routing_map is then None.
+        """
         aux_loss_coeff = self.get_aux_loss_coeff("aux_loss")
         if aux_loss_coeff == 0:
             return probs
@@ -608,6 +685,8 @@ class TopKRouter(Router):
                 reduce_group=aux_loss_groups.loss_reduce_groups,
                 topk=self.topk,
                 with_padding_mask=with_padding_mask,
+                local_tokens_per_expert=local_tokens_per_expert,
+                num_local_tokens=scores_for_aux_loss.shape[0],
             )
         )
 
@@ -619,6 +698,7 @@ class TopKRouter(Router):
             num_experts=self.config.num_moe_experts,
             moe_aux_loss_coeff=aux_loss_coeff,
             fused=self.config.moe_router_aux_loss_fusion,
+            deterministic=self.config.deterministic_mode,
         )
         probs = self.attach_and_log_load_balancing_loss(
             probs,
@@ -639,11 +719,12 @@ class TopKRouter(Router):
         self,
         probs: torch.Tensor,
         scores_for_aux_loss: torch.Tensor,
-        routing_map: torch.Tensor,
+        routing_map: Optional[torch.Tensor],
         seq_length: int,
         bsz: int,
         with_padding_mask: bool = False,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        local_tokens_per_expert: Optional[torch.Tensor] = None,
     ):
         """Apply the sequence-level auxiliary loss for the given scores and routing map.
 
@@ -651,13 +732,19 @@ class TopKRouter(Router):
         experts dimension. The resulted loss by switch_load_balancing_loss_func is equal
         to the sum of aux loss for each sequence in the batch. And then we divide the aux
         loss by the batch size to get averaged aux loss.
+
+        local_tokens_per_expert, if given, is ``routing_map.sum(dim=0)`` computed by the fused
+        router for bsz == 1; routing_map is then None.
         """
         seq_aux_loss_coeff = self.get_aux_loss_coeff("seq_aux_loss")
         if seq_aux_loss_coeff == 0:
             return probs
 
         scores_for_aux_loss = scores_for_aux_loss.reshape(seq_length, -1)
-        routing_map = routing_map.reshape(seq_length, -1)
+        if routing_map is not None:
+            routing_map = routing_map.reshape(seq_length, -1)
+        else:
+            assert bsz == 1, "precomputed tokens per expert need bsz == 1 for the seq aux loss"
 
         aux_loss_groups = self._get_aux_loss_groups(packed_seq_params)
         global_tokens_per_expert, local_num_tokens, total_num_tokens = (
@@ -666,6 +753,8 @@ class TopKRouter(Router):
                 reduce_group=aux_loss_groups.loss_reduce_groups,
                 with_padding_mask=with_padding_mask,
                 topk=self.topk * bsz,
+                local_tokens_per_expert=local_tokens_per_expert,
+                num_local_tokens=seq_length,
             )
         )
 
@@ -682,6 +771,7 @@ class TopKRouter(Router):
                 num_experts=self.config.num_moe_experts,
                 moe_aux_loss_coeff=seq_aux_loss_coeff,
                 fused=self.config.moe_router_aux_loss_fusion,
+                deterministic=self.config.deterministic_mode,
             )
             / bsz
         )
@@ -704,10 +794,15 @@ class TopKRouter(Router):
         self,
         probs: torch.Tensor,
         scores_for_aux_loss: torch.Tensor,
-        routing_map: torch.Tensor,
+        routing_map: Optional[torch.Tensor],
         with_padding_mask: bool = False,
+        local_tokens_per_expert: Optional[torch.Tensor] = None,
     ):
-        """Apply the global auxiliary loss for the given scores and routing map."""
+        """Apply the global auxiliary loss for the given scores and routing map.
+
+        local_tokens_per_expert, if given, is ``routing_map.sum(dim=0)`` computed by the fused
+        router; routing_map is then None.
+        """
         global_aux_loss_coeff = self.get_aux_loss_coeff("global_aux_loss")
         if global_aux_loss_coeff == 0:
             return probs
@@ -719,6 +814,8 @@ class TopKRouter(Router):
                 reduce_group=self.tp_dp_cp_group,
                 with_padding_mask=with_padding_mask,
                 topk=self.topk,
+                local_tokens_per_expert=local_tokens_per_expert,
+                num_local_tokens=scores_for_aux_loss.shape[0],
             )
         )
 
@@ -734,7 +831,23 @@ class TopKRouter(Router):
             num_experts=self.config.num_moe_experts,
             moe_aux_loss_coeff=global_aux_loss_coeff,
             fused=self.config.moe_router_aux_loss_fusion,
+            deterministic=self.config.deterministic_mode,
         )
+
+        # The token counts are reduced over tp_dp_cp_group, so each rank holds a partial term
+        # and the partials sum to the global-batch loss across DP too. Gradient finalization
+        # assumes every DP rank holds a full loss:
+        # - Without per-token loss, the router gradient ends up averaged over DP (DDP divides
+        #   by the dp_cp size; the schedule's loss scale restores the CP factor). Multiply the
+        #   attached loss by dp_size to cancel that average, and scale the coefficient alike so
+        #   the logged value is unchanged.
+        # - With per-token loss, weight the loss by the tp_dp_cp-reduced token count it covers,
+        #   not by the DP-local count.
+        if not self.calculate_per_token_loss:
+            dp_size = self.tp_dp_cp_group.size() // self.tp_cp_group.size()
+            global_aux_loss = global_aux_loss * dp_size
+            global_aux_loss_coeff = global_aux_loss_coeff * dp_size
+
         probs = self.attach_and_log_load_balancing_loss(
             probs,
             global_aux_loss_coeff,
@@ -743,7 +856,7 @@ class TopKRouter(Router):
             self.tp_dp_cp_group,
             needs_dp_avg=False,
             valid_token_count=local_num_tokens,
-            aux_loss_scale_reduce_groups=(self.tp_cp_group,),
+            aux_loss_scale_num_tokens=total_num_tokens,
         )
         return probs
 
@@ -791,7 +904,8 @@ class TopKRouter(Router):
 
         Args:
             activation (torch.Tensor): Activation tensor to attach the aux loss to.
-            aux_loss_coeff (float): Coefficient for the aux loss.
+            aux_loss_coeff (float): Coefficient already applied to aux_loss. The logged value is
+                aux_loss / aux_loss_coeff.
             aux_loss (torch.Tensor): Computed aux loss.
             aux_loss_name (str): Name of the aux loss for logging.
             reduce_group (torch.distributed.ProcessGroup, optional): Deferred metric sum group.
@@ -1079,6 +1193,97 @@ class TopKRouter(Router):
         routing_map = torch.zeros_like(logits, dtype=torch.bool).scatter(1, top_indices, True)
         return routing_probs, routing_map
 
+    def _use_fused_aux_scores(
+        self,
+        logits: torch.Tensor,
+        padding_mask: Optional[torch.Tensor],
+        bsz: int,
+        topk_indices_dtype: Optional[torch.dtype],
+        observe_router_diagnostics: bool,
+    ) -> bool:
+        """Whether this call takes the moe_router_fused_aux_scores path."""
+        config = self.config
+        if not config.moe_router_fused_aux_scores or fused_topk_with_aux_loss_scores is None:
+            return False
+        routing_types = (
+            self.routing_type if isinstance(self.routing_type, list) else [self.routing_type]
+        )
+        return (
+            self.training
+            and torch.is_grad_enabled()
+            and padding_mask is None
+            and not observe_router_diagnostics
+            and not self.is_hash_layer
+            # dense int64 top-k indices for the 'deepep' / 'ncclep' flex dispatchers
+            and topk_indices_dtype == torch.int64
+            and config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
+            and not config.moe_virtual_expert_load_balance
+            and config.moe_expert_capacity_factor is None
+            and self.router_replay is None
+            and set(routing_types) <= {"aux_loss", "seq_aux_loss", "global_aux_loss", "none"}
+            # TE's fused top-k has no pre-softmax option.
+            and not (self.score_function == "softmax" and config.moe_router_pre_softmax)
+            # the fused counts are per expert, not per (sequence, expert)
+            and (bsz == 1 or self.get_aux_loss_coeff("seq_aux_loss") == 0)
+            and (self.expert_bias is None or self.expert_bias.dtype == torch.float32)
+            and (not self.enable_expert_bias or self.local_tokens_per_expert.dtype == torch.int64)
+        )
+
+    def _fused_aux_scores_routing(
+        self,
+        logits: torch.Tensor,
+        seq_length: int,
+        bsz: int,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ):
+        """Top-k routing, aux-loss scores and token counts in one TE call.
+
+        TE runs DeepSeek-V3 routing (sigmoid, 256 experts, top-8, optionally 8 groups with group
+        top-4) as a single kernel and composes other configurations from its separate router
+        kernels, with the same results.
+
+        Produces what the moe_router_fusion + moe_router_aux_loss_fusion path produces, bit for
+        bit: compact [num_tokens, topk] probabilities aligned with the returned dense top-k
+        indices. With expert TP == 1 they are float32, the dtype the 'deepep' and 'ncclep'
+        dispatchers convert them to, so that cast and its backward disappear; with expert TP > 1
+        they keep the logits dtype so that the dispatcher's per-TP-rank expansion sums their
+        gradient as before.
+        """
+        probs, top_indices, scores_for_aux_loss, aux_tokens_per_expert = (
+            fused_topk_with_aux_loss_scores(
+                logits,
+                self.topk,
+                self.config.moe_router_num_groups,
+                self.config.moe_router_group_topk,
+                self.config.moe_router_topk_scaling_factor,
+                self.score_function,
+                self.expert_bias,
+                # The expert-bias token counts are accumulated by the kernel.
+                tokens_per_expert=self.local_tokens_per_expert if self.enable_expert_bias else None,
+                probs_dtype=torch.float32 if self.expt_tp_group.size() == 1 else None,
+            )
+        )
+        probs = self._apply_aux_loss(
+            probs,
+            scores_for_aux_loss,
+            None,
+            packed_seq_params=packed_seq_params,
+            local_tokens_per_expert=aux_tokens_per_expert,
+        )
+        probs = self._apply_seq_aux_loss(
+            probs,
+            scores_for_aux_loss,
+            None,
+            seq_length,
+            bsz,
+            packed_seq_params=packed_seq_params,
+            local_tokens_per_expert=aux_tokens_per_expert,
+        )
+        probs = self._apply_global_aux_loss(
+            probs, scores_for_aux_loss, None, local_tokens_per_expert=aux_tokens_per_expert
+        )
+        return probs, top_indices
+
     def routing(
         self,
         logits: torch.Tensor,
@@ -1096,8 +1301,9 @@ class TopKRouter(Router):
                 Required when this is a hash-routing layer.
 
         Returns:
-            probs (torch.Tensor): Routing probabilities shaped [num_tokens, topk] for
-                MoonEP, or [num_tokens, num_experts] otherwise.
+            probs (torch.Tensor): Routing probabilities shaped [num_tokens, topk], aligned with
+                the dense top-k indices, for MoonEP and the 'deepep' / 'ncclep' flex backends
+                (see _compact_route_probs), or [num_tokens, num_experts] otherwise.
             routing_map (torch.Tensor): The mapping of token to experts assignment,
                 with shape [num_tokens, num_experts], or dense top-k indices with shape
                 [num_tokens, topk] for supported Flex backends.
@@ -1136,6 +1342,10 @@ class TopKRouter(Router):
                 "Hash routing requires a layer number. Construct the router through MoELayer "
                 "or call set_layer_number() before routing."
             )
+        if self._use_fused_aux_scores(
+            logits, padding_mask, bsz, topk_indices_dtype, observe_router_diagnostics
+        ):
+            return self._fused_aux_scores_routing(logits, seq_length, bsz, packed_seq_params)
         if self.is_hash_layer:
             assert input_ids is not None, (
                 "input_ids is required for hash-based routing. Pass token IDs through "
@@ -1148,7 +1358,9 @@ class TopKRouter(Router):
             assert (
                 padding_mask is None
             ), "Quantile balancing routing does not support padding masks yet."
-            probs, routing_map = self.quantile_balancing(logits, dense_output=dense_output)
+            probs, routing_map = self.quantile_balancing(
+                logits, dense_output=dense_output, packed_seq_params=packed_seq_params
+            )
         else:
             # TE capability controls the implementation, not the requested output format.
             fused = self.config.moe_router_fusion and (
@@ -1175,7 +1387,7 @@ class TopKRouter(Router):
                 topk_indices=topk_indices,
                 dense_output=dense_output and not fused,
             )
-            if self.config.moe_virtual_expert_load_balance and fused:
+            if fused and self._compact_route_probs(dense_output):
                 # TE returns compact IDs but full-width probabilities; normalize the pair.
                 probs = probs.gather(1, routing_map)
 
@@ -1206,10 +1418,13 @@ class TopKRouter(Router):
                     padding_mask=padding_mask,
                 )
             if observe_router_diagnostics:
-                # Report the additive selection correction: QB subtracts beta from logits,
-                # whereas ordinary bias routing adds expert_bias to the routing scores.
+                # Micro-batch QB subtracts beta; global-batch QB adds expert_bias
+                # in the configured score or logit units.
                 selection_bias = (
-                    -self.qb_beta if self.routing_type == "quantile_balancing" else self.expert_bias
+                    -self.qb_beta
+                    if self.routing_type == "quantile_balancing"
+                    and self.qb_estimation_scope == "micro_batch"
+                    else self.expert_bias
                 )
                 actual_routing_map = routing_map
                 if actual_routing_map.dtype != torch.bool:
@@ -1357,15 +1572,34 @@ class TopKRouter(Router):
 
         return probs, routing_map
 
-    def _load_from_state_dict(self, *args, **kwargs):
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         """Load the state dict of the router."""
         self._maintain_float32_expert_bias()  # switch to float32 before loading
-        return super()._load_from_state_dict(*args, **kwargs)
+        # Bias units are not interchangeable. Distinct keys also protect Core callers
+        # and distributed checkpoints, which need not carry Megatron training args.
+        if self.qb_bias_space == "logit":
+            if prefix + "expert_bias" in state_dict:
+                raise RuntimeError(
+                    "Cannot load score-space expert_bias into logit-space QB; "
+                    "recalibrate the bias first."
+                )
+            state_dict = state_dict.copy()
+            for name in ("expert_bias", "qb_bin_bounds"):
+                key = prefix + "logit_" + name
+                if key in state_dict:
+                    state_dict[prefix + name] = state_dict.pop(key)
+        elif prefix + "logit_expert_bias" in state_dict:
+            raise RuntimeError("Cannot load logit-space QB bias into a score-space router.")
+        return super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
-    def _save_to_state_dict(self, *args, **kwargs):
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
         """Save the state dict of the router."""
         self._maintain_float32_expert_bias()  # switch to float32 before saving
-        return super()._save_to_state_dict(*args, **kwargs)
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self.qb_bias_space == "logit":
+            for name in ("expert_bias", "qb_bin_bounds"):
+                if prefix + name in destination:  # Hash layers disable learned expert bias.
+                    destination[prefix + "logit_" + name] = destination.pop(prefix + name)
 
 
 class InferenceTopKRouter(TopKRouter):
@@ -1429,6 +1663,8 @@ class InferenceTopKRouter(TopKRouter):
         router_replay,
         dense_output,
         precomputed_indices,
+        allow_batch_invariant_sigmoid_topk=True,
+        qb_bias_space="score",
     ):
         return topk_routing_with_score_function(
             logits,
@@ -1443,6 +1679,8 @@ class InferenceTopKRouter(TopKRouter):
             router_replay=router_replay,
             dense_output=dense_output,
             precomputed_indices=precomputed_indices,
+            allow_batch_invariant_sigmoid_topk=allow_batch_invariant_sigmoid_topk,
+            qb_bias_space=qb_bias_space,
         )
 
     def _uses_sigmoid_topk_kernel(
@@ -1453,7 +1691,9 @@ class InferenceTopKRouter(TopKRouter):
         It is selected by config.inference_moe_router_backend='triton' and covers sigmoid
         scores with an expert bias, fp32 logits and supported shapes, without
         group-limited routing, router replay, precomputed indices or TE's fused
-        router; batch-invariant mode keeps its uncompiled reference path. forward()
+        router. Batch-invariant mode routes through topk_routing_with_score_function,
+        which runs this kernel with a batch-invariant launch in both training and
+        inference, so it does not take this path. forward()
         only reaches this path while InferenceMode is active, whether or not
         gradients are enabled, and the kernel's outputs carry no autograd graph.
         Expert selection matches the compiled path; for top-k of eight or more a
@@ -1461,6 +1701,7 @@ class InferenceTopKRouter(TopKRouter):
         """
         return (
             self.config.inference_moe_router_backend == 'triton'
+            and self.qb_bias_space == "score"
             and HAVE_SIGMOID_TOPK_KERNEL
             and logits.is_cuda
             and logits.dtype == torch.float32
@@ -1524,8 +1765,13 @@ class InferenceTopKRouter(TopKRouter):
             router_replay=self.router_replay,
             dense_output=True,
             precomputed_indices=precomputed_indices,
+            allow_batch_invariant_sigmoid_topk=self.routing_type != "quantile_balancing",
+            qb_bias_space=self.qb_bias_space,
         )
-        return probs.squeeze(1), top_indices.squeeze(1)
+        # Keep the dense inference contract [num_tokens, topk] when topk == 1.
+        # Squeezing that singleton route dimension breaks inference dispatchers
+        # and fused-MoE kernels, all of which index the top-k axis explicitly.
+        return probs, top_indices
 
     def forward(
         self,

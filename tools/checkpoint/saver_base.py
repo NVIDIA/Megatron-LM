@@ -63,6 +63,10 @@ class MegatronCheckpointSaverBase:
             args_to_keep = ['tensor_model_parallel_size', 'pipeline_model_parallel_size', 'expert_model_parallel_size', 'world_size', 'params_dtype',
                             'tensor_parallel_num_weight_shards', 'gtp_weight_remat_size',
                             'expert_tensor_parallel_num_weight_shards', 'expert_gtp_weight_remat_size',
+                            # Resolved from the target parallelism in validate_args; a source
+                            # checkpoint saved at TP=1 carries 1 and would fail validation
+                            # against a TP>1 sequence-parallel target.
+                            'tensor_parallel_num_sequence_shards', 'gtp_remat_num_sequence_shards',
                             'num_layers_per_virtual_pipeline_stage', 'virtual_pipeline_model_parallel_size',
                             'masked_softmax_fusion', 'bias_gelu_fusion', 'bias_dropout_fusion',
                             'sequence_parallel',
@@ -135,6 +139,14 @@ class MegatronCheckpointSaverBase:
 
         self.margs = margs
 
+    def build_model_config(self):
+        """Select the model family before initializing shared runtime services."""
+        from megatron.training.argument_utils import model_config_from_args
+        from megatron.training.models import BertModelConfig
+
+        config_cls = BertModelConfig if self.md.model_type == "BERT" else None
+        return model_config_from_args(self.margs, model_config_cls=config_cls)
+
     def initialize_megatron_env(self):
         """
         Initialize Megatron global variables and fused kernels.
@@ -151,8 +163,8 @@ class MegatronCheckpointSaverBase:
             print(f"Unable to import required Megatron modules: {e}")
             sys.exit(1)
 
-        cfg = inference_cfg_container_from_args(self.margs, build_model_config=False)
-        set_global_variables(self.margs, cfg, build_tokenizer=self.build_tokenizer)
+        self.cfg = inference_cfg_container_from_args(self.margs, self.build_model_config())
+        set_global_variables(self.margs, self.cfg, build_tokenizer=self.build_tokenizer)
 
         # Megatron args. (i.e., 'margs')
         self.margs = get_args()
@@ -354,6 +366,9 @@ class MegatronCheckpointSaverBase:
             print(f"Unable to import required Megatron modules: {e}")
             sys.exit(1)
 
+        # Keep legacy checkpoint metadata consistent with the converted vocabulary.
+        self.margs.padded_vocab_size = self.cfg.tokenizer.padded_vocab_size
+
         train_state = get_train_state()
         for pp_rank in range(self.args.target_pipeline_parallel_size):
             mpu.set_pipeline_model_parallel_rank(pp_rank)
@@ -393,15 +408,15 @@ class MegatronCheckpointSaverBase:
             if true_vocab_size is not None:
                 # figure out what our padded vocab size is
                 orig_vocab_size = orig_word_embed.shape[0]
-                self.margs.padded_vocab_size = vocab_size_with_padding(true_vocab_size, self.margs.make_vocab_size_divisible_by, self.margs.tensor_model_parallel_size)
+                self.cfg.tokenizer.padded_vocab_size = vocab_size_with_padding(true_vocab_size, self.margs.make_vocab_size_divisible_by, self.margs.tensor_model_parallel_size)
 
                 # Cut out extra padding we don't need
-                if orig_vocab_size > self.margs.padded_vocab_size:
-                    full_word_embed = orig_word_embed[0:self.margs.padded_vocab_size,:]
+                if orig_vocab_size > self.cfg.tokenizer.padded_vocab_size:
+                    full_word_embed = orig_word_embed[0:self.cfg.tokenizer.padded_vocab_size,:]
 
                 # Expanding embedding to larger size by replicating final entry
-                elif orig_vocab_size < self.margs.padded_vocab_size:
-                    padding_size = self.margs.padded_vocab_size - orig_vocab_size
+                elif orig_vocab_size < self.cfg.tokenizer.padded_vocab_size:
+                    padding_size = self.cfg.tokenizer.padded_vocab_size - orig_vocab_size
 
                     full_word_embed = torch.cat((
                         orig_word_embed,
@@ -413,11 +428,15 @@ class MegatronCheckpointSaverBase:
             else:
                 print("Original vocab size not specified, leaving embedding table as-is. "
                     "If you've changed the tensor parallel size this could cause problems.")
-                self.margs.padded_vocab_size = orig_word_embed.shape[0]
+                self.cfg.tokenizer.padded_vocab_size = orig_word_embed.shape[0]
                 full_word_embed = orig_word_embed
             return full_word_embed
 
         full_word_embed = pad_weight(orig_word_embed, self.md.true_vocab_size)
+
+        # Target TP padding can differ from the source checkpoint captured at startup.
+        self.cfg.model.vocab_size = self.cfg.tokenizer.padded_vocab_size
+        self.cfg.model.should_pad_vocab = False
 
         # Split into new tensor model parallel sizes
         out_word_embed = torch.chunk(full_word_embed, self.args.target_tensor_parallel_size, dim=0)
