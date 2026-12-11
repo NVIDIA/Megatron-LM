@@ -190,6 +190,7 @@ def test_ensure_channel_last_alignment(monkeypatch, batch_and_length, width, off
     """A channel slice of a wider tensor is copied exactly when causal_conv1d's channel-last
     kernel would reject its start or strides, and never for the F.conv1d fallback."""
     x = torch.randn(*batch_and_length, width)[..., offset : offset + 8]
+    assert causal_conv1d_module.is_channel_last_aligned(x) != copied
 
     monkeypatch.setattr(causal_conv1d_module, "causal_conv1d_fn", None)
     assert causal_conv1d_module.ensure_channel_last_alignment(x) is x

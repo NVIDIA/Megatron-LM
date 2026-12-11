@@ -262,14 +262,16 @@ class TestFusedPreGatedDeltaRule:
         *,
         deterministic_mode: bool = True,
         conv_kernel_dim: int = 2,
+        num_key_heads: int = 4,
+        num_value_heads: int = 8,
     ):
         transformer_config = TransformerConfig(
             hidden_size=256,
             linear_conv_kernel_dim=conv_kernel_dim,
             linear_key_head_dim=64,
             linear_value_head_dim=64,
-            linear_num_key_heads=4,
-            linear_num_value_heads=8,
+            linear_num_key_heads=num_key_heads,
+            linear_num_value_heads=num_value_heads,
             num_layers=1,
             normalization="RMSNorm",
             use_cpu_initialization=True,
@@ -699,6 +701,88 @@ class TestFusedPreGatedDeltaRule:
         unfused_loss.backward()
         fused_loss.backward()
 
+        torch.testing.assert_close(qkvzba_fused.grad, qkvzba_unfused.grad, atol=3e-2, rtol=3e-2)
+        torch.testing.assert_close(
+            fused_gdn.conv1d.weight.grad, reference_gdn.conv1d.weight.grad, atol=3e-2, rtol=3e-2
+        )
+        torch.testing.assert_close(
+            fused_gdn.A_log.grad, reference_gdn.A_log.grad, atol=3e-2, rtol=3e-2
+        )
+        torch.testing.assert_close(
+            fused_gdn.dt_bias.grad, reference_gdn.dt_bias.grad, atol=3e-2, rtol=3e-2
+        )
+
+    @pytest.mark.parametrize(
+        ("num_value_heads", "batch", "packed"),
+        [(2, 1, False), (2, 2, False), (2, 1, True), (4, 1, False), (4, 1, True)],
+        ids=["misaligned-b1", "misaligned-b2", "misaligned-thd", "aligned-b1", "aligned-thd"],
+    )
+    def test_fused_backward_at_any_projection_width(
+        self, monkeypatch, num_value_heads, batch, packed
+    ):
+        """The causal_conv1d backward needs qkvzba's row pitch to be a multiple of 8.
+
+        With one key head of dim 64, 2 value heads give a 388-wide qkvzba, which breaks
+        causal_conv1d's channel-last stride rule as Qwen3.5-35B-A3B's 772-wide local projection
+        does at TP=4, CP=4. 4 value heads give the aligned 648. The conv must read qkvzba's conv
+        slice in place exactly when the width is aligned, pass the kernel aligned x and dx
+        strides, and the gradients must match the unfused path.
+        """
+        import megatron.core.fusions.fused_pre_gated_delta_rule as fused_module
+
+        gdn_kwargs = {"conv_kernel_dim": 4, "num_key_heads": 1, "num_value_heads": num_value_heads}
+        reference_gdn = self._build_gdn(
+            gdn_pre_gated_delta_rule_fusion=False, deterministic_mode=True, **gdn_kwargs
+        )
+        fused_gdn = self._build_gdn(
+            gdn_pre_gated_delta_rule_fusion=True, deterministic_mode=False, **gdn_kwargs
+        )
+        fused_gdn.load_state_dict(reference_gdn.state_dict())
+        width = reference_gdn.in_proj_dim
+        aligned = num_value_heads == 4
+        assert width == (648 if aligned else 388)
+
+        conv_calls = []
+        conv_bwd = fused_module.causal_conv1d_bwd_function
+
+        def recording_conv_bwd(x, *args):
+            dx = args[6]
+            conv_calls.append((x.data_ptr(), x.stride(), dx.stride()))
+            return conv_bwd(x, *args)
+
+        monkeypatch.setattr(fused_module, "causal_conv1d_bwd_function", recording_conv_bwd)
+
+        device = torch.cuda.current_device()
+        cu_seqlens = None
+        seq_len = 32
+        if packed:
+            cu_seqlens = torch.tensor([0, 1, 4, 6, 11], device=device, dtype=torch.int32)
+            seq_len = cu_seqlens[-1].item()
+        qkvzba = torch.randn((seq_len, batch, width), device=device, dtype=torch.bfloat16)
+        qkvzba_unfused = qkvzba.detach().clone().requires_grad_(True)
+        qkvzba_fused = qkvzba.detach().clone().requires_grad_(True)
+
+        if packed:
+            unfused_outputs = self._packed_pre_gated_delta_rule_reference(
+                reference_gdn, qkvzba_unfused, cu_seqlens
+            )
+        else:
+            cp_size, cp_group = reference_gdn.cp_size, reference_gdn.pg_collection.cp
+            unfused_outputs = reference_gdn.pre_gated_delta_rule(
+                qkvzba_unfused, batch, seq_len, cp_size, cp_group
+            )
+        fused_outputs = fused_gdn._fused_streamed_pre_gated_delta_rule(
+            qkvzba_fused, cu_seqlens_q=cu_seqlens
+        )
+        grad_outputs = [torch.randn_like(output.float()) for output in unfused_outputs]
+        for outputs in (unfused_outputs, fused_outputs):
+            loss = sum((output.float() * grad).sum() for output, grad in zip(outputs, grad_outputs))
+            loss.backward()
+
+        ((x_ptr, x_stride, dx_stride),) = conv_calls
+        assert (x_ptr == qkvzba_fused.data_ptr()) == aligned
+        assert dx_stride == x_stride
+        assert x_stride[0] % 8 == x_stride[2] % 8 == 0
         torch.testing.assert_close(qkvzba_fused.grad, qkvzba_unfused.grad, atol=3e-2, rtol=3e-2)
         torch.testing.assert_close(
             fused_gdn.conv1d.weight.grad, reference_gdn.conv1d.weight.grad, atol=3e-2, rtol=3e-2

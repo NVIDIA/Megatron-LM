@@ -64,6 +64,20 @@ def assert_causal_conv1d_deterministic(deterministic_mode):
     )
 
 
+def is_channel_last_aligned(x: torch.Tensor) -> bool:
+    """Whether causal_conv1d's channel-last kernel can read or write ``x`` in place.
+
+    ``x`` is ``[B, L, D]`` with unit channel stride. The kernel loads and stores 8-element
+    vectors along the channels, so the start of ``x`` and its batch and token strides must be
+    multiples of ``CHANNEL_LAST_ALIGNMENT`` elements.
+    """
+    return not (
+        x.storage_offset() % CHANNEL_LAST_ALIGNMENT
+        or x.stride(0) % CHANNEL_LAST_ALIGNMENT
+        or x.stride(1) % CHANNEL_LAST_ALIGNMENT
+    )
+
+
 def ensure_channel_last_alignment(x: torch.Tensor) -> torch.Tensor:
     """Return ``x`` in a layout that causal_conv1d's channel-last kernel accepts.
 
@@ -74,11 +88,7 @@ def ensure_channel_last_alignment(x: torch.Tensor) -> torch.Tensor:
     itself is returned, and the conv reads it in place. Without causal-conv1d, ``x`` is returned
     as is: the ``F.conv1d`` fallback reads any layout.
     """
-    if causal_conv1d_fn is None or not (
-        x.storage_offset() % CHANNEL_LAST_ALIGNMENT
-        or x.stride(0) % CHANNEL_LAST_ALIGNMENT
-        or x.stride(1) % CHANNEL_LAST_ALIGNMENT
-    ):
+    if causal_conv1d_fn is None or is_channel_last_aligned(x):
         return x
     # Not ``contiguous()``: when B and L are both 1, e.g. a one-token static-batching prefill at
     # batch size 1, it returns ``x`` unchanged, because torch ignores the strides of size-1
