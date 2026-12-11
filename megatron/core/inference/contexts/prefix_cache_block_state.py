@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import heapq
+import os
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -16,6 +17,9 @@ MAX_CACHED_PROMPT_TOP_N_LOGPROBS = 100
 
 # Largest LRU sort key: find_lru_evictable orders leaves by timestamp * pool_size + block_id.
 _MAX_LRU_TIMESTAMP = 2**62
+
+# Debug only: when set, every evictable-count query is checked against a full scan of the pool.
+_VERIFY_EVICTABLE_COUNT_ENV = "MEGATRON_PREFIX_CACHE_VERIFY_EVICTABLE_COUNT"
 
 
 class PromptLogprobsBlock:
@@ -57,7 +61,17 @@ class PrefixCacheBlockState:
     return the hashes a caller must forward to `PrefixCacheRegistry`. The state class itself is
     registry-free so that the registry boundary stays the only seam between in-process and
     remote prefix-cache deployments.
+
+    The evictable count (blocks with `ref_count == 0` and a registered hash) is maintained
+    incrementally by every primitive that changes a ref count or a hash, so querying it is O(1).
+    `block_ref_counts` and `block_hashes` must therefore only be mutated through this class's
+    methods. Setting `verify_evictable_count` (or the
+    `MEGATRON_PREFIX_CACHE_VERIFY_EVICTABLE_COUNT=1` environment variable) checks every query
+    against a full scan of the pool.
     """
+
+    # Debug-only consistency check of the incremental evictable count (see class docstring).
+    verify_evictable_count: bool = os.environ.get(_VERIFY_EVICTABLE_COUNT_ENV, "0") == "1"
 
     def __init__(self, pool_size: int, eviction_policy: PrefixCachingEvictionPolicy):
         self.pool_size = pool_size
@@ -68,6 +82,10 @@ class PrefixCacheBlockState:
 
         # `0` = cached/evictable; `>0` = actively held.
         self.block_ref_counts = torch.zeros((pool_size,), dtype=torch.int32, device='cpu')
+
+        # Number of blocks with `ref_count == 0` and a registered hash, kept in step with
+        # `block_ref_counts` / `block_hashes` by every mutation primitive below.
+        self._evictable_count = 0
 
         # Token the block's FINAL MTP draft slot was computed against, or -1 when that slot
         # holds no draft KV. A block's last draft entry pairs its last hidden with the first
@@ -106,10 +124,18 @@ class PrefixCacheBlockState:
         """True when the eviction policy is LRU (`block_timestamps` is allocated)."""
         return self.eviction_policy == PrefixCachingEvictionPolicy.LRU
 
+    def _count_evictable(self, block_ids: Tensor) -> int:
+        """Number of evictable blocks among `block_ids`, which must be distinct."""
+        if block_ids.numel() == 0:
+            return 0
+        evictable = (self.block_ref_counts[block_ids] == 0) & (self.block_hashes[block_ids] != -1)
+        return int(evictable.sum())
+
     def reset(self) -> None:
         """Reset all per-block state. Caller is responsible for clearing the registry."""
         self.block_hashes.fill_(-1)
         self.block_ref_counts.fill_(0)
+        self._evictable_count = 0
         self.block_mtp_next_token.fill_(-1)
         self.block_prompt_logprobs.clear()
         if self.block_timestamps is not None:
@@ -148,7 +174,11 @@ class PrefixCacheBlockState:
         keep = torch.nonzero(~already_registered, as_tuple=True)[0]
         if keep.numel() == 0:
             return []
+        # Every kept block was unregistered, hence not evictable; it becomes evictable
+        # if nothing holds it. The same block may appear more than once.
+        stamped_ids = torch.unique(id_tensor[keep])
         self.block_hashes[id_tensor[keep]] = hash_tensor[keep]
+        self._evictable_count += self._count_evictable(stamped_ids)
         return keep.tolist()
 
     def record_parent_chain(self, block_ids: List[int], parent_ids: List[int]) -> None:
@@ -186,8 +216,10 @@ class PrefixCacheBlockState:
     def on_allocate(self, block_ids: Tensor, lru_clock: int) -> None:
         """Initialize ref counts (and timestamps under LRU) for newly-allocated blocks.
 
-        Called by the allocator immediately after popping `block_ids` from the free pool.
+        Called by the allocator immediately after popping `block_ids` (distinct) from the
+        free pool.
         """
+        self._evictable_count -= self._count_evictable(block_ids)
         self.block_ref_counts[block_ids] = 1
         self.update_timestamps(block_ids, lru_clock)
 
@@ -196,13 +228,37 @@ class PrefixCacheBlockState:
         if block_ids.numel() == 0:
             return
         unique_blocks, retain_counts = torch.unique(block_ids, return_counts=True)
+        self._evictable_count -= self._count_evictable(unique_blocks)
         self.block_ref_counts[unique_blocks] += retain_counts.to(dtype=self.block_ref_counts.dtype)
         self.update_timestamps(unique_blocks, lru_clock)
 
-    def get_evictable_block_count(self) -> Tensor:
-        """Count of blocks that are cached (`ref_count == 0`) and have a registered hash."""
+    def unretain(self, block_ids: Tensor) -> None:
+        """Drop one reference from each distinct block in `block_ids` without releasing it.
+
+        Undoes a `retain` whose owner never materialized (e.g. a failed add): blocks reaching
+        zero stay where they are (registered blocks become evictable again), and nothing is
+        deregistered or returned to the free pool.
+        """
+        if block_ids.numel() == 0:
+            return
+        unique_blocks = torch.unique(block_ids)
+        self.block_ref_counts[unique_blocks] -= 1
+        self._evictable_count += self._count_evictable(unique_blocks)
+
+    def _scan_evictable_block_count(self) -> int:
+        """Full-pool scan of the evictable count; the reference for the incremental count."""
         cached_mask = (self.block_ref_counts == 0) & (self.block_hashes != -1)
-        return cached_mask.sum()
+        return int(cached_mask.sum())
+
+    def get_evictable_block_count(self) -> int:
+        """Count of blocks that are cached (`ref_count == 0`) and have a registered hash."""
+        if self.verify_evictable_count:
+            scanned = self._scan_evictable_block_count()
+            assert self._evictable_count == scanned, (
+                f"incremental evictable count {self._evictable_count} != "
+                f"full-scan count {scanned}"
+            )
+        return self._evictable_count
 
     def extra_blocks_available(self) -> int:
         """How many cached blocks could be made available via eviction.
@@ -213,7 +269,7 @@ class PrefixCacheBlockState:
         """
         if not self.is_lru:
             return 0
-        return int(self.get_evictable_block_count().item())
+        return self.get_evictable_block_count()
 
     # =========================================================================
     # Eviction / deregistration
@@ -267,12 +323,12 @@ class PrefixCacheBlockState:
         after `deregister_blocks` clears their state.
         """
         assert self.is_lru, "find_lru_evictable requires LRU eviction policy"
-        cached_mask = (self.block_ref_counts == 0) & (self.block_hashes != -1)
-        num_cached = int(cached_mask.sum())
+        num_cached = self.get_evictable_block_count()
         if num_cached < num_blocks_needed:
             return None
         if num_blocks_needed <= 0:
             return torch.empty(0, dtype=torch.int64)
+        cached_mask = (self.block_ref_counts == 0) & (self.block_hashes != -1)
 
         # Initial leaves: cached blocks without registered children. For a cached
         # block all of its children are cached too, so this is its cached-child count.
@@ -341,6 +397,8 @@ class PrefixCacheBlockState:
             return []
         block_ids_i64 = block_ids.to(torch.int64)
         hashes = self.block_hashes[block_ids_i64].tolist()
+        # Callers pass distinct ids (the parent child-count update below relies on it too).
+        self._evictable_count -= self._count_evictable(block_ids_i64)
 
         if self.block_timestamps is not None:
             # Drop these blocks from their parents' child counts before clearing
@@ -396,9 +454,12 @@ class PrefixCacheBlockState:
             remaining_ref_counts >= 0
         ), "released more KV block references than the allocator owns"
         self.block_ref_counts[unique_blocks] = remaining_ref_counts
+        # Every released block held a reference, so none was evictable before.
+        zero_mask = remaining_ref_counts == 0
+        registered_mask = self.block_hashes[unique_blocks] != -1
+        self._evictable_count += int((zero_mask & registered_mask).sum())
 
         if self.eviction_policy == PrefixCachingEvictionPolicy.REF_ZERO:
-            zero_mask = remaining_ref_counts == 0
             if not zero_mask.any():
                 return blocks[:0], []  # empty slice, preserves dtype/device
             zero_blocks = unique_blocks[zero_mask]
@@ -407,7 +468,7 @@ class PrefixCacheBlockState:
 
         # LRU: return only unregistered (no-hash) zero-ref blocks; cached blocks remain
         # in the pool's eviction-eligible reservoir until `find_lru_evictable` claims them.
-        unreg_mask = (remaining_ref_counts == 0) & (self.block_hashes[unique_blocks] == -1)
+        unreg_mask = zero_mask & ~registered_mask
         if not unreg_mask.any():
             return blocks[:0], []
         return unique_blocks[unreg_mask], []

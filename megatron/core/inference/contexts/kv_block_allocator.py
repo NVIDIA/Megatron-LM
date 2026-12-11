@@ -363,11 +363,11 @@ class KVBlockAllocator:
         """
         self._blocks_deregistered_observers.append(observer)
 
-    def get_evictable_block_count(self) -> Tensor:
+    def get_evictable_block_count(self) -> int:
         """Get count of cached blocks that can be evicted (ref_count == 0, hash set).
 
         Returns:
-            Scalar tensor with the number of evictable cached blocks.
+            Number of evictable cached blocks (O(1); maintained incrementally).
         """
         return self.pc_state.get_evictable_block_count()
 

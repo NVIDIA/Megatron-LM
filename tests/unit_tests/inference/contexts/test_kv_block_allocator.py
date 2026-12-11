@@ -510,7 +510,7 @@ def test_evict_lru_cached_child_with_pinned_parent_treated_as_root():
     # S0 pinned (active request), S1 and SX cached/evictable. S0 is the OLDEST
     # (ts=0) — a pin-blind oldest-first eviction would wrongly take it and orphan
     # nothing here, but in general orphan its children.
-    a.pc_state.block_ref_counts[ids] = torch.tensor([1, 0, 0], dtype=torch.int32)
+    a.pc_state.retain(ids[:1], 0)
     a.pc_state.block_timestamps[ids] = torch.tensor([0, 1, 9], dtype=torch.int64)
     a.pool_avail -= 3
 
@@ -701,7 +701,7 @@ def test_is_memory_available_excludes_soon_to_be_pinned_blocks():
     # drops to 0 and the hash is retained, but the block stays out of the free
     # pool (pool_avail unchanged).
     a.register_kv_block_hashes(block_ids=[0, 1], block_hashes=[10, 20], parent_hashes=[0, 10])
-    a.pc_state.block_ref_counts[torch.tensor([0, 1])] = 0
+    a.release_memory_blocks(torch.tensor([0, 1], dtype=torch.int32))
     assert a.pool_avail == 0
     assert a.get_allocatable_count() == 2
     assert int(a.get_evictable_block_count()) == 2
@@ -848,13 +848,16 @@ def test_find_lru_evictable_matches_full_heap_peel_exactly():
         # as a request holding a block holds its whole prefix: they are no longer
         # candidates, and a pinned parent makes its cached children peel roots.
         parent_index = {k: hashes.index(p) for k, p in enumerate(parents) if p != 0}
+        pinned = set()
         for k in range(n):
             if torch.rand(1, generator=gen) < 0.15:
                 while True:
-                    state.block_ref_counts[block_ids[k]] = 1
+                    pinned.add(block_ids[k])
                     if k not in parent_index:
                         break
                     k = parent_index[k]
+        # Pinned blocks are never peel candidates, so their refreshed timestamps don't matter.
+        state.retain(torch.tensor(sorted(pinned), dtype=torch.int64), 0)
         num_cached = int(state.get_evictable_block_count())
         for k in range(0, num_cached + 2):
             expected = _full_heap_leaf_peel(state, k)
