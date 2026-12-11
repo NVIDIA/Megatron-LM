@@ -92,9 +92,12 @@ def candidate_blocks(
     num_blocks = scores.size(-1)
     last = (compress_lens - 1) // block_size
     scores = scores.masked_fill(torch.arange(num_blocks, device=logits.device) == last, torch.inf)
-    top = scores.topk(min(topk_blocks, num_blocks), dim=-1)
+    # Ties go to the lowest index: the release leaves them to torch.topk, which is backend-defined.
+    order = scores.argsort(dim=-1, descending=True, stable=True)[
+        ..., : min(topk_blocks, num_blocks)
+    ]
     keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(
-        -1, top.indices, top.values > -torch.inf
+        -1, order, scores.gather(-1, order) > -torch.inf
     )
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
@@ -171,8 +174,10 @@ def attention(sd: dict, prefix: str, config: Any, block: int, x: Tensor, shared:
             elif 0 <= candidate_source < block:
                 score = score.masked_fill(~shared["candidates"], -torch.inf)
             topk = min(config.dsa_indexer_topk, compress_len)
-            picked = score.topk(topk, dim=-1, sorted=False).indices.sort(dim=-1).values
-            shared["topk_idxs"] = torch.where(picked < compress_lens, picked + seq_len, -1)
+            picked = score.argsort(dim=-1, descending=True, stable=True)[..., :topk]
+            picked = torch.where(score.gather(-1, picked) > -torch.inf, picked, compress_len)
+            picked = picked.sort(dim=-1).values
+            shared["topk_idxs"] = torch.where(picked < compress_len, picked + seq_len, -1)
         if latent is not None:
             shared["compress_kv"] = rotate(latent, group_freqs, rope)
         elif block in kv_sources:

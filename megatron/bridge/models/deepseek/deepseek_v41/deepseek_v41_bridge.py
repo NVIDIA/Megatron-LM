@@ -36,19 +36,21 @@ the safetensors file in bounded chunks. Export of frozen tables copies the sourc
 of trainable tables assembles the fused tensor in memory, so it is meant for one
 expert-parallel rank and small models.
 
-The Engram hash needs the tokenizer-derived compressed token map as a ``.pt`` file; see
-:func:`write_engram_token_map`. A file named ``engram_token_map.pt`` in a local checkpoint
-directory is picked up automatically.
+The Engram hash needs the tokenizer-derived compressed token map. The bridge takes a file named
+``engram_token_map.pt`` from a local checkpoint directory, and otherwise builds the map from the
+checkpoint's tokenizer and caches it (see :func:`resolve_engram_token_map`).
 """
 
+import hashlib
 import os
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 import torch
+from huggingface_hub.constants import HF_HOME
 from torch import nn
-from transformers import PretrainedConfig
+from transformers import AutoTokenizer, PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import (
@@ -88,6 +90,10 @@ released_config.register_deepseek_v41_config()
 def write_engram_token_map(tokenizer: Any, path: str | os.PathLike) -> int:
     """Build the Engram compressed token map from a tokenizer and save it for the model.
 
+    The bridge does this by itself for a checkpoint that ships its tokenizer (see
+    :func:`resolve_engram_token_map`); call this to prepare the file ahead of time, for
+    example for training from scratch.
+
     Args:
         tokenizer: The checkpoint's Hugging Face fast tokenizer.
         path: Destination ``.pt`` file; give it to the model config as
@@ -98,8 +104,61 @@ def write_engram_token_map(tokenizer: Any, path: str | os.PathLike) -> int:
         ``engram_compressed_vocab_size``.
     """
     token_map, compressed_vocab_size = engram_hash.build_compressed_token_map(tokenizer)
-    torch.save(torch.tensor(token_map, dtype=torch.int64), path)
+    _save_atomically(torch.tensor(token_map, dtype=torch.int64), Path(path))
     return compressed_vocab_size
+
+
+def _save_atomically(tensor: torch.Tensor, path: Path) -> None:
+    """Write through a temporary file, so ranks building the same map never read half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    torch.save(tensor, temporary)
+    os.replace(temporary, path)
+
+
+def resolve_engram_token_map(
+    source: str | os.PathLike | None, *, compressed_vocab_size: int | None = None
+) -> str | None:
+    """Locate the Engram token map of a checkpoint, building it from the tokenizer if needed.
+
+    A file named ``engram_token_map.pt`` in a local checkpoint directory wins. Otherwise the
+    map is derived from the checkpoint's tokenizer and cached under
+    ``$MEGATRON_ENGRAM_CACHE_DIR`` (default: ``megatron_bridge`` in the Hugging Face home
+    directory), in a file named after the map's content, so every rank resolves the same path.
+
+    Args:
+        source: Hugging Face model ID or local checkpoint directory.
+        compressed_vocab_size: The checkpoint's ``engram_compressed_vocab_size``; a tokenizer
+            whose map has another size is the wrong tokenizer.
+
+    Returns:
+        The path of the map, or ``None`` when the checkpoint has no tokenizer to derive it from.
+
+    Raises:
+        ValueError: If the tokenizer yields a map of another size than the checkpoint expects.
+    """
+    if not source:
+        return None
+    local = Path(str(source)) / ENGRAM_TOKEN_MAP_FILENAME
+    if local.is_file():
+        return str(local)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(str(source))
+    except (OSError, ValueError):
+        return None
+    token_map, size = engram_hash.build_compressed_token_map(tokenizer)
+    if compressed_vocab_size is not None and size != compressed_vocab_size:
+        raise ValueError(
+            f"The tokenizer of {source} compresses to {size} token IDs, but the checkpoint's "
+            f"Engram hashes expect {compressed_vocab_size}; it is not the checkpoint's tokenizer."
+        )
+    tensor = torch.tensor(token_map, dtype=torch.int64)
+    digest = hashlib.sha256(tensor.numpy().tobytes()).hexdigest()[:16]
+    cache = os.getenv("MEGATRON_ENGRAM_CACHE_DIR") or os.path.join(HF_HOME, "megatron_bridge")
+    path = Path(cache) / f"engram_token_map-{digest}.pt"
+    if not path.is_file():
+        _save_atomically(tensor, path)
+    return str(path)
 
 
 class _EngramTableMapping(MegatronParamMapping[checkpoint_io.EngramRowSource]):
@@ -259,13 +318,14 @@ class DeepSeekV41Bridge(MegatronModelBridge):
             hf_config = hf_pretrained.config if hasattr(hf_pretrained, "config") else hf_pretrained
         return released_config.get_text_config(hf_config)
 
-    def _local_engram_token_map(self) -> str | None:
-        """Path of the token map shipped next to a local checkpoint, if there is one."""
-        model_path = getattr(getattr(self, "hf_pretrained", None), "model_name_or_path", None)
-        if model_path is None:
-            return None
-        candidate = Path(str(model_path)) / ENGRAM_TOKEN_MAP_FILENAME
-        return str(candidate) if candidate.is_file() else None
+    def _engram_token_map(self, hf_config: Any, fields: dict) -> str | None:
+        """Path of the checkpoint's token map: shipped with it, or built from its tokenizer."""
+        source = getattr(hf_config, "name_or_path", None) or getattr(
+            getattr(self, "hf_pretrained", None), "model_name_or_path", None
+        )
+        return resolve_engram_token_map(
+            source, compressed_vocab_size=fields.get("engram_compressed_vocab_size")
+        )
 
     def hf_config_to_model_config(self, hf_config: PretrainedConfig) -> DeepSeekV41ModelConfig:
         """Convert the released config into the Bridge-local model config."""
@@ -274,7 +334,7 @@ class DeepSeekV41Bridge(MegatronModelBridge):
         transformer = DeepSeekV41TransformerConfig(
             **fields,
             engram_token_map_path=(
-                self._local_engram_token_map() if fields["engram_layers"] else None
+                self._engram_token_map(hf_config, fields) if fields["engram_layers"] else None
             ),
         )
         return DeepSeekV41ModelConfig(
@@ -455,4 +515,9 @@ class DeepSeekV41Bridge(MegatronModelBridge):
                 )
 
 
-__all__ = ["ENGRAM_TOKEN_MAP_FILENAME", "DeepSeekV41Bridge", "write_engram_token_map"]
+__all__ = [
+    "ENGRAM_TOKEN_MAP_FILENAME",
+    "DeepSeekV41Bridge",
+    "resolve_engram_token_map",
+    "write_engram_token_map",
+]

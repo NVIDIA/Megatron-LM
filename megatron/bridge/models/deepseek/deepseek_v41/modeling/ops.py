@@ -158,6 +158,32 @@ def indexer_scores(
     return scores.masked_fill_(~reachable, -torch.inf)
 
 
+def stable_topk(scores: Tensor, k: int) -> tuple[Tensor, Tensor]:
+    """The ``k`` largest entries of the last dimension; among equal scores the lowest index wins.
+
+    ``torch.topk`` leaves the order of ties to the backend. Rectified indexer scores tie at zero
+    all the time, so the selection would otherwise depend on the device and the tensor shape.
+
+    Args:
+        scores: ``[..., sequence, positions]``.
+        k: Entries to keep per query, at most ``positions``.
+
+    Returns:
+        Values and int64 indices, both ``[..., sequence, k]``, best first.
+    """
+    row_bytes = max(scores[..., :1, :].numel() * (scores.element_size() + 8), 1)
+    chunk = max(1, _SCORE_CHUNK_BYTES // row_bytes)
+    values, indices = [], []
+    for start in range(0, scores.size(-2), chunk):
+        ordered = scores[..., start : start + chunk, :].sort(dim=-1, descending=True, stable=True)
+        values.append(ordered.values[..., :k])
+        indices.append(ordered.indices[..., :k])
+    if not values:
+        empty = scores[..., :k]
+        return empty, torch.zeros_like(empty, dtype=torch.long)
+    return torch.cat(values, dim=-2), torch.cat(indices, dim=-2)
+
+
 def select_candidate_blocks(
     scores: Tensor, visible_lengths: Tensor, topk_blocks: int, block_size: int
 ) -> Tensor:
@@ -181,9 +207,9 @@ def select_candidate_blocks(
     num_blocks = blocks.size(-1)
     newest = (visible_lengths - 1) // block_size
     blocks = blocks.masked_fill(torch.arange(num_blocks, device=scores.device) == newest, torch.inf)
-    top = blocks.topk(min(topk_blocks, num_blocks), dim=-1)
+    values, indices = stable_topk(blocks, min(topk_blocks, num_blocks))
     keep = torch.zeros_like(blocks, dtype=torch.bool)
-    keep.scatter_(-1, top.indices, top.values > -torch.inf)
+    keep.scatter_(-1, indices, values > -torch.inf)
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
 
@@ -202,9 +228,12 @@ def select_topk_positions(
     Returns:
         ``[batch, sequence, min(topk, positions)]`` int64, with -1 in unused slots.
     """
-    k = min(topk, scores.size(-1))
-    idxs = scores.topk(k, dim=-1, sorted=False).indices.sort(dim=-1).values
-    return torch.where(idxs < visible_lengths, idxs + offset, -1)
+    values, idxs = stable_topk(scores, min(topk, scores.size(-1)))
+    # Unreachable and non-candidate positions score -inf; a query with fewer real choices than
+    # slots leaves the rest unused. Unused slots sort last, so the kept ones stay in position
+    # order.
+    idxs = torch.where(values > -torch.inf, idxs, scores.size(-1)).sort(dim=-1).values
+    return torch.where(idxs < scores.size(-1), idxs + offset, -1)
 
 
 def sparse_attention(
