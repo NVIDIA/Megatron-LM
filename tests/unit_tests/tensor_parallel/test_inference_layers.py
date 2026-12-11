@@ -113,9 +113,9 @@ def _build_pair(tp: int, *, disable_nvls: bool, **kwargs):
     return unfused, fused
 
 
-def _input_shard(tp: int) -> torch.Tensor:
+def _input_shard(tp: int, seed: int = 1234) -> torch.Tensor:
     """This rank's sequence-parallel shard of a fixed N(0, 1) [S, B, H] input."""
-    gen = torch.Generator(device="cpu").manual_seed(1234)
+    gen = torch.Generator(device="cpu").manual_seed(seed)
     x = torch.randn(_S, _B, _H, generator=gen).to(torch.bfloat16)
     rank = parallel_state.get_tensor_model_parallel_rank()
     return x.chunk(tp, dim=0)[rank].contiguous().cuda()
@@ -274,6 +274,67 @@ class TestFusedTPCommunication:
         assert fused_spy.call_count == _NUM_LAYERS
         # Layer 0's linear_qkv and layer 1's linear_qkv after the unfused linear_fc2.
         assert norm_spy.call_count == _NUM_LAYERS
+
+    def test_graph_replay_after_eager_fallback(self):
+        """Layers captured in CUDA graphs replay correctly around an eager step that fell back.
+
+        The handoff is written only when Python runs, so each graph keeps the choice made at
+        capture: layer 1's linear_qkv reads the buffer that layer 0's linear_fc2 fills. The
+        eager step in between records that linear_fc2 did not fuse and leaves another input's
+        values in symmetric memory; the replay must depend on neither.
+        """
+        tp, disable_nvls = self._init("tp2_nvls")
+        # The RNG tracker of inference CUDA graphs: its fork() reads no RNG state, which
+        # capture forbids. Set it before building, since attention binds it.
+        model_parallel_cuda_manual_seed(123, inference_rng_tracker=True, force_reset_rng=True)
+        try:
+            unfused, fused = _build_pair(tp, disable_nvls=disable_nvls)
+            x = _input_shard(tp)
+            x_eager = _input_shard(tp, seed=5678)
+            expected = _forward(unfused, x)
+            expected_eager = _forward(unfused, x_eager)
+            # Also the warm-up before capture, which compiles the Triton kernels.
+            _assert_close(_forward(fused, x), expected, "eager, fused")
+
+            # One graph per layer, as per-layer inference CUDA graphs do; each graph's input
+            # is the previous graph's output.
+            static_x = x.clone()
+            graphs, out = [], static_x
+            with (
+                torch.no_grad(),
+                InferenceMode.active(),
+                _count_calls("fused_multimem_rs_add_norm_ag") as fused_spy,
+                _count_calls("_te_rms_norm_kernel") as norm_spy,
+            ):
+                for layer in fused.layers:
+                    graphs.append(torch.cuda.CUDAGraph())
+                    with torch.cuda.graph(graphs[-1], capture_error_mode="thread_local"):
+                        out, _ = layer(out, attention_mask=None)
+            # Captured fully fused: only layer 0's linear_qkv applies its norm.
+            assert fused_spy.call_count == 2 * _NUM_LAYERS
+            assert norm_spy.call_count == 1
+
+            def replay():
+                static_x.copy_(x)  # the fused kernel updates the residual in place
+                for graph in graphs:
+                    graph.replay()
+                torch.cuda.synchronize()
+                dist.barrier()
+                return out.float()
+
+            _assert_close(replay(), expected, "graph replay")
+
+            for layer in fused.layers:
+                # Read only by eager steps; the graphs keep the NVLS kernels they captured.
+                layer.mlp.linear_fc2.triton_nvls_kernels_allowed = False
+            with _count_calls("fused_multimem_rs_add_norm_ag") as fused_spy:
+                actual = _forward(fused, x_eager)
+            _assert_close(actual, expected_eager, "eager step, linear_fc2 fell back")
+            assert fused_spy.call_count == _NUM_LAYERS
+
+            _assert_close(replay(), expected, "graph replay after the eager fallback")
+        finally:
+            model_parallel_cuda_manual_seed(123, force_reset_rng=True)
 
     @pytest.mark.parametrize("path", ["tp1", "tp2_nvls"])
     def test_recompute_mlp_keeps_residual(self, path):
