@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import random
 from copy import deepcopy
 
@@ -634,4 +634,280 @@ def test_distributed_optimizer_with_cpu_offload_and_fp32_marked_param():
         update_successful, grad_norm, _ = optimizer.step()
         assert update_successful
     finally:
+        Utils.destroy_model_parallel()
+
+
+def _init_multinode_distributed():
+    """Initialize NCCL process group using LOCAL_RANK for single- or multi-node runs."""
+    import os
+
+    import torch.distributed as dist
+
+    if not dist.is_initialized():
+        local_rank = int(os.getenv('LOCAL_RANK', '0'))
+        torch.cuda.set_device(local_rank)
+        os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
+        os.environ.setdefault('MASTER_PORT', '29500')
+        os.environ.setdefault('RANK', '0')
+        os.environ.setdefault('WORLD_SIZE', '1')
+        dist.init_process_group(backend='nccl')
+
+
+class _MixedCpuOffloadModel(nn.Module):
+    """BF16 model with enough params per rank for hybrid CPU/GPU sharding up to DP=16."""
+
+    def __init__(self, hidden_size: int = 32, num_layers: int = 32):
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [nn.Linear(hidden_size, hidden_size, bias=False) for _ in range(num_layers)]
+        )
+        self.out = nn.Linear(hidden_size, hidden_size, bias=True)
+        self.scale = mark_keep_in_fp32(nn.Parameter(torch.ones(hidden_size)))
+
+    def forward(self, x):
+        for layer in self.layers:
+            x = layer(x)
+        return self.out(x) * self.scale
+
+    def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):
+        del sharded_offsets, metadata
+        import torch.distributed as dist
+
+        from megatron.core.dist_checkpointing import ShardedTensor
+
+        dp_rank = dist.get_rank()
+        return {
+            f'{prefix}{name}': ShardedTensor.from_rank_offsets(
+                f'{prefix}{name}', param, replica_id=(0, 0, dp_rank)
+            )
+            for name, param in self.state_dict(keep_vars=True).items()
+        }
+
+
+@pytest.mark.parametrize('use_torch_optimizer', [False, True])
+@pytest.mark.parametrize('offload_fraction', [0.0, 0.5])
+def test_use_torch_optimizer_for_cpu_offload_selects_gpu_optimizer(
+    use_torch_optimizer: bool, offload_fraction: float
+) -> None:
+    """`use_torch_optimizer_for_cpu_offload=True` must select torch.optim.AdamW on GPU."""
+    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+    from megatron.core.transformer import TransformerConfig
+    from tests.unit_tests.test_utilities import Utils
+
+    _init_multinode_distributed()
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        torch.manual_seed(17)
+        torch.cuda.manual_seed_all(17)
+        model = _MixedCpuOffloadModel(32, num_layers=32).cuda()
+        convert_module_to_dtype_except_fp32_marked(model, torch.bfloat16)
+        ddp_model = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1, hidden_size=32, bf16=True),
+            DistributedDataParallelConfig(use_distributed_optimizer=True),
+            model,
+        )
+        optimizer_config = OptimizerConfig(
+            optimizer='adam',
+            lr=1e-2,
+            weight_decay=0.01,
+            bf16=True,
+            use_distributed_optimizer=True,
+            use_precision_aware_optimizer=True,
+            optimizer_cpu_offload=True,
+            optimizer_offload_fraction=offload_fraction,
+            use_torch_optimizer_for_cpu_offload=use_torch_optimizer,
+        )
+        optimizer = get_megatron_optimizer(optimizer_config, [ddp_model])
+        dist_opt = (
+            optimizer.chained_optimizers[0]
+            if hasattr(optimizer, 'chained_optimizers')
+            else optimizer
+        )
+        hdo = dist_opt.optimizer
+
+        for _ in range(3):
+            inputs = torch.randn(4, 32, device='cuda', dtype=torch.bfloat16)
+            optimizer.zero_grad()
+            ddp_model.zero_grad_buffer()
+            ddp_model(inputs).sum().backward()
+            update_successful, _, _ = optimizer.step()
+            assert update_successful
+
+        expected_gpu_cls = AdamW if use_torch_optimizer else GPUAdam
+        assert isinstance(hdo, HybridDeviceOptimizer)
+        assert hdo.cpu_optimizer_cls is AdamW
+        assert hdo.gpu_optimizer_cls is expected_gpu_cls
+        assert isinstance(hdo.gpu_optimizer, expected_gpu_cls)
+        assert all(group['step'] == 3 for group in hdo.param_groups if group['params'])
+        saved_groups = dist_opt.state_dict()['optimizer']['param_groups']
+        assert all(group['step'] == 3 for group in saved_groups)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize('use_torch_optimizer', [False, True])
+def test_use_torch_optimizer_for_cpu_offload_sgd_branch(use_torch_optimizer: bool) -> None:
+    """The SGD branch in `_get_megatron_optimizer_based_on_param_groups` honors the torch flag."""
+    from types import SimpleNamespace
+
+    from megatron.core.optimizer import SGD as MegatronSGD
+    from megatron.core.optimizer import _get_megatron_optimizer_based_on_param_groups
+
+    param = nn.Parameter(torch.randn(16, device='cuda', dtype=torch.float32))
+    model_chunk = nn.Module()
+    model_chunk.register_parameter('weight', param)
+    config = SimpleNamespace(
+        optimizer='sgd',
+        embedding_min_norm=None,
+        optimizer_cpu_offload=True,
+        optimizer_offload_fraction=0.0,
+        use_torch_optimizer_for_cpu_offload=use_torch_optimizer,
+        decoupled_weight_decay=True,
+        overlap_cpu_optimizer_d2h_h2d=False,
+        pin_cpu_grads=False,
+        pin_cpu_params=False,
+        main_params_rounding='nearest',
+        main_params_rounding_seed=0,
+        lr=1e-2,
+        weight_decay=0.0,
+        sgd_momentum=0.9,
+        fp16=False,
+        bf16=False,
+        loss_scale=None,
+        use_distributed_optimizer=False,
+        use_layer_wise_distributed_optimizer=False,
+        use_precision_aware_optimizer=False,
+        clip_grad=0.0,
+        log_num_zeros_in_grad=False,
+        barrier_with_L1_time=False,
+        timers=None,
+    )
+    opt = _get_megatron_optimizer_based_on_param_groups(
+        config=config,
+        model_chunks=[model_chunk],
+        param_groups=[{'params': [param]}],
+        pg_collection=SimpleNamespace(tp=None),
+    )
+    hdo = opt.optimizer
+    assert isinstance(hdo, HybridDeviceOptimizer)
+    expected_gpu_cls = SGD if use_torch_optimizer else MegatronSGD
+    assert hdo.cpu_optimizer_cls is SGD
+    assert hdo.gpu_optimizer_cls is expected_gpu_cls
+    assert isinstance(hdo.gpu_optimizer, expected_gpu_cls)
+
+
+@pytest.mark.parametrize('offload_fraction', [0.0, 0.5, 1.0])
+@pytest.mark.parametrize('overlap', [False, True])
+@pytest.mark.parametrize('sharding_type', ['dp_reshardable', 'fully_reshardable'])
+def test_use_torch_optimizer_for_cpu_offload_dist_checkpoint_resume(
+    offload_fraction: float, overlap: bool, sharding_type: str
+) -> None:
+    """Distributed save/resume with `use_torch_optimizer_for_cpu_offload=True` is bit-exact."""
+    import shutil
+    import tempfile
+
+    import torch.distributed as dist
+
+    from megatron.core import dist_checkpointing
+    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+    from megatron.core.transformer import TransformerConfig
+    from tests.unit_tests.test_utilities import Utils
+
+    _init_multinode_distributed()
+    Utils.initialize_model_parallel(1, 1)
+
+    def _build(seed: int):
+        torch.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        model = _MixedCpuOffloadModel(32, num_layers=32).cuda()
+        convert_module_to_dtype_except_fp32_marked(model, torch.bfloat16)
+        ddp_model = DistributedDataParallel(
+            TransformerConfig(num_attention_heads=1, num_layers=1, hidden_size=32, bf16=True),
+            DistributedDataParallelConfig(use_distributed_optimizer=True),
+            model,
+        )
+        optimizer_config = OptimizerConfig(
+            optimizer='adam',
+            lr=1e-2,
+            weight_decay=0.01,
+            bf16=True,
+            use_distributed_optimizer=True,
+            use_precision_aware_optimizer=True,
+            optimizer_cpu_offload=True,
+            optimizer_offload_fraction=offload_fraction,
+            use_torch_optimizer_for_cpu_offload=True,
+            overlap_cpu_optimizer_d2h_h2d=overlap,
+        )
+        return ddp_model, get_megatron_optimizer(optimizer_config, [ddp_model])
+
+    ckpt_dir_holder = [tempfile.mkdtemp() if dist.get_rank() == 0 else None]
+    dist.broadcast_object_list(ckpt_dir_holder, src=0)
+    ckpt_dir = ckpt_dir_holder[0]
+    metadata = {'distrib_optim_sharding_type': sharding_type, 'checkpoint_version': 3.1}
+    try:
+        ddp_ref, opt_ref = _build(seed=123)
+        dist_ref = (
+            opt_ref.chained_optimizers[0] if hasattr(opt_ref, 'chained_optimizers') else opt_ref
+        )
+        hdo_ref = dist_ref.optimizer
+
+        for step_idx in range(3):
+            torch.manual_seed(500 + step_idx + dist.get_rank())
+            inputs = torch.randn(4, 32, device='cuda', dtype=torch.bfloat16)
+            opt_ref.zero_grad()
+            ddp_ref.zero_grad_buffer()
+            ddp_ref(inputs).sum().backward()
+            ok, _, _ = opt_ref.step()
+            assert ok
+
+        model_sd = ddp_ref.sharded_state_dict()
+        dist_checkpointing.save(
+            {
+                'model': model_sd,
+                'optimizer': opt_ref.sharded_state_dict(model_sd, metadata=metadata),
+            },
+            ckpt_dir,
+        )
+        dist.barrier()
+
+        ddp_res, opt_res = _build(seed=999)
+        res_model_sd = ddp_res.sharded_state_dict()
+        res_opt_sd = opt_res.sharded_state_dict(res_model_sd, is_loading=True, metadata=metadata)
+        loaded = dist_checkpointing.load({'model': res_model_sd, 'optimizer': res_opt_sd}, ckpt_dir)
+        ddp_res.load_state_dict({k.removeprefix('module.'): v for k, v in loaded['model'].items()})
+        opt_res.load_state_dict(loaded['optimizer'])
+
+        for step_idx in range(3, 5):
+            torch.manual_seed(500 + step_idx + dist.get_rank())
+            inputs = torch.randn(4, 32, device='cuda', dtype=torch.bfloat16)
+            opt_ref.zero_grad()
+            ddp_ref.zero_grad_buffer()
+            ddp_ref(inputs).sum().backward()
+            ok_ref, _, _ = opt_ref.step()
+
+            opt_res.zero_grad()
+            ddp_res.zero_grad_buffer()
+            ddp_res(inputs).sum().backward()
+            ok_res, _, _ = opt_res.step()
+            assert ok_ref and ok_res
+
+        assert hdo_ref.gpu_optimizer_cls is AdamW
+        if offload_fraction < 1.0:
+            assert isinstance(hdo_ref.gpu_optimizer, AdamW)
+        dist_res = (
+            opt_res.chained_optimizers[0] if hasattr(opt_res, 'chained_optimizers') else opt_res
+        )
+        hdo_res = dist_res.optimizer
+        assert [g.get('step') for g in hdo_res.param_groups if g['params']] == [
+            g.get('step') for g in hdo_ref.param_groups if g['params']
+        ]
+        assert all(g.get('step') == 5 for g in dist_res.state_dict()['optimizer']['param_groups'])
+        for p_ref, p_res in zip(ddp_ref.parameters(), ddp_res.parameters()):
+            torch.testing.assert_close(p_res, p_ref, rtol=0, atol=0)
+    finally:
+        dist.barrier()
+        if dist.get_rank() == 0:
+            shutil.rmtree(ckpt_dir)
         Utils.destroy_model_parallel()
