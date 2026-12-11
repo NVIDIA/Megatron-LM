@@ -1,6 +1,5 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import asyncio
 import logging
 from typing import Any
 
@@ -144,15 +143,19 @@ class MegatronLocal(MegatronChatInterface, InferenceServer):
             client = InferenceClient(inference_coordinator_address=dp_addr)
             client.start()
 
+            # Blocks this loop until every replica is listening.
             start_text_gen_server(
                 coordinator_addr=dp_addr,
                 tokenizer=inference_engine.controller.tokenizer,
                 rank=dist.get_rank(),
                 server_port=kwargs.get('port', 8294),
+                hostname=args.host,
                 parsers=cfg.rl.rl_inference_parsers,
                 verbose=kwargs.get('verbose', False),
-                multimodal_prompt_config=(
-                    inference_engine.controller.inference_wrapped_model.multimodal_prompt_config
+                multimodal_prompt_config=getattr(
+                    inference_engine.controller.inference_wrapped_model,
+                    "multimodal_prompt_config",
+                    None,
                 ),
             )
         else:
@@ -200,7 +203,6 @@ class MegatronLocal(MegatronChatInterface, InferenceServer):
         await self._inference_engine.wait_until(EngineState.STOPPED)
 
         if dist.get_rank() == 0:
-            self._client.shutdown_coordinator()
             self._client.stop()
 
         if dist.get_rank() == 0:

@@ -7,7 +7,8 @@ ordered combine must equal the rank-order fp32 sum bit for bit; the multimem in-
 must stay within the fp32 summation bound of the exact sum. Under either, a target row keeps its
 fp32 bits across co-batches. MCORE_BI_TEST_BACKEND selects the GEMM backend (default te_native).
 In this layer the backend changes only the router's TE GEMM: the dispatch, the experts and the
-combine run the same Triton or DeepGEMM kernels under every backend.
+combine run the same kernels under every backend (Triton, and torch grouped_mm for the torch
+backend's experts).
 """
 
 import os
@@ -50,9 +51,10 @@ def nvls_runtime(request):
     collective = getattr(request, "param", "ordered")
     assert not bik.is_batch_invariant_mode_enabled(), "inherited a live BI backend"
     try:
-        # Explicit global selection precedes model construction. The layer runs no aten GEMM
-        # (the router GEMM is TE's, the experts and combine are Triton or DeepGEMM), so
-        # te_native needs no CUBLASLT_WORKSPACE_SIZE pin from before the process's first GEMM.
+        # Explicit global selection precedes model construction. The router GEMM is TE's, the
+        # dispatch, the combine and the vLLM experts are Triton, and the torch experts' grouped_mm
+        # is batch-invariant without the mode (test_moe_batch_invariant.py), so te_native needs no
+        # CUBLASLT_WORKSPACE_SIZE pin from before the process's first GEMM.
         bik.enable_batch_invariant_mode(backend=backend, collective=collective)
         Utils.initialize_model_parallel(1, 1, expert_model_parallel_size=Utils.world_size)
         assert bik.get_batch_invariant_backend() == backend
@@ -73,10 +75,6 @@ def nvls_runtime(request):
 
 def _build_nvls_layer(backend, collective, grouped_backend):
     """Build the shared native NVLS layer and target."""
-    # The CI images ship DeepGEMM; without it the torch cases fail here rather than skip.
-    assert (
-        grouped_backend != "torch" or bik.HAVE_DEEPGEMM_BF16
-    ), "The batch-invariant torch MoE path requires DeepGEMM bf16 grouped kernels."
     torch.manual_seed(321)
     model_parallel_cuda_manual_seed(321, inference_rng_tracker=True, force_reset_rng=True)
     config = _make_base_config(
