@@ -3,9 +3,11 @@
 """Check norm plans and their setup agreement on two or more Gloo ranks."""
 
 import os
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -93,17 +95,43 @@ def _optimizer(chunk, config, dp, local_range=None):
     return optimizer
 
 
+def _exchange(
+    chunk: torch.nn.Module,
+    config: OptimizerConfig,
+    *,
+    peers: dist.ProcessGroup,
+    recipe: Callable[[torch.nn.Module], Iterable[norm_binding.ParamNormConstraint]] | None = None,
+    pg: ProcessGroupCollection | None = None,
+) -> ParamNormCheck:
+    """Run the factory's first exchange, where every peer raises the first recorded error."""
+    check = ParamNormCheck(
+        [chunk], config, pg or ProcessGroupCollection(), peers, param_norm_recipe=recipe
+    )
+    _get_param_groups([chunk], config, {}, peers, check)  # Peers agree on whether to check.
+    return check
+
+
 def _setup(
-    chunk, *, dp, peers, threshold=1.0, stub=False, local_range=None, pg=None, owners=1, expert=None
+    chunk,
+    *,
+    dp,
+    peers,
+    threshold=1.0,
+    recipe: Callable[[torch.nn.Module], Iterable[norm_binding.ParamNormConstraint]] | None = None,
+    stub=False,
+    local_range=None,
+    pg=None,
+    owners=1,
+    expert=None,
 ):
     """Bind and check as get_megatron_optimizer does, with ``peers`` as the construction group.
 
+    ``recipe`` selects constraints from each model chunk.
     ``owners`` sets how many optimizers bind the chunk. If ``expert`` is supplied, record an
     expert optimizer with an empty norm plan on that DP group.
     """
     config = OptimizerConfig(use_distributed_optimizer=True, embedding_min_norm=threshold)
-    check = ParamNormCheck([chunk], config, pg or ProcessGroupCollection(), peers)
-    _get_param_groups([chunk], config, {}, peers, check)  # Peers agree on whether to check.
+    check = _exchange(chunk, config, peers=peers, recipe=recipe, pg=pg)
     optimizer = _optimizer(chunk, config, dp, local_range)
     if stub:
         check.record_distributed_optimizer(None, dp, stub=True)
@@ -122,6 +150,47 @@ def _marked(values, **attrs):
     for key, value in attrs.items():
         setattr(weight, key, value)
     return weight
+
+
+class _RowsRecipe(norm_binding.ParamNormRecipe):
+    def __init__(
+        self, rule: norm_binding.ParamNormRule = norm_binding.EmbeddingMinNorm(1.0)
+    ) -> None:
+        self.rule = rule
+
+    def __call__(self, chunk: torch.nn.Module) -> list[norm_binding.ParamNormConstraint]:
+        return [norm_binding.ParamNormConstraint.rows(p, self.rule) for p in chunk.parameters()]
+
+
+class _SelectOnRanks(_RowsRecipe):
+    def __init__(self, *ranks: int) -> None:
+        super().__init__()
+        self.ranks = ranks
+
+    def __call__(self, chunk: torch.nn.Module) -> list[norm_binding.ParamNormConstraint]:
+        return super().__call__(chunk) if dist.get_rank() in self.ranks else []
+
+
+class _KeyRule(norm_binding.ParamNormRule):
+    def __init__(self, key: object) -> None:
+        self.key = key
+
+    def validation_key(self) -> object:
+        return self.key
+
+    def multipliers(self, norms: torch.Tensor) -> torch.Tensor:
+        return torch.ones_like(norms)
+
+
+class _TargetNorm(norm_binding.EmbeddingMinNorm):
+    def __init__(self, target: float) -> None:
+        super().__init__(target)
+
+    def validation_key(self) -> tuple:
+        return (self.threshold,)
+
+    def multipliers(self, norms: torch.Tensor) -> torch.Tensor:
+        return torch.where(norms > 0, self.threshold / norms, 1.0)
 
 
 def test_dp_table_order_with_split_and_empty_shards(groups):
@@ -169,11 +238,6 @@ def _raises(error):
         ("oom", RuntimeError, "on rank 1: boom"),
         ("bind-attr", ValueError, "on rank 1: boom"),
         ("report-attr", ValueError, "on rank 1: boom"),
-        (
-            "split-row",
-            NotImplementedError,
-            r"on rank 1: .*for weight .*vector_axis='rows', TP Shard\(dim=1\), GTP Replicate\(\)",
-        ),
     ],
     ids=[
         "threshold",
@@ -185,7 +249,6 @@ def _raises(error):
         "oom",
         "bind-attr",
         "report-attr",
-        "split-row",
     ],
 )
 def test_dp_peers_fail_together_at_setup(groups, mismatch, error, match, monkeypatch):
@@ -197,9 +260,6 @@ def test_dp_peers_fail_together_at_setup(groups, mismatch, error, match, monkeyp
     """
     peers, _ = groups
     other = peers.rank() != 0
-    attrs = {}
-    if other and mismatch == "split-row":
-        attrs = dict(tensor_model_parallel=True, partition_dim=1)
     injected = {
         "oom": (norm_binding, "_model_parallel_placements", torch.OutOfMemoryError("boom")),
         "bind-attr": (norm_binding, "_model_parallel_placements", AttributeError("boom")),
@@ -209,9 +269,7 @@ def test_dp_peers_fail_together_at_setup(groups, mismatch, error, match, monkeyp
         owner, name, exception = injected[mismatch]
         monkeypatch.setattr(owner, name, _raises(exception))
     # A stub optimizer has no trainable parameters, like a peer whose copy is frozen.
-    weight = _marked(
-        [[0.25, 0.0]], trainable=not (other and mismatch in ("frozen", "stub")), **attrs
-    )
+    weight = _marked([[0.25, 0.0]], trainable=not (other and mismatch in ("frozen", "stub")))
     threshold = {"threshold": 2.0, "off": None}.get(mismatch, 1.0) if other else 1.0
     with pytest.raises(error, match=match) as raised:
         _setup(
@@ -227,22 +285,32 @@ def test_dp_peers_fail_together_at_setup(groups, mismatch, error, match, monkeyp
         assert (raised.value.__cause__ is not None) == (peers.rank() == 1)
 
 
-def test_precision_aware_optimizer_error_reaches_construction_peers(groups):
+@pytest.mark.parametrize(
+    "threshold,recipe,selector",
+    [
+        (1.0, None, "embedding_min_norm"),
+        (None, norm_binding.EmbeddingMinNormRecipe(1.0), "param_norm_recipe"),
+    ],
+    ids=["floor", "recipe"],
+)
+def test_precision_aware_optimizer_error_reaches_construction_peers(
+    groups, threshold, recipe, selector: str
+) -> None:
+    """Every rank records the FP32-master error, and every rank raises rank 0's."""
     peers, _ = groups
     chunk = _chunk([("weight", _marked([[0.25]]))])
     config = OptimizerConfig(
         use_distributed_optimizer=True,
-        embedding_min_norm=1.0,
-        use_precision_aware_optimizer=peers.rank() == 0,
+        embedding_min_norm=threshold,
+        use_precision_aware_optimizer=True,
     )
-    check = ParamNormCheck([chunk], config, ProcessGroupCollection(), peers)
-    _get_param_groups([chunk], config, {}, peers, check)
+    check = _exchange(chunk, config, peers=peers, recipe=recipe)
     optimizer = _optimizer(chunk, config, peers)
-    optimizer._configure_param_norm_constraints(check)
-    check.record_distributed_optimizer(optimizer._param_norm_plan, peers, stub=False)
     with pytest.raises(
-        ValueError, match="setup failed on rank 0: .*requires optimizer-managed FP32"
+        ValueError, match=f"setup failed on rank 0: {selector} requires optimizer-managed FP32"
     ):
+        optimizer._configure_param_norm_constraints(check)
+        check.record_distributed_optimizer(optimizer._param_norm_plan, peers, stub=False)
         check.validate()
 
 
@@ -370,18 +438,151 @@ def test_unsupported_owner_fails_on_all_construction_peers(groups, monkeypatch):
         check.validate()
 
 
-def test_owner_recipe_error_reaches_all_construction_peers(groups, monkeypatch):
+class _RaisingRecipe(norm_binding.ParamNormRecipe):
+    def __call__(self, chunk: torch.nn.Module) -> list[norm_binding.ParamNormConstraint]:
+        raise RuntimeError("recipe failed")
+
+
+def test_collection_error_reaches_all_construction_peers(groups) -> None:
     peers, _ = groups
-    chunk = _chunk([("weight", torch.nn.Parameter(torch.ones(2, 2)))])
-    config = OptimizerConfig(embedding_min_norm=1.0)
-    check = ParamNormCheck([chunk], config, ProcessGroupCollection(), peers)
-    param_groups = _get_param_groups([chunk], config, {}, peers, check)
-    with monkeypatch.context() as patch:
-        if peers.rank() == 0:
-            patch.setattr(check, "recipe", _raises(RuntimeError("recipe failed")))
-        check.require_distributed_optimizer(param_groups, "replicated adam")
+    chunk = _chunk([("weight", _marked([[0.25]]))])
+    recipe = _RaisingRecipe() if peers.rank() == 0 else _SelectOnRanks()
+    config = OptimizerConfig(use_distributed_optimizer=True)
     with pytest.raises(RuntimeError, match="setup failed on rank 0: recipe failed"):
-        check.validate()
+        _exchange(chunk, config, peers=peers, recipe=recipe)
+
+
+def test_recipe_selections_must_agree_across_dp_peers(groups) -> None:
+    peers, _ = groups
+    chunk = _chunk([("weight", _marked([[0.25]]))])
+    with pytest.raises(ValueError, match="differ in reduction group"):
+        _setup(chunk, dp=peers, peers=peers, threshold=None, recipe=_SelectOnRanks(0))
+
+
+def test_recipe_selections_must_agree_across_tied_stages(groups) -> None:
+    peers, local = groups
+    chunk = _chunk([("weight", _marked([[0.25]], shared_embedding=True))])
+    with pytest.raises(ValueError, match="differ in tied group"):
+        _setup(
+            chunk,
+            dp=local,
+            peers=peers,
+            threshold=None,
+            recipe=_SelectOnRanks(0),
+            pg=ProcessGroupCollection(embd=peers),
+        )
+
+
+def test_both_selectors_fail_on_every_peer(groups) -> None:
+    peers, _ = groups
+    chunk = _chunk([("weight", _marked([[0.25]]))])
+    config = OptimizerConfig(
+        use_distributed_optimizer=True, embedding_min_norm=1.0 if peers.rank() == 0 else None
+    )
+    with pytest.raises(ValueError, match="on rank 0: .*cannot both be set"):
+        _exchange(chunk, config, peers=peers, recipe=_RowsRecipe())
+
+
+def test_mixed_recipe_presence_fails_on_every_peer(groups) -> None:
+    peers, _ = groups
+    chunk = _chunk([("weight", _marked([[0.25]]))])
+    config = OptimizerConfig(use_distributed_optimizer=True)
+    recipe = _SelectOnRanks() if peers.rank() == 1 else None
+    with pytest.raises(ValueError, match="all construction peers or none"):
+        _exchange(chunk, config, peers=peers, recipe=recipe)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [(b"setting",), (float("nan"),), frozenset({1.0})],
+    ids=["non-primitive", "nan", "not-a-tuple"],
+)
+def test_invalid_validation_key_fails_on_every_peer(groups, key: object) -> None:
+    peers, _ = groups
+    with pytest.raises(ValueError, match=r"on rank 0: .*_KeyRule\.validation_key"):
+        _setup(
+            _chunk([("weight", _marked([[0.25]]))]),
+            dp=peers,
+            peers=peers,
+            threshold=None,
+            recipe=_RowsRecipe(_KeyRule(key)),
+        )
+
+
+def test_recipe_rejects_frozen_selection_on_every_peer(groups) -> None:
+    peers, _ = groups
+    chunk = _chunk([("weight", _marked([[0.25]], trainable=False))])
+    config = OptimizerConfig(use_distributed_optimizer=True)
+    with pytest.raises(ValueError, match="on rank 0: .*trainable parameters of its chunk"):
+        _exchange(chunk, config, peers=peers, recipe=_SelectOnRanks(0))
+
+
+@pytest.mark.parametrize(
+    "ranks,fragments",
+    [((1,), ("([1], (('stage_weight',", "EmbeddingMinNorm")), ((), ("selected no parameters",))],
+    ids=["remote-stage-only", "globally-empty"],
+)
+def test_setup_logs_group_wide_explicit_selection(
+    groups, caplog, ranks: tuple[int, ...], fragments: tuple[str, ...]
+) -> None:
+    peers, local = groups
+    chunk = _chunk([("stage_weight", _marked([[0.25]]))])
+    with caplog.at_level("INFO", logger=norm_binding.__name__):
+        _setup(chunk, dp=local, peers=peers, threshold=None, recipe=_SelectOnRanks(*ranks))
+    messages = [r.getMessage() for r in caplog.records if r.name == norm_binding.__name__]
+    if peers.rank() != 0:
+        assert messages == []
+        return
+    assert len(messages) == 1, messages
+    for fragment in fragments:
+        assert fragment in messages[0]
+
+
+def test_rule_subclass_retains_caller_settings_on_every_replica(groups):
+    peers, local = groups
+
+    weight = _marked([[3.0, 4.0]])
+    optimizer = _setup(
+        _chunk([("weight", weight)], tp_group=peers),
+        dp=local,
+        peers=peers,
+        threshold=None,
+        recipe=_RowsRecipe(_TargetNorm(2.0)),
+    )
+    optimizer._post_optimizer_step()
+    torch.testing.assert_close(weight, torch.tensor([[1.2, 1.6]]))
+
+
+@pytest.mark.parametrize("invalid", [0.0, float("inf"), float("nan")])
+def test_explicit_embedding_floor_validates_threshold_on_all_peers(groups, invalid: float) -> None:
+    peers, _ = groups
+    with pytest.raises(ValueError, match="on rank 0: .*finite positive threshold"):
+        _setup(
+            _chunk([("weight", _marked([[0.25]]))]),
+            dp=peers,
+            peers=peers,
+            threshold=None,
+            recipe=norm_binding.EmbeddingMinNormRecipe(invalid),
+        )
+
+
+def test_recipe_evaluated_once_across_optimizer_splits(groups):
+    peers, local = groups
+    chunks = [_chunk([("weight", _marked([[n, 4.0]]))]) for n in (3.0, 0.0)]
+    config = OptimizerConfig(use_distributed_optimizer=True)
+    recipe = Mock(wraps=_RowsRecipe())
+    check = ParamNormCheck(
+        chunks, config, ProcessGroupCollection(), peers, param_norm_recipe=recipe
+    )
+    for index, chunk in enumerate(chunks):
+        _get_param_groups([chunk], config, {}, peers, check)
+        optimizer = _optimizer(chunk, config, local)
+        optimizer._configure_param_norm_constraints(check)
+        [entry] = optimizer._param_norm_plan.entries
+        assert entry.constraint.name == f"chunk{index}.weight"
+        check.record_distributed_optimizer(optimizer._param_norm_plan, local, stub=False)
+    check.validate()
+    assert recipe.call_args_list == [call(chunk) for chunk in chunks]
 
 
 @pytest.mark.parametrize("case", ["moved-table", "stub-first-optimizer"])
@@ -528,6 +729,169 @@ def test_tied_copies_agree_per_embedding_group(groups, tp_dp_groups, case, sourc
     torch.testing.assert_close(student, torch.tensor([[0.6, 0.8]]) * 2 * threshold)
 
 
+class _RulesInOrder(norm_binding.ParamNormRecipe):
+    """Give a chunk's parameters these rules in order; None leaves one unselected."""
+
+    def __init__(self, *rules: norm_binding.ParamNormRule | None) -> None:
+        self.rules = rules
+
+    def __call__(self, chunk: torch.nn.Module) -> list[norm_binding.ParamNormConstraint]:
+        return [
+            norm_binding.ParamNormConstraint.rows(param, rule)
+            for param, rule in zip(chunk.parameters(), self.rules, strict=True)
+            if rule is not None
+        ]
+
+
+def _two_tied_tables(stage: str) -> torch.nn.Module:
+    """Two trainable tied tables, named by their pipeline endpoint as stages name them."""
+    return _chunk(
+        [(f"{stage}_{index}", _marked([[0.3, 0.4]], shared_embedding=True)) for index in range(2)]
+    )
+
+
+@pytest.mark.parametrize(
+    "left,right",
+    [
+        (norm_binding.EmbeddingMinNorm(1.0), norm_binding.EmbeddingMinNorm(2.0)),
+        (norm_binding.EmbeddingMinNorm(1.0), None),
+        (_KeyRule((False,)), _KeyRule((0.0,))),
+        (_KeyRule((True,)), _KeyRule((1,))),
+        (_KeyRule((1,)), _KeyRule((1.0,))),
+        (_KeyRule((-0.0,)), _KeyRule((0.0,))),
+    ],
+    ids=[
+        "swapped-floors",
+        "floor-swapped-with-none",
+        "bool-float",
+        "bool-int",
+        "int-float",
+        "signed-zero",
+    ],
+)
+def test_tied_copies_on_one_rank_need_one_rule(
+    groups, left: norm_binding.ParamNormRule, right: norm_binding.ParamNormRule | None
+) -> None:
+    """Peers cannot pair a rank's tied copies with their own, so swapped rules must fail.
+
+    Each _KeyRule pair holds settings that Python treats as equal but a rule may not.
+    """
+    peers, local = groups
+    first = peers.rank() == 0
+    with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
+        _setup(
+            _two_tied_tables("input" if first else "output"),
+            dp=local,
+            peers=peers,
+            threshold=None,
+            recipe=_RulesInOrder(*((left, right) if first else (right, left))),
+            pg=ProcessGroupCollection(embd=peers),
+        )
+
+
+def test_tied_endpoints_must_agree_on_their_common_floor(groups) -> None:
+    """Each endpoint floors both its tied copies alike, so only the endpoints' floors differ."""
+    peers, local = groups
+    first = peers.rank() == 0
+    floor = norm_binding.EmbeddingMinNorm(1.0 if first else 2.0)
+    with pytest.raises(ValueError, match="differ in tied group"):
+        _setup(
+            _two_tied_tables("input" if first else "output"),
+            dp=local,
+            peers=peers,
+            threshold=None,
+            recipe=_RulesInOrder(floor, floor),
+            pg=ProcessGroupCollection(embd=peers),
+        )
+
+
+def test_flag_tied_copies_on_one_rank_need_one_rule(groups) -> None:
+    """The flag may not floor one tied copy and skip another, even in the same order everywhere.
+
+    Each copy sits in its own model chunk, as with virtual pipeline stages, so the check must
+    span a rank's chunks.
+    """
+    peers, local = groups
+    tables = _two_tied_tables("input" if peers.rank() == 0 else "output").named_parameters()
+    chunks = [_chunk([table]) for table in tables]
+    next(chunks[1].parameters()).is_word_embedding_parameter = False
+    config = OptimizerConfig(use_distributed_optimizer=True, embedding_min_norm=1.0)
+    check = ParamNormCheck(chunks, config, ProcessGroupCollection(embd=peers), peers)
+    for chunk in chunks:  # One optimizer per chunk, as the overlap split builds them.
+        _get_param_groups([chunk], config, {}, peers, check)
+        optimizer = _optimizer(chunk, config, local)
+        optimizer._configure_param_norm_constraints(check)
+        check.record_distributed_optimizer(optimizer._param_norm_plan, local, stub=False)
+    with pytest.raises(
+        ValueError, match="on rank 0: Trainable tied copies on one rank must"
+    ) as exc:
+        check.validate()
+    assert (
+        "chunk0.input_0: ('rows', 'megatron.core.optimizer.param_norm_constraints', "
+        "'EmbeddingMinNorm'" in str(exc.value)
+    )
+    assert "chunk1.input_1: unselected" in str(exc.value)
+
+
+def test_tied_copy_outside_the_model_group_needs_the_rule(groups) -> None:
+    """Without pg_collection.embd, a tied copy that no module groups must still share the rule."""
+    peers, local = groups
+    model = _chunk([("grouped", _marked([[0.3, 0.4]], shared_embedding=True))])
+    model.embd_group = peers
+    chunk = _chunk([("ungrouped", _marked([[0.3, 0.4]], shared_embedding=True))])
+    chunk.module = model
+    with pytest.raises(ValueError, match="on rank 0: Trainable tied copies on one rank must"):
+        _setup(
+            chunk,
+            dp=local,
+            peers=peers,
+            threshold=None,
+            recipe=_RulesInOrder(None, norm_binding.EmbeddingMinNorm(1.0)),
+        )
+
+
+def test_tied_copy_counts_must_agree_across_endpoints(groups) -> None:
+    """Endpoints that train different numbers of tied copies fail, even with one shared rule."""
+    peers, local = groups
+    first = peers.rank() == 0
+    chunk = _two_tied_tables("input" if first else "output")
+    list(chunk.parameters())[1].requires_grad_(first)
+    with pytest.raises(ValueError, match="differ in tied group"):
+        _setup(chunk, dp=local, peers=peers, pg=ProcessGroupCollection(embd=peers))
+
+
+@pytest.mark.parametrize(
+    "threshold,recipe,row",
+    [
+        (1.0, None, [1.2, 1.6]),
+        (
+            None,
+            _RulesInOrder(norm_binding.EmbeddingMinNorm(1), norm_binding.EmbeddingMinNorm(1.0)),
+            [1.2, 1.6],
+        ),
+        (None, _RulesInOrder(None, None), [0.3, 0.4]),
+    ],
+    ids=["floor", "recipe-int-and-float", "recipe-skips-both"],
+)
+def test_tied_copies_on_one_rank_with_one_rule_stay_equal(
+    groups, threshold: float | None, recipe: norm_binding.ParamNormRecipe | None, row: list[float]
+) -> None:
+    """Every endpoint floors both tied tables alike, or skips both, however peers pair them."""
+    peers, local = groups
+    chunk = _two_tied_tables("input" if peers.rank() == 0 else "output")
+    optimizer = _setup(
+        chunk,
+        dp=local,
+        peers=peers,
+        threshold=threshold,
+        recipe=recipe,
+        pg=ProcessGroupCollection(embd=peers),
+    )
+    DistributedOptimizer._post_optimizer_step(optimizer)
+    for table in chunk.parameters():
+        torch.testing.assert_close(table, torch.tensor([row]))
+
+
 @pytest.mark.parametrize("conflict", [False, True], ids=["singleton-model", "cross-rank-model"])
 def test_singleton_optimizer_embedding_group(groups, conflict):
     """A singleton optimizer group is valid only when it agrees with the model's tie."""
@@ -567,7 +931,7 @@ def test_embedding_group_supplied_on_only_one_rank(groups, tied):
 
 
 def test_layout_roles_add_reduction_groups(groups, monkeypatch):
-    """A role table entry that splits rows over TP adds a TP reduction after the DP one."""
+    """A role table entry that splits rows over TP adds a TP reduction."""
     peers, local = groups
     layout = norm_binding._NORM_LAYOUT_BY_VECTOR_AXIS["rows"]
     roles = {**layout.placement_roles, Shard(1): "reduction"}
@@ -578,6 +942,36 @@ def test_layout_roles_add_reduction_groups(groups, monkeypatch):
     weight = _marked([[value]], tensor_model_parallel=True, partition_dim=1)
     optimizer = _setup(_chunk([("weight", weight)], tp_group=peers), dp=local, peers=peers)
     [entry] = optimizer._param_norm_plan.entries
-    assert entry.reduction_groups == (local, peers)
+    assert entry.reduction_groups == (peers,)
     DistributedOptimizer._post_optimizer_step(optimizer)
     torch.testing.assert_close(weight, torch.tensor([[value / 0.5 * 2]]))
+
+
+@pytest.mark.parametrize("provide_group", [False, True], ids=["absent", "singleton"])
+def test_singleton_tp_keeps_tagged_rows_whole(groups, provide_group):
+    peers, local = groups
+    weight = _marked([[0.25]], tensor_model_parallel=True, partition_dim=1)
+    chunk = _chunk([("weight", weight)], tp_group=local if provide_group else None)
+    optimizer = _setup(chunk, dp=local, peers=peers)
+    optimizer._post_optimizer_step()
+    assert weight.item() == 2.0
+
+
+def test_singleton_dp_skips_norm_reduction(groups, monkeypatch) -> None:
+    peers, local = groups
+    weight = _marked([[0.25]])
+    optimizer = _setup(_chunk([("weight", weight)]), dp=local, peers=peers)
+    all_reduce = Mock(wraps=dist.all_reduce)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    optimizer._post_optimizer_step()
+    assert weight.item() == 2.0  # The step projected, so the zero call count is meaningful.
+    assert all_reduce.call_count == 0
+
+
+def test_rows_split_across_tp_rejected(tp_dp_groups) -> None:
+    peers, dp, tp = tp_dp_groups
+    weight = _marked([[0.25]], tensor_model_parallel=True, partition_dim=1)
+    with pytest.raises(
+        NotImplementedError, match=r"on rank 0: .*vector_axis='rows', TP Shard\(dim=1\)"
+    ):
+        _setup(_chunk([("weight", weight)], tp_group=tp), dp=dp, peers=peers)

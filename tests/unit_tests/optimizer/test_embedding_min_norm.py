@@ -4,8 +4,9 @@ import argparse
 import json
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
+import numpy as np
 import pytest
 import torch
 
@@ -67,7 +68,7 @@ def _fake_distributed_optimizer(
         model_chunks=[_chunk(embedding) if registered else _chunk()],
         _param_norm_plan=None,
         model_param_gbuf_map={embedding: object()} if owns_shard else {},
-        data_parallel_group=SimpleNamespace(rank=lambda: data_parallel_rank),
+        data_parallel_group=SimpleNamespace(rank=lambda: data_parallel_rank, size=lambda: 2),
         distributed_optimizer_instance_id=optimizer_instance_id,
         _get_model_param_range_map=lambda _: {"param": param_range},
     )
@@ -118,13 +119,20 @@ def test_embedding_min_norm_projects_split_master_shard(monkeypatch):
     assert torch.count_nonzero(embedding) == 0
 
 
-def test_embedding_min_norm_leaves_zero_at_and_above_threshold_unchanged(monkeypatch):
+@pytest.mark.parametrize(
+    "min_norm",
+    [1.0, np.float64(1.0), np.float32(1.0)],
+    ids=["float", "numpy-float64", "numpy-float32"],
+)
+def test_embedding_min_norm_leaves_zero_at_and_above_threshold_unchanged(
+    monkeypatch, min_norm: float | np.floating
+):
     full_master = torch.tensor(
         [[0.0, 0.0], [0.6, 0.8], [0.3, 0.4], [1.5, 0.0]], dtype=torch.float32
     )
     embedding = torch.nn.Parameter(torch.zeros_like(full_master, dtype=torch.bfloat16))
     embedding.main_param = full_master.flatten().clone()
-    optimizer = _fake_distributed_optimizer(embedding, min_norm=1.0)
+    optimizer = _fake_distributed_optimizer(embedding, min_norm=min_norm)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
@@ -141,6 +149,23 @@ def test_embedding_min_norm_leaves_zero_at_and_above_threshold_unchanged(monkeyp
     stats = DistributedOptimizer._consume_embedding_min_norm_stats(optimizer)
     torch.testing.assert_close(stats, torch.tensor([1.0, 8.0, 2.25, 2.0], dtype=torch.float64))
     assert DistributedOptimizer._consume_embedding_min_norm_stats(optimizer) is None
+
+
+def test_embedding_min_norm_projects_an_integer_threshold_as_its_float_value():
+    """Validation compares float(threshold), so projection must use that value too.
+
+    Above 2**53, an integer and its float value can round to different float32 values. The
+    first row tests the comparison with the threshold, and the second the target norm. Rules
+    with equal keys must give tied copies bitwise-equal rows, so the check is exact.
+    """
+    threshold = 2**53 + 2**29 + 1
+    norms = torch.tensor([2.0**53, 1.0])
+    torch.testing.assert_close(
+        EmbeddingMinNorm(threshold).multipliers(norms),
+        EmbeddingMinNorm(float(threshold)).multipliers(norms),
+        rtol=0,
+        atol=0,
+    )
 
 
 def test_embedding_min_norm_nonowner_still_enters_collective(monkeypatch):
@@ -263,7 +288,11 @@ def test_shared_weight_declarations_must_agree_on_vector_axis(output_axis):
         return [ParamNormConstraint(chunk.weight, rule, vector_axis=axis)]
 
     if output_axis == "columns":
-        with pytest.raises(ValueError, match=r"Conflicting norm constraints for chunk1\.weight"):
+        with pytest.raises(
+            ValueError,
+            match=r"Conflicting norm constraints for chunk1\.weight: "
+            r"\('rows', .*\) != \('columns', ",
+        ):
             _collect_param_norm_constraints([embedding, output], recipe)
     else:
         (constraint,) = _collect_param_norm_constraints([embedding, output], recipe)
@@ -275,6 +304,8 @@ def test_shared_weight_declarations_must_agree_on_vector_axis(output_axis):
     [
         ((2, 2, 2), {}, None, NotImplementedError, "N-D"),
         ((2, 2), dict(allreduce=False), None, NotImplementedError, "expert"),
+        ((2, 2), dict(pipeline_parallel=True), None, NotImplementedError, "pipeline"),
+        ((2, 2), dict(flextron_router_pp_sync=True), None, NotImplementedError, "pipeline"),
         ((2, 2), dict(grouped=True), None, NotImplementedError, "grouped"),
         ((2,), {}, None, ValueError, "2-D weight"),
         ((2, 0), {}, None, ValueError, "nonempty rows"),
@@ -283,7 +314,19 @@ def test_shared_weight_declarations_must_agree_on_vector_axis(output_axis):
         ((2, 2), dict(is_gtp_weight_remat=True), None, ValueError, "Missing gtp_remat group"),
         ((2, 2), {}, (1, 5), ValueError, "outside"),
     ],
-    ids=["3-d", "expert", "grouped", "1-d", "zero-width", "tp-dim", "no-tp-dim", "no-gtp", "range"],
+    ids=[
+        "3-d",
+        "expert",
+        "pp-replica",
+        "flextron-router",
+        "grouped",
+        "1-d",
+        "zero-width",
+        "tp-dim",
+        "no-tp-dim",
+        "no-gtp",
+        "range",
+    ],
 )
 def test_binder_rejects_unimplemented_layouts_and_invalid_inputs(
     shape, attrs, local_range, error, match, monkeypatch
@@ -301,7 +344,7 @@ def test_binder_rejects_unimplemented_layouts_and_invalid_inputs(
             constraint,
             chunk=_chunk(),
             local_range=lambda _: local_range or (0, 0),
-            data_parallel_group=None,
+            data_parallel_group=SimpleNamespace(size=lambda: 1),
         )
 
 
@@ -402,6 +445,12 @@ def test_embedding_min_norm_rejects_nonpositive_or_nonfinite_values(value):
         OptimizerConfig(embedding_min_norm=value).validate()
 
 
+def test_embedding_min_norm_rejects_tensor_threshold():
+    """Tensor thresholds are rejected; every projection step would read them from the device."""
+    with pytest.raises(TypeError, match="threshold must be a real number, not Tensor"):
+        EmbeddingMinNorm(torch.tensor(1.0)).validation_key()
+
+
 def test_embedding_min_norm_rejects_optimizer_cuda_graph():
     with pytest.raises(ValueError, match="optimizer_cuda_graph"):
         OptimizerConfig(embedding_min_norm=1.0, optimizer_cuda_graph=True).validate()
@@ -494,7 +543,7 @@ def test_muon_rejects_constrained_parameter_without_factory_check(monkeypatch, f
     model.weight.is_word_embedding_parameter = True
     monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
     with pytest.raises(
-        ValueError, match="^embedding_min_norm .* weight is optimized by replicated muon$"
+        ValueError, match="^A parameter norm recipe .* weight is optimized by replicated muon$"
     ):
         optimizer_factory._get_megatron_emerging_optimizer(
             OptimizerConfig(optimizer="muon", embedding_min_norm=1.0),
@@ -527,7 +576,9 @@ def test_fsdp_muon_adam_receives_factory_norm_check(monkeypatch, factory_peers):
     assert kwargs["param_norm_check"].process_group is factory_peers
 
 
-def test_megatron_fsdp_v2_rejects_floor_even_without_muon_wrappers(monkeypatch, factory_peers):
+def test_megatron_fsdp_v2_rejects_floor_even_without_muon_wrappers(
+    monkeypatch, factory_peers
+) -> None:
     """The empty Muon route builds no FullyShardedOptimizer, so the factory rejects the floor."""
     model = torch.nn.Linear(2, 2)
     model.requires_grad_(False)  # No parameter group, so no wrapper would be built.
@@ -540,13 +591,130 @@ def test_megatron_fsdp_v2_rejects_floor_even_without_muon_wrappers(monkeypatch, 
         embedding_min_norm=1.0 if factory_peers.rank() == 0 else None,
     )
     with pytest.raises(
-        ValueError, match="setup failed on rank 0: .*not supported with Megatron FSDP"
+        ValueError,
+        match="setup failed on rank 0: embedding_min_norm is not supported with Megatron FSDP",
     ):
         get_megatron_optimizer(
             config,
             [model],
             pg_collection=ProcessGroupCollection(),
             param_group_process_group=factory_peers,
+        )
+
+
+@pytest.mark.parametrize(
+    "route,error,match",
+    [
+        ("mimo", NotImplementedError, "param_norm_recipe is not supported by the MIMO optimizer"),
+        ("cuda-graph", ValueError, "does not support optimizer_cuda_graph"),
+        ("fsdp-v1", ValueError, "param_norm_recipe is not supported with Megatron FSDP"),
+        ("fsdp-v2", ValueError, "param_norm_recipe is not supported with Megatron FSDP"),
+    ],
+    ids=["mimo", "cuda-graph", "fsdp-v1", "fsdp-v2"],
+)
+def test_factory_rejects_incompatible_caller_recipe(
+    monkeypatch, factory_peers, route: str, error: type[Exception], match: str
+) -> None:
+    """An explicit recipe still trips the guard when the numeric floor flag is unset."""
+    model = torch.nn.Linear(2, 2).requires_grad_(False)
+    if route == "mimo":
+        monkeypatch.setattr("megatron.core.models.mimo.model.base.MimoModel", torch.nn.Linear)
+        monkeypatch.setattr(
+            "megatron.core.models.mimo.optimizer.get_mimo_optimizer",
+            lambda *_: pytest.fail("dispatched a MIMO model with a recipe"),
+        )
+    elif route == "fsdp-v1":
+        model.ddp_config = DistributedDataParallelConfig(use_megatron_fsdp=True)
+    elif route == "fsdp-v2":
+        monkeypatch.setattr(optimizer_factory, "FullyShardedDataParallelV2", torch.nn.Linear)
+    monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
+    monkeypatch.setattr(optimizer_factory, "_get_default_param_overrides", lambda *_: {})
+    config = OptimizerConfig(
+        optimizer="muon", muon_split_qkv=False, optimizer_cuda_graph=route == "cuda-graph"
+    )
+    with pytest.raises(error, match=match):
+        get_megatron_optimizer(
+            config,
+            [model],
+            pg_collection=ProcessGroupCollection(),
+            param_group_process_group=factory_peers,
+            param_norm_recipe=lambda chunk: (),
+        )
+
+
+def test_conflicting_rank_skips_stage_local_flag_validation(monkeypatch, factory_peers) -> None:
+    """A NaN floor on one stage still produces the selector conflict on every peer."""
+    monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
+    monkeypatch.setattr(optimizer_factory, "_get_default_param_overrides", lambda *_: {})
+    config = OptimizerConfig(
+        optimizer="muon",
+        muon_split_qkv=False,
+        embedding_min_norm=float("nan") if factory_peers.rank() == 0 else None,
+    )
+    with pytest.raises(ValueError, match="setup failed on rank 0: .*cannot both be set"):
+        get_megatron_optimizer(
+            config,
+            [torch.nn.Linear(2, 2).requires_grad_(False)],
+            pg_collection=ProcessGroupCollection(),
+            param_group_process_group=factory_peers,
+            param_norm_recipe=lambda chunk: (),
+        )
+
+
+def test_conflicting_ranks_validate_shared_config(monkeypatch, factory_peers) -> None:
+    """With both selectors on every rank, every rank raises the shared Muon config error."""
+    monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
+    monkeypatch.setattr(optimizer_factory, "_get_default_param_overrides", lambda *_: {})
+    config = OptimizerConfig(
+        optimizer="muon", muon_split_qkv=False, muon_split_qkv_per_head=True, embedding_min_norm=1.0
+    )
+    with pytest.raises(ValueError, match="muon_split_qkv_per_head requires"):
+        get_megatron_optimizer(
+            config,
+            [torch.nn.Linear(2, 2).requires_grad_(False)],
+            pg_collection=ProcessGroupCollection(),
+            param_group_process_group=factory_peers,
+            param_norm_recipe=lambda chunk: (),
+        )
+
+
+def test_factory_validates_flag_without_recipe(monkeypatch, factory_peers) -> None:
+    """A flag-only rank validates its own floor, even on a stage that selects no row."""
+    monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
+    monkeypatch.setattr(optimizer_factory, "_get_default_param_overrides", lambda *_: {})
+    config = OptimizerConfig(
+        optimizer="muon", muon_split_qkv=False, embedding_min_norm=float("nan")
+    )
+    with pytest.raises(ValueError, match="embedding_min_norm must be a finite positive value"):
+        get_megatron_optimizer(
+            config,
+            [torch.nn.Linear(2, 2).requires_grad_(False)],
+            pg_collection=ProcessGroupCollection(),
+            param_group_process_group=factory_peers,
+        )
+
+
+def test_factory_names_muon_owner_of_caller_recipe(monkeypatch, factory_peers):
+    monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
+    monkeypatch.setattr(optimizer_factory, "_get_default_param_overrides", lambda *_: {})
+    monkeypatch.setattr(
+        optimizer_factory,
+        "_create_emerging_optimizer",
+        create_autospec(optimizer_factory._create_emerging_optimizer, return_value=(None, None)),
+    )
+    monkeypatch.setattr(optimizer_factory, "FP32Optimizer", lambda *_: SimpleNamespace())
+    monkeypatch.setattr(optimizer_factory, "ChainedOptimizer", list)
+    last = factory_peers.size() - 1
+    recipe = EmbeddingMinNormRecipe(1.0)
+    model = torch.nn.Linear(3, 2, bias=False)
+    model.weight.is_word_embedding_parameter = factory_peers.rank() == last
+    with pytest.raises(ValueError, match=f"on rank {last}: .*optimized by replicated muon"):
+        get_megatron_optimizer(
+            OptimizerConfig(optimizer="muon", muon_split_qkv=False),
+            [model],
+            pg_collection=ProcessGroupCollection(),
+            param_group_process_group=factory_peers,
+            param_norm_recipe=recipe,
         )
 
 
@@ -566,7 +734,8 @@ def test_muon_route_accepts_floor_without_ddp_wrapper(monkeypatch, factory_peers
     get_megatron_optimizer(config, [frozen], **groups)
     frozen.ddp_config = DistributedDataParallelConfig(use_megatron_fsdp=True)
     with pytest.raises(
-        ValueError, match="setup failed on rank 0: .*not supported with Megatron FSDP"
+        ValueError,
+        match="setup failed on rank 0: embedding_min_norm is not supported with Megatron FSDP",
     ):
         get_megatron_optimizer(config, [frozen], **groups)
 

@@ -78,7 +78,12 @@ from .optimizer import (
 )
 from .optimizer_config import OptimizerConfig
 from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end, pad_param_start
-from .param_norm_constraints import ParamNormCheck, ParamNormPlan, get_param_norm_recipe
+from .param_norm_constraints import (
+    ParamNormCheck,
+    ParamNormPlan,
+    _collect_param_norm_constraints,
+    get_param_norm_recipe,
+)
 
 logger = getLogger(__name__)
 
@@ -973,12 +978,22 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
     def _configure_param_norm_constraints(self, param_norm_check: Optional[ParamNormCheck]) -> None:
         """Build the local plan and report setup errors to the factory check, if supplied."""
-        recipe = get_param_norm_recipe(self.config)
+        # The check carries any caller-supplied recipe. Direct construction uses the config.
+        recipe = (
+            param_norm_check.recipe
+            if param_norm_check is not None
+            else get_param_norm_recipe(self.config)
+        )
         if recipe is not None:
             try:
                 if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                    selector = (
+                        "embedding_min_norm"
+                        if self.config.embedding_min_norm is not None
+                        else "param_norm_recipe"
+                    )
                     raise ValueError(
-                        "embedding_min_norm requires optimizer-managed FP32 master parameters"
+                        f"{selector} requires optimizer-managed FP32 master parameters"
                     )
                 buffered = {param for buffer in self.buffers for param in buffer.params}
                 owned = [
@@ -987,10 +1002,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     for p in group["params"]
                     if p in buffered
                 ]
+                # The builder evaluates the recipe once per chunk. Each optimizer takes its
+                # own parameters' constraints from that list. Direct callers collect them here.
+                constraints = (
+                    param_norm_check.constraints_for(owned)
+                    if param_norm_check is not None
+                    else _collect_param_norm_constraints(self.model_chunks, recipe, owned)
+                )
                 self._param_norm_plan = ParamNormPlan.build(
-                    recipe,
+                    constraints,
                     self.model_chunks,
-                    owned,
                     local_range=self._local_param_range,
                     data_parallel_group=self.data_parallel_group,
                     report_metrics=self.distributed_optimizer_instance_id == 0,

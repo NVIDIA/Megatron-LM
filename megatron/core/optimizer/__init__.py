@@ -3,7 +3,7 @@ import copy
 import logging
 import warnings
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import astuple
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -91,7 +91,7 @@ from .optimizer_config import (
     muon_modes_are_hybrid,
     resolve_layer_wise_distributed_optimizer,
 )
-from .param_norm_constraints import ParamNormCheck
+from .param_norm_constraints import ParamNormCheck, ParamNormConstraint
 
 logger = logging.getLogger(__name__)
 
@@ -1369,6 +1369,8 @@ def get_megatron_optimizer(
     pg_collection: Optional[ProcessGroupCollection] = None,
     dump_param_to_param_group_map: Optional[str] = None,
     param_group_process_group: Optional[torch.distributed.ProcessGroup] = None,
+    *,
+    param_norm_recipe: Optional[Callable[[torch.nn.Module], Iterable[ParamNormConstraint]]] = None,
 ) -> MegatronOptimizer:
     """Retrieve the Megatron optimizer for model chunks.
 
@@ -1390,19 +1392,43 @@ def get_megatron_optimizer(
         param_group_process_group (Optional[torch.distributed.ProcessGroup]): group whose ranks
             must construct aligned optimizer parameter groups. ``None`` preserves WORLD alignment.
             With a parameter norm recipe, it must contain every group that reduces, copies or
-            ties constrained rows, including tied embedding copies; vocabulary partitions may
+            ties constrained vectors, including tied embedding copies; partitions may
             extend outside it.
+        param_norm_recipe: Any callable that takes a model chunk and returns an iterable of
+            ``ParamNormConstraint`` declarations. Supply the same policy on every construction peer
+            or omit it everywhere. The factory evaluates it once per local chunk. Selected weights
+            must belong to a DistributedOptimizer. Unsupported modes reject an explicit recipe
+            even when it selects nothing. The plan owns the counters for built-in rules.
+            Two rules match when their classes and ``validation_key()`` results match.
+            Recipes support pipeline parallelism. For example, each stage can constrain an MLP
+            weight in a layer it owns. The ``pipeline_parallel`` and ``flextron_router_pp_sync``
+            flags mark individual parameters for gradient synchronization across stages. Selecting
+            a weight with either flag set, such as a Flextron router weight, raises
+            ``NotImplementedError`` even at pipeline size one because setup does not compare
+            norm rules across copies of these weights.
+            All trainable tied embedding copies on one rank must share one rule or all be left
+            unselected. For other weights that pipeline stages keep equal, such as position
+            embeddings when ``pg_collection.pos_embd`` spans stages, callers must give each copy
+            the same rule because setup does not check them.
+            This keyword and ``config.embedding_min_norm`` are mutually exclusive.
 
     Returns:
         Instance of MegatronOptimizer.
     """
 
-    config.validate()
+    validated = config
+    if param_norm_recipe is not None and config.embedding_min_norm is not None:
+        # Skip floor validation here so all ranks can reach the recipe conflict check.
+        validated = copy.copy(config)
+        validated.embedding_min_norm = None
+    validated.validate()
 
     # A MimoModel routes to the heterogeneous per-module optimizer builder.
     from megatron.core.models.mimo.model.base import MimoModel
 
     if isinstance(model_chunks[0], MimoModel):
+        if param_norm_recipe is not None:
+            raise NotImplementedError("param_norm_recipe is not supported by the MIMO optimizer")
         from megatron.core.models.mimo.optimizer import get_mimo_optimizer
 
         assert (
@@ -1426,17 +1452,20 @@ def get_megatron_optimizer(
     # During setup, construction peers share compatibility errors and check that their norm
     # plans agree. Each DistributedOptimizer applies its plan after each successful update.
     param_norm_check = ParamNormCheck(
-        model_chunks, config, pg_collection, param_group_process_group
+        model_chunks,
+        config,
+        pg_collection,
+        param_group_process_group,
+        param_norm_recipe=param_norm_recipe,
     )
     is_mfsdp_v2 = isinstance(model_chunks[0], FullyShardedDataParallelV2)
     ddp_config = getattr(model_chunks[0], "ddp_config", None)  # None without a DDP wrapper.
-    # FSDP wrapping can drop the word-embedding marker, so check the configured recipe here.
+    # FSDP wrapping can replace parameters, so reject the recipe before selection.
     if param_norm_check.recipe is not None and (
         is_mfsdp_v2 or (ddp_config is not None and ddp_config.use_megatron_fsdp)
     ):
-        param_norm_check.record_error(
-            ValueError("embedding_min_norm is not supported with Megatron FSDP")
-        )
+        selector = "param_norm_recipe" if param_norm_recipe is not None else "embedding_min_norm"
+        param_norm_check.record_error(ValueError(f"{selector} is not supported with Megatron FSDP"))
     # TODO: the standard and emerging optimizer paths handle pg_collection differently;
     # unify them so both use a single pg_collection-based flow.
     if config.optimizer not in ('adam', 'sgd'):
