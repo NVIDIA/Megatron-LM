@@ -518,6 +518,7 @@ def test_prefix_alpha_penalizes_role_local_load(role, alpha):
         else runtime.scheduler.try_reserve
     )
     assert reserve(busy, 99, 0)
+    runtime.scheduler.assign_engine(role, 99, busy)
 
     runtime.coordinator.get_best_data_parallel_rank = Mock(
         side_effect=AssertionError("disaggregated routing must select from its own pool")
@@ -526,6 +527,38 @@ def test_prefix_alpha_penalizes_role_local_load(role, alpha):
     assert selected == (busy if alpha == 0 else idle)
     assert runtime.scheduler.assigned_engine(role, 5) == selected
     runtime.coordinator.get_best_data_parallel_rank.assert_not_called()
+
+
+def test_prefill_routing_load_counts_requests_until_decode_finishes():
+    runtime, _ = _runtime()
+    _submit(runtime, 5, [1], {})
+    assert runtime.scheduler.prefill_sessions(b"prefill") == 1
+
+    _prefill_done(runtime)
+    runtime.handle_kv_read_done(b"decode", 5)
+    # The prefill reservation is released at the handoff, but the request still counts.
+    assert runtime.scheduler.reserved_engine("prefill", 5) is None
+    assert runtime.scheduler.prefill_sessions(b"prefill") == 1
+
+    runtime.handle_decode_done(5)
+    assert runtime.scheduler.prefill_sessions(b"prefill") == 0
+
+
+def test_prefill_cache_owner_keeps_continuation_despite_one_inflight_prefill():
+    runtime, _ = _runtime()
+    runtime.register_engine(b"prefill-2", "prefill", "nixl", runtime.engine_metadata[b"prefill"])
+    owner_index = runtime.coordinator.identity_to_rank_index[b"prefill"]
+    runtime.coordinator._hash_table = {1: {owner_index: 0.0}}
+    runtime.coordinator.prefix_caching_routing_alpha = 1.0
+    # Both engines carry requests that have been handed off and are decoding.
+    for request_id in range(100, 120):
+        engine = b"prefill" if request_id % 2 else b"prefill-2"
+        runtime.scheduler.assign_engine("prefill", request_id, engine)
+    # The cache owner is also prefilling one request; the other engine is idle.
+    assert runtime.scheduler.try_reserve_prefill(b"prefill", 99, 0)
+    runtime.scheduler.assign_engine("prefill", 99, b"prefill")
+
+    assert runtime._select_engine("prefill", 5, [1]) == b"prefill"
 
 
 @pytest.mark.parametrize("original", ["hello world", [2] * 16384, [1] * 16384])
