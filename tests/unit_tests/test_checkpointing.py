@@ -598,6 +598,93 @@ def test_load_args_restores_wide_residual_config_from_checkpoint():
     assert restored_args.wide_residual_retention_max_forget == 0.2
 
 
+# Pipeline splits that validate_args accepts: a layout, and an uneven split with virtual stages.
+PIPELINE_SPLITS = [
+    pytest.param(
+        dict(
+            pipeline_model_parallel_layout="Ettt|tL",
+            account_for_embedding_in_pipeline_split=False,
+            account_for_loss_in_pipeline_split=False,
+        ),
+        id="layout",
+    ),
+    pytest.param(
+        dict(
+            virtual_pipeline_model_parallel_size=2,
+            num_virtual_stages_per_pipeline_rank=2,
+            decoder_first_pipeline_num_layers=3,
+            decoder_last_pipeline_num_layers=1,
+            account_for_embedding_in_pipeline_split=False,
+            account_for_loss_in_pipeline_split=False,
+        ),
+        id="uneven_virtual_stages",
+    ),
+    pytest.param(
+        dict(account_for_embedding_in_pipeline_split=True, account_for_loss_in_pipeline_split=True),
+        id="embedding_and_loss",
+    ),
+]
+
+
+def _load_parallelism_args(checkpoint_args, **runtime_args):
+    """Run load_args_from_checkpoint on a version 3.0 checkpoint with its parallelism args."""
+    args = SimpleNamespace(
+        load='checkpoint',
+        iteration=0,
+        use_tokenizer_model_from_checkpoint_args=False,
+        use_mp_args_from_checkpoint_args=True,
+        **runtime_args,
+    )
+    state_dict = {'args': checkpoint_args, 'iteration': 12, 'checkpoint_version': 3.0}
+
+    with mock.patch(
+        'megatron.training.checkpointing._load_base_checkpoint',
+        return_value=(state_dict, 'checkpoint', False, CheckpointType.LEGACY),
+    ):
+        restored_args, _ = load_args_from_checkpoint(args)
+    return restored_args
+
+
+@pytest.mark.parametrize("split", PIPELINE_SPLITS)
+def test_load_args_restores_the_pipeline_split_from_checkpoint(split):
+    """The checkpoint's parallelism args bring its layer split, so each stage gets its layers."""
+    checkpoint_args = SimpleNamespace(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=2, **split
+    )
+
+    restored_args = _load_parallelism_args(
+        checkpoint_args,
+        pipeline_model_parallel_size=1,
+        account_for_embedding_in_pipeline_split=False,
+        account_for_loss_in_pipeline_split=False,
+    )
+
+    assert restored_args.pipeline_model_parallel_size == 2
+    for name, value in split.items():
+        assert getattr(restored_args, name) == value, name
+
+
+def test_load_args_keeps_the_split_of_a_hybrid_layer_pattern():
+    """A hybrid run takes its split from its layer pattern, not from a GPT checkpoint's layout."""
+    checkpoint_args = SimpleNamespace(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=2,
+        pipeline_model_parallel_layout="Ettt|tL",
+        account_for_embedding_in_pipeline_split=True,
+    )
+
+    restored_args = _load_parallelism_args(
+        checkpoint_args,
+        hybrid_layer_pattern="M*|M*",
+        pipeline_model_parallel_layout=None,
+        account_for_embedding_in_pipeline_split=False,
+    )
+
+    assert restored_args.pipeline_model_parallel_size == 2
+    assert restored_args.pipeline_model_parallel_layout is None
+    assert not restored_args.account_for_embedding_in_pipeline_split
+
+
 def test_check_checkpoint_args_rejects_wide_residual_mismatch(run_config):
     """Resuming must reject a checkpoint with different wide-residual geometry."""
     current_args = SimpleNamespace(
