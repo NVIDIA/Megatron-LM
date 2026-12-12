@@ -202,6 +202,35 @@ def test_gdn_rejects_te_backend_with_old_cudnn_frontend(monkeypatch, version, ex
         GatedDeltaNet._setup_variant_attrs(gdn)
 
 
+@pytest.mark.parametrize(
+    "version, key_head_dim, rejected",
+    [
+        ("1.34.0", 32, True),
+        ("1.34.0.dev85883254", 32, True),
+        ("1.34.0", 64, False),
+        ("1.34.0", 128, False),
+        ("1.33.0", 32, False),
+        (None, 32, False),
+    ],
+)
+def test_gdn_te_backend_key_head_dim_check(monkeypatch, version, key_head_dim, rejected):
+    """From cudnn-frontend 1.34 on, the TE backend fails at build time for a key head dim that no
+    cuDNN GDN engine accepts, instead of at the first forward."""
+    monkeypatch.setattr(gdn_module, "HAVE_TE_GDN", True)
+    monkeypatch.setattr(gdn_module, "TEGatedDeltaNetAttention", _FakeTEGatedDeltaNetAttention)
+    _cudnn_frontend_version(monkeypatch, version)
+    gdn = _make_gdn_variant_stub("transformer_engine")
+    gdn.key_head_dim = key_head_dim
+
+    if rejected:
+        with pytest.raises(ValueError, match="multiple of 64"):
+            GatedDeltaNet._setup_variant_attrs(gdn)
+    else:
+        GatedDeltaNet._setup_variant_attrs(gdn)
+        assert gdn.gdn_backend == "transformer_engine"
+        assert gdn.core_attention.kwargs["qk_head_dim"] == key_head_dim
+
+
 @pytest.mark.parametrize("backend", ["auto", "unsupported"])
 def test_gdn_kernel_backend_validation(backend):
     """Direct config construction rejects unsupported GDN backend names."""
@@ -1046,12 +1075,13 @@ def test_parallel_gated_delta_net_correctness(
         pytest.skip("FLA is not installed.")
     if gdn_kernel_backend == "transformer_engine" and not HAVE_TE_GDN:
         pytest.skip("TransformerEngine GDN is not available.")
-    if (
-        head_dim == 32
-        and gdn_kernel_backend == "transformer_engine"
-        and not _have_cudnn_frontend_min_version("1.29.0")
-    ):
-        pytest.skip("nvidia-cudnn-frontend >= 1.29.0 is required for head dim 32.")
+    if head_dim == 32 and gdn_kernel_backend == "transformer_engine":
+        if not _have_cudnn_frontend_min_version("1.29.0"):
+            pytest.skip("nvidia-cudnn-frontend >= 1.29.0 is required for head dim 32.")
+        if gdn_backend_module.te_gdn_requires_key_head_dim_multiple():
+            # TODO: drop this skip once cudnn-frontend's cuTile GDN backward masks the k and
+            # dH columns past K and accepts head dim 32 again.
+            pytest.skip("cuDNN GDN in nvidia-cudnn-frontend >= 1.34 needs head dim % 64 == 0.")
 
     transformer_config = TransformerConfig(
         hidden_size=128,
