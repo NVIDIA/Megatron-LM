@@ -206,13 +206,21 @@ class TestTensorParallelLayers:
         )
 
     @pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
+    @pytest.mark.parametrize("logit_scale", [1.0, 1000.0])
     @pytest.mark.parametrize("batch_invariant", [False, True], ids=["default", "bi"])
     @pytest.mark.single_rank
-    def test_vocab_parallel_cross_entropy_replays(self, label_smoothing, batch_invariant):
-        """batch_invariant: the fixed-order vocab-shard sum and the ordered TP fold."""
+    def test_vocab_parallel_cross_entropy_replays(
+        self, label_smoothing, logit_scale, batch_invariant
+    ):
+        """Replays with ordinary logits and with logits whose softmax underflows.
+
+        batch_invariant: the fixed-order vocab-shard sum and the ordered TP fold.
+        """
         seeded()
         tp_group = parallel_state.get_tensor_model_parallel_group()
-        logits = torch.randn(4096, 32768, device="cuda", dtype=torch.float32, requires_grad=True)
+        logits = (
+            torch.randn(4096, 32768, device="cuda", dtype=torch.float32) * logit_scale
+        ).requires_grad_()
         target = torch.randint(0, 32768 * tp_group.size(), (4096,), device="cuda")
         with set_batch_invariant_mode(batch_invariant):
             assert_replays_bit_exact(
