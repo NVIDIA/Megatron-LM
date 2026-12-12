@@ -22,6 +22,9 @@ container uses the output width for model execution. Supplied packed artifacts
 must already have the declared CP/SP-compatible per-sequence alignment.
 Use `do_test=False` with offline packing: this builder's separate test split
 is unpacked and must be evaluated in an unpacked run.
+Native TP transport uses fixed-width microbatch rows. In-collator in-batch packing
+is not supported by the native loaders; use offline packing or global-batch packing
+with a sequence packing scheduler instead.
 
 The cyclic loader uses the prepared dataset's actual epoch length. Consumed-sample
 resume preserves its sample order; incomplete distributed microbatches are dropped.

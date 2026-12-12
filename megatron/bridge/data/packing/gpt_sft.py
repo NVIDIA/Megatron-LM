@@ -74,7 +74,7 @@ class GPTSFTPackedDataset(GPTSFTDataset):
         super().__init__(file_path, tokenizer, **kwargs)
         assert self.virtual_tokens == 0, "P-Tuning with packed sequence is not supported."
         self.return_cu_seqlen = return_cu_seqlen
-        self._pad_seq_to_mult = pad_seq_to_mult
+        self._pad_seq_to_mult = 1 if pad_seq_to_mult is None else pad_seq_to_mult
 
         self.pad_cu_seqlens = pad_cu_seqlens
         if self.pad_cu_seqlens:
@@ -127,7 +127,7 @@ class GPTSFTPackedDataset(GPTSFTDataset):
             max_num_epochs = np.ceil(self.max_num_samples / dataset_len)
             indices = np.arange(dataset_len)[None, :].repeat(max_num_epochs, axis=0)
             [np.random.shuffle(x) for x in indices]
-            self.samples_mapping = indices.reshape(1, -1).squeeze()[: self.max_num_samples]
+            self.samples_mapping = indices.reshape(-1)[: self.max_num_samples]
         else:
             self.samples_mapping = None
 

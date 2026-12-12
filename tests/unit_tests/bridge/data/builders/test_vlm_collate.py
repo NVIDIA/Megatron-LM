@@ -1,7 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import gzip
 import io
 import json
+import pickle
 import tarfile
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,6 +17,67 @@ from megatron.bridge.data.builders.mock_vlm_sft import (
     MockVLMSFTDatasetConfig,
 )
 from megatron.training.config import DataConfig, DataloaderConfig
+
+
+@pytest.mark.parametrize("suffix", ["pyd", "pickle", "pkl", "pickle.gz"])
+def test_energon_decoder_rejects_pickle_reducers(suffix, capsys):
+    from webdataset.autodecode import Decoder
+
+    from megatron.bridge.utils.safe_pickle import safe_webdataset_basic_handler
+
+    class Payload:
+        def __reduce__(self):
+            return print, ("UNSAFE DECODER CALLED",)
+
+    payload = pickle.dumps(Payload())
+    if suffix.endswith(".gz"):
+        payload = gzip.compress(payload)
+    decoder = Decoder([], post=[safe_webdataset_basic_handler])
+    with pytest.raises(Exception, match="decod|Restricted"):
+        decoder({"__key__": "sample", suffix: payload})
+    assert "UNSAFE DECODER CALLED" not in capsys.readouterr().out
+    assert decoder({"json": b'{"answer": 1}'})["json"] == {"answer": 1}
+    assert decoder({"pickle": pickle.dumps([1, "ok"])})["pickle"] == [1, "ok"]
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_energon_metadataset_aliases_reject_functions(tmp_path, version, monkeypatch):
+    # These aliases are imported by Energon before Bridge installs its guards.
+    from megatron.bridge.data.energon import base_energon_datamodule
+    from megatron.energon.epathlib import EPath
+    from megatron.energon.metadataset.loader import load_config as aliased_load_config
+    from megatron.energon.metadataset.loader import load_dataset
+    from megatron.energon.metadataset.metadataset import Metadataset
+
+    calls = []
+    import os
+
+    monkeypatch.setattr(os, "getlogin", lambda: calls.append(True))
+    payload = {"__module__": "os", "__function__": "getlogin"}
+    with pytest.raises(ValueError, match="serialized Python functions"):
+        aliased_load_config(payload, default_type=Metadataset)
+    child = tmp_path / "child.yaml"
+    child.write_text("__module__: os\n__function__: getlogin\n")
+    with pytest.raises(ValueError, match="serialized Python functions"):
+        aliased_load_config(EPath(str(child)), default_type=Metadataset)
+    root = tmp_path / "root.yaml"
+    if version == 1:
+        root.write_text("splits:\n  train:\n    datasets:\n      - path: child.yaml\n")
+    else:
+        root.write_text(
+            "__module__: megatron.energon.metadataset.metadataset_v2\n"
+            "__class__: MetadatasetV2\nsplits:\n  train:\n    path: child.yaml\n"
+        )
+    with pytest.raises(ValueError, match="serialized Python functions"):
+        load_dataset(str(root))
+    assert not calls
+    public_name = "Metadataset" if version == 1 else "MetadatasetV2"
+    empty = aliased_load_config(
+        {"__module__": "megatron.energon", "__class__": public_name, "splits": {}},
+        default_type=Metadataset,
+        default_kwargs={"path": EPath(str(root))},
+    )
+    empty.post_initialize()
 
 
 def _collate(examples, processor, *, sequence_length, **kwargs):
@@ -72,6 +135,35 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(
             info.size = len(payload)
             archive.addfile(info, io.BytesIO(payload))
     prepare_webdataset(tmp_path, {"train": "train.*"}, num_workers=1)
+    from PIL import Image
+
+    from megatron.bridge.data.energon.task_encoder_utils import ChatMLSample, ChatMLWebdataset
+    from megatron.energon import WorkerConfig
+    from megatron.energon.epathlib import EPath
+    from megatron.energon.flavors.webdataset import DefaultDecoderWebdatasetFactory
+
+    class StockFactory(DefaultDecoderWebdatasetFactory):
+        __sample_type__ = ChatMLSample
+
+    class Payload:
+        def __reduce__(self):
+            return print, ("UNSAFE FACTORY DECODER",)
+
+    encoded_image = io.BytesIO()
+    Image.new("RGB", (4, 4)).save(encoded_image, format="JPEG")
+    for factory_type in (ChatMLWebdataset, StockFactory):
+        factory = factory_type(
+            EPath(str(tmp_path)),
+            split_part="train",
+            training=True,
+            worker_config=WorkerConfig(rank=0, world_size=1, num_workers=0),
+            field_map={"conversation": "conversation.json"},
+        )
+        decoded = factory._decoder({"conversation.json": b'[]', "jpg": encoded_image.getvalue()})
+        assert decoded["conversation.json"] == []
+        assert decoded["jpg"].shape == (3, 4, 4)
+        with pytest.raises(Exception, match="decod|Restricted"):
+            factory._decoder({"pickle.gz": gzip.compress(pickle.dumps(Payload()))})
     (tmp_path / ".nv-meta" / "dataset.yaml").write_text(
         "__module__: megatron.bridge.data.energon.task_encoder_utils\n"
         "__class__: ChatMLWebdataset\n"

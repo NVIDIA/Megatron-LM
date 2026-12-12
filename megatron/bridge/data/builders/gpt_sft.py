@@ -23,13 +23,17 @@ import math
 import re
 import time
 import warnings
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
 
 import torch
 
-from megatron.bridge.data.base import DatasetConfig, validate_declarative_mapping
+from megatron.bridge.data.base import (
+    DatasetBuildContext,
+    DatasetConfig,
+    validate_declarative_mapping,
+)
 from megatron.bridge.data.datasets.gpt_sft import (
     GPTSFTBlendDataset,
     GPTSFTChatDataset,
@@ -279,6 +283,17 @@ class GPTSFTDatasetConfig(DatasetConfig):
         """Whether the built datasets yield the per-sample dicts global-batch packing consumes."""
         return self.enable_global_batch_packing
 
+    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
+        """Build fixed-width native batches, respecting finite or cyclic sample counts."""
+        self.check_native_packing()
+        config = replace(
+            self, dataset_kwargs={**(self.dataset_kwargs or {}), "pad_to_max_length": True}
+        )
+        counts = [context.train_samples, context.valid_samples, context.test_samples]
+        if getattr(context.dataloader, "dataloader_type", None) == "cyclic":
+            counts = [None if count is None or count > 0 else 0 for count in counts]
+        return tuple(GPTSFTDatasetBuilder(config, context.tokenizer).build(counts))
+
     def validate(self) -> None:
         """Validate source selection and text-only SFT settings."""
         if self.offline_packing_specs is not None:
@@ -393,6 +408,14 @@ class GPTSFTDatasetConfig(DatasetConfig):
             and self.offline_packing_specs.packed_sequence_size <= 0
         ):
             raise ValueError("offline_packing_specs.packed_sequence_size must be greater than 0.")
+        if (
+            self.offline_packing_specs is not None
+            and self.offline_packing_specs.max_single_sequence_length is None
+            and self.seq_length > self.offline_packing_specs.packed_sequence_size
+        ):
+            raise ValueError(
+                "seq_length must not exceed offline_packing_specs.packed_sequence_size."
+            )
         if self.hf_rewrite and self.offline_packing_specs is not None:
             explicit_packed_paths = (
                 self.offline_packing_specs.packed_train_data_path,
@@ -554,10 +577,15 @@ def _ensure_hf_output_root(root: Path) -> None:
         raise
 
 
-def _write_hf_examples(root: Path, output_name: str, examples: list[dict[str, Any]]) -> None:
+def _write_hf_examples(
+    root: Path,
+    output_name: str,
+    examples: list[dict[str, Any]],
+    index_mapping_dir: str | None = None,
+) -> None:
     output_path = root / f"{output_name}.jsonl"
     _ensure_hf_output_root(root)
-    for index_path in _hf_jsonl_index_paths(output_path):
+    for index_path in _hf_jsonl_index_paths(output_path, index_mapping_dir):
         index_path.unlink(missing_ok=True)
     with output_path.open("w", encoding="utf-8") as output_file:
         for example in examples:
@@ -565,16 +593,21 @@ def _write_hf_examples(root: Path, output_name: str, examples: list[dict[str, An
     print_rank_0(f"Prepared Hugging Face text SFT {output_name} data at {output_path}")
 
 
-def _hf_jsonl_index_paths(output_path: Path) -> tuple[Path, Path]:
-    """Return memmap index sidecars associated with one materialized JSONL split."""
-    return Path(f"{output_path}.idx.npy"), Path(f"{output_path}.idx.info")
+def _hf_jsonl_index_paths(output_path: Path, index_mapping_dir: str | None = None) -> list[Path]:
+    """Return adjacent and configured external indexes for backward-compatible rewrites."""
+    from megatron.bridge.data.datasets.utils import _index_fn
+
+    bases = {_index_fn(str(output_path), directory) for directory in (None, index_mapping_dir)}
+    return [Path(base + suffix) for base in bases for suffix in (".npy", ".info")]
 
 
-def _remove_hf_materialized_split(root: Path, output_name: str) -> None:
+def _remove_hf_materialized_split(
+    root: Path, output_name: str, index_mapping_dir: str | None = None
+) -> None:
     """Remove one materialized split and any stale memmap index sidecars."""
     output_path = root / f"{output_name}.jsonl"
     output_path.unlink(missing_ok=True)
-    for index_path in _hf_jsonl_index_paths(output_path):
+    for index_path in _hf_jsonl_index_paths(output_path, index_mapping_dir):
         index_path.unlink(missing_ok=True)
 
 
@@ -593,20 +626,27 @@ def _materialize_hf_split(
 ) -> None:
     if _needs_hf_write(config, root, output_name):
         _write_hf_examples(
-            root, output_name, _load_hf_examples(source, resolve_gpt_sft_preprocessing(config))
+            root,
+            output_name,
+            _load_hf_examples(source, resolve_gpt_sft_preprocessing(config)),
+            (config.dataset_kwargs or {}).get("index_mapping_dir"),
         )
 
 
-def materialize_hf_dataset(config: GPTSFTDatasetConfig, root: Path) -> None:
+def materialize_hf_dataset(
+    config: GPTSFTDatasetConfig, root: Path, num_samples: list[int | None] | None = None
+) -> None:
     """Materialize and normalize a Hugging Face source as JSONL splits."""
     source = config.hf_dataset
     if source is None:
         raise ValueError("materialize_hf_dataset requires an hf_dataset source.")
+    index_mapping_dir = (config.dataset_kwargs or {}).get("index_mapping_dir")
+    requested = [count != 0 for count in num_samples] if num_samples is not None else [True] * 3
     if config.hf_rewrite:
         if not config.do_validation:
-            _remove_hf_materialized_split(root, "validation")
+            _remove_hf_materialized_split(root, "validation", index_mapping_dir)
         if not config.do_test:
-            _remove_hf_materialized_split(root, "test")
+            _remove_hf_materialized_split(root, "test", index_mapping_dir)
 
     derive_validation = (
         config.do_validation
@@ -614,8 +654,8 @@ def materialize_hf_dataset(config: GPTSFTDatasetConfig, root: Path) -> None:
         and config.hf_validation_dataset is None
     )
     if derive_validation:
-        write_train = _needs_hf_write(config, root, "training")
-        write_validation = _needs_hf_write(config, root, "validation")
+        write_train = requested[0] and _needs_hf_write(config, root, "training")
+        write_validation = requested[1] and _needs_hf_write(config, root, "validation")
         if write_train or write_validation:
             from datasets import Dataset
 
@@ -626,21 +666,25 @@ def materialize_hf_dataset(config: GPTSFTDatasetConfig, root: Path) -> None:
             )
             if write_train:
                 _write_hf_examples(
-                    root, "training", [examples[index] for index in split_indices["train"]["index"]]
+                    root,
+                    "training",
+                    [examples[index] for index in split_indices["train"]["index"]],
+                    index_mapping_dir,
                 )
             if write_validation:
                 _write_hf_examples(
                     root,
                     "validation",
                     [examples[index] for index in split_indices["test"]["index"]],
+                    index_mapping_dir,
                 )
-    else:
+    elif requested[0]:
         _materialize_hf_split(config, source, root, output_name="training")
 
-    if config.do_validation and not derive_validation:
+    if config.do_validation and requested[1] and not derive_validation:
         validation_source = config.hf_validation_dataset or source.with_split("validation")
         _materialize_hf_split(config, validation_source, root, output_name="validation")
-    if config.do_test:
+    if config.do_test and requested[2]:
         test_source = config.hf_test_dataset or source.with_split("test")
         _materialize_hf_split(config, test_source, root, output_name="test")
 
@@ -906,7 +950,7 @@ class GPTSFTDatasetBuilder:
         if self.packed_sequence_size > 0:
             print_rank_0(f"Using packed sequences with size {self.packed_sequence_size}")
 
-    def prepare_data(self) -> None:
+    def prepare_data(self, num_samples: list[int | None] | None = None) -> None:
         """Materialize the selected source and prepare packed data if needed.
 
         Call this entry point on one rank before dataset construction. It is
@@ -914,10 +958,10 @@ class GPTSFTDatasetBuilder:
         """
         if self.config.hf_dataset is not None:
             assert self._source_root is not None
-            materialize_hf_dataset(self.config, self._source_root)
-        self.prepare_packed_data()
+            materialize_hf_dataset(self.config, self._source_root, num_samples)
+        self.prepare_packed_data(num_samples)
 
-    def prepare_packed_data(self) -> None:
+    def prepare_packed_data(self, num_samples: list[int | None] | None = None) -> None:
         """Prepare packed sequence data files if configured.
 
         Skips preparation if:
@@ -936,11 +980,14 @@ class GPTSFTDatasetBuilder:
             if not self.do_validation:
                 self._remove_packed_path(self.validation_path_packed)
 
-        self._prepare_packed_split(
-            split_name="training", packed_path=self.train_path_packed, input_path=self.train_path
-        )
+        if num_samples is None or num_samples[0] != 0:
+            self._prepare_packed_split(
+                split_name="training",
+                packed_path=self.train_path_packed,
+                input_path=self.train_path,
+            )
 
-        if not self.do_validation:
+        if not self.do_validation or (num_samples is not None and num_samples[1] == 0):
             return
 
         self._prepare_packed_split(
@@ -1032,7 +1079,7 @@ class GPTSFTDatasetBuilder:
         else:
             Path(path_str).unlink(missing_ok=True)
 
-    def build(self) -> list[Optional[Any]]:
+    def build(self, num_samples: list[int | None] | None = None) -> list[Optional[Any]]:
         """Build train, validation, and test datasets.
 
         This method creates the necessary datasets based on the configuration.
@@ -1051,40 +1098,55 @@ class GPTSFTDatasetBuilder:
 
         # Prepare packed data if needed
         if get_rank_safe() == 0:
-            self.prepare_data()
+            self.prepare_data(num_samples)
 
         if torch.distributed.is_initialized():
             torch.distributed.barrier()
 
         # This needs to be called on all ranks
-        datasets: list[Optional[Any]] = self._build_datasets()
+        datasets: list[Optional[Any]] = self._build_datasets(num_samples)
         return datasets
 
-    def _build_datasets(self) -> list[Optional[Any]]:
+    def _build_datasets(self, num_samples: list[int | None] | None = None) -> list[Optional[Any]]:
         """Internal method to build all datasets.
 
         Returns:
             list[Optional[Any]]: The train, validation, and test datasets.
         """
-        train_ds = build_gpt_sft_split(
-            self.train_path if self.packed_sequence_size <= 0 else self.train_path_packed,
-            tokenizer=self.tokenizer,
-            seq_length=self.seq_length,
-            memmap_workers=self.memmap_workers,
-            seed=self.seed,
-            packed_sequence_size=self.packed_sequence_size,
-            pack_metadata_path=None if self.packed_sequence_size <= 0 else self.pack_metadata,
-            pad_cu_seqlens=self._pad_cu_seqlens,
-            pad_seq_to_mult=self._pad_seq_to_mult,
-            enable_in_batch_packing=self.enable_in_batch_packing,
-            in_batch_packing_pad_to_multiple_of=self.in_batch_packing_pad_to_multiple_of,
-            enable_global_batch_packing=self.enable_global_batch_packing,
-            global_batch_packing_pad_to_multiple_of=self.global_batch_packing_pad_to_multiple_of,
-            fold_alignment_padding=self.fold_alignment_padding,
-            dataset_kwargs={"max_num_samples": self.max_train_samples, **self.dataset_kwargs},
+        counts = num_samples if num_samples is not None else [self.max_train_samples, None, None]
+
+        def options(index: int) -> dict[str, Any]:
+            if num_samples is not None:
+                return {**self.dataset_kwargs, "max_num_samples": counts[index]}
+            return (
+                {"max_num_samples": self.max_train_samples, **self.dataset_kwargs}
+                if index == 0
+                else self.dataset_kwargs
+            )
+
+        train_ds = (
+            build_gpt_sft_split(
+                self.train_path if self.packed_sequence_size <= 0 else self.train_path_packed,
+                tokenizer=self.tokenizer,
+                seq_length=self.seq_length,
+                memmap_workers=self.memmap_workers,
+                seed=self.seed,
+                packed_sequence_size=self.packed_sequence_size,
+                pack_metadata_path=None if self.packed_sequence_size <= 0 else self.pack_metadata,
+                pad_cu_seqlens=self._pad_cu_seqlens,
+                pad_seq_to_mult=self._pad_seq_to_mult,
+                enable_in_batch_packing=self.enable_in_batch_packing,
+                in_batch_packing_pad_to_multiple_of=self.in_batch_packing_pad_to_multiple_of,
+                enable_global_batch_packing=self.enable_global_batch_packing,
+                global_batch_packing_pad_to_multiple_of=self.global_batch_packing_pad_to_multiple_of,
+                fold_alignment_padding=self.fold_alignment_padding,
+                dataset_kwargs=options(0),
+            )
+            if counts[0] != 0
+            else None
         )
 
-        if self.do_validation:
+        if self.do_validation and counts[1] != 0:
             valid_ds = build_gpt_sft_split(
                 (
                     self.validation_path
@@ -1105,12 +1167,12 @@ class GPTSFTDatasetBuilder:
                 global_batch_packing_pad_to_multiple_of=self.global_batch_packing_pad_to_multiple_of,
                 fold_alignment_padding=self.fold_alignment_padding,
                 is_test=True,
-                dataset_kwargs=self.dataset_kwargs,
+                dataset_kwargs=options(1),
             )
         else:
             valid_ds = None
 
-        if self.do_test:
+        if self.do_test and counts[2] != 0:
             test_ds = build_gpt_sft_split(
                 self.test_path,
                 tokenizer=self.tokenizer,
@@ -1124,7 +1186,7 @@ class GPTSFTDatasetBuilder:
                 global_batch_packing_pad_to_multiple_of=self.global_batch_packing_pad_to_multiple_of,
                 fold_alignment_padding=self.fold_alignment_padding,
                 is_test=True,
-                dataset_kwargs=self.dataset_kwargs,
+                dataset_kwargs=options(2),
             )
         else:
             test_ds = None
@@ -1181,7 +1243,10 @@ class GPTSFTDatasetBuilder:
         """
         if self.packed_sequence_size > 0:
             if self.offline_packing_specs.packed_metadata_path is not None:
-                return self.offline_packing_specs.packed_metadata_path
+                path = self.offline_packing_specs.packed_metadata_path
+                if MultiStorageClientFeature.is_enabled():
+                    return MultiStorageClientFeature.import_package().Path(str(path))
+                return Path(path)
             return self.default_pack_path / f"{self.packed_sequence_size}_metadata.jsonl"
         else:
             raise ValueError("pack_metadata invalid since packed sequence size is not specified.")
@@ -1248,7 +1313,7 @@ class GPTSFTDatasetBuilder:
         """Automatically get the model name from model path."""
         # Legacy tokenizer compatibility
         tokenizer_cls = HuggingFaceTokenizer
-        tokenizer_instance = self.tokenizer._tokenizer
+        tokenizer_instance = getattr(self.tokenizer, "_tokenizer", self.tokenizer)
 
         if (
             self.offline_packing_specs
@@ -1288,10 +1353,14 @@ def gpt_sft_train_valid_test_datasets_provider(
     pg_collection: ProcessGroupCollection | None = None,
 ) -> tuple[Any | None, Any | None, Any | None]:
     """Build text-only SFT datasets through the canonical runtime builder."""
-    del train_val_test_num_samples, pg_collection
+    del pg_collection
     if tokenizer is None:
         raise ValueError("GPTSFTDatasetBuilder requires an initialized tokenizer.")
-    return tuple(GPTSFTDatasetBuilder(config=dataset_config, tokenizer=tokenizer).build())
+    return tuple(
+        GPTSFTDatasetBuilder(config=dataset_config, tokenizer=tokenizer).build(
+            train_val_test_num_samples
+        )
+    )
 
 
 # =============================================================================

@@ -18,14 +18,17 @@
 
 import importlib
 import logging
+from functools import wraps
 from typing import Any, Callable, Literal, Optional
 
+from webdataset.autodecode import Decoder, basichandlers
+
+from megatron.bridge.utils.safe_pickle import safe_webdataset_basic_handler
 from megatron.core import parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.energon import Sample, WorkerConfig
-from megatron.energon import dataset_config as _energon_dataset_config
-from megatron.energon import get_savable_loader, get_train_dataset
+from megatron.energon import Sample, WorkerConfig, get_savable_loader, get_train_dataset
 from megatron.energon.epathlib import EPath
+from megatron.energon.flavors.webdataset import DefaultDecoderWebdatasetFactory
 from megatron.energon.flavors.webdataset.default_generic_webdataset import (
     DefaultGenericWebdatasetFactory,
 )
@@ -44,24 +47,49 @@ def _get_dataloader_process_group(pg_collection: ProcessGroupCollection):
 
 _ORIGINAL_METHOD_ATTRIBUTE = "__megatron_bridge_original_method__"
 _TRUSTED_DATASET_FACTORY_MODULE_PREFIXES = ("megatron.bridge.data.energon", "megatron.energon")
-_TRUSTED_DATASET_FACTORY_MODULE_ALIASES = frozenset()
+_METADATA_CLASSES = {
+    "megatron.energon": frozenset({"Metadataset", "MetadatasetV2"}),
+    "megatron.energon.metadataset.metadataset": frozenset(
+        {"Metadataset", "MetadatasetBlender", "DatasetReference"}
+    ),
+    "megatron.energon.metadataset.metadataset_v2": frozenset(
+        {
+            "MetadatasetV2",
+            "DatasetReference",
+            "JoinDatasetReference",
+            "MetadatasetJoin",
+            "BlendDatasetReference",
+            "BlendJoinDatasetReference",
+            "MetadatasetBlend",
+            "BlendEpochizedDatasetReference",
+            "BlendEpochizedJoinDatasetReference",
+            "MetadatasetBlendEpochized",
+            "AuxDatasetReference",
+            "AuxFilesystemReference",
+            "Subset",
+        }
+    ),
+}
 _energon_factory_init = getattr(
     DefaultGenericWebdatasetFactory.__init__,
     _ORIGINAL_METHOD_ATTRIBUTE,
     DefaultGenericWebdatasetFactory.__init__,
 )
-_energon_load_config = getattr(
-    _energon_dataset_config.load_config,
+_energon_raw_to_instance = getattr(
+    JsonParser.raw_to_instance, _ORIGINAL_METHOD_ATTRIBUTE, JsonParser.raw_to_instance
+)
+_energon_decoder_init = getattr(
+    DefaultDecoderWebdatasetFactory.__init__,
     _ORIGINAL_METHOD_ATTRIBUTE,
-    _energon_dataset_config.load_config,
+    DefaultDecoderWebdatasetFactory.__init__,
 )
 
 
-def _validate_energon_dataset_metadata(value: Any, *, root: bool = True) -> None:
+def _validate_energon_dataset_metadata(value: Any) -> None:
     """Reject executable object references in untrusted dataset factory metadata."""
     if isinstance(value, list):
         for item in value:
-            _validate_energon_dataset_metadata(item, root=False)
+            _validate_energon_dataset_metadata(item)
         return
     if not isinstance(value, dict):
         return
@@ -79,8 +107,7 @@ def _validate_energon_dataset_metadata(value: Any, *, root: bool = True) -> None
             isinstance(module_name, str)
             and isinstance(class_name, str)
             and (
-                module_name in _TRUSTED_DATASET_FACTORY_MODULE_ALIASES
-                or any(
+                any(
                     module_name == prefix or module_name.startswith(f"{prefix}.")
                     for prefix in _TRUSTED_DATASET_FACTORY_MODULE_PREFIXES
                 )
@@ -89,44 +116,47 @@ def _validate_energon_dataset_metadata(value: Any, *, root: bool = True) -> None
         if trusted_class:
             module = importlib.import_module(module_name)
             referenced_type = getattr(module, class_name, None)
-            required_base = DefaultGenericWebdatasetFactory if root else Sample
-            trusted_class = isinstance(referenced_type, type) and issubclass(
-                referenced_type, required_base
+            trusted_class = isinstance(referenced_type, type) and (
+                issubclass(referenced_type, (DefaultGenericWebdatasetFactory, Sample))
+                or class_name in _METADATA_CLASSES.get(module_name, ())
             )
         if not trusted_class:
             raise ValueError(
                 "Energon dataset metadata cannot instantiate serialized Python classes. "
-                "Only packaged Energon dataset factory and sample classes are allowed."
+                "Only packaged Energon dataset factory, sample and metadataset classes are allowed."
             )
 
     for item in value.values():
-        _validate_energon_dataset_metadata(item, root=False)
+        _validate_energon_dataset_metadata(item)
 
 
-def _secure_energon_load_config(
-    path: EPath | dict[str, Any],
-    *,
-    default_type: type,
-    default_kwargs: dict[str, Any] | None = None,
-    parser: JsonParser = JsonParser(strict=True),
-) -> Any:
-    """Validate dataset metadata before Energon resolves serialized objects."""
-    is_dataset_factory = isinstance(default_type, type) and issubclass(
-        default_type, DefaultGenericWebdatasetFactory
-    )
-    if not is_dataset_factory:
-        return _energon_load_config(
-            path, default_type=default_type, default_kwargs=default_kwargs, parser=parser
-        )
+@wraps(_energon_raw_to_instance)
+def _secure_energon_raw_to_instance(self, kwargs, inst_type, *args, **extra):
+    """Guard object resolution even through previously imported load_config aliases."""
+    _validate_energon_dataset_metadata(kwargs)
+    return _energon_raw_to_instance(self, kwargs, inst_type, *args, **extra)
 
-    if isinstance(path, dict):
-        data = path
-    else:
-        with path.open("rb") as config_file:
-            data = _energon_dataset_config.load_yaml(config_file)
-    _validate_energon_dataset_metadata(data)
-    return _energon_load_config(
-        data, default_type=default_type, default_kwargs=default_kwargs, parser=parser
+
+@wraps(_energon_decoder_init)
+def _secure_energon_decoder_init(self, *args, **kwargs):
+    """Retain stock image/video decoders without installing unrestricted pickle loaders."""
+    _energon_decoder_init(self, *args, **kwargs)
+    decoder = self._decoder
+    if decoder is None:
+        return
+    owner = self if isinstance(decoder, Decoder) else decoder
+    web_decoder = owner._decoder
+    if not isinstance(web_decoder, Decoder):
+        raise ValueError("Unsupported Energon decoder; use a secured WebDataset decoder.")
+    owner._decoder = Decoder(
+        [
+            safe_webdataset_basic_handler if handler is basichandlers else handler
+            for handler in web_decoder.handlers
+        ],
+        pre=[],
+        post=[],
+        only=web_decoder.only,
+        partial=web_decoder.partial,
     )
 
 
@@ -164,8 +194,10 @@ def _secure_energon_factory_init(
 
 # Energon constructs this factory internally after reading dataset.yaml, so
 # Bridge must install the guard before calling get_train_dataset().
-setattr(_secure_energon_load_config, _ORIGINAL_METHOD_ATTRIBUTE, _energon_load_config)
-_energon_dataset_config.load_config = _secure_energon_load_config
+setattr(_secure_energon_raw_to_instance, _ORIGINAL_METHOD_ATTRIBUTE, _energon_raw_to_instance)
+JsonParser.raw_to_instance = _secure_energon_raw_to_instance
+setattr(_secure_energon_decoder_init, _ORIGINAL_METHOD_ATTRIBUTE, _energon_decoder_init)
+DefaultDecoderWebdatasetFactory.__init__ = _secure_energon_decoder_init
 setattr(_secure_energon_factory_init, _ORIGINAL_METHOD_ATTRIBUTE, _energon_factory_init)
 DefaultGenericWebdatasetFactory.__init__ = _secure_energon_factory_init
 

@@ -117,7 +117,10 @@ class DirectHFSFTDatasetConfig(DatasetConfig):
 
     def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
         """Preserve the native loader context when dispatching this builder."""
-        return DirectHFSFTDatasetBuilder(self).build(context)
+        self.check_native_packing()
+        # Native TP receivers allocate the configured maximum width, not the
+        # longest example in the current microbatch. Keep standalone builders unchanged.
+        return DirectHFSFTDatasetBuilder(replace(self, pad_to_max_length=True)).build(context)
 
     def validate(self) -> None:
         """Validate declarative source and dataset settings."""

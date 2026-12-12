@@ -145,6 +145,12 @@ def _pre_pad_data_point(
         pad_id: Token id used to pad ``input_ids``/``context_ids``.
     """
     assert max_seq_length + 1 >= max_stored_length_to_pad
+    if "loss_mask" not in data and "answer_start_idx" in data:
+        # Build the token-aligned legacy mask before adding padding; packing shifts it
+        # to labels later. Alignment EOS tokens must never become answer targets.
+        data["loss_mask"] = [
+            index >= data["answer_start_idx"] for index in range(len(data["input_ids"]))
+        ]
     # loss_mask must be padded too (with 0), otherwise samples that round to the same padded
     # input_ids length but had different original lengths keep mismatched loss_mask lengths.
     pad_values = {"input_ids": pad_id, "context_ids": pad_id, "loss_mask": 0}
@@ -223,7 +229,7 @@ def tokenize_dataset(
     # Keep the historical minimum of 16 unless a larger multiple is requested.
     pad_seq_length_to_mult = 1 if pad_seq_to_mult is None else max(1, pad_seq_to_mult)
     runtime_max_seq_length = max_seq_length
-    max_runtime_pad_cap = None
+    max_runtime_pad_cap = runtime_max_seq_length
     if pad_seq_length_to_mult > 1:
         # Runtime segments, not stored input_ids, must be divisible for THD+CP. Stored samples
         # carry one extra token because packed SFT labels are derived by shifting input_ids.
@@ -235,9 +241,7 @@ def tokenize_dataset(
                 f"max_seq_length ({runtime_max_seq_length}) must be at least the effective padding multiple "
                 f"({pad_seq_length_to_mult})."
             )
-    stored_max_seq_length = (
-        runtime_max_seq_length + 1 if max_runtime_pad_cap is not None else runtime_max_seq_length
-    )
+    stored_max_seq_length = runtime_max_seq_length + 1
 
     dataset = dataset_builder(
         path,
@@ -258,18 +262,15 @@ def tokenize_dataset(
 
     dataset = _materialize_dataset_items(dataset, num_tokenizer_workers)
 
-    if max_runtime_pad_cap is not None:
-
-        def ceil_to_nearest(n, m):
-            return (n + m - 1) // m * m
-
-        for data in dataset:
-            runtime_len = max(len(data["input_ids"]) - 1, 0)
-            runtime_length_to_pad = min(
-                max_runtime_pad_cap, ceil_to_nearest(runtime_len, pad_seq_length_to_mult)
-            )
-            max_stored_length_to_pad = runtime_length_to_pad + 1
-            _pre_pad_data_point(data, max_seq_length, max_stored_length_to_pad, pad_id)
+    for data in dataset:
+        runtime_len = max(len(data["input_ids"]) - 1, 0)
+        runtime_length_to_pad = min(
+            max_runtime_pad_cap,
+            (runtime_len + pad_seq_length_to_mult - 1)
+            // pad_seq_length_to_mult
+            * pad_seq_length_to_mult,
+        )
+        _pre_pad_data_point(data, max_seq_length, runtime_length_to_pad + 1, pad_id)
 
     return dataset
 
@@ -313,6 +314,8 @@ def prepare_gpt_sft_packed_data(
     Returns:
         None: Saves the packed sequence data to the specified output path.
     """
+    if max_seq_length > packed_sequence_size:
+        raise ValueError("max_seq_length must not exceed packed_sequence_size.")
     logger.info(f"Preparing packed sequence from {input_path}")
     dataset = tokenize_dataset(
         input_path,

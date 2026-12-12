@@ -17,6 +17,7 @@
 import enum
 import inspect
 import io
+import json
 import pickle
 import sys
 import zipfile
@@ -24,6 +25,44 @@ from collections import OrderedDict
 from dataclasses import fields
 from types import MappingProxyType, ModuleType
 from typing import BinaryIO, cast
+
+
+def safe_webdataset_basic_handler(key: str, data: bytes) -> object | None:
+    """Decode inert shard fields without WebDataset's unrestricted object loaders."""
+    extension = key.rsplit(".", 1)[-1].lower()
+    if extension in {"txt", "text", "transcript"}:
+        return data.decode("utf-8")
+    if extension in {"cls", "cls2", "index", "inx", "id"}:
+        return int(data)
+    if extension in {"json", "jsn"}:
+        return json.loads(data)
+    if extension in {"pyd", "pickle", "pkl"}:
+        return safe_pickle_loads(data)
+    if extension == "pth":
+        import torch
+
+        return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+    if extension == "npy":
+        return safe_load_npy(data)
+    if extension == "npz":
+        import numpy as np
+
+        with np.load(io.BytesIO(data), allow_pickle=False) as arrays:
+            return dict(arrays)
+    if extension in {"ten", "tb"}:
+        from webdataset import tenbin
+
+        return tenbin.decode_buffer(data)
+    if extension in {"mp", "msg"}:
+        import msgpack
+
+        return msgpack.unpackb(data)
+    if extension == "cbor":
+        import cbor
+
+        return cbor.loads(data)
+    return None
+
 
 _BUILTIN_SAFE_TYPES = frozenset(
     {

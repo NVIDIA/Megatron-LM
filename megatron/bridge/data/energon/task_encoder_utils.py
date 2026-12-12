@@ -33,7 +33,7 @@ import numpy as np
 import torch
 from webdataset.autodecode import Decoder, imagehandler
 
-from megatron.bridge.utils.safe_pickle import safe_pickle_loads
+from megatron.bridge.utils.safe_pickle import safe_pickle_loads, safe_webdataset_basic_handler
 from megatron.energon.epathlib.epath import EPath
 from megatron.energon.flavors.base_dataset import Sample
 from megatron.energon.flavors.webdataset import DefaultDecoderWebdatasetFactory
@@ -319,7 +319,10 @@ class ChatMLWebdataset(DefaultDecoderWebdatasetFactory[ChatMLSample]):
                 if image_decode_spec is not None
                 else getattr(self, "image_decode", "torchrgb")
             )
-            self._decoder = Decoder([imagehandler(spec), videohandler(spec), audiohandler()])
+            self._decoder = Decoder(
+                [imagehandler(spec), videohandler(spec), audiohandler()],
+                post=[safe_webdataset_basic_handler],
+            )
 
 
 # ---------------------------------------------------------------------------

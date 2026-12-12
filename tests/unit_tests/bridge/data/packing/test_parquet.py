@@ -24,8 +24,10 @@ and the validate_row helper.
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 # Optional dependency — skip the entire module when pyarrow is missing.
@@ -91,6 +93,91 @@ def test_write_packed_parquet_normalizes_mixed_loss_mask_types(tmp_path):
     table = pq.read_table(path)
     assert table.schema.field("loss_mask").type == pa.list_(pa.int8())
     assert table.column("loss_mask").to_pylist() == [[1, 0, 1, 0]]
+
+
+@pytest.mark.parametrize("extension", ["npy", "idx.parquet"])
+def test_single_packed_sample_with_optional_alignment(tmp_path, extension):
+    from megatron.bridge.data.builders.gpt_sft import build_gpt_sft_split
+
+    path = tmp_path / f"one.{extension}"
+    rows = [_make_packed_row(n_tokens=8)]
+    if extension == "npy":
+        np.save(path, rows)
+    else:
+        write_packed_parquet(rows, path)
+    dataset = build_gpt_sft_split(
+        path,
+        tokenizer=_make_tokenizer_mock(),
+        seq_length=16,
+        memmap_workers=1,
+        seed=123,
+        packed_sequence_size=16,
+        pad_seq_to_mult=None,
+        dataset_kwargs={"max_num_samples": 1, "pad_to_max_length": True},
+    )
+    assert len(dataset) == 1
+    assert dataset.collate_fn([dataset[0]])["tokens"].shape == (1, 16)
+
+
+@pytest.mark.parametrize("alignment", [1, 8])
+def test_offline_packing_caps_long_content_and_masks_alignment(tmp_path, alignment):
+    from megatron.bridge.data.packing.offline import prepare_gpt_sft_packed_data
+
+    class TokenizedRows:
+        tokenizer = SimpleNamespace(eod=0)
+        pad_seq_length_to_mult = alignment
+
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, index):
+            if index == 0:
+                # Legacy mask: prompt 10, answer 20, real EOS 0; alignment EOS is not a target.
+                return {"input_ids": [10, 20, 0], "answer_start_idx": 1}
+            return {"input_ids": list(range(1, 40)), "loss_mask": [1] * 39}
+
+    output = tmp_path / "packed.idx.parquet"
+    metadata = tmp_path / "packed.json"
+    prepare_gpt_sft_packed_data(
+        "unused",
+        output,
+        metadata,
+        packed_sequence_size=16,
+        tokenizer=SimpleNamespace(eos_id=0),
+        max_seq_length=16,
+        seed=123,
+        pad_seq_to_mult=alignment,
+        num_tokenizer_workers=1,
+        dataset_builder=lambda *args, **kwargs: TokenizedRows(),
+    )
+    rows = pq.read_table(output).to_pylist()
+    assert len(rows) == 2 and metadata.is_file()
+    assert any(row["input_ids"] == list(range(1, 18)) for row in rows)
+    short = next(row for row in rows if row["input_ids"][0] == 10)
+    assert short["loss_mask"][:2] == [1, 1]
+    if alignment == 8:
+        assert short["loss_mask"][2:9] == [0] * 7
+    assert all(len(row["input_ids"]) - len(row["seq_start_id"]) <= 16 for row in rows)
+
+
+def test_packing_bounds_and_string_metadata(tmp_path):
+    from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetBuilder, GPTSFTDatasetConfig
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+
+    config = GPTSFTDatasetConfig(
+        dataset_root=str(tmp_path),
+        seq_length=16,
+        enable_offline_packing=True,
+        offline_packing_specs=PackedSequenceSpecs(packed_sequence_size=8),
+        do_test=False,
+    )
+    with pytest.raises(ValueError, match="seq_length must not exceed"):
+        config.validate()
+    config.offline_packing_specs.max_single_sequence_length = 8
+    config.offline_packing_specs.packed_metadata_path = str(tmp_path / "metadata.json")
+    config.validate()
+    builder = GPTSFTDatasetBuilder(config, _make_tokenizer_mock())
+    assert builder.pack_metadata == tmp_path / "metadata.json"
 
 
 # ---------------------------------------------------------------------------

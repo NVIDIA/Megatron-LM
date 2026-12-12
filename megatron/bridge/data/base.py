@@ -45,7 +45,20 @@ class DatasetConfig(NativeDatasetConfig):
         specs = getattr(self, "offline_packing_specs", None)
         return specs.packed_sequence_size if specs is not None else self.seq_length
 
-    allowed_dataloader_types = ("single", "cyclic")
+    @property
+    def allowed_dataloader_types(self) -> tuple[str, ...]:
+        """Native TP transport cannot receive a flattened, variable-width microbatch."""
+        self.check_native_packing()
+        return ("single", "cyclic")
+
+    def check_native_packing(self) -> None:
+        """Reject in-collator packing before native ranks enter fixed-shape collectives."""
+        if getattr(self, "enable_in_batch_packing", False):
+            raise ValueError(
+                "Native dataloader_type single/cyclic does not support in-batch packing: "
+                "TP transport requires fixed-width microbatch rows. Use offline packing "
+                "or global-batch packing with a sequence packing scheduler instead."
+            )
 
     @property
     def has_cu_seqlens(self) -> bool:
@@ -59,6 +72,7 @@ class DatasetConfig(NativeDatasetConfig):
         """Dispatch to the existing dataset-specific builder."""
         from megatron.bridge.data.utils import get_dataset_provider
 
+        self.check_native_packing()
         provider = get_dataset_provider(self)
         return provider(
             [context.train_samples, context.valid_samples, context.test_samples],
@@ -69,6 +83,7 @@ class DatasetConfig(NativeDatasetConfig):
 
     def collate_batch(self, dataset: Any, samples: list) -> Any:
         """Keep Bridge metadata and expose the native GPT batch names and mask dtype."""
+        self.check_native_packing()
         batch = dataset.collate_fn(samples)
         if isinstance(batch, list):
             # Global packing consumes converted per-sequence records, not raw source rows.
