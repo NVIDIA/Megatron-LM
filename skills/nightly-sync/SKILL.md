@@ -415,16 +415,14 @@ Phase 3 step 4 and the two-commit policy in Rules).
      in a collapsed `<details>` block. If git is too old for `--remerge-diff`,
      note the git version and describe the merge strategy used instead.
 - Save the PR number for later phases
-- **Add the `Run functional tests` and `Run MBridge tests` labels** to the
+- **Add the `Run functional tests` label** to the
   PR immediately after creation. The `Run functional tests` label ensures
   `/ci` triggers the full CI suite (unit tests + functional/
   integration tests with 100-step training and golden value comparison).
-  The `Run MBridge tests` label triggers the MBridge test suite. Without
-  these labels, only a lightweight subset runs.
+  Without this label, only a lightweight subset runs.
   ```bash
   gh pr edit <PR_NUMBER> --repo $REPO \
-    --add-label "Run functional tests" \
-    --add-label "Run MBridge tests"
+    --add-label "Run functional tests"
   ```
 
 ---
@@ -605,10 +603,8 @@ CI progresses. No separate registration poll needed.
   Never post `/ok to test` yourself. Pushing to them directly breaks the CI trigger
   mechanism. Always push to your own sync branch (e.g.
   `main2dev/<DATE>`) instead.
-- **Do NOT forget the `Run functional tests` and `Run MBridge tests`
-  labels.** Without `Run functional tests`, the internal GitLab
-  functional tests do not run; without `Run MBridge tests`, the
-  MBridge test suite does not run.
+- **Do NOT forget the `Run functional tests` label.** Without it, the
+  internal GitLab functional tests do not run.
 
 ### Failure Investigation
 
@@ -727,5 +723,5 @@ comment should include:
 - Git committer identity: `svcnvidia-nemo-ci`
 - After editing imports, run `isort` on those files
 - **Push directly to NVIDIA/Megatron-LM** (not a fork). The bot uses a PAT
-  with write access. CLAUDE.md says "never push directly" but that rule is
+  with write access. AGENTS.md says "never push directly" but that rule is
   for human contributors — the sync bot is an exception.
