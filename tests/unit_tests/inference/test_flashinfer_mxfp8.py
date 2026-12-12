@@ -419,6 +419,26 @@ def test_flashinfer_cutlass_mxfp8_checks_only_mxfp8_expert_shards(monkeypatch, e
         _build_inference_experts(monkeypatch, config, torch.empty(1, dtype=torch.bfloat16))
 
 
+def test_flashinfer_cutlass_mxfp8_defers_to_first_last_bf16_expert_layers(monkeypatch):
+    """first_last_layers_bf16 builds the first and last layers in BF16, so their experts run
+    FlashInfer's BF16 CUTLASS kernel at any width. A model whose MoE layers are all BF16 layers
+    accepts 960-wide expert-TP shards; MXFP8 experts with the same shards are rejected when
+    built, before any forward."""
+    config = _make_bounded_mxfp8_config(
+        num_layers=4,
+        moe_layer_freq=[1, 0, 0, 1],
+        first_last_layers_bf16=True,
+        expert_tensor_parallel_size=2,
+        moe_ffn_hidden_size=1920,
+        activation_func_tanh_clamp_scale=16.0,
+        inference_flashinfer_mxfp8_token_capacity=None,
+    )
+
+    _build_inference_experts(monkeypatch, config, torch.empty(1, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="per-rank FFN dimensions divisible by 128"):
+        _build_inference_experts(monkeypatch, config, _mxfp8_weight())
+
+
 def test_flashinfer_clamp_limit_remains_fp32_after_module_conversion():
     from megatron.core.inference.moe import InferenceGroupedGemmBackend
     from megatron.core.transformer.moe.experts import InferenceGroupedMLP

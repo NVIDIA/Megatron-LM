@@ -2017,15 +2017,18 @@ class TransformerConfig(ModelParallelConfig):
         [E, F / ETP, H] FC1 and [E, H, F / ETP] FC2 weights and needs both dimensions divisible
         by 128. The FFN F is sharded over the expert tensor-parallel ranks; the hidden (or latent)
         dimension H is not. Experts that a quant_recipe keeps in BF16 run FlashInfer's BF16
-        CUTLASS kernel instead, which needs neither. __post_init__ runs this check, and the
-        inference experts run it again when built, with the precision their weights were built
-        in. That covers a quant_recipe's per-module precision and a config whose parallel layout
-        was changed after construction (such as an RL inference model's).
+        CUTLASS kernel instead, which needs neither, as do experts in the BF16 first and last
+        layers of first_last_layers_bf16. __post_init__ runs this check, and the inference
+        experts run it again when built, with the precision their weights were built in. That
+        covers a quant_recipe's per-module precision, first_last_layers_bf16's per-layer
+        precision, and a config whose parallel layout was changed after construction (such as
+        an RL inference model's).
 
         Args:
             expert_weights_use_mxfp8: Whether the expert weights are stored in MXFP8. None
-                assumes they are unless a quant_recipe is set: a recipe selects each module's
-                precision when the module is built, so the experts check themselves then.
+                assumes they are unless a quant_recipe or first_last_layers_bf16 is set: these
+                select a module's or a layer's precision when it is built, so the experts check
+                themselves then.
 
         Raises:
             ValueError: If the path is configured, the expert weights use MXFP8, and a dimension
@@ -2039,7 +2042,7 @@ class TransformerConfig(ModelParallelConfig):
         ):
             return
         if expert_weights_use_mxfp8 is None:
-            expert_weights_use_mxfp8 = self.quant_recipe is None
+            expert_weights_use_mxfp8 = self.quant_recipe is None and not self.first_last_layers_bf16
         if not expert_weights_use_mxfp8:
             return
         expert_hidden = (
