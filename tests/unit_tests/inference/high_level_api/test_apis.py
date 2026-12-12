@@ -65,6 +65,7 @@ def _make_worker_instance(cls):
     obj._async_shutdown_lock = base_mod.threading.Lock()
     obj._shutdown_future = None
     obj._shutdown_complete_future = None
+    obj._shutdown_starting_thread = None
     obj._serve_started = False
     return obj
 
@@ -239,6 +240,29 @@ class TestLifecycleGuards:
         for _ in range(2):
             with pytest.raises(error, match="frontend failed"):
                 shutdown()
+        assert llm._loop_manager.stops == 1
+
+    @pytest.mark.parametrize("method", ["shutdown", "wait_for_shutdown"])
+    def test_shutdown_reentered_on_its_starting_thread_returns_at_once(self, method):
+        """A Ctrl+C handler calling in again while its thread starts teardown cannot hang."""
+        llm = _make_worker_instance(MegatronLLM)
+        teardown = concurrent.futures.Future()
+        teardown.set_result(None)
+        llm._loop_manager = _ShutdownLoopManager(teardown)
+        reentered = concurrent.futures.Future()
+
+        def frontend_stop_interrupted_by_handler():
+            # Stands in for a signal handler that runs on this thread while the frontend stops.
+            getattr(llm, method)()
+            reentered.set_result(None)
+
+        llm._stop_frontend_if_started = frontend_stop_interrupted_by_handler
+        caller = threading.Thread(target=llm.shutdown, daemon=True)
+        caller.start()
+        reentered.result(timeout=10)
+        caller.join(timeout=10)
+        assert not caller.is_alive()
+        assert llm._shutdown_starting_thread is None
         assert llm._loop_manager.stops == 1
 
     @pytest.mark.parametrize(

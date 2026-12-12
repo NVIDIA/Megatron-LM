@@ -363,6 +363,7 @@ class _MegatronLLMBase:
         self._async_shutdown_lock = threading.Lock()
         self._shutdown_future: "Optional[concurrent.futures.Future]" = None
         self._shutdown_complete_future: "Optional[concurrent.futures.Future]" = None
+        self._shutdown_starting_thread: Optional[int] = None
         self._serve_started: bool = False
 
         if use_coordinator:
@@ -472,34 +473,61 @@ class _MegatronLLMBase:
 
         The lock publishes the shutdown flag and that future together to callers on any thread.
         """
+        reentered = self._reentered_shutdown_future()
+        if reentered is not None:
+            return reentered
         with self._async_shutdown_lock:
             if self._shutdown_complete_future is not None:
                 return self._shutdown_complete_future
             self._shutdown_called = True
-            first_error: Optional[BaseException] = None
+            self._shutdown_starting_thread = threading.get_ident()
             try:
-                self._stop_frontend_if_started()
-            except BaseException as exc:  # Teardown must continue after a frontend failure.
-                first_error = exc
+                first_error: Optional[BaseException] = None
+                try:
+                    self._stop_frontend_if_started()
+                except BaseException as exc:  # Teardown must continue after a frontend failure.
+                    first_error = exc
 
-            if not self._use_coordinator:
-                complete: concurrent.futures.Future = concurrent.futures.Future()
-                if first_error is None:
-                    complete.set_result(None)
+                if not self._use_coordinator:
+                    complete: concurrent.futures.Future = concurrent.futures.Future()
+                    if first_error is None:
+                        complete.set_result(None)
+                    else:
+                        complete.set_exception(first_error)
                 else:
-                    complete.set_exception(first_error)
-            else:
-                assert self._loop_manager is not None
-                # The waiter raises a frontend error, Ctrl+C included, after the runtime is
-                # joined. Raised inside the runtime loop, KeyboardInterrupt would kill the loop
-                # thread before teardown finished, and every waiter would hang.
-                self._shutdown_future = self._loop_manager.submit(self._shutdown_impl())
-                complete = self._loop_manager.stop_when_complete(self._shutdown_future, first_error)
-            self._shutdown_complete_future = complete
-            return complete
+                    assert self._loop_manager is not None
+                    # The waiter raises a frontend error, Ctrl+C included, after the runtime is
+                    # joined. Raised inside the runtime loop, KeyboardInterrupt would kill the
+                    # loop thread before teardown finished, and every waiter would hang.
+                    self._shutdown_future = self._loop_manager.submit(self._shutdown_impl())
+                    complete = self._loop_manager.stop_when_complete(
+                        self._shutdown_future, first_error
+                    )
+                self._shutdown_complete_future = complete
+                return complete
+            finally:
+                self._shutdown_starting_thread = None
+
+    def _reentered_shutdown_future(self) -> Optional[concurrent.futures.Future]:
+        """Return a completed future to a shutdown call from the thread starting teardown.
+
+        That thread holds the shutdown lock while it starts teardown, so a call it makes
+        meanwhile, such as from a Ctrl+C handler, would wait on that lock forever. Such a call
+        returns at once instead, and the interrupted call still reports teardown's outcome.
+        Returns ``None`` to every other caller. No other thread can find its own id in
+        ``_shutdown_starting_thread``, so the check needs no lock.
+        """
+        if self._shutdown_starting_thread != threading.get_ident():
+            return None
+        reentered: concurrent.futures.Future = concurrent.futures.Future()
+        reentered.set_result(None)
+        return reentered
 
     def _started_shutdown_future(self) -> Optional[concurrent.futures.Future]:
         """Return the shared shutdown outcome once shutdown has started, else ``None``."""
+        reentered = self._reentered_shutdown_future()
+        if reentered is not None:
+            return reentered
         with self._async_shutdown_lock:
             return self._shutdown_complete_future
 
