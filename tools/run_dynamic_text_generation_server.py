@@ -53,6 +53,7 @@ from megatron.core.utils import (  # noqa: E402
     unwrap_model,
 )
 from megatron.inference.utils import (  # noqa: E402
+    exit_distributed_server,
     get_dynamic_inference_engine,
     get_inference_config_from_model_and_args,
     get_model_for_inference,
@@ -535,26 +536,22 @@ if __name__ == "__main__":
 
         chat_template = _load_chat_template(getattr(args, 'chat_template', None))
 
-        engine = _build_engine_for_vlm_or_gpt(cfg, is_vlm=is_vlm)
-
-        try:
-            asyncio.run(
-                run_text_generation_server(
-                    engine,
-                    args.inference_coordinator_port,
-                    args.port,
-                    args.host,
-                    chat_template=chat_template,
-                    default_temperature=args.default_temperature,
-                    default_top_p=args.default_top_p,
-                    default_top_k=args.default_top_k,
-                    eval_mode=args.eval_mode,
+        with exit_distributed_server():
+            engine = _build_engine_for_vlm_or_gpt(cfg, is_vlm=is_vlm)
+            try:
+                asyncio.run(
+                    run_text_generation_server(
+                        engine,
+                        args.inference_coordinator_port,
+                        args.port,
+                        args.host,
+                        chat_template=chat_template,
+                        default_temperature=args.default_temperature,
+                        default_top_p=args.default_top_p,
+                        default_top_k=args.default_top_k,
+                        eval_mode=args.eval_mode,
+                    )
                 )
-            )
-        except KeyboardInterrupt:
-            # Catching at the top level ensures clean stdout without spamming the traceback
-            print("Server process interrupted by user.")
-        finally:
-            # Clean up PyTorch distributed groups properly
-            if torch.distributed.is_initialized():
-                torch.distributed.destroy_process_group()
+            except KeyboardInterrupt:
+                # Catching at the top level ensures clean stdout without spamming the traceback
+                print("Server process interrupted by user.")
