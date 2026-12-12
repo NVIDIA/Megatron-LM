@@ -264,9 +264,10 @@ class _TwoStageMambaMixer(_MambaMixer, TwoStageAttentionLayer):
 class _ShortcutMoEMLP(nn.Module):
     """Minimal MoE MLP implementing the ShortcutMoEBlock protocol."""
 
-    def __init__(self, config, *args, **kwargs):
+    def __init__(self, config, *args, pg_collection=None, **kwargs):
         super().__init__()
         del args, kwargs
+        self.tp_group = pg_collection.tp if pg_collection is not None else None
         self.router_proj = nn.Linear(config.hidden_size, config.hidden_size)
         self.expert_proj = nn.Linear(config.hidden_size, config.hidden_size)
         self.shared_proj = nn.Linear(config.hidden_size, config.hidden_size)
@@ -1240,6 +1241,7 @@ class TestResidualStreamRecomputeIntegration:
             use_cpu_initialization=True,
             num_moe_experts=2,
             moe_router_topk=1,
+            moe_router_pre_softmax=True,
             moe_token_dispatcher_type="alltoall",
             moe_pad_expert_input_to_capacity=True,
             moe_expert_capacity_factor=1.0,
@@ -1309,17 +1311,15 @@ class TestResidualStreamRecomputeIntegration:
             forward_only=False,
         )
 
-        FullCudaGraphWrapper.reset_cuda_graph()
-        StaticBufferLoader.static_buffers = {"training": [], "validation": []}
-        full_cuda_graph._shared_graph_pool = None
         machine = RerunStateMachine(mode=RerunMode.DISABLED)
-        try:
-            with (
-                patch("megatron.core.full_cuda_graph.get_all_rng_states", return_value={}),
-                patch(
-                    "megatron.core.full_cuda_graph.get_rerun_state_machine", return_value=machine
-                ),
-            ):
+        with (
+            patch("megatron.core.full_cuda_graph.get_all_rng_states", return_value={}),
+            patch("megatron.core.full_cuda_graph.get_rerun_state_machine", return_value=machine),
+        ):
+            FullCudaGraphWrapper.reset_cuda_graph()
+            StaticBufferLoader.static_buffers = {"training": [], "validation": []}
+            full_cuda_graph._shared_graph_pool = None
+            try:
                 wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
                 # Eager warmup, then capture on the first input.
                 for _ in range(2):
@@ -1334,11 +1334,11 @@ class TestResidualStreamRecomputeIntegration:
                 replayed_result = wrapper(**step_kwargs)
                 torch.cuda.synchronize()
                 replayed_loss = replayed_result[0]["loss"].detach().clone()
-        finally:
-            FullCudaGraphWrapper.reset_cuda_graph()
-            StaticBufferLoader.static_buffers = {"training": [], "validation": []}
-            full_cuda_graph._shared_graph_pool = None
-            torch.cuda.synchronize()
+            finally:
+                FullCudaGraphWrapper.reset_cuda_graph()
+                StaticBufferLoader.static_buffers = {"training": [], "validation": []}
+                full_cuda_graph._shared_graph_pool = None
+                torch.cuda.synchronize()
 
         reference_input = second_input.detach().clone().requires_grad_(True)
         reference_loss = (
