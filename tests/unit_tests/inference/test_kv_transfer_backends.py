@@ -26,14 +26,22 @@ def test_nixl_detects_active_cuda_distribution(monkeypatch, package_name, distri
     assert nixl_mod._detect_nixl_variant(f"{package_name}._api") == package_name
 
 
-@pytest.mark.parametrize("configured_tls", ["tcp", "^cuda", "^cuda_copy,cuda_ipc,gdr_copy"])
-def test_nixl_rejects_ucx_config_without_cuda_transport(monkeypatch, configured_tls):
+@pytest.mark.parametrize(
+    ("configured_tls", "fix"),
+    [
+        ("tcp", "add cuda_copy,cuda_ipc (UCX_TLS=tcp,cuda_copy,cuda_ipc)"),
+        ("^cuda", "remove cuda from the UCX_TLS exclusion list"),
+        ("^cuda_copy,cuda_ipc,gdr_copy", "remove cuda_copy,cuda_ipc,gdr_copy from"),
+    ],
+)
+def test_nixl_rejects_ucx_config_without_cuda_transport(monkeypatch, configured_tls, fix):
     from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
 
     monkeypatch.setenv("UCX_TLS", configured_tls)
 
-    with pytest.raises(RuntimeError, match="does not enable a CUDA transport"):
+    with pytest.raises(RuntimeError, match="does not enable a CUDA transport") as error:
         nixl_mod._validate_ucx_transport_config(_FakeCudaBuffer())
+    assert fix in str(error.value) and "or unset UCX_TLS" in str(error.value)
 
 
 @pytest.mark.parametrize("configured_tls", [None, "all", "rc,cuda_copy", "^tcp"])
@@ -88,6 +96,54 @@ def test_nixl_accepts_matching_variant_with_vram_support(monkeypatch):
     monkeypatch.setattr(nixl_mod.torch.version, "cuda", "13.2")
 
     nixl_mod._validate_nixl_cuda_support(FakeAgent(), _FakeCudaBuffer())
+
+
+@pytest.mark.parametrize("version", [(1, 21, 0), (1, 21, 1), (1, 18, 0)])
+def test_nixl_rejects_ucx_before_1_22(version):
+    from megatron.core import nixl_transfers
+
+    with pytest.raises(RuntimeError) as excinfo:
+        nixl_transfers.validate_ucx_version_for_progress_thread(
+            "NIXL test", [("/lib/libucp.so.0", version)]
+        )
+    message = str(excinfo.value)
+    assert message.startswith("NIXL test: NIXL loaded UCX ")
+    assert "/lib/libucp.so.0" in message
+    assert "openucx/ucx commit 03e896d6c, #11499" in message
+    assert "nixl-cu13>=1.4.1" in message
+
+
+@pytest.mark.parametrize(
+    "versions", [[("/lib/libucp.so.0", (1, 22, 0))], [("/lib/libucp.so.0", (2, 0, 0))], []]
+)
+def test_nixl_accepts_ucx_1_22_or_unknown(versions):
+    from megatron.core import nixl_transfers
+
+    nixl_transfers.validate_ucx_version_for_progress_thread("NIXL test", versions)
+
+
+def test_nixl_reads_loaded_ucx_versions():
+    from megatron.core import nixl_transfers
+
+    for path, version in nixl_transfers.loaded_ucx_versions():
+        assert "libucp" in path
+        assert len(version) == 3 and version[0] >= 1
+
+
+def test_nixl_agent_context_rejects_ucx_before_1_22(monkeypatch):
+    from megatron.core import nixl_transfers
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    monkeypatch.setattr(nixl_mod, "nixl_agent", lambda name, config: object())
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **kwargs: kwargs)
+    monkeypatch.setattr(
+        nixl_transfers, "loaded_ucx_versions", lambda: [("/lib/libucp.so.0", (1, 21, 0))]
+    )
+
+    with pytest.raises(
+        RuntimeError, match=r"^NIXL disaggregated inference: NIXL loaded UCX 1\.21\.0"
+    ):
+        nixl_mod._NixlAgentContext("decode")
 
 
 def test_nixl_start_failure_exposes_pollable_cleanup():
@@ -382,6 +438,9 @@ def test_nixl_begin_pull_blocks_uses_remote_metadata_with_fake_agent(monkeypatch
             assert self.transferred
             return "DONE"
 
+        def release_xfer_handle(self, xfer):
+            pass
+
     monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
     monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
     monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
@@ -403,6 +462,76 @@ def test_nixl_begin_pull_blocks_uses_remote_metadata_with_fake_agent(monkeypatch
     backend.begin_pull_blocks(peer_meta, [1], [2]).wait()
 
     assert backend._agent.transferred is True
+
+
+def test_nixl_pull_coalesces_consecutive_blocks_per_outer_slice(monkeypatch):
+    """Consecutive (src, dst) block runs become one descriptor per outer slice."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    class FakeAgent:
+        def __init__(self, name, config):
+            self.xfers = []
+
+        def get_agent_metadata(self):
+            return b"local"
+
+        def register_memory(self, tensor):
+            return ("reg", tuple(tensor.shape))
+
+        def add_remote_agent(self, metadata):
+            return "peer"
+
+        def get_xfer_descs(self, tuples, mem_type):
+            return list(tuples)
+
+        def initialize_xfer(self, op, local_desc, remote_desc, peer_id):
+            self.xfers.append((local_desc, remote_desc))
+            return len(self.xfers)
+
+        def transfer(self, xfer):
+            pass
+
+        def check_xfer_state(self, xfer):
+            return "DONE"
+
+        def release_xfer_handle(self, xfer):
+            pass
+
+    monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
+    monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
+
+    # [outer=2, blocks=12, slice=5 floats]: 20-byte slices, 240-byte outer stride.
+    buffer = torch.zeros(2, 12, 5, dtype=torch.float32)
+    backend = nixl_mod.NixlTransferBackend("decode", buffer, expected_num_blocks=12)
+    peer_base = 1 << 20
+    peer_meta = {
+        "agent_name": "prefill",
+        "agent_metadata_b64": "cmVtb3Rl",
+        "base_addr": peer_base,
+        "bytes_per_slice": 20,
+        "num_outer": 2,
+        "outer_stride_bytes": 240,
+        "num_blocks": 12,
+        "device_id": 0,
+        "blocks_axis": 1,
+    }
+    # Runs: 3,4,5 -> 7,8,9 (3 blocks); 9 -> 2; 10 -> 4 (src consecutive, dst not).
+    backend.begin_pull_blocks(peer_meta, [3, 4, 5, 9, 10], [7, 8, 9, 2, 4]).wait()
+
+    ((local, remote),) = backend._agent.xfers
+    local_base = buffer.data_ptr()
+    expected_runs = [(3, 7, 3), (9, 2, 1), (10, 4, 1)]
+    expected_remote = [
+        (peer_base + o * 240 + s * 20, n * 20, 0) for s, _, n in expected_runs for o in range(2)
+    ]
+    expected_local = [
+        (local_base + o * 240 + d * 20, n * 20, backend._device_id)
+        for _, d, n in expected_runs
+        for o in range(2)
+    ]
+    assert remote == expected_remote
+    assert local == expected_local
 
 
 def test_nixl_begin_pull_blocks_returns_pollable_handle(monkeypatch):
@@ -440,6 +569,9 @@ def test_nixl_begin_pull_blocks_returns_pollable_handle(monkeypatch):
             self.polls += 1
             return "DONE" if self.polls >= 2 else "PENDING"
 
+        def release_xfer_handle(self, xfer):
+            pass
+
     monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
     monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
     monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
@@ -465,6 +597,116 @@ def test_nixl_begin_pull_blocks_returns_pollable_handle(monkeypatch):
     assert backend._agent.polls == 0
     assert handle.poll() is False
     assert handle.poll() is True
+
+
+@pytest.mark.parametrize("fail_index", [None, 0, 2], ids=["all-done", "first-err", "last-err"])
+def test_nixl_handle_polls_only_in_flight_transfers_and_releases_settled_ones(fail_index):
+    """Each poll checks transfers in order up to the first one in flight, releases
+    every settled transfer exactly once, and reports errors after all settle."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    # Transfer i stays in flight for i + 1 checks, then settles.
+    class Agent:
+        def __init__(self):
+            self.checks = [0, 0, 0]
+            self.released = []
+
+        def check_xfer_state(self, xfer):
+            assert xfer not in self.released, "a released transfer was checked again"
+            self.checks[xfer] += 1
+            if self.checks[xfer] <= xfer + 1:
+                return "PROC"
+            return "ERR" if xfer == fail_index else "DONE"
+
+        def release_xfer_handle(self, xfer):
+            self.released.append(xfer)
+
+    agent = Agent()
+    handle = nixl_mod.NixlPullHandle(
+        agent=agent,
+        xfers=[0, 1, 2],
+        contexts=["a", "b", "c"],
+        submitted_at=0,
+        timeout_s=float("inf"),
+    )
+    results = []
+    error = None
+    while error is None and not (results and results[-1]):
+        try:
+            results.append(handle.poll())
+        except RuntimeError as exc:
+            error = exc
+    # Seven polls, but each transfer is checked only while it is the first in flight
+    # (checking all three on every poll would take 21 checks).
+    assert len(results) + (error is not None) == 7
+    assert agent.released == [0, 1, 2]
+    assert agent.checks == [2, 3, 4]
+    assert handle.done and handle.storage_safe
+    assert handle.xfers == [0, 1, 2]
+    if fail_index is None:
+        assert error is None and results[-1] is True
+        assert handle.poll() is True
+    else:
+        assert "abc"[fail_index] in str(error)
+        with pytest.raises(RuntimeError):
+            handle.poll()
+    assert agent.checks == [2, 3, 4]
+
+
+@pytest.mark.parametrize("fail_release", [0, 1, 2], ids=["first", "middle", "last"])
+def test_nixl_handle_reports_release_failure_after_releasing_the_rest(fail_release):
+    """A failed release_xfer_handle is not swallowed: it is reported like a transfer
+    failure once every transfer has settled, every other handle is still released
+    exactly once, no handle is checked or released again, and later polls re-raise."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    class Agent:
+        def __init__(self):
+            self.checked = []
+            self.released = []
+
+        def check_xfer_state(self, xfer):
+            assert xfer not in self.released, "a released transfer was checked again"
+            self.checked.append(xfer)
+            return "DONE"
+
+        def release_xfer_handle(self, xfer):
+            self.released.append(xfer)
+            if xfer == fail_release:
+                raise RuntimeError("release boom")
+
+    agent = Agent()
+    handle = nixl_mod.NixlPullHandle(
+        agent=agent,
+        xfers=[0, 1, 2],
+        contexts=["a", "b", "c"],
+        submitted_at=0,
+        timeout_s=float("inf"),
+    )
+    failed = "abc"[fail_release]
+    with pytest.raises(RuntimeError, match=f"{failed}: release_xfer_handle failed: release boom"):
+        handle.poll()
+    assert agent.released == [0, 1, 2]
+    assert agent.checked == [0, 1, 2]
+    assert handle.settled == 3 and handle.done
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="release_xfer_handle failed"):
+            handle.poll()
+    assert agent.released == [0, 1, 2]
+    assert agent.checked == [0, 1, 2]
+
+
+def test_contiguous_block_runs_returns_named_runs():
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    runs = nixl_mod._contiguous_block_runs([4, 5, 6, 9, 10, 2], [0, 1, 2, 3, 4, 8])
+
+    assert runs == [
+        nixl_mod.BlockRun(src_start=4, dst_start=0, count=3),
+        nixl_mod.BlockRun(src_start=9, dst_start=3, count=2),
+        nixl_mod.BlockRun(src_start=2, dst_start=8, count=1),
+    ]
+    assert nixl_mod._contiguous_block_runs([], []) == []
 
 
 def test_nixl_pull_skips_a_pipeline_stage_without_kv_layers(monkeypatch):
@@ -500,6 +742,9 @@ def test_nixl_pull_skips_a_pipeline_stage_without_kv_layers(monkeypatch):
 
         def check_xfer_state(self, xfer):
             return "DONE"
+
+        def release_xfer_handle(self, xfer):
+            pass
 
     monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
     monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
@@ -542,3 +787,142 @@ def test_nixl_pull_skips_a_pipeline_stage_without_kv_layers(monkeypatch):
     handle.wait()
     assert handle.poll() is True
     assert decode_stage_without_kv_layers._agent.read_peers == []
+
+
+def _install_copying_nixl_agent(monkeypatch, nixl_mod):
+    """Fake NIXL agent whose READ copies host memory, so pulls move real bytes."""
+    import ctypes
+
+    class CopyingAgent:
+        requests = []
+
+        def __init__(self, name, config):
+            self.name = name
+
+        def get_agent_metadata(self):
+            return self.name.encode()
+
+        def register_memory(self, tensor):
+            return ("reg", tensor.data_ptr())
+
+        def add_remote_agent(self, metadata):
+            return metadata.decode()
+
+        def get_xfer_descs(self, tuples, mem_type):
+            return list(tuples)
+
+        def initialize_xfer(self, op, local_desc, remote_desc, peer_id):
+            assert op == "READ" and len(local_desc) == len(remote_desc)
+            CopyingAgent.requests.append((local_desc, remote_desc))
+            return len(CopyingAgent.requests) - 1
+
+        def transfer(self, xfer):
+            local_desc, remote_desc = CopyingAgent.requests[xfer]
+            for (dst, dst_len, _), (src, src_len, _) in zip(local_desc, remote_desc):
+                assert dst_len == src_len
+                ctypes.memmove(dst, src, dst_len)
+
+        def check_xfer_state(self, xfer):
+            return "DONE"
+
+        def release_xfer_handle(self, xfer):
+            pass
+
+    monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
+    monkeypatch.setattr(nixl_mod, "nixl_agent", CopyingAgent)
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
+    return CopyingAgent
+
+
+@pytest.mark.parametrize(
+    "src_tp,dst_tp,num_householder",
+    [(1, 1, 3), (2, 2, 3), (2, 1, 3), (1, 2, 1)],
+    ids=["gdp-tp1", "gdp-tp2-matched", "gdp-tp2-to-tp1", "mamba2-tp1-to-tp2"],
+)
+def test_nixl_ssm_pull_is_bit_exact_with_one_request_per_peer(
+    monkeypatch, src_tp, dst_tp, num_householder
+):
+    """SSM pulls copy each layer slot exactly, touch no other slot, and post one
+    NIXL request per source peer; matched layouts use one descriptor per layer."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    agent_cls = _install_copying_nixl_agent(monkeypatch, nixl_mod)
+    dims = SSMStateDims(
+        nheads=4, headdim=2, d_state=3, ngroups=2, d_conv=4, num_householder=num_householder
+    )
+    layers, slots, src_slot, dst_slot, sentinel = 3, 5, 3, 1, -7.0
+
+    def layout(tp, rank, global_rank):
+        return SSMShardLayout(global_rank, tp, rank, 0, layers, dims)
+
+    def shape(lay, kind):
+        if kind == "conv":
+            return (layers, slots, lay.conv_dim_local, dims.d_conv)
+        return (layers, slots, lay.nheads_local, dims.headdim, dims.d_state)
+
+    def backend(name, lay, kind, buffer):
+        return nixl_mod.NixlTransferBackend(
+            name,
+            buffer,
+            expected_num_blocks=slots,
+            heads_per_partition=buffer.shape[2],
+            head_dim=buffer[0, 0, 0].numel(),
+            tokens_per_block=1,
+            ssm_layout=lay,
+            ssm_state_kind=kind,
+        )
+
+    # Canonical global state of one request, unique per element.
+    conv_g = torch.arange(layers * layout(1, 0, 0).conv_dim_local * dims.d_conv).float()
+    conv_g = conv_g.reshape(layers, -1, dims.d_conv) + 1000
+    rec_g = torch.arange(layers * dims.nheads * dims.headdim * dims.d_state).float() + 50_000
+    rec_g = rec_g.reshape(layers, dims.nheads, dims.headdim, dims.d_state)
+
+    def shard(lay, kind):
+        if kind == "recurrent":
+            n = lay.nheads_local
+            return rec_g[:, lay.tp_rank * n : (lay.tp_rank + 1) * n]
+        full = layout(1, 0, 0)
+        parts = []
+        for band in lay.conv_bands:
+            _, size, _ = lay.band(band)
+            _, _, offset = full.band(band)
+            lo = offset + lay.tp_rank * size
+            parts.append(conv_g[:, lo : lo + size])
+        return torch.cat(parts, dim=1)
+
+    for kind in ("conv", "recurrent"):
+        agent_cls.requests.clear()
+        metas, keep = [], []
+        for r in range(src_tp):
+            lay = layout(src_tp, r, r)
+            buf = torch.full(shape(lay, kind), sentinel)
+            buf[:, src_slot] = shard(lay, kind)
+            keep.append(buf)
+            src = backend(f"prefill{r}", lay, kind, buf)
+            metas.append({**src.export_meta(), "block_ids": [src_slot]})
+        for r in range(dst_tp):
+            lay = layout(dst_tp, r, 100 + r)
+            dst_buf = torch.full(shape(lay, kind), sentinel)
+            dst = backend(f"decode{r}", lay, kind, dst_buf)
+            before = len(agent_cls.requests)
+            dst.begin_pull_blocks({"tp_metas": metas}, [], [dst_slot]).wait()
+            requests = agent_cls.requests[before:]
+
+            expected = torch.full_like(dst_buf, sentinel)
+            expected[:, dst_slot] = shard(lay, kind)
+            assert torch.equal(dst_buf, expected), (kind, r)
+            # One request per source peer that overlaps this rank's channels.
+            assert len(requests) <= src_tp
+            slot_bytes = dst_buf[0, 0].numel() * dst_buf.element_size()
+            base, stride = dst_buf.data_ptr(), dst_buf.stride(0) * dst_buf.element_size()
+            for local_desc, _ in requests:
+                for addr, nbytes, _ in local_desc:
+                    layer, offset = divmod(addr - base, stride)
+                    # Every descriptor lies inside the destination slot of one layer.
+                    assert 0 <= layer < layers
+                    assert dst_slot * slot_bytes <= offset
+                    assert offset + nbytes <= (dst_slot + 1) * slot_bytes
+            if src_tp == dst_tp:
+                ((local_desc, _),) = requests
+                assert [n for _, n, _ in local_desc] == [slot_bytes] * layers

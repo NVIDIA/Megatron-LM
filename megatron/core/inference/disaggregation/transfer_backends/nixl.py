@@ -12,22 +12,33 @@ explicitly by the launcher.
 from __future__ import annotations
 
 import base64
+import functools
 import importlib.metadata as importlib_metadata
 import logging
 import os
 import time
-from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional
+from dataclasses import asdict
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
 from megatron.core.inference.disaggregation.kv_reshard import KVShardLayout, plan_kv_reshard
-from megatron.core.inference.disaggregation.ssm_reshard import SSMShardLayout, plan_ssm_reshard
+from megatron.core.inference.disaggregation.ssm_reshard import (
+    SSMReshardTransfer,
+    SSMShardLayout,
+    coalesced_ssm_plan,
+)
 from megatron.core.inference.disaggregation.transfer_backends.base import (
     TransferStartError,
     compute_buffer_geometry,
 )
 from megatron.core.inference.disaggregation.utils import transfer_peer_records
+from megatron.core.nixl_transfers import (
+    NixlTransfers,
+    post_xfer,
+    validate_ucx_tls_for_cuda,
+    validate_ucx_version_for_progress_thread,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,10 +68,62 @@ except ImportError:
     _HAVE_NIXL = False
 
 
-# NIXL exposes polling, not a blocking wait. A long stall usually means peer or
-# fabric failure, so cap the wait.
-_POLL_INTERVAL_S = 0.0005  # 0.5 ms
-_POLL_TIMEOUT_S = 30.0
+class BlockRun(NamedTuple):
+    """``count`` consecutive blocks read from ``src_start`` into ``dst_start``."""
+
+    src_start: int
+    dst_start: int
+    count: int
+
+
+def _contiguous_block_runs(src_block_ids: List[int], dst_block_ids: List[int]) -> List[BlockRun]:
+    """Group block pairs into runs that are consecutive on both sides."""
+    runs: List[BlockRun] = []
+    for src_b, dst_b in zip(src_block_ids, dst_block_ids):
+        src_b, dst_b = int(src_b), int(dst_b)
+        if runs:
+            last = runs[-1]
+            if src_b == last.src_start + last.count and dst_b == last.dst_start + last.count:
+                runs[-1] = last._replace(count=last.count + 1)
+                continue
+        runs.append(BlockRun(src_b, dst_b, 1))
+    return runs
+
+
+@functools.lru_cache(maxsize=256)
+def _ssm_pull_plan(
+    sources: Tuple[SSMShardLayout, ...], local: SSMShardLayout, state_kind: str
+) -> Tuple[Tuple[int, Tuple[SSMReshardTransfer, ...]], ...]:
+    """Coalesced ranges of one SSM state kind to read from each source rank.
+
+    Validates that the ranges tile every local layer exactly and stay inside one
+    layer slot on both sides. Layouts are static, so the result is cached.
+    """
+    is_conv = state_kind == "conv"
+
+    def width(layout: SSMShardLayout) -> int:
+        return layout.conv_dim_local if is_conv else layout.nheads_local
+
+    by_rank = {source.global_rank: source for source in sources}
+    transfers = [t for t in coalesced_ssm_plan(sources, (local,)) if t.is_conv == is_conv]
+    for layer in range(local.num_layers):
+        intervals = sorted((t.dst_lo, t.dst_hi) for t in transfers if t.dst_layer == layer)
+        if not intervals or intervals[0][0] != 0 or intervals[-1][1] != width(local):
+            raise ValueError(f"incomplete SSM {state_kind} coverage for layer {layer}")
+        if any(a[1] != b[0] for a, b in zip(intervals, intervals[1:])):
+            raise ValueError(f"non-contiguous SSM {state_kind} coverage for layer {layer}")
+    for t in transfers:
+        source = by_rank[t.src_rank]
+        if not (
+            0 <= t.src_lo < t.src_hi <= width(source)
+            and 0 <= t.dst_lo < t.dst_hi <= width(local)
+            and t.src_hi - t.src_lo == t.dst_hi - t.dst_lo
+            and 0 <= t.src_layer < source.num_layers
+            and 0 <= t.dst_layer < local.num_layers
+        ):
+            raise ValueError(f"SSM transfer {t} is outside a layer slot")
+    ranks = sorted({t.src_rank for t in transfers})
+    return tuple((rank, tuple(t for t in transfers if t.src_rank == rank)) for rank in ranks)
 
 
 def _validate_ucx_transport_config(memory_buffer: torch.Tensor) -> None:
@@ -69,31 +132,8 @@ def _validate_ucx_transport_config(memory_buffer: torch.Tensor) -> None:
     # stale host classifications for reused CUDA virtual addresses.
     os.environ.setdefault("UCX_MEMTYPE_CACHE", "n")
 
-    if not memory_buffer.is_cuda:
-        return
-
-    configured_tls = os.environ.get("UCX_TLS")
-    if not configured_tls:
-        return
-
-    tokens = {
-        token.strip().lower().lstrip("\\")
-        for token in configured_tls.lstrip("^").split(",")
-        if token.strip()
-    }
-    cuda_transports = {"cuda_copy", "cuda_ipc", "gdr_copy"}
-    if configured_tls.startswith("^"):
-        excludes_all_cuda = "cuda" in tokens or cuda_transports.issubset(tokens)
-        if not excludes_all_cuda:
-            return
-    elif "all" in tokens or "cuda" in tokens or tokens & cuda_transports:
-        return
-
-    raise RuntimeError(
-        f"UCX_TLS={configured_tls!r} does not enable a CUDA transport for NIXL GPU "
-        "buffers. Remove the override to let UCX select transports automatically, or "
-        "include a CUDA transport such as cuda_copy or cuda_ipc."
-    )
+    if memory_buffer.is_cuda:
+        validate_ucx_tls_for_cuda("NIXL disaggregated inference")
 
 
 def _validate_nixl_cuda_support(agent: Any, memory_buffer: torch.Tensor) -> None:
@@ -125,62 +165,17 @@ def _validate_nixl_cuda_support(agent: Any, memory_buffer: torch.Tensor) -> None
         )
 
 
-@dataclass
-class NixlPullHandle:
-    """Pollable handle for one logical pull made of one or more NIXL transfers."""
+class NixlPullHandle(NixlTransfers):
+    """Pollable handle for one logical pull made of one or more NIXL transfers.
 
-    agent: Any
-    xfers: List[Any]
-    contexts: List[str]
-    submitted_at: float
-    timeout_s: float = _POLL_TIMEOUT_S
-    done: bool = False
-    error: Optional[str] = None
+    Transfers settle in order and are released once each (see ``NixlTransfers``).
+    """
 
     @property
     def storage_safe(self) -> bool:
         """Whether every operation has stopped accessing its buffers."""
 
         return self.done
-
-    def poll(self) -> bool:
-        """Return True if every transfer has settled, without blocking."""
-        if self.done:
-            if self.error is not None:
-                raise RuntimeError(self.error)
-            return True
-        if not self.xfers:
-            self.done = True
-            return True
-
-        errors: List[str] = []
-        pending: List[str] = []
-        for xfer, ctx in zip(self.xfers, self.contexts):
-            state = self.agent.check_xfer_state(xfer)
-            if state == "DONE":
-                continue
-            if state == "ERR":
-                errors.append(ctx)
-                continue
-            pending.append(f"{ctx}: {state}")
-
-        if not pending:
-            self.done = True
-            if errors:
-                self.error = f"NIXL transfer failed ({', '.join(errors)})"
-                raise RuntimeError(self.error)
-            return True
-        if time.perf_counter() - self.submitted_at > self.timeout_s:
-            raise TimeoutError(
-                f"NIXL transfer timed out after {self.timeout_s}s; pending={pending}"
-            )
-        return False
-
-    def wait(self) -> None:
-        """Block until the transfer completes; NIXL has no blocking wait, so
-        poll with a short sleep to avoid monopolizing a CPU core."""
-        while not self.poll():
-            time.sleep(_POLL_INTERVAL_S)
 
 
 class _NixlAgentContext:
@@ -193,6 +188,7 @@ class _NixlAgentContext:
         agent_config = nixl_agent_config(enable_prog_thread=True)
         self.agent_name = agent_name
         self.agent = nixl_agent(agent_name, agent_config)
+        validate_ucx_version_for_progress_thread("NIXL disaggregated inference")
         self.known_peers: Dict[str, Any] = {}
         self.ref_count = 0
         # Exported metadata snapshots the agent's registrations, and peers load
@@ -533,37 +529,13 @@ class NixlTransferBackend:
                 if not sources:
                     raise ValueError("SSM handoff contains no source peer metadata")
 
-                transfers = [
-                    transfer
-                    for transfer in plan_ssm_reshard(sources, [self._ssm_layout])
-                    if transfer.is_conv == (state_kind == "conv")
-                ]
-                for layer in range(self._ssm_layout.num_layers):
-                    intervals = sorted(
-                        (transfer.dst_lo, transfer.dst_hi)
-                        for transfer in transfers
-                        if transfer.dst_layer == layer
-                    )
-                    if not intervals or intervals[0][0] != 0 or intervals[-1][1] != width:
-                        raise ValueError(f"incomplete SSM {state_kind} coverage for layer {layer}")
-                    if any(a[1] != b[0] for a, b in zip(intervals, intervals[1:])):
-                        raise ValueError(
-                            f"non-contiguous SSM {state_kind} coverage for layer {layer}"
-                        )
-
-                for transfer in transfers:
-                    meta, blocks = peers_by_rank[transfer.src_rank]
-                    xfer, ctx = self._begin_transfer(
-                        meta,
-                        blocks,
-                        dst_block_ids,
-                        transfer.src_layer,
-                        transfer.dst_layer,
-                        1,
-                        transfer.src_lo,
-                        transfer.dst_lo,
-                        transfer.src_hi - transfer.src_lo,
-                    )
+                # One NIXL request per source peer carrying all of its ranges: per-request
+                # setup and completion polling cost far more than a descriptor.
+                for src_rank, transfers in _ssm_pull_plan(
+                    tuple(sources), self._ssm_layout, state_kind
+                ):
+                    meta, blocks = peers_by_rank[src_rank]
+                    xfer, ctx = self._begin_ssm_transfer(meta, blocks, dst_block_ids, transfers)
                     xfers.append(xfer)
                     contexts.append(ctx)
             elif self._layout is not None:
@@ -715,16 +687,32 @@ class NixlTransferBackend:
         dst_tuples: List[Any] = []
 
         if n_heads == 0:
-            # One descriptor per block and outer slice.
-            for src_b, dst_b in zip(src_block_ids, dst_block_ids):
+            # One descriptor per outer slice and run of blocks: within an outer slice,
+            # consecutive blocks are adjacent, so consecutive source blocks read into
+            # consecutive destination blocks are one contiguous range on each side.
+            # Fewer, larger descriptors cut per-descriptor transport cost (UCX cuda_ipc
+            # issues one copy per descriptor).
+            if peer_bps == bps:
+                runs = _contiguous_block_runs(src_block_ids, dst_block_ids)
+            else:
+                runs = [BlockRun(int(s), int(d), 1) for s, d in zip(src_block_ids, dst_block_ids)]
+            for run in runs:
                 for i in range(n_outer):
                     src_o = src_o_start + i
                     dst_o = dst_o_start + i
                     src_tuples.append(
-                        (peer_base + src_o * peer_os + src_b * peer_bps, peer_bps, peer_device_id)
+                        (
+                            peer_base + src_o * peer_os + run.src_start * peer_bps,
+                            run.count * peer_bps,
+                            peer_device_id,
+                        )
                     )
                     dst_tuples.append(
-                        (self._buf_ptr + dst_o * local_os + dst_b * bps, bps, self._device_id)
+                        (
+                            self._buf_ptr + dst_o * local_os + run.dst_start * bps,
+                            run.count * bps,
+                            self._device_id,
+                        )
                     )
             ctx = (
                 f"matched peer={peer_id} outer[{src_o_start}:+{n_outer}] "
@@ -761,12 +749,68 @@ class NixlTransferBackend:
                 f"heads[{src_h0}:+{n_heads}] blocks={len(src_block_ids)}"
             )
 
+        return self._submit_read(peer_id, src_tuples, dst_tuples, ctx)
+
+    def _begin_ssm_transfer(
+        self,
+        peer_meta: Dict[str, Any],
+        src_slots: List[int],
+        dst_slots: List[int],
+        transfers: Tuple[SSMReshardTransfer, ...],
+    ) -> tuple[Any, str]:
+        """Submit one NIXL READ for every (layer, channel range, slot) from one peer.
+
+        Each transfer is a channel (conv) or head (recurrent) range of one layer's
+        slot (checked by ``_ssm_pull_plan``); a slot's per-layer state is contiguous,
+        so each range is one descriptor.
+        """
+        pm = peer_meta
+        peer_id = self._ensure_peer_registered(pm)
+        # _validate_peer checked that both sides have the same row (head_dim) size.
+        unit = self._head_dim * self._element_size
+        peer_base, peer_device_id = pm["base_addr"], pm.get("device_id", 0)
+        peer_os, peer_bps = pm["outer_stride_bytes"], pm["bytes_per_slice"]
+        src_tuples: List[Any] = []
+        dst_tuples: List[Any] = []
+        for src_slot, dst_slot in zip(src_slots, dst_slots):
+            for t in transfers:
+                nbytes = (t.src_hi - t.src_lo) * unit
+                src_tuples.append(
+                    (
+                        peer_base
+                        + t.src_layer * peer_os
+                        + int(src_slot) * peer_bps
+                        + t.src_lo * unit,
+                        nbytes,
+                        peer_device_id,
+                    )
+                )
+                dst_tuples.append(
+                    (
+                        self._buf_ptr
+                        + t.dst_layer * self._outer_stride_bytes
+                        + int(dst_slot) * self._bytes_per_slice
+                        + t.dst_lo * unit,
+                        nbytes,
+                        self._device_id,
+                    )
+                )
+        ctx = (
+            f"ssm {self._ssm_state_kind} peer={peer_id} ranges={len(transfers)} "
+            f"slots={len(dst_slots)}"
+        )
+        return self._submit_read(peer_id, src_tuples, dst_tuples, ctx)
+
+    def _submit_read(
+        self, peer_id: str, src_tuples: List[Any], dst_tuples: List[Any], ctx: str
+    ) -> tuple[Any, str]:
+        """Post one NIXL READ request (remote ``src_tuples`` into local ``dst_tuples``)."""
         src_descs = self._agent.get_xfer_descs(src_tuples, mem_type="VRAM")
         dst_descs = self._agent.get_xfer_descs(dst_tuples, mem_type="VRAM")
         # READ pulls remote -> local. Signature is (op, local, remote, peer).
         xfer = self._agent.initialize_xfer("READ", dst_descs, src_descs, peer_id)
         try:
-            self._agent.transfer(xfer)
+            post_xfer(self._agent, xfer, ctx)
         except Exception as exc:
             # The transport may have accepted the operation before surfacing an
             # error, so its destination cannot be proven safe for immediate reuse.
