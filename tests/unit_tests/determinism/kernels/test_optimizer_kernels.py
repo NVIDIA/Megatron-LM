@@ -15,6 +15,7 @@ import torch
 from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
+    _get_megatron_optimizer_based_on_param_groups,
     _get_param_groups,
     get_standard_config_overrides,
 )
@@ -23,6 +24,7 @@ from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
 from megatron.training.utils.common_utils import _get_param_data
 from tests.unit_tests.determinism.kernels.harness import (
@@ -262,6 +264,68 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype, rounding_mode: st
                 assert not bytes_equal(
                     reference[index], different_seed[index]
                 ), f"BF16 parameter {index} did not change with the rounding seed"
+
+
+@pytest.mark.parametrize("optimizer_name", ["adam", "sgd"])
+@pytest.mark.single_rank
+def test_hybrid_torch_optimizer_step_replays(optimizer_name: str) -> None:
+    """Replay HybridDeviceOptimizer with Torch AdamW/SGD selected via the factory."""
+    seeded()
+    initial = [torch.randn(16384, device="cuda", dtype=torch.float32) for _ in range(4)]
+    gradients = [torch.randn_like(value) for value in initial]
+    expected_cls = torch.optim.AdamW if optimizer_name == "adam" else torch.optim.SGD
+
+    def run_steps():
+        params = [torch.nn.Parameter(value.clone()) for value in initial]
+        model = torch.nn.Module()
+        for index, param in enumerate(params):
+            model.register_parameter(f"p{index}", param)
+        config = OptimizerConfig(
+            optimizer=optimizer_name,
+            lr=0.01,
+            weight_decay=0.01,
+            sgd_momentum=0.9,
+            use_distributed_optimizer=False,
+            optimizer_cpu_offload=True,
+            optimizer_offload_fraction=0.5,
+            overlap_cpu_optimizer_d2h_h2d=True,
+            use_torch_optimizer_for_cpu_offload=True,
+        )
+        megatron_opt = _get_megatron_optimizer_based_on_param_groups(
+            config=config,
+            model_chunks=[model],
+            param_groups=[{"params": params, "wd_mult": 1.0, "lr_mult": 1.0}],
+            pg_collection=ProcessGroupCollection(),
+        )
+        optimizer = megatron_opt.optimizer
+        assert isinstance(optimizer, HybridDeviceOptimizer)
+        assert optimizer.gpu_optimizer_cls is expected_cls
+        assert type(optimizer.gpu_optimizer) is expected_cls
+        assert len(optimizer.gpu_params_map_cpu_copy) == 2
+
+        with RacingStreams():
+            for skip in (False, True, False):
+                for param, grad in zip(params, gradients):
+                    param.grad = None if skip else grad.clone()
+                optimizer.step()
+        torch.cuda.synchronize()
+        values = [param.detach().clone() for param in params]
+        for param in params:
+            state = optimizer.state[param]
+            values.extend(
+                state[key].clone() for key in sorted(state) if torch.is_tensor(state[key])
+            )
+        assert len(values) > len(params)
+        return values
+
+    reference = run_steps()
+    for replay in range(1, 4):
+        candidate = run_steps()
+        assert len(reference) == len(candidate)
+        for index, (left, right) in enumerate(zip(reference, candidate)):
+            assert bytes_equal(
+                left, right
+            ), f"Hybrid Torch {optimizer_name} tensor {index} differs on replay {replay}"
 
 
 @pytest.mark.parametrize("non_owner_has_main_param", [False, True])
