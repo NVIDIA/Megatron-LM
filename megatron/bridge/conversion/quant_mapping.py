@@ -336,7 +336,11 @@ def _derive_qkv_hf_parent(hf_params: dict[str, str]) -> str | None:
 
 
 def derive_kv_bmm_amax_map(mappings: list[MegatronParamMapping]) -> list[MegatronParamMapping]:
-    """Derive K/V BMM quantizer amax mappings from eligible fused-QKV mappings."""
+    """Derive attention BMM quantizer amax mappings from eligible fused-QKV mappings.
+
+    K comes first and V second; the Q mapping follows, since ModelOpt KV-cache recipes can also
+    quantize the query (e.g. the FP8 query cast of FP8 attention).
+    """
     derived_mappings = []
 
     for mapping in mappings:
@@ -364,6 +368,10 @@ def derive_kv_bmm_amax_map(mappings: list[MegatronParamMapping]) -> list[Megatro
                 AmaxMapping(
                     megatron_param=f"{megatron_parent}.v_bmm_quantizer._amax",
                     hf_param=f"{hf_parent}.v_bmm_quantizer._amax",
+                ),
+                AmaxMapping(
+                    megatron_param=f"{megatron_parent}.q_bmm_quantizer._amax",
+                    hf_param=f"{hf_parent}.q_bmm_quantizer._amax",
                 ),
             ]
         )
