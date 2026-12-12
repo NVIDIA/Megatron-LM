@@ -29,6 +29,7 @@ def offline_run_config(run_config):
         eod_mask_loss=False,
     )
     run_config.checkpoint.save = "/save"
+    run_config.checkpoint.save_interval = 4  # A teacher's flush interval.
     run_config.checkpoint.async_save = True
     run_config.checkpoint.use_persistent_ckpt_worker = True
     return run_config
@@ -37,7 +38,7 @@ def offline_run_config(run_config):
 def _phase_config(phase):
     if phase == "teacher_save":
         return OfflineDistillationConfig(teacher_save=LogitsSaveConfig(directory="/cache"))
-    return OfflineDistillationConfig(student_load=LogitsLoadConfig(directory="/cache"))
+    return OfflineDistillationConfig(student_load=LogitsLoadConfig(directory="/cache", format=2))
 
 
 @pytest.mark.parametrize("phase", ["teacher_save", "student_load"])
@@ -98,6 +99,27 @@ def test_offline_run_requires_a_dataset_for_cache_identity(offline_run_config):
         cfg.validate()
 
 
+def test_v3_student_allows_rampup_batch_size_and_no_dataset(offline_run_config):
+    cfg = offline_run_config
+    cfg.model.transformer.max_seq_length_per_sample = 16
+    cfg.offline_distillation = OfflineDistillationConfig(
+        student_load=LogitsLoadConfig(directory="/cache")
+    )
+    cfg.train.rampup_batch_size = [8, 8, 1000]
+    cfg.data.dataset = None
+    cfg.validate()
+
+
+def test_v3_teacher_rejects_rampup_batch_size(offline_run_config):
+    cfg = offline_run_config
+    cfg.offline_distillation = OfflineDistillationConfig(
+        teacher_save=LogitsSaveConfig(directory="/cache")
+    )
+    cfg.train.rampup_batch_size = [8, 8, 1000]
+    with pytest.raises(ValueError, match="fixed global batch"):
+        cfg.validate()
+
+
 def test_saving_requires_a_checkpoint_save_directory(offline_run_config):
     cfg = offline_run_config
     cfg.offline_distillation = _phase_config("teacher_save")
@@ -130,7 +152,7 @@ def test_cli_and_native_config_round_trip(phase):
     if phase == "teacher_save":
         native = OfflineDistillationConfig(
             teacher_save=LogitsSaveConfig(
-                directory="/cache", top_k=32, top_p=0.9, min_k=2, dtype="bf16"
+                directory="/cache", top_k=32, top_p=0.9, min_k=2, dtype="fp32", corpus_source="web"
             )
         )
         cli = _cli_config(
@@ -143,7 +165,9 @@ def test_cli_and_native_config_round_trip(phase):
             "--logits-save-top-p-min-k",
             "2",
             "--logits-save-dtype",
-            "bf16",
+            "fp32",
+            "--logits-save-corpus-source",
+            "web",
         )
     else:
         native = OfflineDistillationConfig(
@@ -154,6 +178,8 @@ def test_cli_and_native_config_round_trip(phase):
                 msc_prefetch_depth=0,
                 ignore_errors=True,
                 ignore_hash=True,
+                corpus_blend="/blend.json",
+                shuffle_shards=7,
             )
         )
         cli = _cli_config(
@@ -167,6 +193,10 @@ def test_cli_and_native_config_round_trip(phase):
             "0",
             "--logits-load-ignore-errors",
             "--logits-load-ignore-hash",
+            "--logits-load-corpus-blend",
+            "/blend.json",
+            "--logits-load-shuffle-shards",
+            "7",
         )
     restored = instantiate(serialize_dataclass(native))
     restored.validate()
@@ -199,9 +229,12 @@ def test_cli_rejects_both_phases_and_disables_kd_without_either():
         (LogitsSaveConfig(directory="/cache", top_p=0), "top_p"),
         (LogitsSaveConfig(directory="/cache", top_k=2, min_k=3), "min_k"),
         (LogitsSaveConfig(directory="/cache", dtype="int8"), "dtype"),
+        (LogitsSaveConfig(directory="/cache", dtype="bf16"), "dtype"),
         (LogitsLoadConfig(directory="/cache", loss_alpha=1.1), "loss_alpha"),
         (LogitsLoadConfig(directory="/cache", decode_threads=0), "decode_threads"),
         (LogitsLoadConfig(directory="/cache", msc_prefetch_depth=-1), "prefetch"),
+        (LogitsLoadConfig(directory="/cache", format=2, shuffle_shards=0), "format 3"),
+        (LogitsLoadConfig(corpus_blend="/blend.json", format=1), "format 3"),
     ],
 )
 def test_invalid_cache_settings_fail_before_runtime(config, message):

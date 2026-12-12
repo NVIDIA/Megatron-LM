@@ -11,6 +11,9 @@ from megatron.training.distillation.utils import (
     quarantine_contained_tars,
 )
 
+# The legacy reader keeps detect_saved_dp_size; only the V2 writer quarantines shards.
+V2_DUMPER_DISABLED = pytest.mark.skip(reason="V2 dumping is disabled; teachers write V3 caches")
+
 
 def _touch(path: Path) -> None:
     path.write_bytes(b"")
@@ -21,6 +24,7 @@ def _touch(path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_contains_fully_contained_shard(tmp_path):
     old = tmp_path / "dp0__10-20.tar"
     new = tmp_path / "dp0__0-30.tar"
@@ -34,6 +38,7 @@ def test_quarantine_contains_fully_contained_shard(tmp_path):
     assert Path(str(old) + STALE_TAR_SUFFIX).exists()
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_skips_partial_overlap(tmp_path):
     old = tmp_path / "dp0__10-25.tar"
     new = tmp_path / "dp0__0-20.tar"
@@ -46,6 +51,7 @@ def test_quarantine_skips_partial_overlap(tmp_path):
     assert old.exists()
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_skips_exact_path_duplicate(tmp_path):
     new = tmp_path / "dp0__0-20.tar"
     _touch(new)
@@ -56,6 +62,7 @@ def test_quarantine_skips_exact_path_duplicate(tmp_path):
     assert new.exists()
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_ignores_non_v2_shards(tmp_path):
     legacy = tmp_path / "cp0_dp0__5.tar"
     new = tmp_path / "dp0__0-30.tar"
@@ -68,6 +75,7 @@ def test_quarantine_ignores_non_v2_shards(tmp_path):
     assert legacy.exists()
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_known_tars_is_not_dp_rank_scoped_by_the_function_itself(tmp_path):
     """Regression/documentation test: quarantine_contained_tars does not filter
     known_tars by DP rank -- per its docstring, the caller must pre-scope the
@@ -84,6 +92,7 @@ def test_quarantine_known_tars_is_not_dp_rank_scoped_by_the_function_itself(tmp_
     assert quarantined == [(str(other_rank), str(other_rank) + STALE_TAR_SUFFIX)]
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_boundary_adjacent_not_contained(tmp_path):
     # old ends exactly where new starts: not overlapping, and per the
     # containment predicate (old_start >= new_start and old_end <= new_end)
@@ -99,6 +108,7 @@ def test_quarantine_boundary_adjacent_not_contained(tmp_path):
     assert old.exists()
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_boundary_touching_ranges_are_contained(tmp_path):
     # old's range touches new's range at both ends but is a strict subset
     # elsewhere: [5, 20) is contained in [0, 20) since old_end == new_end.
@@ -112,6 +122,7 @@ def test_quarantine_boundary_touching_ranges_are_contained(tmp_path):
     assert quarantined == [(str(old), str(old) + STALE_TAR_SUFFIX)]
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_uses_known_tars_without_globbing(tmp_path, monkeypatch):
     old = tmp_path / "dp0__10-20.tar"
     new = tmp_path / "dp0__0-30.tar"
@@ -128,6 +139,7 @@ def test_quarantine_uses_known_tars_without_globbing(tmp_path, monkeypatch):
     assert quarantined == [(str(old), str(old) + STALE_TAR_SUFFIX)]
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_globs_when_known_tars_omitted(tmp_path):
     old = tmp_path / "dp0__10-20.tar"
     new = tmp_path / "dp0__0-30.tar"
@@ -139,6 +151,7 @@ def test_quarantine_globs_when_known_tars_omitted(tmp_path):
     assert quarantined == [(str(old), str(old) + STALE_TAR_SUFFIX)]
 
 
+@V2_DUMPER_DISABLED
 def test_quarantine_non_v2_tar_path_is_noop(tmp_path):
     legacy_path = tmp_path / "cp0_dp0__5.tar"
     _touch(legacy_path)

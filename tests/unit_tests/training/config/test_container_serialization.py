@@ -59,7 +59,9 @@ def test_mixed_precision_survives_container_round_trip(run_config, precision):
 def test_offline_distillation_survives_a_training_run_round_trip(run_config, saving):
     run_config.offline_distillation = OfflineDistillationConfig(
         teacher_save=LogitsSaveConfig(directory="/out", top_k=32) if saving else None,
-        student_load=None if saving else LogitsLoadConfig(directory="/in", loss_alpha=0.5),
+        student_load=(
+            None if saving else LogitsLoadConfig(directory="/in", loss_alpha=0.5, format=2)
+        ),
     )
     run_config.train.freeze_all_layers = saving
     restored = PretrainConfigContainer.from_dict(run_config.to_dict())

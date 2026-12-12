@@ -23,6 +23,7 @@ from megatron.training.distillation import logits_saver
 from megatron.training.distillation.logits_saver import LogitsSaverHooks
 
 zstandard = pytest.importorskip("zstandard")
+pytestmark = pytest.mark.skip(reason="V2 dumping is disabled; teachers write V3 caches")
 
 
 def _run_config_for(sft: bool):

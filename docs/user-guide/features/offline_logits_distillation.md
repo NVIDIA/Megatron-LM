@@ -9,6 +9,12 @@
 
 # Offline Logits Knowledge Distillation
 
+Teachers write [Offline KD V3](offline_logits_distillation_v3.md) caches, which store
+the training inputs beside the targets and replace the student's training dataloader.
+Students read V3 by default. This page describes the shared run configuration and
+reading existing V1/V2 caches, selected with `--logits-load-format 2` (or
+`student_load.format: 2`); the legacy reader detects V1 shards itself.
+
 Offline logits knowledge distillation (KD) trains a student model against a teacher's
 cached top-K token log-probabilities instead of running the teacher live. A separate
 teacher run saves top-K log-probs to disk once; any number of later student runs stream
@@ -23,7 +29,8 @@ you want to distill from the same cached teacher run into several independent st
 configurations.
 
 Implemented in [`megatron/training/distillation/`](https://github.com/NVIDIA/Megatron-LM/tree/dev/megatron/training/distillation):
-- `logits_saver.py` — `LogitsSaverHooks`, attached to the teacher's output layer.
+- `logits_saver.py` — `LogitsSaverHooks`, the teacher's top-K extraction, extended by the
+  V3 saver.
 - `cached_logits_loss.py` — `LossFuncCallable` (student-side loss), `CachedLogitsKDLoss`,
   `StudentLogitsCapture`.
 - `utils.py` — shared tar/storage format, index bit-packing, and the DP/MBS/GBS
@@ -62,7 +69,7 @@ offline_distillation:
     dtype: fp16
 ```
 
-A student run instead uses:
+A student run reading a legacy V1/V2 cache instead uses:
 
 ```yaml
 offline_distillation:
@@ -70,6 +77,7 @@ offline_distillation:
   student_load:
     _target_: megatron.training.config.offline_distillation_config.LogitsLoadConfig
     directory: /teacher-cache
+    format: 2
     loss_alpha: 1.0
     decode_threads: 4
     msc_prefetch_depth: 2
@@ -92,28 +100,95 @@ are not frozen.
 The existing `--logits-save-*`, `--logits-load-*`, and `--freeze-all-layers` CLI flags
 remain supported. They populate these config sections once; the saver, reader, and loss
 then use the active run config rather than the CLI namespace. Dataset hashes and the
-on-disk cache format are unchanged, so existing v1 and v2 teacher caches remain readable.
+legacy on-disk format are unchanged, so existing v1 and v2 teacher caches remain readable.
+
+### Native Python recipe launch
+
+A recipe declares the text forward step, `llm_step`, in `cfg.forward_step`, as any text
+recipe does; `megatron.training.api.pretrain` replaces it with the offline KD forward step
+for text GPT/Hybrid models. No legacy argument namespace or custom forward step is
+required. Save this shared base as `offline_kd_recipes.py` at the
+repository root; the [V3 recipes](offline_logits_distillation_v3.md#native-python-recipes)
+add a teacher and student that dump and replay a cache with mock data and randomly
+initialized weights (a pipeline smoke run, not a useful distilled model):
+
+```python
+from megatron.bridge.models.transformer_config import TransformerConfig
+from megatron.bridge.recipes.common import _pretrain_common
+from megatron.training.config import (
+    LogitsLoadConfig,
+    LogitsSaveConfig,
+    OfflineDistillationConfig,
+    TokenizerConfig,
+)
+from megatron.training.models import GPTModelConfig
+
+
+def _base(progress):
+    cfg = _pretrain_common()
+    cfg.model = GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            hidden_dropout=0.0,
+            attention_dropout=0.0,
+            max_seq_length_per_sample=128,
+        ),
+        seq_length=128,
+        vocab_size=128,
+    )
+    cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    cfg.tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128)
+    cfg.data.dataset.sequence_length = 128
+    cfg.train.train_iters = 8
+    cfg.train.global_batch_size = 8
+    cfg.train.micro_batch_size = 1
+    cfg.validation.eval_iters = 0
+    cfg.validation.eval_interval = None
+    cfg.scheduler.lr_warmup_iters = 0
+    cfg.checkpoint.load = None
+    cfg.checkpoint.save = progress
+    cfg.checkpoint.save_interval = 2
+    cfg.checkpoint.async_save = True
+    cfg.checkpoint.use_persistent_ckpt_worker = True
+    cfg.logger.tensorboard_dir = None
+    return cfg
+
+
+def student_v2():
+    """Train against an existing V1/V2 cache."""
+    cfg = _base("/tmp/offline-kd/student-progress")
+    cfg.offline_distillation = OfflineDistillationConfig(
+        student_load=LogitsLoadConfig(directory="/data/v2-cache", format=2)
+    )
+    return cfg
+```
+
+For real runs, replace the model and tokenizer together. A legacy student reconstructs
+its training inputs from `cfg.data`, so the dataset's construction, order, masks and
+packing must stay aligned with the teacher run that wrote the cache. Ordinary
+validation uses the validation dataset and LM loss, independently of cached KD targets.
+Keep teacher and student progress directories separate; use fresh paths for a new run.
+`--dry-run` validates a recipe without launching training. Existing text forward-step
+callables supplied explicitly to the native API are also adapted for offline KD;
+custom steps remain responsible for their own KD integration.
+
 
 ## How It Works
 
-**Saving (teacher run):** pass `--logits-save-dir`. `LogitsSaverHooks` attaches a
+**Saving (teacher run):** pass `--logits-save-dir`; the teacher writes a
+[V3 cache](offline_logits_distillation_v3.md#dumping). `LogitsSaverHooks` attaches a
 forward hook to the model's output layer on the last pipeline stage
 (`megatron/training/training.py`, gated on `offline_distillation.teacher_save`). Each
 microbatch's logits are converted to top-K log-probs (TP-aware: local top-K is computed
 per rank first, then gathered to TP rank 0 for the global top-K, avoiding a
-full-vocab-sized tensor), optionally narrowed further with top-P nucleus masking, and
-buffered until the whole iteration is collected. Buffered iterations are flushed
-asynchronously as `.tar` shards (zstd-compressed, one shard per DP rank per flush)
-through Megatron's async checkpoint queue: the flush is enqueued from
-`save_checkpoint()` (`megatron/training/checkpointing.py`), so **buffered logits are
-written to disk at the same cadence as regular checkpoints, i.e. every
-`--save-interval` iterations** — not every iteration. This requires `--save`, `--async-save`
-and `--use-persistent-ckpt-worker` to be set, since the write itself piggybacks on
-the async checkpoint worker rather than running inline. A dedicated teacher-dump run
-should also pass `--freeze-all-layers`; without it, the model keeps training (LM loss
-computed, gradients applied) while logits are saved on the side.
+full-vocab-sized tensor), optionally narrowed further with top-P nucleus masking. A
+dedicated teacher-dump run should also pass `--freeze-all-layers`; without it, the model
+keeps training (LM loss computed, gradients applied) while logits are saved on the side.
 
-**Loading (student run):** pass `--logits-load-dir`. `StudentLogitsCapture` attaches a
+**Loading (student run):** pass `--logits-load-dir` and `--logits-load-format 2`.
+`StudentLogitsCapture` attaches a
 capture hook to the student's output layer; `LossFuncCallable` (built once per process
 by `build_loss_func` in `megatron/training/losses.py`, which the entry points inject into
 `forward_step` as the loss callback; it reuses its reader across microbatches) streams the
@@ -127,9 +202,9 @@ Both hooks are attached automatically based on the config sections or CLI flags 
 code changes are needed beyond invoking `pretrain_gpt.py` / `pretrain_hybrid.py` with
 the relevant `--logits-save-*` or `--logits-load-*` flags.
 
-## On-Disk Format
+## Legacy On-Disk Format
 
-Shards are named `dp{D}__{start}-{end}.tar`, keyed by the **global sample index range**
+V1/V2 shards are named `dp{D}__{start}-{end}.tar`, keyed by the **global sample index range**
 `[start, end)` they cover (not by iteration number), so shard identity is independent of
 global batch size. Each tar's first member is a JSON metadata blob (`_meta.json`,
 including a dataset-identity hash used to catch teacher/student data mismatches) followed
@@ -164,11 +239,11 @@ load-side microbatch, which saved DP-rank shard(s) and row ranges to read.
 
 | Argument | Description |
 | --- | --- |
-| `--logits-save-dir` | Directory (local path or `msc://` object-store URL) to save top-K log-probs to. Requires `--save`, `--async-save` and `--use-persistent-ckpt-worker`; buffered logits are flushed as an async request on the checkpoint queue, so they hit disk on the same `--save-interval` cadence as regular checkpoints. Incompatible with `--rampup-batch-size` (the sample↔iteration mapping assumes a fixed global batch size). |
+| `--logits-save-dir` | Directory (local path or `msc://` object-store URL) to write a V3 cache to. Requires `--save`, `--save-interval` (the flush interval), `--async-save` and `--use-persistent-ckpt-worker`; see [V3 dumping](offline_logits_distillation_v3.md#dumping) for the remaining requirements. |
 | `--logits-save-top-k` | Number of top log-probs to save per token. Default: `128`. |
 | `--logits-save-top-p` | Optional top-P (nucleus) threshold applied after top-K selection — keeps only the smallest prefix of entries whose cumulative probability mass reaches this value. Must be in `(0, 1]`. Default: `None` (disabled). |
 | `--logits-save-top-p-min-k` | Minimum entries kept per token when top-P masking is active, regardless of cumulative mass. Default: `1`. |
-| `--logits-save-dtype` | On-disk dtype for saved log-probabilities: `fp16`, `bf16`, or `fp32`. Default: `fp16`. |
+| `--logits-save-dtype` | On-disk dtype for saved log-probabilities: `fp16` or `fp32`. Default: `fp16`. |
 | `--freeze-all-layers` | Freezes all model parameters. Not required by `--logits-save-dir`, but recommended for a dedicated teacher-dump run: without it, the LM loss is still computed and gradients still update the model while logits are being saved. |
 
 **Student loading:**
@@ -176,6 +251,7 @@ load-side microbatch, which saved DP-rank shard(s) and row ranges to read.
 | Argument | Description |
 | --- | --- |
 | `--logits-load-dir` | Directory to load cached teacher top-K log-probs from. |
+| `--logits-load-format` | Cache format: `3` (default) replays a V3 cache; `1` or `2` read a legacy cache beside the ordinary training dataset. |
 | `--logits-load-decode-threads` | Number of threads used to parallelize zstd decompression and `torch.load` inside the DataLoader. Default: `4`. |
 | `--logits-load-msc-prefetch-depth` | For remote (MSC/object-store) shards, how many whole tar shards to prefetch ahead of sequential consumption. Default: `2`. |
 | `--logits-load-kd-loss-alpha` | Weight `alpha` in `alpha * kd_loss + (1 - alpha) * lm_loss`. Default: `1.0`. |

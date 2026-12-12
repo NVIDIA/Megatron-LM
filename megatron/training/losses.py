@@ -3,7 +3,7 @@
 """Loss selection and shared validation for GPT and Hybrid training entry points."""
 
 from functools import partial
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 
@@ -15,7 +15,19 @@ if TYPE_CHECKING:
 
 
 LossResult = tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]
-LossFunction = Callable[..., LossResult]
+
+
+class LossFunction(Protocol):
+    """The signature every MLM loss function shares.
+
+    Forward steps bind ``loss_mask`` and ``model`` and return the partial, which the training
+    loop calls with ``output_tensor``. A loss function that does not need ``model`` still
+    accepts it, so a forward step never has to tell the two apart.
+    """
+
+    def __call__(
+        self, loss_mask: torch.Tensor, output_tensor: torch.Tensor, *, model: torch.nn.Module
+    ) -> LossResult: ...
 
 
 def language_model_loss(
@@ -85,7 +97,16 @@ def build_loss_func(cfg: "PretrainConfigContainer") -> LossFunction:
     loss_func = language_model_loss
 
     offline_kd_cfg = cfg.offline_distillation
-    if offline_kd_cfg is not None and offline_kd_cfg.student_load is not None:
+    if (
+        offline_kd_cfg is not None
+        and offline_kd_cfg.student_load is not None
+        and offline_kd_cfg.student_load.paired_inputs
+    ):
+        from megatron.training.distillation.v3_loss import replay_loss
+
+        # V3 replay pairs each batch with its own targets instead of reading a cache.
+        loss_func = partial(replay_loss, alpha=offline_kd_cfg.student_load.loss_alpha)
+    elif offline_kd_cfg is not None and offline_kd_cfg.student_load is not None:
         from megatron.training.distillation import LossFuncCallable
 
         load_cfg = offline_kd_cfg.student_load

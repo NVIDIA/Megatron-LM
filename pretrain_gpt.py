@@ -55,6 +55,7 @@ from megatron.training.argument_utils import (
 from megatron.training.arguments import parse_and_validate_args
 from megatron.training.datasets.providers import build_gpt_datasets, is_dataset_built_on_rank
 from megatron.training.datasets.utils import get_dataset_input_length
+from megatron.training.distillation.v3_options import paired_phases
 from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.initialize import _get_embedding_ranks as get_embedding_ranks
 from megatron.training.losses import build_loss_func, language_model_loss
@@ -155,6 +156,10 @@ def get_batch(
     batch = {}
     if tp_rank == 0:
         batch = next(data_iterator)
+        if any(paired_phases(cfg)):
+            from megatron.training.distillation.v3_runtime import on_tp0_batch
+
+            batch = on_tp0_batch(batch, hybrid=False, vp_stage=vp_stage)
         for key in BATCH_KEYS:
             batch[key] = (
                 batch[key].cuda(non_blocking=True)
@@ -212,6 +217,10 @@ def get_batch(
     # BATCH_KEYS entry on tp_rank 0; other tp_ranks receive a fresh dict from
     # get_batch_on_this_tp_rank. BATCH_KEYS is already alphabetical, matching
     # the historical sorted(batch.keys()) order.
+    if paired_phases(cfg)[1]:
+        from megatron.training.distillation.v3_runtime import stage_targets
+
+        stage_targets(vp_stage=vp_stage)
     return [batch[key] for key in BATCH_KEYS]
 
 
@@ -345,6 +354,12 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
     ``pretrain_hybrid.py`` and ``pretrain_hybrid_flex.py``, called with the shared rank
     predicate.
     """
+    if paired_phases(get_run_config())[1]:
+        from megatron.training.distillation.v3_datasets import build_validation_datasets
+
+        return build_validation_datasets(
+            train_val_test_num_samples, vp_stage, is_dataset_built_on_rank, hybrid=False
+        )
     return build_gpt_datasets(
         train_val_test_num_samples, vp_stage, built_on_rank=is_dataset_built_on_rank
     )
@@ -375,7 +390,7 @@ if __name__ == "__main__":
     full_config = pretrain_cfg_container_from_args(
         args, model_cfg, data_cfg=gpt_data_config_from_args(args)
     )
-    if has_nvidia_modelopt and should_use_modelopt_config(args):
+    if has_nvidia_modelopt and should_use_modelopt_config(args, checkpoint=full_config.checkpoint):
         apply_modelopt_model_config(full_config.model, args)
         full_config.distillation = distillation_config_from_args(args, full_config.model)
     set_run_config(full_config)

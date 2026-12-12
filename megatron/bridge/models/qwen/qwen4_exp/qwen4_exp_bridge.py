@@ -66,7 +66,10 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import (
     Qwen4ExpVLModelConfig,
 )
 from megatron.bridge.models.qwen.qwen35.qwen35_bridge import _moe_routed_expert_mappings
-from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import _get_vision_mappings
+from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import (
+    QwenTextStateSource,
+    _get_vision_mappings,
+)
 
 _LAYER_TYPE_TO_LINEAR = {
     "linear_attention": 1,
@@ -348,52 +351,6 @@ class _PLEHFShards(Mapping[str, torch.Tensor]):
         return len(self._names)
 
 
-class _Qwen4TextStateSource(SafeTensorsStateSource):
-    """Lazy standalone text namespace over a VL checkpoint, including its LM head."""
-
-    def __init__(self, source: SafeTensorsStateSource):
-        super().__init__(
-            source.model_name_or_path, revision=source.revision, hub_kwargs=source.hub_kwargs
-        )
-        self._vl_source = source
-
-    @property
-    def key_to_filename_map(self) -> dict[str, str]:
-        """Preserve source shard filenames while excluding vision and MTP weights."""
-        return {
-            self._text_key(key): filename
-            for key, filename in self._vl_source.key_to_filename_map.items()
-            if key.startswith("model.language_model.") or key == "lm_head.weight"
-        }
-
-    @staticmethod
-    def _text_key(key: str) -> str:
-        return (
-            "model." + key.removeprefix("model.language_model.")
-            if key.startswith("model.language_model.")
-            else key
-        )
-
-    def get_all_keys(self) -> list[str]:
-        """List the standalone language checkpoint keys without loading tensors."""
-        return list(self.key_to_filename_map)
-
-    def load_tensors(self, keys_to_load: list[str]) -> dict[str, torch.Tensor]:
-        """Read only requested language tensors from the original VL shards."""
-        source_keys = [
-            (
-                "model.language_model." + key.removeprefix("model.")
-                if key.startswith("model.")
-                else key
-            )
-            for key in keys_to_load
-        ]
-        return {
-            self._text_key(key): value
-            for key, value in self._vl_source.load_tensors(source_keys).items()
-        }
-
-
 @MegatronModelBridge.register_bridge(
     source="Qwen4ExpForConditionalGeneration", target=Qwen4ExpVLModel, model_type="qwen4_exp"
 )
@@ -433,7 +390,7 @@ class Qwen4ExpBridge(MegatronModelBridge):
         text.config = config
         text._text_only = True
         text._state_dict_accessor = StateDict(
-            _Qwen4TextStateSource(
+            QwenTextStateSource(
                 SafeTensorsStateSource(
                     hf_pretrained.model_name_or_path,
                     revision=revision,

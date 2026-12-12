@@ -340,3 +340,48 @@ class TestModelOptCheckpointSelection:
         assert vars(checkpoint) == original and vars(args) == dict(
             load="/stale", ckpt_format="torch"
         )
+
+    def test_ensure_modelopt_transformations_matches_startup_detection(
+        self, monkeypatch, run_config
+    ):
+        from megatron.post_training import utils as modelopt_utils
+        from megatron.training.models import ModelTransformConfig
+
+        monkeypatch.setattr(modelopt_utils, "has_modelopt_checkpoint", lambda checkpoint: False)
+        assert (
+            modelopt_utils.ensure_modelopt_transformations(run_config.model, run_config.checkpoint)
+            is False
+        )
+        assert run_config.model.transformations is None
+
+        monkeypatch.setattr(modelopt_utils, "has_modelopt_checkpoint", lambda checkpoint: True)
+        assert (
+            modelopt_utils.ensure_modelopt_transformations(run_config.model, run_config.checkpoint)
+            is True
+        )
+        assert run_config.model.transformations == ModelTransformConfig()
+
+        # Already-configured transformations are left intact.
+        explicit = ModelTransformConfig(lsq_scale_lr=1e-4)
+        run_config.model.transformations = explicit
+        assert (
+            modelopt_utils.ensure_modelopt_transformations(run_config.model, run_config.checkpoint)
+            is False
+        )
+        assert run_config.model.transformations is explicit
+
+        # restore_modelopt_state=True also enables transformations without touching disk.
+        run_config.model.transformations = None
+        run_config.model.restore_modelopt_state = True
+        monkeypatch.setattr(modelopt_utils, "has_modelopt_checkpoint", lambda checkpoint: False)
+        assert (
+            modelopt_utils.ensure_modelopt_transformations(run_config.model, run_config.checkpoint)
+            is True
+        )
+        assert run_config.model.transformations == ModelTransformConfig()
+
+        # PP > 1 with VPP is rejected through the shared ModelTransformConfig validator.
+        run_config.model.transformer.pipeline_model_parallel_size = 2
+        run_config.model.transformer.virtual_pipeline_model_parallel_size = 2
+        with pytest.raises(ValueError, match="virtual pipeline parallel"):
+            run_config.model.validate()

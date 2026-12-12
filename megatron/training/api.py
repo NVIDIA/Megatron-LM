@@ -10,6 +10,7 @@ from megatron.training.callbacks import Callback, CallbackManager
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.global_vars import set_run_config
+from megatron.training.models import is_text_model_config
 from megatron.training.models.gpt import GPTModelConfig
 from megatron.training.models.hybrid import HybridModelConfig
 from megatron.training.training import pretrain as pretrain_loop
@@ -27,8 +28,8 @@ def pretrain(
     model providers use ``megatron.training.training.pretrain`` directly.
     Config-only checkpoint save/resume currently supports ``torch_dist``;
     legacy CLI MoE upcycling is not supported by this entrypoint.
-    Online/offline distillation requires a custom forward step; the built-in
-    LLM and VLM steps support ordinary language-model loss only.
+    The built-in text step supports offline KD for GPT and Hybrid models.
+    Online KD requires a custom forward step; offline VLM KD is unsupported.
 
     Args:
         config: Native MLM configuration, finalized by framework startup.
@@ -40,25 +41,60 @@ def pretrain(
         raise TypeError("config must be an MLM PretrainConfigContainer")
     if not isinstance(config.model, (GPTModelConfig, HybridModelConfig)):
         raise TypeError("This entrypoint requires a GPTModelConfig or HybridModelConfig")
-    if config.data.dataset is None:
+    offline = config.offline_distillation
+    paired_student = (
+        offline is not None
+        and offline.student_load is not None
+        and offline.student_load.paired_inputs
+    )
+    if config.data.dataset is None and not paired_student:
         raise ValueError("Config-driven pretraining requires config.data.dataset")
     if config.checkpoint.ckpt_format != "torch_dist":
         raise ValueError("Config-only pretraining currently supports torch_dist checkpoints")
-    if config.distillation is not None or config.offline_distillation is not None:
+    if config.distillation is not None or offline is not None:
         from megatron.training.forward_steps.llm_step import forward_step as llm_step
+        from megatron.training.forward_steps.offline_kd_step import build_forward_step
+        from megatron.training.forward_steps.offline_kd_step import forward_step as offline_kd_step
         from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
 
         step = forward_step_func
+        has_bound_loss = False
         while isinstance(step, partial):
+            if "loss_func" in (step.keywords or {}):
+                has_bound_loss = True
             step = step.func
-        if step is llm_step or step is vlm_step:
+        if config.distillation is not None and step in (llm_step, vlm_step, offline_kd_step):
             raise ValueError(
-                "The built-in LLM/VLM forward steps do not support online or offline "
+                "The built-in LLM/VLM forward steps do not support online "
                 "distillation. Supply a custom distillation-aware forward step."
             )
+        if offline is not None:
+            if not is_text_model_config(config.model) or step is vlm_step:
+                raise ValueError("Native offline KD supports text GPT/Hybrid models, not VLMs")
+    try:
+        from megatron.post_training.utils import ensure_modelopt_transformations
+    except ImportError:
+        ensure_modelopt_transformations = None
+    if ensure_modelopt_transformations is not None:
+        ensure_modelopt_transformations(config.model, config.checkpoint)
     config.validate()
+    if offline is not None and (
+        step is llm_step or (step is offline_kd_step and not has_bound_loss)
+    ):
+        forward_step_func = build_forward_step(config)
     set_run_config(config)
-    provider = partial(build_gpt_datasets, data_config=config.data)
+    if paired_student:
+        from megatron.training.datasets.providers import is_dataset_built_on_rank
+        from megatron.training.distillation.v3_datasets import build_validation_datasets
+
+        provider = partial(
+            build_validation_datasets,
+            vp_stage=None,
+            built_on_rank=is_dataset_built_on_rank,
+            hybrid=isinstance(config.model, HybridModelConfig),
+        )
+    else:
+        provider = partial(build_gpt_datasets, data_config=config.data)
     provider.is_distributed = True
     pretrain_loop(
         config, provider, ModelType.encoder_or_decoder, forward_step_func, callbacks=callbacks

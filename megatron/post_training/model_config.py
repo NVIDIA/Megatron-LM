@@ -23,6 +23,7 @@ from megatron.training.models.gpt import GPTModelConfig
 from megatron.training.models.hybrid import HybridModelConfig
 from megatron.training.models.transforms import ModelTransformConfig
 from megatron.training.utils import is_hybrid_model
+from megatron.training.vocab_utils import model_vocab_size
 
 logger = logging.getLogger(__name__)
 
@@ -209,22 +210,8 @@ def apply_modelopt_model_config(
     """
     if args.spec is not None:
         raise ValueError("ModelOpt integration does not support custom args.spec.")
-    if args.pipeline_model_parallel_size > 1 and args.virtual_pipeline_model_parallel_size is not None:
-        raise ValueError("ModelOpt integration does not currently support virtual pipeline parallel.")
     _check_model_type(model_config, args)
 
-    original_num_layers = None
-    if not isinstance(model_config, HybridModelConfig) and getattr(
-        args, "export_offline_model", False
-    ):
-        transformer_config = model_config.transformer
-        # Record the original num_layers. This is needed for _set_default_aux_hidden_state_layers
-        original_num_layers = transformer_config.num_layers
-        # Set num_layers to 0 for base model in offline mode
-        transformer_config.num_layers = 0
-        # SP is not used for offline
-        # TODO: DSR1 MTP may require SP
-        transformer_config.sequence_parallel = False
     qad_train_target = getattr(args, 'qad_train_target', None)
     if getattr(args, "freeze_base_for_mtp", False):
         if qad_train_target not in (None, 'mtp'):
@@ -233,32 +220,121 @@ def apply_modelopt_model_config(
                 f"conflicts with --qad-train-target {qad_train_target}"
             )
         qad_train_target = 'mtp'
-    model_config.transformations = ModelTransformConfig(
+    is_offline = not isinstance(model_config, HybridModelConfig) and getattr(
+        args, "export_offline_model", False
+    )
+    transforms = ModelTransformConfig(
         default_te_spec=getattr(args, "export_default_te_spec", False),
         force_local_attention=getattr(args, "export_force_local_attention", False),
         real_quant_cfg=getattr(args, "export_real_quant_cfg", "None"),
         moe_grouped_gemm=not disable_moe_grouped_gemm,
         qad_train_target=qad_train_target,
         lsq_scale_lr=getattr(args, "lsq_scale_lr", None),
-        original_num_layers=original_num_layers,
+        original_num_layers=model_config.transformer.num_layers if is_offline else None,
     )
+    transforms.validate(model_config.transformer)
+    if is_offline:
+        transformer_config = model_config.transformer
+        # Set num_layers to 0 for base model in offline mode; original_num_layers above
+        # preserves the layer count for _set_default_aux_hidden_state_layers.
+        transformer_config.num_layers = 0
+        # SP is not used for offline
+        # TODO: DSR1 MTP may require SP
+        transformer_config.sequence_parallel = False
+    model_config.transformations = transforms
+    return model_config
+
+
+# Settings a launch decides for a saved model config, as {config field: argument}. A torch_dist
+# checkpoint loads at any parallel layout, so the saved config keeps only the architecture.
+_LAUNCH_SETTINGS = {
+    "tensor_model_parallel_size": "tensor_model_parallel_size",
+    "pipeline_model_parallel_size": "pipeline_model_parallel_size",
+    "virtual_pipeline_model_parallel_size": "virtual_pipeline_model_parallel_size",
+    "context_parallel_size": "context_parallel_size",
+    "expert_model_parallel_size": "expert_model_parallel_size",
+    "expert_tensor_parallel_size": "expert_tensor_parallel_size",
+    "sequence_parallel": "sequence_parallel",
+    "pipeline_model_parallel_layout": "pipeline_model_parallel_layout",
+    "num_layers_in_first_pipeline_stage": "decoder_first_pipeline_num_layers",
+    "num_layers_in_last_pipeline_stage": "decoder_last_pipeline_num_layers",
+    "account_for_embedding_in_pipeline_split": "account_for_embedding_in_pipeline_split",
+    "account_for_loss_in_pipeline_split": "account_for_loss_in_pipeline_split",
+    "init_model_with_meta_device": "init_model_with_meta_device",
+    "use_cpu_initialization": "use_cpu_initialization",
+}
+
+
+def _saved_model_config(args: Namespace) -> GPTModelConfig | HybridModelConfig | None:
+    """Return the model config saved with the ``--load`` checkpoint, or ``None`` if it has none.
+
+    Checkpoints saved by MLM with a run config hold ``run_config.yaml``; older ones, and
+    checkpoints in other formats, are built from the command line instead.
+    """
+    if not getattr(args, "load", None):
+        return None
+    from megatron.bridge.conversion.checkpoint import load_model_config, resolve_checkpoint_path
+    from megatron.training.checkpointing import get_checkpoint_name
+    from megatron.training.utils.checkpoint_utils import get_checkpoint_run_config_filename
+
+    step = getattr(args, "ckpt_step", None)
+    if step is not None:
+        path = get_checkpoint_name(args.load, step, False, return_base_dir=True)
+    else:
+        try:
+            path = resolve_checkpoint_path(args.load)
+        except ValueError:  # Not a torch_dist checkpoint, so it has no saved model config.
+            return None
+    if not os.path.isfile(get_checkpoint_run_config_filename(str(path))):
+        return None
+    model_config, _ = load_model_config(path)
+    if not isinstance(model_config, (GPTModelConfig, HybridModelConfig)):
+        raise TypeError(
+            f"ModelOpt supports GPT and Hybrid checkpoints; {path} holds a "
+            f"{type(model_config).__name__}"
+        )
+    from megatron.training.utils import print_rank_0
+
+    print_rank_0(f"Building the model from the config saved in {path}")
     return model_config
 
 
 def modelopt_inference_config_from_args(args: Namespace, *, disable_moe_grouped_gemm: bool = False):
     """Translate CLI once; build later from the populated inference run container.
 
-    Tokenizer vocabulary is finalized after runtime services initialize. Legacy
-    services can still use get_args(); model construction uses this container.
+    When the ``--load`` checkpoint holds a saved model config, the model keeps that
+    architecture and takes its parallel layout, sequence length and initialization from
+    the launch; otherwise the command line defines the model. Either way the requested
+    ModelOpt settings are applied, and the model's vocabulary size, when known, sets the
+    padded vocabulary instead of the tokenizer.
     """
     from megatron.training.argument_utils import inference_cfg_container_from_args
 
     if args.init_model_with_meta_device:
         args.use_cpu_initialization = True
-    model = modelopt_model_config_from_args(
-        args, disable_moe_grouped_gemm=disable_moe_grouped_gemm, vocab_size_from_tokenizer=True
+    model_cfg = _saved_model_config(args)
+    if model_cfg is None:
+        model_cfg = modelopt_model_config_from_args(
+            args, disable_moe_grouped_gemm=disable_moe_grouped_gemm, vocab_size_from_tokenizer=True
+        )
+        return inference_cfg_container_from_args(args, model_cfg=model_cfg)
+
+    launch = {field: getattr(args, arg) for field, arg in _LAUNCH_SETTINGS.items()}
+    launch["max_seq_length_per_sample"] = (
+        getattr(args, "max_seq_length_per_sample", None) or args.seq_length
     )
-    return inference_cfg_container_from_args(args, model_cfg=model)
+    # Rerun the config's own validation and derivations for the new layout.
+    model_cfg.transformer = dataclasses.replace(model_cfg.transformer, **launch)
+    apply_modelopt_model_config(model_cfg, args, disable_moe_grouped_gemm=disable_moe_grouped_gemm)
+    cfg = inference_cfg_container_from_args(args, model_cfg=model_cfg)
+    if model_cfg.vocab_size is not None:
+        cfg.tokenizer.padded_vocab_size = model_vocab_size(
+            model_cfg.vocab_size,
+            should_pad_vocab=model_cfg.should_pad_vocab,
+            make_vocab_size_divisible_by=model_cfg.make_vocab_size_divisible_by,
+            tensor_model_parallel_size=model_cfg.transformer.tensor_model_parallel_size,
+        )
+    return cfg
 
 
 def build_inference_models(cfg, *, device: str = "cuda", mixed_precision: bool = True) -> list:

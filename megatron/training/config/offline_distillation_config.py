@@ -2,6 +2,7 @@
 
 """Configuration for producing or consuming an offline teacher-logits cache."""
 
+import math
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -26,8 +27,21 @@ class LogitsSaveConfig:
     )
     """Minimum entries retained per token when top-p truncation is enabled."""
 
-    dtype: Literal["fp16", "bf16", "fp32"] = "fp16"
+    dtype: Literal["fp16", "fp32"] = "fp16"
     """On-disk dtype of the retained log-probabilities."""
+
+    shared_memory_gb: float | None = None
+    """Per-writer GiB budget for current and outstanding V3 flush buffers. The default
+    shares 80% of available /dev/shm across local processes. The budget must fit one
+    complete save interval; an earlier flush holding space applies backpressure."""
+
+    corpus_source: str | None = field(
+        default=None, metadata={"argparse_meta": {"metavar": "SOURCE"}}
+    )
+    """Write a V3 corpus source of this name under the directory: score the single
+    training dataset once, in dataset order, with a frozen teacher. The run sizes itself
+    to the source, ignoring the training iterations and split. Without it, the teacher
+    writes a V3 replay cache of its training inputs and their targets."""
 
     def validate(self) -> None:
         """Check cache settings before attaching model hooks."""
@@ -39,8 +53,12 @@ class LogitsSaveConfig:
             raise ValueError("teacher_save.top_p must be in (0, 1].")
         if not 1 <= self.min_k <= self.top_k:
             raise ValueError("teacher_save.min_k must be between 1 and top_k.")
-        if self.dtype not in ("fp16", "bf16", "fp32"):
-            raise ValueError("teacher_save.dtype must be fp16, bf16 or fp32.")
+        if self.shared_memory_gb is not None and (
+            not math.isfinite(self.shared_memory_gb) or self.shared_memory_gb <= 0
+        ):
+            raise ValueError("teacher_save.shared_memory_gb must be finite and positive.")
+        if self.dtype not in ("fp16", "fp32"):
+            raise ValueError("teacher_save.dtype must be fp16 or fp32.")
 
 
 @dataclass(kw_only=True)
@@ -69,10 +87,36 @@ class LogitsLoadConfig:
     ignore_hash: bool = False
     """Skip validation of the cache's dataset-identity hash."""
 
+    format: Literal[1, 2, 3] = 3
+    """Cache format: 3 (default) trains on V3 inputs and paired targets, replacing the
+    training dataloader; 1 or 2 read legacy targets alongside the ordinary training
+    dataset (the legacy reader handles either)."""
+
+    corpus_blend: str | None = field(
+        default=None, metadata={"argparse_meta": {"metavar": "CONFIG"}}
+    )
+    """Train on a blend of V3 corpus sources described by this JSON config. The schedule
+    is planned at startup for the training budget and fixed by the checkpoint."""
+
+    shuffle_shards: int | None = field(
+        default=None, metadata={"argparse_meta": {"metavar": "SEED"}}
+    )
+    """Shuffle V3 replay flushes with this seed. The shuffled extent is fixed at the first
+    launch; a larger budget replays it in repeated, freshly shuffled passes."""
+
+    @property
+    def paired_inputs(self) -> bool:
+        """Whether the training data comes from a V3 cache."""
+        return self.format == 3
+
     def validate(self) -> None:
         """Check reader and loss settings before opening the cache."""
-        if not self.directory:
-            raise ValueError("student_load requires a directory.")
+        if not self.directory and not self.corpus_blend:
+            raise ValueError("student_load requires a directory or corpus_blend.")
+        if self.format not in (1, 2, 3):
+            raise ValueError("student_load.format must be 1, 2 or 3.")
+        if not self.paired_inputs and (self.corpus_blend or self.shuffle_shards is not None):
+            raise ValueError("student_load.corpus_blend and shuffle_shards require format 3.")
         if not 0.0 <= self.loss_alpha <= 1.0:
             raise ValueError("student_load.loss_alpha must be in [0, 1].")
         if self.decode_threads < 1:

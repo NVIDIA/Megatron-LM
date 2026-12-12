@@ -7,9 +7,13 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
-from megatron.training.config.comm_overlap import CommOverlapConfig
-from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
 import torch
+
+from megatron.training.config.comm_overlap import CommOverlapConfig
+from megatron.training.config.mixed_precision import (
+    MixedPrecisionConfig,
+    get_mixed_precision_config,
+)
 
 try:
     import yaml
@@ -667,7 +671,10 @@ class PretrainConfigContainer(ConfigContainerBase):
         offline_kd_cfg = self.offline_distillation
         if offline_kd_cfg is None:
             return
-        if (
+        is_v3_student = (
+            offline_kd_cfg.student_load is not None and offline_kd_cfg.student_load.paired_inputs
+        )
+        if not is_v3_student and (
             self.train.rampup_batch_size is not None
             or self.train.step_batch_size_schedule is not None
             or self.train.decrease_batch_size_if_needed
@@ -686,8 +693,14 @@ class PretrainConfigContainer(ConfigContainerBase):
                 )
         elif self.distillation is not None:
             raise ValueError("student_load cannot be combined with online ModelOpt distillation.")
-        if self.data.dataset is None:
+        if not is_v3_student and self.data.dataset is None:
             raise ValueError("Offline distillation requires cfg.data.dataset for cache identity.")
+        from megatron.training.global_vars import get_args
+
+        if get_args() is None:
+            from megatron.training.distillation.native_config import validate_native_config
+
+            validate_native_config(self)
 
     def _validate_checkpoint(self) -> None:
         """Check the checkpoint format and optimizer policy against the sections that own the
@@ -880,10 +893,19 @@ class PretrainConfigContainer(ConfigContainerBase):
         dataset = self.data.dataset
         if dataset is None:
             return
+        offline = self.offline_distillation
+        validation_only = (
+            offline is not None
+            and offline.student_load is not None
+            and offline.student_load.paired_inputs
+        )
         execution_bound = self.model.transformer.max_seq_length_per_sample
+        # Paired students read training rows from the cache. Their optional dataset
+        # describes validation rows, whose physical width may be shorter.
+        dataset_execution_bound = dataset.sequence_length if validation_only else execution_bound
         if isinstance(dataset, SFTDatasetConfig) and dataset.packed_sequence_length not in (
             None,
-            execution_bound,
+            dataset_execution_bound,
         ):
             raise ValueError(
                 "data.dataset.packed_sequence_length is derived from "
@@ -896,6 +918,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         )
         if (
             fixed_rows
+            and not validation_only
             and not isinstance(self.model, (LLaVAModelConfig, T5ModelConfig, MimoBuildConfig))
             and execution_bound is not None
             and execution_bound != dataset.sequence_length
@@ -908,15 +931,15 @@ class PretrainConfigContainer(ConfigContainerBase):
         if dataset_family_from_type(dataset_type)[0] == "sft":
             if (
                 not isinstance(dataset, SFTDatasetConfig)
-                and execution_bound is not None
-                and execution_bound != dataset.sequence_length
+                and dataset_execution_bound is not None
+                and dataset_execution_bound != dataset.sequence_length
             ):
                 raise ValueError(
                     "Use SFTDatasetConfig for a model execution width distinct from "
                     "dataset.sequence_length; GPTDatasetConfig emits sequence_length tokens."
                 )
             pack_length = (
-                (execution_bound or dataset.sequence_length)
+                (dataset_execution_bound or dataset.sequence_length)
                 if isinstance(dataset, SFTDatasetConfig)
                 else dataset.sequence_length
             )
@@ -1040,6 +1063,12 @@ class PretrainConfigContainer(ConfigContainerBase):
             )
 
     def _finalize(self) -> None:
+        from megatron.training.global_vars import get_args
+
+        if get_args() is None:
+            from megatron.training.distillation.native_config import prepare_native_config
+
+            prepare_native_config(self)
         # Apply convenience configs, if provided, as firstmost step so that model, ddp, 
         # and optimizer precision settings are accurate for the rest of finalization.
         if self.mixed_precision is not None:
@@ -1250,7 +1279,17 @@ class PretrainConfigContainer(ConfigContainerBase):
             if transformer.max_seq_length_per_sample is None:
                 transformer.max_seq_length_per_sample = dataset.sequence_length
             if isinstance(dataset, SFTDatasetConfig):
-                dataset.packed_sequence_length = transformer.max_seq_length_per_sample
+                offline = self.offline_distillation
+                validation_only = (
+                    offline is not None
+                    and offline.student_load is not None
+                    and offline.student_load.paired_inputs
+                )
+                dataset.packed_sequence_length = (
+                    dataset.sequence_length
+                    if validation_only
+                    else transformer.max_seq_length_per_sample
+                )
             dataset.full_validation = self.validation.full_validation
             dataset.multiple_validation_sets = self.validation.multiple_validation_sets
             dataset.data_parallel_size = data_parallel_size

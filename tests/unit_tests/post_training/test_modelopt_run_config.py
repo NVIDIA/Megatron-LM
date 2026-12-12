@@ -1,5 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import os
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
@@ -110,6 +111,61 @@ def test_whole_run_yaml_roundtrip(tmp_path, hybrid, training, kd):
     ) as restore:
         model_hooks.modelopt_setup_hooks(restored.model, restored.checkpoint)
     restore.assert_called_once_with("/replacement", restored.checkpoint)
+
+
+def _save_checkpoint(root, cfg=None, iteration=1):
+    """Write a torch_dist checkpoint's metadata, tracker and, if given, run_config.yaml."""
+    from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
+    from megatron.training.checkpointing import get_checkpoint_name, get_checkpoint_tracker_filename
+    from megatron.training.utils.checkpoint_utils import get_checkpoint_run_config_filename
+
+    path = get_checkpoint_name(str(root), iteration, False, return_base_dir=True)
+    os.makedirs(path)
+    save_config(CheckpointingConfig("torch_dist"), path)
+    if cfg is not None:
+        cfg.to_yaml(get_checkpoint_run_config_filename(path))
+    with open(get_checkpoint_tracker_filename(str(root)), "w") as tracker:
+        tracker.write(str(iteration))
+
+
+def test_saved_model_config_keeps_its_architecture_at_the_launch_layout(tmp_path):
+    saved = mc.modelopt_inference_config_from_args(make_modelopt_test_args(hidden_size=256))
+    saved.model.transformer.context_parallel_size = 2
+    saved.model.transformer.max_seq_length_per_sample = 64
+    _save_checkpoint(tmp_path, saved)
+    args = make_modelopt_test_args(export_default_te_spec=True)
+    args.load = str(tmp_path)
+
+    cfg = mc.modelopt_inference_config_from_args(args)
+
+    transformer = cfg.model.transformer
+    assert transformer.hidden_size == 256  # The checkpoint's architecture, not the CLI's.
+    assert transformer.context_parallel_size == args.context_parallel_size == 1
+    assert transformer.max_seq_length_per_sample == args.seq_length
+    assert cfg.model.transformations.default_te_spec
+
+
+def test_checkpoints_without_a_saved_model_config_are_built_from_the_cli(tmp_path):
+    args = make_modelopt_test_args()
+    args.load = str(tmp_path)
+    assert mc._saved_model_config(args) is None  # No checkpoint yet.
+    _save_checkpoint(tmp_path)
+    assert mc._saved_model_config(args) is None  # A checkpoint without run_config.yaml.
+
+
+def test_saved_model_vocab_size_sets_the_padded_vocabulary():
+    args = make_modelopt_test_args()
+    model = mc.modelopt_model_config_from_args(make_modelopt_test_args())
+    model.vocab_size = 257
+    model.should_pad_vocab = True
+    model.make_vocab_size_divisible_by = 128
+
+    with patch.object(mc, "_saved_model_config", return_value=model):
+        cfg = mc.modelopt_inference_config_from_args(args)
+
+    assert cfg.model is model
+    assert cfg.model.vocab_size == 257
+    assert cfg.tokenizer.padded_vocab_size == 384
 
 
 def test_tokenizer_finalizes_same_model_used_for_build():

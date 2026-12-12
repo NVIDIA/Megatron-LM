@@ -87,12 +87,20 @@ def get_dataset_input_length(dataset: BlendedMegatronDatasetConfig) -> int:
 def get_training_data_sequence_length(cfg: "PretrainConfigContainer") -> int | None:
     """Return the data width for token accounting and batch-size schedules.
 
-    Prefer the dataset's row/pack width. Callback datasets have no dataset config:
+    Paired offline KD owns its training width; its optional dataset is validation-only.
+    Otherwise prefer the dataset's row/pack width. Callback datasets have no dataset config:
     use T5's encoder width, or the model's training width for the other callbacks.
     This is not the expanded model input width used for pipeline buffers.
     """
     from megatron.training.models import T5ModelConfig
 
+    offline = getattr(cfg, "offline_distillation", None)
+    if (
+        offline is not None
+        and offline.student_load is not None
+        and offline.student_load.paired_inputs
+    ):
+        return cfg.model.transformer.max_seq_length_per_sample
     if cfg.data.dataset is not None:
         return get_dataset_input_length(cfg.data.dataset)
     if isinstance(cfg.model, T5ModelConfig):
