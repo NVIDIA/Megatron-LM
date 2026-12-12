@@ -759,13 +759,10 @@ def exchange_loaded_tensors_broadcast(
             if parallelization_group == None
             else torch.distributed.get_global_rank(parallelization_group, rank)
         )
-        # We can do async_op=True only if there is no CPU-copy follow-up
-        torch.distributed.broadcast(
-            local_ten,
-            src=global_src_rank,
-            group=parallelization_group,
-            async_op=orig_device is None,
-        )
+        # Use the synchronous path even for unneeded shards: dropping an async
+        # Work can keep its receive storage alive until a later NCCL collective.
+        # This also makes the temporary storage safe to reuse on the current stream.
+        torch.distributed.broadcast(local_ten, src=global_src_rank, group=parallelization_group)
         # Move tensor back to CPU if originally was on CPU
         if orig_device is not None:
             all_loaded_tensors[shard_id] = local_ten.to(orig_device)
