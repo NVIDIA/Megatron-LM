@@ -1414,7 +1414,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "and FlashInfer's deterministic ragged top-k; the replay covers decode, prefill and mixed steps with tied scores, "
         "windowed score buffers, eager and CUDA-graph replay. Native decode's FlashInfer GVR2 "
         "top-k can vary tied indices, so it runs only outside deterministic mode and rejects "
-        "direct calls in it. Paged Triton prefill and Gluon/Triton decode have exact top-k and "
+        "direct calls in it. The layer's dynamic forward (DSGQACoreAttention.forward_dynamic) "
+        "replays with BF16 index keys through these kernels, and with NVFP4 index keys through "
+        "the FlashInfer key-and-query quantize-and-write whose rows and scales it hands to the "
+        "backend. Paged Triton prefill and Gluon/Triton decode have exact top-k and "
         "training/decode numerical parity coverage in "
         "tests/unit_tests/transformer/experimental_attention_variant/test_dsa_gqa_inference.py, "
         "including empty/ragged requests, causal masks, and graph page-table refresh.",
@@ -1436,13 +1439,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         training_path=False,
         notes="FlashInfer DSA indexer scoring, selection and top-k, trtllm-gen token-sparse "
         "decode, and FA4 union-core prefill of decode, prefill and mixed steps "
-        "(dsa_backend='flashinfer'). gvr_2 and the threshold select may admit different keys "
-        "among scores tied at the top-k cutoff, so steps are bit-exact only in deterministic or "
-        "batch-invariant mode, where every row takes FlashInfer's deterministic ragged top-k "
-        "(ties toward smaller positions) over dense scores; the replay covers tied scores, "
-        "windowed prefill score buffers, eager and CUDA-graph replay. In batch-invariant mode "
-        "the trtllm-gen decode attention runs on enough rows that no row's keys are split "
-        "across CTAs, so a decode row gives the same bits at any batch size (tested).",
+        "(dsa_backend='flashinfer'), and the NVFP4 index-key and query quantize-and-write. "
+        "gvr_2 and the threshold select may admit different keys among scores tied at the top-k "
+        "cutoff, so steps are bit-exact only in deterministic or batch-invariant mode, where "
+        "every row takes FlashInfer's deterministic ragged top-k (ties toward smaller positions) "
+        "over dense scores; the replay covers tied scores, windowed prefill score buffers, eager "
+        "and CUDA-graph replay. In batch-invariant mode the trtllm-gen decode attention runs on "
+        "enough rows that no row's keys are split across CTAs, so a decode row gives the same "
+        "bits at any batch size (tested). NVFP4 index keys are rejected in deterministic mode.",
     ),
     # ---------------------------------------------------------------- DeepSeek sparse attention (TileLang)
     KernelEntry(

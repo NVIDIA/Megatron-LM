@@ -447,6 +447,9 @@ class DummyEngine(DynamicInferenceEngine):
 
         self.step_start_event = unittest.mock.MagicMock()
         self.step_end_event = unittest.mock.MagicMock()
+        self._step_timing_events = [
+            (unittest.mock.MagicMock(), unittest.mock.MagicMock()) for _ in range(2)
+        ]
 
         # ZMQ-based world barrier (async-friendly, no NCCL).
         self.zmq_context = zmq.Context()

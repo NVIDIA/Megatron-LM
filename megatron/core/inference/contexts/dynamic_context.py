@@ -39,6 +39,7 @@ from megatron.core.transformer.moe.token_dispatcher_inference import (
     NCCLAllGatherDispatcher,
     NVLSAllGatherVDispatcher,
 )
+from megatron.core.tuning import use_deterministic_mode
 from megatron.core.utils import deprecate_args
 from megatron.core.utils import divide as core_divide
 from megatron.core.utils import get_pg_rank, get_pg_size, internal_api
@@ -480,10 +481,25 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             getattr(model_config, "dsa_indexer_head_dim", 0) if self.cache_dsa_indexer_keys else 0
         )
         self.dsa_metadata: Optional[Union[DSAMetadata, FlashInferDSAMetadata]] = None
+        self.dsa_indexer_key_dtype = "bf16"
         if self.cache_dsa_indexer_keys:
             self.dsa_backend = inference_config.dsa_backend
             if self.dsa_backend not in ("triton", "flashinfer"):
                 raise ValueError(f"Unknown DSA inference backend {self.dsa_backend!r}.")
+            if inference_config.num_speculative_tokens and self.dsa_backend != "flashinfer":
+                raise NotImplementedError(
+                    "Speculative decoding with DSA sparse attention needs "
+                    "dsa_backend='flashinfer'; the triton backend decodes one token per request."
+                )
+            # NVFP4 index keys are quantized at cache-write time; only FlashInfer scores them.
+            self.dsa_indexer_key_dtype = inference_config.dsa_indexer_key_dtype
+            if self.dsa_indexer_key_dtype == "nvfp4" and (
+                self.dsa_backend != "flashinfer" or self.dsa_indexer_head_dim != 128
+            ):
+                raise ValueError(
+                    "NVFP4 DSA index keys need dsa_backend='flashinfer' and an indexer head dim "
+                    "of 128."
+                )
         if self.cache_mla_latent:
             assert (
                 inference_config.block_size_tokens == 64
@@ -509,6 +525,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.dsa_index_topk = model_config.dsa_indexer_topk
 
         self.batch_invariant_mode = model_config.batch_invariant_mode
+        if self.dsa_indexer_key_dtype == "nvfp4" and (
+            self.batch_invariant_mode or use_deterministic_mode()
+        ):
+            from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
+
+            raise ValueError(dsa_gqa_flashinfer.NVFP4_BATCH_INVARIANT_ERROR)
         self.num_speculative_tokens = inference_config.num_speculative_tokens
         assert self.num_speculative_tokens < inference_config.block_size_tokens, (
             f"num_speculative_tokens ({self.num_speculative_tokens}) must be < "
@@ -737,10 +759,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             )
         if self.cache_dsa_indexer_keys:
             self.block_size_bytes += (
-                kv_dtype_size_bytes
-                * self.num_kv_cache_planes
+                self.num_kv_cache_planes
                 * self.block_size_tokens
-                * self.dsa_indexer_head_dim
+                * self._dsa_index_key_bytes(kv_dtype_size_bytes)
             )
         assert self.block_size_bytes > 0
 
@@ -1362,7 +1383,22 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 dtype=self.params_dtype,
                 device=torch.cuda.current_device(),
             )
-        if self.cache_dsa_indexer_keys:
+        if self.cache_dsa_indexer_keys and self.dsa_indexer_key_dtype == "nvfp4":
+            from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
+
+            dsa_gqa_flashinfer.require_flashinfer_dsa("nvfp4")
+            # Per layer and block: its 64-key pages of packed NVFP4 keys, then their scales.
+            self.dsa_memory_buffer = torch.empty(
+                (
+                    self.num_kv_cache_planes,
+                    *dsa_gqa_flashinfer.nvfp4_index_cache_shape(
+                        self.kv_block_allocator.pool_size, self.block_size_tokens
+                    ),
+                ),
+                dtype=torch.uint8,
+                device=torch.cuda.current_device(),
+            )
+        elif self.cache_dsa_indexer_keys:
             self.dsa_memory_buffer = torch.empty(
                 (
                     self.num_kv_cache_planes,
@@ -2003,6 +2039,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     max_sequence_length=self.max_sequence_length,
                     query_heads=self.dsa_query_heads,
                     index_topk=self.dsa_index_topk,
+                    # A speculative-decoding verify step adds 1 + k rows per decode request.
+                    decode_tokens=1 + self.num_speculative_tokens,
                     union_key_limits=dsa_gqa_flashinfer.union_key_limits(
                         torch.cuda.current_device(), self.dsa_query_heads, self.dsa_index_topk
                     ),
@@ -2470,10 +2508,35 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 self.active_attn_metadata["mha_metadata"].state_data["block_table"],
             )
 
-    def append_dsa_key_cache(self, layer_number: int, key: Tensor) -> None:
-        """Append learned simplified-indexer keys to their paged cache."""
+    def _dsa_layer_slot(self, layer_number: int) -> int:
+        """The index-key cache plane of a layer: the MTP draft plane during MTP forwards, as for
+        the KV cache (see `append_key_value_cache`)."""
+        if self.mtp_metadata.forward_active:
+            return self.mtp_kv_layer_slot
+        return self.layer_map[layer_number - 1]
+
+    def _dsa_index_key_bytes(self, kv_dtype_size_bytes: int) -> int:
+        """Bytes of one cached DSA index key (with its scales, for NVFP4)."""
+        if self.dsa_indexer_key_dtype == "nvfp4":
+            from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
+
+            return dsa_gqa_flashinfer.NVFP4_KEY_BYTES + dsa_gqa_flashinfer.NVFP4_SCALES
+        return kv_dtype_size_bytes * self.dsa_indexer_head_dim
+
+    def append_dsa_key_cache(
+        self, layer_number: int, key: Tensor, query: Optional[Tensor] = None
+    ) -> Optional[Tuple[Tensor, Tensor]]:
+        """Append learned simplified-indexer keys to their paged cache.
+
+        With NVFP4 index keys, the keys are quantized as they are written, and the step's indexer
+        queries ``query`` are quantized to NVFP4 in the same launch.
+
+        Returns:
+            With NVFP4 keys, the packed NVFP4 queries ``[T, Di/2]`` and their E4M3 scale bytes
+            ``[T, Di/16]``; otherwise None.
+        """
         assert self.cache_dsa_indexer_keys, "DSA indexer key cache is not enabled."
-        attention_layer_number = self.layer_map[layer_number - 1]
+        attention_layer_number = self._dsa_layer_slot(layer_number)
         block_idx = self.gpu_view.token_to_block_idx[: self.padded_active_token_count]
         local_kv_seq_idx = self.gpu_view.token_to_local_position_within_kv_block[
             : self.padded_active_token_count
@@ -2486,14 +2549,27 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             assert key.size(1) == 1
             key = key.squeeze(1)
 
+        if self.dsa_indexer_key_dtype == "nvfp4":
+            from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
+
+            assert query is not None, "NVFP4 DSA index keys quantize the indexer queries too."
+            return dsa_gqa_flashinfer.write_nvfp4_index_keys(
+                key[: self.padded_active_token_count],
+                query.reshape(query.size(0), self.dsa_indexer_head_dim),
+                self.dsa_memory_buffer[attention_layer_number],
+                block_idx,
+                local_kv_seq_idx,
+            )
         self.dsa_memory_buffer[attention_layer_number, block_idx, local_kv_seq_idx] = key[
             : self.padded_active_token_count
         ]
+        return None
 
     def dsa_key_cache(self, layer_number: int) -> Tuple[Tensor, Tensor]:
-        """Return a layer's learned indexer-key cache and active block table."""
+        """Return a layer's learned indexer-key cache (with NVFP4 index keys, the layer's uint8
+        NVFP4 cache) and active block table."""
         assert self.cache_dsa_indexer_keys, "DSA indexer key cache is not enabled."
-        attention_layer_number = self.layer_map[layer_number - 1]
+        attention_layer_number = self._dsa_layer_slot(layer_number)
         assert self.active_attn_metadata is not None
         return (
             self.dsa_memory_buffer[attention_layer_number],
@@ -3458,11 +3534,17 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self._pending_mamba_restores.clear()
 
         # Batch-zero newly allocated Mamba slots.
+        # Sync-free: the slot list is staged in pinned memory and copied asynchronously, and
+        # `index_fill_` passes the zero as a kernel argument. Building the index on the device
+        # from a Python list, or assigning a Python scalar through an index tensor, is a blocking
+        # H2D that synchronizes the host with all queued work (every EP dummy step zeroes its
+        # dummy request's slot here).
         if self._pending_mamba_zeros:
             device = self.mamba_conv_states.device
-            indices = torch.tensor(self._pending_mamba_zeros, dtype=torch.long, device=device)
-            self.mamba_conv_states[:, indices] = 0.0
-            self.mamba_ssm_states[:, indices] = 0.0
+            indices = torch.tensor(self._pending_mamba_zeros, dtype=torch.long, pin_memory=True)
+            indices = indices.to(device, non_blocking=True)
+            self.mamba_conv_states.index_fill_(1, indices, 0.0)
+            self.mamba_ssm_states.index_fill_(1, indices, 0.0)
             self._pending_mamba_zeros.clear()
 
     def transfer_bookkeeping_to_gpu(

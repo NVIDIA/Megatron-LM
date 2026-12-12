@@ -20,6 +20,7 @@ import torch
 
 from tests.unit_tests.determinism.kernels.harness import (
     assert_replays_bit_exact,
+    bytes_equal,
     count_differing_replays,
     seeded,
 )
@@ -1616,3 +1617,174 @@ def test_dsa_gqa_deterministic_rows_replay(query_lengths, kv_lengths, num_decode
     assert_replays_bit_exact(replay, (), backward=False, what="DSA rows graph")
     # Native decode's FlashInfer scratch is never allocated.
     assert metadata.topk_workspace is None
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize("index_key_dtype", ["bf16", "nvfp4"])
+def test_dsa_gqa_layer_dynamic_forward_replays(index_key_dtype, monkeypatch):
+    """The layer's dynamic forward (``DSGQACoreAttention.forward_dynamic``) writes the step's
+    indexer keys through the context's ``append_dsa_key_cache`` and replays bit-exactly.
+
+    A mixed step (two decode rows, one prefill request, padding tokens on the dummy block).
+    BF16 index keys: the keys are written as they are and the BF16 indexer queries go to the
+    deterministic Triton backend, so the step equals the backend called on a cache written
+    beforehand. NVFP4 index keys: the same write quantizes the keys into the NVFP4 cache and the
+    indexer queries into NVFP4 rows, and the backend receives those rows and their scales; the
+    backend is recorded rather than run, since FlashInfer's NVFP4 selection is not bit-exact
+    (``dsa_gqa_flashinfer.NVFP4_BATCH_INVARIANT_ERROR``).
+    """
+    from types import MethodType
+
+    from megatron.core.inference.contexts.attention_context.dsa_metadata import DSAMetadata
+    from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
+    from megatron.core.transformer.experimental_attention_variant import dsa_gqa, dsa_gqa_flashinfer
+    from megatron.core.tuning import policy as tuning_policy
+
+    nvfp4 = index_key_dtype == "nvfp4"
+    if nvfp4 and not (
+        torch.cuda.get_device_capability()[0] >= 10 and dsa_gqa_flashinfer.HAVE_FLASHINFER_DSA_NVFP4
+    ):
+        pytest.skip(
+            "FlashInfer's NVFP4 indexer kernels need Blackwell and FlashInfer's DSA kernels"
+        )
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
+    seeded()
+    heads, groups, head_dim, index_dim, hidden, topk = 16, 2, 128, 128, 1024, 512
+    page_size, bound = 256, 4096
+    query_lengths, kv_lengths = [1, 1, 300], [2600, 9, 900]
+    requests, tokens = len(query_lengths) + 1, sum(query_lengths) + 3
+    max_pages = bound // page_size
+    num_pages = requests * max_pages
+    dummy = num_pages  # One more page, which no request's table maps, takes the padding tokens.
+    table = torch.randperm(num_pages, device="cuda").view(requests, max_pages).to(torch.int32)
+    block_idx = torch.full((tokens,), dummy, dtype=torch.int64)
+    positions = torch.zeros(tokens, dtype=torch.int64)
+    token = 0
+    for request, (q_len, kv_len) in enumerate(zip(query_lengths, kv_lengths)):
+        pos = torch.arange(kv_len - q_len, kv_len)
+        block_idx[token : token + q_len] = table[request].cpu().long()[pos // page_size]
+        positions[token : token + q_len] = pos % page_size
+        token += q_len
+    block_idx, positions = block_idx.cuda(), positions.cuda()
+
+    keys = torch.randn(dummy + 1, page_size, groups, head_dim, device="cuda", dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    # Four distinct cached keys, so most scores tie at the top-k cutoff.
+    distinct = torch.randn(4, index_dim, device="cuda", dtype=torch.bfloat16)
+    if nvfp4:
+        index_cache = torch.zeros(
+            dsa_gqa_flashinfer.nvfp4_index_cache_shape(dummy + 1, page_size),
+            device="cuda",
+            dtype=torch.uint8,
+        )
+    else:
+        index_cache = distinct[torch.randint(0, 4, (dummy + 1, page_size), device="cuda")]
+    query = torch.randn(tokens, heads, head_dim, device="cuda", dtype=torch.bfloat16)
+    hidden_states = torch.randn(tokens, 1, hidden, device="cuda", dtype=torch.bfloat16)
+    w_q, w_k = (
+        torch.randn(hidden, index_dim, device="cuda", dtype=torch.bfloat16) * hidden**-0.5
+        for _ in range(2)
+    )
+
+    def forward_qk_dynamic(hidden_states, use_rope, inference_context):
+        h = hidden_states.reshape(hidden_states.size(0), hidden)
+        return (h @ w_q).view(-1, 1, 1, index_dim), (h @ w_k).view(-1, 1, 1, index_dim)
+
+    layer = SimpleNamespace(
+        training=False,
+        config=SimpleNamespace(dsa_fwd_use_dense_attn=False, dsa_indexer_mode="simplified"),
+        indexer=SimpleNamespace(forward_qk_dynamic=forward_qk_dynamic, index_topk=topk),
+        softmax_scale=head_dim**-0.5,
+    )
+
+    metadata = DSAMetadata(max_requests=requests, max_tokens=tokens)
+    metadata.update(
+        query_lengths,
+        kv_lengths,
+        num_decode_requests=2,
+        padded_tokens=tokens,
+        padded_requests=requests,
+        decode_only=False,
+    )
+    metadata.transfer(table, non_blocking=False)
+    context = SimpleNamespace(
+        dsa_backend="flashinfer" if nvfp4 else "triton",
+        num_speculative_tokens=0,
+        dsa_metadata=metadata,
+        max_sequence_length=bound,
+        using_cuda_graph_this_step=lambda: False,
+        batch_invariant_mode=False,
+        cache_dsa_indexer_keys=True,
+        dsa_indexer_key_dtype=index_key_dtype,
+        dsa_indexer_head_dim=index_dim,
+        padded_active_token_count=tokens,
+        gpu_view=SimpleNamespace(
+            token_to_block_idx=block_idx, token_to_local_position_within_kv_block=positions
+        ),
+        active_attn_metadata={"mha_metadata": SimpleNamespace(state_data={"block_table": table})},
+        _dsa_layer_slot=lambda layer_number: 0,
+    )
+    context.append_dsa_key_cache = MethodType(DynamicInferenceContext.append_dsa_key_cache, context)
+    context.dsa_key_cache = MethodType(DynamicInferenceContext.dsa_key_cache, context)
+
+    if nvfp4:
+
+        def record(*, index_query, index_key_cache, index_query_scales=None, **kwargs):
+            assert index_query_scales is not None, "NVFP4 query scales did not reach the backend"
+            assert index_key_cache.data_ptr() == context.dsa_memory_buffer[0].data_ptr()
+            return index_query, index_query_scales, index_key_cache
+
+        monkeypatch.setattr(dsa_gqa, "dsa_inference_attention", lambda backend: record)
+
+    def step(hidden_states, index_cache):
+        context.dsa_memory_buffer = index_cache.unsqueeze(0)
+        return dsa_gqa.DSGQACoreAttention.forward_dynamic(
+            layer,
+            query=query,
+            key_cache=keys,
+            value_cache=values,
+            hidden_states=hidden_states,
+            inference_context=context,
+            packed_seq_params=None,
+            provider_layer_number=1,
+            block_table=table,
+        )
+
+    inputs = dict(hidden_states=hidden_states, index_cache=index_cache)
+    ref, _ = assert_replays_bit_exact(
+        step,
+        inputs,
+        backward=False,
+        contention=True,
+        what=f"DSA layer dynamic forward ({index_key_dtype} index keys)",
+    )
+
+    index_q, index_k = forward_qk_dynamic(hidden_states, False, context)
+    written = index_cache.clone()
+    if nvfp4:
+        packed, scales = dsa_gqa_flashinfer.write_nvfp4_index_keys(
+            index_k.view(tokens, index_dim),
+            index_q.view(tokens, index_dim),
+            written,
+            block_idx,
+            positions,
+        )
+        assert packed.dtype == scales.dtype == torch.uint8
+        assert (packed.shape, scales.shape) == ((tokens, index_dim // 2), (tokens, index_dim // 16))
+        expected = (packed, scales, written)
+        for name, want in zip(("out[0]", "out[1]", "out[2]"), expected):
+            assert bytes_equal(ref[name], want), f"NVFP4 {name} differs from a direct write"
+        assert not torch.equal(written, index_cache), "the step wrote no NVFP4 keys"
+    else:
+        written[block_idx, positions] = index_k.view(tokens, index_dim)
+        expected = dsa_gqa.dsa_inference_attention("triton")(
+            query=query.unsqueeze(1),
+            key_cache=keys,
+            value_cache=values,
+            index_query=index_q,
+            index_key_cache=written,
+            inference_context=context,
+            index_topk=topk,
+            softmax_scale=head_dim**-0.5,
+        )
+        assert bytes_equal(ref["out"], expected), "BF16 step differs from the backend's own call"

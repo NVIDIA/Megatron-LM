@@ -68,9 +68,84 @@ requires_flashinfer_dsa = pytest.mark.skipif(
 )
 
 
+requires_flashinfer_nvfp4 = pytest.mark.skipif(
+    not torch.cuda.is_available()
+    or not _flashinfer_supported()
+    or not dsa_gqa_flashinfer.HAVE_FLASHINFER_DSA_NVFP4,
+    reason="FlashInfer's NVFP4 indexer kernels are not installed or not supported on this device",
+)
+INDEX_KEY_DTYPES = ["bf16", pytest.param("nvfp4", marks=requires_flashinfer_nvfp4)]
+
+# E2M1 values by their 4-bit code (sign in bit 3).
+E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _dequantize_nvfp4(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """FP32 values of NVFP4 rows: packed uint8 ``[..., Di/2]`` (element 2i in the low nibble of
+    byte i) and E4M3 scale bytes ``[..., Di/16]``."""
+    table = torch.tensor(E2M1_VALUES, device=packed.device)
+    table = torch.cat((table, -table))
+    codes = torch.stack((packed & 0xF, packed >> 4), dim=-1).flatten(-2).long()
+    block_scales = scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+    return table[codes] * block_scales
+
+
+def _quantize_nvfp4_reference(x: torch.Tensor):
+    """An independent NVFP4 quantizer of ``[..., Di]`` rows: a scale per 16 values, E4M3 of their
+    amax over 6 (no global scale), and each value times the scale's reciprocal rounded to the
+    nearest E2M1 value, ties to even (saturating at 6). Returns the dequantized values and the
+    scale bytes."""
+    blocks = x.float().unflatten(-1, (-1, 16))
+    scale = (blocks.abs().amax(-1) / 6.0).to(torch.float8_e4m3fn)
+    factor = scale.float()
+    inverse = torch.where(factor > 0, 1.0 / factor, torch.zeros_like(factor))
+    scaled = (blocks * inverse[..., None]).clamp(-6.0, 6.0)
+    grid = torch.tensor(E2M1_VALUES, device=x.device, dtype=torch.float64)
+    distance = (scaled.abs().double()[..., None] - grid).abs()
+    # Ties go to the even code (0, 1, 2 and 4 have an even mantissa); FP32 distances that are not
+    # tied differ by far more than this.
+    odd = torch.arange(len(E2M1_VALUES), device=x.device) % 2
+    nearest = grid[(distance + odd * 1e-12).argmin(-1)].float()
+    values = (nearest.copysign(scaled) * factor[..., None]).flatten(-2)
+    return values, scale.view(torch.uint8)
+
+
+def _nvfp4_cache_values(cache: torch.Tensor, blocks: int, block_size: int) -> torch.Tensor:
+    """Dequantized keys ``[blocks, block_size, Di]`` of an NVFP4 index-key cache."""
+    keys, scales = dsa_gqa_flashinfer.nvfp4_index_pages(cache)
+    return _dequantize_nvfp4(keys, scales).view(blocks, block_size, -1)
+
+
+def _write_all_nvfp4(index_keys: torch.Tensor, index_query: torch.Tensor, cache: torch.Tensor):
+    """Quantize every key of a ``[blocks, block_size, Di]`` BF16 cache into ``cache`` and the
+    queries into NVFP4 rows, through the context's write path."""
+    blocks, block_size, _ = index_keys.shape
+    token = torch.arange(blocks * block_size, device=index_keys.device)
+    return dsa_gqa_flashinfer.write_nvfp4_index_keys(
+        index_keys.view(blocks * block_size, -1),
+        index_query,
+        cache,
+        token // block_size,
+        token % block_size,
+    )
+
+
 @pytest.fixture(scope="module", autouse=True)
 def initialize_distributed():
     Utils.initialize_distributed()
+
+
+@pytest.fixture(autouse=True)
+def default_deterministic_mode(monkeypatch):
+    """Run every test in the process default (non-deterministic) mode.
+
+    Importing ``tests.unit_tests.determinism.kernels`` turns deterministic mode on for the whole
+    process, and deterministic mode rejects NVFP4 index keys, so these tests must not inherit it
+    when both test packages run in one pytest process.
+    """
+    from megatron.core.tuning import policy as tuning_policy
+
+    monkeypatch.setattr(tuning_policy, "_deterministic_override", None)
 
 
 def _rows_of(query_lengths, kv_lengths):
@@ -83,10 +158,14 @@ def _rows_of(query_lengths, kv_lengths):
 
 
 def _reference_rows(
-    query, index_query, keys, values, index_keys, table, requests, lengths, topk=TOPK
+    query, index_query, keys, values, index_keys, table, requests, lengths, tied=None, topk=TOPK
 ):
     """Exact float64 top-k selection of each row's causal keys, ties broken toward smaller
-    positions, then attention over them."""
+    positions, then attention over them.
+
+    Rows whose top-k boundary is a tie (the k-th and (k+1)-th largest scores are equal) have no
+    unique selection outside deterministic mode; their indices are appended to ``tied`` when it
+    is given."""
     page_size, head_dim = keys.size(1), keys.size(-1)
     out = torch.zeros(query.shape, dtype=torch.float32, device=query.device)
     for row, (request, length) in enumerate(zip(requests, lengths)):
@@ -94,6 +173,10 @@ def _reference_rows(
         pages = table[request, positions // page_size].long()
         slots = positions % page_size
         scores = index_keys[pages, slots].double() @ index_query[row].double()
+        if tied is not None and length > topk:
+            boundary = scores.topk(topk + 1).values
+            if boundary[-1] == boundary[-2]:
+                tied.append(row)
         selected = scores.sort(descending=True, stable=True).indices[: min(topk, length)]
         k = keys[pages[selected], slots[selected], 0].float()
         v = values[pages[selected], slots[selected], 0].float()
@@ -103,20 +186,39 @@ def _reference_rows(
 
 
 @requires_flashinfer_dsa
+@pytest.mark.parametrize("index_key_dtype", INDEX_KEY_DTYPES)
 @pytest.mark.parametrize(
-    "decode_only, padded_prefill",
-    [(True, None), (False, None), (False, 2), pytest.param(False, "many", id="many-prefills")],
+    "decode_only, padded_prefill, decode_tokens",
+    [
+        (True, None, 1),
+        (False, None, 1),
+        (False, 2, 1),
+        pytest.param(False, "many", 1, id="many-prefills"),
+        # Speculative-decoding verify steps: decode requests add 1 + 2 draft rows.
+        pytest.param(True, None, 3, id="speculative-decode-only"),
+        pytest.param(False, None, 3, id="speculative-mixed"),
+    ],
 )
-def test_flashinfer_replays_in_cuda_graph(decode_only, padded_prefill):
+def test_flashinfer_replays_in_cuda_graph(
+    decode_only, padded_prefill, decode_tokens, index_key_dtype
+):
     """A captured layer, replayed for new batches of one padded size (new keys, queries, tables
     and lengths, plan buffers refilled in place), matches an exact PyTorch reference, and
-    padding rows stay zero."""
+    padding rows stay zero. With NVFP4 index keys the captured region also quantizes the keys
+    and queries, and the reference selects by the dequantized NVFP4 scores. With speculative
+    decoding each decode request's rows take the decode path with their own causal key counts."""
+    nvfp4 = index_key_dtype == "nvfp4"
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(71)
     page_size, bound = 256, 9216
+    d = decode_tokens
     if decode_only:
-        padded_rows = padded_requests = 4
-        batches = [([1, 1, 1], [700, 9000, 2600]), ([1, 1, 1, 1], [9000, 513, 4000, 1])]
+        padded_requests = 4
+        padded_rows = padded_requests * d
+        batches = [([d] * 3, [700, 9000, 2600]), ([d] * 4, [9000, 513, 4000, d])]
+    elif d > 1:
+        padded_rows, padded_requests = 640, 4
+        batches = [([d, d, 300, 37], [700, 9000, 3000, 37]), ([d, 520], [8000, 9000])]
     elif padded_prefill == "many":
         # Hundreds of short prefills: their tiles hold over 65,535 rows, more than one sample
         # top-k launch takes, while the compacted per-row kernels see only the 640 rows.
@@ -131,10 +233,17 @@ def test_flashinfer_replays_in_cuda_graph(decode_only, padded_prefill):
     keys = torch.randn(num_pages, page_size, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
     values = torch.randn_like(keys)
     index_keys = torch.randn(num_pages, page_size, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    nvfp4_cache = torch.zeros(
+        dsa_gqa_flashinfer.nvfp4_index_cache_shape(num_pages, page_size),
+        device=device,
+        dtype=torch.uint8,
+    )
     table = torch.zeros(padded_requests, max_pages, device=device, dtype=torch.int32)
     query = torch.zeros(padded_rows, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
     index_query = torch.zeros(padded_rows, INDEX_DIM, device=device, dtype=torch.bfloat16)
-    sizes = dsa_gqa_flashinfer.plan_sizes(padded_rows, padded_requests, decode_only, padded_prefill)
+    sizes = dsa_gqa_flashinfer.plan_sizes(
+        padded_rows, padded_requests, decode_only, padded_prefill, d
+    )
     empty = dsa_gqa_flashinfer.build_step_plan(
         [1],
         [1],
@@ -143,6 +252,7 @@ def test_flashinfer_replays_in_cuda_graph(decode_only, padded_prefill):
         decode_only=decode_only,
         heads=NUM_HEADS,
         padded_prefill_requests=padded_prefill,
+        decode_tokens=d,
     )
     buffers = {
         name: torch.zeros(len(v), device=device, dtype=torch.int32) for name, v in empty.items()
@@ -171,6 +281,7 @@ def test_flashinfer_replays_in_cuda_graph(decode_only, padded_prefill):
             decode_only=decode_only,
             heads=NUM_HEADS,
             padded_prefill_requests=padded_prefill,
+            decode_tokens=d,
         )
         for name, values_np in arrays.items():
             buffers[name].copy_(torch.from_numpy(values_np))
@@ -185,16 +296,32 @@ def test_flashinfer_replays_in_cuda_graph(decode_only, padded_prefill):
         dsa_gqa_flashinfer.fill_page_table(table, page_size, page_table)
         return real
 
+    nvfp4_query = []
+
     def attend():
+        if not nvfp4:
+            return dsa_gqa_flashinfer.flashinfer_sparse_attention(
+                query=query,
+                key_cache=keys,
+                value_cache=values,
+                index_query=index_query,
+                index_key_cache=index_keys,
+                plan=plan,
+                index_topk=TOPK,
+                softmax_scale=HEAD_DIM**-0.5,
+            )
+        packed, scales = _write_all_nvfp4(index_keys, index_query, nvfp4_cache)
+        nvfp4_query[:] = [packed, scales]
         return dsa_gqa_flashinfer.flashinfer_sparse_attention(
             query=query,
             key_cache=keys,
             value_cache=values,
-            index_query=index_query,
-            index_key_cache=index_keys,
+            index_query=packed,
+            index_key_cache=nvfp4_cache,
             plan=plan,
             index_topk=TOPK,
             softmax_scale=HEAD_DIM**-0.5,
+            index_query_scales=scales,
         )
 
     fill(*batches[0])
@@ -211,10 +338,30 @@ def test_flashinfer_replays_in_cuda_graph(decode_only, padded_prefill):
         real = fill(query_lengths, kv_lengths)
         graph.replay()
         requests, lengths = _rows_of(query_lengths, kv_lengths)
+        selector_query, selector_keys = index_query, index_keys
+        if nvfp4:
+            selector_query = _dequantize_nvfp4(*nvfp4_query)
+            selector_keys = _nvfp4_cache_values(nvfp4_cache, num_pages, page_size)
+        tied = []
         expected = _reference_rows(
-            query[:real], index_query[:real], keys, values, index_keys, table, requests, lengths
+            query[:real],
+            selector_query[:real],
+            keys,
+            values,
+            selector_keys,
+            table,
+            requests,
+            lengths,
+            tied,
         )
-        torch.testing.assert_close(graph_output[:real].float(), expected, atol=2e-2, rtol=2e-2)
+        # NVFP4 scores take few distinct values, so a row's top-k boundary can be a tie, which
+        # the kernels may break either way; compare the rows with a unique selection.
+        unique = torch.ones(real, dtype=torch.bool, device=device)
+        unique[tied] = False
+        assert len(tied) <= 0.05 * real, f"{len(tied)} of {real} rows tie at the top-k boundary"
+        torch.testing.assert_close(
+            graph_output[:real][unique].float(), expected[unique], atol=2e-2, rtol=2e-2
+        )
         assert torch.count_nonzero(graph_output[real:]) == 0
 
 
@@ -264,11 +411,13 @@ PADDING_CASES = {
 
 
 @requires_flashinfer_dsa
+@pytest.mark.parametrize("index_key_dtype", INDEX_KEY_DTYPES)
 @pytest.mark.parametrize("case", list(PADDING_CASES))
-def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case):
+def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case, index_key_dtype):
     """Padding rows come out exactly zero and live rows match the exact reference, with NaN in
     every cache slot past a request's keys, in padding requests' pages and unused page-table
-    entries, in the padding rows' queries, and in the allocator's free memory."""
+    entries, in the padding rows' queries, and in the allocator's free memory. NVFP4 index keys
+    poison those slots with NaN scales."""
     query_lengths, kv_lengths, padded_rows, padded_requests, decode_only = PADDING_CASES[case]
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(len(case))
@@ -286,11 +435,13 @@ def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case):
     )
     table = torch.randperm(num_pages - 1, device=device, dtype=torch.int32)
     table = table.view(padded_requests, max_pages)
+    written = []
     for request, kv_len in enumerate(kv_lengths):
         used = -(-kv_len // page_size)
         table[request, used:] = dummy  # Unused entries: -1 in the block table, then dummy.
         flat = table[request, :used, None] * page_size + torch.arange(page_size, device=device)
         slots = flat.flatten()[:kv_len].long()
+        written.append(slots)
         keys.view(-1, 1, HEAD_DIM)[slots] = torch.randn_like(keys.view(-1, 1, HEAD_DIM)[slots])
         values.view(-1, 1, HEAD_DIM)[slots] = torch.randn_like(keys.view(-1, 1, HEAD_DIM)[slots])
         index_keys.view(-1, INDEX_DIM)[slots] = torch.randn_like(
@@ -332,25 +483,62 @@ def test_padding_rows_are_zero_and_unwritten_cache_is_never_read(case):
         **{name: torch.from_numpy(v).to(device) for name, v in arrays.items()},
     )
 
+    selector_query, selector_keys, index_kwargs = index_query, index_keys, {}
+    if index_key_dtype == "nvfp4":
+        # Every byte 0xFF: E4M3 scale bytes of NaN wherever no key was written.
+        cache = torch.full(
+            dsa_gqa_flashinfer.nvfp4_index_cache_shape(num_pages, page_size),
+            0xFF,
+            device=device,
+            dtype=torch.uint8,
+        )
+        slots = torch.cat(written)
+        packed, scales = dsa_gqa_flashinfer.write_nvfp4_index_keys(
+            index_keys.view(-1, INDEX_DIM)[slots],
+            index_query,
+            cache,
+            slots // page_size,
+            slots % page_size,
+        )
+        index_kwargs = dict(index_query=packed, index_key_cache=cache, index_query_scales=scales)
+        selector_query = _dequantize_nvfp4(packed, scales)
+        selector_keys = _nvfp4_cache_values(cache, num_pages, page_size)
+    else:
+        index_kwargs = dict(index_query=index_query, index_key_cache=index_keys)
+
     _poison_allocator(device)
     output = dsa_gqa_flashinfer.flashinfer_sparse_attention(
         query=query,
         key_cache=keys,
         value_cache=values,
-        index_query=index_query,
-        index_key_cache=index_keys,
         plan=plan,
         index_topk=TOPK,
         softmax_scale=HEAD_DIM**-0.5,
+        **index_kwargs,
     )
     assert output.shape[0] == padded_rows
     assert torch.isfinite(output).all(), "NaN from an unwritten slot or padding reached the output"
     assert torch.count_nonzero(output[real:]) == 0
     requests, lengths = _rows_of(query_lengths, kv_lengths)
+    tied = []
     expected = _reference_rows(
-        query[:real], index_query[:real], keys, values, index_keys, table, requests, lengths
+        query[:real],
+        selector_query[:real],
+        keys,
+        values,
+        selector_keys,
+        table,
+        requests,
+        lengths,
+        tied,
     )
-    torch.testing.assert_close(output[:real].float(), expected, atol=2e-2, rtol=2e-2)
+    # NVFP4 scores can tie at a row's top-k boundary, which the kernels may break either way;
+    # compare the rows with a unique selection.
+    unique = torch.ones(real, dtype=torch.bool, device=device)
+    unique[tied] = False
+    torch.testing.assert_close(
+        output[:real][unique].float(), expected[unique], atol=2e-2, rtol=2e-2
+    )
 
 
 # Dynamic inference context and attention layer.
@@ -370,19 +558,205 @@ def _inference_config(**overrides) -> InferenceConfig:
     return InferenceConfig(**kwargs)
 
 
-def test_speculative_decode_steps_are_rejected():
-    context = SimpleNamespace(num_speculative_tokens=2)
-    with pytest.raises(NotImplementedError, match="MTP speculative decoding"):
-        dsa_gqa_flashinfer.dynamic_sparse_attention(
-            query=None,
-            key_cache=None,
-            value_cache=None,
-            index_query=None,
-            index_key_cache=None,
-            inference_context=context,
-            index_topk=TOPK,
-            softmax_scale=HEAD_DIM**-0.5,
+def test_speculative_decoding_needs_the_flashinfer_backend():
+    """The triton backend decodes one token per request, so a context with speculative decoding
+    is rejected when built; the flashinfer backend plans 1 + k rows per decode request."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        with pytest.raises(NotImplementedError, match="dsa_backend='flashinfer'"):
+            DynamicInferenceContext(
+                model_config=_config(),
+                inference_config=_inference_config(block_size_tokens=256, num_speculative_tokens=2),
+            )
+        if _flashinfer_supported():
+            context = DynamicInferenceContext(
+                model_config=_config(),
+                inference_config=_inference_config(
+                    dsa_backend="flashinfer", block_size_tokens=256, num_speculative_tokens=2
+                ),
+            )
+            assert context.dsa_metadata.decode_tokens == 3
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@requires_flashinfer_dsa
+@pytest.mark.parametrize("index_key_dtype", INDEX_KEY_DTYPES)
+def test_mtp_forwards_stage_their_dsa_plan(index_key_dtype):
+    """MTP draft and graphed-commit forwards stage a decode-path plan on the GPU (one row per
+    request, then num_speculative_tokens causal rows per request), and their index keys, BF16 or
+    NVFP4, go to the MTP draft plane."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        context = DynamicInferenceContext(
+            model_config=_config(mtp_num_layers=1, mtp_use_repeated_layer=True),
+            inference_config=_inference_config(
+                dsa_backend="flashinfer",
+                dsa_indexer_key_dtype=index_key_dtype,
+                block_size_tokens=256,
+                num_speculative_tokens=2,
+            ),
         )
+        assert context.enable_mtp_kv_cache
+        assert context.dsa_memory_buffer.size(0) == context.num_attention_layers == 2
+        padded = 4
+        context.mtp_metadata.begin_decode_for_capture(padded, graphed=False)
+        context._mtp_setup_decode_step()
+        plan = context.dsa_metadata.plan()
+        assert plan.decode_rows == padded and plan.num_tiles == 0
+        assert plan.decode_lengths.tolist() == [1] * padded
+        assert plan.decode_requests.tolist() == list(range(padded))
+
+        # The draft forward's index keys land on the MTP plane only.
+        context.dsa_memory_buffer.zero_()
+        key = torch.randn(padded, INDEX_DIM, device="cuda", dtype=torch.bfloat16)
+        context.append_dsa_key_cache(1, key, torch.randn_like(key))
+        main_plane, mtp_plane = context.layer_map[0], context.mtp_kv_layer_slot
+        assert torch.count_nonzero(context.dsa_memory_buffer[mtp_plane]) > 0
+        assert torch.count_nonzero(context.dsa_memory_buffer[main_plane]) == 0
+        assert context.dsa_key_cache(1)[0].data_ptr() == (
+            context.dsa_memory_buffer[mtp_plane].data_ptr()
+        )
+        context.mtp_metadata.end_forward()
+        assert context.dsa_key_cache(1)[0].data_ptr() == (
+            context.dsa_memory_buffer[main_plane].data_ptr()
+        )
+
+        context._mtp_setup_commit_graphed(padded, padded)
+        plan = context.dsa_metadata.plan()
+        kv = context.gpu_view.mha_kv_seq_lengths[:padded].tolist()
+        assert plan.decode_rows == padded * 2
+        assert plan.decode_requests.tolist() == [r for r in range(padded) for _ in range(2)]
+        assert plan.decode_lengths.tolist() == [
+            max(0, length - 2 + 1 + j) for length in kv for j in range(2)
+        ]
+        context.mtp_metadata.end_forward()
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@requires_flashinfer_dsa
+@pytest.mark.parametrize("real_requests", [3, 1], ids=["3-of-4-requests", "1-of-4-requests"])
+def test_flashinfer_gpu_staged_decode_rows(real_requests):
+    """A plan staged on the GPU (MTP draft and graphed-commit forwards) attends like the exact
+    reference, and snapshot/restore puts the previous plan back. Its page table has no negative
+    page: unused (-1) blocks of live requests and every block of a padding request map to the
+    dummy block's pages, which are NaN here and never read."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(5)
+    page_size, bound, max_requests = 256, 4096, 4
+    max_pages = bound // page_size
+    num_pages = max_requests * max_pages + 1
+    dummy = num_pages - 1
+    metadata = FlashInferDSAMetadata(
+        max_requests=max_requests,
+        max_tokens=64,
+        max_kv_blocks=max_pages,
+        block_size_tokens=page_size,
+        max_sequence_length=bound,
+        query_heads=NUM_HEADS,
+        index_topk=TOPK,
+        decode_tokens=3,
+    )
+    keys = torch.randn(num_pages, page_size, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    index_keys = torch.randn(num_pages, page_size, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    for cache in (keys, values, index_keys):
+        cache[dummy] = float("nan")
+    table = torch.randperm(dummy, device=device, dtype=torch.int32).view(max_requests, -1)
+    main_table = table.clone()
+    # A graphed commit pass: 2 rows per real request over 4 padded slots. Blocks past a request's
+    # keys and every block of a padding request are -1, as the MTP metadata writes them.
+    kv_lengths = [900, 4000, 2][:real_requests]
+    for request, kv_len in enumerate(kv_lengths):
+        table[request, -(-kv_len // page_size) :] = -1
+    table[real_requests:] = -1
+    requests, lengths = _rows_of([2] * real_requests, kv_lengths)
+    rows, padded_rows = 2 * real_requests, 2 * max_requests
+    query = torch.zeros(padded_rows, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    index_query = torch.zeros(padded_rows, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    query[:rows] = torch.randn(rows, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    index_query[:rows] = torch.randn(rows, INDEX_DIM, device=device, dtype=torch.bfloat16)
+
+    metadata.update([1], [7], padded_tokens=4, padded_requests=4, decode_only=True)
+    metadata.transfer(main_table, non_blocking=False)
+    main_pages = metadata.plan().page_table.clone()
+    saved = metadata.snapshot()
+    metadata.stage_decode_rows(
+        row_requests=torch.tensor(requests, device=device),
+        row_lengths=torch.tensor(lengths, device=device, dtype=torch.int32),
+        padded_rows=padded_rows,
+        padded_requests=max_requests,
+        block_table=table,
+        dummy_block=dummy,
+    )
+    plan = metadata.plan()
+    assert plan.decode_rows == padded_rows and plan.num_tiles == 0
+    per = page_size // dsa_gqa_flashinfer.FI_PAGE
+    expected_pages = torch.where(table >= 0, table, dummy).long()[:, :, None] * per
+    expected_pages = (expected_pages + torch.arange(per, device=device)).flatten(1)
+    pages = plan.page_table[:, : expected_pages.size(1)]
+    assert int(plan.page_table.min()) >= 0
+    assert torch.equal(pages.long(), expected_pages)
+    assert (pages[real_requests:] // per == dummy).all()
+    output = dsa_gqa_flashinfer.flashinfer_sparse_attention(
+        query=query,
+        key_cache=keys,
+        value_cache=values,
+        index_query=index_query,
+        index_key_cache=index_keys,
+        plan=plan,
+        index_topk=TOPK,
+        softmax_scale=HEAD_DIM**-0.5,
+    )
+    assert torch.isfinite(output).all()
+    expected = _reference_rows(
+        query[:rows], index_query[:rows], keys, values, index_keys, table, requests, lengths
+    )
+    torch.testing.assert_close(output[:rows].float(), expected, atol=2e-2, rtol=2e-2)
+    assert torch.count_nonzero(output[rows:]) == 0
+
+    metadata.restore(saved)
+    plan = metadata.plan()
+    assert plan.decode_rows == 4 and plan.decode_lengths.tolist() == [7, 0, 0, 0]
+    assert torch.equal(plan.page_table, main_pages)
+
+
+@requires_flashinfer_dsa
+def test_page_table_maps_unused_blocks_to_the_dummy_block():
+    """A block table with -1 for unused blocks and padding requests (the eager MTP commit pass's)
+    fills a page table without negative pages when given the dummy block: live blocks keep their
+    pages, -1 blocks take the dummy block's. The step's own block table needs no mapping."""
+    page_size, max_pages, max_requests = 256, 4, 4
+    dummy = max_requests * max_pages
+    metadata = FlashInferDSAMetadata(
+        max_requests=max_requests,
+        max_tokens=64,
+        max_kv_blocks=max_pages,
+        block_size_tokens=page_size,
+        max_sequence_length=max_pages * page_size,
+        query_heads=NUM_HEADS,
+        index_topk=TOPK,
+        decode_tokens=3,
+    )
+    table = torch.arange(dummy, device="cuda", dtype=torch.int32).view(max_requests, max_pages)
+    table[0, 2:] = -1  # Unused blocks of a live request.
+    table[2:] = -1  # Padding requests.
+    metadata.update([3, 2], [600, 300], padded_tokens=8, padded_requests=4, decode_only=False)
+    per = page_size // dsa_gqa_flashinfer.FI_PAGE
+    expected = torch.where(table >= 0, table, dummy).long()[:, :, None] * per
+    expected = (expected + torch.arange(per, device="cuda")).flatten(1)
+
+    metadata.transfer(table, non_blocking=False, dummy_block=dummy)
+    pages = metadata.plan().page_table[:max_requests, : expected.size(1)]
+    assert int(pages.min()) >= 0
+    assert torch.equal(pages.long(), expected)
+
+    # Without the dummy block the table's own entries are used as they are.
+    full = torch.arange(dummy, device="cuda", dtype=torch.int32).view(max_requests, max_pages)
+    metadata.transfer(full, non_blocking=False)
+    pages = metadata.plan().page_table[:max_requests, : expected.size(1)]
+    assert torch.equal(pages.long() // per, full.long().repeat_interleave(per, dim=1))
 
 
 @requires_flashinfer_dsa
@@ -650,6 +1024,240 @@ def test_deterministic_selection_breaks_ties_toward_smaller_positions(
     )
     torch.testing.assert_close(output[:real].float(), expected, atol=2e-2, rtol=2e-2)
     assert torch.count_nonzero(output[real:]) == 0
+
+
+# NVFP4 index keys.
+
+
+def test_nvfp4_index_keys_need_the_flashinfer_backend():
+    """NVFP4 index keys are rejected with the triton backend, and unknown formats at all."""
+    with pytest.raises(ValueError, match="needs dsa_backend='flashinfer'"):
+        _inference_config(dsa_backend="triton", dsa_indexer_key_dtype="nvfp4")
+    with pytest.raises(ValueError, match="Unsupported dsa_indexer_key_dtype"):
+        _inference_config(dsa_indexer_key_dtype="fp8")
+    with pytest.raises(ValueError, match="needs dsa_backend='flashinfer'"):
+        _inference_config(dsa_indexer_key_dtype="nvfp4")  # the default backend is triton
+    config = _inference_config(dsa_backend="flashinfer", dsa_indexer_key_dtype="nvfp4")
+    assert config.dsa_indexer_key_dtype == "nvfp4"
+
+
+@requires_flashinfer_nvfp4
+def test_nvfp4_index_keys_are_rejected_in_batch_invariant_mode():
+    """Tied NVFP4 scores make the selection run-dependent, so batch-invariant (deterministic)
+    attention refuses NVFP4 index keys rather than claim bit-exact replay."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    with pytest.raises(ValueError, match="batch-invariant"):
+        dsa_gqa_flashinfer.flashinfer_sparse_attention(
+            query=torch.zeros(1, NUM_HEADS, HEAD_DIM, device=device, dtype=torch.bfloat16),
+            key_cache=None,
+            value_cache=None,
+            index_query=torch.zeros(1, 64, device=device, dtype=torch.uint8),
+            index_key_cache=None,
+            plan=None,
+            index_topk=TOPK,
+            softmax_scale=HEAD_DIM**-0.5,
+            deterministic=True,
+            index_query_scales=torch.zeros(1, 8, device=device, dtype=torch.uint8),
+        )
+
+
+def _decode_scores(packed, scales, cache, table, lengths):
+    """FlashInfer's NVFP4 indexer scores of one query row per request."""
+    keys, key_scales = dsa_gqa_flashinfer.nvfp4_index_pages(cache)
+    width = -(-int(lengths.max()) // 4) * 4
+    scores = torch.full((packed.size(0), width), float("nan"), device=packed.device)
+    dsa_gqa_flashinfer.indexer_scores(
+        packed,
+        keys,
+        table,
+        lengths,
+        requests=torch.arange(packed.size(0), device=packed.device, dtype=torch.int32),
+        scores=scores,
+        query_scales=scales,
+        key_scales=key_scales,
+    )
+    return scores
+
+
+def _paged(blocks, block_size, requests, device):
+    """A random block table of ``requests`` rows over ``blocks`` blocks, and its 64-key pages."""
+    per = blocks // requests
+    table = torch.randperm(blocks, device=device, dtype=torch.int32).view(requests, per)
+    pages = torch.zeros(requests, per * block_size // 64, device=device, dtype=torch.int32)
+    dsa_gqa_flashinfer.fill_page_table(table, block_size, pages)
+    return table, pages
+
+
+@requires_flashinfer_nvfp4
+def test_nvfp4_quantize_and_score_match_reference():
+    """Keys written through the context's NVFP4 path match an independent quantizer (scales
+    bit-exactly, values but for rounding ties), padding tokens write nothing, and FlashInfer's
+    scores equal FP32 dot products of the dequantized queries and keys."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(5)
+    blocks, block_size, requests = 32, 256, 4
+    cache = torch.full(
+        dsa_gqa_flashinfer.nvfp4_index_cache_shape(blocks, block_size),
+        0xAB,
+        device=device,
+        dtype=torch.uint8,
+    )
+    # Keys with outlier channels and a wide range of magnitudes, plus padding tokens.
+    tokens = 3000
+    keys = (
+        torch.randn(tokens, INDEX_DIM, device=device)
+        * torch.logspace(-2, 1.5, INDEX_DIM, device=device)[
+            torch.randperm(INDEX_DIM, device=device)
+        ]
+    )
+    keys = keys.to(torch.bfloat16)
+    query = torch.randn(requests, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    slot = torch.randperm(blocks * block_size, device=device)[:tokens]
+    block_idx, positions = slot // block_size, slot % block_size
+    block_idx[::7] = -1  # padding tokens
+    packed, query_scales = dsa_gqa_flashinfer.write_nvfp4_index_keys(
+        keys, query, cache, block_idx, positions
+    )
+
+    cached = _nvfp4_cache_values(cache, blocks, block_size)
+    written = block_idx >= 0
+    expected_values, expected_scales = _quantize_nvfp4_reference(keys[written])
+    key_pages, key_scale_pages = dsa_gqa_flashinfer.nvfp4_index_pages(cache)
+    page = (block_idx[written] * block_size + positions[written]) // 64
+    row = positions[written] % 64
+    assert torch.equal(key_scale_pages[page, row], expected_scales)
+    actual = cached[block_idx[written], positions[written]]
+    assert (actual == expected_values).float().mean() > 0.9999
+    step = expected_values.abs().unflatten(-1, (-1, 16)).amax(-1).repeat_interleave(16, -1) / 6
+    assert ((actual - expected_values).abs() <= 2 * step + 1e-6).all()
+    # Padding tokens and untouched slots keep their old bytes.
+    untouched = torch.ones(blocks * block_size, dtype=torch.bool, device=device)
+    untouched[block_idx[written] * block_size + positions[written]] = False
+    all_pages = cache.view(-1, dsa_gqa_flashinfer.NVFP4_PAGE_BYTES)
+    key_bytes = all_pages[:, : 64 * 64].reshape(-1, 64)
+    assert (key_bytes[untouched] == 0xAB).all()
+    query_values, query_scale_bytes = _quantize_nvfp4_reference(query)
+    assert torch.equal(query_scales, query_scale_bytes)
+    assert (_dequantize_nvfp4(packed, query_scales) == query_values).float().mean() > 0.9999
+
+    # Scores, over a cache with every slot written.
+    all_keys = torch.randn(blocks, block_size, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    packed, query_scales = _write_all_nvfp4(all_keys * 3, query, cache)
+    cached = _nvfp4_cache_values(cache, blocks, block_size)
+    table, pages = _paged(blocks, block_size, requests, device)
+    lengths = torch.tensor([1, 700, 2048, 8 * block_size], device=device, dtype=torch.int32)
+    scores = _decode_scores(packed, query_scales, cache, pages, lengths)
+    dequantized_query = _dequantize_nvfp4(packed, query_scales)
+    for request, length in enumerate(lengths.tolist()):
+        position = torch.arange(length, device=device)
+        keys_of = cached[table[request, position // block_size].long(), position % block_size]
+        reference = keys_of @ dequantized_query[request]
+        torch.testing.assert_close(scores[request, :length], reference, atol=1e-3, rtol=1e-4)
+
+
+def _bf16_and_nvfp4_top_k(index_keys, query, top_k):
+    """Each query row's exact top-k keys by BF16 scores and by FlashInfer's NVFP4 scores, as
+    selected among ``index_keys`` (one request per query row, all its keys visible)."""
+    device = query.device
+    rows, context = query.size(0), index_keys.size(1)
+    block_size = 256
+    blocks = rows * context // block_size
+    cache = torch.empty(
+        dsa_gqa_flashinfer.nvfp4_index_cache_shape(blocks, block_size),
+        device=device,
+        dtype=torch.uint8,
+    )
+    token = torch.arange(rows * context, device=device)
+    packed, scales = dsa_gqa_flashinfer.write_nvfp4_index_keys(
+        index_keys.reshape(-1, INDEX_DIM), query, cache, token // block_size, token % block_size
+    )
+    table = torch.arange(blocks, device=device, dtype=torch.int32).view(rows, -1)
+    pages = torch.zeros(rows, context // 64, device=device, dtype=torch.int32)
+    dsa_gqa_flashinfer.fill_page_table(table, block_size, pages)
+    lengths = torch.full((rows,), context, device=device, dtype=torch.int32)
+    nvfp4_scores = _decode_scores(packed, scales, cache, pages, lengths)[:, :context]
+    bf16_scores = torch.einsum("rkd,rd->rk", index_keys.double(), query.double())
+    return bf16_scores.topk(top_k).indices, nvfp4_scores.topk(top_k).indices
+
+
+def _overlap(first, second):
+    """Mean fraction of each row's selected keys that both selections hold."""
+    hits = [
+        np.intersect1d(a.cpu().numpy(), b.cpu().numpy()).size / a.numel()
+        for a, b in zip(first, second)
+    ]
+    return float(np.mean(hits))
+
+
+@requires_flashinfer_nvfp4
+@pytest.mark.parametrize("top_k", [512, 2048])
+def test_nvfp4_top_k_overlap_with_bf16(top_k):
+    """Measured top-k overlap of NVFP4 selection with BF16 selection. On i.i.d. Gaussian keys
+    (the hardest case: many near-equal scores at the boundary) most keys still agree; on
+    structured keys (outlier channels, a low-rank component, and planted relevant keys) every
+    planted key is selected and the overlap is higher."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(17)
+    rows, context, dim = 8, 8192, INDEX_DIM
+    query = torch.randn(rows, dim, device=device)
+    random_keys = torch.randn(rows, context, dim, device=device)
+    bf16_top, nvfp4_top = _bf16_and_nvfp4_top_k(random_keys.bfloat16(), query.bfloat16(), top_k)
+    random_overlap = _overlap(bf16_top, nvfp4_top)
+
+    channel_scale = torch.ones(dim, device=device)
+    channel_scale[torch.randperm(dim, device=device)[:6]] = 8.0
+    basis = torch.randn(16, dim, device=device)
+    structured = (
+        torch.randn(rows, context, dim, device=device) * 0.5
+        + torch.randn(rows, context, 16, device=device) @ basis * 0.25
+    ) * channel_scale
+    planted = torch.stack([torch.randperm(context, device=device)[:64] for _ in range(rows)])
+    relevant = query / query.norm(dim=-1, keepdim=True) * 4 * dim**0.5
+    structured.scatter_add_(
+        1, planted[..., None].expand(-1, -1, dim), relevant[:, None].expand(-1, planted.size(1), -1)
+    )
+    bf16_top_s, nvfp4_top_s = _bf16_and_nvfp4_top_k(structured.bfloat16(), query.bfloat16(), top_k)
+    structured_overlap = _overlap(bf16_top_s, nvfp4_top_s)
+    print(
+        f"NVFP4 vs BF16 top-{top_k} overlap of {context} keys: random {random_overlap:.4f}, "
+        f"structured {structured_overlap:.4f}"
+    )
+    for row in range(rows):
+        assert np.isin(planted[row].cpu().numpy(), nvfp4_top_s[row].cpu().numpy()).all()
+    assert random_overlap > 0.80
+    assert structured_overlap > 0.85
+
+
+@requires_flashinfer_nvfp4
+def test_context_sizes_the_nvfp4_index_key_cache():
+    """An NVFP4 index key and its scales take 72 bytes, not 256, of every block."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        config = _config()
+        bf16 = DynamicInferenceContext(
+            model_config=config, inference_config=_inference_config(dsa_backend="flashinfer")
+        )
+        nvfp4 = DynamicInferenceContext(
+            model_config=config,
+            inference_config=_inference_config(
+                dsa_backend="flashinfer", dsa_indexer_key_dtype="nvfp4"
+            ),
+        )
+        assert nvfp4.dsa_memory_buffer.dtype == torch.uint8
+        assert nvfp4.dsa_memory_buffer.shape == (
+            1,
+            nvfp4.kv_block_allocator.pool_size,
+            nvfp4.block_size_tokens // 64,
+            64 * 72,
+        )
+        index_bytes = config.params_dtype.itemsize * INDEX_DIM
+        assert nvfp4.block_size_bytes == bf16.block_size_bytes - bf16.block_size_tokens * (
+            index_bytes - 72
+        )
+        # The smaller blocks fit at least as many of them in the same buffer.
+        assert nvfp4.kv_block_allocator.pool_size >= bf16.kv_block_allocator.pool_size
+    finally:
+        Utils.destroy_model_parallel()
 
 
 # Review follow-ups: buffer reuse, bounded candidate memory, the union core's key limit, dtypes.

@@ -6,9 +6,10 @@ import functools
 import gc
 import logging
 import warnings
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
-from typing import Dict, List, Optional, Tuple, TypedDict
+from typing import Any, Dict, List, Optional, Tuple, TypedDict
 
 import torch
 
@@ -27,6 +28,8 @@ from megatron.core.utils import (
     nvtx_range_push,
     trace_async_exceptions,
 )
+
+from .post_process import StepLatencyTarget
 
 try:
     import msgpack
@@ -103,6 +106,35 @@ def _get_decode_only_log_state(
     return step_type, current_decode_only
 
 
+@dataclass
+class TimedStep:
+    """A step whose GPU time was recorded, and what that time is reported against.
+
+    Attributes:
+        step: The step's index (`context.step_count` before the step).
+        start_event: Recorded before the step's controller call.
+        end_event: Recorded after it.
+        decode_only: The controller's decode-only state for the step.
+        batch_dimensions: The step's real batch dimensions.
+        cuda_graph_dimensions: The step's CUDA graph dimensions, or None without a graph.
+        latency_targets: Latency entries of the step's requests, reserved until the step's
+            duration is read (only for a step timed for a later logging step).
+    """
+
+    step: int
+    start_event: Any
+    end_event: Any
+    decode_only: Optional[DecodeOnly]
+    batch_dimensions: Any
+    cuda_graph_dimensions: Any
+    latency_targets: List[StepLatencyTarget] = field(default_factory=list)
+
+    def elapsed(self) -> float:
+        """Wait for the step's end event and return the step's GPU time in seconds."""
+        self.end_event.synchronize()
+        return self.start_event.elapsed_time(self.end_event) / 1e3
+
+
 class DynamicInferenceEngineStepResult(TypedDict):
     """Result returned by modern dynamic-engine step APIs."""
 
@@ -127,6 +159,8 @@ class EngineLoopMixin:
     )
     # CPython's collections per generation at the previous logged step; None before the first.
     _gc_collections_at_last_log: Optional[Tuple[int, ...]] = None
+    # The last step timed for the logging step after it, until that step reads it.
+    _timed_step: Optional[TimedStep] = None
 
     async def wait_until(self, state: EngineState):
         """Wait until the engine reaches the given state.
@@ -217,15 +251,34 @@ class EngineLoopMixin:
         # Generate tokens.
         nvtx_range_push(step_nvtx_range)
 
+        # A logging step reports the GPU time of the step before it, which is timed for that
+        # purpose. That step's work has completed by the time this step's controller returns
+        # (this step consumes its outputs), so reading its end event does not stall the host on
+        # this step's own work. The time is reported against the step it measured: its batch in
+        # the log line, and its requests' latency entries, which it reserved and which are filled
+        # here. A logging step whose predecessor was not timed (e.g. it ran an EP dummy forward)
+        # times itself instead, unless its own time is read by the next step (interval 1).
+        step_index = self.context.step_count
+        previous, self._timed_step = self._timed_step, None
+        if previous is not None and not (will_log_this_step and previous.step == step_index - 1):
+            self._settle_timed_step(previous)
+            previous = None
+        timed_for_next = (
+            self.logging_step_interval > 0 and (step_index + 2) % self.logging_step_interval == 0
+        )
+        timed_for_self = will_log_this_step and previous is None and not timed_for_next
+        timing_events = None
+        if timed_for_next or timed_for_self:
+            timing_events = self._step_timing_events[step_index % 2]
+            timing_events[0].record()
+
         completed_requests = {}
         controller_kwargs["finalize_requests"] = functools.partial(
             self._finalize_finished_requests,
             completed_requests,
             pre_step_context_state,
-            will_log_this_step,
+            timed_for_self,
         )
-        if will_log_this_step:
-            self.step_start_event.record()
         controller_result: DynamicBatchControllerStepResult = (
             await self.controller.async_generate_output_tokens_dynamic_batch(**controller_kwargs)
         )
@@ -236,12 +289,34 @@ class EngineLoopMixin:
             result["completed_requests"] = completed_requests
         if dynamo_helper is not None:
             dynamo_helper.publish_pending_kv_stored_events()
-        if will_log_this_step:
-            self.step_end_event.record()
-            self.step_end_event.synchronize()
-            step_time = self.step_start_event.elapsed_time(self.step_end_event) / 1e3
-        else:
-            step_time = 0.0
+        timed = None
+        if timing_events is not None:
+            timing_events[1].record()
+            timed = TimedStep(
+                step=step_index,
+                start_event=timing_events[0],
+                end_event=timing_events[1],
+                decode_only=self.decode_only,
+                batch_dimensions=self.context.batch_dimensions,
+                cuda_graph_dimensions=(
+                    self.context.padded_batch_dimensions
+                    if self.context.using_cuda_graph_this_step()
+                    else None
+                ),
+            )
+            if timed_for_next:
+                self._timed_step = timed
+        measured = previous if previous is not None else (timed if timed_for_self else None)
+        step_time = measured.elapsed() if will_log_this_step and measured is not None else 0.0
+        # The step reported in the log line, the entries this step reserves for the next step's
+        # report, and the earlier step's duration with the entries it reserved.
+        pre_step_context_state["timed_step"] = measured if will_log_this_step else None
+        pre_step_context_state["deferred_latency_targets"] = (
+            timed.latency_targets if timed_for_next else None
+        )
+        pre_step_context_state["earlier_step_latency"] = (
+            (step_time, previous.latency_targets) if previous is not None else None
+        )
         self.context.step_count += 1
         self.context.prefix_cache_lru_clock += 1
 
@@ -294,6 +369,16 @@ class EngineLoopMixin:
         nvtx_range_push("bookkeeping")
         cuda_graph_request_count = None
 
+        # `step_time` measures `timed_step`, which is this step unless the time was deferred to
+        # it from the step before; only this step's own time applies to this step's requests.
+        timed_step = context_state.get("timed_step")
+        own_step_time = (
+            step_time
+            if timed_step is None or timed_step.step == context_state.get("step_count")
+            else 0.0
+        )
+        earlier_step_latency = context_state.get("earlier_step_latency")
+
         if step_result is not None:
             active_request_ids = step_result["active_request_ids"]
             finished_request_ids = step_result["finished_request_ids"]
@@ -319,7 +404,7 @@ class EngineLoopMixin:
                 active_request_ids,
                 finished_request_ids,
                 evict_request_ids,
-                step_time,
+                own_step_time,
                 sample,
                 accepted_tokens,
                 log_probs,
@@ -332,11 +417,15 @@ class EngineLoopMixin:
                 finished_handoff_ssm_slots=finished_handoff_ssm_slots,
                 finished_handoff_decode_tokens=finished_handoff_decode_tokens,
                 completed_requests=step_result.get("completed_requests"),
+                deferred_latency_targets=context_state.get("deferred_latency_targets"),
+                earlier_step_latency=earlier_step_latency,
             )
 
         else:
             active_request_ids: list[int] = []
             finished_requests: list[DynamicInferenceRequest] = []
+            if earlier_step_latency is not None:
+                self._fill_step_latency(*earlier_step_latency)
 
         # Failed requests. Take the current queue snapshot so a later admission
         # cannot be erased by this bookkeeping pass.
@@ -436,12 +525,41 @@ class EngineLoopMixin:
             nvtx_range_push("cuda_memory_stats")
             mem = torch.cuda.memory_stats()
             nvtx_range_pop("cuda_memory_stats")
-            decode_only = context_state["decode_only"]
+            # The time, phase and batch are those of the timed step, which is the step before
+            # this one when its time was deferred; the step numbers match the "step" field. With
+            # interval 1 after an untimed step, the next step reads this step's time instead.
+            if timed_step is None:
+                timed_step = TimedStep(
+                    step=self.context.step_count - 1,
+                    start_event=None,
+                    end_event=None,
+                    decode_only=context_state["decode_only"],
+                    batch_dimensions=self.context.batch_dimensions,
+                    cuda_graph_dimensions=(
+                        self.context.padded_batch_dimensions
+                        if self.context.using_cuda_graph_this_step()
+                        else None
+                    ),
+                )
+                step_time_str = "%.3f ms" % (step_time * 1000) if step_time > 0 else "n/a"
+            else:
+                step_time_str = "%.3f ms" % (step_time * 1000)
             step_type, color_decode_only = _get_decode_only_log_state(
-                self.context.config.async_sched_mode, decode_only
+                self.context.config.async_sched_mode, timed_step.decode_only
+            )
+            time_str = "time: %s [%s + real config %s + cuda graph %s] (step %d)" % (
+                step_time_str,
+                step_type,
+                timed_step.batch_dimensions,
+                (
+                    "OFF"
+                    if timed_step.cuda_graph_dimensions is None
+                    else timed_step.cuda_graph_dimensions
+                ),
+                timed_step.step + 1,
             )
             output_str = (
-                "* rank %d | step %d | %s ... time: %.3f ms%s ... "
+                "* rank %d | step %d | %s ... %s ... "
                 "reqs: a %d/%d, p %d, w %d, f %d, e %d ... "
                 "blocks: occupied %d/%d, allocatable %d, active-used %d, "
                 "paused-used %d/%d ... "
@@ -450,19 +568,7 @@ class EngineLoopMixin:
                     self.rank,
                     self.context.step_count,
                     datetime.now().strftime("%H:%M:%S"),
-                    step_time * 1000,
-                    (
-                        " [%s + real config %s + cuda graph %s]"
-                        % (
-                            step_type,
-                            self.context.batch_dimensions,
-                            (
-                                "OFF"
-                                if not self.context.using_cuda_graph_this_step()
-                                else self.context.padded_batch_dimensions
-                            ),
-                        )
-                    ),
+                    time_str,
                     context_state["total_request_count"] - context_state["paused_request_count"],
                     context_state["max_requests"],
                     context_state["paused_request_count"],
@@ -559,6 +665,20 @@ class EngineLoopMixin:
             "step_time": step_time,
             "cuda_graph_request_count": cuda_graph_request_count,
         }
+
+    def _settle_timed_step(self, timed_step: TimedStep) -> None:
+        """Fill the latency entries of a timed step that no logging step will report.
+
+        This happens when the step after it did not run `async_forward` (an EP dummy step) or
+        the engine stops stepping (a live-request snapshot). The step is at least one step old,
+        so its work has normally completed.
+
+        Args:
+            timed_step: The step whose entries to fill with its own duration.
+        """
+        if timed_step.latency_targets:
+            self._fill_step_latency(timed_step.elapsed(), timed_step.latency_targets)
+        timed_step.latency_targets = []
 
     async def async_step(self) -> DynamicInferenceEngineStepResult:
         """
@@ -797,12 +917,10 @@ class EngineLoopMixin:
                         if local_schedulable > 0:
                             await self.async_step()
                         else:
-                            # Dummy forward to participate in the EP collective.
-                            self.step_start_event.record()
+                            # Dummy forward to participate in the EP collective. It returns
+                            # without waiting for its forwards (see `dummy_forward`).
                             nvtx_range_push("EP-dummy-forward")
                             self.controller.dummy_forward()
-                            self.step_end_event.record()
-                            self.step_end_event.synchronize()
                             nvtx_range_pop("EP-dummy-forward")
                             self.context.step_count += 1
                             self.context.prefix_cache_lru_clock += 1

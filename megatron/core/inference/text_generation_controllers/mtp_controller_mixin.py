@@ -179,8 +179,11 @@ class MTPControllerMixin:
             max_requests, self.num_speculative_tokens, device
         )
         self._alloc_mtp_commit_graph_inputs(self._max_mtp_commit_graph_request_count(context))
+        # Flat, so the `[num_speculative_tokens, active]` view the draft tokens are copied into is
+        # contiguous. A strided pinned destination makes torch stage the copy through pageable
+        # memory, which blocks the host until the copy stream reaches it (the end of the drafts).
         self._async_sched_sampled_mtp_tokens_cpu_buffer = torch.empty(
-            [self.num_speculative_tokens, max_requests],
+            [self.num_speculative_tokens * max_requests],
             dtype=torch.int64,
             device="cpu",
             pin_memory=True,

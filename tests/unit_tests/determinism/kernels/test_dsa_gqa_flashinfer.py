@@ -2,12 +2,14 @@
 
 """Bit-exact replay of DSA-over-GQA inference through FlashInfer's DSA kernels.
 
-Covers full decode, prefill and mixed steps of ``flashinfer_sparse_attention`` (indexer scoring,
-selection, exact top-k, and sparse attention), with the plan built on the host. Steps replay
-bit-exactly only with ``deterministic=True`` (deterministic or batch-invariant mode), where every
-row takes an exact top-k with ties broken toward smaller positions: gvr_2 and the threshold
-select may admit different keys among scores tied at the cutoff from run to run. With
-``batch_invariant=True`` a decode row's output is also the same bits at any batch size.
+Covers the NVFP4 index-key and query quantize-and-write, and full decode, prefill and mixed
+steps of ``flashinfer_sparse_attention`` (indexer scoring, selection, exact top-k, and sparse
+attention), with the plan built on the host. Steps replay bit-exactly only with
+``deterministic=True`` (deterministic or batch-invariant mode), where every row takes an exact
+top-k with ties broken toward smaller positions: gvr_2 and the threshold select may admit
+different keys among scores tied at the cutoff from run to run. With ``batch_invariant=True`` a
+decode row's output is also the same bits at any batch size. NVFP4 index keys are rejected in
+deterministic mode.
 """
 
 from types import SimpleNamespace
@@ -26,15 +28,60 @@ pytestmark = [
 HEADS, HEAD_DIM, INDEX_DIM, TOPK, PAGE = 16, 256, 128, 512, 256
 
 
-def _require_flashinfer_dsa(device):
+def _require_flashinfer_dsa(index_key_dtype="bf16"):
+    device = torch.device("cuda", torch.cuda.current_device())
     if not (
         dsa_gqa_flashinfer.HAVE_FLASHINFER_DSA
         and dsa_gqa_flashinfer.flashinfer_dsa_supported(device, TOPK, INDEX_DIM, PAGE, HEADS)
     ):
         pytest.skip("FlashInfer's DSA kernels are not installed or not supported here")
+    if index_key_dtype == "nvfp4" and not dsa_gqa_flashinfer.HAVE_FLASHINFER_DSA_NVFP4:
+        pytest.skip("FlashInfer's NVFP4 indexer kernels are not installed")
+    return device
 
 
-def _plan(device, query_lengths, kv_lengths, padded_rows, padded_requests, decode_only, bound):
+def test_nvfp4_index_key_write_replays():
+    """Quantizing a large step of keys (padding tokens included) into the NVFP4 cache, and its
+    queries into NVFP4 rows, is bit-exact under contention."""
+    device = _require_flashinfer_dsa("nvfp4")
+    seeded()
+    blocks, tokens = 512, 65536
+    keys = torch.randn(tokens, INDEX_DIM, device=device, dtype=torch.bfloat16) * 4
+    query = torch.randn(tokens, INDEX_DIM, device=device, dtype=torch.bfloat16)
+    slot = torch.randperm(blocks * PAGE, device=device)[:tokens]
+    block_idx, positions = slot // PAGE, slot % PAGE
+    block_idx[::5] = -1
+
+    def write(keys, query):
+        cache = torch.zeros(
+            dsa_gqa_flashinfer.nvfp4_index_cache_shape(blocks, PAGE),
+            device=device,
+            dtype=torch.uint8,
+        )
+        packed, scales = dsa_gqa_flashinfer.write_nvfp4_index_keys(
+            keys, query, cache, block_idx, positions
+        )
+        return cache, packed, scales
+
+    assert_replays_bit_exact(
+        write,
+        dict(keys=keys, query=query),
+        backward=False,
+        contention=True,
+        what="FlashInfer NVFP4 index-key write",
+    )
+
+
+def _plan(
+    device,
+    query_lengths,
+    kv_lengths,
+    padded_rows,
+    padded_requests,
+    decode_only,
+    bound,
+    decode_tokens=1,
+):
     """A step plan on ``device`` and a random block table of ``bound // PAGE`` blocks per
     request."""
     max_pages = bound // PAGE
@@ -46,8 +93,11 @@ def _plan(device, query_lengths, kv_lengths, padded_rows, padded_requests, decod
         padded_requests=padded_requests,
         decode_only=decode_only,
         heads=HEADS,
+        decode_tokens=decode_tokens,
     )
-    sizes = dsa_gqa_flashinfer.plan_sizes(padded_rows, padded_requests, decode_only)
+    sizes = dsa_gqa_flashinfer.plan_sizes(
+        padded_rows, padded_requests, decode_only, decode_tokens=decode_tokens
+    )
     page_table = torch.zeros(
         padded_requests,
         dsa_gqa_flashinfer.page_table_columns(max_pages, PAGE, bound, TOPK),
@@ -65,12 +115,17 @@ def _plan(device, query_lengths, kv_lengths, padded_rows, padded_requests, decod
     )
 
 
-def test_flashinfer_sparse_attention_replays():
-    device = torch.device("cuda", torch.cuda.current_device())
-    _require_flashinfer_dsa(device)
+@pytest.mark.parametrize("decode_tokens", [1, 3], ids=["decode", "speculative-decode"])
+def test_flashinfer_sparse_attention_replays(decode_tokens):
+    """A mixed step replays bit-exactly, including speculative-decoding steps whose decode
+    requests add 1 + k rows, each a decode-path row with its own causal key count."""
+    device = _require_flashinfer_dsa()
     seeded()
     padded_rows, padded_requests, bound = 384, 4, 6144
-    plan = _plan(device, [1, 1, 300, 37], [700, 6000, 3000, 37], 384, 4, False, bound)
+    d = decode_tokens
+    plan = _plan(
+        device, [d, d, 300, 37], [700, 6000, 3000, 37], 384, 4, False, bound, decode_tokens=d
+    )
     num_pages = padded_requests * (bound // PAGE)
     keys = torch.randn(num_pages, PAGE, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)
     values = torch.randn_like(keys)
@@ -100,16 +155,17 @@ def test_flashinfer_sparse_attention_replays():
 
 
 @pytest.mark.parametrize(
-    "query_lengths,kv_lengths,padded_rows,padded_requests,decode_only",
+    "query_lengths,kv_lengths,padded_rows,padded_requests,decode_only,decode_tokens",
     [
-        ([1, 1, 1], [700, 6000, 1], 4, 4, True),
-        ([300, 45], [300, 900], 384, 4, False),
-        ([1, 1, 300, 37], [2600, 9, 3000, 37], 384, 4, False),
+        ([1, 1, 1], [700, 6000, 1], 4, 4, True, 1),
+        ([300, 45], [300, 900], 384, 4, False, 1),
+        ([1, 1, 300, 37], [2600, 9, 3000, 37], 384, 4, False, 1),
+        ([3, 3, 3], [700, 6000, 3], 12, 4, True, 3),
     ],
-    ids=["decode", "prefill", "mixed"],
+    ids=["decode", "prefill", "mixed", "speculative-decode"],
 )
 def test_flashinfer_deterministic_mode_replays_tied_scores(
-    query_lengths, kv_lengths, padded_rows, padded_requests, decode_only, monkeypatch
+    query_lengths, kv_lengths, padded_rows, padded_requests, decode_only, decode_tokens, monkeypatch
 ):
     """In deterministic mode, with batch invariance off, the layer's entry point selects keys
     deterministically and replays bit-exactly, eager and as a CUDA graph.
@@ -119,15 +175,21 @@ def test_flashinfer_deterministic_mode_replays_tied_scores(
     """
     from megatron.core.tuning import policy as tuning_policy
 
-    device = torch.device("cuda", torch.cuda.current_device())
-    _require_flashinfer_dsa(device)
+    device = _require_flashinfer_dsa()
     monkeypatch.setattr(tuning_policy, "_deterministic_override", True)
     seeded()
     bound = 6144
     # About 100 score rows per window, so prefill windows split requests.
     monkeypatch.setattr(dsa_gqa_flashinfer, "SCORE_BUFFER_BYTES", 100 * bound * 4)
     plan = _plan(
-        device, query_lengths, kv_lengths, padded_rows, padded_requests, decode_only, bound
+        device,
+        query_lengths,
+        kv_lengths,
+        padded_rows,
+        padded_requests,
+        decode_only,
+        bound,
+        decode_tokens=decode_tokens,
     )
     num_pages = padded_requests * (bound // PAGE)
     keys = torch.randn(num_pages, PAGE, 1, HEAD_DIM, device=device, dtype=torch.bfloat16)

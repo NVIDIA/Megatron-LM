@@ -1,7 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from itertools import repeat
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -15,6 +15,25 @@ from megatron.core.inference.inference_request import (
 from megatron.core.utils import internal_api
 
 from .requests import RequestEntry
+
+
+class StepLatencyTarget(NamedTuple):
+    """Latency entries a step reserved in one request segment, filled once the step's
+    duration is read by a later step.
+
+    Attributes:
+        request_id: Request the entries belong to.
+        segment: Record segment holding the entries (the segment current at that step).
+        start: Index of the first entry in `segment.tpot`.
+        retained: Entries left after that step's stop-word trimming.
+        count: Tokens the step emitted for the request; each entry is duration / count.
+    """
+
+    request_id: int
+    segment: DynamicInferenceRequest
+    start: int
+    retained: int
+    count: int
 
 
 @internal_api
@@ -625,7 +644,7 @@ class StepPostProcessingMixin:
         Args:
             completed_requests: Step-owned results and pending latency entries.
             context_state: Metadata describing the consumed forward.
-            record_step_latency: Whether this step will have a measured latency.
+            record_step_latency: Whether this step's latency is measured in this step.
             **output: Sampled tokens, scores, finished IDs, and retained handoff state.
         """
         finished_ids = set(output["finished_request_ids"].tolist())
@@ -662,6 +681,8 @@ class StepPostProcessingMixin:
         completed_requests: Optional[
             Dict[int, Tuple[DynamicInferenceRequest, Optional[Tuple[int, int]]]]
         ] = None,
+        deferred_latency_targets: Optional[List[StepLatencyTarget]] = None,
+        earlier_step_latency: Optional[Tuple[float, List[StepLatencyTarget]]] = None,
     ) -> Tuple[List[int], List[DynamicInferenceRequest]]:
         """Process survivors and publish completed results after a controller step.
 
@@ -669,7 +690,7 @@ class StepPostProcessingMixin:
             request_ids: IDs in the consumed forward's row order.
             finished_request_ids: IDs completed by the controller.
             evict_request_ids: IDs to checkpoint and requeue.
-            step_time: Measured step latency, or zero on non-logging steps.
+            step_time: This step's measured latency, or zero when it has none yet.
             sample: Sampled tokens in consumed row order.
             accepted_tokens: Accepted MTP tokens, or None.
             log_probs: Selected-token scores per request, or None.
@@ -683,6 +704,12 @@ class StepPostProcessingMixin:
             finished_handoff_decode_tokens: Tokens for resuming the handed-off request.
             completed_requests: Results assembled by the pre-release callback and
                 pending latency entries. Futures are published here, not in the callback.
+            deferred_latency_targets: When given, this step's duration is read by a later
+                step: the entries of requests that stay active are reserved and appended here
+                for `earlier_step_latency` of that step. Requests completed by this step are
+                published now, so they get no entry for it.
+            earlier_step_latency: Duration of an earlier step and the entries it reserved,
+                filled here, before this step publishes any of those requests.
 
         Returns:
             Active request IDs and completed requests.
@@ -714,7 +741,7 @@ class StepPostProcessingMixin:
                 if completed_requests
                 else None
             ),
-            record_step_latency=step_time > 0,
+            record_step_latency=step_time > 0 or deferred_latency_targets is not None,
         )
         for request_id, (request, timing_update) in completed_requests.items():
             finished_requests.append(request)
@@ -731,7 +758,16 @@ class StepPostProcessingMixin:
                 else self.get_request(request_id)
             )
             retained = max(0, len(request.tpot) - start)
-            request.tpot[start:] = [step_time / count] * retained if step_time > 0 else []
+            if step_time > 0:
+                request.tpot[start:] = [step_time / count] * retained
+            elif deferred_latency_targets is not None and request_id not in finished_by_id:
+                deferred_latency_targets.append(
+                    StepLatencyTarget(request_id, request, start, retained, count)
+                )
+            else:
+                request.tpot[start:] = []
+        if earlier_step_latency is not None:
+            self._fill_step_latency(*earlier_step_latency, finished_by_id=finished_by_id)
         for request in finished_requests:
             self._complete_request(self.requests.pop(request.request_id), request)
 
@@ -756,6 +792,36 @@ class StepPostProcessingMixin:
         self.stop_word_being_finished_ids.clear()
 
         return active_request_ids, finished_requests
+
+    def _fill_step_latency(
+        self,
+        step_time: float,
+        targets: List[StepLatencyTarget],
+        finished_by_id: Optional[Dict[int, DynamicInferenceRequest]] = None,
+    ) -> None:
+        """Fill the latency entries an earlier step reserved with that step's duration.
+
+        Args:
+            step_time: The earlier step's duration in seconds.
+            targets: Entries the earlier step reserved.
+            finished_by_id: Requests completed by the current step. Their records were
+                merged before this fill, so their entries are filled in the merged result.
+        """
+        finished_by_id = finished_by_id or {}
+        for target in targets:
+            tpot, offset = target.segment.tpot, target.start
+            finished = finished_by_id.get(target.request_id)
+            if finished is not None:
+                # `record.merge()` concatenates the segments' entries in order.
+                entry = self.requests.get(target.request_id)
+                segments = entry.record.requests if entry is not None else []
+                index = next((i for i, s in enumerate(segments) if s is target.segment), None)
+                if index is None:
+                    continue
+                tpot = finished.tpot
+                offset += sum(len(segment.tpot or ()) for segment in segments[:index])
+            end = min(offset + target.retained, len(tpot))
+            tpot[offset:end] = [step_time / target.count] * max(0, end - offset)
 
     def _get_and_clear_stop_word_finished_ids(self, active_request_ids: list[int]) -> set[int]:
         """Get and clear the set of request IDs that should be finished due to stop words.

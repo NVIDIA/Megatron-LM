@@ -9,10 +9,12 @@ two data-parallel replicas (NVLS or NCCL dispatcher; both serving, or one idle a
 dummy forwards). Each layout serves requests through the dynamic engine and must reproduce TP1's
 greedy tokens and log-probs: teacher-forced prompt log-probs, which cover prefill (prompts longer
 than the indexer top-k), and generated ones, which cover decode and mixed decode/prefill steps,
-eager and in CUDA graphs. The same model with MXFP8 GEMMs must stay within MXFP8's error of BF16.
+eager and in CUDA graphs. Some layouts also run with NVFP4 index keys. The same model with MXFP8
+GEMMs must stay within MXFP8's error of BF16.
 """
 
 import types
+import warnings
 from dataclasses import astuple, dataclass
 
 import pytest
@@ -81,7 +83,11 @@ class Layout:
     ``moe`` models put MoE layers between the DSA layers and use the inference-optimized layers;
     ``nvls`` selects their NVLS collectives for TP (off: NCCL), and ``dispatcher`` their EP token
     dispatcher. With ``idle_ep_rank`` the second rank of each EP group serves no request and
-    joins the first's steps with dummy forwards; otherwise EP ranks split the requests.
+    joins the first's steps with dummy forwards; otherwise EP ranks split the requests. ``mtp``
+    adds an MTP head (one repeated attention layer) that drafts two tokens per step; with
+    ``accept_drafts`` the main and MTP logits favor token 0, so drafts are accepted and the MTP
+    commit forward refreshes their KV (randomly initialized heads otherwise reject every draft).
+    ``index_key_dtype`` is the DSA index-key cache's dtype (BF16 or NVFP4).
     """
 
     tp: int = 1
@@ -92,6 +98,9 @@ class Layout:
     nvls: bool = True
     dispatcher: str = "nvls"
     idle_ep_rank: bool = False
+    mtp: bool = False
+    accept_drafts: bool = False
+    index_key_dtype: str = "bf16"
 
 
 def _config(layout: Layout, cuda_graphs: bool, mxfp8: bool = False) -> TransformerConfig:
@@ -111,6 +120,8 @@ def _config(layout: Layout, cuda_graphs: bool, mxfp8: bool = False) -> Transform
             expert_model_parallel_size=layout.ep,
             expert_tensor_parallel_size=layout.etp,
         )
+    if layout.mtp:
+        moe.update(mtp_num_layers=1, mtp_use_repeated_layer=True)
     if mxfp8:
         # MXFP8 GEMMs with MXFP8 parameter storage (--fp8-param-gather).
         moe.update(fp8="e4m3", fp8_recipe="mxfp8", fp8_param=True)
@@ -160,8 +171,10 @@ def _model(config: TransformerConfig) -> HybridModel:
             hybrid_stack_spec=dsa_inference_stack_spec if optimized else dsa_stack_spec,
             vocab_size=VOCAB_SIZE,
             max_sequence_length=2048,
-            hybrid_layer_pattern="*E*-" if config.num_moe_experts else "*-*-",
-            position_embedding_type="rope",
+            hybrid_layer_pattern=("*E*-" if config.num_moe_experts else "*-*-")
+            + ("/*-" if config.mtp_num_layers else ""),
+            # The MTP draft KV cache takes no positional embedding; the indexer keeps its RoPE.
+            position_embedding_type="none" if config.mtp_num_layers else "rope",
             rotary_base=10000,
             rotary_percent=1.0,
         ).cuda()
@@ -186,6 +199,29 @@ def _release_inference_buffers():
 def release_inference_buffers():
     yield
     _release_inference_buffers()
+
+
+def _favor_token_zero(controller):
+    """Add a large logit to token 0 in the main and MTP forwards' logits, so every draft is
+    accepted; the attention, KV and commit paths still run for real. Under TP the logits may be
+    vocab-parallel, where token 0 is on TP rank 0."""
+    model = controller.inference_wrapped_model.model
+    unwrapped = controller._unwrapped_model
+    forward, mtp_step = model.forward, unwrapped.compute_mtp_single_step
+    holds_token_zero = parallel_state.get_tensor_model_parallel_rank() == 0
+
+    def favor(logits):
+        if logits is not None and (logits.size(-1) == VOCAB_SIZE or holds_token_zero):
+            logits[..., 0] += 100.0
+        return logits
+
+    model.forward = lambda *args, **kwargs: favor(forward(*args, **kwargs))
+
+    def favored_mtp_step(*args, **kwargs):
+        hidden_states, logits = mtp_step(*args, **kwargs)
+        return hidden_states, favor(logits)
+
+    unwrapped.compute_mtp_single_step = favored_mtp_step
 
 
 def _owned(layout: Layout, request_id: int) -> bool:
@@ -218,14 +254,19 @@ def _serve(model, config, prompts, dsa_backend, cuda_graphs, layout=Layout()):
             materialize_only_last_token_logits=False,
             use_flashinfer_fused_rope=False,
             dsa_backend=dsa_backend,
+            dsa_indexer_key_dtype=layout.index_key_dtype,
+            num_speculative_tokens=2 if layout.mtp else 0,
         ),
     )
+    assert context.enable_mtp_kv_cache == layout.mtp
     controller = TextGenerationController(
         inference_wrapped_model=GPTInferenceWrapper(model, context),
         tokenizer=types.SimpleNamespace(
             vocab_size=VOCAB_SIZE, detokenize=lambda tokens, **kwargs: str(tokens[0])
         ),
     )
+    if layout.accept_drafts:
+        _favor_token_zero(controller)
     delete_cuda_graphs()
     engine = DynamicInferenceEngine(controller, context)
 
@@ -269,6 +310,13 @@ def _serve(model, config, prompts, dsa_backend, cuda_graphs, layout=Layout()):
             controller.dummy_forward()  # Join the EP peers' step.
             dummy_steps += 1
         step += 1
+    if layout.mtp:
+        accepted = int(engine._spec_tokens_accepted_per_pos.sum())
+        print(
+            f"{layout}: accepted {accepted} of "
+            f"{int(engine._spec_tokens_proposed_per_pos.sum())} drafts"
+        )
+        assert accepted > 0 or not (layout.accept_drafts and finished)
     _release_inference_buffers()
     owned = [i for i in range(len(prompts)) if _owned(layout, i)]
     assert sorted(finished) == owned
@@ -334,19 +382,31 @@ def _assert_matches(
     assert generated_deltas.max() < max_budget
 
 
-def _skip_without_backend(dsa_backend):
+def _skip_without_backend(dsa_backend, index_key_dtype="bf16"):
     pytest.importorskip("cutlass.cute")
     if dsa_backend == "flashinfer" and not dsa_gqa_flashinfer.HAVE_FLASHINFER_DSA:
         pytest.skip("FlashInfer's DSA kernels are not installed")
+    if index_key_dtype == "nvfp4" and not dsa_gqa_flashinfer.HAVE_FLASHINFER_DSA_NVFP4:
+        pytest.skip("FlashInfer's NVFP4 indexer kernels are not installed")
 
 
 DENSE_TP2 = Layout(tp=2, sequence_parallel=True)
+NVFP4_TP2 = Layout(tp=2, sequence_parallel=True, index_key_dtype="nvfp4")
 LAYOUTS = [
     *(
         pytest.param(
             backend, graphs, DENSE_TP2, id=f"{backend}-{'cuda_graphs' if graphs else 'eager'}"
         )
         for backend in ("triton", "flashinfer")
+        for graphs in (False, True)
+    ),
+    *(
+        pytest.param(
+            "flashinfer",
+            graphs,
+            NVFP4_TP2,
+            id=f"flashinfer-nvfp4-{'cuda_graphs' if graphs else 'eager'}",
+        )
         for graphs in (False, True)
     ),
     # Without sequence parallelism every rank already holds all of the step's tokens.
@@ -372,6 +432,57 @@ LAYOUTS = [
         for dispatcher in ("nvls", "nccl")
         for idle in (False, True)
     ),
+    # MTP speculative decoding (draft, commit and verify forwards) in the same layouts.
+    *(
+        pytest.param(
+            "flashinfer",
+            True,
+            Layout(tp=2, sequence_parallel=True, mtp=True, accept_drafts=accept),
+            id=f"mtp-tp2-sp-{'accepted' if accept else 'rejected'}",
+        )
+        for accept in (False, True)
+    ),
+    pytest.param(
+        "flashinfer",
+        True,
+        Layout(tp=2, sequence_parallel=True, moe=True, etp=2, mtp=True, accept_drafts=True),
+        id="mtp-moe-tp2-etp2-sp-nvls-accepted",
+    ),
+    *(
+        pytest.param(
+            "flashinfer",
+            True,
+            Layout(
+                moe=True,
+                ep=2,
+                dispatcher=dispatcher,
+                idle_ep_rank=idle,
+                mtp=True,
+                accept_drafts=True,
+            ),
+            id=f"mtp-moe-ep2-{'idle_rank' if idle else 'dp2'}-{dispatcher}-accepted",
+        )
+        for dispatcher, idle in (("nvls", True), ("nccl", False))
+    ),
+    # NVFP4 index keys with MoE layers and with MTP.
+    pytest.param(
+        "flashinfer",
+        True,
+        Layout(tp=2, sequence_parallel=True, moe=True, etp=2, index_key_dtype="nvfp4"),
+        id="flashinfer-nvfp4-moe-tp2-etp2-sp-nvls",
+    ),
+    pytest.param(
+        "flashinfer",
+        True,
+        Layout(moe=True, ep=2, idle_ep_rank=True, index_key_dtype="nvfp4"),
+        id="flashinfer-nvfp4-moe-ep2-idle_rank-nvls",
+    ),
+    pytest.param(
+        "flashinfer",
+        True,
+        Layout(tp=2, sequence_parallel=True, mtp=True, index_key_dtype="nvfp4"),
+        id="mtp-nvfp4-tp2-sp",
+    ),
 ]
 
 
@@ -379,7 +490,7 @@ LAYOUTS = [
 def test_parallel_layout_matches_one_rank(tmp_path_dist_ckpt, dsa_backend, cuda_graphs, layout):
     """The model, saved at TP1 and loaded in a parallel layout, reproduces TP1's tokens and
     log-probs on the requests each rank serves."""
-    _skip_without_backend(dsa_backend)
+    _skip_without_backend(dsa_backend, layout.index_key_dtype)
     if Utils.world_size % max(layout.tp, layout.ep):
         pytest.skip(f"{Utils.world_size} ranks do not split into the layout")
     prompts = _prompts()
@@ -387,7 +498,12 @@ def test_parallel_layout_matches_one_rank(tmp_path_dist_ckpt, dsa_backend, cuda_
     Utils.initialize_model_parallel(1, 1)  # The checkpoint directory syncs ranks.
     name = f"dsa_gqa_tp_{dsa_backend}_{cuda_graphs}_" + "_".join(map(str, astuple(layout)))
     with TempNamedDir(tmp_path_dist_ckpt / name) as checkpoint:
-        reference = Layout(moe=layout.moe)
+        reference = Layout(
+            moe=layout.moe,
+            mtp=layout.mtp,
+            accept_drafts=layout.accept_drafts,
+            index_key_dtype=layout.index_key_dtype,
+        )
         for parallel in (reference, layout):
             Utils.initialize_model_parallel(
                 parallel.tp,
@@ -412,24 +528,196 @@ def test_parallel_layout_matches_one_rank(tmp_path_dist_ckpt, dsa_backend, cuda_
             served[parallel] = _serve(model, config, prompts, dsa_backend, cuda_graphs, parallel)
             del model
     Utils.destroy_model_parallel()
+    # NVFP4 index keys tie at the top-k boundary more often, so a few selections can differ.
+    budgets = dict(mean_budget=2e-2, max_budget=0.25) if layout.index_key_dtype == "nvfp4" else {}
     _assert_matches(
         served[reference],
         served[layout],
         f"{layout} vs TP1",
         outlier_fraction=MOE_OUTLIERS if layout.moe else 0.0,
+        **budgets,
     )
 
 
-@pytest.mark.parametrize("cuda_graphs", [False, True], ids=["eager", "cuda_graphs"])
-def test_mxfp8_matches_bf16(monkeypatch, cuda_graphs):
-    """With MXFP8 GEMMs (inference-optimized layers, fp8_recipe='mxfp8', MXFP8 parameters) the
-    model serves within MXFP8's error of BF16 on the same weights. MXFP8 is checked to be in
-    use: every attention, MLP and expert GEMM weight is MCore MXFP8 storage. Padding rows do not
-    reach the live rows' quantization: an MXFP8 GEMM's live rows are bit-identical whatever its
-    padding rows hold (MXFP8 scales each row's 32-element blocks; there is no tensor amax). The
-    GEMMs that run are MCore's MXFP8 GEMMs; no Transformer Engine GEMM takes quantized operands."""
+@torch.inference_mode()
+def _decode_host_syncs(model, config, layout: Layout):
+    """Serve two greedy requests (an idle EP rank joins with dummy forwards) with every step under
+    ``torch.cuda.set_sync_debug_mode("warn")``; returns the number of steady decode steps and the
+    synchronization warnings raised in them."""
+    context = DynamicInferenceContext(
+        model_config=config,
+        inference_config=InferenceConfig(
+            max_sequence_length=2048,
+            max_requests=8,
+            max_tokens=2048,
+            block_size_tokens=256,
+            buffer_size_gb=0.2,
+            unified_memory_level=0,
+            num_cuda_graphs=4,
+            cuda_graph_max_tokens=CUDA_GRAPH_MAX_TOKENS,
+            use_flashinfer_fused_rope=False,
+            dsa_backend="flashinfer",
+            num_speculative_tokens=2,
+        ),
+    )
+    controller = TextGenerationController(
+        inference_wrapped_model=GPTInferenceWrapper(model, context),
+        tokenizer=types.SimpleNamespace(
+            vocab_size=VOCAB_SIZE, detokenize=lambda tokens, **kwargs: str(tokens[0])
+        ),
+    )
+    if layout.accept_drafts:
+        _favor_token_zero(controller)
+    delete_cuda_graphs()
+    engine = DynamicInferenceEngine(controller, context)
+    generator = torch.Generator().manual_seed(11)
+    # Short prompts (the prefill fits the graphs too), then a long greedy decode.
+    if _owned(layout, 0):
+        for request_id, length in enumerate((40, 90)):
+            engine._add_request(
+                DynamicInferenceRequest(
+                    request_id=request_id,
+                    prompt_tokens=torch.randint(VOCAB_SIZE, (length,), generator=generator),
+                    sampling_params=SamplingParams(
+                        num_tokens_to_generate=48, termination_id=-1, top_k=1
+                    ),
+                )
+            )
+
+    group = parallel_state.get_expert_model_parallel_group() if layout.ep > 1 else None
+    violations, checked, step = [], 0, 0
+    while True:
+        work = torch.tensor([int(engine.has_unfinished_requests())], device="cuda")
+        if group is not None:
+            torch.distributed.all_reduce(work, op=torch.distributed.ReduceOp.MAX, group=group)
+        if not work.item():
+            break
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode("warn")
+            try:
+                serving = engine.has_unfinished_requests()
+                if serving:
+                    finished = engine.step_modern()["finished_requests"]
+                else:
+                    controller.dummy_forward()  # Join the EP peer's step.
+            finally:
+                torch.cuda.set_sync_debug_mode("default")
+        # A steady step: past the prefill and first decode, decode-only, graphed, and no
+        # request finished. The serving rank decides; an idle rank mirrors its step.
+        steady = torch.tensor(
+            [
+                int(
+                    not serving
+                    or (
+                        step >= 3
+                        and not finished
+                        and context.using_cuda_graph_this_step()
+                        and context.is_decode_only()
+                    )
+                )
+            ],
+            device="cuda",
+        )
+        if group is not None:
+            torch.distributed.all_reduce(steady, op=torch.distributed.ReduceOp.MIN, group=group)
+        if steady.item():
+            checked += 1
+            violations += [
+                f"step {step}: {w.filename}:{w.lineno}: {w.message}"
+                for w in caught
+                if "synchroniz" in str(w.message)
+            ]
+        step += 1
+    # Sync-debug mode does not see a D2H copy into pageable memory, which blocks the host until
+    # the copy runs: the samples' CPU destinations must be pinned and contiguous (a strided
+    # pinned view is staged through pageable memory).
+    for n in (1, 2):
+        views = controller._copy_async_sched_sample_to_cpu(
+            torch.zeros(n, dtype=torch.int64, device="cuda"),
+            controller._sampled_mtp_tokens_cuda[:, :n],
+            controller._accepted_tokens_per_request[:n],
+        )[:3]
+        violations += [
+            f"{n} rows: sample destination {i} is not a contiguous pinned tensor"
+            for i, view in enumerate(views)
+            if not (view.is_pinned() and view.is_contiguous())
+        ]
+    torch.cuda.synchronize()
+    return checked, violations
+
+
+SYNC_CHECK_LAYOUTS = [
+    pytest.param(
+        Layout(moe=True, ep=2, idle_ep_rank=True, mtp=True), False, id="ep2-idle-rejected"
+    ),
+    pytest.param(
+        Layout(moe=True, ep=2, idle_ep_rank=True, mtp=True, accept_drafts=True),
+        False,
+        id="ep2-idle-accepted",
+    ),
+    pytest.param(
+        Layout(moe=True, ep=2, idle_ep_rank=True, mtp=True, accept_drafts=True),
+        True,
+        id="ep2-idle-accepted-mxfp8",
+    ),
+    pytest.param(
+        Layout(tp=2, sequence_parallel=True, moe=True, etp=2, mtp=True, accept_drafts=True),
+        False,
+        id="tp2-etp2-sp-accepted",
+    ),
+]
+
+
+@pytest.mark.parametrize("layout, mxfp8", SYNC_CHECK_LAYOUTS)
+def test_graphed_mtp_decode_steps_do_not_synchronize(layout, mxfp8):
+    """Steady CUDA-graphed decode steps with MTP never block the host on the GPU.
+
+    A blocking call inside a step (a scalar copied to the device through an index, a host list
+    turned into a device tensor, a stream synchronize) stalls the host until all queued kernels
+    finish, so it cannot prepare the next step while the GPU runs this one's MTP forwards. The
+    serving rank and an idle EP rank (dummy forwards) run every step under
+    ``torch.cuda.set_sync_debug_mode("warn")``; the steady steps (both prompts prefilled, decode
+    only, CUDA-graphed, no request finishing) must raise no synchronization warning, and the
+    samples' D2H copies must land in contiguous pinned memory. Event waits on queued copies
+    (accepted counts, samples, bookkeeping H2D) are expected and not flagged.
+    """
     _skip_without_backend("flashinfer")
-    layout = Layout(moe=True)
+    if Utils.world_size % max(layout.tp, layout.ep):
+        pytest.skip(f"{Utils.world_size} ranks do not split into the layout")
+    Utils.initialize_model_parallel(
+        layout.tp, 1, expert_model_parallel_size=layout.ep, expert_tensor_parallel_size=layout.etp
+    )
+    model_parallel_cuda_manual_seed(
+        123, inference_rng_tracker=True, use_cudagraphable_rng=False, force_reset_rng=True
+    )
+    torch.manual_seed(123)
+    config = _config(layout, cuda_graphs=True, mxfp8=mxfp8)
+    model = _model(config)
+    if mxfp8:
+        quantize_model_to_mxfp8(model, backend="triton")
+    checked, violations = _decode_host_syncs(model, config, layout)
+    del model
+    _release_inference_buffers()
+    Utils.destroy_model_parallel()
+    assert checked >= 5, f"only {checked} steady decode steps were checked"
+    assert not violations, "host synchronizations in graphed decode steps:\n" + "\n".join(
+        violations
+    )
+
+
+@pytest.mark.parametrize("index_key_dtype", ["bf16", "nvfp4"])
+@pytest.mark.parametrize("cuda_graphs", [False, True], ids=["eager", "cuda_graphs"])
+def test_mxfp8_matches_bf16(monkeypatch, cuda_graphs, index_key_dtype):
+    """With MXFP8 GEMMs (inference-optimized layers, fp8_recipe='mxfp8', MXFP8 parameters) the
+    model serves within MXFP8's error of BF16 on the same weights, with BF16 or NVFP4 index
+    keys. MXFP8 is checked to be in use: every attention, MLP and expert GEMM weight is MCore
+    MXFP8 storage. Padding rows do not reach the live rows' quantization: an MXFP8 GEMM's live
+    rows are bit-identical whatever its padding rows hold (MXFP8 scales each row's 32-element
+    blocks; there is no tensor amax). The GEMMs that run are MCore's MXFP8 GEMMs; no Transformer
+    Engine GEMM takes quantized operands."""
+    _skip_without_backend("flashinfer", index_key_dtype)
+    layout = Layout(moe=True, index_key_dtype=index_key_dtype)
     prompts = _prompts()
     Utils.initialize_model_parallel(1, 1)
     served = {}
