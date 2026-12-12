@@ -64,7 +64,9 @@ def causal_conv1d_update_kernel(
     """Triton implementation of causal_conv1d_update (kernel)."""
     if USE_PDL:
         gdc_wait()
-    batch_id = tl.program_id(0)
+    # int64: the batch offsets below (batch_id * x_b_stride, batch_id * out_b_stride) reach
+    # 2^31 elements once the batch does, e.g. for x, which is a view of the in_proj output.
+    batch_id = tl.program_id(0).to(tl.int64)
     channel_block_id = tl.program_id(1)
 
     channel_offsets = channel_block_id * BLOCK_DIM + tl.arange(0, BLOCK_DIM)
