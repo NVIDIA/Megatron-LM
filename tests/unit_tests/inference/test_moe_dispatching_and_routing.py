@@ -1324,6 +1324,7 @@ class TestNVLSAllGatherVDispatcher:
             None,
             False,
             False,
+            shared_expert_overlap=False,
             config_overrides=dict(
                 activation_func=squared_relu,
                 gated_linear_unit=True,
