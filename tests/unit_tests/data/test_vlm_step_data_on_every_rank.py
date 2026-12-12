@@ -16,7 +16,7 @@ from megatron.core import mpu
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.core.datasets.utils import compile_helpers
 from megatron.core.timers import Timers
-from megatron.training import api
+from megatron.training import api, global_vars
 from megatron.training.config import DataConfig, DataloaderConfig
 from megatron.training.config.training_config import TokenizerConfig
 from megatron.training.datasets.data_samplers import build_pretraining_data_loader
@@ -85,6 +85,8 @@ def test_pretrain_builds_gpt_data_on_every_rank_for_the_vlm_step(
         api, "pretrain_loop", lambda config, provider, *args, **kwargs: providers.append(provider)
     )
 
+    # pretrain registers the run config itself.
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
     api.pretrain(run_config, forward_step)
     (provider,) = providers
     # Every rank calls the provider, as the training loop does.
