@@ -1569,7 +1569,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         if self.is_moe_layer:
             moe_kwargs["packed_seq_params"] = packed_seq_params
 
-        if self.recompute_mlp and torch.is_grad_enabled():
+        if self.recompute_mlp and (not should_chunk_mlp_for_eval or torch.is_grad_enabled()):
             mlp_output_with_bias = precision_aware_checkpoint(
                 apply_module(self.mlp),
                 self.config,

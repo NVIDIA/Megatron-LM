@@ -447,6 +447,29 @@ def test_eval_mode_chunking_not_blocked_by_recompute_mlp_under_no_grad():
     assert len(mlp.calls) == 4
 
 
+def test_training_no_grad_preserves_selective_checkpoint_precedence(monkeypatch):
+    """A no-grad training forward keeps the same MLP path as its grad-enabled replay."""
+    layer = _make_run_mlp_layer(
+        ToyMoE(), training=True, mlp_chunks_for_training=2, recompute_mlp=True
+    )
+    layer.pg_collection = SimpleNamespace(tp=None)
+    x = torch.randn(8, 2, H)
+    checkpoint_calls = []
+
+    def checkpoint(module, config, group, inputs, **kwargs):
+        checkpoint_calls.append(inputs)
+        return module(inputs, **kwargs)
+
+    monkeypatch.setattr(
+        "megatron.core.transformer.transformer_layer.precision_aware_checkpoint", checkpoint
+    )
+    for grad_enabled in (False, True):
+        with torch.set_grad_enabled(grad_enabled):
+            TransformerLayer._run_mlp(layer, x, x, None, inference_context=None)
+    assert len(checkpoint_calls) == 2
+    assert all(inputs is x for inputs in checkpoint_calls)
+
+
 def test_eval_chunking_precedence_and_identity_op():
     """Eval chunking only runs when eval mode has no inference context and MLP is not IdentityOp."""
     torch.manual_seed(0)
