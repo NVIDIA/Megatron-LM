@@ -886,6 +886,8 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 it receives the decoder output and output-layer/loss helpers, and its return
                 value is returned directly. The default output projection, logits/loss
                 computation, and inference postprocessing are skipped.
+                Pass `logits_are_gathered=True` to the loss helper for full-vocabulary logits
+                gathered across tensor-parallel ranks.
             output_processor_context (Any, optional): Opaque caller-owned context passed to
                 ``output_processor`` as ``context``.
         """
@@ -1184,7 +1186,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             # [s b h] => [b s h]
             return logits.transpose(0, 1).contiguous()
 
-        loss = self.compute_language_model_loss(labels, logits)
+        loss = self.compute_language_model_loss(labels, logits, logits_are_gathered=gather_output)
 
         return loss
 
