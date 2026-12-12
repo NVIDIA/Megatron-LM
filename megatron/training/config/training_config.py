@@ -1100,6 +1100,10 @@ class TokenizerConfig:
     sft_tokenizer_prompt_format: str = "nemotron-h-aligned"
     """SFT prompt format."""
 
+    trust_remote_class: bool = False
+    """Whether or not to allow MegatronTokenizer to execute remote class code."""
+
+
 @dataclass(kw_only=True)
 class MultiModalTokenizerConfig(TokenizerConfig):
     """Extended tokenizer config with additional settings for multimodal-model tokenizers."""
