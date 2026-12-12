@@ -14,6 +14,9 @@
 
 """DeviceMesh helpers for experimental Megatron-FSDP."""
 
+import functools
+import math
+
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
@@ -35,6 +38,29 @@ def mesh_axis_index(mesh: DeviceMesh, axis: MeshAxis) -> int:
     if dim_names is None or axis not in dim_names:
         raise ValueError(f"Mesh axis {axis!r} is not present in mesh dim names {dim_names}.")
     return dim_names.index(axis)
+
+
+@functools.cache
+def _barrier_channels(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """Assign each mesh axis a symmetric-memory barrier channel with disjoint signal slots.
+
+    All process groups that rendezvous on the same symmetric-memory buffer share one
+    signal pad (an array of uint32 flags). PyTorch's ``barrier(channel=c)`` over a group
+    of size ``w`` uses slots ``[w * c, w * c + w)`` of that pad. Each axis gets a
+    channel whose slot range does not overlap earlier axes (e.g. ``(2, 1, 2)`` ->
+    channels ``(0, 2, 2)``, slots ``[0, 2)``, ``[2, 3)``, ``[4, 6)``).
+    """
+    channels, start = [], 0
+    for size in shape:
+        channel = math.ceil(start / size)
+        channels.append(channel)
+        start = (channel + 1) * size
+    return tuple(channels)
+
+
+def barrier_channel(mesh: DeviceMesh, axis: MeshAxis) -> int:
+    """Symmetric-memory barrier channel of ``axis``; see ``_barrier_channels``."""
+    return _barrier_channels(tuple(mesh.shape))[mesh_axis_index(mesh, axis)]
 
 
 def get_shard_ranks(mesh: DeviceMesh, placements: tuple[Placement, ...]) -> list[int]:
