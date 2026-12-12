@@ -30,6 +30,13 @@ class RLConfig:
     """Do not run the trainer's old-policy and reference log-prob passes over each collected
     batch, and keep no reference copy of the weights. Requires rl_rollout_only."""
 
+    rl_logprobs_impl: Literal["native", "liger"] = "native"
+    """How the trainer computes selected-token log-probabilities. native projects the full
+    vocab-parallel logits and reduces them; liger fuses the output projection with the
+    reduction through Liger-Kernel (liger-kernel>=0.8.6), so the [tokens, vocab / tp] logits
+    and their gradient are never stored. liger requires no MuP output scaling and a bias-free
+    output layer."""
+
     rl_prompts_per_eval: int = 32
     """Number of prompts to evaluate for each RL task. This evaluation can be very expensive when
     using environments that evaluate pass@k so we default to a lower number."""
