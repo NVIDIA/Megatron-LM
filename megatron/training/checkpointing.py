@@ -4,6 +4,7 @@
 
 import contextlib
 import copy
+import functools
 import os
 import random
 import re
@@ -49,6 +50,7 @@ from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
 from megatron.core.optimizer import DistributedOptimizer
 from megatron.core.optimizer.distrib_optimizer import get_legacy_grad_dtypes
 from megatron.core.post_training.modelopt.checkpointing import (
+    forget_modelopt_checkpoint_layout,
     save_modelopt_state,
     save_sharded_modelopt_state,
 )
@@ -2977,6 +2979,25 @@ def _maybe_setup_gpt_to_hybrid_load(
     return layer_maps, load_optim
 
 
+def _forget_modelopt_checkpoint_layout_after(load):
+    """Have the model save in its own layout again once ``load`` loaded its weights or failed.
+
+    ModelOpt's restore (load_modelopt_state) reads how the checkpoint laid out the model's
+    quantizer state, for the weight load to request it alike.
+    """
+
+    @functools.wraps(load)
+    def load_then_forget(*args, **kwargs):
+        try:
+            return load(*args, **kwargs)
+        finally:
+            if has_nvidia_modelopt:
+                forget_modelopt_checkpoint_layout(args[0] if args else kwargs["ddp_model"])
+
+    return load_then_forget
+
+
+@_forget_modelopt_checkpoint_layout_after
 def load_checkpoint(
     ddp_model,
     optimizer,
