@@ -1060,7 +1060,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         state_dict = {}
 
         # Extract 'step', for non-Apex/TE support.
-        if not HAVE_APEX_OR_TE:
+        if self.has_external_parameter_state:
+            step = self._common_group_step(inner_state_dict["param_groups"])
+        elif not HAVE_APEX_OR_TE:
             steps = list(set([s["step"].item() for s in inner_state_dict["state"].values()]))
             assert len(steps) == 1
             step = steps[0]
@@ -1087,7 +1089,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         state_dict['optimizer'] = {k: v for k, v in inner_state_dict.items() if k != "state"}
         for param_group in state_dict["optimizer"]["param_groups"]:
             del param_group["params"]
-            if not HAVE_APEX_OR_TE:
+            if not HAVE_APEX_OR_TE and step is not None:
                 # Native PyTorch param group requires step (i.e., iteration).
                 param_group["step"] = step
             elif (
@@ -1145,7 +1147,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.optimizer.load_state_dict(state_dict)
             return
 
-        if len(self.optimizer.state) == 0:
+        if len(self.optimizer.state) == 0 and not self.has_external_parameter_state:
             if isinstance(self.optimizer, HybridDeviceOptimizer):
                 self.optimizer.dummy_step()
 
@@ -1185,7 +1187,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             )
 
         # Allocate or retrieve optimizer state (i.e., tensors).
-        if len(self.optimizer.state) == 0:
+        # External stores restore the parameter slots themselves, including per-parameter
+        # step counters. Their tensors can have evicted storage until the load hook runs.
+        if len(self.optimizer.state) == 0 and not self.has_external_parameter_state:
             # Allocate empty optimizer state if not previously initialized.
             # - If len(self.optimizer.state) == 0, this means that the optimizer
             #   state has not been previously initialized. Once it has been
@@ -1236,7 +1240,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             state_dict_state = inner_state_dict["state"]
 
         # Extract 'step', for non-Apex/TE support.
-        if not HAVE_APEX_OR_TE:
+        if not HAVE_APEX_OR_TE and not self.has_external_parameter_state:
             steps = list(set([g["step"] for g in state_dict["optimizer"]["param_groups"]]))
             assert len(steps) == 1
             step = torch.tensor(steps[0], dtype=torch.float)
@@ -1282,7 +1286,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     'Skipping loading grad scaler ...',
                 )
 
-        if 'param_state' in state_dict:
+        if 'param_state' in state_dict and not self.has_external_parameter_state:
             assert 'param_state_sharding_type' in state_dict, state_dict.keys()
             param_state = state_dict['param_state']
             sharding_type = state_dict['param_state_sharding_type']
@@ -1665,6 +1669,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             filename (str): path to save parameter state to.
         """
+        if self.is_stub_optimizer or self.has_external_parameter_state:
+            return
 
         state_dict = self.get_parameter_state_dp_zero()
         if self.data_parallel_group.rank() == 0:
@@ -1783,6 +1789,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 f"sharding_type {sharding_type} is not supported with Megatron FSDP."
             )
         if sharding_type == "fsdp_dtensor":
+            if self.has_external_parameter_state:
+                raise RuntimeError("fsdp_dtensor does not support external optimizer state.")
             # Megatron-FSDP custom sharded state dict construction.
             state_dict = self.sharded_param_state_fsdp_dtensor(is_loading)
             return state_dict
@@ -1797,7 +1805,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             )
 
         state_dict = self.state_dict()
-        if sharding_type not in self.checkpoint_fully_reshardable_formats:
+        if (
+            self.has_external_parameter_state
+            or sharding_type not in self.checkpoint_fully_reshardable_formats
+        ):
             # State dict differs between different model parallel groups
             state_dict = {
                 k: ShardedObject(
@@ -1813,6 +1824,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 )
                 for k, v in state_dict.items()
             }
+
+        # External parameter shards are streamed by the hooks, even for fully reshardable
+        # checkpoints. Only the per-DP-group metadata belongs in the load template.
+        if self.has_external_parameter_state:
+            return state_dict
 
         if is_loading:
             # Call the distributed optimizer's specialized load_state_dict(),
@@ -2902,7 +2918,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             filename (str): path to load parameter state from.
         """
-        if self.is_stub_optimizer:
+        if self.is_stub_optimizer or self.has_external_parameter_state:
             return
         state_dict = None
         if self.data_parallel_group.rank() == 0:
