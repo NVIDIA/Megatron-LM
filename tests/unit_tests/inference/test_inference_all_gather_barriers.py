@@ -183,7 +183,12 @@ _HYBRID_CASES = [
             ("mamba_layer",),
             _FIRST_IN_RS + _IN_RS,
             config_overrides=dict(
-                mamba_num_heads=4, mamba_head_dim=64, mamba_num_groups=4, mamba_state_dim=16
+                mamba_num_heads=4,
+                mamba_head_dim=64,
+                mamba_num_groups=4,
+                mamba_state_dim=16,
+                # The default cuDNN GDP backend needs Blackwell; FLA's also runs on Hopper.
+                gdp_backend="fla",
             ),
         ),
         marks=pytest.mark.skipif(
@@ -264,6 +269,10 @@ _HYBRID_CASES = [
 ]
 
 # Inference hybrid layer specs that a test other than test_hybrid_stack checks.
+# Stack submodules that are not layers. The final norm runs on each rank's own rows and launches
+# no collective.
+_NOT_LAYERS = {"final_norm"}
+
 _OTHER_TESTS = {
     "dsa_layer": (
         "tests/unit_tests/inference/test_inference_all_gather_barriers.py::"
@@ -449,7 +458,12 @@ def test_every_inference_hybrid_layer_spec_has_a_case():
     for stack_spec in (hybrid_inference_stack_spec, gated_delta_product_inference_stack_spec):
         for field in dataclasses.fields(stack_spec.submodules):
             spec = getattr(stack_spec.submodules, field.name)
-            if spec is None or spec is IdentityOp or field.name in _OTHER_TESTS:
+            if (
+                spec is None
+                or spec is IdentityOp
+                or field.name in _OTHER_TESTS
+                or field.name in _NOT_LAYERS
+            ):
                 continue
             assert id(spec) in covered, f"no all-gather barrier case for {field.name}"
 
