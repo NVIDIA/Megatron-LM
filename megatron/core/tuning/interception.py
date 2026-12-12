@@ -52,6 +52,20 @@ def active_policy() -> AutotunePolicy | None:
     return _policy
 
 
+def pins(*modules: str) -> bool:
+    """Whether the installed policy pins the Triton kernels defined in each of ``modules``.
+
+    Pinning acts when a kernel launches, so it also covers kernels imported before the
+    policy was installed. Kernels listed in ``config_invariant`` keep their timed choice,
+    which by definition cannot change their outputs.
+    """
+    return (
+        _policy is not None
+        and _policy.mode == "pinned"
+        and all(_policy.covers(module) for module in modules)
+    )
+
+
 def _scope(autotuner, policy: AutotunePolicy):
     scope = _scopes.get(autotuner)
     if scope is None:
@@ -406,5 +420,6 @@ __all__ = [
     "choice_log",
     "install",
     "maybe_verify_choices",
+    "pins",
     "verify_choices",
 ]
