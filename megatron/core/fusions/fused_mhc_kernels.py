@@ -20,12 +20,14 @@ Determinism:
   not been certified. The accelerated backends use timing-based autotuning.
 """
 
+import functools
 import logging
 import math
 import os
 import shutil
 import subprocess
 import warnings
+from contextlib import nullcontext
 from typing import Literal, Optional, Tuple
 
 import torch
@@ -141,6 +143,12 @@ def _cutile_supports_current_device() -> bool:
 
     _CUTILE_DEVICE_SUPPORT_CACHE = True
     return True
+
+
+def _cutile_backward_stream(tensor: Tensor) -> torch.cuda.Stream:
+    """Bind the autograd worker to the CUDA context needed by the cuTile driver."""
+    torch.cuda.set_device(tensor.device)
+    return torch.cuda.current_stream(tensor.device)
 
 
 def is_triton_available() -> bool:
@@ -503,12 +511,18 @@ if _TRITON_AVAILABLE:
             )
 
     def _triton_h_post_bda_fwd(
-        h_res: Tensor, original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
+        h_res: Tensor,
+        original_residual: Tensor,
+        h_post: Tensor,
+        x: Tensor,
+        bias: Optional[Tensor],
+        *,
+        output_dtype: torch.dtype | None = None,
     ) -> Tensor:
         s, b, n, C = original_residual.shape
         sb = s * b
         dev = h_res.device
-        out = torch.empty(sb, n, C, dtype=h_res.dtype, device=dev)
+        out = torch.empty(sb, n, C, dtype=output_dtype or h_res.dtype, device=dev)
         hr_flat = h_res.contiguous().view(sb, n, n)
         orig_flat = original_residual.contiguous().view(sb, n, C)
         hp_flat = h_post.contiguous().view(sb, n)
@@ -948,15 +962,23 @@ if _CUTILE_AVAILABLE:
     ) -> Tensor:
         original_shape = grad_output.shape
         hc = original_shape[-1]
-        N_batch = grad_output.numel() // (hc * hc)
+        num_rows = grad_output.numel() // (hc * hc)
         dev = grad_output.device
-        stream = torch.cuda.current_stream()
-        grad_input = torch.empty(N_batch, hc, hc, dtype=grad_output.dtype, device=dev)
-        go = grad_output.view(N_batch, hc, hc)
-        mi = M_init.view(N_batch, hc, hc)
-
-        cache_key = (N_batch, hc, num_iterations)
+        stream = _cutile_backward_stream(grad_output)
+        go = grad_output.view(num_rows, hc, hc)
+        mi = M_init.view(num_rows, hc, hc)
+        cache_key = (num_rows, hc, num_iterations)
         cached = _sinkhorn_bwd_best_cfg.get(cache_key)
+        if hc == 4 and 0 < num_rows < 128:
+            # CUDA 13.5 tileiras crashes compiling small four-stream backward specializations.
+            # Each row is an independent matrix. Pad the upstream gradient with zeros and
+            # start dummy matrices at one so their normalization stays finite.
+            padding = (0, 0, 0, 0, 0, 128 - num_rows)
+            go = torch.nn.functional.pad(go, padding)
+            mi = torch.nn.functional.pad(mi, padding, value=1.0)
+            cached = 128
+        N_batch = go.size(0)
+        grad_input = torch.empty(N_batch, hc, hc, dtype=grad_output.dtype, device=dev)
 
         def _alloc_and_launch(ts):
             ws_M = torch.empty(
@@ -1009,7 +1031,7 @@ if _CUTILE_AVAILABLE:
             # Re-launch with best config.
             _alloc_and_launch(best_ts)
 
-        return grad_input.view(original_shape)
+        return grad_input[:num_rows].view(original_shape)
 
     # -- H_aggregate kernels -------------------------------------------------
 
@@ -1067,7 +1089,7 @@ if _CUTILE_AVAILABLE:
     ) -> Tuple[Tensor, Tensor]:
         s, b, n, C = x.shape
         sb = s * b
-        stream = torch.cuda.current_stream()
+        stream = _cutile_backward_stream(grad_output)
         gx = torch.empty(sb, n, C, dtype=x.dtype, device=x.device)
         gh = torch.empty(sb, n, dtype=h_pre.dtype, device=x.device)
         go_flat = grad_output.view(sb, C)
@@ -1193,6 +1215,11 @@ if _CUTILE_AVAILABLE:
             orig_tile = ct.load(
                 orig, index=(pid, 0, ct_idx), shape=(TILE_SIZE, N, TILE_C), padding_mode=PAD_ZERO
             )
+            # Preserve FP32 products when the coefficient gradient has FP32 storage.
+            if g_hp.dtype == ct.float32:
+                x_exp = x_exp.astype(ct.float32)
+            if g_hr.dtype == ct.float32:
+                orig_tile = orig_tile.astype(ct.float32)
             acc_g_hp = acc_g_hp + ct.sum(go_tile * x_exp, axis=2, keepdims=True)
             acc_g_hr = acc_g_hr + ct.sum(
                 ct.expand_dims(orig_tile, axis=2) * ct.expand_dims(go_tile, axis=1), axis=3
@@ -1224,6 +1251,11 @@ if _CUTILE_AVAILABLE:
             orig_tile = ct.load(
                 orig, index=(pid, 0, ct_idx), shape=(TILE_SIZE, N, TILE_C), padding_mode=PAD_ZERO
             )
+            # Preserve FP32 products when the coefficient gradient has FP32 storage.
+            if g_hp.dtype == ct.float32:
+                xb_exp = xb_exp.astype(ct.float32)
+            if g_hr.dtype == ct.float32:
+                orig_tile = orig_tile.astype(ct.float32)
             acc_g_hp = acc_g_hp + ct.sum(go_tile * xb_exp, axis=2, keepdims=True)
             acc_g_hr = acc_g_hr + ct.sum(
                 ct.expand_dims(orig_tile, axis=2) * ct.expand_dims(go_tile, axis=1), axis=3
@@ -1245,12 +1277,18 @@ if _CUTILE_AVAILABLE:
     _hpb_bwd_g_hp_hr_best_cfg: dict = {}
 
     def _cutile_h_post_bda_fwd(
-        h_res: Tensor, original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
+        h_res: Tensor,
+        original_residual: Tensor,
+        h_post: Tensor,
+        x: Tensor,
+        bias: Optional[Tensor],
+        *,
+        output_dtype: torch.dtype | None = None,
     ) -> Tensor:
         s, b, n, C = original_residual.shape
         sb = s * b
         stream = torch.cuda.current_stream()
-        out = torch.empty(sb, n, C, dtype=h_res.dtype, device=h_res.device)
+        out = torch.empty(sb, n, C, dtype=output_dtype or h_res.dtype, device=h_res.device)
         hr_flat = h_res.view(sb, n, n)
         orig_flat = original_residual.view(sb, n, C)
         hp_flat = h_post.view(sb, n)
@@ -1283,7 +1321,7 @@ if _CUTILE_AVAILABLE:
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Optional[Tensor]]:
         s, b, n, C = original_residual.shape
         sb = s * b
-        stream = torch.cuda.current_stream()
+        stream = _cutile_backward_stream(grad_output)
         g_hr = torch.empty(sb, n, n, dtype=h_res.dtype, device=h_res.device)
         g_res = torch.empty(sb, n, C, dtype=original_residual.dtype, device=h_res.device)
         g_hp = torch.empty(sb, n, dtype=h_post.dtype, device=h_res.device)
@@ -1468,6 +1506,7 @@ if _CUTILE_AVAILABLE:
         n: ConstInt,
         eps: float,
         compute_h_eps: float,
+        EPS_INSIDE_SQRT: ConstInt,
         TILE_SIZE_M: ConstInt,
         TILE_SIZE_N: ConstInt,
         SPLIT_K: ConstInt,
@@ -1510,14 +1549,21 @@ if _CUTILE_AVAILABLE:
         ct.store(PROJ_OUT, index=(bid_m, 0), tile=pre_accum.astype(PROJ_OUT.dtype))
         ct.store(PROJ_OUT, index=(bid_m, 1), tile=post_accum.astype(PROJ_OUT.dtype))
 
-        # 2. Compute r = norm / sqrt(K)
+        # 2. Compute the RMS denominator for the selected epsilon placement.
         denom = ct.full((TILE_SIZE_M, 1), K * 1.0, dtype=ct.float32)
-        r_val = ct.sqrt(ct.truediv(r_accum, denom))
+        mean_sq = ct.truediv(r_accum, denom)
+        if EPS_INSIDE_SQRT:
+            r_val = ct.sqrt(mean_sq + eps)
+        else:
+            r_val = ct.sqrt(mean_sq)
 
         ct.store(R, index=(bid_m, 0), tile=r_val.astype(R.dtype))
 
         # 3. Apply compute_h directly into split outputs.
-        inv_r_eps = 1.0 / (r_val + eps)
+        if EPS_INSIDE_SQRT:
+            inv_r_eps = 1.0 / r_val
+        else:
+            inv_r_eps = 1.0 / (r_val + eps)
         bias_pre = ct.load(Bias, index=(0, 0), shape=(1, n), padding_mode=PAD_ZERO)
         bias_post = ct.load(Bias, index=(0, 1), shape=(1, n), padding_mode=PAD_ZERO)
         bias_pre = ct.astype(bias_pre, ct.float32)
@@ -1578,9 +1624,13 @@ if _CUTILE_AVAILABLE:
                 return tile_m
         return 1
 
-    def _default_proj_rms_fwd_config(M: int, K: int, TILE_N: int):
+    def _default_proj_rms_fwd_config(M: int, K: int, TILE_N: int, eps_inside_sqrt: bool = False):
         """Static fallback for skinny MHC projection when autotune cache is absent."""
-        split_k = 16 if K >= 16384 else 8 if K >= 8192 else 1
+        # Single-pass (eps-inside-sqrt) launches with M >= 2048 rows already cover the GPU with
+        # split-K 8: on GB300 at the V4.1 64K CP16 shape (M 4096, K 20480) split-K 8 takes
+        # 63.1 us vs 73.3 us for 16 (pinned sweep). Other callers keep their configuration.
+        many_rows = eps_inside_sqrt and M >= 2048
+        split_k = 16 if K >= 16384 and not many_rows else 8 if K >= 8192 else 1
         return _default_tile_m(M), TILE_N, min(128, K), split_k
 
     # Cache the best config across calls (keyed by M, N, K).
@@ -1597,10 +1647,14 @@ if _CUTILE_AVAILABLE:
             if tile_m <= M and M % tile_m == 0:
                 yield tile_m
 
-    def _default_reduce_compute_h_tile_m(M: int) -> int:
-        """Pick a reduce tile size with enough blocks to cover the GPU."""
+    @functools.lru_cache(maxsize=None)
+    def _default_reduce_compute_h_tile_m(M: int, device: torch.device) -> int:
+        """Pick a reduce tile size with enough blocks to cover the GPU.
+
+        Cache by row count and device to avoid querying device properties on each mapping.
+        """
         try:
-            num_sms = torch.cuda.get_device_properties("cuda").multi_processor_count
+            num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         except Exception:
             num_sms = 128
 
@@ -1625,6 +1679,7 @@ if _CUTILE_AVAILABLE:
         K: int,
         eps: float,
         compute_h_eps: float,
+        eps_inside_sqrt: bool,
         _proj_tile_m: int,
         tile_n: int,
         split_k: int,
@@ -1636,7 +1691,8 @@ if _CUTILE_AVAILABLE:
             h_pre: [M, n] sigmoid-activated pre weights
             h_post: [M, n] 2*sigmoid-activated post weights
             h_res: [M, n*n] residual logits
-            r: [M, 1]  r = norm / sqrt(K)
+            r: [M, 1]  sqrt(mean(x^2) + eps) when eps_inside_sqrt,
+               otherwise norm / sqrt(K)
             proj_reduced: [M, N] reduced projection (for backward)
         """
         dev = proj_acc.device
@@ -1653,9 +1709,8 @@ if _CUTILE_AVAILABLE:
         r_out = torch.empty(M, 1, dtype=out_dtype, device=dev)
         proj_out = torch.empty(M, N, dtype=proj_acc.dtype, device=dev)
 
-        default_tm = _default_reduce_compute_h_tile_m(M)
         cache_key = (M, N, K, n, split_k)
-        cached = _reduce_compute_h_best_cfg.get(cache_key)
+        tm = _reduce_compute_h_best_cfg.get(cache_key)
 
         def _make_args(tm):
             return (
@@ -1676,31 +1731,31 @@ if _CUTILE_AVAILABLE:
                 n,
                 eps,
                 compute_h_eps,
+                int(eps_inside_sqrt),
                 tm,
                 tile_n,
                 split_k,
             )
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
-            tm = cached if cached is not None else default_tm
-            ct.launch(stream, (math.ceil(M / tm),), _ct_reduce_compute_h_kernel, _make_args(tm))
-        else:
+        if tm is None and _CUTILE_EXPERIMENTAL_AVAILABLE:
             from types import SimpleNamespace
 
             configs = [SimpleNamespace(TILE_M=tm) for tm in _reduce_compute_h_autotune_configs(M)]
-            tuned = ct_experimental.autotune_launch(
-                stream,
-                grid_fn=lambda cfg: (math.ceil(M / cfg.TILE_M),),
-                kernel=_ct_reduce_compute_h_kernel,
-                args_fn=lambda cfg: _make_args(cfg.TILE_M),
-                search_space=configs,
-            )
-            best_tm = tuned.tuned_config.TILE_M
-            _reduce_compute_h_best_cfg[cache_key] = best_tm
-            ct.launch(
-                stream, (math.ceil(M / best_tm),), _ct_reduce_compute_h_kernel, _make_args(best_tm)
-            )
+            if configs:
+                tuned = ct_experimental.autotune_launch(
+                    stream,
+                    grid_fn=lambda cfg: (math.ceil(M / cfg.TILE_M),),
+                    kernel=_ct_reduce_compute_h_kernel,
+                    args_fn=lambda cfg: _make_args(cfg.TILE_M),
+                    search_space=configs,
+                )
+                tm = tuned.tuned_config.TILE_M
+                _reduce_compute_h_best_cfg[cache_key] = tm
 
+        # Row counts such as 129 have no candidate divisor and use one-row tiles.
+        if tm is None:
+            tm = _default_reduce_compute_h_tile_m(M, dev)
+        ct.launch(stream, (math.ceil(M / tm),), _ct_reduce_compute_h_kernel, _make_args(tm))
         return h_pre_out, h_post_out, h_res_out, r_out, proj_out
 
     # -- Combined proj_rms + compute_h forward --------------------------------
@@ -1715,6 +1770,7 @@ if _CUTILE_AVAILABLE:
         n: int,
         eps: float,
         compute_h_eps: float,
+        eps_inside_sqrt: bool,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Fused proj_rms + compute_h forward.
 
@@ -1725,7 +1781,7 @@ if _CUTILE_AVAILABLE:
             h_pre: [M, n] activated pre weights
             h_post: [M, n] activated post weights
             h_res: [M, n*n] residual logits
-            r: [M, 1] r = norm / sqrt(K)
+            r: [M, 1] RMS denominator (including eps when eps_inside_sqrt)
             proj_reduced: [M, N] reduced projection (for backward)
         """
         M, K = x.shape
@@ -1746,7 +1802,7 @@ if _CUTILE_AVAILABLE:
             if cached is not None:
                 tm, tn, tk, split_k = cached
             else:
-                tm, tn, tk, split_k = _default_proj_rms_fwd_config(M, K, TILE_N)
+                tm, tn, tk, split_k = _default_proj_rms_fwd_config(M, K, TILE_N, eps_inside_sqrt)
 
             proj_acc = torch.empty(split_k * M, N, dtype=acc_dtype, device=dev)
             norm_acc = torch.empty(split_k * M, 1, dtype=acc_dtype, device=dev)
@@ -1766,7 +1822,7 @@ if _CUTILE_AVAILABLE:
             configs = [SimpleNamespace(**c) for c in _proj_rms_fwd_autotune_configs(N)]
             configs = [cfg for cfg in configs if cfg.TILE_K <= K and M % cfg.TILE_M == 0]
             if len(configs) == 0:
-                tm, tn, tk, split_k = _default_proj_rms_fwd_config(M, K, TILE_N)
+                tm, tn, tk, split_k = _default_proj_rms_fwd_config(M, K, TILE_N, eps_inside_sqrt)
                 proj_acc = torch.empty(split_k * M, N, dtype=acc_dtype, device=dev)
                 norm_acc = torch.empty(split_k * M, 1, dtype=acc_dtype, device=dev)
                 # Signature placeholder for the cuTile kernel; not read.
@@ -1866,6 +1922,7 @@ if _CUTILE_AVAILABLE:
             K,
             eps,
             compute_h_eps,
+            eps_inside_sqrt,
             tm,
             TILE_N,
             split_k,
@@ -1896,6 +1953,7 @@ if _CUTILE_AVAILABLE:
         n: ConstInt,
         eps: float,
         compute_h_eps: float,
+        EPS_INSIDE_SQRT: ConstInt,
         TILE_SIZE_M: ConstInt,
         TILE_SIZE_N: ConstInt,
         HAS_GRAD_H_PRE: ConstInt,
@@ -1916,7 +1974,11 @@ if _CUTILE_AVAILABLE:
         r_tile = ct.load(R, index=(tile_m_id, 0), shape=(TILE_SIZE_M, 1), padding_mode=PAD_ZERO)
         r_tile = ct.astype(r_tile, ct.float32)
 
-        r_eps = r_tile + eps
+        if EPS_INSIDE_SQRT:
+            rows = tile_m_id * TILE_SIZE_M + ct.arange(TILE_SIZE_M, dtype=ct.int32)
+            r_eps = ct.where(rows.reshape((TILE_SIZE_M, 1)) < M, r_tile, 1.0)
+        else:
+            r_eps = r_tile + eps
         inv_r_eps = 1.0 / r_eps
         grad_r_from_h = ct.full((TILE_SIZE_M, 1), 0.0, dtype=ct.float32)
 
@@ -2097,6 +2159,7 @@ if _CUTILE_AVAILABLE:
         N: int,
         n: int,
         eps: float,
+        EPS_INSIDE_SQRT: ConstInt,
         TILE_SIZE_M: ConstInt,
         TILE_SIZE_N: ConstInt,
     ):
@@ -2127,7 +2190,12 @@ if _CUTILE_AVAILABLE:
         r_tile = ct.load(R, index=(bid_m, 0), shape=(TILE_SIZE_M, 1), padding_mode=PAD_ZERO)
         r_tile = ct.astype(r_tile, ct.float32)
 
-        r_eps = r_tile + eps
+        if EPS_INSIDE_SQRT:
+            # Padded rows participate in the scalar reduction. Keep their inverse finite.
+            rows = bid_m * TILE_SIZE_M + ct.arange(TILE_SIZE_M, dtype=ct.int32)
+            r_eps = ct.where(rows.reshape((TILE_SIZE_M, 1)) < M, r_tile, 1.0)
+        else:
+            r_eps = r_tile + eps
         inv_r_eps = 1.0 / r_eps
 
         ga_all = grad_h * proj_tile * inv_r_eps
@@ -2337,6 +2405,7 @@ if _CUTILE_AVAILABLE:
         n: int,
         eps: float,
         compute_h_eps: float,
+        eps_inside_sqrt: bool,
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Fused compute_h + proj_rms backward.
 
@@ -2353,7 +2422,7 @@ if _CUTILE_AVAILABLE:
         TILE_N = _next_power_of_2(N)
         assert TILE_N <= 256, f"TILE_SIZE_N too large: {TILE_N}"
         dev = x.device
-        stream = torch.cuda.current_stream()
+        stream = _cutile_backward_stream(x)
 
         grad_x = torch.empty_like(x)
         grad_weight = torch.empty_like(weight)
@@ -2397,6 +2466,7 @@ if _CUTILE_AVAILABLE:
                 n,
                 eps,
                 compute_h_eps,
+                int(eps_inside_sqrt),
                 tile_m_precomp,
                 TILE_N,
                 int(has_grad_h_pre),
@@ -2415,7 +2485,9 @@ if _CUTILE_AVAILABLE:
                 if cached is not None:
                     tm, tn, tk = cached
                 else:
-                    tm, tn, tk = 128, TILE_N, 128
+                    # The GB300 single-pass shape uses narrower backward weight tiles.
+                    tk = 64 if eps_inside_sqrt and M >= 2048 else 128
+                    tm, tn = 128, TILE_N
                 ct.launch(
                     stream,
                     (math.ceil(K / tk),),
@@ -2536,6 +2608,7 @@ if _CUTILE_AVAILABLE:
                 N,
                 n,
                 eps,
+                int(eps_inside_sqrt),
                 tile_m_scalar,
                 TILE_N,
             ),
@@ -2686,6 +2759,9 @@ def _get_triton_h_post_bda_bwd(backend: MHCBackend = "auto"):
 
 def _torch_h_aggregate_bwd(grad_output: Tensor, x: Tensor, h_pre: Tensor) -> Tuple[Tensor, Tensor]:
     grad_output_expanded = grad_output.unsqueeze(2)
+    if h_pre.dtype == torch.float32 and grad_output.dtype in (torch.bfloat16, torch.float16):
+        # Promote before the product and reduction for FP32 mixing coefficients.
+        grad_output_expanded = grad_output_expanded.float()
     grad_x = grad_output_expanded * h_pre.unsqueeze(-1)
     grad_h = torch.sum(grad_output_expanded * x, dim=-1)
     return grad_x.to(dtype=x.dtype), grad_h.to(dtype=h_pre.dtype)
@@ -2734,22 +2810,37 @@ def _torch_proj_rms_compute_h(
     n: int,
     eps: float,
     compute_h_eps: float = 1e-6,
+    eps_inside_sqrt: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
     # compute_mappings() hands us activations in the activation dtype while the
     # mapping parameters are keep_in_fp32, so matmul would reject the pair.
     # Compute in the wider of the two, matching the unfused path's fp32 upcast
     # without letting a lower-precision parameter downcast the activations.
-    x = x.to(torch.promote_types(x.dtype, weight.dtype))
-    proj = torch.matmul(x, weight.t())
-    r = x.norm(dim=-1, keepdim=True) / math.sqrt(x.shape[-1])
-    alpha = torch.cat(
-        [alpha_pre.expand(n), alpha_post.expand(n), alpha_res.expand(weight.shape[0] - 2 * n)],
-        dim=-1,
+    precision_context = (
+        torch.autocast(device_type=x.device.type, enabled=False)
+        if eps_inside_sqrt
+        else nullcontext()
     )
-    h = proj * alpha.unsqueeze(0) / (r + eps) + bias.unsqueeze(0)
-    h_pre = h[..., :n].sigmoid() + compute_h_eps
-    h_post = h[..., n : 2 * n].sigmoid() * 2
-    h_res = h[..., 2 * n :]
+    with precision_context:
+        promoted_dtype = torch.promote_types(x.dtype, weight.dtype)
+        x = x.to(promoted_dtype)
+        if eps_inside_sqrt:
+            weight = weight.to(promoted_dtype)
+        proj = torch.matmul(x, weight.t())
+        r = (
+            torch.sqrt(x.square().mean(dim=-1, keepdim=True) + eps)
+            if eps_inside_sqrt
+            else x.norm(dim=-1, keepdim=True) / math.sqrt(x.shape[-1])
+        )
+        alpha = torch.cat(
+            [alpha_pre.expand(n), alpha_post.expand(n), alpha_res.expand(weight.shape[0] - 2 * n)],
+            dim=-1,
+        )
+        denominator = r if eps_inside_sqrt else r + eps
+        h = proj * alpha.unsqueeze(0) / denominator + bias.unsqueeze(0)
+        h_pre = h[..., :n].sigmoid() + compute_h_eps
+        h_post = h[..., n : 2 * n].sigmoid() * 2
+        h_res = h[..., 2 * n :]
     return h_pre, h_post, h_res, r
 
 
@@ -2805,11 +2896,27 @@ if _CUTILE_AVAILABLE:
             n: int,
             eps: float = 1e-6,
             compute_h_eps: float = 1e-6,
+            eps_inside_sqrt: bool = False,
         ):
-            """Run fused cuTile projection, RMS normalization, and compute_h forward."""
+            """Run fused cuTile projection, RMS normalization, and compute_h forward.
+
+            The fourth output is the RMS, including epsilon when eps_inside_sqrt is enabled.
+            """
             h_pre, h_post, h_res, r, proj_reduced = _cutile_proj_rms_compute_h_fwd(
-                x, weight, bias, alpha_pre, alpha_post, alpha_res, n, eps, compute_h_eps
+                x,
+                weight,
+                bias,
+                alpha_pre,
+                alpha_post,
+                alpha_res,
+                n,
+                eps,
+                compute_h_eps,
+                eps_inside_sqrt,
             )
+            if eps_inside_sqrt:
+                # The backward kernels take absent output gradients as None (HAS_GRAD_* flags).
+                ctx.set_materialize_grads(False)
             ctx.save_for_backward(
                 x,
                 weight,
@@ -2826,11 +2933,19 @@ if _CUTILE_AVAILABLE:
             ctx.n = n
             ctx.eps = eps
             ctx.compute_h_eps = compute_h_eps
+            ctx.eps_inside_sqrt = eps_inside_sqrt
             return h_pre, h_post, h_res, r
 
         @staticmethod
         def backward(ctx, grad_h_pre, grad_h_post, grad_h_res, grad_r_ext):
             """Run fused cuTile projection, RMS normalization, and compute_h backward."""
+            if ctx.eps_inside_sqrt:
+                grads = (grad_h_pre, grad_h_post, grad_h_res, grad_r_ext)
+                if all(grad is None for grad in grads):
+                    return (None,) * 10
+                grad_h_pre, grad_h_post, grad_h_res, grad_r_ext = (
+                    None if grad is None else grad.contiguous() for grad in grads
+                )
             (
                 x,
                 weight,
@@ -2865,10 +2980,22 @@ if _CUTILE_AVAILABLE:
                     ctx.n,
                     ctx.eps,
                     ctx.compute_h_eps,
+                    ctx.eps_inside_sqrt,
                 )
             )
 
-            return (grad_x, grad_weight, grad_ap, grad_apo, grad_ar, grad_bias, None, None, None)
+            return (
+                grad_x,
+                grad_weight,
+                grad_ap,
+                grad_apo,
+                grad_ar,
+                grad_bias,
+                None,
+                None,
+                None,
+                None,
+            )
 
 
 class FusedHAggregate(torch.autograd.Function):
@@ -2911,15 +3038,21 @@ class FusedHPostBDA(torch.autograd.Function):
         x: Tensor,
         bias: Optional[Tensor],
         backend: MHCBackend,
+        output_dtype: torch.dtype | None,
     ):
         """Run h_post_bda forward using the best available backend."""
         triton_fwd = _get_triton_h_post_bda_fwd(backend)
+        output_kwargs = {} if output_dtype is None else {"output_dtype": output_dtype}
         if triton_fwd is not None:
-            output = triton_fwd(h_res, original_residual, h_post, x, bias)
+            output = triton_fwd(h_res, original_residual, h_post, x, bias, **output_kwargs)
         elif _backend_uses_cutile(backend):
-            output = _cutile_h_post_bda_fwd(h_res, original_residual, h_post, x, bias)
+            output = _cutile_h_post_bda_fwd(
+                h_res, original_residual, h_post, x, bias, **output_kwargs
+            )
         else:
             output = native_h_post_bda(h_res, original_residual, h_post, x, bias)
+            if output_dtype is not None:
+                output = output.to(output_dtype)
         if bias is not None:
             ctx.save_for_backward(h_res, original_residual, h_post, x, bias)
             ctx.has_bias = True
@@ -2945,7 +3078,7 @@ class FusedHPostBDA(torch.autograd.Function):
             grads = _cutile_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
         else:
             grads = _torch_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
-        return (*grads, None)
+        return (*grads, None, None)
 
 
 def fused_sinkhorn(
@@ -2977,12 +3110,17 @@ def fused_h_post_bda(
     bias: Optional[Tensor],
     *,
     backend: MHCBackend = "auto",
+    output_dtype: torch.dtype | None = None,
 ) -> Tensor:
-    """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy."""
+    """Mix the residual and layer output, optionally casting on store in fused kernels."""
     _validate_mhc_backend(backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
-        return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias, backend)
-    return native_h_post_bda(h_res, original_residual, h_post, x, bias)
+        return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias, backend, output_dtype)
+    if output_dtype is not None:
+        original_residual, x = original_residual.to(h_res.dtype), x.to(h_res.dtype)
+        bias = None if bias is None else bias.to(h_res.dtype)
+    output = native_h_post_bda(h_res, original_residual, h_post, x, bias)
+    return output.to(output_dtype) if output_dtype is not None else output
 
 
 def fused_proj_rms_compute_h(
@@ -2997,13 +3135,28 @@ def fused_proj_rms_compute_h(
     compute_h_eps: float = 1e-6,
     *,
     backend: MHCBackend = "auto",
+    eps_inside_sqrt: bool = False,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Compute projection, RMS norm, and H outputs using the backend policy."""
+    """Compute projection, RMS norm, and H outputs using the backend policy.
+
+    When eps_inside_sqrt is enabled, the fourth output is sqrt(mean(x**2) + eps)
+    and the projection is divided by that value. Otherwise it is sqrt(mean(x**2))
+    and epsilon is added to the divisor after the square root.
+    """
     _validate_mhc_backend(backend)
     if _backend_uses_cutile(backend):
         return CutileProjRmsComputeH.apply(
-            x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
+            x,
+            weight,
+            alpha_pre,
+            alpha_post,
+            alpha_res,
+            bias,
+            n,
+            eps,
+            compute_h_eps,
+            eps_inside_sqrt,
         )
     return _torch_proj_rms_compute_h(
-        x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
+        x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps, eps_inside_sqrt
     )
