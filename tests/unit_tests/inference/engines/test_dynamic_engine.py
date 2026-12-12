@@ -8092,6 +8092,82 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
     @pytest.mark.skipif(
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
+    @pytest.mark.skipif(not HAVE_TORCH_MEMORY_SAVER, reason="requires torch_memory_saver")
+    @pytest.mark.parametrize("kv_cache_management_mode", ["offload", "recompute"])
+    @torch.inference_mode()
+    def test_stop_while_suspended_allocates_nothing_and_next_context_works(
+        self, kv_cache_management_mode
+    ):
+        """An engine that stops while suspended allocates nothing, and the next context works.
+
+        The coordinator accepts STOP from SUSPENDED, and the engine then shuts down without a
+        resume, possibly while another workload holds the memory the suspend released. Every
+        context allocates under one torch_memory_saver region tag, so the stopped context's
+        freed blocks return, unmapped, to the pool the next context allocates from.
+        """
+        test_config = DynamicEngineTestConfig(
+            kv_cache_management_mode=kv_cache_management_mode,
+            static_kv_memory_pointers=True,
+            context_buffer_size_gb=1.0,
+        )
+        env = self._build_test_env(test_config)
+        engine, context = env.engine, env.engine.context
+        assert context._uses_torch_memory_saver
+
+        def signal(header):
+            return [msgpack.packb([header.value], use_bin_type=True)]
+
+        engine.use_coordinator = engine.is_mp_coordinator = True
+        socket = engine.socket_for_receiving_requests = mock.Mock()
+        socket.recv_multipart.side_effect = [
+            signal(Headers.SUSPEND),
+            dynamic_engine_coordinator.zmq.Again,
+            signal(Headers.STOP),
+            dynamic_engine_coordinator.zmq.Again,
+        ]
+        engine.model_parallel_publisher_socket = mock.Mock()
+
+        # The coordinator loop suspends a paused engine, then passes its world barrier.
+        engine.state = EngineState.PAUSED
+        engine.schedule_requests()
+        assert engine.state == EngineState.SUSPENDING
+        assert not context.is_tensor_state_allocated
+        engine.state = EngineState.SUSPENDED
+
+        # Another workload takes the memory the suspend released, leaving half the KV
+        # buffer free, and the engine stops. Restoring the region now would run out of
+        # memory, and torch_memory_saver would end the process.
+        region_bytes = context.memory_buffer.numel() * context.memory_buffer.element_size()
+        torch.cuda.synchronize()
+        workload = torch.empty(
+            torch.cuda.mem_get_info()[0] - region_bytes // 2, dtype=torch.uint8, device="cuda"
+        )
+        engine.schedule_requests()
+        assert engine.state == EngineState.STOPPING
+        assert not context.is_tensor_state_allocated
+
+        # The workload ends. Discard the stopped engine, so its blocks return to the
+        # region's pool, and build the next one in the process.
+        del workload, env, engine, context, socket
+        gc.collect()
+        torch.cuda.empty_cache()
+        env = self._build_test_env(test_config)
+        engine, context = env.engine, env.engine.context
+
+        # Its memory can be written, and it can suspend and resume.
+        for value in (1, 2):
+            context.memory_buffer.fill_(value)
+            torch.cuda.synchronize()
+            assert bool((context.memory_buffer == value).all())
+            engine.suspend()
+            assert not context.is_tensor_state_allocated
+            engine.resume()
+            assert context.is_tensor_state_allocated
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
     @pytest.mark.parametrize("kv_cache_management_mode", ["recompute", "persist"])
     @torch.inference_mode()
     def test_abort_while_suspended_keeps_generated_tokens(self, kv_cache_management_mode):

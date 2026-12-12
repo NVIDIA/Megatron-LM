@@ -383,6 +383,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
     TOKEN_ROUNDER = _TOKEN_ROUNDER
     REQUEST_ROUNDER = 4
     TMS_TAG = "inference_context"
+    # Whether the torch_memory_saver region under TMS_TAG is paused. Every context in a
+    # process allocates under that one tag, so the region, and whether it is paused, belongs
+    # to the process rather than to one context.
+    _tms_region_paused = False
 
     # True when any pipeline stage holds recurrent (Mamba/GDN) layers. `__init__` sets it
     # from a pipeline collective; the default describes an attention-only model.
@@ -2051,6 +2055,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if self.unified_memory_level != 0:
             ctx_manager = torch.cuda.use_mem_pool(self.unified_memory_mempool)
         elif HAVE_TORCH_MEMORY_SAVER and need_static_addr:
+            if DynamicInferenceContext._tms_region_paused:
+                # A context discarded while suspended, as when its engine stops from
+                # SUSPENDED, left the region paused. Its freed blocks are still in the
+                # region's allocator pool, unmapped, and this context would be handed them.
+                # Map them again first; this context then reuses them.
+                torch_memory_saver.resume(self.TMS_TAG)
+                DynamicInferenceContext._tms_region_paused = False
             ctx_manager = torch_memory_saver.region(
                 tag=self.TMS_TAG,
                 enable_cpu_backup=(self.kv_cache_management_mode == KVCacheManagementMode.OFFLOAD),
@@ -2130,6 +2141,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                         "torch_memory_saver: resuming %s, before: %s", tag, device_memory_summary()
                     )
                 torch_memory_saver.resume(tag)
+                DynamicInferenceContext._tms_region_paused = False
                 if torch.distributed.get_rank() == 0:
                     logging.info(
                         "torch_memory_saver: resumed  %s, after:  %s", tag, device_memory_summary()
@@ -2170,6 +2182,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                     "torch_memory_saver: pausing %s, before: %s", tag, device_memory_summary()
                 )
             torch_memory_saver.pause(tag)
+            DynamicInferenceContext._tms_region_paused = True
             if torch.distributed.get_rank() == 0:
                 logging.info(
                     "torch_memory_saver: paused  %s, after:  %s", tag, device_memory_summary()
