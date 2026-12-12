@@ -242,7 +242,15 @@ no_pypi_wheels = ["flash_mla", "emerging_optimizers"]
 managed = true
 default-groups = ["linting", "build", "test"]
 # CUTLASS 4.8 moved CuTe APIs used by older Quack releases.
-constraint-dependencies = ["quack-kernels>=0.6.5", "virtualenv>=21.14.9"]
+constraint-dependencies = [
+    "quack-kernels>=0.6.5",
+    "virtualenv>=21.14.9",
+    # FlashAttention-2 is compiled into the NGC PyTorch base image (docker/.ngc_version.dev ships
+    # 2.8.3.post1+git91ffc2ac7c) and is never installed by uv: the PyPI sdist cannot build in
+    # isolation and its flash_attn/cute files overwrite flash-attn-4's. This constraint only records
+    # the image's public version. Nothing checks it against the image; bump it with the base image.
+    "flash-attn==2.8.3.post1",
+]
 no-build-isolation-package = [
     "causal-conv1d",
     "flash_mla",
