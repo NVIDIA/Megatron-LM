@@ -15,7 +15,7 @@ can however signal whether the training is converged).
 ## Training and Export Workflow
 
 In practice, speculative decoding should be combined with quantization (weights and kv-cache)
-to achieve the the highest tokens-per-second-per-user (or TPS) without changing the quality of
+to achieve the highest tokens-per-second-per-user (or TPS) without changing the quality of
 the model. We provide quantization-aware training (QAT) receipt with self-distillation in the following.
 
 
@@ -27,7 +27,7 @@ For EAGLE, set `--export-algorithm eagle` and provide `--export-eagle-algorithm`
 the resulting model stored in `${MLM_MODEL_SAVE}` will have randomly initialized draft model weights.
 
 ```
-python examples/post_training/modelopt/convert_model.py \
+python examples/post_training/modelopt/convert_speculative.py \
     --export-algorithm eagle \
     --export-eagle-algorithm eagle3 \
     --load ${MLM_MODEL_CKPT} --save ${MLM_MODEL_SAVE} ${MLM_EXTRA_ARGS}
@@ -67,11 +67,15 @@ python examples/post_training/modelopt/finetune.py \
 ### Export Checkpoint
 
 Last, we export the Medusa heads or EAGLE module so that it can be deployed on runtime framework (i.e., TensorRT-LLM).
+Only the draft module is exported. An EAGLE-3 draft is exported with ModelOpt's `export_megatron_speculative_draft`
+at any TP / PP, as a Hugging Face draft checkpoint in the same format as drafts trained in Hugging Face (BF16, or
+quantized after QAT). Medusa heads, and EAGLE drafts with a ModelOpt that lacks it, are exported with the deprecated
+`export_mcore_gpt_to_hf` at TP=1.
 
 ```sh
 python examples/post_training/modelopt/export.py \
     --export-dir ${CKPT_DIR} \
-    -export-extra-modules \
+    --export-extra-modules \
     --load ${MLM_QUANT_SAVE} ${MLM_EXTRA_ARGS}
 ```
 
