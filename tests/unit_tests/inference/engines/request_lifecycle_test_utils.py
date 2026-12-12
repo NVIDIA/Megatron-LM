@@ -26,7 +26,7 @@ from tests.unit_tests.inference.engines.test_dynamic_engine import (
 from tests.unit_tests.inference.engines.test_dynamic_engine import (
     DynamicInferenceEngineTestBase as _DynamicInferenceEngineTestBase,
 )
-from tests.unit_tests.inference.engines.test_dynamic_engine import set_rounder as _set_rounder
+from tests.unit_tests.inference.engines.test_dynamic_engine import reset_rounder as _reset_rounder
 from tests.unit_tests.inference.engines.test_dynamic_engine_async_sched import (
     _BASE_PAIR_CONFIG,
     _assert_request_parity,
@@ -395,6 +395,7 @@ def _assert_coordinator_parity(actual, expected):
     exact_fields = (
         "request_id",
         "status",
+        "finish_reason",
         "prompt",
         "prompt_tokens",
         "remaining_prompt_tokens",
@@ -456,7 +457,7 @@ class RequestLifecyclePairwiseBase(_DynamicInferenceEngineTestBase):
     @classmethod
     def teardown_class(cls):
         delete_cuda_graphs()
-        _set_rounder(64)
+        _reset_rounder()
         Utils.destroy_model_parallel()
 
     @staticmethod

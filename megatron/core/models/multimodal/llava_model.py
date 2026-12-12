@@ -2,12 +2,14 @@
 import logging
 from collections import namedtuple
 from functools import partial
+from itertools import chain
 from typing import List, Optional
 
 import torch
 
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
+from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.gpt import GPTModel
@@ -23,7 +25,10 @@ from megatron.core.models.vision.clip_vit_model import CLIPViTModel, get_num_ima
 from megatron.core.models.vision.multimodal_projector import MultimodalProjector
 from megatron.core.models.vision.radio import RADIOViTModel
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    warn_global_process_group_fallback,
+)
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.attention import SelfAttentionSubmodules
 from megatron.core.transformer.spec_utils import ModuleSpec
@@ -78,6 +83,8 @@ class LLaVAModel(MegatronModule):
         vision_projection_type (str): Type of the vision projection. Default: 2-layer MLP.
         allow_missing_vision_projection_checkpoint (bool): Allow vision projection weights to be
             missing when loading a checkpoint. Default False.
+        allow_llm_only_checkpoint (bool): Load language weights from an LLM-only distributed
+            checkpoint and leave multimodal modules initialized locally. Default False.
         parallel_output (bool): Keep outputs split across tensor parallel ranks.
             This is typically True for training and False for inference.
         share_embeddings_and_output_weights (bool): Input embedding and output layer share weights.
@@ -95,6 +102,7 @@ class LLaVAModel(MegatronModule):
         language_rotary_base (int): RoPE base.
         language_rope_scaling (bool): Toggle RoPE scaling.
         language_rope_scaling_factor (float): RoPE scaling factor. Defaults to 8.
+        logit_dtype (torch.dtype, optional): Dtype of the language model's output-layer GEMM.
         image_token_index (int): Token ID for image token such as <image>.
         pixel_shuffle (bool): Enable pixel shuffle.
         conv_merging (bool): Account for a native 2x2 vision-token merger.
@@ -102,6 +110,9 @@ class LLaVAModel(MegatronModule):
         pg_collection (ProcessGroupCollection): Model communication process groups.
         vp_stage (int): Virtual pipeline stage.
     """
+
+    # Set by vision encoders (e.g. ViTModel) that read the per-image patch grid on the host.
+    _vision_reads_host_imgs_sizes = False
 
     def __init__(
         self,
@@ -116,6 +127,7 @@ class LLaVAModel(MegatronModule):
         vision_projection_layer_spec: ModuleSpec,
         vision_projection_type: str = "mlp",
         allow_missing_vision_projection_checkpoint: bool = False,
+        allow_llm_only_checkpoint: bool = False,
         parallel_output: bool = True,
         share_embeddings_and_output_weights: bool = False,
         language_position_embedding_type: str = 'learned_absolute',
@@ -132,6 +144,7 @@ class LLaVAModel(MegatronModule):
         language_rope_scaling_factor: float = 8.0,
         hybrid_layer_pattern: str = None,
         fp16_lm_cross_entropy: bool = False,
+        logit_dtype: Optional[torch.dtype] = None,
         image_token_index: int = DEFAULT_IMAGE_TOKEN_INDEX,
         pixel_shuffle: bool = False,
         conv_merging: bool = False,
@@ -171,8 +184,11 @@ class LLaVAModel(MegatronModule):
         )
 
         if pg_collection is None:
+            # A vision encoder and a language model may run on independent parallel grids, so the
+            # global grid is only a compatibility default.
+            warn_global_process_group_fallback(type(self).__name__)
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        language_model_type = getattr(language_transformer_config, "language_model_type", "")
+        is_hybrid_language_model = language_transformer_config.is_hybrid_model
 
         # Constructor configuration and initial module state.
         self.pre_process = pre_process
@@ -187,6 +203,7 @@ class LLaVAModel(MegatronModule):
         self.tensor_model_parallel_size_lm = language_transformer_config.tensor_model_parallel_size
         # Used by finalize_model_grads._allreduce_word_embedding_grads.
         self.share_embeddings_and_output_weights = share_embeddings_and_output_weights
+        self._allow_llm_only_checkpoint = allow_llm_only_checkpoint
 
         # Audio/video/image attributes.
         self.image_token_index = image_token_index
@@ -213,11 +230,7 @@ class LLaVAModel(MegatronModule):
         self._balance_vision_context_parallel_by_tokens = balance_vision_context_parallel_by_tokens
         self._profile_vision_context_parallel_partition = profile_vision_context_parallel_partition
         if self.sequence_parallel_lm or self.context_parallel_lm > 1:
-            if not (
-                language_model_type.startswith('nemotron5-hybrid')
-                or language_model_type == 'nemotron6-moe'
-                or language_model_type == 'nemotron6-super'
-            ):  # pylint: disable=line-too-long
+            if not is_hybrid_language_model:
                 assert isinstance(
                     language_transformer_layer_spec.submodules, TransformerLayerSubmodules
                 )
@@ -252,9 +265,7 @@ class LLaVAModel(MegatronModule):
                 self.language_model = build_hf_model(
                     language_transformer_config, language_transformer_config.language_model_type
                 )
-            elif language_model_type.startswith(
-                ('nemotron5-hybrid', 'nemotron6-moe', 'nemotron6-super')
-            ):
+            elif is_hybrid_language_model:
                 self.language_model = HybridModel(
                     config=language_transformer_config,
                     hybrid_stack_spec=language_transformer_layer_spec,
@@ -268,9 +279,11 @@ class LLaVAModel(MegatronModule):
                     rotary_percent=language_rotary_percent,
                     rotary_base=language_rotary_base,
                     fp16_lm_cross_entropy=fp16_lm_cross_entropy,
+                    logit_dtype=logit_dtype,
                     scatter_embedding_sequence_parallel=False,
                     share_embeddings_and_output_weights=share_embeddings_and_output_weights,
                     pg_collection=self.pg_collection,
+                    vp_stage=self.vp_stage,
                 )
             else:
                 self.language_model = GPTModel(
@@ -286,6 +299,7 @@ class LLaVAModel(MegatronModule):
                     rotary_base=language_rotary_base,
                     rope_scaling=language_rope_scaling,
                     rope_scaling_factor=language_rope_scaling_factor,
+                    logit_dtype=logit_dtype,
                     scatter_embedding_sequence_parallel=False,
                     share_embeddings_and_output_weights=share_embeddings_and_output_weights,
                     pg_collection=self.pg_collection,
@@ -437,6 +451,7 @@ class LLaVAModel(MegatronModule):
                 class_token_len = 0
                 vmt = vision_transformer_config.vision_model_type
                 if vmt in ("pixtral-vit", "pixtral-vit-large"):
+                    self._vision_reads_host_imgs_sizes = True
                     self.vision_model = ViTModel(
                         transformer_config=vision_transformer_config,
                         transformer_layer_spec=vision_transformer_layer_spec,
@@ -449,6 +464,9 @@ class LLaVAModel(MegatronModule):
                         pg_collection=self.pg_collection,
                         vp_stage=self.vp_stage,
                     )
+                    # The native 2x2 merger always reduces the image tokens, whatever the
+                    # conv_merging argument says; token accounting must follow it.
+                    self._conv_merging = self._conv_merging or self.vision_model.merger is not None
                 elif vmt == "qwen-vl":
                     num_pos_per_side = int(
                         getattr(vision_transformer_config, 'num_position_embeddings', 2304) ** 0.5
@@ -498,6 +516,16 @@ class LLaVAModel(MegatronModule):
             self.vision_model.register_load_state_dict_post_hook(
                 _load_state_dict_hook_ignore_extra_state
             )
+            if allow_llm_only_checkpoint:
+                vision_model_param_names = [
+                    f"vision_model.{name}"
+                    for name, _ in chain(
+                        self.vision_model.named_parameters(), self.vision_model.named_buffers()
+                    )
+                ]
+                self.vision_model.register_load_state_dict_post_hook(
+                    partial(_load_state_dict_hook_ignore_param_names, vision_model_param_names)
+                )
 
             vision_encoder_output_size = getattr(
                 self.vision_model, 'out_hidden_size', vision_transformer_config.hidden_size
@@ -518,7 +546,7 @@ class LLaVAModel(MegatronModule):
             # This should be disabled by default but can be enabled if your checkpoint contains
             # pretrained vision and language models but not the projection from vision model
             # outputs to language model inputs.
-            if allow_missing_vision_projection_checkpoint:
+            if allow_missing_vision_projection_checkpoint or allow_llm_only_checkpoint:
                 vision_projection_param_names = [
                     f"vision_projection.{name}"
                     for name in self.vision_projection.state_dict().keys()
@@ -559,6 +587,23 @@ class LLaVAModel(MegatronModule):
         if self.add_decoder:
             return self.language_model.shared_embedding_or_output_weight()
         return None
+
+    def sharded_state_dict(self, prefix: str = '', sharded_offsets: tuple = (), metadata=None):
+        """Build a sharded state dict, optionally targeting an LLM-only checkpoint."""
+        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+
+        if self._allow_llm_only_checkpoint and (metadata or {}).get(
+            'load_from_llm_only_checkpoint', False
+        ):
+            multimodal_prefixes = tuple(
+                f'{prefix}{module_name}.' for module_name in ('vision_model', 'vision_projection')
+            )
+            for key in list(sharded_state_dict):
+                if key.startswith(multimodal_prefixes):
+                    del sharded_state_dict[key]
+            apply_prefix_mapping(sharded_state_dict, {f'{prefix}language_model.': prefix})
+
+        return sharded_state_dict
 
     def set_input_tensor(self, input_tensor) -> None:
         """Set model chunk input tensor."""
@@ -1103,7 +1148,7 @@ class LLaVAModel(MegatronModule):
                 from megatron.core.utils import get_batch_on_this_cp_rank
 
                 batch = get_batch_on_this_cp_rank(
-                    batch, is_hybrid_cp=False, cp_group=self.pg_collection.cp
+                    batch, dynamic_cp=False, cp_group=self.pg_collection.cp
                 )
             else:
                 assert HAVE_TEX and is_te_min_version(
@@ -1344,6 +1389,7 @@ class LLaVAModel(MegatronModule):
                     vision_images,
                     imgs_sizes,
                     vision_packed_seq_params,
+                    cp_group=self.pg_collection.cp,
                     patch_dim=self.vision_model.patch_dim,
                     dummy_image_size=dummy_image_size,
                     fp8_enabled=self._vision_fp8,
@@ -1359,7 +1405,9 @@ class LLaVAModel(MegatronModule):
                 if local_num_frames is not None:
                     num_frames = local_num_frames.tolist()
             elif self.context_parallel_lm > 1 and imgs_sizes is None and images.shape[0] >= 2:
-                vision_images, static_vision_cp_pad = split_to_context_parallel_ranks(images)
+                vision_images, static_vision_cp_pad = split_to_context_parallel_ranks(
+                    images, cp_group=self.pg_collection.cp
+                )
 
             use_temporal = self.temporal_patch_dim > 1 and imgs_sizes is not None
             if use_temporal:
@@ -1442,7 +1490,16 @@ class LLaVAModel(MegatronModule):
                 if vision_packed_seq_params is not None:
                     vision_kwargs["packed_seq_params"] = vision_packed_seq_params
                 if imgs_sizes is not None:
-                    vision_kwargs["imgs_sizes"] = imgs_sizes
+                    # The inference engine keeps imgs_sizes on the device; copy them to the host for
+                    # ViTModel there. Training keeps ViTModel's error on device imgs_sizes, which
+                    # guards against unintended host syncs.
+                    vision_kwargs["imgs_sizes"] = (
+                        imgs_sizes.cpu()
+                        if self._vision_reads_host_imgs_sizes
+                        and inference_context is not None
+                        and torch.is_tensor(imgs_sizes)
+                        else imgs_sizes
+                    )
                 image_embeddings = self.vision_model(
                     vision_images, **vision_kwargs
                 )  # [num_tiles, img_seq_len, h_vision]
@@ -1572,15 +1629,21 @@ class LLaVAModel(MegatronModule):
 
             if dynamic_vision_cp:
                 image_embeddings = gather_from_context_parallel_ranks_dynamic_res(
-                    image_embeddings, num_padded_vision_ranks
+                    image_embeddings,
+                    cp_group=self.pg_collection.cp,
+                    num_padded_imgs=num_padded_vision_ranks,
                 )
                 if use_temporal:
                     imgs_sizes = gather_from_context_parallel_ranks_dynamic_res(
-                        imgs_sizes, num_padded_vision_ranks
+                        imgs_sizes,
+                        cp_group=self.pg_collection.cp,
+                        num_padded_imgs=num_padded_vision_ranks,
                     )
                     if tubelet_token_counts is not None:
                         tubelet_token_counts = gather_from_context_parallel_ranks_dynamic_res(
-                            tubelet_token_counts.unsqueeze(-1), num_padded_vision_ranks
+                            tubelet_token_counts.unsqueeze(-1),
+                            cp_group=self.pg_collection.cp,
+                            num_padded_imgs=num_padded_vision_ranks,
                         ).squeeze(-1)
                         media_token_counts = _align_temporal_token_counts_to_placeholders(
                             tubelet_token_counts,
@@ -1621,7 +1684,7 @@ class LLaVAModel(MegatronModule):
                 )
             elif static_vision_cp_pad is not None:
                 image_embeddings = gather_from_context_parallel_ranks(
-                    image_embeddings, static_vision_cp_pad
+                    image_embeddings, static_vision_cp_pad, cp_group=self.pg_collection.cp
                 )
 
             # Apply tile tagging if enabled and an image token is present.

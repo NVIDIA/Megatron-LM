@@ -19,6 +19,37 @@ from megatron.core.inference.disaggregation.ssm_reshard import SSMShardLayout
 KVTransportBackend = Any
 
 
+class TransferStartError(RuntimeError):
+    """Transfer submission failed after storage may have become transport-owned.
+
+    ``resources`` keeps transport descriptors and staging buffers alive while
+    their storage cannot be safely reused. ``cleanup_handles`` contains any
+    submitted operations that can later prove the storage safe.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        storage_safe: bool,
+        resources: Any = None,
+        cleanup_handles: Optional[list[Any]] = None,
+    ):
+        super().__init__(message)
+        self._storage_safe = storage_safe
+        self.resources = resources
+        self.cleanup_handles = list(cleanup_handles or [])
+
+    @property
+    def storage_safe(self) -> bool:
+        """Whether submission failed before use or every submitted operation stopped."""
+
+        return self._storage_safe or (
+            bool(self.cleanup_handles)
+            and all(handle.storage_safe for handle in self.cleanup_handles)
+        )
+
+
 def construct_kv_transfer_backend_class(name: str) -> KVTransportBackend:
     """Return the backend class registered under ``name``."""
 
@@ -89,23 +120,19 @@ def compute_buffer_geometry(
     if ssm_state_kind not in (None, "conv", "recurrent"):
         raise ValueError("ssm_state_kind must be 'conv' or 'recurrent'")
 
-    layout_capable = (
-        None
-        not in (
-            global_rank,
-            tp_size,
-            tp_rank,
-            pp_size,
-            pp_rank,
-            num_layers_global,
-            num_kv_heads_global,
-            heads_per_partition,
-            head_dim,
-            tokens_per_block,
-            layer_start,
-            layer_end,
-        )
-        and heads_per_partition * tp_size == num_kv_heads_global
+    layout_capable = None not in (
+        global_rank,
+        tp_size,
+        tp_rank,
+        pp_size,
+        pp_rank,
+        num_layers_global,
+        num_kv_heads_global,
+        heads_per_partition,
+        head_dim,
+        tokens_per_block,
+        layer_start,
+        layer_end,
     )
 
     shape = list(memory_buffer.shape)
@@ -161,10 +188,12 @@ def compute_buffer_geometry(
                 "heads_per_partition does not match the canonical KV layout: "
                 f"{heads_per_partition} vs {layout.local_num_heads()}"
             )
-        if num_outer % layout.local_num_layers() != 0:
+        # A pipeline stage without KV-cache layers owns an empty layer range and takes part
+        # in no transfer, though its buffer keeps one placeholder plane.
+        local_num_layers = layout.local_num_layers()
+        if local_num_layers and num_outer % local_num_layers != 0:
             raise ValueError(
-                f"num_outer={num_outer} is not divisible by local layers="
-                f"{layout.local_num_layers()}"
+                f"num_outer={num_outer} is not divisible by local layers={local_num_layers}"
             )
     if layout is not None and ssm_layout is not None:
         raise ValueError("a transfer backend cannot have both KV and SSM layouts")

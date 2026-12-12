@@ -19,29 +19,17 @@ from pathlib import Path
 SCHEMA = 1
 TESTMON_VERSION = "2.2.0"
 PHASES = ("prod", "experimental")
+PLATFORMS = {
+    "dgx_h100": {"cloud": "aws-h100", "recipe": "tests/test_utils/recipes/h100/unit-tests.yaml"},
+    "dgx_gb200": {"cloud": "gb-gpu", "recipe": "tests/test_utils/recipes/gb200/unit-tests.yaml"},
+}
 TRACKED_ENVIRONMENT_PACKAGES = frozenset(
     {"numpy", "pytest", "torch", "transformer-engine", "triton"}
 )
 TRACKED_ENVIRONMENT_PACKAGE_PREFIXES = ("transformer-engine-",)
-COMPATIBILITY_FILES = (
-    ".github/actions/action.yml",
-    ".github/workflows/_build_ci_container.yml",
-    "README.md",
-    "pyproject.toml",
-    "uv.lock",
-    "megatron/core/__init__.py",
-    "megatron/core/package_info.py",
-    "tests/unit_tests/run_ci_test.sh",
-    "tests/unit_tests/find_test_cases.py",
-    "tests/unit_tests/testmon_selector.py",
-    "tests/unit_tests/testmon_cache.py",
-    "tests/test_utils/python_scripts/launch_nemo_run_workload.py",
-    "tests/test_utils/python_scripts/recipe_parser.py",
-    "tests/test_utils/python_scripts/download_unit_tests_dataset.py",
-    "tests/test_utils/recipes/h100/unit-tests.yaml",
-    "tests/test_utils/recipes/gb200/unit-tests.yaml",
-)
-COMPATIBILITY_GLOBS = ("docker/**/*", ".dockerignore", "tests/unit_tests/**/conftest.py")
+COMPATIBILITY_FILES: set[str] = {"tests/test_utils/python_scripts/download_unit_tests_dataset.py"}
+SHARD_COMPATIBILITY_FILES: set[str] = {"tests/unit_tests/shard_selection.py"}
+COMPATIBILITY_GLOBS: tuple[str, ...] = ()
 DATABASE_TABLES = {
     "metadata",
     "environment",
@@ -99,18 +87,79 @@ def _digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _bucket_conftests(root: Path, bucket: str) -> set[Path]:
+    """Select ancestor conftests and descendants of a bucket's collection directory."""
+    bucket_path = Path(bucket)
+    directory = root / bucket_path
+    recursive = directory.is_dir()
+    for index, part in enumerate(bucket_path.parts):
+        if any(character in part for character in "*?["):
+            # Conservatively include descendants below the glob's literal prefix,
+            # even when marker or ignore filters exclude tests during collection.
+            directory = root.joinpath(*bucket_path.parts[:index])
+            recursive = True
+            break
+    else:
+        if not recursive:
+            directory = directory.parent
+
+    return {
+        path
+        for path in (root / "tests/unit_tests").rglob("conftest.py")
+        if path.is_file()
+        and (
+            directory.is_relative_to(path.parent) or (recursive and path.is_relative_to(directory))
+        )
+    }
+
+
 def cache_identity(
-    root: Path, bucket: str, recipe_platform: str, image_id: str = "unknown"
+    root: Path, bucket: str, recipe_platform: str, image_id: str = "unknown", shard: str = ""
 ) -> dict:
-    """Separate cache lookup from compatibility checks and diagnostic image identity."""
-    if recipe_platform not in {"dgx_h100", "dgx_gb200"}:
+    """Separate cache lookup from compatibility checks and diagnostic image identity.
+
+    A bucket shard ("<k>/<N>", from a recipe bucket with ``shards: N``) records and selects only
+    its own tests, so each shard has its own cache key and compatibility contract, which also
+    covers shard_selection.py: a change to the shard assignment invalidates the shard's
+    baseline. The key hashes the bucket and shard joined by a newline, which no bucket
+    contains, so it never matches an unsharded bucket's key; unsharded buckets keep their
+    existing keys and contracts.
+
+    Args:
+        root: Repository root of the checkout under test.
+        bucket: Recipe bucket (``test_case``), a path under tests/unit_tests/.
+        recipe_platform: Recipe platform, a key of PLATFORMS (e.g. ``dgx_h100``).
+        image_id: Container image id, recorded for diagnostics only.
+        shard: Bucket shard ``"<k>/<N>"``, or an empty string for an unsharded bucket.
+
+    Returns:
+        ``{"compatibility": contract, "image_id": image_id, "cache_prefix": prefix}``, where
+        the contract must match a restored baseline's manifest and the prefix keys its cache.
+
+    Raises:
+        ValueError: If the platform, bucket or shard is invalid.
+    """
+    if recipe_platform not in PLATFORMS:
         raise ValueError(f"unsupported Testmon platform: {recipe_platform}")
     if not bucket.startswith("tests/unit_tests/") or "\n" in bucket:
         raise ValueError("invalid unit-test bucket")
+    match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", shard)
+    if shard and (match is None or int(match[1]) > int(match[2])):
+        raise ValueError(f"invalid unit-test bucket shard: {shard}")
     paths = {root / path for path in COMPATIBILITY_FILES}
+    if bucket == "tests/unit_tests/inference/**/*.py":
+        # This bucket depends on the runner's profiles and the selector's
+        # accumulation of those profiles into a complete baseline.
+        paths.update(
+            root / path
+            for path in ("tests/unit_tests/run_ci_test.sh", "tests/unit_tests/testmon_selector.py")
+        )
     paths.update(
         path for pattern in COMPATIBILITY_GLOBS for path in root.glob(pattern) if path.is_file()
     )
+    paths.update(_bucket_conftests(root, bucket))
+    if shard:
+        paths.update(root / path for path in SHARD_COMPATIBILITY_FILES)
     inputs = {str(path.relative_to(root)): _digest(path) for path in sorted(paths)}
     contract = {
         "schema": SCHEMA,
@@ -121,7 +170,10 @@ def cache_identity(
         "tag": "latest",
         "inputs": inputs,
     }
-    bucket_hash = hashlib.sha256(bucket.encode()).hexdigest()[:16]
+    if shard:
+        contract["shard"] = shard
+    cache_name = f"{bucket}\n{shard}" if shard else bucket
+    bucket_hash = hashlib.sha256(cache_name.encode()).hexdigest()[:16]
     return {
         "compatibility": contract,
         "image_id": image_id,
@@ -254,9 +306,11 @@ def main(argv: list[str] | None = None) -> int:
     """Expose cache identity and validation to the host without Python dependencies."""
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("platforms", help="Print the Testmon platform definitions as JSON")
     identity_parser = subparsers.add_parser("identity")
     identity_parser.add_argument("--root", type=Path, default=Path("."))
     identity_parser.add_argument("--bucket", required=True)
+    identity_parser.add_argument("--shard", default="", help="Bucket shard <k>/<N>, if any")
     identity_parser.add_argument("--platform", required=True)
     identity_parser.add_argument("--image-id", default="unknown")
     identity_parser.add_argument("--output", type=Path, required=True)
@@ -271,8 +325,12 @@ def main(argv: list[str] | None = None) -> int:
             child.add_argument("--generation", required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == "identity":
-            identity = cache_identity(args.root, args.bucket, args.platform, args.image_id)
+        if args.command == "platforms":
+            print(json.dumps(PLATFORMS))
+        elif args.command == "identity":
+            identity = cache_identity(
+                args.root, args.bucket, args.platform, args.image_id, shard=args.shard
+            )
             _write_json(args.output, identity)
             print(f"cache_prefix={identity['cache_prefix']}")
         elif args.command == "finalize":

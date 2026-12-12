@@ -1,14 +1,14 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import numpy as np
 import pytest
 import torch
 
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
+from megatron.core.datasets.gpt_fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
 from megatron.core.datasets.indexed_dataset import IndexedDataset, IndexedDatasetBuilder
 from megatron.core.datasets.utils import Split, compile_helpers, get_blend_from_list
 from megatron.core.tokenizers import MegatronTokenizer
-from megatron.training.datasets.fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -97,6 +97,7 @@ def test_fim_gpt_dataset(spm_rate, split_sample):
     ],
 )
 @pytest.mark.parametrize("fim_rate", [0.0, 1.0])
+@pytest.mark.usefixtures("ensure_test_data")
 def test_fim_preserves_split_tokens(tmp_path, text, fim_rate):
     compile_helpers()
     tokenizer = MegatronTokenizer.from_pretrained(

@@ -15,6 +15,8 @@ from tests.unit_tests.inference.engines.request_lifecycle_test_utils import (
 )
 from tests.unit_tests.inference.engines.test_dynamic_engine_async_sched import _AsyncPairScenario
 
+pytestmark = pytest.mark.single_rank
+
 REQUEST_FIELD_POLICY = {
     "request_id": "checkpoint:preserve / merge:first",
     "uid": "checkpoint:regenerate-segment / merge:first",
@@ -22,10 +24,11 @@ REQUEST_FIELD_POLICY = {
     "sampling_params": "checkpoint:copy-and-reduce-budget / merge:first",
     "inference_parameters": "checkpoint:drop-deprecated-alias / merge:drop",
     "prompt_tokens": "checkpoint:append-output / merge:first / wire:opt-in",
-    "compact_prompt_tokens": "checkpoint:preserve / merge:first / wire:opt-in",
+    "media_tensors": "checkpoint:preserve / merge:first / wire:drop",
     "prompt_length": "checkpoint:reset / merge:reset / wire:derive",
     "arrival_time": "checkpoint:reset / merge:reset",
     "status": "checkpoint:preserve / merge:last",
+    "finish_reason": "checkpoint:preserve / merge:last",
     "encoder_prompt": "checkpoint:drop / merge:drop",
     "generated_text": "checkpoint:reset / merge:reset / finalize:decode-concatenated-tokens",
     "segments": "checkpoint:drop / merge:drop-unsupported",
@@ -43,13 +46,14 @@ REQUEST_FIELD_POLICY = {
     "policy_epoch": "checkpoint:list-copy / merge:last-list-copy",
     "kv_cache_epoch": "checkpoint:reset-for-recompute / merge:last-list-copy",
     "latency": "checkpoint:record-owned / merge:record",
-    "routing_indices": "checkpoint:reset / merge:concatenate",
+    "routing_indices": "checkpoint:reset / merge:rows-beyond-earlier-segments",
     "finished_chunk_token_count": "checkpoint:reset / merge:reset",
     "stop_word_ids": "checkpoint:deep-copy / merge:drop-terminal-only",
     "cg_wait_iters": "checkpoint:reset-admission-local / merge:reset",
     "block_size_tokens": "checkpoint:preserve / merge:first",
     "enable_prefix_caching": "checkpoint:preserve / merge:first",
     "num_cached_tokens": "checkpoint:reset / merge:first-observation",
+    "cached_prompt_log_probs": "checkpoint:reset / merge:reset / wire:drop",
     "num_matched_prefix_blocks": "checkpoint:reset / merge:reset",
     "mtp_private_suffix_start": "checkpoint:reset / merge:reset",
     "block_hash_salt": "checkpoint:preserve / merge:first",
@@ -64,6 +68,7 @@ REQUEST_FIELD_POLICY = {
 }
 
 SAMPLING_FIELD_POLICY = {
+    "seed": "preserve",
     "temperature": "preserve",
     "top_k": "preserve",
     "top_p": "preserve",
@@ -77,12 +82,14 @@ SAMPLING_FIELD_POLICY = {
     "return_prompt_top_n_logprobs": "preserve-derived-policy",
     "add_BOS": "preserve",
     "stop_words": "deep-copy-preserve",
+    "stop_token_ids": "deep-copy-preserve",
     "detokenize_stop_sequence": "preserve",
     "detokenize_generations": "preserve",
     "return_prompt_tokens": "preserve",
     "streaming": "preserve",
     "streaming_interval": "preserve",
     "do_kv_handoff": "preserve",
+    "is_greedy": "preserve",
 }
 
 
@@ -142,8 +149,15 @@ _PERSIST_TE_SWA = _AsyncPairScenario(
 _OFFLOAD_FP8 = _AsyncPairScenario(
     name="offload-dynamic-fp8",
     pairs=("kv:offload", "precision:fp8"),
-    config={"kv_cache_management_mode": "offload", "static_kv_memory_pointers": False, "fp8": True},
-    signals=("fp8",),
+    config={
+        "kv_cache_management_mode": "offload",
+        "static_kv_memory_pointers": False,
+        "fp8": True,
+        "materialize_only_last_token_logits": False,
+        "return_log_probs": True,
+    },
+    sampling=({"return_log_probs": True, "skip_prompt_log_probs": False, "top_n_logprobs": 3},),
+    signals=("fp8", "logprobs", "top-n"),
     prerequisite="fp8",
     atol=5.0e-3,
 )
@@ -175,3 +189,8 @@ class TestRequestLifecycleCorePairwise(RequestLifecyclePairwiseBase):
                 > result.witness["feature_counts_before"][key]
                 > 0
             )
+        for request in result.requests:
+            assert len(request.prompt_log_probs) == len(request.prompt_tokens) - 1
+            assert len(request.prompt_top_n_logprobs) == len(request.prompt_tokens) - 1
+            assert len(request.generated_log_probs) == len(request.generated_tokens)
+            assert len(request.generated_top_n_logprobs) == len(request.generated_tokens)

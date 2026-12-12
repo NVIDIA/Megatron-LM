@@ -12,6 +12,8 @@ from collections.abc import Iterable
 
 from megatron.core.inference.inference_request import unwrap_serialized_tensors
 
+from .endpoints.common import generation_finish_reason
+
 logger = logging.getLogger(__name__)
 
 # JSON cannot represent non-finite floats: `orjson.dumps` encodes them as null and the
@@ -115,9 +117,7 @@ def _prompt_logprobs(tokenizer, token_ids, log_probs, top_log_probs):
 
 
 def _finish_reason(result):
-    requested = (result.get("sampling_params") or {}).get("num_tokens_to_generate")
-    generated = len(result.get("generated_tokens") or [])
-    return "length" if requested is not None and generated >= requested else "stop"
+    return generation_finish_reason(result)
 
 
 def _safe_content_prefix(content, markers):
@@ -406,6 +406,9 @@ async def openai_stream(
                 delta = ""
                 logprobs = None
 
+            if is_final:
+                delta += state["detokenizer"].finish()
+
             parser = state["parser"]
             if parser is not None:
                 parsed_deltas = parser.parse(state["detokenizer"].text, finished=is_final)
@@ -432,7 +435,7 @@ async def openai_stream(
                             }
                         ]
                     )
-            elif new_tokens:
+            elif delta or logprobs is not None:
                 choice = {"index": index, "logprobs": logprobs, "finish_reason": None}
                 choice["delta" if chat else "text"] = {"content": delta} if chat else delta
                 yield sse([choice])
@@ -443,9 +446,12 @@ async def openai_stream(
             prompt_len = result.get("prompt_length")
             if prompt_len is None:
                 prompt_len = len(result.get("prompt_tokens") or [])
-            prompt_tokens = max(prompt_tokens, prompt_len)
+            prompt_tokens = max(prompt_tokens, prompt_len) if chat else prompt_tokens + prompt_len
             completion_tokens += len(result.get("generated_tokens") or [])
-            cached_token_count = max(cached_token_count, result.get("num_cached_tokens", 0))
+            if chat:
+                cached_token_count = max(cached_token_count, result.get("num_cached_tokens", 0))
+            else:
+                cached_token_count += result.get("num_cached_tokens", 0)
             parser = state["parser"]
             choice = {
                 "index": index,
