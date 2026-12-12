@@ -1078,8 +1078,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "selective_state_update, ReplaySSM spec decode), or the cuDNN Mamba-2 training op "
         "(ops/mamba2/cudnn_ssd.py). Module-level replay, on both training backends: "
         "test_ssm_conv1d.py::TestMambaMixerDeterminism; "
-        "kernels replayed piecewise in test_ssm_kernels.py. Runtime helper projections, "
-        "convolution and CP collectives are replayed in runtime/test_ssm_replay.py.",
+        "kernels replayed piecewise, and the static-batching decode step whole, in "
+        "test_ssm_kernels.py. Runtime helper projections, convolution and CP collectives are "
+        "replayed in runtime/test_ssm_replay.py.",
     ),
     KernelEntry(
         name="ssm_runtime_cp_collectives",
