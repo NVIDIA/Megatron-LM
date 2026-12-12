@@ -11,9 +11,10 @@ import torch
 from megatron.core import parallel_state
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec, hybrid_stack_spec
+from megatron.core.ops.ssm.gdp import mixer as gated_delta_product
+from megatron.core.ops.ssm.mamba2 import mixer as mamba_mixer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm import gated_delta_product, mamba_mixer
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from tests.unit_tests.test_utilities import Utils

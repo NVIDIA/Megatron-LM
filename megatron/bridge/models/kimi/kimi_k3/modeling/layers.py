@@ -38,9 +38,9 @@ from megatron.core.extensions.transformer_engine import (
     TERowParallelLinear,
 )
 from megatron.core.inference.contexts import BaseInferenceContext
+from megatron.core.ops.ssm.gated_delta.common import conv_and_recurrence_macs_per_token
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.gated_delta_net.common import conv_and_recurrence_macs_per_token
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,

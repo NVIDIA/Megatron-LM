@@ -19,8 +19,8 @@ import pytest
 import torch
 
 import megatron.training.training as training_module
-from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
-from megatron.core.ssm.mamba_mixer import MambaMixer
+from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.experimental_attention_variant.dsa import (

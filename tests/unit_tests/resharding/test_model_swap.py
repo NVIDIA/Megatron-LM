@@ -1058,7 +1058,7 @@ def test_refit_executes_context_parallel_collectives_with_new_weights(monkeypatc
     if not has_mamba_deps:
         pytest.skip("Mamba dependencies are not available")
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, context_parallel_size=2)
-    from megatron.core.ssm import mamba_context_parallel as mamba_cp
+    from megatron.core.ops.ssm.mamba2 import context_parallel as mamba_cp
 
     source_pgs = _build_pg_collection(tp_size=1)
     target_pgs = _build_pg_collection(tp_size=1)
@@ -1224,7 +1224,7 @@ def test_swap_gated_recurrent_variants_matches_fresh_model(variant: str):
         pytest.skip("HybridModel dependencies are not available")
 
     if variant == "gdn":
-        from megatron.core.ssm.gated_delta_net import HAVE_FLA
+        from megatron.core.ops.ssm.gated_delta.common import HAVE_FLA
 
         if not HAVE_FLA:
             pytest.skip("GDN requires FLA")
@@ -1254,7 +1254,7 @@ def test_swap_gated_recurrent_variants_matches_fresh_model(variant: str):
         from megatron.core.models.hybrid.hybrid_layer_specs import (
             gated_delta_product_inference_stack_spec,
         )
-        from megatron.core.ssm.gated_delta_product import HAVE_FLA, HAVE_MAMBA_SSM
+        from megatron.core.ops.ssm.gdp.mixer import HAVE_FLA, HAVE_MAMBA_SSM
 
         if not (HAVE_FLA and HAVE_MAMBA_SSM):
             pytest.skip("GDP dependencies are not available")

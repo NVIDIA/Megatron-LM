@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from megatron.core.ssm.mamba_context_parallel import MambaContextParallel
+from megatron.core.ops.ssm.mamba2.context_parallel import MambaContextParallel
 
 pytestmark = [pytest.mark.launch_on_gb200, pytest.mark.internal]
 

@@ -1056,7 +1056,7 @@ def num_floating_point_operations(
     )
 
     def linear_attention_flops():
-        from megatron.core.ssm.gated_delta_net.common import gdn_flops
+        from megatron.core.ops.ssm.gated_delta.common import gdn_flops
 
         return gdn_flops(
             legacy_config,

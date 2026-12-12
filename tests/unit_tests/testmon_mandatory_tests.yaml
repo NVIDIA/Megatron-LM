@@ -34,7 +34,7 @@ mappings:
       - megatron/bridge/models
       - megatron/core/models/hybrid
       - megatron/core/transformer
-      - megatron/core/ssm/gated_delta_net
+      - megatron/core/ops/ssm/gated_delta
     test_buckets:
       dgx_h100:
         - tests/unit_tests/bridge/test_layer_flops.py
