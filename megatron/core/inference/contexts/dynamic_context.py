@@ -34,6 +34,7 @@ from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_e
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.ssm.ops.gdp.metadata import max_gdp_chunk_counts
 from megatron.core.transformer import MLATransformerConfig, TransformerConfig
+from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.moe.token_dispatcher_inference import (
     InferenceAllGatherDispatcherBase,
     NCCLAllGatherDispatcher,
@@ -414,6 +415,10 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 "Dynamic inference does not support context parallelism; "
                 "context_parallel_size and the CP process group must both have size 1."
             )
+
+        # Since we do not allow two simultaneous inference contexts, any inference buffers
+        # allocated by a previous context instantiation are now invalid and must be dropped.
+        self.release_class_level_state()
 
         # Prefix caching configuration
         self.enable_prefix_caching = inference_config.enable_prefix_caching
@@ -2201,6 +2206,15 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             if self.mamba_replay is not None:
                 self.mamba_replay.deallocate()
             self.dsa_metadata = None
+
+    @staticmethod
+    def release_class_level_state() -> None:
+        """Release the class-level state a context publishes into other classes."""
+        VllmFusedMoeBuffers._delete_buffers()
+        NVLSAllGatherVDispatcher._delete_buffers()
+        RouterReplay.clear_global_static_buffers()
+        for router in RouterReplay.get_instances():
+            router.recorded_topk_idx = None
 
     @classmethod
     def round_up_tokens(cls, value, tp_size=None):
