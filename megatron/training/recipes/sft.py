@@ -21,10 +21,6 @@
 
 from pathlib import Path
 
-from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
-from megatron.bridge.data.packing.config import PackedSequenceSpecs
-from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
-from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.optimizer import OptimizerConfig
 from megatron.training.config import (
@@ -48,6 +44,12 @@ def _sft_common() -> PretrainConfigContainer:
     loader, tokenizer, training and optimizer settings use MLM's native classes.
     This helper does not construct runtime assets or validate/finalize the recipe.
     """
+    # Optional dataset dependencies are needed only when building an SFT recipe.
+    from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+    from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+
     run_dir = Path.cwd() / "nemo_experiments" / "default"
     return PretrainConfigContainer(
         model=None,  # Filled by the model-specific recipe.
