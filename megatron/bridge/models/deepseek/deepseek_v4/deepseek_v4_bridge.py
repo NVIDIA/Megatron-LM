@@ -82,7 +82,7 @@ from megatron.bridge.conversion.param_mapping import (
 )
 from megatron.bridge.models.common.hybrid.hybrid_builder import transformer_engine_hybrid_stack_spec
 from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+from megatron.core.models.hybrid.hybrid_layer_allocation import HybridLayerPattern, Symbols
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.transformer.enums import AttnBackend
 
@@ -164,7 +164,9 @@ def set_deepseek_v4_pipeline_model_parallel_layout(
 
     pattern = getattr(model_cfg, "hybrid_layer_pattern", None)
     main_pattern, separator, mtp_pattern = (pattern or "").partition(Symbols.MTP_SEPARATOR)
-    main_pattern = main_pattern.replace(Symbols.PIPE, "")
+    # Brackets only group EP-overlap schedule entries; the stage segments below keep them.
+    parsed_main = HybridLayerPattern.parse(main_pattern.replace(Symbols.PIPE, ""))
+    main_pattern = "".join(parsed_main.layers)
     num_layers = int(getattr(model_cfg, "num_layers", 0) or 0)
     if pattern:
         blocks = [main_pattern[i : i + 2] for i in range(0, len(main_pattern), 2)]
@@ -185,7 +187,7 @@ def set_deepseek_v4_pipeline_model_parallel_layout(
             raise ValueError("DSv4 virtual pipeline parallelism requires PP > 1.")
         model_cfg.pipeline_model_parallel_layout = None
         if pattern:
-            model_cfg.hybrid_layer_pattern = main_pattern + separator + mtp_pattern
+            model_cfg.hybrid_layer_pattern = str(parsed_main) + separator + mtp_pattern
         return
     if not blocks:
         model_cfg.pipeline_model_parallel_layout = None
@@ -223,7 +225,7 @@ def set_deepseek_v4_pipeline_model_parallel_layout(
             stage.append("loss")
         layout.append(stage)
         if pattern:
-            segments.append("".join(blocks[offset : offset + count]))
+            segments.append(str(parsed_main.slice(2 * offset, 2 * (offset + count))))
         offset += count
 
     model_cfg.pipeline_model_parallel_layout = layout

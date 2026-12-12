@@ -214,7 +214,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "CP1/CP2/CP4, including input/parameter gradients and CP-state restoration, in "
         "test_runtime_cp_attention.py. The dynamic-inference flash_decode_and_prefill "
         "dispatch (FA2 and FA4 prefill/decode) is replayed there with a config-driven "
-        "softmax_scale, at KV lengths past FA4's split-KV threshold (split only on SM100/SM110).",
+        "softmax_scale, at KV lengths past FA4's split-KV threshold (split only on SM100/SM110). "
+        "Local and TE CrossAttention Q/KV projections replay with sequence parallelism over "
+        "explicit TP groups distinct from the MPU groups, including input/parameter gradients.",
     ),
     KernelEntry(
         name="fused_vocab_parallel_cross_entropy",
@@ -1510,7 +1512,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     # ---------------------------------------------------------------- Inkling 2 (megatron.bridge)
     KernelEntry(
         name="inkling2_compiled_ops",
-        sources=("megatron/bridge/models/inkling/inkling2/modeling/ops.py",),
+        sources=(
+            "megatron/bridge/models/inkling/inkling2/modeling/ops.py",
+            "megatron/bridge/models/inkling/inkling2/modeling/loop.py",
+        ),
         tests=(K + "test_inkling2_kernels.py",),
         kind="torch.compile",
         notes="With inkling2_compile_ops, the AttnRes mixture, FP32 residual add, static and dynamic "
