@@ -28,6 +28,9 @@ from megatron.core.inference.sampling.flashinfer_sampling import FlashInferSampl
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from megatron.core.inference.text_generation_controllers.text_generation_controller import (
+    TextGenerationController,
+)
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
@@ -3438,6 +3441,96 @@ class TestDynamicContext:
 
         with pytest.raises(AssertionError, match="No free recurrent-state slots"):
             ctx.add_dummy_requests_for_expert_parallel_step(dummy_dimensions)
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    @pytest.mark.parametrize(
+        "is_hybrid_model, reserve_dummy_slot",
+        [(False, False), (True, False), (True, True)],
+        ids=["dense", "hybrid", "hybrid-reserved-dummy-slot"],
+    )
+    def test_ep_dummy_step_keeps_a_hidden_chunked_prefill(
+        self, is_hybrid_model, reserve_dummy_slot
+    ):
+        """An idle async EP dummy base step can run while the context holds a chunked prefill
+        hidden between chunks, when its next chunk could not be admitted in that step. The step
+        must give the request's row and counts back: a context reset would free its KV blocks
+        and recurrent state, and its next chunk would run on a block table of -1."""
+        if is_hybrid_model:
+            ctx = self._get_hybrid_ep_context(
+                num_cuda_graphs=16,
+                enable_chunked_prefill=True,
+                reserve_recurrent_state_dummy_slot=reserve_dummy_slot,
+            )
+        else:
+            ctx = self._get_dynamic_context(
+                params_dtype=torch.float32,
+                num_layers=2,
+                kv_channels=8,
+                num_attention_heads=2,
+                max_sequence_length=512,
+                buffer_size_gb=0.03,
+                block_size_tokens=64,
+                max_tokens=None,
+                enable_chunked_prefill=True,
+                num_cuda_graphs=16,
+            )
+        request = DynamicInferenceRequest(
+            request_id=7,
+            prompt_tokens=torch.arange(0, 256, device='cpu'),
+            sampling_params=SamplingParams(num_tokens_to_generate=4),
+        )
+        ctx.add_request(request, prefill_chunk_length=128)
+        ctx.chunked_prefill_request_id = 7
+        ctx.update_requests(
+            torch.tensor([1], dtype=torch.int32), torch.tensor([5], dtype=torch.int32)
+        )
+        # The chunk is hidden past the active rows, in row 0.
+        assert (ctx.total_request_count, ctx.request_ids[0].item()) == (0, 7)
+        block_ids = ctx.request_to_kv_block_ids[0].clone()
+        kv_offset = ctx.request_kv_length_offsets[0].item()
+        used_blocks = ctx.kv_block_allocator.get_total_used()
+        if is_hybrid_model:
+            state_idx = ctx.mamba_metadata.request_to_mamba_state_idx[0].item()
+            free_state_slots = ctx.mamba_metadata.mamba_state_free_slot_count
+
+        # The controller's idle dummy base step on this context, with its forward stubbed.
+        def dummy_step_context_init(is_dummy_forward):
+            assert is_dummy_forward
+            ctx.initialize_attention_state(is_expert_parallel_dummy_cuda_graph_step=True)
+            assert ctx.using_cuda_graph_this_step()
+            assert ctx.request_to_kv_block_ids[0, 0] == ctx.kv_block_allocator.dummy_block_idx
+            return None, None, None
+
+        controller = SimpleNamespace(
+            inference_wrapped_model=SimpleNamespace(inference_context=ctx),
+            _dynamic_step_context_init=dummy_step_context_init,
+            _run_dummy_base_forward=lambda input_ids, position_ids: None,
+        )
+        TextGenerationController._run_dummy_async_sched_base_step(controller)
+
+        assert ctx.chunked_prefill_request_id == 7
+        assert (ctx.total_request_count, ctx.paused_request_count, ctx.active_token_count) == (
+            0,
+            0,
+            0,
+        )
+        assert torch.equal(ctx.request_to_kv_block_ids[0], block_ids)
+        assert ctx.request_kv_length_offsets[0].item() == kv_offset
+        assert ctx.kv_block_allocator.get_total_used() == used_blocks
+        if is_hybrid_model:
+            assert ctx.mamba_metadata.request_to_mamba_state_idx[0].item() == state_idx
+            assert ctx.mamba_metadata.mamba_state_free_slot_count == free_state_slots
+
+        # The next chunk continues on the first chunk's blocks.
+        request.finished_chunk_token_count = 128
+        ctx.add_request(request, prefill_chunk_length=128)
+        assert ctx.total_request_count == 1
+        first_chunk_blocks = 128 // ctx.block_size_tokens
+        assert torch.equal(
+            ctx.request_to_kv_block_ids[0, :first_chunk_blocks], block_ids[:first_chunk_blocks]
+        )
+        assert bool((ctx.request_to_kv_block_ids[0, : 2 * first_chunk_blocks] >= 0).all())
 
     @pytest.mark.internal
     def test_gqa_high_tp_partition_heads(self):

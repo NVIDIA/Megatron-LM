@@ -434,6 +434,9 @@ class TextGenerationController(MTPControllerMixin):
         else:
             self._all_logits_cuda = None
         self._async_sched_forward = AsyncScheduleForwardState()
+        # Whether the last base forward a step launched processed only the bounded MoE rows; its
+        # MTP commit pass keeps that bound (see _dynamic_step_forward_logits).
+        self._base_forward_bounded_moe_rows = False
         # This buffer has a stable address across legacy, no-overlap, overlap,
         # and MTP routing. Sampling producers must copy into it rather than rebind it.
         self._sampled_tokens_cuda = torch.empty(max_requests, dtype=torch.int64, device=device)
@@ -843,6 +846,7 @@ class TextGenerationController(MTPControllerMixin):
         is_dummy_forward: bool = False,
         transfer_bookkeeping_to_gpu: bool = True,
         record_bookkeeping_done_event: bool = False,
+        construct_graph_bounded_moe_rows: Optional[bool] = None,
     ) -> Tuple[Tensor, Tensor, Optional[torch.cuda.Event]]:
         """Initializes the inference context for dynamic batching.
 
@@ -854,6 +858,9 @@ class TextGenerationController(MTPControllerMixin):
                 CPU bookkeeping snapshot to GPU before returning.
             record_bookkeeping_done_event (bool): Whether to record an event
                 after the bookkeeping H2D transfer.
+            construct_graph_bounded_moe_rows (Optional[bool]): Whether the constructed
+                cuda graph bounds the FlashInfer MoE rows; see
+                DynamicInferenceContext.bounded_moe_row_graph_variants().
 
         Returns:
             Tuple[Tensor, Tensor, Optional[torch.cuda.Event]]: The active input
@@ -871,6 +878,7 @@ class TextGenerationController(MTPControllerMixin):
         range_push("initialize_attention_state")
         bookkeeping_done_event = context.initialize_attention_state(
             construct_graph_dimensions=construct_graph_dimensions,
+            construct_graph_bounded_moe_rows=construct_graph_bounded_moe_rows,
             is_expert_parallel_dummy_cuda_graph_step=is_dummy_forward,
             transfer_bookkeeping_to_gpu=transfer_bookkeeping_to_gpu,
             record_bookkeeping_done_event=record_bookkeeping_done_event,
@@ -956,18 +964,13 @@ class TextGenerationController(MTPControllerMixin):
             position_ids (Tensor): The position IDs.
         """
         context = self.inference_wrapped_model.inference_context
-        token_capacity = self.model_config.inference_flashinfer_mxfp8_token_capacity
-        decode_token_upper_bound = (
-            context.max_requests
-            * (self.num_speculative_tokens + 1)
-            * self.model_config.expert_model_parallel_size
-        )
-        # The bound covers the tokens of all EP ranks, so every EP rank must be decoding.
-        InferenceMode.set_bounded_mxfp8_rows(
-            context.is_ep_decode_only()
-            and token_capacity is not None
-            and decode_token_upper_bound <= token_capacity
-        )
+        InferenceMode.set_bounded_mxfp8_rows(context.use_bounded_mxfp8_rows)
+        if not context.is_creating_cuda_graphs:
+            # This forward's MTP commit pass runs after it, or at the next step's entry with async
+            # scheduling, and an idle peer's dummy step mirrors it with its own base forward's
+            # bound. A CUDA graph capture or an engine resume can change the flag above in
+            # between, so the commit passes keep this one.
+            self._base_forward_bounded_moe_rows = context.use_bounded_mxfp8_rows
         if context.config.materialize_only_last_token_logits:
             logits_seq_len = context.num_last_token_logits
         else:
@@ -1809,6 +1812,8 @@ class TextGenerationController(MTPControllerMixin):
     def dummy_forward(self) -> None:
         """Run the mode-specific dummy step used by idle expert-parallel ranks."""
         context = self.inference_wrapped_model.inference_context
+        # A dummy step is decode-only; agree on it before its first MoE collective.
+        context.agree_on_moe_decode_only(True)
         input_ids, position_ids, _ = self._dynamic_step_context_init(is_dummy_forward=True)
 
         if context.config.async_sched_mode == AsyncScheduleMode.LEGACY:
@@ -1821,7 +1826,7 @@ class TextGenerationController(MTPControllerMixin):
             )
 
         # Clear temporary dummy state while preserving reusable prefix state and counters.
-        context.reset(preserve_prefix_cache=True, preserve_counters=True)
+        context.end_expert_parallel_dummy_step()
 
     def _transfer_samples_to_cpu(self, active_request_count: int) -> tuple:
         """Batch GPU-to-CPU transfer of sampled tokens.
@@ -2879,12 +2884,16 @@ class TextGenerationController(MTPControllerMixin):
         )
 
     def _run_dummy_async_sched_base_step(self) -> None:
-        """Run the base-forward half of an async EP step after local work finishes."""
+        """Run the base-forward half of an async EP step after local work finishes.
+
+        The context may still hold a chunked prefill hidden between chunks, whose next chunk
+        could not be admitted this step; the dummy step sets its row aside and gives it back.
+        """
         context = self.inference_wrapped_model.inference_context
 
         input_ids, position_ids, _ = self._dynamic_step_context_init(is_dummy_forward=True)
         self._run_dummy_base_forward(input_ids, position_ids)
-        context.reset(preserve_prefix_cache=True, preserve_counters=True)
+        context.end_expert_parallel_dummy_step()
 
     def _run_async_sched_forward_primer(self) -> Tuple[bool, Optional[torch.cuda.Event]]:
         """Launch the initial forward when no valid logits state exists.
@@ -3634,6 +3643,7 @@ class TextGenerationController(MTPControllerMixin):
         *,
         run_async_overlap: bool = True,
         schedule_waiting_requests: Optional[Callable[[], None]] = None,
+        admits_prefill: bool = True,
         finalize_requests: Optional[Callable[..., None]] = None,
     ) -> DynamicBatchControllerStepResult:
         """Forward step the model and update the inference context.
@@ -3643,7 +3653,10 @@ class TextGenerationController(MTPControllerMixin):
                 on the legacy path.
             run_async_overlap (bool): Whether to run the overlap ordering.
             schedule_waiting_requests (Optional[Callable[[], None]]): Engine callback
-                used by the no-overlap path to admit eligible prefill requests.
+                used by the no-overlap path to admit eligible requests.
+            admits_prefill (bool): Whether `schedule_waiting_requests` may admit
+                prefill requests. When False it admits only decode-ready requests,
+                so the step knows at its entry whether its forward is decode-only.
             finalize_requests: Engine callback assembling finished results before release.
 
         Returns:
@@ -3653,6 +3666,8 @@ class TextGenerationController(MTPControllerMixin):
         mode = context.config.async_sched_mode
 
         if mode == AsyncScheduleMode.LEGACY:
+            # The engine admitted this step's requests before the call.
+            context.agree_on_moe_decode_only(context.num_prefill_requests == 0)
             return await self._run_legacy_step(
                 skip_bookkeeping, finalize_requests=finalize_requests
             )
@@ -3661,6 +3676,21 @@ class TextGenerationController(MTPControllerMixin):
 
         assert not skip_bookkeeping, "Async scheduling requires request bookkeeping."
         self._validate_async_sched_support_for_step(run_async_overlap)
+        # Agree on the phase of the forward this step launches before its MTP forwards, which an
+        # idle peer's dummy step joins only after its own agreement. Overlap steps launch
+        # decode-only forwards. A no-overlap step that admits no prefill launches decode-only
+        # work unless it primes a batch that is still prefilling: the update turns every
+        # request of a pending forward into a decode request, and a chunked prefill
+        # continues only by admission.
+        has_pending_forward = self._async_sched_forward.is_valid
+        if run_async_overlap and has_pending_forward:
+            launches_decode_only = True
+        else:
+            admits_prefill = admits_prefill and schedule_waiting_requests is not None
+            launches_decode_only = not admits_prefill and (
+                has_pending_forward or context.num_prefill_requests == 0
+            )
+        context.agree_on_moe_decode_only(launches_decode_only)
 
         active_request_count = context.total_request_count - context.paused_request_count
         if context.active_token_count == 0 and active_request_count == 0:
