@@ -181,7 +181,8 @@ def test_packing_bounds_and_string_metadata(tmp_path):
     assert builder.pack_metadata == tmp_path / "metadata.json"
 
 
-def test_automatic_chat_packing_uses_split_local_template(tmp_path, monkeypatch):
+@pytest.mark.parametrize("template_source", ["dataset_kwargs", "tokenizer_metadata"])
+def test_automatic_chat_packing_uses_split_local_template(tmp_path, monkeypatch, template_source):
     import torch
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
@@ -234,24 +235,40 @@ def test_automatic_chat_packing_uses_split_local_template(tmp_path, monkeypatch)
         offline_packing_specs=PackedSequenceSpecs(
             packed_sequence_size=16, num_tokenizer_workers=1, pad_seq_to_mult=1
         ),
-        dataset_kwargs={"chat": True, "chat_template": override},
+        dataset_kwargs={"chat": True},
         do_test=False,
     )
-    context = DatasetBuildContext(1, 1, 0, tokenizer=tokenizer)
-    for _ in range(2):  # First materialize both splits, then reload the existing artifacts.
-        train, valid, disabled = config.build_datasets(context)
-        assert disabled is None
-        for dataset in (train, valid):
-            row = pq.read_table(dataset._parquet_paths[0]).to_pylist()[0]
-            assert row["input_ids"] == [2, 5, 3]
-            assert row["loss_mask"][:2] == [1, 1]
-            batch = config.collate_batch(dataset, [dataset[0]])
-            assert batch["tokens"][0, :2].tolist() == [2, 5]
-            assert batch["labels"][0, :2].tolist() == [5, 3]
-        assert config.dataset_kwargs == {"chat": True, "chat_template": override}
-        assert tokenizer.chat_template == template
-        assert tokenizer._tokenizer.chat_template == template
-        assert get_processor_tokenizer(tokenizer).chat_template == template
+    previous_paths = None
+    for selected_template, expected_ids in ((template, [2, 4, 3]), (override, [2, 5, 3])):
+        if template_source == "dataset_kwargs":
+            config.dataset_kwargs["chat_template"] = selected_template
+        else:
+            tokenizer = MegatronTokenizerText(
+                str(tokenizer_path), {"library": "huggingface", "chat_template": selected_template}
+            )
+        context = DatasetBuildContext(1, 1, 0, tokenizer=tokenizer)
+        original_options = dict(config.dataset_kwargs)
+        original_template = tokenizer.chat_template
+        for build in range(2):  # Materialize both splits, then reload the cached artifacts.
+            train, valid, disabled = config.build_datasets(context)
+            assert disabled is None
+            paths = [dataset._parquet_paths[0] for dataset in (train, valid)]
+            if build == 0:
+                assert paths != previous_paths
+            else:
+                assert paths == previous_paths
+            previous_paths = paths
+            for dataset in (train, valid):
+                row = pq.read_table(dataset._parquet_paths[0]).to_pylist()[0]
+                assert row["input_ids"] == expected_ids
+                assert row["loss_mask"][:2] == [1, 1]
+                batch = config.collate_batch(dataset, [dataset[0]])
+                assert batch["tokens"][0, :2].tolist() == expected_ids[:2]
+                assert batch["labels"][0, :2].tolist() == expected_ids[1:]
+            assert config.dataset_kwargs == original_options
+            assert tokenizer.chat_template == original_template
+            assert tokenizer._tokenizer.chat_template == template
+            assert get_processor_tokenizer(tokenizer).chat_template == template
 
 
 # ---------------------------------------------------------------------------

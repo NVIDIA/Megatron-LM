@@ -23,6 +23,7 @@ import math
 import re
 import time
 import warnings
+from collections.abc import Mapping
 from copy import copy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -35,6 +36,7 @@ from megatron.bridge.data.base import (
     DatasetConfig,
     validate_declarative_mapping,
 )
+from megatron.bridge.data.conversation_processing import get_processor_tokenizer
 from megatron.bridge.data.datasets.gpt_sft import (
     GPTSFTBlendDataset,
     GPTSFTChatDataset,
@@ -207,10 +209,25 @@ def _gpt_sft_blend_identity(config: "GPTSFTDatasetConfig") -> dict[str, Any] | N
 
 
 def _packing_fingerprint(
-    config: "GPTSFTDatasetConfig", dataset_kwargs: dict[str, Any] | None
+    config: "GPTSFTDatasetConfig",
+    dataset_kwargs: dict[str, Any] | None,
+    tokenizer: MegatronTokenizer,
 ) -> str:
     """Fingerprint every setting that can change builder-managed packed rows."""
     preprocessing = resolve_gpt_sft_preprocessing(config)
+    # Metadata can override the HF template without changing the tokenizer path.
+    # Include all named HF templates: individual rows can select the tool-use template.
+    chat_templates = {}
+    for name, owner in (("wrapper", tokenizer), ("hf", get_processor_tokenizer(tokenizer))):
+        template = getattr(owner, "chat_template", None)
+        if isinstance(template, str):
+            chat_templates[name] = template
+        elif isinstance(template, Mapping) and all(
+            isinstance(key, str) and isinstance(value, str) for key, value in template.items()
+        ):
+            chat_templates[name] = dict(template)
+        else:
+            chat_templates[name] = None
     packing_identity = {
         "seq_length": config.seq_length,
         "seed": config.seed,
@@ -218,6 +235,7 @@ def _packing_fingerprint(
         "preprocessing_type": type(preprocessing).__name__,
         "preprocessing": asdict(preprocessing),
         "dataset_kwargs": dataset_kwargs,
+        "chat_templates": chat_templates,
         "data_blends": _gpt_sft_blend_identity(config),
     }
     if (
@@ -958,7 +976,7 @@ class GPTSFTDatasetBuilder:
             else config.offline_packing_specs.num_tokenizer_workers
         )
         self._rewrite_packed_data = config.hf_dataset is not None and config.hf_rewrite
-        self._packing_fingerprint = _packing_fingerprint(config, config.dataset_kwargs)
+        self._packing_fingerprint = _packing_fingerprint(config, config.dataset_kwargs, tokenizer)
 
         self.do_validation = config.do_validation
         self.do_test = config.do_test
