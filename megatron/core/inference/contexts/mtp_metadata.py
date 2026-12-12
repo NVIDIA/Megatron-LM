@@ -565,12 +565,13 @@ class MTPMetadata:
         n = query_lengths.numel()
 
         gpu_view.mha_query_lengths[:n] = query_lengths.to(gpu_view.mha_query_lengths.dtype)
-        gpu_view.mha_cu_query_seq_lengths[0] = 0
+        # `[:1].zero_()`, not `[0] = 0`: assigning a Python scalar to an element is a blocking H2D.
+        gpu_view.mha_cu_query_seq_lengths[:1].zero_()
         gpu_view.mha_cu_query_seq_lengths[1 : n + 1] = torch.cumsum(query_lengths, 0).to(
             gpu_view.mha_cu_query_seq_lengths.dtype
         )
         gpu_view.mha_kv_seq_lengths[:n] = kv_lengths.to(gpu_view.mha_kv_seq_lengths.dtype)
-        gpu_view.mha_cu_kv_seq_lengths[0] = 0
+        gpu_view.mha_cu_kv_seq_lengths[:1].zero_()
         gpu_view.mha_cu_kv_seq_lengths[1 : n + 1] = torch.cumsum(kv_lengths, 0).to(
             gpu_view.mha_cu_kv_seq_lengths.dtype
         )

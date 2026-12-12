@@ -328,11 +328,6 @@ class InferenceStateHandoffMixin:
         """
         if role not in ("prefill", "decode"):
             raise ValueError(f"KV transfer role must be 'prefill' or 'decode', got {role!r}")
-        if self.context.cache_dsa_indexer_keys and self.context.num_speculative_tokens:
-            raise ValueError(
-                "Disaggregated KV transfer does not support DSA models with MTP speculative "
-                "decoding; DSA inference decodes one token per request"
-            )
         if self.context.is_hybrid_model:
             if role == "decode" and self.context.mamba_slot_allocator is not None:
                 raise RuntimeError(
@@ -422,7 +417,10 @@ class InferenceStateHandoffMixin:
         )
 
         # DSA index keys share the KV block IDs. They are one TP-replicated head, so the
-        # KV reshard planner reads each decode rank's keys from one prefill replica.
+        # KV reshard planner reads each decode rank's keys from one prefill replica. Like the
+        # KV cache, the index-key cache holds the MTP draft plane (`mtp_kv_layer_slot`) when
+        # the MTP KV cache is enabled, so a handoff carries the draft index keys and KV of the
+        # prompt too; decode rewrites every draft position past the prompt before reading it.
         if self.context.cache_dsa_indexer_keys:
             dsa_view = dsa_index_key_transfer_view(self.context.dsa_memory_buffer)
             self._dsa_transfer_agent = self._kv_transfer_agent.new_registered_buffer(

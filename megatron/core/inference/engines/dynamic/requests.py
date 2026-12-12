@@ -217,6 +217,11 @@ class RequestIntakeMixin:
             raise RuntimeError(
                 "snapshot_live_requests must run on the engine loop while it is running"
             )
+        # Fill the latency entries a timed step reserved for a logging step yet to run.
+        timed_step = getattr(self, "_timed_step", None)
+        if timed_step is not None:
+            self._timed_step = None
+            self._settle_timed_step(timed_step)
         # A stop the engine has detected but has yet to complete sits on the record
         # as its finish reason, so the record alone says whether a request ended.
         snapshots = []
