@@ -1,0 +1,263 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""The Inkling 2 Small recipe builds, serializes and finalizes as a native MLM config, offline."""
+
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+import torch
+from transformers import AutoConfig
+
+pytest.importorskip("transformers", minversion="5.23")
+
+from megatron.bridge.models.inkling.inkling2 import Inkling2ModelConfig
+from megatron.bridge.models.inkling.inkling2.inkling2_tokenizer import inkling2_tokenizer_metadata
+from megatron.bridge.models.inkling.recipes.gb200 import inkling2
+from megatron.core.datasets.gpt_dataset import MockGPTDataset
+from megatron.training.config import PretrainConfigContainer, container
+
+HF_ID = "thinkingmachines/Inkling-2-Small"
+RECIPE = "inkling2_small_pretrain_128gpu_gb200_bf16_config"
+WORLD_SIZE = 128
+TEXT_FORWARD_STEP = "megatron.training.forward_steps.llm_step:forward_step"
+# config.json of the release, thinkingmachines/Inkling-2-Small at revision 78cb6c0e.
+RELEASE_CONFIG = (
+    Path(__file__).parents[1] / "inkling" / "fixtures" / "inkling2_small_78cb6c0e_config.json"
+)
+
+
+@pytest.fixture(autouse=True)
+def hf_config_reads(monkeypatch, tmp_path_factory):
+    """Serve the release's Hugging Face config locally and record each read's path and options."""
+    snapshot = tmp_path_factory.mktemp("inkling2_small")
+    (snapshot / "config.json").write_text(RELEASE_CONFIG.read_text())
+    hf_config = AutoConfig.from_pretrained(snapshot)
+    reads = []
+
+    def load_config(path, *args, **kwargs):
+        reads.append((str(path), kwargs.get("trust_remote_code"), kwargs.get("revision")))
+        return hf_config
+
+    monkeypatch.setattr(
+        "megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry", load_config
+    )
+    return reads
+
+
+@pytest.fixture
+def launch_size(monkeypatch):
+    """Finalize against the 128 GPUs the recipe is written for, not this test's ranks."""
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: WORLD_SIZE)
+
+
+def _stage_blocks(pattern):
+    """Inkling 2 decoder blocks (attention + MoE layer pairs) per pipeline stage."""
+    return [len(stage) // 2 for stage in pattern.split("|")]
+
+
+def test_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config()
+    # The conversion bridge's config for the Hugging Face architecture, as in Bridge.
+    assert type(cfg.model) is Inkling2ModelConfig
+    assert cfg.forward_step == TEXT_FORWARD_STEP
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    # Every call builds fresh config sections.
+    assert inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config().to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(cfg.to_dict())
+    assert restored.to_dict() == before
+    restored.finalize()
+    assert restored.data.dataset_type is MockGPTDataset
+    assert restored.get_data_parallel_size() == 64
+    assert restored.model.transformer.max_seq_length_per_sample == 4096
+    assert not (tmp_path / "megatron_experiments").exists()
+
+
+def test_recipe_reads_the_release_config_and_tokenizer(hf_config_reads):
+    cfg = inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config()
+    # Like Bridge, the recipe reads the repository's default revision, without remote code.
+    assert hf_config_reads == [(HF_ID, False, None)]
+    assert cfg.tokenizer.tokenizer_type == "HuggingFaceTokenizer"
+    assert cfg.tokenizer.tokenizer_model == HF_ID
+    assert cfg.tokenizer.metadata_path == inkling2_tokenizer_metadata()
+    # The image encoder is built but frozen; text batches never run it.
+    assert cfg.model.vision_config
+    assert not cfg.model.hf_model_text_only
+    assert not cfg.model.freeze_language_model
+
+
+def test_model_takes_the_tokenizer_vocabulary():
+    cfg = inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config()
+    # As in Bridge (use_tokenizer_vocab_size), MLM binds the tokenizer's vocabulary at startup: 200,058 tokens
+    # padded to 200,064 rows instead of the release's 201,024.
+    assert cfg.model.vocab_size is None
+    assert cfg.model.make_vocab_size_divisible_by == 64
+    assert cfg.model.transformer.inkling2_unpadded_vocab_size == 200058
+
+
+# Bridge's finalized values (b690617f9) for the architecture, convergence and execution settings.
+EXPECTED = {
+    "train.train_iters": 100,
+    "train.global_batch_size": 1024,
+    "train.micro_batch_size": 1,
+    "train.manual_gc": True,
+    "train.manual_gc_interval": 100,
+    "validation.eval_interval": 0,
+    "validation.eval_iters": 0,
+    "data.dataset.sequence_length": 4096,
+    "data.dataset.random_seed": 1234,
+    "data.dataset.split": "9999,8,2",
+    "data.dataset.reset_attention_mask": False,
+    "data.dataset.reset_position_ids": False,
+    "data.dataset.eod_mask_loss": False,
+    "data.dataloader.num_workers": 8,
+    "rng.seed": 1234,
+    "optimizer.optimizer": "adam",
+    "optimizer.lr": 3e-5,
+    "optimizer.min_lr": 3e-6,
+    "optimizer.adam_beta1": 0.9,
+    "optimizer.adam_beta2": 0.95,
+    "optimizer.adam_eps": 1e-8,
+    "optimizer.clip_grad": 1.0,
+    "optimizer.bf16": True,
+    "optimizer.params_dtype": torch.bfloat16,
+    "optimizer.main_params_dtype": torch.float32,
+    "optimizer.main_grads_dtype": torch.float32,
+    "optimizer.exp_avg_dtype": torch.float32,
+    "optimizer.exp_avg_sq_dtype": torch.float32,
+    "optimizer.use_distributed_optimizer": True,
+    "optimizer.overlap_param_gather": False,
+    "scheduler.lr_decay_style": "cosine",
+    "scheduler.lr_decay_iters": 100,
+    "scheduler.lr_warmup_iters": 40,
+    "scheduler.lr_warmup_init": 0.0,
+    "scheduler.start_weight_decay": 0.033,
+    "scheduler.end_weight_decay": 0.033,
+    "scheduler.weight_decay_incr_style": "constant",
+    "ddp.use_distributed_optimizer": True,
+    "ddp.grad_reduce_in_fp32": False,
+    "ddp.overlap_grad_reduce": False,
+    "ddp.overlap_param_gather": False,
+    "ddp.average_in_collective": False,
+    "ddp.check_for_nan_in_grad": True,
+    "logger.log_interval": 1,
+    "logger.log_throughput": True,
+    "checkpoint.save_interval": 50,
+    "checkpoint.load": None,
+    "model.seq_length": 4096,
+    "model.share_embeddings_and_output_weights": False,
+    "model.position_embedding_type": "none",
+    "model.freeze_language_model": False,
+    "model.freeze_vision_model": True,
+    "model.freeze_vision_projection": True,
+    "model.image_token_id": 200054,
+    "model.transformer.num_layers": 96,
+    "model.transformer.hidden_size": 4608,
+    "model.transformer.num_attention_heads": 48,
+    "model.transformer.num_query_groups": 8,
+    "model.transformer.num_moe_experts": 384,
+    "model.transformer.moe_router_topk": 8,
+    "model.transformer.moe_ffn_hidden_size": 2304,
+    "model.transformer.inkling2_attn_res_block_size": 6,
+    "model.transformer.inkling2_final_logit_softcap": 30.0,
+    "model.transformer.bf16": True,
+    "model.transformer.params_dtype": torch.bfloat16,
+    "model.transformer.pipeline_dtype": torch.bfloat16,
+    "model.transformer.tensor_model_parallel_size": 1,
+    "model.transformer.pipeline_model_parallel_size": 2,
+    "model.transformer.virtual_pipeline_model_parallel_size": None,
+    "model.transformer.context_parallel_size": 1,
+    "model.transformer.expert_model_parallel_size": 32,
+    "model.transformer.expert_tensor_parallel_size": 1,
+    "model.transformer.sequence_parallel": False,
+    "model.transformer.transformer_impl": "transformer_engine",
+    "model.transformer.gradient_accumulation_fusion": True,
+    "model.transformer.cross_entropy_loss_fusion": True,
+    "model.transformer.cross_entropy_fusion_impl": "native",
+    "model.transformer.inkling2_compile_ops": True,
+    "model.transformer.moe_router_fusion": False,
+    "model.transformer.moe_permute_fusion": True,
+    "model.transformer.moe_shared_expert_overlap": False,
+    "model.transformer.moe_grouped_gemm": True,
+    "model.transformer.moe_token_dispatcher_type": "flex",
+    "model.transformer.moe_flex_dispatcher_backend": "hybridep",
+    "model.transformer.moe_flex_dispatcher_num_sms": 32,
+    "model.transformer.moe_permute_fusion_into_hybridep": True,
+    "model.transformer.moe_router_dtype": "fp32",
+    "model.transformer.moe_aux_loss_coeff": 0.0,
+    "model.transformer.moe_router_load_balancing_type": "none",
+    "model.transformer.recompute_granularity": "full",
+    "model.transformer.recompute_method": "uniform",
+    "model.transformer.recompute_num_layers": 1,
+    "model.transformer.deallocate_pipeline_outputs": False,
+    "model.transformer.variable_seq_lengths": True,
+    "model.transformer.overlap_p2p_comm": False,
+    "model.transformer.batch_p2p_comm": True,
+    "model.transformer.cuda_graph_impl": "none",
+    "model.transformer.overlap_moe_expert_parallel_comm": False,
+    "model.transformer.fp8": None,
+    "model.transformer.hidden_dropout": 0.0,
+    "model.transformer.attention_dropout": 0.0,
+}
+
+
+def _value(cfg, dotted):
+    value = cfg
+    for part in dotted.split("."):
+        value = getattr(value, part)
+    return value
+
+
+# Bridge sets the precision-aware optimizer with FP32 master weights and moments, which with FP8 off it
+# runs as the distributed optimizer's FP32 master weights. On Megatron-LM main the flag moves them into
+# Transformer Engine's FusedAdam (#10043), where the gradient norm fails on Inkling 2's mixed BF16/FP32
+# gradients (#10375); off, the native optimizer takes Bridge's path.
+DIFFERENCES_FROM_BRIDGE = {"optimizer.use_precision_aware_optimizer": False}
+
+
+def test_finalized_recipe_matches_bridge(launch_size):
+    cfg = inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config()
+    cfg.finalize()
+    actual = {key: _value(cfg, key) for key in EXPECTED}
+    assert actual == EXPECTED
+    assert {key: _value(cfg, key) for key in DIFFERENCES_FROM_BRIDGE} == DIFFERENCES_FROM_BRIDGE
+    # As in Bridge, the distributed optimizer holds the FP32 master weights.
+    assert not cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+
+
+def test_pipeline_stages_hold_26_and_22_blocks(launch_size):
+    cfg = inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config()
+    cfg.finalize()
+    pattern = cfg.model.hybrid_layer_pattern
+    assert _stage_blocks(pattern) == [26, 22]
+    assert pattern.replace("|", "") == "*E" * 48
+
+
+def test_shorter_run_keeps_the_decay_horizon(launch_size):
+    cfg = inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config()
+    cfg.train.train_iters = 50
+    cfg.finalize()
+    assert cfg.scheduler.lr_decay_iters == 100
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_runner_dry_run_validates_recipe(rank, launch_size, monkeypatch, capsys):
+    from examples.bridge.recipes import run_recipe
+
+    # Every rank validates the recipe and only rank 0 prints it; pin the rank the runner sees.
+    monkeypatch.setattr("megatron.core._rank_utils.safe_get_rank", lambda: rank)
+    run_recipe.main(["--recipe", f"{inkling2.__name__}:{RECIPE}", "--dry-run"])
+    printed = "Recipe config (not finalized)" in capsys.readouterr().out
+    assert printed == (rank == 0)
+
+
+def test_runner_trains_with_the_text_step():
+    from examples.bridge.recipes import run_recipe
+    from megatron.training.forward_steps import llm_step
+
+    cfg = inkling2.inkling2_small_pretrain_128gpu_gb200_bf16_config()
+    assert run_recipe._resolve_forward_step(cfg.forward_step) is llm_step.forward_step
