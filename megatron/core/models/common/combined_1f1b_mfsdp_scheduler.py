@@ -93,18 +93,36 @@ def register_fsdp_ep_overlap_schedule_hooks(
 
     Assign shared units in forward order so they finish at their last backward use.
     Units outside the layer plans, such as the root, finish after pre-process backward.
+    A schedule group calls its backward callback once per physical layer, so each
+    call completes only that layer's units.
     """
+    # Keep this import local: the schedule plan module imports this one.
+    from megatron.core.models.common.model_chunk_schedule_plan import LayerScheduleGroup
+
     remaining = dict.fromkeys(unit for unit in model.modules() if isinstance(unit, FsdpModule))
     if not remaining:
         return None
-    for plan in layer_plans:
-        units = tuple(unit for unit in plan.layer.modules() if unit in remaining)
+
+    def claim_units(module):
+        units = tuple(unit for unit in module.modules() if unit in remaining)
         for unit in units:
             del remaining[unit]
+        return units
 
-        def finish_layer(_module, units=units):
-            for unit in units:
-                complete_fsdp_unit_backward(unit)
+    for plan in layer_plans:
+        if isinstance(plan.layer, LayerScheduleGroup):
+            units_by_layer = {layer: claim_units(layer) for layer in plan.layer.layers}
+
+            def finish_layer(layer, units_by_layer=units_by_layer):
+                for unit in units_by_layer[layer]:
+                    complete_fsdp_unit_backward(unit)
+
+        else:
+            units = claim_units(plan.layer)
+
+            def finish_layer(_module, units=units):
+                for unit in units:
+                    complete_fsdp_unit_backward(unit)
 
         plan.set_fsdp_schedule_callbacks(reshard_fsdp_modules, finish_layer)
 

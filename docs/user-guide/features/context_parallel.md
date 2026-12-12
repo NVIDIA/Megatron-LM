@@ -51,6 +51,11 @@ DSA with the MLA path, Mamba, GDN/GDN2, GDP, hybrid layout conversion, and MTP.
 Sequence parallelism also carries the matching TP×CP group. CSA and DSA-GQA do
 not support dynamic CP; DeepSeek-V4 is not supported.
 
+Hybrid bracketed layer groups keep physical layers and their CP requirements
+unchanged. With EP overlap and static CP greater than one or dynamic CP, every
+required compute layout must match `global_cp_layout`, and chunkwise linear CP
+is not supported. Eager execution uses the normal module layout adapters.
+
 The following constraints apply:
 
 - Use per-token loss and variable-length packed training data. Dynamic CP does

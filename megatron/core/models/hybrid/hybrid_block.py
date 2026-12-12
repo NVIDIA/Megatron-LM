@@ -25,6 +25,7 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
     get_layer_type_list_from_layer_config_list,
+    validate_layer_group,
     validate_segment_layers,
 )
 from megatron.core.models.hybrid.layers import utils as layer_utils
@@ -108,7 +109,11 @@ class HybridStack(MegatronModule):
             pipeline segment. When provided by HybridModel, pipeline stage selection has already
             been done via '|' separators in the pattern. Exactly one of ``layer_type_list`` or
             ``layer_config_list`` must be provided.
-        pp_layer_offset (int, optional): the global layer offset for this pipeline
+        schedule_group_sizes (Sequence[int], optional): number of consecutive layers in each
+            EP-overlap schedule entry, for example ``(1, 2, 1)`` for ``M[*E]-``. Read them from
+            ``HybridLayerPattern.schedule_group_sizes``. Only the EP-overlap schedule uses them.
+            Defaults to one entry per layer.
+        pp_layer_offset (int, optional): the global physical layer offset for this pipeline
             segment. Defaults to 0.
         post_layer_norm (bool, optional): whether to include a final layer norm.
             Defaults to True.
@@ -143,6 +148,7 @@ class HybridStack(MegatronModule):
         name: str | None = None,
         layer_config_list: Sequence[TransformerConfig] | None = None,
         boundary_layout: CPLayout | None = None,
+        schedule_group_sizes: Sequence[int] | None = None,
     ) -> None:
         """
         Args:
@@ -165,6 +171,26 @@ class HybridStack(MegatronModule):
             layer_config_list = validate_segment_layers(segment, config)
 
         assert layer_config_list is not None
+        if schedule_group_sizes is not None:
+            # Schedule entries only group layers for EP overlap. All modules and configs stay
+            # physical. Custom layers have no symbol, so only multi-layer groups map to one.
+            schedule_group_sizes = tuple(schedule_group_sizes)
+            if any(size < 1 for size in schedule_group_sizes) or sum(schedule_group_sizes) != len(
+                layer_config_list
+            ):
+                raise ValueError(
+                    f"schedule_group_sizes {schedule_group_sizes} do not partition "
+                    f"{len(layer_config_list)} layers."
+                )
+            group_start = 0
+            for size in schedule_group_sizes:
+                if size > 1:
+                    validate_layer_group(
+                        get_layer_type_list_from_layer_config_list(
+                            layer_config_list[group_start : group_start + size]
+                        )
+                    )
+                group_start += size
         for layer_config in layer_config_list:
             if layer_utils.get_custom_layer_type(layer_config) is None:
                 segment = layer_utils.get_layer_symbol_from_config(layer_config)
@@ -202,6 +228,7 @@ class HybridStack(MegatronModule):
         self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
 
         self.layer_config_list = layer_config_list
+        self.schedule_group_sizes = schedule_group_sizes
         self._has_custom_layers = any(
             layer_utils.get_custom_layer_type(layer_config) is not None
             for layer_config in self.layer_config_list
