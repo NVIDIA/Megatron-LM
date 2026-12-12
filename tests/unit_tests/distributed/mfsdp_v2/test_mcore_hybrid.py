@@ -49,7 +49,12 @@ def _config() -> TransformerConfig:
 
 
 def _build_model_and_optimizer(
-    config, outer_size, outer_strategy, inner_strategy="optim_grads_params", optimizer_name="sgd"
+    config,
+    outer_size,
+    outer_strategy,
+    inner_strategy="optim_grads_params",
+    optimizer_name="sgd",
+    min_sharded_unit_size=0,
 ):
     """Build a model and optimizer over the already-initialized DP topology.
 
@@ -67,6 +72,7 @@ def _build_model_and_optimizer(
             data_parallel_sharding_strategy=inner_strategy,
             num_distributed_optimizer_instances=outer_size,
             outer_dp_sharding_strategy=outer_strategy,
+            megatron_fsdp_min_sharded_unit_size=min_sharded_unit_size,
         ),
         module=TransformerBlock(config=config, spec=get_gpt_layer_local_spec()).to(
             device="cuda", dtype=config.params_dtype
@@ -198,6 +204,38 @@ def test_hybrid_matches_zero3_reference(
     model, optimizer = _build_model_and_optimizer(
         config, outer_size, outer_strategy, inner_strategy, optimizer_name
     )
+    actual = _train(model, optimizer, microbatches=microbatches)
+    assert torch.isfinite(reference).all()
+    torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)
+
+
+@pytest.mark.parametrize("microbatches", [1, 2])
+@pytest.mark.parametrize("outer_strategy", ["no_shard", "optim"], ids=["hsdp", "hfsdp"])
+def test_hybrid_small_units_match_zero3_reference(
+    model_parallel_cleanup, outer_strategy, microbatches
+):
+    """Units below megatron_fsdp_min_sharded_unit_size accumulate locally and reduce per step.
+
+    With the threshold above every unit, all weights stay replicated and all gradients stay
+    Partial on both mesh axes until the last microbatch, which reduces them one axis at a time.
+    """
+    config = _config()
+    Utils.initialize_model_parallel(1, 1, num_distributed_optimizer_instances=1)
+    model, optimizer = _build_model_and_optimizer(config, 1, "no_shard")
+    reference = _train(model, optimizer, microbatches=microbatches)
+    del model, optimizer
+    destroy_model_parallel()
+
+    outer_size = 2
+    Utils.initialize_model_parallel(1, 1, num_distributed_optimizer_instances=outer_size)
+    model, optimizer = _build_model_and_optimizer(
+        config, outer_size, outer_strategy, min_sharded_unit_size=10**9
+    )
+    for module in model.modules():
+        if isinstance(module, FsdpModule):
+            for group in module.parameter_groups:
+                assert all(placement.is_replicate() for placement in group.model_weight.placements)
+                assert not group.requires_inner_reduction
     actual = _train(model, optimizer, microbatches=microbatches)
     assert torch.isfinite(reference).all()
     torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)
