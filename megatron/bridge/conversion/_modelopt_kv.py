@@ -84,9 +84,10 @@ class _KVExportHook:
     hf_parent: str
     spec: tuple[str, bool] | None
     values: torch.Tensor | None = None
-    # Checkpoints follow ModelOpt's exporters: FP8 K/V scales of at least one, and no Q scale
-    # unless Q is quantized.
+    # Checkpoints follow ModelOpt's exporters: no Q scale unless Q is quantized.
     checkpoint: bool = False
+    # Raise FP8 K/V scales to at least one, as ModelOpt's exporters do by default.
+    clamp_fp8_scales: bool = False
 
     def validate(self) -> None:
         """Reject a KV quantization changed since the plan was built."""
@@ -107,7 +108,7 @@ class _KVExportHook:
         from modelopt.torch.export.quantized_weight_export import capture_kv_cache_export_state
 
         state = capture_kv_cache_export_state(
-            self.attention, clamp_fp8_scales=self.checkpoint, cpu=False
+            self.attention, clamp_fp8_scales=self.clamp_fp8_scales, cpu=False
         )
         if state is None:
             raise ValueError("KV quantizers were disabled after export planning")
