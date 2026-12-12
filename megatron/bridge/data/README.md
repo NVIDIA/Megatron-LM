@@ -28,8 +28,7 @@ with a sequence packing scheduler instead.
 
 The cyclic loader uses the prepared dataset's actual epoch length. Consumed-sample
 resume preserves its sample order; incomplete distributed microbatches are dropped.
-Energon loader-state checkpoint integration and model-specific recipes/encoders
-are separate follow-ups.
+Model-specific recipes/encoders are separate follow-ups.
 
 For direct builder use, pass `DatasetBuildContext` with the runtime tokenizer,
 loader config, and microbatch size. You can inject a VLM collator through
