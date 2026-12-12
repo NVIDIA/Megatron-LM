@@ -169,8 +169,9 @@ class TestGPTModelBatchInvariant:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
+    @pytest.mark.parametrize("backend", ["te_native", "triton"])
     @pytest.mark.parametrize("fp32_residual_connection", [False, True])
-    def test_forward_batch_invariant(self, fp32_residual_connection):
+    def test_forward_batch_invariant(self, fp32_residual_connection, backend):
         _configure_flash_attention_env()
         model = _build_flash_attn_bik_model(
             self.sequence_length, self.vocab_size, fp32_residual_connection=fp32_residual_connection
@@ -193,7 +194,7 @@ class TestGPTModelBatchInvariant:
             device="cuda",
         )
 
-        with set_batch_invariant_mode(True):
+        with set_batch_invariant_mode(True, backend=backend):
             with torch.no_grad():
                 logits_full = model(
                     input_ids=input_ids, position_ids=position_ids, attention_mask=attention_mask

@@ -725,21 +725,13 @@ def test_te_rmsnorm_parity():
     Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize(
-    "backend",
-    [
-        "triton",
-        pytest.param(
-            "deepgemm",
-            marks=pytest.mark.skipif(not HAVE_DEEPGEMM_BF16, reason="needs DeepGEMM bf16 bindings"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("backend", ["triton", "te_native"])
 @pytest.mark.parametrize("case", ["fp32_input", "autocast"])
 def test_te_rmsnorm_parity_follows_te_output_dtype(backend, case):
     """Batch-invariant TE RMSNorm returns TE's dtype, values and gradients for an input in another
     dtype: an fp32 input (an fp32 residual stream) to a bf16 norm gives bf16, and under autocast
-    an fp32 norm gives the autocast dtype."""
+    an fp32 norm gives the autocast dtype. "triton" runs the batch-invariant RMSNorm kernel;
+    "te_native" keeps TE's own."""
     Utils.initialize_model_parallel(1, 1)
     model_parallel_cuda_manual_seed(123)
 

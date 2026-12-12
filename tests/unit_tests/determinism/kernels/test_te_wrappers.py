@@ -857,7 +857,8 @@ class TestTEWrappers:
         x = torch.randn(TOKENS, 2, HIDDEN, device="cuda", dtype=torch.float32, requires_grad=True)
         grad_output = torch.randn(TOKENS, 2, HIDDEN, device="cuda", dtype=torch.bfloat16)
         autocast = torch.autocast("cuda", dtype=torch.bfloat16, enabled=case == "autocast")
-        with set_batch_invariant_mode(True), autocast:
+        # Only the "triton" backend substitutes the RMSNorm; "te_native" keeps TE's.
+        with set_batch_invariant_mode(True, backend="triton"), autocast:
             assert (
                 type(module).forward is _te_rmsnorm_forward_patched
             ), "the batch-invariant RMSNorm forward must be selected"
