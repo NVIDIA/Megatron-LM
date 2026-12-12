@@ -83,19 +83,29 @@ class LinearForLastLayer(nn.Linear):
         """
         self._init_method = init_method
         self.perform_initialization = perform_initialization
-        super().__init__(in_features=input_size, out_features=output_size, bias=bias)
         self.sequence_parallel = sequence_parallel
+        super().__init__(in_features=input_size, out_features=output_size, bias=bias)
         self.dropout = nn.Dropout(dropout)
         self.output_in_fp32 = output_in_fp32
         self.tp_group = tp_group
         self.gather_output = True
-        if sequence_parallel:
+
+    def _set_sequence_parallel_attributes(self) -> None:
+        if self.sequence_parallel:
             setattr(self.weight, "sequence_parallel", True)
             if self.bias is not None:
                 setattr(self.bias, "sequence_parallel", True)
 
+    def _apply(self, fn, recurse=True):
+        # Meta materialization replaces Parameters, including when loading weights
+        # without resetting them. Keep the gradient reduction flags on replacements.
+        result = super()._apply(fn, recurse=recurse)
+        self._set_sequence_parallel_attributes()
+        return result
+
     def reset_parameters(self) -> None:
         """Apply the configured initializer, including after meta-device materialization."""
+        self._set_sequence_parallel_attributes()
         if not getattr(self, "perform_initialization", True):
             return
         init_method = getattr(self, "_init_method", None)
@@ -111,11 +121,18 @@ class LinearForLastLayer(nn.Linear):
         input_: torch.Tensor,
         weight: torch.Tensor | None = None,
         runtime_gather_output: bool | None = None,
+        output_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, None]:
-        """Run the final projection and return Megatron-style ``(output, bias)``."""
+        """Return Megatron-style ``(output, bias)`` with an optional output cast.
+
+        An explicit output_dtype overrides output_in_fp32. The projection itself
+        uses the parameter dtype; this head does not implement mixed-dtype GEMM.
+        """
         del weight, runtime_gather_output
         logits = super().forward(self.dropout(input_))
-        if self.output_in_fp32:
+        if output_dtype is not None:
+            logits = logits.to(output_dtype)
+        elif self.output_in_fp32:
             logits = logits.float()
         if self.sequence_parallel:
             logits = tensor_parallel.gather_from_sequence_parallel_region(

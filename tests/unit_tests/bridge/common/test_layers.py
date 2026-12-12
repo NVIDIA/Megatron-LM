@@ -19,6 +19,10 @@ import torch
 
 from megatron.bridge.models.common import layers
 from megatron.bridge.models.common.layers import LinearForLastLayer, TERowParallelLinearLayerNorm
+from megatron.core.distributed.finalize_model_grads import (
+    _allreduce_non_tensor_model_parallel_grads,
+)
+from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
@@ -82,6 +86,65 @@ def test_final_projection_sequence_gather_uses_explicit_group(monkeypatch):
     output, _ = head(torch.tensor([[2.0, 3.0]]))
     torch.testing.assert_close(output, torch.tensor([[5.0], [15.0]]))
     assert head.weight.sequence_parallel and head.bias.sequence_parallel
+
+
+def test_final_projection_accepts_gpt_postprocess_arguments():
+    model = GPTModel.__new__(GPTModel)
+    torch.nn.Module.__init__(model)
+    model.config = TransformerConfig(num_layers=1, hidden_size=2, num_attention_heads=1)
+    model.share_embeddings_and_output_weights = False
+    model.post_process = True
+    model.output_layer = LinearForLastLayer(2, 1, sequence_parallel=False).to(torch.bfloat16)
+    with torch.no_grad():
+        model.output_layer.weight.fill_(1)
+    hidden = torch.tensor([[[2.0, 3.0]], [[4.0, 5.0]]], dtype=torch.bfloat16)
+
+    logits = model._postprocess(
+        hidden,
+        input_ids=None,
+        position_ids=None,
+        labels=None,
+        rotary_pos_emb=None,
+        rotary_pos_cos=None,
+        rotary_pos_sin=None,
+    )
+    torch.testing.assert_close(logits, torch.tensor([[[5.0], [9.0]]]))
+    explicit, _ = model.output_layer(hidden, output_dtype=torch.bfloat16)
+    assert explicit.dtype == torch.bfloat16
+    torch.testing.assert_close(explicit.float(), logits.transpose(0, 1))
+
+
+@pytest.mark.parametrize("perform_initialization", [False, True])
+def test_final_projection_materialization_preserves_gradient_reduction(
+    monkeypatch, perform_initialization
+):
+    with torch.device("meta"):
+        head = LinearForLastLayer(
+            2, 1, sequence_parallel=True, bias=True, perform_initialization=perform_initialization
+        )
+    head.to_empty(device="cpu")
+    assert head.weight.sequence_parallel and head.bias.sequence_parallel
+    head.reset_parameters()
+    head.ddp_config = SimpleNamespace(use_megatron_fsdp=False)
+    for param in head.parameters():
+        param.main_grad = torch.ones_like(param)
+    group = SimpleNamespace(size=lambda: 2)
+    calls = []
+
+    def all_reduce(tensor, *, op, group):
+        assert op == torch.distributed.ReduceOp.SUM
+        calls.append(group)
+        # Simulate a peer whose three parameter gradients are each two.
+        tensor.add_(torch.full((3,), 2.0))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    _allreduce_non_tensor_model_parallel_grads(
+        [head], SimpleNamespace(sequence_parallel=True, qk_layernorm=False), tp_group=group
+    )
+    assert calls == [group]
+    for param in head.parameters():
+        torch.testing.assert_close(param.main_grad, torch.full_like(param, 3.0))
 
 
 def test_post_layernorm_uses_the_configured_epsilon(monkeypatch):
