@@ -507,6 +507,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         # import here to avoid circular import
         from megatron.core.extensions.transformer_engine import TEFusedMLP
         from megatron.core.transformer.moe.moe_layer import MoELayer
+        from megatron.core.transformer.moe.multi_head_latent_moe import MultiHeadLatentMoELayer
 
         # MLP expects tp_group but MoELayer expects pg_collection to be passed in.
         # We can change MLP to accept pg_collection but it makes the logic implicit
@@ -538,7 +539,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         # [Module 9: BiasDropoutFusion]
         self.mlp_bda = build_module(submodules.mlp_bda)
 
-        self.is_moe_layer = isinstance(self.mlp, MoELayer)
+        self.is_moe_layer = isinstance(self.mlp, (MoELayer, MultiHeadLatentMoELayer))
 
         # Split Hybrid mHC runs these base-layer norms through the wrapper's recompute manager.
         self.mhc_checkpoint_input_layernorm = not isinstance(self.input_layernorm, IdentityOp)

@@ -810,6 +810,95 @@ def handle_mla_down_proj_in_state_dict(model, model_state_dict, optimizer_state_
     return model_state_dict, optimizer_state_dict
 
 
+def handle_grouped_expert_projections_in_state_dict(model, model_state_dict, optimizer_state_dict):
+    """Promote EP-sharded ``GroupedExpertLinear`` DTensors onto a ``("ep", *expert_dp)`` mesh.
+
+    Under Megatron-FSDP with ``EP > 1``, each :class:`GroupedExpertLinear` holds a local slice
+    ``[local_experts, in, out]`` sharded across ``expert_dp`` under the same parameter key on
+    every EP rank. Prepending ``ep`` as mesh axis 0 with ``Shard(0)`` reconstructs the canonical
+    ``[global_experts, in, out]`` expert order for ``fsdp_dtensor`` save/load and resharding
+    while sharing local storage for in-place DCP loads.
+    """
+    from megatron.core.transformer.moe.multi_head_latent_moe import GroupedExpertLinear
+
+    if not dist.is_initialized():
+        return model_state_dict, optimizer_state_dict
+
+    ep_proj_groups = {}
+    for mod_name, mod in model.named_modules():
+        if isinstance(mod, GroupedExpertLinear) and mod.ep_group is not None:
+            if dist.get_world_size(mod.ep_group) > 1:
+                ep_proj_groups[f"{_strip_wrapper_prefixes(mod_name)}.weight"] = mod.ep_group
+
+    if not ep_proj_groups:
+        return model_state_dict, optimizer_state_dict
+
+    mesh_cache = {}
+
+    def _wrap_ep_dtensor(val, ep_group):
+        if not isinstance(val, DTensor) or val.ndim < 1:
+            return val
+        edp_mesh = val.device_mesh
+        if "ep" in (edp_mesh.mesh_dim_names or ()):
+            return val
+        ep_size = dist.get_world_size(ep_group)
+        cache_key = (id(ep_group), id(edp_mesh))
+        ep_edp_mesh = mesh_cache.get(cache_key)
+        if ep_edp_mesh is None:
+            rank = dist.get_rank()
+            ep_ranks = dist.get_process_group_ranks(ep_group)
+            edp_offsets = edp_mesh.mesh.to(device="cpu", dtype=torch.int64) - rank
+            ep_offsets = (torch.tensor(ep_ranks, dtype=torch.int64) - rank).view(
+                ep_size, *([1] * edp_offsets.ndim)
+            )
+            layout = rank + ep_offsets + edp_offsets.unsqueeze(0)
+            groups = [ep_group, *[edp_mesh.get_group(i) for i in range(edp_mesh.ndim)]]
+            dim_names = (
+                "ep",
+                *(edp_mesh.mesh_dim_names or tuple(f"edp_{i}" for i in range(edp_mesh.ndim))),
+            )
+            ep_edp_mesh = DeviceMesh.from_group(
+                groups, device_type=edp_mesh.device_type, mesh=layout, mesh_dim_names=dim_names
+            )
+            mesh_cache[cache_key] = ep_edp_mesh
+
+        global_shape = torch.Size((ep_size * val.size(0), *val.shape[1:]))
+        stride = [1] * len(global_shape)
+        for dim in range(len(global_shape) - 2, -1, -1):
+            stride[dim] = stride[dim + 1] * global_shape[dim + 1]
+        return DTensor.from_local(
+            val.to_local(),
+            ep_edp_mesh,
+            [Shard(0), *val.placements],
+            shape=global_shape,
+            stride=tuple(stride),
+            run_check=False,
+        )
+
+    model_state_dict = model_state_dict.copy()
+    for key, val in list(model_state_dict.items()):
+        ep_group = ep_proj_groups.get(_strip_wrapper_prefixes(key))
+        if ep_group is not None:
+            model_state_dict[key] = _wrap_ep_dtensor(val, ep_group)
+
+    if optimizer_state_dict is not None and len(optimizer_state_dict.get("state", {})) != 0:
+        optimizer_state_dict = optimizer_state_dict.copy()
+        new_opt_state = {}
+        for key, entry in optimizer_state_dict["state"].items():
+            ep_group = ep_proj_groups.get(_strip_wrapper_prefixes(key))
+            if ep_group is None or not isinstance(entry, dict):
+                new_opt_state[key] = entry
+                continue
+            updated = entry.copy()
+            for subkey in ("exp_avg", "exp_avg_sq", "momentum_buffer"):
+                if subkey in updated:
+                    updated[subkey] = _wrap_ep_dtensor(updated[subkey], ep_group)
+            new_opt_state[key] = updated
+        optimizer_state_dict["state"] = new_opt_state
+
+    return model_state_dict, optimizer_state_dict
+
+
 # MCore renamed MultiTokenPredictionLayer's inner transformer layer; checkpoints keep the
 # original name.
 MTP_INNER_LAYER = 'mtp_model_layer'

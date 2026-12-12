@@ -54,6 +54,15 @@ def get_moe_module_spec(
     )
 
 
+def _build_moe_layer(*, config: TransformerConfig, submodules: MoESubmodules, **kwargs):
+    """Build ``MultiHeadLatentMoELayer`` when ``config.moe_num_heads`` is set, else ``MoELayer``."""
+    if config.moe_num_heads is not None:
+        from megatron.core.transformer.moe.multi_head_latent_moe import MultiHeadLatentMoELayer
+
+        return MultiHeadLatentMoELayer(config=config, submodules=submodules, **kwargs)
+    return MoELayer(config=config, submodules=submodules, **kwargs)
+
+
 def get_moe_module_spec_for_backend(
     backend: BackendSpecProvider,
     num_experts: Optional[int] = None,
@@ -83,7 +92,7 @@ def get_moe_module_spec_for_backend(
 
     # MoE module spec
     return partial(
-        MoELayer,
+        _build_moe_layer,
         submodules=MoESubmodules(
             experts=experts, shared_experts=shared_experts, **submodule_kwargs
         ),

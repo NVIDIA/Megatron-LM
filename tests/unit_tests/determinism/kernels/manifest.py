@@ -604,6 +604,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
     ),
     KernelEntry(
+        name="multi_head_latent_moe",
+        sources=("megatron/core/transformer/moe/multi_head_latent_moe.py",),
+        tests=(
+            K + "test_multi_head_latent_moe.py",
+            "tests/unit_tests/transformer/moe/test_multi_head_latent_moe.py",
+        ),
+        kind="te-wrapper",
+        notes="TE general_grouped_gemm_for_grouped_tensor via GroupedTensorStorage on uneven/empty "
+        "expert splits, compiled clamped SwiGLU7 expert activation, and MultiHeadLatentMoE with "
+        "TE/Megatron top-k sigmoid router and permute/unpermute replayed under stream contention.",
+    ),
+    KernelEntry(
         name="moe_fused_a2a",
         sources=("megatron/core/transformer/moe/fused_a2a.py",),
         tests=(K + "test_moe_kernels.py",),

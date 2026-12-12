@@ -61,7 +61,11 @@ class FsdpUnitCollector:
 
     def __init__(self, fsdp_unit_module_types: Sequence[type[nn.Module]] | None = None) -> None:
         if fsdp_unit_module_types is None:
+            # Keep model imports lazy to avoid circular imports during distributed setup.
+            from megatron.core.transformer.moe.multi_head_latent_moe import GroupedExpertLinear
+
             fsdp_unit_module_types = (
+                GroupedExpertLinear,
                 TransformerLayer,
                 MambaLayer,
                 ShortcutMoEBlock,
@@ -177,7 +181,11 @@ class FsdpUnitCollector:
         self._collect(mhc_layer)
 
     def _collect_routed_experts(self, layer: TransformerLayer) -> None:
-        if layer.is_moe_layer:
+        from megatron.core.transformer.moe.multi_head_latent_moe import MultiHeadLatentMoELayer
+
+        if isinstance(layer.mlp, MultiHeadLatentMoELayer):
+            self._visit_children(layer.mlp)
+        elif layer.is_moe_layer:
             self._units.append(layer.mlp.experts)
 
 
