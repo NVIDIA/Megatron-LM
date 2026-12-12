@@ -53,7 +53,7 @@ from megatron.core.extensions.transformer_engine import (
 )
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.inference.contexts import BaseInferenceContext
-from megatron.core.models.backends import LocalSpecProvider
+from megatron.core.models.backends import LocalSpecProvider, get_backend
 from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -198,6 +198,29 @@ def _is_gemma4_sliding_layer(config: TransformerConfig, layer_number: int) -> bo
         return bool(layer_type)
 
     return is_layer_window_attention(config.window_size, skip_freq, layer_number)
+
+
+def gemma4_dense_te_attention_unavailable_reason(
+    config: TransformerConfig | None, use_transformer_engine: bool
+) -> str | None:
+    """Say why the dense layer spec cannot use Transformer Engine attention.
+
+    Context parallelism needs TE attention: the local DotProductAttention does not implement it.
+    Vision-language configs with image masks stay on the local ``Gemma4DotProductAttention``.
+
+    Args:
+        config: The dense transformer config, or None for the default spec.
+        use_transformer_engine: Whether the caller asked for Transformer Engine.
+
+    Returns:
+        The reason TE attention is not used, or None when it is.
+    """
+    if not use_transformer_engine:
+        return "Transformer Engine is not available"
+    text_config = getattr(config, "text_config", None)
+    if getattr(text_config, "use_bidirectional_attention", None) == "vision":
+        return "vision-language image masks need the local attention"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -866,9 +889,26 @@ def install_gemma4_dense_load_state_aliases(model: torch.nn.Module) -> None:
 # ---------------------------------------------------------------------------
 
 
-def get_gemma4_layer_spec(config: Optional[TransformerConfig] = None) -> ModuleSpec:
-    """Return a ModuleSpec for a Gemma-4 Dense transformer layer (local/non-TE)."""
-    backend = LocalSpecProvider()
+def get_gemma4_layer_spec(
+    config: Optional[TransformerConfig] = None, use_transformer_engine: bool = False
+) -> ModuleSpec:
+    """Return a ModuleSpec for a Gemma-4 Dense transformer layer.
+
+    Args:
+        config: The dense transformer config, or None for the default spec.
+        use_transformer_engine: Build the layer from Transformer Engine, which allows context
+            parallelism, unless ``gemma4_dense_te_attention_unavailable_reason`` gives a reason
+            to keep the local backend.
+
+    Returns:
+        The layer spec.
+    """
+    if gemma4_dense_te_attention_unavailable_reason(config, use_transformer_engine) is None:
+        backend = get_backend("transformer_engine")
+        core_attention = backend.core_attention()
+    else:
+        backend = LocalSpecProvider()
+        core_attention = Gemma4DotProductAttention
 
     submodules = Gemma4DenseTransformerLayerSubmodules(
         input_layernorm=RMSNorm,
@@ -877,7 +917,7 @@ def get_gemma4_layer_spec(config: Optional[TransformerConfig] = None) -> ModuleS
             params={"attn_mask_type": AttnMaskType.causal},
             submodules=SelfAttentionSubmodules(
                 linear_qkv=backend.column_parallel_linear(),
-                core_attention=Gemma4DotProductAttention,
+                core_attention=core_attention,
                 linear_proj=backend.row_parallel_linear(),
                 q_layernorm=RMSNorm,
                 k_layernorm=RMSNorm,
