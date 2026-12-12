@@ -156,6 +156,10 @@ class MoETokenDispatcher:
             overlapping when enabling communication overlap, since communications in the
             same stream runs sequentially and may get exposed.
 
+            MoELayer frees ``hidden_states`` once this returns, unless the returned tokens share
+            its storage, so the backward pass of the ops here must not read it. A backward pass
+            that does raises an error.
+
         Args:
             hidden_states (torch.Tensor): Dispatched hidden states.
             probs (torch.Tensor): Dispatched probabilities.
