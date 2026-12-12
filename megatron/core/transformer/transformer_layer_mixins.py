@@ -435,6 +435,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
         A backend may pin state while a graph references it (MOK's cached weight views must keep
         their addresses); with the graphs gone, reloading or moving its parameters is safe again.
         """
+        super()._after_te_cuda_graphs_deleted()
         megakernel = self._cuda_graph_megakernel()
         if megakernel is not None:
             megakernel.cuda_graphs_deleted()
