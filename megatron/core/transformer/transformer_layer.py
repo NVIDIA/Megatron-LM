@@ -5,7 +5,7 @@ import functools
 import logging
 import warnings
 from abc import ABC
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Union
 
@@ -30,6 +30,7 @@ from megatron.core.ops.norm.torch_norm import LayerNormBuilder
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope, LayerType
+from megatron.core.transformer.grad_fanin import GradFanIn, attach_grad_fanin, grad_fanin_tap
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import (
@@ -862,7 +863,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             self._set_proj_residual(residual)
 
         nvtx_range_push(suffix="self_attention")
-        with _otel_managed_span('layer', 'megatron.layer.self_attention'):
+        with (
+            _otel_managed_span('layer', 'megatron.layer.self_attention'),
+            self._attn_residual_grad_fanin(residual) as residual_fanin,
+        ):
             attention_output_with_bias = self.self_attention(
                 input_layernorm_output,
                 attention_mask=attention_mask,
@@ -876,6 +880,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 sequence_len_offset=sequence_len_offset,
             )
         nvtx_range_pop(suffix="self_attention")
+        residual = self._tap_attn_residual_grad_fanin(residual, residual_fanin)
 
         return self.attention_bda_and_cross_attention(
             attention_output_with_bias,
@@ -908,7 +913,10 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         )
 
         nvtx_range_push(suffix="self_attention")
-        with _otel_managed_span('layer', 'megatron.layer.self_attention'):
+        with (
+            _otel_managed_span('layer', 'megatron.layer.self_attention'),
+            self._attn_residual_grad_fanin(residual) as residual_fanin,
+        ):
             attention_intermediate = self.self_attention.forward_pre_attn_and_core_attn(
                 input_layernorm_output,
                 attention_mask=attention_mask,
@@ -918,6 +926,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 packed_sequence_cp_metadata=packed_sequence_cp_metadata,
             )
         nvtx_range_pop(suffix="self_attention")
+        residual = self._tap_attn_residual_grad_fanin(residual, residual_fanin)
 
         return attention_intermediate, residual, context, attn_state
 
@@ -1125,6 +1134,49 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         if residual_connection is None and self.config.fp32_residual_connection:
             residual = residual.float()
         return input_layernorm_output, residual, connection_state
+
+    @contextmanager
+    def _attn_residual_grad_fanin(self, residual: Tensor):
+        """Gradient fan-in of the attention input for one attention call (``fuse_attn_residual_grad``).
+
+        Use only on paths that run the local bias-dropout-add (``_apply_self_attn_bda_step``):
+        the attention input feeds that residual add and, when the input layernorm is fused into
+        the attention's input projection (``Attention.grad_fanin_input_proj``), that projection
+        directly. Inside the block the projection may join a gradient fan-in, so its norm
+        backward adds the residual gradient (``rmsnorm_bwd_add``). The forward pre-hook that
+        lets it join is removed when the block exits. Yields the attachment (``None`` if the
+        fan-in does not apply); pass it to ``_tap_attn_residual_grad_fanin`` with the residual
+        right after the attention call.
+        """
+        if not (
+            self.config.fuse_attn_residual_grad
+            and self.training
+            and torch.is_grad_enabled()
+            and residual.requires_grad
+            and isinstance(self.input_layernorm, IdentityOp)
+            and not self._input_layernorm_checkpoint_active
+            and self._get_residual_connection_for_self_attention(operation="read") is None
+        ):
+            yield None
+            return
+        get_input_proj = getattr(self.self_attention, "grad_fanin_input_proj", None)
+        input_proj = get_input_proj() if callable(get_input_proj) else None
+        if not getattr(input_proj, "supports_grad_fanin", False):
+            yield None
+            return
+        with attach_grad_fanin(input_proj, GradFanIn(residual)) as attach:
+            yield attach
+
+    @staticmethod
+    def _tap_attn_residual_grad_fanin(residual: Tensor, attach) -> Tensor:
+        """Route the residual-branch gradient through the attention-input fan-in, if joined.
+
+        Call right after the attention call, so in backward the tap reports the residual
+        gradient before the attention backward reaches the input projection.
+        """
+        if attach is not None and attach.joined and attach.fanin.matches(residual):
+            residual = grad_fanin_tap(residual, attach.fanin)
+        return residual
 
     def _apply_self_attn_bda_step(
         self,

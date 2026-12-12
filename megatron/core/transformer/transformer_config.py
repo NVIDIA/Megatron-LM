@@ -677,6 +677,17 @@ class TransformerConfig(ModelParallelConfig):
     bias_dropout_fusion: bool = False  # TODO: this should be bias_dropout_add_fusion?
     """If True, uses bias dropout fusion."""
 
+    fuse_attn_residual_grad: bool = False
+    """Add the residual-branch gradient of the attention input inside the input-norm backward.
+
+    When the input layernorm is fused into the attention's first linear layer (MLA with
+    mla_down_proj_fusion, or a fused-norm linear_qkv) and Transformer Engine supports gradient
+    fan-in for that module, its RMSNorm backward adds the residual gradient
+    (``rmsnorm_bwd_add``) instead of autograd adding it with a separate kernel. Removes one
+    [tokens, hidden] elementwise add per layer in backward; rounds the sum once, so the
+    gradient is not bitwise identical to the default path. No effect otherwise.
+    """
+
     apply_rope_fusion: bool = False
     """If True, use fused RoPE kernel."""
 
@@ -933,6 +944,37 @@ class TransformerConfig(ModelParallelConfig):
     """Enable overlapping between shared expert computations and dispatcher communications.
     Without this, the shared experts execute before the router. 
     Only effective when moe-shared-expert-intermediate-size is set.
+    """
+
+    moe_fuse_input_grad: bool = False
+    """Sum the gradients of the MoE layer input in one buffer instead of with separate adds.
+
+    The MoE input feeds the token dispatch, the router gating GEMM and (without
+    moe_shared_expert_overlap) the shared-expert fc1. With this option these consumers
+    register in one gradient fan-in per forward call, and their input gradients go into one
+    running sum. The dispatch-path gradient is only read, because autograd can give it to
+    other branches too.
+
+    Registration and GEMM accumulation are different steps:
+
+    - Registration. The router gating GEMM registers whenever its input is the layer input
+      tensor itself, for all values of moe_router_dtype. It does not register with
+      moe_input_jitter_eps or moe_virtual_expert_load_balance, because then the router input
+      is a different tensor. The shared-expert fc1 registers when there are shared experts,
+      moe_shared_expert_overlap is off, and Transformer Engine supports gradient fan-in for
+      it (``supports_grad_fanin``).
+    - GEMM accumulation. A registered GEMM that runs when the sum is writable adds its dgrad
+      into the sum in the GEMM epilogue. The router gating GEMM can do this only when it runs
+      in the input dtype: moe_router_dtype is None, or 'fp32' with fp32 parameters. With
+      'fp64', or 'fp32' with bf16/fp16 parameters, the router GEMM writes its own output,
+      casts it to the input dtype, and the fan-in adds the sum into that output in place.
+      The result is the same; only the epilogue add is lost.
+
+    Each GEMM that accumulates in its epilogue removes one [tokens, hidden] elementwise add
+    per MoE layer in backward. The epilogue rounds the sum once instead of once per add, so
+    the input gradient is not bitwise identical to the default path. If no GEMM can
+    accumulate, the option saves no work. A transformer_engine CUDA graph of moe_router turns
+    the option off. __post_init__ warns in these cases.
     """
 
     use_grouped_gemm_for_shared_expert: bool = False
@@ -2006,6 +2048,63 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "Sequence-parallel CP layout conversion requires an even "
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
+            )
+
+    def _warn_if_moe_fuse_input_grad_inactive(self) -> None:
+        """Warn when parts of moe_fuse_input_grad cannot take effect. Do not raise."""
+        if (
+            self.cuda_graph_impl == "transformer_engine"
+            and CudaGraphModule.moe_router in self.cuda_graph_modules
+        ):
+            warnings.warn(
+                "moe_fuse_input_grad has no effect: a transformer_engine CUDA graph of "
+                "moe_router splits the MoE input consumers between graph and eager code."
+            )
+            return
+
+        # Registration: the router gating GEMM joins the fan-in only if it receives the layer
+        # input tensor itself.
+        not_registered = []
+        if self.moe_input_jitter_eps is not None:
+            not_registered.append("moe_input_jitter_eps is set")
+        if self.moe_virtual_expert_load_balance:
+            not_registered.append("moe_virtual_expert_load_balance is set")
+        # GEMM accumulation: a registered router GEMM adds into the sum in its epilogue only
+        # if it runs in the input dtype. Otherwise the fan-in adds into its output in place.
+        no_epilogue = None
+        if not not_registered and (
+            self.moe_router_dtype == "fp64"
+            or (self.moe_router_dtype == "fp32" and self.params_dtype != torch.float32)
+        ):
+            no_epilogue = f"moe_router_dtype='{self.moe_router_dtype}' differs from the input dtype"
+        if not not_registered and no_epilogue is None:
+            return
+
+        if not_registered:
+            router_state = (
+                "the router gating GEMM does not join the MoE input gradient fan-in ("
+                + "; ".join(not_registered)
+                + ")"
+            )
+        else:
+            router_state = (
+                "the router gating GEMM joins the MoE input gradient fan-in, but cannot add "
+                f"into the sum in its GEMM epilogue ({no_epilogue}); the fan-in adds into its "
+                "output in place instead"
+            )
+        if (
+            self.moe_shared_expert_intermediate_size is not None
+            and not self.moe_shared_expert_overlap
+        ):
+            warnings.warn(
+                f"moe_fuse_input_grad: {router_state}. Only the shared-expert fc1 can add "
+                "into the sum in its GEMM epilogue."
+            )
+        else:
+            warnings.warn(
+                f"moe_fuse_input_grad saves no work: {router_state}, and no shared-expert fc1 "
+                "adds into the sum (no shared experts, or moe_shared_expert_overlap is set). "
+                "Change these settings, or disable moe_fuse_input_grad."
             )
 
     def _validate_te_fused_moe_op(self) -> None:
@@ -5163,6 +5262,9 @@ class TransformerConfig(ModelParallelConfig):
             self.pipeline_model_parallel_size > 0
         ), f"Pipeline model parallel size must be larger than 0 \
             when enable --standalone-embedding-stage and --standalone-loss-stage"
+
+        if self.moe_fuse_input_grad:
+            self._warn_if_moe_fuse_input_grad_inactive()
 
         if (
             self.num_moe_experts is not None

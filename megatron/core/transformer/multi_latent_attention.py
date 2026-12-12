@@ -2087,6 +2087,10 @@ class FusedMLASelfAttention(MLASelfAttention):
         """Set the attention layer for recompute input_layernorm. Only needed for fp8/fp4."""
         set_save_original_input(self.linear_qkv_down_proj)
 
+    def grad_fanin_input_proj(self) -> Optional[torch.nn.Module]:
+        """The fused Q/KV down projection receives the attention input."""
+        return self.linear_qkv_down_proj
+
     def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata=None):
         """Return a sharded state dict compatible with pre-fusion checkpoints."""
         sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
