@@ -103,6 +103,7 @@ class MoEMetricsTracker:
         reduce_group: Optional[torch.distributed.ProcessGroup] = None,
         avg_group: Optional[torch.distributed.ProcessGroup] = None,
         needs_dp_avg: bool = True,
+        scale: float = 1.0,
     ) -> None:
         """Accumulate a metric value for a specific layer.
 
@@ -117,6 +118,8 @@ class MoEMetricsTracker:
             reduce_group: Process group for sum-reduction (e.g. tp_cp_group).
             avg_group: Process group for average-reduction.
             needs_dp_avg: Whether to average across DP ranks after other reductions.
+            scale: Python factor applied to ``value`` as part of the accumulate (no extra
+                kernel), e.g. ``1 / aux_loss_coeff`` to log an unscaled loss.
         """
         if layer_number is None:
             return
@@ -125,7 +128,7 @@ class MoEMetricsTracker:
             self._metrics[name] = MetricEntry(values=torch.zeros(num_layers, device=value.device))
 
         entry = self._metrics[name]
-        entry.values[layer_number - 1] += value.detach()
+        entry.values[layer_number - 1].add_(value.detach(), alpha=scale)
         entry.reduce_group = reduce_group
         entry.avg_group = avg_group
         entry.needs_dp_avg = needs_dp_avg
