@@ -21,6 +21,9 @@ class PackedSeqParams:
     cu_seqlens_kv: Tensor = None
     cu_seqlens_q_padded: Tensor = None
     cu_seqlens_kv_padded: Tensor = None
+    # Unpadded logical query offsets preserved when cu_seqlens_q carries physical offsets
+    # (for example, TE's CP=1/zigzag workaround). MCore-only; filtered before TE forward.
+    logical_cu_seqlens_q: Tensor = None
     max_seqlen_q: int = None
     max_seqlen_kv: int = None
     # Runtime dynamic context parallelism, set per microbatch by the packing scheduler.

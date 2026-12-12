@@ -2826,6 +2826,7 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
 
         # total_tokens and seq_idx are only for Mamba and should not be forwarded to TE attention.
         # tokens_per_sample is only for MoE sequence-level aux loss reshaping.
+        self.kept_packed_seq_params.discard("logical_cu_seqlens_q")
         self.kept_packed_seq_params.discard("total_tokens")
         self.kept_packed_seq_params.discard("seq_idx")
         self.kept_packed_seq_params.discard("tokens_per_sample")

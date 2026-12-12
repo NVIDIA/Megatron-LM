@@ -1406,12 +1406,14 @@ def test_te_dot_product_attention_batch_invariant_all_gather_cp_replays(
             cu_seqlens = torch.tensor((0,) + lengths, device="cuda").cumsum(0).int()
             # TE reads padded boundaries that are not the unpadded tensor itself as padding
             # between sequences and then disables FA4, so all four share one tensor.
+            assert "logical_cu_seqlens_q" not in module.kept_packed_seq_params
             packed_seq_params = PackedSeqParams(
                 qkv_format="thd",
                 cu_seqlens_q=cu_seqlens,
                 cu_seqlens_kv=cu_seqlens,
                 cu_seqlens_q_padded=cu_seqlens,
                 cu_seqlens_kv_padded=cu_seqlens,
+                logical_cu_seqlens_q=cu_seqlens,
                 max_seqlen_q=max(lengths),
                 max_seqlen_kv=max(lengths),
             )
