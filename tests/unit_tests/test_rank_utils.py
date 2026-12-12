@@ -200,16 +200,10 @@ def test_explicit_rank_overrides_the_default_ranks(restore_default_log_ranks):
 
 @contextmanager
 def _pretend_rank(rank):
-    """Make ``warn_single_rank`` see ``rank``, whichever branch it takes.
-
-    It reads ``torch.distributed.get_rank`` directly once distributed is up, and falls back to
-    ``safe_get_rank`` only before that, so patching one alone leaves the test at the mercy of
-    whether the suite runs under a launcher.
-    """
+    """Exercise the initialized rank path regardless of the test launcher."""
     with (
         patch("megatron.core._rank_utils.torch.distributed.is_initialized", return_value=True),
         patch("megatron.core._rank_utils.torch.distributed.get_rank", return_value=rank),
-        patch("megatron.core._rank_utils.safe_get_rank", return_value=rank),
     ):
         yield
 
@@ -257,3 +251,41 @@ def test_warn_single_rank_does_not_rearm_other_warnings():
                 warn_single_rank("job-level message")
 
     assert len([w for w in seen if w.category is FutureWarning]) == 1
+
+
+_RANK_FALLBACK_WARNING = (
+    "Could not determine rank from torch.distributed, RANK, or SLURM_PROCID. "
+    "Defaulting to rank 0."
+)
+
+
+@pytest.mark.parametrize(
+    "env, action, rank, expected_user_warnings",
+    [
+        ({"RANK": "5"}, "default", None, []),
+        ({}, "default", None, [_RANK_FALLBACK_WARNING, "job-level message"]),
+        ({}, "always", None, [_RANK_FALLBACK_WARNING, "job-level message"] * 3),
+        ({}, "always", 1, [_RANK_FALLBACK_WARNING] * 3),
+    ],
+)
+def test_warn_single_rank_does_not_rearm_other_warnings_before_distributed_init(
+    monkeypatch, env, action, rank, expected_user_warnings
+):
+    """Pre-init rank lookup leaves warning filters alone and keeps the rank-0 fallback warning."""
+    for name in ("RANK", "SLURM_PROCID", "SLURM_NTASKS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("default")
+        warnings.simplefilter(action, UserWarning)
+        with patch(
+            "megatron.core._rank_utils.torch.distributed.is_initialized", return_value=False
+        ):
+            for _ in range(3):
+                _emit_unrelated_future_warning()
+                warn_single_rank("job-level message", rank=rank)
+
+    assert len([w for w in seen if w.category is FutureWarning]) == 1
+    assert [str(w.message) for w in seen if w.category is UserWarning] == expected_user_warnings
