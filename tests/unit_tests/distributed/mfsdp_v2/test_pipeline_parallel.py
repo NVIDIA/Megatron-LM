@@ -32,6 +32,9 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard i
     current_fully_shard_context,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
+from megatron.core.models.common.language_module.language_module import LanguageModule
+from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
 from megatron.training.training import wrap_model_chunks_with_ddp
@@ -56,6 +59,31 @@ class _VirtualPipelineChunk(nn.Module):
         return self.fc(x)
 
 
+class _SharedEmbeddingChunk(LanguageModule):
+    """One pipeline stage with either the canonical embedding or its output copy."""
+
+    def __init__(
+        self, config: TransformerConfig, pg_collection: ProcessGroupCollection, device: torch.device
+    ) -> None:
+        super().__init__(config, pg_collection)
+        self.pre_process = self.pp_group.rank() == 0
+        self.post_process = not self.pre_process
+        self.share_embeddings_and_output_weights = True
+        self.device = device
+        if self.pre_process:
+            self.embedding = nn.Module()
+            self.embedding.word_embeddings = nn.Embedding(8, 4, device=device)
+        else:
+            self.output_layer = nn.Linear(4, 8, bias=False, device=device)
+        self.setup_embeddings_and_output_layer()
+
+    def forward(self) -> torch.Tensor:
+        """Produce known gradients for the embedding and output weights."""
+        if self.pre_process:
+            return self.embedding.word_embeddings(torch.arange(8, device=self.device)).sum()
+        return self.output_layer(torch.full((1, 4), 4.0, device=self.device)).sum()
+
+
 def _mfsdp_v2_ddp_config() -> DistributedDataParallelConfig:
     """A DistributedDataParallelConfig accepted by MFSDP v2 validation."""
     return DistributedDataParallelConfig(
@@ -71,6 +99,36 @@ def process_group_collection(distributed_setup):
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=2)
     yield ProcessGroupCollection.use_mpu_process_groups()
     destroy_model_parallel()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
+def test_shared_parameters_are_excluded_from_grad_norm(distributed_setup, process_group_collection):
+    """Count a shared embedding gradient once across its two pipeline stages."""
+    device = distributed_setup.device
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=4,
+        num_attention_heads=1,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.float32,
+    )
+    chunk = _SharedEmbeddingChunk(config, process_group_collection, device)
+    model = FullyShardedDataParallel(
+        config=config,
+        ddp_config=_mfsdp_v2_ddp_config(),
+        module=chunk,
+        pg_collection=process_group_collection,
+    )
+    optimizer = get_megatron_optimizer(
+        OptimizerConfig(optimizer="sgd", lr=1.0e-3), [model], pg_collection=process_group_collection
+    )
+    assert isinstance(optimizer, FullyShardedOptimizer)
+
+    model().backward()
+    finalize_model_grads([model], pg_collection=process_group_collection)
+
+    # The embedding all-reduce sums contributions of 1 and 4 at each of 32 entries.
+    torch.testing.assert_close(optimizer.get_grad_norm(), torch.tensor(800.0, device=device).sqrt())
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
