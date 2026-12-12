@@ -23,6 +23,17 @@ _HAS_CUDA = torch.cuda.is_available()
 pytestmark = pytest.mark.skipif(not _HAS_CUDA, reason="CUDA required")
 
 
+@pytest.fixture(autouse=True)
+def _distributed():
+    """Bind this rank's GPU before a test creates tensors.
+
+    Tensors created with ``device="cuda"`` land on the current device. Without
+    this, a test that runs first in its process creates tensors on cuda:0 and,
+    after binding, more on cuda:<local_rank>, so the result depends on test order.
+    """
+    Utils.initialize_distributed()
+
+
 # ---------------------------------------------------------------------------
 # Mock CopyService that records calls and performs local copies
 # ---------------------------------------------------------------------------
@@ -123,8 +134,7 @@ def _make_transfer_op(param_name, peer_rank, is_send, my_slice, peer_slice, task
 
 
 def _run(plan, src_module, dst_module, service, transform=None):
-    """Execute a reshard plan, initializing a temporary process group if needed."""
-    Utils.initialize_distributed()
+    """Execute a reshard plan."""
     execute_reshard_plan(plan, src_module, dst_module, service, transform=transform)
 
 
@@ -242,7 +252,6 @@ class TestExecuteReshard:
 
     def test_quantized_destination_negotiates_bf16_staging_dtype(self, monkeypatch):
         """Logical FP32 destinations that stage quantization receive BF16."""
-        Utils.initialize_distributed()
         target = torch.nn.Parameter(torch.zeros(1, dtype=torch.float32, device="cuda"))
         target_module = torch.nn.Module()
         target_module.register_parameter("weight", target)
@@ -378,7 +387,6 @@ class TestExecutionBatches:
             {"first": torch.zeros(2, device="cuda"), "second": torch.zeros(2, device="cuda")}
         )
         service = FailSecondRun()
-        Utils.initialize_distributed()
 
         with (
             patch("megatron.core.resharding.execution.dist.barrier") as barrier,
@@ -513,7 +521,6 @@ class TestEdgeCases:
 
     def test_service_can_skip_process_group_barrier(self):
         """A self-synchronizing backend does not use the executor's barrier."""
-        Utils.initialize_distributed()
         service = MockCopyService()
         service.requires_process_group_barrier = False
 
