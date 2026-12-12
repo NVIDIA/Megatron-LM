@@ -452,6 +452,14 @@ def test_hf_rewrite_invalidates_global_sample_maps(tmp_path, monkeypatch, extern
     from megatron.bridge.data.builders import gpt_sft
     from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
     from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+    from megatron.core.datasets.utils import compile_helpers
+
+    if torch.distributed.is_initialized():
+        if torch.distributed.get_rank() == 0:
+            compile_helpers()
+        torch.distributed.barrier()
+    else:
+        compile_helpers()
 
     # Each distributed test rank has its own source directory and cache.
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
