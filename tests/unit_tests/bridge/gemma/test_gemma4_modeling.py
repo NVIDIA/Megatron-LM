@@ -3289,3 +3289,30 @@ class TestGemma4OutputHelpers:
 
         torch.testing.assert_close(out, 2.0 * torch.tanh(logits / 2.0))
         assert bias is None
+
+    @pytest.mark.parametrize("in_fp32", [False, True])
+    def test_output_layer_softcaps_bf16_logits_in_the_requested_dtype(self, in_fp32):
+        class BaseOutput(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace(
+                    final_logit_softcapping=30.0, final_logit_softcapping_in_fp32=in_fp32
+                )
+
+            def forward(self, x):
+                return x, None
+
+        class OutputLayer(Gemma4OutputLayer, BaseOutput):
+            pass
+
+        logits = torch.linspace(-120.0, 120.0, 4097).to(torch.bfloat16)
+        out, _ = OutputLayer()(logits)
+
+        if in_fp32:  # HF DiffusionGemma: cast to float32, then softcap
+            assert out.dtype == torch.float32
+            torch.testing.assert_close(
+                out, 30.0 * torch.tanh(logits.float() / 30.0), rtol=0, atol=1e-6
+            )
+        else:  # HF Gemma 4: softcap in the model dtype
+            assert out.dtype == torch.bfloat16
+            assert torch.equal(out, 30.0 * torch.tanh(logits / 30.0))

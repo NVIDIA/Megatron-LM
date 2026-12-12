@@ -18,6 +18,7 @@ Sliding layers pass Gemma's left window to TE causal attention, and global layer
 causal attention, which ``test_te_wrappers.py`` replays. Explicit masks run as TE arbitrary masks,
 which TE runs only in its unfused attention: a vision-language model's sliding layers open image
 blocks with the window composed in, and a caller's padding reaches global layers the same way.
+DiffusionGemma's single pass gives every layer one complete mask per layer type, also unfused.
 """
 
 from types import SimpleNamespace
@@ -25,6 +26,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_config import (
+    DiffusionGemmaTransformerConfig,
+)
+from megatron.bridge.models.gemma.diffusion_gemma.joint_layout import joint_attention_mask
 from megatron.bridge.models.gemma.gemma4_config import Gemma4TransformerConfig
 from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import Gemma4VLTransformerConfig
 from megatron.bridge.models.gemma.modeling_gemma4.model import (
@@ -175,4 +180,33 @@ def test_vision_language_attention_replays(monkeypatch, kind, layer_number):
         lambda q, k, v: module(q, k, v, mask, AttnMaskType.causal),
         _qkv(),
         f"Gemma4TEDotProductAttention[vision-language,{kind}]",
+    )
+
+
+@pytest.mark.parametrize("kind, layer_number", [("sliding", 1), ("global", 6)])
+def test_diffusion_gemma_per_layer_type_mask_replays(monkeypatch, kind, layer_number):
+    """DiffusionGemma's single pass: each layer applies its layer type's mask as given, unfused.
+
+    The mask covers a left-padded prompt with an image block, then a noisy canvas that sees the
+    real prompt keys (the last window - 1 of them in sliding layers) and itself.
+    """
+    seeded()
+    _select_deterministic_backend(monkeypatch, "unfused")
+    config = _config(
+        DiffusionGemmaTransformerConfig,
+        text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+    )
+    module = Gemma4TEDotProductAttention(
+        config, layer_number=layer_number, attn_mask_type=AttnMaskType.causal, attention_type="self"
+    ).cuda()
+    prompt, canvas = SEQ - 128, 128
+    prompt_valid = torch.ones(BATCH, prompt, dtype=torch.bool, device="cuda")
+    prompt_valid[1, :64] = False
+    encoder_blocked = _image_block_mask()[:, :, :prompt, :prompt] | ~prompt_valid[:, None, None, :]
+    mask = joint_attention_mask(encoder_blocked, prompt_valid, canvas, WINDOW)
+
+    _replay_or_skip(
+        lambda q, k, v: module(q, k, v, mask, AttnMaskType.causal),
+        _qkv(),
+        f"Gemma4TEDotProductAttention[diffusion-gemma,{kind}]",
     )

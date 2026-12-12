@@ -489,7 +489,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "attention (replayed per backend); global layers use plain TE causal attention, covered by "
         "transformer_engine_wrappers. Explicit masks run as TE arbitrary masks, which TE runs "
         "unfused: a vision model's sliding layers open image blocks with the window composed in, "
-        "and a caller's padding reaches global layers the same way.",
+        "and a caller's padding reaches global layers the same way. DiffusionGemma's "
+        "per-layer-type masks (one complete mask per layer type, applied as given) also run "
+        "unfused.",
     ),
     # ---------------------------------------------------------------- MoE
     KernelEntry(
