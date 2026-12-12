@@ -1549,7 +1549,15 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     and not self.training
                     and not torch.is_grad_enabled()
                     # Per-chunk capacity would change which real tokens the router drops.
-                    and (not self.is_moe_layer or self.config.moe_expert_capacity_factor is None)
+                    and (
+                        not self.is_moe_layer
+                        or (
+                            self.config.moe_expert_capacity_factor is None
+                            and self.config.moe_expert_rank_capacity_factor is None
+                            # MoonEP binds its runtime to the whole-call token count.
+                            and not self.config.moe_virtual_expert_load_balance
+                        )
+                    )
                 )
             )
             and not isinstance(self.mlp, IdentityOp)
@@ -2234,6 +2242,7 @@ class MoETransformerLayer(TransformerLayer):
         else:
             return super()._forward_mlp(
                 hidden_states,
+                inference_context=inference_context,
                 padding_mask=padding_mask,
                 packed_seq_params=packed_seq_params,
                 input_ids=input_ids,
