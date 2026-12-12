@@ -2,6 +2,7 @@
 
 """Direct-HF dataset epochs through the native provider and loader."""
 
+import json
 from collections import Counter
 from types import SimpleNamespace
 
@@ -15,6 +16,84 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training.config import DataConfig, DataloaderConfig
 from megatron.training.datasets import data_samplers
 from megatron.training.datasets.providers import build_gpt_datasets
+
+
+@pytest.mark.parametrize("template_kind", ["metadata", "metadata_override", "named"])
+def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_kind):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from megatron.bridge.data.base import DatasetBuildContext
+    from megatron.bridge.data.conversation_processing import get_processor_tokenizer
+    from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
+
+    template = (
+        "{% for message in messages %}{% if message['role'] == 'assistant' %}"
+        "{% generation %}{{ message['content'] }}{% endgeneration %}"
+        "{% else %}{{ message['content'] + ' ' }}{% endif %}{% endfor %}"
+    )
+    tool_template = template.replace("{% generation %}", "{% generation %}{{ 'tool ' }}")
+    selected = (
+        {"default": template, "tool_use": tool_template}
+        if template_kind == "named"
+        else ("{{ 'wrong template' }}" if template_kind == "metadata_override" else None)
+    )
+    backend = Tokenizer(
+        models.WordLevel({"[UNK]": 0, "hello": 1, "answer": 2, "tool": 3}, unk_token="[UNK]")
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    raw = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", pad_token="[UNK]", chat_template=selected
+    )
+    tokenizer_path = tmp_path / "tokenizer"
+    raw.save_pretrained(tokenizer_path)
+    metadata = {"library": "huggingface"}
+    if template_kind != "named":
+        metadata["chat_template"] = template
+    wrapper = MegatronTokenizerText(str(tokenizer_path), metadata)
+    conversation = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    tool_schema = [
+        {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}},
+        }
+    ]
+    rows = [
+        {"messages": conversation},
+        {"messages": conversation, "tools": []},
+        {"messages": conversation, "tools": tool_schema},
+    ]
+    source = tmp_path / "chat.jsonl"
+    source.write_text("\n".join(map(json.dumps, rows)) + "\n")
+    config = DirectHFSFTDatasetConfig(
+        seq_length=8,
+        source=HFDatasetSourceConfig(
+            path_or_dataset="json", split="train", load_kwargs={"data_files": str(source)}
+        ),
+        do_validation=False,
+        do_test=False,
+    )
+    train, _, _ = config.build_datasets(DatasetBuildContext(3, 0, 0, tokenizer=wrapper))
+    batch = config.collate_batch(train, [train[index] for index in range(3)])
+    raw = get_processor_tokenizer(wrapper)
+    for index, row in enumerate(rows):
+        expected = raw.apply_chat_template(
+            conversation,
+            tools=row.get("tools"),
+            chat_template=template if template_kind != "named" else None,
+            tokenize=True,
+            return_dict=True,
+            return_assistant_tokens_mask=True,
+        )
+        length = len(expected["input_ids"])
+        assert batch["tokens"][index, :length].tolist() == expected["input_ids"]
+        assert batch["labels"][index, : length - 1].tolist() == expected["input_ids"][1:]
+        assert batch["loss_mask"][index, : length - 1].tolist() == expected["assistant_masks"][1:]
+        assert batch["loss_mask"][index, length - 1 :].sum() == 0
+    assert raw.chat_template == selected
 
 
 def _collate_ids(rows):

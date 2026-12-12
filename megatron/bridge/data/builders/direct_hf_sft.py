@@ -243,7 +243,7 @@ def load_direct_hf_sft_processor(config: DirectHFSFTDatasetConfig, tokenizer: An
             raise ValueError(
                 "hf_processor_path must be set when no tokenizer is available in build context."
             )
-        return normalize_direct_hf_sft_processor(get_processor_tokenizer(tokenizer))
+        return normalize_direct_hf_sft_processor(tokenizer)
 
     trust_remote_code = is_safe_repo(
         trust_remote_code=config.trust_remote_code, hf_path=config.hf_processor_path

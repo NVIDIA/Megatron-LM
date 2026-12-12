@@ -440,7 +440,8 @@ def get_processor_tokenizer(processor: Any) -> Any:
 
 def _chat_template_owners(processor: Any, tokenizer: Any) -> tuple[Any, Any]:
     """Keep a Megatron wrapper's metadata-selected template authoritative."""
-    if isinstance(processor, MegatronTokenizerBase) and _get_chat_template(processor):
+    template = _get_explicit_attribute(processor, "chat_template")
+    if isinstance(processor, MegatronTokenizerBase) and isinstance(template, str) and template:
         return processor, processor
     return tokenizer, processor
 
@@ -540,7 +541,7 @@ def resolve_chat_template_kwargs(
     """
     kwargs = dict(template_kwargs)
     tokenizer = get_processor_tokenizer(template_owner)
-    template = _get_chat_template(template_owner, tokenizer)
+    template = _get_chat_template(template_owner, tokenizer, tools=kwargs.get("tools"))
 
     if "truncate_history_thinking" in kwargs and (
         template is None or "truncate_history_thinking" not in template
@@ -903,7 +904,7 @@ def tokenize_chat_example(
             "return_dict": True,
             **template_kwargs,
         }
-        template = _get_chat_template(template_owner)
+        template = _get_chat_template(template_owner, tools=template_kwargs.get("tools"))
         if template is not None and GENERATION_REGEX.search(template) is not None:
             tokenize_kwargs["return_assistant_tokens_mask"] = True
         if max_length is not None:
@@ -976,7 +977,9 @@ def tokenize_chat_example(
         chat_example["chat_template_kwargs"] = mask_template_kwargs
     if mask_tools is not None:
         chat_example["tools"] = mask_tools
-    effective_boundary_config = boundary_config or infer_assistant_mask_boundary_config(processor)
+    effective_boundary_config = boundary_config or infer_assistant_mask_boundary_config(
+        processor, tools=template_kwargs.get("tools")
+    )
     if returned_mask is not None and effective_boundary_config is None:
         assistant_mask = returned_mask
     else:
@@ -1166,7 +1169,9 @@ def tokenize_text_without_special_tokens(tokenizer: Any, text: str) -> list[int]
     return _as_token_id_list(tokens)
 
 
-def infer_assistant_mask_boundary_config(processor: Any) -> AssistantMaskBoundaryConfig | None:
+def infer_assistant_mask_boundary_config(
+    processor: Any, *, tools: Any = None
+) -> AssistantMaskBoundaryConfig | None:
     """Infer assistant role boundaries from known HF chat-template formats.
 
     A processor or tokenizer that defines ``assistant_mask_boundary_config()`` supplies its own boundaries instead.
@@ -1176,7 +1181,7 @@ def infer_assistant_mask_boundary_config(processor: Any) -> AssistantMaskBoundar
         declared = _get_explicit_attribute(owner, "assistant_mask_boundary_config")
         if callable(declared):
             return declared()
-    template = _get_chat_template(*_chat_template_owners(processor, tokenizer))
+    template = _get_chat_template(*_chat_template_owners(processor, tokenizer), tools=tools)
 
     if template is None:
         # Kimi-K3 owns rendering in a custom tokenizer rather than a Jinja
@@ -1407,9 +1412,14 @@ def _warn_if_all_masked(
         warnings.warn("*" * 100, stacklevel=3)
 
 
-def _get_chat_template(*objects: Any) -> str | None:
+def _get_chat_template(*objects: Any, tools: Any = None) -> str | None:
     for obj in objects:
         template = _get_explicit_attribute(obj, "chat_template")
+        if isinstance(template, Mapping):
+            # Let HF select its default/tool_use template exactly as rendering does.
+            resolve = _get_explicit_attribute(obj, "get_chat_template")
+            if callable(resolve):
+                template = resolve(tools=tools)
         if isinstance(template, str) and template:
             return template
     return None
@@ -1430,7 +1440,7 @@ def _assistant_mask_from_hf_chat_template(
             continue
         seen.add(id(template_owner))
         apply_chat_template = _get_explicit_attribute(template_owner, "apply_chat_template")
-        template = _get_chat_template(template_owner)
+        template = _get_chat_template(template_owner, tools=chat_template_kwargs.get("tools"))
         if (
             apply_chat_template is None
             or template is None
@@ -1528,7 +1538,7 @@ def _assistant_mask_from_conversation_turns(
         "return_dict": True,
         **chat_template_kwargs_from_example(example_or_conversation),
     }
-    template = _get_chat_template(template_owner)
+    template = _get_chat_template(template_owner, tools=tokenize_kwargs.get("tools"))
     if template is not None and GENERATION_REGEX.search(template) is not None:
         tokenize_kwargs["return_assistant_tokens_mask"] = True
     try:

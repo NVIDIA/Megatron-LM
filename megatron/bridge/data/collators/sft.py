@@ -27,6 +27,7 @@ import torch
 from megatron.bridge.data.conversation_processing import (
     TokenizedConversation,
     build_shifted_labels_and_loss_mask,
+    chat_template_kwargs_from_example,
     ensure_position_ids,
     get_processor_tokenizer,
     infer_assistant_mask_boundary_config,
@@ -218,11 +219,13 @@ def text_chat_collate_fn(
 
     max_length = max_length if max_length is not None else sequence_length
     tokenizer = get_processor_tokenizer(processor)
-    boundary_config = infer_assistant_mask_boundary_config(processor)
     skipped_tokens = extract_skipped_token_ids(processor)
     tokenize = tokenize_impl or tokenize_chat_example
     tokenized_rows = []
     for example in examples:
+        boundary_config = infer_assistant_mask_boundary_config(
+            processor, tools=chat_template_kwargs_from_example(example).get("tools")
+        )
         tokenized = tokenize(
             example,
             processor,
