@@ -9,6 +9,7 @@ so training and inference give the same token different bits. Every path here co
 
 in an fp32 accumulator (fp64 for fp64 inputs) with one final rounding, so the bits depend
 only on the partials. Training and inference run these same kernels, so they agree bitwise.
+The fp32 adds are ``add_rn_f32``, whose order the compiler cannot change.
 
 Paths (all bitwise identical):
   * pull (training and inference): the GEMM writes into a symmetric buffer. One kernel reads
@@ -41,7 +42,7 @@ from megatron.core.inference.communication.torch_symm_triton.barrier import symm
 from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
     SYMM_MEM_KERNEL_CONFIG,
 )
-from megatron.core.inference.communication.torch_symm_triton.utils import sync_threads
+from megatron.core.inference.communication.torch_symm_triton.utils import add_rn_f32, sync_threads
 
 
 def use_ordered_tp_reduce(group, dtype: torch.dtype) -> bool:
@@ -82,7 +83,11 @@ def _ordered_fold_kernel(
     # int64: r * part_stride passes 2**31 for large messages.
     part_stride = tl.cast(part_stride, tl.int64)
     for r in tl.static_range(1, TP):
-        acc += tl.load(src_ptr + r * part_stride + offs, mask=mask).to(acc_ty)
+        v = tl.load(src_ptr + r * part_stride + offs, mask=mask).to(acc_ty)
+        if ACC_FP64:
+            acc += v
+        else:
+            acc = add_rn_f32(acc, v)
     tl.store(dst_ptr + offs, acc.to(dst_ptr.dtype.element_ty), mask=mask)
 
 
@@ -166,8 +171,10 @@ def _ordered_pull_kernel(
                 v = tl.load(pr + j * part_stride + offs, mask=mask).to(acc_ty)
                 if r == 0 and j == 0:
                     acc = v
-                else:
+                elif ACC_FP64:
                     acc += v
+                else:
+                    acc = add_rn_f32(acc, v)
         tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
     if SYNC_AFTER:
         # Training can overwrite the whole buffer before another collective runs.
