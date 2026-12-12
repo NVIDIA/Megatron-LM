@@ -249,6 +249,7 @@ class GPTModelConfig(ModelConfig):
 
     def validate(self) -> None:
         """Check model layout without mutation or runtime-derived RNG settings."""
+        super().validate()
         if self.transformations is not None:
             self.transformations.validate(self.transformer.transformer_impl)
         vp_size = self.transformer.virtual_pipeline_model_parallel_size

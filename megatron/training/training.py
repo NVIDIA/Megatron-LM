@@ -186,6 +186,7 @@ from megatron.training.models.hybrid import (
     hybrid_metrics_group,
     is_hybrid_encoder_stage,
 )
+from megatron.training.peft.utils import checkpoint_kwargs as peft_checkpoint_kwargs
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -2578,6 +2579,9 @@ def setup_model_and_optimizer(
     use_model_builder = (
         model_provider_func is None and cfg_container is not None and isinstance(cfg.model, ModelConfig)
     )
+    peft_config = getattr(cfg.model, "peft", None)
+    if peft_config is not None and not use_model_builder:
+        raise ValueError("Native PEFT requires the config-driven model builder")
 
     def _build_model_wrapper(wrap_with_ddp: bool, transformer_config=None):
         if use_model_builder:
@@ -2616,6 +2620,17 @@ def setup_model_and_optimizer(
                     ],
                 )
 
+            if peft_config is not None:
+                from megatron.training.peft.utils import prepare_lora_model
+
+                # Like ModelOpt, install runtime hooks only on this build's config view.
+                model_config = dataclasses.replace(
+                    model_config,
+                    pre_wrap_hooks=[
+                        *model_config.pre_wrap_hooks,
+                        functools.partial(prepare_lora_model, config=cfg),
+                    ],
+                )
             builder = builder_cls(model_config)
             layout_kwargs = {}
             if wrap_with_ddp and cfg.optimizer.use_layer_wise_distributed_optimizer:
@@ -2863,6 +2878,7 @@ def setup_model_and_optimizer(
                         rng_state_key_prefix=getattr(unwrapped_model[0], "rng_state_key_prefix", ""),
                         train_state=train_state,
                         config=cfg,
+                        **peft_checkpoint_kwargs(model, cfg),
                     )
                 )
             )
@@ -2890,6 +2906,8 @@ def setup_model_and_optimizer(
         train_state.resume_iteration = 0
         train_state.num_floating_point_operations_so_far = 0
         train_state.resume_num_floating_point_operations = 0.0
+        if peft_config is not None:
+            train_state.effective_finetune = True
     # Paired with the report after the model/optimizer build: the delta is what loading the
     # checkpoint cost. On the from-scratch path, iteration is 0 and this is the baseline.
     report_memory(
@@ -2959,6 +2977,7 @@ def setup_model_and_optimizer(
             save=os.path.join(cfg.checkpoint.ckpt_convert_save, converted_format),
             ckpt_format=converted_format,
             verify_integrity=cfg.checkpoint.verify_integrity and converted_format == "torch_dist",
+            **peft_checkpoint_kwargs(model, cfg),
         )
 
         print_rank_0(
@@ -4381,6 +4400,7 @@ def save_checkpoint_and_time(
                         on_saved=on_saved,
                         train_state=get_train_state(),
                         config=get_run_config(),
+                        **peft_checkpoint_kwargs(model, cfg),
                     )
                 )
 

@@ -79,6 +79,22 @@ HIDDEN, FFN, TOKENS = 2048, 8192, 8192
 _IS_BLACKWELL = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_fused_dense_mlp_lora_replays(grouped):
+    from tests.unit_tests.training.test_peft_backends import make_fused_lora_mlp
+
+    Utils.initialize_model_parallel()
+    try:
+        seeded()
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        module = make_fused_lora_mlp(groups, grouped=grouped)
+        x = torch.randn(256, 1, 64, device="cuda", requires_grad=True)
+        assert_module_replays_bit_exact(module, (x,), contention=True, what="dense MLP LoRA")
+    finally:
+        Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("layout", ["TN", "NN", "NT"])
 @pytest.mark.single_rank
 def test_te_gemm_batched_operands_match_flattened_replay(layout):

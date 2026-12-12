@@ -3593,12 +3593,12 @@ def load_checkpoint(
         state_dict['_model'] = model
         load_kwargs['sharded_state_dict'] = state_dict
 
-    adapter_resume = _is_adapter_resume(adapter_key_filter, finetune, loading_pretrained_checkpoint)
-    if adapter_resume and load_kwargs.get('sharded_state_dict') is not None:
+    adapter_load = _is_adapter_load(adapter_key_filter, loading_pretrained_checkpoint)
+    if adapter_load and load_kwargs.get('sharded_state_dict') is not None:
         load_kwargs['sharded_state_dict'] = apply_peft_adapter_filter_to_state_dict(
             load_kwargs['sharded_state_dict'], adapter_key_filter
         )
-    if adapter_resume:
+    if adapter_load:
         # The checkpoint holds only adapters, so base-model keys are legitimately absent.
         strict = False
 
@@ -4075,17 +4075,16 @@ def _to_dtensor(wrapped_model, model_state_dict):
     return new_model_sd
 
 
-def _is_adapter_resume(
+def _is_adapter_load(
     adapter_key_filter: Optional[Callable[[str], bool]],
-    finetune: bool,
     loading_pretrained_checkpoint: bool,
 ) -> bool:
-    """Whether this load resumes an adapter-only checkpoint.
+    """Whether this load reads an adapter-only checkpoint after loading the base.
 
-    True only when an adapter filter is set and the load reads the run's own ``load``
-    checkpoint (not the pretrained base checkpoint) with full resume semantics.
+    Weights-only loads (including fully frozen runs) still need adapter filtering;
+    finetune controls training-state restoration, not which model weights were saved.
     """
-    return adapter_key_filter is not None and not finetune and not loading_pretrained_checkpoint
+    return adapter_key_filter is not None and not loading_pretrained_checkpoint
 
 
 def apply_peft_adapter_filter_to_state_dict(
@@ -4095,11 +4094,10 @@ def apply_peft_adapter_filter_to_state_dict(
 
     Takes a complete state dict (from ``generate_state_dict``) and filters its model sections
     to the keys selected by ``key_filter`` for adapter-only checkpoint saving and loading.
-    MoE router expert biases are always kept: MCore updates these buffers during gradient
-    finalization even when every router parameter is frozen. Transformer Engine
-    ``._extra_state`` entries are excluded even under adapter modules, because adapter
-    checkpoint loading already tolerates missing extra-state keys and the objects can collide
-    under expert-parallel shared-adapter layouts.
+    Persistent MoE router balancing buffers are always kept: MCore updates these during
+    training even when every router parameter is frozen. The caller also selects
+    any FP8 extra state needed for resume; it must distinguish real quantizer history
+    from dummy Core-linear entries whose expert replicas can collide.
 
     Args:
         state_dict: Complete state dict from generate_state_dict().
@@ -4107,9 +4105,20 @@ def apply_peft_adapter_filter_to_state_dict(
             parameter.
 
     Returns:
-        State dict whose model sections hold only adapter parameters and router expert biases;
+        State dict whose model sections hold adapter parameters and router balancing buffers;
         all non-model sections (optimizer, iteration, checkpoint_version, ...) are unchanged.
     """
+    router_buffer_keys = tuple(
+        f"router.{name}"
+        for name in (
+            "expert_bias",
+            "qb_beta",
+            "qb_bin_bounds",
+            "logit_expert_bias",
+            "logit_qb_bin_bounds",
+        )
+    )
+    router_buffer_suffixes = tuple(f".{key}" for key in router_buffer_keys)
     return {
         checkpoint_section_key: (
             {
@@ -4117,10 +4126,9 @@ def apply_peft_adapter_filter_to_state_dict(
                 for parameter_name, parameter_value in checkpoint_section_value.items()
                 if (
                     key_filter(parameter_name)
-                    or parameter_name == "router.expert_bias"
-                    or parameter_name.endswith(".router.expert_bias")
+                    or parameter_name in router_buffer_keys
+                    or parameter_name.endswith(router_buffer_suffixes)
                 )
-                and "_extra_state" not in parameter_name
             }
             if _is_model_section(checkpoint_section_key)
             else checkpoint_section_value

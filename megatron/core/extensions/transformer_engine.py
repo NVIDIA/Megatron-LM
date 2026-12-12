@@ -3913,6 +3913,14 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         def forward(self, hidden_states: torch.Tensor, **kwargs) -> Tuple[Tensor, Optional[Tensor]]:
             """Forward."""
 
+            from megatron.core.transformer.peft.wrappers import AdapterWrapper
+
+            # Whole-MLP fusion bypasses the projections' forward methods and their adapters.
+            if any(
+                isinstance(layer, AdapterWrapper) for layer in (self.linear_fc1, self.linear_fc2)
+            ):
+                return MLP.forward(self, hidden_states, **kwargs)
+
             # The fused ops bypass the linear wrappers' forward, which would apply a quant_recipe
             # override; apply it here for the whole sequence (it must match for both linears).
             quant_context = _get_fused_linears_quant_context(
@@ -4142,6 +4150,13 @@ if HAVE_TE and is_te_min_version("1.13.0"):
 
             if get_tensor_model_parallel_world_size() > 1:
                 return super().forward(hidden_states, **kwargs)
+
+            from megatron.core.transformer.peft.wrappers import AdapterWrapper
+
+            if any(
+                isinstance(layer, AdapterWrapper) for layer in (self.linear_fc1, self.linear_fc2)
+            ):
+                return MLP.forward(self, hidden_states, **kwargs)
 
             # This path picks its own recipe below and bypasses the linear wrappers, so it
             # cannot apply a quant_recipe precision override.

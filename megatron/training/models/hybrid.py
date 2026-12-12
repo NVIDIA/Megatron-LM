@@ -137,6 +137,7 @@ class HybridModelConfig(ModelConfig):
 
     def validate(self) -> None:
         """Check the ModelOpt transformations against the transformer implementation."""
+        super().validate()
         if self.transformations is not None:
             self.transformations.validate(self.transformer.transformer_impl)
 

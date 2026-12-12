@@ -581,6 +581,67 @@ class PretrainConfigContainer(ConfigContainerBase):
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
         transformer = effective.model.transformer
+        if isinstance(self.model, ModelConfig) and self.model.peft is not None:
+            if self.checkpoint.pretrained_checkpoint is None:
+                raise ValueError("PEFT requires checkpoint.pretrained_checkpoint for the frozen base")
+            if self.checkpoint.ckpt_format != "torch_dist":
+                raise ValueError("Native PEFT currently supports torch_dist checkpoints")
+            if self.checkpoint.finetune:
+                raise ValueError(
+                    "PEFT loads the base with weights-only semantics; "
+                    "leave checkpoint.finetune=False for adapter resume"
+                )
+            if self.distillation is not None or getattr(self.model, "transformations", None):
+                raise ValueError(
+                    "Combining native PEFT with ModelOpt transformations is not supported yet"
+                )
+            if (
+                isinstance(effective.ddp, TorchFullyShardedDataParallelConfig)
+                or effective.ddp.use_megatron_fsdp
+            ):
+                raise ValueError("PEFT with torch FSDP or Megatron FSDP is not compatible yet.")
+            if transformer.fp4 or transformer.gtp_weight_remat_size > 1:
+                raise ValueError("Native PEFT does not support FP4 or GTP weight rematerialization")
+            if transformer.init_model_with_meta_device:
+                raise ValueError("Native PEFT requires materialized base parameters before loading")
+            if transformer.qk_clip:
+                raise ValueError(
+                    "QK clipping modifies frozen base weights and is incompatible with PEFT"
+                )
+            if transformer.moe_virtual_expert_load_balance or any(
+                getattr(layer, "moe_virtual_expert_load_balance", False)
+                for layer in (getattr(self.model, "hybrid_layer_config_list", None) or ())
+            ):
+                raise ValueError(
+                    "Native PEFT does not support MoonEP: frozen expert weights have no main_grad"
+                )
+            if (
+                transformer.delay_wgrad_compute
+                or transformer.overlap_dispatch_backward_with_experts_wgrad
+                or any(
+                    getattr(layer, "delay_wgrad_compute", False)
+                    or getattr(layer, "overlap_dispatch_backward_with_experts_wgrad", False)
+                    for layer in (getattr(self.model, "hybrid_layer_config_list", None) or ())
+                )
+            ):
+                raise ValueError("Native PEFT does not support deferred weight-gradient computation")
+            if transformer.defer_embedding_wgrad_compute:
+                raise ValueError(
+                    "Native PEFT does not support embedding-gradient deferral; "
+                    "set defer_embedding_wgrad_compute=False"
+                )
+            if transformer.freeze_base_model_for_mtp:
+                raise ValueError(
+                    "Native PEFT does not support freeze_base_model_for_mtp; "
+                    "the backbone would run without adapter gradients"
+                )
+            model_dtype = (
+                torch.float16 if transformer.fp16
+                else torch.bfloat16 if transformer.bf16
+                else transformer.params_dtype
+            )
+            if self.model.peft.lora_dtype not in (None, torch.float32, model_dtype):
+                raise ValueError("LoRA dtype must match model precision or be float32")
         if (
             transformer.max_seq_length_per_sample is not None
             and transformer.max_seq_length_per_sample <= 0
