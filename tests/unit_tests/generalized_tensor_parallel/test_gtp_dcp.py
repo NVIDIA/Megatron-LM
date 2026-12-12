@@ -40,9 +40,9 @@ from megatron.core.extensions.transformer_engine import (  # noqa: E402
 )
 from megatron.core.fp8_utils import is_float8tensor  # noqa: E402
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add  # noqa: E402
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer, MambaMixerSubmodules  # noqa: E402
 from megatron.core.process_groups_config import ProcessGroupCollection  # noqa: E402
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules  # noqa: E402
-from megatron.core.ssm.mamba_mixer import MambaMixer, MambaMixerSubmodules  # noqa: E402
 from megatron.core.tensor_parallel.generalized_tensor_parallelism import (  # noqa: E402
     GTP_CONFIG,
     GTPShardedParam,
@@ -1242,7 +1242,7 @@ def _build_gdp_mixer(required_pgs, expect_gtp=True):
     ``expect_gtp=False`` for a non-GTP mixer.
     """
     from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
-    from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
+    from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer
 
     pg = ProcessGroupCollection.use_mpu_process_groups(required_pgs=required_pgs)
     config = TransformerConfig(
@@ -1305,7 +1305,7 @@ def test_gdp_gtp_padding_save_load_preprocessing(device, dtype, gtp_rank, valid_
     from megatron.core.dist_checkpointing.mapping import apply_factory_merges
     from megatron.core.dist_checkpointing.state_dict_utils import load_preprocess, save_preprocess
     from megatron.core.dist_checkpointing.utils import extract_sharded_base
-    from megatron.core.ssm.gated_delta_product import (
+    from megatron.core.ops.ssm.gdp.mixer import (
         _get_in_proj_checkpoint_split_layout,
         _gtp_split_tensor_factory,
     )
@@ -1375,7 +1375,7 @@ def test_gdp_gtp_padding_tensor_aware_state_dict_round_trip(algo, gtp_rank, vali
     from megatron.core.dist_checkpointing.dict_utils import nested_values
     from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject
     from megatron.core.dist_checkpointing.tensor_aware_state_dict import MCoreTensorAwareStateDict
-    from megatron.core.ssm.gated_delta_product import (
+    from megatron.core.ops.ssm.gdp.mixer import (
         _get_in_proj_checkpoint_split_layout,
         _gtp_split_tensor_factory,
         _split_tensor_factory,
@@ -1469,7 +1469,7 @@ def _worker_gdp_inproj_shard_split(rank, world_size, port):
         assert tuple(factory.data.shape) == tuple(in_proj_w.data.shape)
         assert factory.data.data_ptr() == in_proj_w.data.data_ptr()
 
-        from megatron.core.ssm.gated_delta_product import _get_in_proj_checkpoint_split_layout
+        from megatron.core.ops.ssm.gdp.mixer import _get_in_proj_checkpoint_split_layout
 
         # The chunk names/sizes come from _get_in_proj_checkpoint_split_layout (householder-major:
         # z, V0..V(M-1), K0..K(M-1), Q, b0..b(M-1), a). Derive the expectation from that helper so

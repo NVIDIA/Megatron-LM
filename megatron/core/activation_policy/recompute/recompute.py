@@ -64,7 +64,7 @@ def checkpointed_forward(
         and getattr(self.config, "experimental_attention_variant", None) == "dsa"
         and (getattr(self.config, "dsa_indexer_topk_freq", 1) or 1) > 1
     ):
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
+        from megatron.core.ops.attention.dsa.modules import (
             _dsa_index_share_carrier_scope,
             _DSAIndexShareCarrier,
         )

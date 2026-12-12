@@ -32,7 +32,7 @@ from megatron.core.inference.unified_memory import (
 from megatron.core.inference.utils import device_memory_summary, tensor_swap
 from megatron.core.models.common.embeddings.rope_utils import apply_rotary_pos_emb
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
-from megatron.core.ssm.ops.gdp.metadata import max_gdp_chunk_counts
+from megatron.core.ops.ssm.gdp.kernels.metadata import max_gdp_chunk_counts
 from megatron.core.transformer import MLATransformerConfig, TransformerConfig
 from megatron.core.transformer.moe.token_dispatcher_inference import (
     InferenceAllGatherDispatcherBase,
@@ -1990,9 +1990,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         if self.cache_dsa_indexer_keys:
             if self.dsa_backend == "flashinfer":
-                from megatron.core.transformer.experimental_attention_variant import (
-                    dsa_gqa_flashinfer,
-                )
+                from megatron.core.ops.attention.dsa import dsa_gqa_flashinfer
 
                 dsa_gqa_flashinfer.require_flashinfer_dsa()
                 self.dsa_metadata = FlashInferDSAMetadata(
@@ -2061,7 +2059,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self._allocate_mamba_states()
 
         if isinstance(self.dsa_metadata, FlashInferDSAMetadata):
-            from megatron.core.transformer.experimental_attention_variant import dsa_gqa_flashinfer
+            from megatron.core.ops.attention.dsa import dsa_gqa_flashinfer
 
             # Compile the union core's kernels now rather than at the first prefill step (or
             # the first eager step past 256 union-core groups).

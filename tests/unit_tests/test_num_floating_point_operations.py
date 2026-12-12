@@ -19,16 +19,16 @@ import pytest
 import torch
 
 import megatron.training.training as training_module
-from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
-from megatron.core.ssm.mamba_mixer import MambaMixer
-from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.attention import SelfAttention
-from megatron.core.transformer.experimental_attention_variant.dsa import (
+from megatron.core.ops.attention.dsa.modules import (
     DSAIndexer,
     DSAttention,
     dsa_attention_flops,
     dsa_indexer_flops,
 )
+from megatron.core.ops.ssm.gdp.mixer import GatedDeltaProductMixer
+from megatron.core.ops.ssm.mamba2.mixer import MambaMixer
+from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.attention import SelfAttention
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.training.models import GPTModelConfig, HybridModelConfig, T5ModelConfig
 from megatron.training.training import (
@@ -1645,9 +1645,7 @@ class TestDSAHelperEdgeCases:
 
     def test_sparse_core_scale_degenerate_inputs(self):
         """Zero tokens or an unset top-k fall back to the dense scale of 1.0."""
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
-            _dsa_sparse_core_scale,
-        )
+        from megatron.core.ops.attention.dsa.modules import _dsa_sparse_core_scale
 
         assert _dsa_sparse_core_scale(0, 0, 2048) == 1.0
         assert _dsa_sparse_core_scale(512, 512 * 4096, None) == 1.0
@@ -1754,7 +1752,7 @@ class TestDSAKPool:
     @pytest.mark.parametrize("length", [3, 4, 7, 17, 33])
     @pytest.mark.parametrize("select_tail", [False, True])
     def test_attention_pairs_match_runtime_selection(self, length, select_tail):
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
+        from megatron.core.ops.attention.dsa.modules import (
             _dsa_kpool_attention_scale,
             fused_qk_topk_kpool,
         )
@@ -1780,9 +1778,7 @@ class TestDSAKPool:
     @pytest.mark.parametrize("length", [1, 3, 4, 5, 8, 9, 16, 17, 33, 256, 5 / 3, 12.5])
     @pytest.mark.parametrize("select_tail", [False, True])
     def test_causal_pool_counts(self, pool_size, length, select_tail):
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
-            _dsa_kpool_attention_scale,
-        )
+        from megatron.core.ops.attention.dsa.modules import _dsa_kpool_attention_scale
 
         attention, scoring, compression = _kpool_golden_scales(length, pool_size, 16, select_tail)
         actual = _dsa_kpool_attention_scale(2 * length, 2 * length**2, 16, pool_size, select_tail)
@@ -1915,17 +1911,13 @@ class TestDSAKPool:
 
     @pytest.mark.parametrize("topk", [None, 0, 3])
     def test_invalid_pool_budget(self, topk):
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
-            _dsa_kpool_attention_scale,
-        )
+        from megatron.core.ops.attention.dsa.modules import _dsa_kpool_attention_scale
 
         with pytest.raises(ValueError, match="positive top-k divisible"):
             _dsa_kpool_attention_scale(512, 131072, topk, 4, True)
 
     def test_empty_batch(self):
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
-            _dsa_kpool_attention_scale,
-        )
+        from megatron.core.ops.attention.dsa.modules import _dsa_kpool_attention_scale
 
         assert _dsa_kpool_attention_scale(0, 0, 16, 4, True) == 0
         args, _ = _make_dsa_args(dsa_indexer_loss_coeff=0)

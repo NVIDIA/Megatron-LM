@@ -80,6 +80,7 @@ from megatron.core.num_microbatches_calculator import (
     get_num_microbatches,
     update_num_microbatches,
 )
+from megatron.core.ops.attention.dsa.modules import DSAIndexerLossLoggingHelper
 from megatron.core.optimizer import (
     OptimizerConfig,
     ParamKey,
@@ -123,7 +124,6 @@ from megatron.core.rerun_state_machine import (
     get_rerun_state_machine,
 )
 from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossLoggingHelper
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
@@ -1056,7 +1056,7 @@ def num_floating_point_operations(
     )
 
     def linear_attention_flops():
-        from megatron.core.ssm.gated_delta_net.common import gdn_flops
+        from megatron.core.ops.ssm.gated_delta.common import gdn_flops
 
         return gdn_flops(
             legacy_config,
@@ -1065,7 +1065,7 @@ def num_floating_point_operations(
         )
 
     def indexer_flops(num_layers, *, mtp_num_layers=0, mtp_use_repeated_layer=False):
-        from megatron.core.transformer.experimental_attention_variant.dsa import (
+        from megatron.core.ops.attention.dsa.modules import (
             dsa_indexer_flops,
             is_dsa_skip_topk_layer,
         )
@@ -1181,9 +1181,7 @@ def num_floating_point_operations(
             assert not group_query_attention
         expanded = 0
         if transformer_cfg.experimental_attention_variant == "dsa":
-            from megatron.core.transformer.experimental_attention_variant.dsa import (
-                dsa_attention_flops,
-            )
+            from megatron.core.ops.attention.dsa.modules import dsa_attention_flops
 
             attention_flops = dsa_attention_flops
             expanded = indexer_flops(

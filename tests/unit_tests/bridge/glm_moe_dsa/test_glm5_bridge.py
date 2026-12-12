@@ -40,7 +40,7 @@ from megatron.bridge.models.glm.glm5.glm5_config import (
     validate_glm_hybrid_pattern,
 )
 from megatron.bridge.models.glm.glm5.modeling.hybrid_stack import GLMHybridStack
-from megatron.core.transformer.experimental_attention_variant.dsa import is_dsa_skip_topk_layer
+from megatron.core.ops.attention.dsa.modules import is_dsa_skip_topk_layer
 
 pytestmark = pytest.mark.unit
 

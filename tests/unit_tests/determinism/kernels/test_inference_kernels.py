@@ -1540,10 +1540,8 @@ def test_dsa_gqa_deterministic_rows_replay(query_lengths, kv_lengths, num_decode
     into windows, must be bit-exact.
     """
     from megatron.core.inference.contexts.attention_context.dsa_metadata import DSAMetadata
-    from megatron.core.transformer.experimental_attention_variant import dsa_gqa_inference
-    from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
-        dsa_inference_attention,
-    )
+    from megatron.core.ops.attention.dsa import dsa_gqa_inference
+    from megatron.core.ops.attention.dsa.dsa_gqa import dsa_inference_attention
     from megatron.core.tuning import policy as tuning_policy
 
     monkeypatch.setattr(tuning_policy, "_deterministic_override", True)

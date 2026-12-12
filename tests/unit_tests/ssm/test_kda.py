@@ -14,9 +14,10 @@ from megatron.core.models.common.embeddings.rope_utils import (
 )
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.layers.utils import Symbols, create_layer_config
+from megatron.core.ops.ssm.gated_delta.common import _kda_fp8_disabled
+from megatron.core.ops.ssm.gated_delta.gdn2 import HAVE_FLA_GDN2
+from megatron.core.ops.ssm.gated_delta.kda import HAVE_FLA_KDA, KimiDeltaAttention
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.ssm.gated_delta_net import HAVE_FLA_GDN2, HAVE_FLA_KDA, KimiDeltaAttention
-from megatron.core.ssm.gated_delta_net.common import _kda_fp8_disabled
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -241,7 +242,7 @@ def test_kda_rejects_packed_convolution_fallback(monkeypatch, deterministic_mode
             _make_config(deterministic_mode=deterministic_mode, two_stage_gates=two_stage_gates)
         )
         if not deterministic_mode:
-            monkeypatch.setattr("megatron.core.ssm.gated_delta_net.kda.causal_conv1d", None)
+            monkeypatch.setattr("megatron.core.ops.ssm.gated_delta.kda.causal_conv1d", None)
         hidden_states = torch.randn(
             (32, 1, kda.config.hidden_size),
             device=torch.cuda.current_device(),

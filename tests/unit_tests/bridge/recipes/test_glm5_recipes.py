@@ -16,9 +16,9 @@ from megatron.bridge.models.glm.recipes.gb200 import glm5 as gb200_recipes
 from megatron.bridge.models.glm.recipes.h100 import glm5 as h100_recipes
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, parse_hybrid_pattern
+from megatron.core.ops.attention.dsa.modules import is_dsa_skip_topk_layer
 from megatron.core.tokenizers.utils.build_tokenizer import vocab_size_with_padding
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.experimental_attention_variant.dsa import is_dsa_skip_topk_layer
 from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
 
