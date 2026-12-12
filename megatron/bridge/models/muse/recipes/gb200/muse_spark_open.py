@@ -30,8 +30,8 @@ checkpoint.pretrained_checkpoint.
 
 As in Bridge, the recipes run MLM's VLM forward step: the Muse model takes full sequences and
 partitions them for context parallelism itself, and text batches carry no visual inputs. The step
-reads its own batch on every rank, so the recipes build the GPT datasets on every rank
-(cfg.data.dataloader.build_on_every_rank).
+reads its own batch on every rank, so MLM's config entry point builds the GPT datasets on every
+rank for it.
 
 Every recipe dispatches the 256 routed experts with HybridEP, which needs each expert-parallel
 group inside one NVL72 NVLink domain (16 nodes of 4 GPUs); allocate nodes in 16-node segments.
@@ -128,8 +128,6 @@ def muse_spark_open_pretrain_192gpu_gb200_bf16_config() -> PretrainConfigContain
     cfg.ddp.overlap_grad_reduce = False
     cfg.ddp.average_in_collective = False
     cfg.data.dataloader.num_workers = 8
-    # The VLM forward step reads its own batch on every tensor-parallel rank and pipeline stage.
-    cfg.data.dataloader.build_on_every_rank = True
     cfg.tokenizer.tokenizer_model = _MODEL_ID
     cfg.logger.log_interval = 1
     cfg.logger.log_throughput = True
@@ -199,8 +197,6 @@ def muse_spark_open_pretrain_256gpu_gb200_bf16_config() -> PretrainConfigContain
     cfg.ddp.overlap_grad_reduce = False
     cfg.ddp.average_in_collective = False
     cfg.data.dataloader.num_workers = 8
-    # The VLM forward step reads its own batch on every tensor-parallel rank and pipeline stage.
-    cfg.data.dataloader.build_on_every_rank = True
     cfg.tokenizer.tokenizer_model = _MODEL_ID
     cfg.logger.log_interval = 1
     cfg.logger.log_throughput = True
@@ -266,8 +262,6 @@ def muse_spark_open_pretrain_16gpu_gb200_bf16_proxy_config() -> PretrainConfigCo
     cfg.ddp.overlap_grad_reduce = False
     cfg.ddp.average_in_collective = False
     cfg.data.dataloader.num_workers = 8
-    # The VLM forward step reads its own batch on every tensor-parallel rank and pipeline stage.
-    cfg.data.dataloader.build_on_every_rank = True
     cfg.tokenizer.tokenizer_model = _MODEL_ID
     cfg.logger.log_interval = 1
     cfg.logger.log_throughput = True

@@ -357,12 +357,10 @@ def test_runner_dry_run_validates_recipe(recipe, rank, monkeypatch, capsys):
     assert printed == (rank == 0)
 
 
-def test_runner_trains_with_the_vlm_step_on_data_from_every_rank(recipe):
+def test_runner_trains_with_the_vlm_step(recipe):
     from examples.bridge.recipes import run_recipe
     from megatron.training.forward_steps import vlm_step
 
     cfg = recipe.build()
     # As in Bridge: the model takes full sequences and partitions them for CP itself.
     assert run_recipe._resolve_forward_step(cfg.forward_step) is vlm_step.forward_step
-    # The step reads its own batch on every tensor-parallel rank and pipeline stage.
-    assert cfg.data.dataloader.build_on_every_rank
