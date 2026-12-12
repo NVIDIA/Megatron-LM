@@ -77,6 +77,7 @@ from .optimizer import (
     Float16OptimizerWithFloat16Params,
     FP32Optimizer,
     MegatronOptimizer,
+    ensure_capturable_lr_tensors,
     param_group_identifier_keys,
 )
 
@@ -760,6 +761,8 @@ def _get_megatron_optimizer_based_on_param_groups(
                     kwargs.update({"store_param_remainders": config.store_param_remainders})
 
             optimizer = adam_cls(**kwargs)
+            if USING_PYTORCH_OPTIMIZER and config.optimizer_cuda_graph:
+                ensure_capturable_lr_tensors(optimizer)
 
             def init_state_fn(opt, config=None):
                 for group in opt.param_groups:

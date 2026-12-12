@@ -18,7 +18,7 @@ from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from ..transformer.module import MegatronModule
 from ..utils import is_te_min_version
 from .grad_scaler import MegatronGradScaler
-from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
+from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer, ensure_capturable_lr_tensors
 from .optimizer_config import OptimizerConfig
 from .param_norm_constraints import get_param_norm_recipe
 
@@ -265,6 +265,8 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
                 if fqn in state_dict["state"]:
                     state[fqn] = state_dict["state"][fqn]
         self.optimizer.load_state_dict({"state": state, "param_groups": param_groups})
+        if self.config.optimizer_cuda_graph:
+            ensure_capturable_lr_tensors(self.optimizer)
 
     @override
     def sharded_state_dict(

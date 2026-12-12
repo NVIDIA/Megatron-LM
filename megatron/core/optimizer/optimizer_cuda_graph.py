@@ -7,6 +7,7 @@ import logging
 import torch
 
 from megatron.core.full_cuda_graph import get_graph_pool, get_shared_capture_stream
+from megatron.core.optimizer.optimizer import ensure_capturable_lr_tensors
 from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.transformer.cuda_graphs import no_gc_during_capture
 
@@ -24,6 +25,27 @@ class OptimizerCudaGraphWrapper:
         self.optimizer_step_func = optimizer_step_func
         self.cuda_graph_warmup_steps = cuda_graph_warmup_steps
         self.use_single_mempool = use_single_mempool
+        self._prepare_capturable_lr_tensors(optimizer_step_func)
+
+    @staticmethod
+    def _prepare_capturable_lr_tensors(optimizer_step_func) -> None:
+        """Ensure wrapped PyTorch Adam/AdamW optimizers use 0-D device tensors for ``lr``."""
+        owner = getattr(optimizer_step_func, "__self__", None)
+        if owner is None:
+            return
+        pending = [owner]
+        while pending:
+            obj = pending.pop()
+            if isinstance(obj, (torch.optim.Adam, torch.optim.AdamW)):
+                ensure_capturable_lr_tensors(obj)
+                continue
+            chained = getattr(obj, "chained_optimizers", None)
+            if chained is not None:
+                pending.extend(chained)
+                continue
+            inner = getattr(obj, "optimizer", None)
+            if inner is not None and inner is not obj:
+                pending.append(inner)
 
     def __call__(self, *args, **kwargs):
         assert len(args) == 0, 'optimizer.step() does not accept positional args'
