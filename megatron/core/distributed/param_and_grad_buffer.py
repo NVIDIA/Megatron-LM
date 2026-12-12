@@ -94,6 +94,18 @@ def _param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
     )
 
 
+def _param_needs_post_all_gather_processing(param: torch.nn.Parameter) -> bool:
+    """Return whether the all-gathered parameter still needs Transformer Engine post-processing.
+
+    For NVFP4 that post-processing builds the columnwise copy from the gathered rowwise bytes.
+    A GTP shard that keeps only its rowwise half (``GTPRematConfig.nvfp4_rowwise_only_shards``)
+    must be left alone, or the copy it gave up would be rebuilt after every all-gather.
+    """
+    return _param_uses_quantized_storage(param) and not getattr(
+        param, '_gtp_nvfp4_rowwise_only', False
+    )
+
+
 class _ParamAndGradBucket:
     """
     Bucket to keep track of a subset of the model's parameters and gradients.
@@ -405,7 +417,9 @@ class _ParamAndGradBucketGroup:
                     # Persistent param_data (NVFP4 or high precision): the all-gather wrote in
                     # place, so only the regular post-processing is needed.
                     persistent_quantized_params.extend(
-                        param for param in bucket.params if _param_uses_quantized_storage(param)
+                        param
+                        for param in bucket.params
+                        if _param_needs_post_all_gather_processing(param)
                     )
                     continue
                 has_non_quantized_weight = False
@@ -440,7 +454,7 @@ class _ParamAndGradBucketGroup:
         quantized_params = []
         for bucket in self.buckets:
             for param in bucket.params:
-                if _param_uses_quantized_storage(param):
+                if _param_needs_post_all_gather_processing(param):
                     quantized_params.append(param)
         if len(quantized_params) > 0:
             post_all_gather_processing(quantized_params)
