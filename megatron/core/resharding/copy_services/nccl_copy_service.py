@@ -84,11 +84,11 @@ class NCCLCopyService(CopyService):
         windows: dict[int, list] = {}
         for op in remote_sends:
             windows.setdefault(op.task_id // width, []).append(
-                dist.P2POp(dist.isend, op.tensor, op.dest_rank, group=self.group)
+                dist.P2POp(dist.isend, op.tensor, group=self.group, group_peer=op.dest_rank)
             )
         for op in remote_recvs:
             windows.setdefault(op.task_id // width, []).append(
-                dist.P2POp(dist.irecv, op.tensor, op.src_rank, group=self.group)
+                dist.P2POp(dist.irecv, op.tensor, group=self.group, group_peer=op.src_rank)
             )
         if self.rank == 0:
             logger.info(
@@ -144,9 +144,13 @@ class NCCLCopyService(CopyService):
         else:
             p2p_ops = []
             for op in remote_sends:
-                p2p_ops.append(dist.P2POp(dist.isend, op.tensor, op.dest_rank, group=self.group))
+                p2p_ops.append(
+                    dist.P2POp(dist.isend, op.tensor, group=self.group, group_peer=op.dest_rank)
+                )
             for op in remote_recvs:
-                p2p_ops.append(dist.P2POp(dist.irecv, op.tensor, op.src_rank, group=self.group))
+                p2p_ops.append(
+                    dist.P2POp(dist.irecv, op.tensor, group=self.group, group_peer=op.src_rank)
+                )
 
             if p2p_ops:
                 reqs = dist.batch_isend_irecv(p2p_ops)
