@@ -390,11 +390,14 @@ def _init_sorted_ids_kernel(
     num_local_experts,
     SENTINEL: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Initialize sorted_token_ids to SENTINEL and expert_ids to -1.
 
     Also zero the local-expert counters.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     block_start = pid * BLOCK
     if block_start < max_sorted or block_start < max_blocks:
@@ -415,12 +418,15 @@ def _scatter_token_indices_kernel(
     num_local_experts: tl.constexpr,
     max_pairs,
     BLOCK_SIZE: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Scatter local-expert pair indices into the padded indirection table.
 
     Only local expert pairs are written; non-local pairs are skipped (the
     _moe_sum kernel handles them by checking the routing map directly).
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     valid_tokens = tl.load(valid_tokens_ptr)
     valid_pairs = valid_tokens * topk
@@ -444,12 +450,15 @@ def _fill_expert_block_ids_kernel(
     inclusive_offsets_ptr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Fill expert_ids with expert index for each BLOCK_SIZE_M block.
 
     Grid: one CTA per expert (parallelised across experts).
     Inner loop uses vectorised stores of BLOCK elements at a time.
     """
+    if USE_PDL:
+        gdc_wait()
     e = tl.program_id(0)
     start_block = tl.load(exclusive_offsets_ptr + e) // BLOCK_SIZE_M
     end_block = tl.load(inclusive_offsets_ptr + e) // BLOCK_SIZE_M
@@ -509,6 +518,7 @@ def _moe_align_block_size_cuda_graphable(
         num_local_experts,
         SENTINEL=sentinel,
         BLOCK=INIT_BLOCK,
+        **pdl_kwargs(),
     )
 
     # A separate, stream-ordered launch is necessary before atomic counting.
@@ -525,7 +535,12 @@ def _moe_align_block_size_cuda_graphable(
     )
 
     _fill_expert_block_ids_kernel[(num_local_experts,)](
-        expert_ids, exclusive_offsets, inclusive_offsets, BLOCK_SIZE_M=block_size, BLOCK=128
+        expert_ids,
+        exclusive_offsets,
+        inclusive_offsets,
+        BLOCK_SIZE_M=block_size,
+        BLOCK=128,
+        **pdl_kwargs(),
     )
 
     max_pairs = max_tokens * topk
@@ -541,6 +556,7 @@ def _moe_align_block_size_cuda_graphable(
         num_local_experts,
         max_pairs,
         BLOCK_SIZE=SCATTER_BLOCK,
+        **pdl_kwargs(),
     )
 
     num_tokens_post_padded = inclusive_offsets[-1:]
@@ -810,6 +826,7 @@ def _moe_sum_kernel(
     NUM_K_BLOCKS: tl.constexpr,
     APPLY_WEIGHTS: tl.constexpr = True,
     ACC_FP64: tl.constexpr = False,
+    USE_PDL: tl.constexpr = False,
 ):
     """Reduce topk dimension with routing weight application.
 
@@ -827,6 +844,8 @@ def _moe_sum_kernel(
     Persistent grid: launches BLOCK_M CTAs that stride over valid_tokens.
     CUDA-graph safe (grid is static); the loop bound is loaded device-side.
     """
+    if USE_PDL:
+        gdc_wait()
     pid = tl.program_id(0)
     valid_tokens = tl.load(valid_tokens_ptr)
 
@@ -1000,6 +1019,7 @@ def _moe_sum(
             NUM_K_BLOCKS=NUM_K_BLOCKS,
             APPLY_WEIGHTS=apply_weights,
             ACC_FP64=acc_fp64,
+            **pdl_kwargs(),
         )
         return out
     BLOCK_T = 16
