@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import torch
 
 from megatron.core.inference.communication.torch_symm_triton.barrier import symm_mem_sync
+from megatron.core.inference.communication.torch_symm_triton.collectives import symm_mem_byte_offset
 from megatron.core.inference.communication.torch_symm_triton.kernel_config import (
     SYMM_MEM_KERNEL_CONFIG,
 )
@@ -512,11 +513,15 @@ def ordered_reduce_scatter_v(
     rank_token_offset: torch.Tensor,
     ep_max_tokens: torch.Tensor,
     per_rank_max_tokens: int,
-    input_byte_offset: int = 0,
+    input_byte_offset: Optional[int] = None,
     pairwise_tree: bool = False,
     **kwargs,
 ) -> torch.Tensor:
     """Reduce-scatter variable token rows with a fixed FP32 rank order.
+
+    ``input_tensor`` is a contiguous view into the symmetric memory buffer; every peer's
+    copy is read at its offset in that peer's buffer. ``input_byte_offset`` is derived from
+    it and, if given, must match.
 
     ``pairwise_tree`` adds the rank rows as a pairwise tree in rank order instead of a
     chain (``moe_ep_invariant_combine``; needs a power-of-two world size).
@@ -545,6 +550,13 @@ def ordered_reduce_scatter_v(
     assert (
         not pairwise_tree or world_size & (world_size - 1) == 0
     ), "pairwise_tree requires a power-of-two world size"
+    input_byte_offset = symm_mem_byte_offset(
+        input_tensor,
+        symm_mem_hdl,
+        input_byte_offset,
+        alignment=input_tensor.element_size(),
+        name="input_tensor",
+    )
 
     # Do not autotune the number of blocks with Triton: every rank must launch the same grid
     # of at most max_num_blocks blocks, or the barrier overflows the signal pad or hangs.
