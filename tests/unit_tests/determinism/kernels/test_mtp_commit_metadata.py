@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Bit-exact replay of the graphed MTP commit-pass metadata kernel (`mtp_commit_step_metadata`).
+"""Bit-exact replay of the fused MTP forward's metadata kernel (`mtp_commit_step_metadata`).
 
 Correctness against a torch reference is covered in
 `tests/unit_tests/inference/text_generation_controllers/test_mtp_utils.py`. Here the same inputs
@@ -58,7 +58,8 @@ def test_mtp_commit_step_metadata_replays_bit_exact():
     assert grid[0] > 1 and grid[1] > 1 and padded_count > scan_block
 
     seeded()
-    accepted = torch.randint(0, num_slots + 1, (padded_count,), dtype=torch.int64, device="cuda")
+    # At most num_slots - 1 = num_speculative_tokens accepted drafts.
+    accepted = torch.randint(0, num_slots, (padded_count,), dtype=torch.int64, device="cuda")
     # Keeps base - 1 - accepted >= 0 and base + num_slots inside the block table.
     base = torch.randint(
         num_slots + 1,

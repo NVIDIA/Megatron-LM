@@ -900,13 +900,13 @@ class TestMtpDraftStepMetadata:
 
 
 class TestMtpCommitStepMetadata:
-    """Tests for the CUDA-graphed commit-pass metadata Triton kernel.
+    """Tests for the metadata Triton kernel of the fixed-shape fused commit + draft-0 forward.
 
     The reference spells out the fixed-slot layout directly: request r owns rows
-    r*S .. r*S+S-1, slot j writes position base_r - 1 - a_r + j when j < a_r (else the dummy
-    block), and each real request attends with S query rows over start_r + S keys, or over S
-    keys when it accepted nothing. Padding rows and unused (-1) block-table entries read the
-    dummy block.
+    r*S .. r*S+S-1 (S = num_speculative_tokens + 1), slot j writes position base_r - 1 - a_r + j
+    when j <= a_r (the accepted drafts' commit rows, then the draft-0 row at base_r - 1; else
+    the dummy block), and each real request attends with S query rows over start_r + S keys.
+    Padding rows and unused (-1) block-table entries read the dummy block.
     """
 
     MAX_REQUESTS = 64
@@ -946,14 +946,14 @@ class TestMtpCommitStepMetadata:
             for j in range(slots):
                 t = r * slots + j
                 pos = start + j
-                writes = real and j < int(accepted[r])
+                writes = real and j <= int(accepted[r])
                 view.token_to_block_idx[t] = int(bt[r, pos // block_size]) if writes else dummy
                 view.token_to_local_position_within_kv_block[t] = pos % block_size if writes else 0
                 view.token_to_request_idx[t] = r
                 view.token_to_position_in_request[t] = pos if real else 0
                 view.token_to_pos_ids[t] = pos if real else 0
             q_len = slots if real else 0
-            kv_len = (start + slots if int(accepted[r]) > 0 else slots) if real else 0
+            kv_len = start + slots if real else 0
             cu_q += q_len
             cu_kv += kv_len
             view.mha_query_lengths[r] = q_len
@@ -996,8 +996,9 @@ class TestMtpCommitStepMetadata:
     ):
         num_cols = 33
         torch.manual_seed(active_request_count * 100 + num_slots)
+        # At most S - 1 = num_speculative_tokens accepted drafts.
         accepted = torch.randint(
-            0, num_slots + 1, (self.MAX_REQUESTS,), dtype=torch.int64, device=DEVICE
+            0, num_slots, (self.MAX_REQUESTS,), dtype=torch.int64, device=DEVICE
         )
         # base - 1 - accepted >= 0, and base + num_slots stays inside the block table.
         base = torch.randint(
@@ -1020,7 +1021,7 @@ class TestMtpCommitStepMetadata:
     def test_block_boundary_crossing(self):
         # Refreshed runs that straddle a block boundary at every offset.
         slots, block_size = 12, 16
-        accepted = torch.full((self.MAX_REQUESTS,), slots, dtype=torch.int64, device=DEVICE)
+        accepted = torch.full((self.MAX_REQUESTS,), slots - 1, dtype=torch.int64, device=DEVICE)
         base = torch.arange(20, 20 + self.MAX_REQUESTS, dtype=torch.int64, device=DEVICE)
         self._check(16, 16, slots, block_size, 8, accepted, base)
 
@@ -1042,7 +1043,7 @@ class TestMtpCommitStepMetadata:
         starts = torch.where(real, base[:padded].long() - 1 - accepted, 0)
         slot = torch.arange(slots, device=device)
         positions = starts[:, None] + slot[None, :]
-        writes = real[:, None] & (slot[None, :] < accepted[:, None])
+        writes = real[:, None] & (slot[None, :] <= accepted[:, None])
         num_cols = block_table.shape[1]
         columns = torch.where(writes, positions // block_size, 0).clamp(0, num_cols - 1)
         blocks = torch.gather(block_table[:padded].long(), 1, columns)
@@ -1056,7 +1057,7 @@ class TestMtpCommitStepMetadata:
         view.token_to_position_in_request[:tokens] = request_positions.to(torch.int32)
         view.token_to_pos_ids[:tokens] = request_positions
         query_lengths = torch.where(real, slots, 0).to(torch.int32)
-        kv_lengths = torch.where(real, torch.where(accepted > 0, starts + slots, slots), 0)
+        kv_lengths = torch.where(real, starts + slots, 0)
         kv_lengths = kv_lengths.to(torch.int32)
         view.mha_query_lengths[:padded] = query_lengths
         view.mha_kv_seq_lengths[:padded] = kv_lengths
@@ -1075,8 +1076,9 @@ class TestMtpCommitStepMetadata:
         # The large-shape test trusts the vectorized reference; pin it to the explicit one.
         block_size, num_cols = 16, 33
         torch.manual_seed(active_request_count + num_slots)
+        # At most S - 1 = num_speculative_tokens accepted drafts.
         accepted = torch.randint(
-            0, num_slots + 1, (self.MAX_REQUESTS,), dtype=torch.int64, device=DEVICE
+            0, num_slots, (self.MAX_REQUESTS,), dtype=torch.int64, device=DEVICE
         )
         base = torch.randint(
             num_slots + 1,
@@ -1123,9 +1125,7 @@ class TestMtpCommitStepMetadata:
         # several steps.
         block_size = 16
         torch.manual_seed(padded_count + num_cols + num_slots)
-        accepted = torch.randint(
-            0, num_slots + 1, (padded_count,), dtype=torch.int64, device=DEVICE
-        )
+        accepted = torch.randint(0, num_slots, (padded_count,), dtype=torch.int64, device=DEVICE)
         base = torch.randint(
             num_slots + 1,
             block_size * num_cols - num_slots,
@@ -1195,8 +1195,8 @@ class TestMtpCommitStepMetadata:
         accepted = {
             "none": [0, 0, 0, 0],
             "partial": [1, 2, 1, 2],
-            "all": [slots] * 4,
-            "mixed": [0, slots, 1, 2],
+            "all": [slots - 1] * 4,
+            "mixed": [0, slots - 1, 1, 2],
         }[acceptance]
         table = torch.full((self.MAX_REQUESTS, num_cols), -1, dtype=torch.int32)
         for r, base in enumerate(bases):
@@ -1237,10 +1237,9 @@ class TestMtpCommitStepMetadata:
         assert blocks[n:].eq(dummy).all() and local[n:].eq(0).all()
         for r in range(n):
             a, start = accepted[r], bases[r] - 1 - accepted[r]
-            assert slots <= kv[r] <= start + slots
-            assert kv[r] == (start + slots if a else slots)
+            assert kv[r] == start + slots
             for j in range(slots):
-                if j < a:
+                if j <= a:
                     pos = start + j
                     assert blocks[r, j] == src[r, pos // block_size] >= 0
                     assert local[r, j] == pos % block_size
@@ -1268,14 +1267,15 @@ class TestMtpCommitStepMetadata:
         expected = torch.full((4, num_cols), dummy, dtype=torch.int32, device=DEVICE)
         expected[0, :2] = torch.tensor([7, 11], dtype=torch.int32)
         assert torch.equal(view.mha_block_table[:4], expected)
-        # Accepted positions 17 and 18 land in the request's second block; slot 2 is unused.
-        assert view.token_to_block_idx[:slots].tolist() == [11, 11, dummy]
+        # Accepted positions 17 and 18 and the draft-0 position 19 land in the request's second
+        # block.
+        assert view.token_to_block_idx[:slots].tolist() == [11, 11, 11]
         assert view.token_to_block_idx[slots : 4 * slots].eq(dummy).all()
 
-    def test_request_without_accepted_drafts_reads_only_its_slots(self):
-        """A request that accepted nothing writes only the dummy block, so its attention reads
-        S keys instead of its whole (here 128K-token) context; an accepting request keeps the
-        full causal range."""
+    def test_request_without_accepted_drafts_writes_its_draft_row(self):
+        """A request that accepted nothing still writes its draft-0 row at base - 1 and attends
+        over its whole (here 128K-token) context, like the one-row draft depth 0; its other
+        slots write the dummy block."""
         slots, block_size = 3, 64
         num_cols = 131072 // block_size + 1
         block_table = torch.arange(2 * num_cols, dtype=torch.int32, device=DEVICE).view(2, -1)
@@ -1285,10 +1285,12 @@ class TestMtpCommitStepMetadata:
         mtp_commit_step_metadata(
             view, accepted, base, block_table, 2, 2, slots, block_size, self.DUMMY_BLOCK
         )
-        long_kv = 131072 - 1 - 1 + slots
-        assert view.mha_kv_seq_lengths[:2].tolist() == [slots, long_kv]
-        assert view.mha_cu_kv_seq_lengths[:3].tolist() == [0, slots, slots + long_kv]
-        assert view.token_to_block_idx[:slots].eq(self.DUMMY_BLOCK).all()
+        kv_none = 131072 - 1 + slots
+        kv_one = 131072 - 1 - 1 + slots
+        assert view.mha_kv_seq_lengths[:2].tolist() == [kv_none, kv_one]
+        assert view.mha_cu_kv_seq_lengths[:3].tolist() == [0, kv_none, kv_none + kv_one]
+        draft_block = int(block_table[0, (131072 - 1) // block_size])
+        assert view.token_to_block_idx[:slots].tolist() == [draft_block] + [self.DUMMY_BLOCK] * 2
 
     def test_padding_count_zero_is_noop(self):
         view = self._make_gpu_view(self.MAX_REQUESTS, 8)

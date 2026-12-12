@@ -23,6 +23,10 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
+from megatron.core.tensor_parallel.mappings import (
+    gather_from_sequence_parallel_region,
+    scatter_to_sequence_parallel_region,
+)
 from megatron.core.transformer.cuda_graphs import CudaGraphManager
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import tie_word_embeddings_state_dict
@@ -136,11 +140,11 @@ class LanguageModule(MegatronModule):
     def _setup_mtp_cuda_graphs(self):
         """Wrap `compute_mtp_single_step` with a CudaGraphManager.
 
-        One manager serves the draft steps and the commit pass (`compute_logits=False`): every
-        graphed call passes a `cache_key` that names its graph, and the commit pass's
-        ("mtp_commit", padded_count) keys are distinct from the draft steps' ("mtp", ...) and
-        ("mtp_kv", ...) keys. Replay also checks non-tensor arguments, `compute_logits`
-        included, against the captured call.
+        One manager serves the draft steps and the fused commit + draft-0 forward of decode
+        steps: every graphed call passes a `cache_key` that names its graph, and the fused
+        forward's ("mtp_commit_d0", padded_count) keys are distinct from the draft steps'
+        ("mtp", ...) and ("mtp_kv", ...) keys. Replay also checks the call's keyword set and its
+        non-tensor arguments against the captured call.
 
         Must be called by subclasses after `self.mtp` is created.
         """
@@ -474,6 +478,7 @@ class LanguageModule(MegatronModule):
         cache_key=None,
         mtp_inference_context=None,
         compute_logits: bool = True,
+        draft_rows: Optional[Tensor] = None,
     ) -> tuple:
         """Compute a single MTP depth for speculative decoding.
 
@@ -493,14 +498,18 @@ class LanguageModule(MegatronModule):
                 These arguments are consumed by `CudaGraphManager`, if it exists.
             mtp_inference_context: Inference context whose metadata routes the MTP layer's
                 draft-attention KV writes and reads, when the MTP KV cache is enabled.
-            compute_logits (bool): Run the output layer. The speculative-decoding commit pass
-                passes False: it needs only the MTP layer's KV writes, so the output layer and its
-                logits are skipped, and the hidden states are not returned either.
+            compute_logits (bool): Run the output layer. False skips the output layer and its
+                logits, and returns no hidden states either.
+            draft_rows (Optional[Tensor]): [R] rows of the MTP layer's output (in the full,
+                sequence-gathered row order) to keep: the speculative-decoding pass that fuses
+                the commit rows with draft depth 0 runs the MTP layer over every row but needs the
+                hidden states and logits of its draft-0 rows only. Under sequence parallelism the
+                kept rows are scattered again, so R must be a multiple of the TP size. None keeps
+                every row.
 
         Returns:
-            tuple: (new_hidden_states, logits [N, 1, vocab_size]), or (None, None) when
-            `compute_logits` is False. A CUDA graph keeps the tensors its function returns
-            alive, one set per graph, so the commit pass returns none.
+            tuple: (new_hidden_states, logits [N, 1, vocab_size]) with N = R when `draft_rows`
+            is given, or (None, None) when `compute_logits` is False.
         """
         # CudaGraphManager consumes these args, if it exists
         del eager, cache_key
@@ -514,6 +523,13 @@ class LanguageModule(MegatronModule):
         )
         if not compute_logits:
             return None, None
+        if draft_rows is not None:
+            sequence_parallel = self.config.sequence_parallel and get_pg_size(self.tp_group) > 1
+            if sequence_parallel:
+                mtp_hidden = gather_from_sequence_parallel_region(mtp_hidden, group=self.tp_group)
+            mtp_hidden = mtp_hidden.index_select(0, draft_rows)
+            if sequence_parallel:
+                mtp_hidden = scatter_to_sequence_parallel_region(mtp_hidden, group=self.tp_group)
 
         output_weight = None
         if self.share_embeddings_and_output_weights:

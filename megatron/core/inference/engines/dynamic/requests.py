@@ -711,9 +711,16 @@ class RequestIntakeMixin:
         The step capacity is `context.max_tokens`. Batch-invariant hybrid models also
         bound the prefill tokens alone by `context.max_prefill_tokens`, which leaves
         the rest of the capacity to this step's decode tokens.
+
+        With the MTP KV cache one token of the capacity stays free: the step's fused MTP
+        commit + draft-0 forward gives a final continuation chunk one row more than the
+        main forward (the seam row of the previous chunk plus its draft-0 row), and its
+        rows must fit the `max_tokens`-sized token maps.
         """
         context = self.context
         token_budget = context.max_tokens - context.active_token_count
+        if getattr(context, "enable_mtp_kv_cache", False):
+            token_budget -= 1
         if context.max_prefill_tokens < context.max_tokens:
             assert context.batch_invariant_mode, (
                 "max_prefill_tokens below max_tokens is set only for batch-invariant hybrid "
