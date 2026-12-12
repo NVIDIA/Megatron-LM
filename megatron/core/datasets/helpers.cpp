@@ -169,12 +169,14 @@ py::array_t<T> build_sample_idx(
   
   // NOTE(asolergi-nv): This is the logic used to compute the number of samples in the GPTDataset when leveraging defer_npy_index_mmap
   // Build the sample idx as a contiguous 1-D array of type T.
+  // Integer arithmetic: a float32 count is off by one above 2^24 tokens.
   int64_t num_samples = 0;
+  const int64_t num_tokens = num_epochs * tokens_per_epoch - add_extra_token_to_sequence;
   if (drop_last_partial_sequence == true) {
-    num_samples = (num_epochs * tokens_per_epoch - add_extra_token_to_sequence) / seq_length;
+    num_samples = num_tokens / seq_length;
   }
   else {
-    num_samples = ceil(float(num_epochs * tokens_per_epoch - add_extra_token_to_sequence) / seq_length);
+    num_samples = (num_tokens + seq_length - 1) / seq_length;
   }
   T *sample_idx = new T[2 * (num_samples + 1)];
 
