@@ -1469,6 +1469,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
 
         # Concatenated weights are built lazily on first forward to ensure
         # checkpoint loading has already populated the per-expert parameters.
+        self._megamoe_plan = None
         self._concatenated_weights_built = False
         self._uses_mxfp8_weights: bool | None = None
         self.inference_grouped_gemm_backend = config.inference_grouped_gemm_backend
@@ -1688,6 +1689,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
         ):
             return False
 
+        InferenceGroupedMLP._check_megamoe_refit(self)
         if not self._uses_mxfp8_weights or isinstance(
             self._fc1_weight, FlashInferCutlassMXFP8Weight
         ):
@@ -1732,12 +1734,17 @@ class InferenceGroupedMLP(TEGroupedMLP):
         prepare_routed_nvfp4_weights(self._fc1_weight, self._fc2_weight, out=self._nvfp4_weights)
         return True
 
+    def _check_megamoe_refit(self) -> None:
+        if getattr(self, "_megamoe_plan", None) is not None:
+            raise RuntimeError("MegaMoE requires restarting inference after weight refit.")
+
     def refresh_cache(self) -> None:
         """Requantize the per-token NVFP4 expert weights after a refit.
 
         Refit writes the BF16 stacks, so without this the NVFP4 kernel keeps
         serving the weights quantized at the first forward.
         """
+        InferenceGroupedMLP._check_megamoe_refit(self)
         super().refresh_cache()
         if self.refresh_flashinfer_nvfp4_weights():
             # Requantization is asynchronous. Synchronize before another stream replays

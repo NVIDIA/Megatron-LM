@@ -579,6 +579,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/moe/training_matches_inference.py",
         ),
         tests=(
+            "tests/unit_tests/inference/test_megamoe.py",
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
             K + "test_moe_kernels.py",
         ),
@@ -592,10 +593,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "changes between replays.",
     ),
     KernelEntry(
+        name="flashinfer_megamoe",
+        sources=("megatron/core/inference/moe/megamoe.py",),
+        tests=("tests/unit_tests/inference/test_megamoe.py",),
+        kind="external-lib",
+        notes="SM107 EP4 GenPhase decode graph replay with changing routes and masked rows.",
+    ),
+    KernelEntry(
         name="moe_experts",
         sources=("megatron/core/transformer/moe/experts.py",),
         tests=(
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
+            "tests/unit_tests/inference/test_megamoe.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
         ),
