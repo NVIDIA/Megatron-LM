@@ -18,6 +18,7 @@ Guides for Megatron Core training and inference features.
 - [Megatron-FSDP](megatron_fsdp.md)
 - [Distributed Optimizer](dist_optimizer.md)
 - [Weighted Checkpoint Merge](checkpoint-merge.md)
+- [Experiment Logging](experiment_logging.md)
 - [Optimizer CPU Offload](optimizer_cpu_offload.md)
 - [MoE Paged Stash](paged_stash.md)
 - [Tokenizers](tokenizers.md)
