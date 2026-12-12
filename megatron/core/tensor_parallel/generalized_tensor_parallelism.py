@@ -619,6 +619,33 @@ def initialize_graph_wgrad_rings() -> None:
     )
 
 
+def _join_streams_into_current(streams: Iterable[torch.cuda.Stream]) -> None:
+    """Make the current stream wait on ``streams``.
+
+    While capturing, only streams that joined this capture are waited on: waiting on any other
+    one adds a dependency on uncaptured work (cudaErrorStreamCaptureIsolation).
+    """
+    cur = torch.cuda.current_stream()
+    capturing = torch.cuda.is_current_stream_capturing()
+    for s in streams:
+        if capturing:
+            with torch.cuda.stream(s):
+                if not torch.cuda.is_current_stream_capturing():
+                    continue
+        cur.wait_stream(s)
+
+
+def wait_for_gtp_all_gather_on_current_stream() -> None:
+    """Join the GTP all-gather side streams into the current stream after a forward-only step.
+
+    A forward-only step (evaluation) never reaches ``finalize_model_grads``, so nothing joins
+    the weight all-gather / prefetch work launched on the AG side streams. Whole-step CUDA-graph
+    capture then fails with "capturing stream has unjoined work". The reduce-scatter streams are
+    deliberately left alone: they carry no forward work. No-op when GTP is inactive.
+    """
+    _join_streams_into_current(_AG_STREAMS.values())
+
+
 def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     """Fence the current stream against all GTP backward grad work before the DP gradient sync.
 
@@ -637,15 +664,14 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
     wait_async_comms()
     cur = torch.cuda.current_stream()
     # Join the async AG/RS side streams for both the eager and CUDA-graph capture paths.
-    for s in _AG_STREAMS.values():
-        cur.wait_stream(s)
-    for s in _RS_STREAMS.values():
-        cur.wait_stream(s)
+    _join_streams_into_current([*_AG_STREAMS.values(), *_RS_STREAMS.values()])
     # The optimizer changes the shards next: no gather buffer holds a current weight after this.
     _end_gather_iteration()
     # AFTER the joins: this fires grad-ready, which can dispatch a DP collective that would
-    # race peers' main_grad.add_ still queued on rs_stream.
-    if not torch.cuda.is_current_stream_capturing():
+    # race peers' main_grad.add_ still queued on rs_stream. Whole-step capture finalizes the
+    # accumulation too: it is part of the captured step, and skipping it would drop a wgrad that
+    # the accumulation window left for the fence to flush.
+    if _FULL_ITERATION or not torch.cuda.is_current_stream_capturing():
         _finalize_wgrad_accumulation()
     # The per-layer CG runner replay streams exist only in the eager / per-layer-CG path; under
     # whole-step capture there are no runners, so stop here while capturing.
@@ -3010,14 +3036,18 @@ class GTPShardedParam(torch.nn.Parameter):
         return self.wgrad_reduce_scatter(wgrads, nvtx_label=nvtx_label)
 
     def _can_accumulate_wgrad(self) -> bool:
-        """Eligibility, not state: opted in, and not on a graphed or ring-slot path.
+        """Eligibility, not state: opted in, and not on a partially graphed or ring-slot path.
 
         Whether it IS accumulating right now is ``_wgrad_accum_buf is not None``.
         """
         if not self._wgrad_accum_enabled:
             return False
-        # A graph bakes in the schedule and the ring slot owns its own lifecycle.
-        if _chain_is_graphed(self.chain_id) or torch.cuda.is_current_stream_capturing():
+        # A partial graph bakes in one backward's schedule, and the ring slot owns its own
+        # lifecycle. A full-iteration graph holds every forward and backward of the step and
+        # its fence, so the whole accumulation window is inside the capture and replays as is.
+        if not _FULL_ITERATION and (
+            _chain_is_graphed(self.chain_id) or torch.cuda.is_current_stream_capturing()
+        ):
             return False
         return getattr(self, "_gtp_graph_wgrad_ring_slot", None) is None
 
