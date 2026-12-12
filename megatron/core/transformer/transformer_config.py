@@ -15,7 +15,7 @@ from megatron.core._rank_utils import warn_single_rank
 from megatron.core.activations import squared_relu
 from megatron.core.context_parallel import CPLayout
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
-from megatron.core.inference.moe import InferenceGroupedGemmBackend
+from megatron.core.inference.moe import InferenceFlashInferBF16Backend, InferenceGroupedGemmBackend
 from megatron.core.quantization.quant_config import RecipeConfig
 from megatron.core.transformer.cuda_graph_config import (
     ALLOWED_INFERENCE_SCOPES,
@@ -1689,7 +1689,8 @@ class TransformerConfig(ModelParallelConfig):
     inference_grouped_gemm_backend: Literal['flashinfer', 'torch', 'vllm'] = "vllm"
     """Specifies the backend to use for grouped GEMM operations during inference.
     Options:
-    - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and tanh-clamped
+    - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 (or the TRT-LLM routed BF16
+      MoE with inference_flashinfer_bf16_backend='trtllm') and tanh-clamped
       squared-ReLU MXFP8, and TRT-LLM routed block-scale MoE for unclamped MXFP8.
       The MXFP8 paths retain canonical expert weights
       for refit and also store a derived execution copy, increasing
@@ -1699,6 +1700,19 @@ class TransformerConfig(ModelParallelConfig):
     - 'vllm': Uses vLLM's Triton fused MoE kernel for BF16. Avoids physical token
       permutation via indirect addressing. MXFP8 expert layers use MCore's scaled
       grouped-GEMM path, allowing per-layer mixed BF16/MXFP8 policies.
+    """
+
+    inference_flashinfer_bf16_backend: Literal['cutlass', 'trtllm'] = 'cutlass'
+    """FlashInfer kernel for BF16 expert weights under inference_grouped_gemm_backend=
+    'flashinfer'.
+    - 'cutlass': cutlass_fused_moe. Default.
+    - 'trtllm': the TRT-LLM routed BF16 MoE kernel (trtllm_bf16_routed_moe) on shuffled
+      BlockMajorK weights, with the row bounds of routed MXFP8. Requires non-gated
+      squared-ReLU experts without tanh clamping or bias, an expert hidden size divisible by
+      128 (the expert FFN size is zero-padded to 128). The derived copy is the only resident
+      expert weight: the TE parameters release their storage to it, refit commits each
+      expert into it in place and the state dict reconstructs the canonical weights from it.
+      Not supported with batch_invariant_mode, fp8_recipe='mxfp8' or inference_moe_nvfp4_recipe.
     """
 
     moe_training_matches_inference: bool = False
@@ -1733,13 +1747,18 @@ class TransformerConfig(ModelParallelConfig):
     routing with an expert bias in both training and inference."""
 
     inference_flashinfer_mxfp8_token_capacity: int | None = None
-    """Optional fixed token-row capacity for FlashInfer routed MXFP8 and per-token
-    NVFP4 MoE (inference_moe_nvfp4_recipe).
+    """Optional fixed token-row capacity for FlashInfer routed MXFP8, per-token
+    NVFP4 (inference_moe_nvfp4_recipe) and TRT-LLM BF16
+    (inference_flashinfer_bf16_backend='trtllm') MoE.
 
     Decode-only dynamic-inference graphs use this fixed prefix when their
     host-known EP-wide token ceiling fits. Prefill, mixed, static-inference,
     and oversized decode graphs retain the full dispatcher buffer. Requires
     the NVLS inference dispatcher and EP > 1.
+
+    FlashInfer routed MXFP8 MoE composes it with the dispatcher's device-side token count:
+    the capacity sets the prefix the kernels launch on (and so their grids), the device
+    count bounds the rows they touch within it.
     """
 
     inference_moe_nvfp4_recipe: Optional[Literal['per_token']] = None
@@ -2568,9 +2587,23 @@ class TransformerConfig(ModelParallelConfig):
                 "and an MoE model (num_moe_experts set)."
             )
 
+        # Normalized to the enum with inference_grouped_gemm_backend below; validate it here too.
+        if InferenceFlashInferBF16Backend.from_config(
+            self.inference_flashinfer_bf16_backend
+        ) == InferenceFlashInferBF16Backend.TRTLLM and (
+            self.transformer_impl != "inference_optimized" or self.num_moe_experts is None
+        ):
+            raise ValueError(
+                "inference_flashinfer_bf16_backend='trtllm' requires "
+                "transformer_impl='inference_optimized' and an MoE model (num_moe_experts set)."
+            )
+
         if self.transformer_impl == "inference_optimized" and self.num_moe_experts is not None:
             self.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.from_config(
                 self.inference_grouped_gemm_backend
+            )
+            self.inference_flashinfer_bf16_backend = InferenceFlashInferBF16Backend.from_config(
+                self.inference_flashinfer_bf16_backend
             )
             if self.inference_moe_router_backend not in ('torch', 'triton'):
                 raise ValueError(
@@ -2634,6 +2667,55 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(
                         "inference_moe_nvfp4_recipe quantizes BF16 expert weights and "
                         "cannot be combined with FP8 inference or fp4_param."
+                    )
+
+            if self.inference_flashinfer_bf16_backend == InferenceFlashInferBF16Backend.TRTLLM:
+                if self.inference_grouped_gemm_backend != InferenceGroupedGemmBackend.FLASHINFER:
+                    raise ValueError(
+                        "inference_flashinfer_bf16_backend='trtllm' requires "
+                        "inference_grouped_gemm_backend='flashinfer', got "
+                        f"'{self.inference_grouped_gemm_backend.value}'."
+                    )
+                if mxfp8_enabled or self.inference_moe_nvfp4_recipe is not None:
+                    raise ValueError(
+                        "inference_flashinfer_bf16_backend='trtllm' applies to BF16 expert "
+                        "weights; fp8_recipe='mxfp8' and inference_moe_nvfp4_recipe select "
+                        "their own FlashInfer kernels."
+                    )
+                if self.params_dtype != torch.bfloat16:
+                    raise ValueError(
+                        "inference_flashinfer_bf16_backend='trtllm' supports BF16 expert "
+                        f"parameters only (params_dtype=torch.bfloat16); got {self.params_dtype}."
+                    )
+                if self.activation_func != squared_relu or self.gated_linear_unit:
+                    raise ValueError(
+                        "inference_flashinfer_bf16_backend='trtllm' supports only non-gated "
+                        "squared-ReLU experts."
+                    )
+                if self.activation_func_tanh_clamp_scale is not None:
+                    raise ValueError(
+                        "inference_flashinfer_bf16_backend='trtllm' does not support "
+                        "activation_func_tanh_clamp_scale: the TRT-LLM BF16 kernel implements "
+                        "unclamped Relu2 only."
+                    )
+                if self.add_bias_linear:
+                    raise ValueError(
+                        "inference_flashinfer_bf16_backend='trtllm' requires "
+                        "add_bias_linear=False."
+                    )
+                expert_hidden = (
+                    self.moe_latent_size if self.moe_latent_size is not None else self.hidden_size
+                )
+                if expert_hidden % 128:
+                    raise ValueError(
+                        "inference_flashinfer_bf16_backend='trtllm' requires an expert hidden "
+                        "size divisible by 128 (the expert FFN size is zero-padded); got "
+                        f"{expert_hidden}."
+                    )
+                if self.batch_invariant_mode:
+                    raise ValueError(
+                        "inference_flashinfer_bf16_backend='trtllm' does not support "
+                        "batch_invariant_mode."
                     )
 
             # Gated linear units (SwiGLU/GeGLU) are supported by the torch and vLLM
@@ -2713,14 +2795,20 @@ class TransformerConfig(ModelParallelConfig):
                     )
                 if (
                     self.inference_grouped_gemm_backend != InferenceGroupedGemmBackend.FLASHINFER
-                    or not (mxfp8_enabled or self.inference_moe_nvfp4_recipe is not None)
+                    or not (
+                        mxfp8_enabled
+                        or self.inference_moe_nvfp4_recipe is not None
+                        or self.inference_flashinfer_bf16_backend
+                        == InferenceFlashInferBF16Backend.TRTLLM
+                    )
                     or self.inference_moe_token_dispatcher_type != "nvls"
                     or self.expert_model_parallel_size <= 1
                 ):
                     raise ValueError(
                         "inference_flashinfer_mxfp8_token_capacity requires "
                         "inference_grouped_gemm_backend='flashinfer', FP8 enabled with "
-                        "fp8_recipe='mxfp8' or inference_moe_nvfp4_recipe, "
+                        "fp8_recipe='mxfp8', inference_moe_nvfp4_recipe or "
+                        "inference_flashinfer_bf16_backend='trtllm', "
                         "inference_moe_token_dispatcher_type='nvls' and "
                         "expert_model_parallel_size > 1"
                     )

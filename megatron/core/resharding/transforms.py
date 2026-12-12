@@ -108,9 +108,12 @@ def _ensure_sendable(param: torch.Tensor) -> torch.Tensor:
     """Return a standard-dtype tensor suitable for wire transmission.
 
     Quantized parameter types (e.g., Transformer Engine MXFP8Tensor) are
-    dequantized to their original precision (usually BF16).  Standard
+    dequantized to their original precision (usually BF16). Standard
     parameters are returned via ``.data`` (unwrapped from autograd).
     """
+    readback = getattr(param, "readback", None)
+    if readback is not None:
+        return readback()
     if gtp_api.HAVE_GTP and gtp_api.is_gtp_param(param) and is_float8tensor(param):
         # Native quantized GTP parameters use a dynamic GTP_<QuantizedTensor>
         # subclass. Transformer Engine dispatches dequantization on the exact

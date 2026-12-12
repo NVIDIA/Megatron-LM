@@ -601,7 +601,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="te-wrapper",
         notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
-        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
+        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial; the "
+        "InferenceGroupedMLP FlashInfer MXFP8 path is replayed on Blackwell with FlashInfer.",
     ),
     KernelEntry(
         name="moe_fused_a2a",
@@ -979,6 +980,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "(torch grouped_mm) is checked row-invariant in test_moe_batch_invariant.py.",
     ),
     KernelEntry(
+        name="inference_flashinfer_active_tokens",
+        sources=("megatron/core/inference/moe/flashinfer_active_tokens.py",),
+        tests=(K + "test_flashinfer_active_tokens.py",),
+        kind="triton",
+        training_path=False,
+        notes="Temporary stand-in for FlashInfer's num_active_tokens (flashinfer-ai/flashinfer#6783 "
+        "and #6784): persistent finalize / combine kernels over the live rows, checked against "
+        "the real kernels' own finalize on Blackwell. Delete this entry with the module once the "
+        "FlashInfer floor ships the argument (unwind steps in the module docstring).",
+    ),
+    KernelEntry(
         name="batch_invariant_kernels",
         sources=("megatron/core/transformer/custom_layers/batch_invariant_kernels.py",),
         tests=(
@@ -1204,7 +1216,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_mxfp8_quantize_replays) or FlashInfer mxfp8_quantize / mm_mxfp8 / fused MoE, which need "
         "flashinfer on Blackwell. The clamped CUTLASS BF16/MXFP8 adapters are replayed "
         "by test_flashinfer_clamped_relu2_replays with top-k=1, including CUDA graphs; "
-        "the default atomic top-k finalize and routed backend are not covered by that test.",
+        "the default atomic top-k finalize and routed backend are not covered by that test. "
+        "flashinfer_mxfp8.py's valid-token-gated routing pack is replayed in "
+        "test_flashinfer_routing_pack_replays.",
     ),
     KernelEntry(
         name="inference_flashinfer_nvfp4_moe",
@@ -1223,6 +1237,23 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_inference_nvfp4_moe_layer_replays) and checked for batch invariance across batch "
         "sizes in test_flashinfer_nvfp4_moe_is_batch_invariant; all need FlashInfer >= 0.7.0 "
         "on Blackwell and are not replayed in CI.",
+    ),
+    KernelEntry(
+        name="inference_flashinfer_trtllm_bf16_moe",
+        sources=("megatron/core/inference/moe/flashinfer_trtllm_bf16.py",),
+        tests=(
+            K + "test_inference_kernels.py",
+            K + "test_flashinfer_active_tokens.py",
+            "tests/unit_tests/inference/test_flashinfer_trtllm_bf16.py",
+        ),
+        kind="dispatch",
+        training_path=False,
+        notes="FlashInfer trtllm_bf16_routed_moe on the shuffled BlockMajorK copy of the BF16 "
+        "expert stacks, fed by flashinfer_mxfp8.py's valid-token-gated routing pack. The kernel "
+        "combines each live token's experts in a fixed order, so it is replayed without "
+        "batch_invariant_mode in test_flashinfer_trtllm_bf16_moe_replays; the stand-in for its "
+        "device count is checked against the kernel's own finalize in "
+        "test_routed_emulation_matches_the_kernel_finalize. Both need FlashInfer on Blackwell.",
     ),
     KernelEntry(
         name="inference_request_seed_sampling",
