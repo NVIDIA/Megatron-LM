@@ -783,7 +783,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "fused recurrent decode, and the decode- and prefill-prepare kernels. The decode kernels are "
         "replayed both for one token per request and for a speculative step of several draft "
         "tokens, where the recurrence also writes per-draft-token state snapshots for rollback; "
-        "prefill-prepare is replayed for a single token and for a full 4096-token step.",
+        "prefill-prepare is replayed for a single token and for a full 4096-token step. "
+        "solve_tril is also replayed alone on one sequence whose row offsets pass 2**31 "
+        "elements (marked large).",
     ),
     KernelEntry(
         name="gated_delta_net",

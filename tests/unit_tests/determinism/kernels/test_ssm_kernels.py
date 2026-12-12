@@ -858,6 +858,41 @@ def test_chunk_gated_delta_product_varlen_replays(M):
     )
 
 
+@pytest.mark.large
+@pytest.mark.single_rank
+def test_solve_tril_replays_past_int32_row_offsets():
+    """Forward replay of ``solve_tril`` on one sequence of 524352 Householder-expanded rows at 64
+    heads (131088 tokens at 4 steps). Each forward-substitution loop of the last chunk loads rows
+    past 2**31 elements (row 524351 at 2147741696), which the kernel forms in int64;
+    ``ssm/ops/gdp/test_solve_tril_offsets.py`` checks the values. About 29 GiB."""
+    from megatron.core.ssm.ops.gdp.common import prepare_chunk_indices
+    from megatron.core.ssm.ops.gdp.solve_tril import solve_tril
+
+    rows, heads, bt = 131088 * 4, 64, 64
+    elements = rows * heads * bt
+    # fp32 A and the replay's copy of it, and three bf16 inverses, with 1 GiB to spare
+    nbytes = 2 * 4 * elements + 3 * 2 * elements + (1 << 30)
+    free = torch.cuda.mem_get_info()[0]
+    if free < nbytes:
+        pytest.skip(f"needs {nbytes / 2**30:.1f} GiB of free GPU memory, {free / 2**30:.1f} free")
+    seeded()
+    A = 0.05 * torch.randn(1, rows, heads, bt, device="cuda")
+    # strictly lower triangular inside each 64-row chunk, as chunk_scaled_dot_kkt_fwd produces
+    row_in_chunk = torch.arange(rows, device="cuda") % bt
+    A.mul_((torch.arange(bt, device="cuda") < row_in_chunk[:, None])[None, :, None, :])
+    cu_seqlens = torch.tensor([0, rows], dtype=torch.int32, device="cuda")
+    chunk_indices = prepare_chunk_indices(cu_seqlens, bt)
+
+    def fn(A):
+        return solve_tril(
+            A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=torch.bfloat16
+        )
+
+    assert_replays_bit_exact(
+        fn, (A,), backward=False, contention=True, what="solve_tril past int32 row offsets"
+    )
+
+
 @pytest.mark.parametrize("gate_in_kernel", [False, True])
 @pytest.mark.single_rank
 def test_fused_recurrent_gated_delta_rule_update_replays(gate_in_kernel):
