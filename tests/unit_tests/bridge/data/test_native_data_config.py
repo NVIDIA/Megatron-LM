@@ -1,0 +1,533 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""Bridge datasets with native recipe, validation, and dataloader configuration."""
+
+import json
+import subprocess
+import sys
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from megatron.bridge.data.base import DatasetBuildContext
+from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig, build_gpt_sft_split
+from megatron.bridge.data.builders.mock_gpt_sft import MockGPTSFTDatasetConfig
+from megatron.bridge.data.packing.parquet import write_packed_parquet
+from megatron.core.datasets.utils import Split
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer import TransformerConfig
+from megatron.training.config import (
+    DataConfig,
+    DataloaderConfig,
+    PretrainConfigContainer,
+    TokenizerConfig,
+)
+from megatron.training.datasets import data_samplers
+from megatron.training.datasets.providers import build_gpt_datasets
+from megatron.training.datasets.utils import get_training_data_sequence_length
+from megatron.training.models import GPTModelConfig
+from megatron.training.recipes.sft import _sft_common
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "megatron.bridge.conversion.model_bridge",
+        "megatron.bridge.conversion.auto_bridge",
+        "megatron.bridge.hf_pretrained.causal_lm",
+        "megatron.bridge.hf_pretrained.safe_config_loader",
+        "megatron.bridge.models",
+    ],
+)
+def test_conversion_registration_import_order(module):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import importlib; "
+            f"importlib.import_module({module!r}); "
+            "from megatron.bridge import AutoBridge; "
+            "from megatron.bridge.models import AutoBridge as ModelsAutoBridge; "
+            "from megatron.bridge.conversion.model_bridge import get_model_bridge; "
+            "assert AutoBridge is ModelsAutoBridge; "
+            "assert type(get_model_bridge('LlamaForCausalLM')).__name__ == 'LlamaBridge'",
+        ],
+        check=True,
+        timeout=120,
+    )
+
+
+def test_dataset_import_does_not_load_conversion_models():
+    # Use a fresh interpreter: other tests may already have registered models.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import importlib.abc
+import sys
+
+class BlockConversionModels(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "megatron.bridge.models":
+            raise RuntimeError("conversion models requested")
+
+class BlockOptionalDatasets(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "datasets":
+            raise ModuleNotFoundError("No module named 'datasets'")
+
+optional_datasets = BlockOptionalDatasets()
+sys.meta_path.insert(0, optional_datasets)
+sys.meta_path.insert(0, BlockConversionModels())
+from megatron.training.recipes.sft import _sft_common
+sys.meta_path.remove(optional_datasets)
+from megatron.bridge.data import EnergonDatasetConfig
+
+assert "megatron.bridge.models" not in sys.modules
+try:
+    from megatron.bridge import AutoBridge
+except RuntimeError as error:
+    assert str(error) == "conversion models requested"
+else:
+    raise AssertionError("AutoBridge must still load conversion models")
+""",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_sft_recipe_edits_validate_without_mutation_and_roundtrip():
+    cfg = _sft_common()
+    cfg.model = GPTModelConfig(
+        transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
+        vocab_size=128,
+        seq_length=256,
+    )
+    cfg.tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128)
+    cfg.data.dataset.seq_length = 64
+    cfg.data.dataset.offline_packing_specs.packed_sequence_size = 128
+    cfg.data.dataloader.num_workers = 0
+    cfg.data.dataloader.persistent_workers = True
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    restored.finalize()
+    assert isinstance(restored.data.dataset, GPTSFTDatasetConfig)
+    assert type(restored.data.dataloader) is DataloaderConfig
+    assert restored.data.dataset.sequence_length == 64
+    assert get_training_data_sequence_length(restored) == 128
+    assert restored.model.transformer.max_seq_length_per_sample == 128
+    assert not restored.data.dataloader.persistent_workers
+    # No loader settings leak into the saved dataset section, or tokenizer into either.
+    saved = restored.to_dict()["data"]
+    assert "num_workers" not in saved["dataset"]
+    assert "tokenizer" not in saved["dataset"]
+    restored.finalize()
+    assert restored.to_dict()["data"] == saved
+
+
+@pytest.mark.parametrize("packing", ["enable_in_batch_packing", "enable_global_batch_packing"])
+def test_global_batch_loader_is_rejected_before_building_packed_data(packing):
+    data = DataConfig(
+        dataset=GPTSFTDatasetConfig(seq_length=32, dataset_root="/data", **{packing: True}),
+        dataloader=DataloaderConfig(dataloader_type="batch"),
+    )
+    data.dataset.validate()  # Source/packing settings alone are valid.
+    with pytest.raises(ValueError, match="dataloader_type"):
+        data.validate()
+    data.dataloader.dataloader_type = "single"
+    if packing == "enable_in_batch_packing":
+        with pytest.raises(ValueError, match="does not support in-batch packing"):
+            data.validate()
+        return
+    before = deepcopy(data.to_cfg_dict())
+    data.validate()
+    assert data.to_cfg_dict() == before
+
+
+@pytest.mark.parametrize("pp", [1, 2])
+def test_fixed_sft_rows_match_execution_width(pp):
+    cfg = _sft_common()
+    cfg.model = GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            pipeline_model_parallel_size=pp,
+            pipeline_dtype=torch.float32,
+            max_seq_length_per_sample=128,
+        ),
+        vocab_size=128,
+        seq_length=256,
+    )
+    cfg.data.dataset = GPTSFTDatasetConfig(seq_length=64, dataset_root="/unused")
+    with pytest.raises(ValueError, match="Fixed-shape native datasets"):
+        cfg._validate_data_section()
+    cfg.model.transformer.max_seq_length_per_sample = 64
+    cfg._validate_data_section()
+    cfg.model.transformer.max_seq_length_per_sample = 128
+    cfg.model.transformer.variable_seq_lengths = True
+    cfg._validate_data_section()
+
+
+def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monkeypatch):
+    data = DataConfig(dataset=MockGPTSFTDatasetConfig(seq_length=16, vocab_size=128))
+    data.validate()
+    data.finalize()
+    data.bind_tokenizer(object())
+    monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
+    train, valid, test = build_gpt_datasets(
+        [8, 0, 0], data_config=data, built_on_rank=lambda **kwargs: True
+    )
+    assert len(train) == 8
+    assert valid is None and test is None
+    assert train.index_split == Split.train
+    assert train.split == "train"
+    assert len(train[0]["input_ids"]) <= 17
+
+
+def test_packed_sft_native_microbatch_loader_resumes_exactly(tmp_path, monkeypatch):
+    # Two documents per packed row; each row has distinct token IDs.
+    path = tmp_path / "train.idx.parquet"
+    rows = [
+        {
+            "input_ids": list(range(i * 20 + 1, i * 20 + 11)),
+            "loss_mask": [1] * 10,
+            "seq_start_id": [0, 5],
+        }
+        for i in range(12)
+    ]
+    write_packed_parquet(rows, path)
+    dataset = build_gpt_sft_split(
+        path,
+        tokenizer=SimpleNamespace(eos_id=0, eod=0, pad_id=0),
+        seq_length=16,
+        memmap_workers=1,
+        seed=5678,
+        packed_sequence_size=16,
+        pad_seq_to_mult=1,
+        dataset_kwargs={"pad_to_max_length": True},
+    )
+    dataset.split = Split.train
+    cfg = _sft_common()
+    cfg.model = SimpleNamespace(
+        transformer=SimpleNamespace(dynamic_context_parallel=False, sequence_packing_scheduler=None)
+    )
+    cfg.train.global_batch_size = 4
+    cfg.data.dataloader.num_workers = 0
+    cfg.data.dataloader.prefetch_factor = (
+        3  # Worker-only kwargs must not reach a zero-worker loader.
+    )
+    cfg.data.dataloader.multiprocessing_context = "spawn"
+    monkeypatch.setattr(data_samplers, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(data_samplers.mpu, "get_data_parallel_world_size", lambda: 2)
+    saved_rng = torch.get_rng_state()
+    first_rows = []
+    for rank in (0, 1):
+        monkeypatch.setattr(data_samplers.mpu, "get_data_parallel_rank", lambda: rank)
+        loader = data_samplers.build_pretraining_data_loader(dataset, 0)
+        iterator = iter(loader)
+        # Two microbatches per DP rank consume one four-sample training batch.
+        microbatches = [next(iterator), next(iterator)]
+        first_rows.extend(micro["tokens"][0, 0].item() for micro in microbatches)
+        assert all(micro["tokens"].shape == (1, 16) for micro in microbatches)
+        assert all("cu_seqlens_q" in micro for micro in microbatches)
+        assert all(micro["loss_mask"].dtype == torch.float32 for micro in microbatches)
+        assert all(
+            torch.equal(micro["cu_seqlens"], micro["cu_seqlens_q"]) for micro in microbatches
+        )
+        rest = list(iterator) + list(loader)  # Include the next epoch.
+        resumed = data_samplers.build_pretraining_data_loader(dataset, 4)
+        replay = list(resumed) + list(resumed)
+        assert len(rest) == len(replay)
+        for expected, actual in zip(rest, replay):
+            for key in ("tokens", "labels", "loss_mask", "cu_seqlens_q"):
+                assert torch.equal(expected[key], actual[key]), key
+    assert len(set(first_rows)) == 4  # The DP shards do not overlap.
+    assert torch.equal(torch.get_rng_state(), saved_rng)
+
+    # Global packing must run the SFT collator before the Core scheduler sees samples.
+    dataset.enable_global_batch_packing = True
+    cfg.data.dataset.enable_global_batch_packing = True
+    cfg.model.transformer.sequence_packing_scheduler = "dp_balanced"
+    samples = next(iter(data_samplers.build_pretraining_data_loader(dataset, 0)))
+    assert len(samples) == 2  # The two documents in the first physical packed row.
+    for sample in samples:
+        assert sample["tokens"].ndim == 1
+        assert sample["tokens"].shape == sample["labels"].shape == sample["loss_mask"].shape
+        assert sample["original_seq_len"] == 4
+        assert torch.equal(sample["labels"], sample["tokens"] + 1)
+
+
+def test_offline_packing_rejects_unpacked_test_split():
+    cfg = _sft_common()
+    cfg.data.dataset = GPTSFTDatasetConfig(
+        seq_length=cfg.data.dataset.seq_length,
+        dataset_root="/data",
+        enable_offline_packing=True,
+        offline_packing_specs=cfg.data.dataset.offline_packing_specs,
+        do_test=True,
+    )
+    with pytest.raises(ValueError, match="do_test=False"):
+        cfg.data.dataset.validate()
+
+
+def test_explicit_packed_alignment_is_not_rewritten(tmp_path):
+    path = tmp_path / "train.parquet"
+    write_packed_parquet(
+        [{"input_ids": [1, 2, 3, 4, 5], "loss_mask": [1] * 5, "seq_start_id": [0]}], path
+    )
+    cfg = _sft_common()
+    cfg.model = GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2, hidden_size=32, num_attention_heads=4, context_parallel_size=2
+        ),
+        vocab_size=128,
+        seq_length=2048,
+    )
+    cfg.tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128)
+    specs = cfg.data.dataset.offline_packing_specs
+    specs.packed_train_data_path = str(path)
+    specs.pad_seq_to_mult = 1
+    with pytest.raises(ValueError, match="Explicit packed artifacts"):
+        cfg.validate()
+    assert specs.pad_seq_to_mult == 1
+
+
+@pytest.mark.parametrize("kind", ["single", "cyclic"])
+def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, kind):
+    rows = [{"input": "ab", "output": "cd"}, {"input": "ef", "output": "gh"}]
+    for name in ("training", "validation", "test"):
+        (tmp_path / f"{name}.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
+    tokenizer = SimpleNamespace(
+        eos_id=0, eod=0, pad_id=0, tokenize=lambda text: [ord(c) for c in text]
+    )
+    config = GPTSFTDatasetConfig(dataset_root=str(tmp_path), seq_length=16, memmap_workers=1)
+    # Each rank's fixture directory needs its own indexes before distributed loading.
+    from megatron.bridge.data.datasets.utils import build_index_files
+
+    build_index_files(
+        [str(tmp_path / f"{name}.jsonl") for name in ("training", "validation", "test")],
+        newline_int=10,
+        workers=1,
+    )
+    loader_config = DataloaderConfig(dataloader_type=kind, num_workers=0)
+    train, valid, test = config.build_datasets(
+        DatasetBuildContext(8, 6, 4, tokenizer=tokenizer, dataloader=loader_config)
+    )
+    assert [len(ds) for ds in (train, valid, test)] == (
+        [8, 6, 4] if kind == "single" else [2, 2, 2]
+    )
+    cfg = _sft_common()
+    cfg.data = DataConfig(dataset=config, dataloader=loader_config)
+    cfg.train.micro_batch_size = 1
+    monkeypatch.setattr(data_samplers, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(data_samplers.mpu, "get_data_parallel_rank", lambda: 0)
+    monkeypatch.setattr(data_samplers.mpu, "get_data_parallel_world_size", lambda: 1)
+    resumed = list(data_samplers.build_pretraining_data_loader(train, 4))
+    assert len(resumed) == (4 if kind == "single" else 2)
+    assert all(batch["tokens"].shape == (1, 16) for batch in resumed)
+    _, full_valid, disabled = config.build_datasets(
+        DatasetBuildContext(0, None, 0, tokenizer=tokenizer, dataloader=loader_config)
+    )
+    assert len(full_valid) == 2 and disabled is None
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_short_native_batches_broadcast_and_flatten(tmp_path, packed):
+    from datasets import Dataset
+
+    from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+    from megatron.core.utils import flatten_batch_for_packed_sequences, get_batch_on_this_tp_rank
+    from tests.unit_tests.bridge.data.collators.test_sft import _TextChatTokenizer
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_distributed()
+    if torch.distributed.get_world_size() < 2:
+        pytest.skip("Requires at least two ranks for fixed-shape TP transport")
+    # Use one world group as TP, without changing the test suite's MPU fixture.
+    group = torch.distributed.group.WORLD
+    rank = torch.distributed.get_rank()
+    width, mbs = 64, 2
+    if packed:
+        path = tmp_path / "train.idx.parquet"
+        write_packed_parquet(
+            [{"input_ids": [1, 2, 3, 4, 5], "loss_mask": [1] * 5, "seq_start_id": [0]}], path
+        )
+        config = GPTSFTDatasetConfig(
+            dataset_root=str(tmp_path),
+            seq_length=width,
+            enable_offline_packing=True,
+            offline_packing_specs=PackedSequenceSpecs(
+                packed_sequence_size=width, packed_train_data_path=str(path), pad_seq_to_mult=None
+            ),
+            do_validation=False,
+            do_test=False,
+        )
+        tokenizer = SimpleNamespace(eos_id=0, eod=0, pad_id=0)
+        from dataclasses import replace
+
+        evaluation_config = replace(
+            config,
+            do_validation=True,
+            offline_packing_specs=replace(
+                config.offline_packing_specs,
+                packed_train_data_path=None,
+                packed_val_data_path=str(path),
+            ),
+        )
+        disabled, validation, _ = evaluation_config.build_datasets(
+            DatasetBuildContext(0, None, 0, tokenizer=tokenizer)
+        )
+        assert disabled is None and len(validation) == 1
+    else:
+        path = tmp_path / "chat.parquet"
+        Dataset.from_dict(
+            {"conversation": [[{"role": "assistant", "content": "hello"}]]}
+        ).to_parquet(str(path))
+        config = DirectHFSFTDatasetConfig(
+            seq_length=width,
+            source=HFDatasetSourceConfig(
+                path_or_dataset="parquet", split="train", load_kwargs={"data_files": str(path)}
+            ),
+            do_validation=False,
+            do_test=False,
+        )
+        tokenizer = _TextChatTokenizer()
+    dataset, _, _ = config.build_datasets(DatasetBuildContext(2, 0, 0, tokenizer=tokenizer))
+    batch = config.collate_batch(dataset, [dataset[0], dataset[1]])
+    assert batch["tokens"].shape == (mbs, width)
+    keys = (
+        "tokens",
+        "labels",
+        "loss_mask",
+        "position_ids",
+        "attention_mask",
+        "cu_seqlens",
+        "cu_seqlens_padded",
+        "max_seqlen",
+    )
+    transmitted = (
+        {key: batch[key].cuda() if batch.get(key) is not None else None for key in keys}
+        if rank == 0
+        else {}
+    )
+    transmitted = get_batch_on_this_tp_rank(
+        transmitted,
+        broadcast_src_rank=0,
+        broadcast_group=group,
+        has_cu_seqlens=packed,
+        dynamic_cp=False,
+        create_attention_mask_in_dataloader=False,
+        cp_size=1,
+        tp_rank=rank,
+        micro_batch_size=mbs,
+        seq_length=width,
+        mtp_on_this_rank=False,
+        pipeline_model_parallel_size=1,
+        is_pipeline_first_stage=True,
+        is_pipeline_last_stage=True,
+    )
+    assert torch.equal(transmitted["tokens"].cpu(), batch["tokens"])
+    flattened = flatten_batch_for_packed_sequences(transmitted)
+    assert flattened["tokens"].shape == ((1, mbs * width) if packed else (mbs, width))
+    if packed:
+        assert flattened["cu_seqlens"][0, -1].item() == mbs * width
+
+
+def test_hf_rewrite_invalidates_external_jsonl_indexes(tmp_path, monkeypatch):
+    from megatron.bridge.data.builders import gpt_sft
+    from megatron.bridge.data.datasets.utils import _JSONLMemMapDataset, build_index_files
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+
+    index_dir = str(tmp_path / "external-index")
+    config = GPTSFTDatasetConfig(
+        seq_length=16,
+        hf_dataset=HFDatasetSourceConfig(path_or_dataset="json", split="train"),
+        hf_output_root=str(tmp_path),
+        hf_rewrite=True,
+        do_validation=False,
+        do_test=False,
+        dataset_kwargs={"index_mapping_dir": index_dir},
+    )
+    rows = [{"input": "one", "output": "two"}, {"input": "three", "output": "four"}]
+    monkeypatch.setattr(gpt_sft, "_load_hf_examples", lambda *args: rows)
+    path = str(tmp_path / "training.jsonl")
+    for replacement in (
+        rows,
+        [{"input": "longer input" * i, "output": str(i)} for i in range(1, 4)],
+    ):
+        rows = replacement
+        gpt_sft.materialize_hf_dataset(config, tmp_path)
+        build_index_files([path], newline_int=10, workers=1, index_mapping_dir=index_dir)
+        dataset = _JSONLMemMapDataset([path], workers=1, index_mapping_dir=index_dir)
+        assert len(dataset) == len(rows)
+        assert [dataset[index] for index in range(len(dataset))] == rows
+        del dataset
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_hf_rewrite_invalidates_global_sample_maps(tmp_path, monkeypatch, external):
+    from megatron.bridge.data.builders import gpt_sft
+    from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+    from megatron.core.datasets.utils import compile_helpers
+
+    if torch.distributed.is_initialized():
+        if torch.distributed.get_rank() == 0:
+            compile_helpers()
+        torch.distributed.barrier()
+    else:
+        compile_helpers()
+
+    # Each distributed test rank has its own source directory and cache.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(gpt_sft, "get_rank_safe", lambda: 0)
+    index_dir = tmp_path / "indexes" if external else tmp_path
+    index_dir.mkdir(exist_ok=True)
+    sentinel = (
+        index_dir / "other_dataset.jsonl_other_dataset.jsonl_indexmap_6mns_14msl_0.00ssp_1234s.npy"
+    )
+    sentinel.write_bytes(b"another split")
+    config = GPTSFTDatasetConfig(
+        seq_length=16,
+        hf_dataset=HFDatasetSourceConfig(path_or_dataset="json", split="train"),
+        preprocessing=PromptCompletionSFTPreprocessingConfig(
+            prompt_column="input", completion_column="output", separator=" "
+        ),
+        hf_output_root=str(tmp_path),
+        hf_rewrite=True,
+        do_validation=False,
+        do_test=False,
+        memmap_workers=1,
+        dataset_kwargs={
+            "global_sample_mapping": True,
+            "index_mapping_dir": str(index_dir) if external else None,
+        },
+    )
+    tokenizer = SimpleNamespace(
+        eos_id=0, eod=0, pad_id=0, tokenize=lambda text: [ord(c) for c in text]
+    )
+    rows = [{"input": str(i), "output": "answer"} for i in range(3)]
+    monkeypatch.setattr(gpt_sft, "_load_hf_examples", lambda *args: rows)
+    context = DatasetBuildContext(
+        6, 0, 0, tokenizer=tokenizer, dataloader=DataloaderConfig(dataloader_type="single")
+    )
+    first, _, _ = config.build_datasets(context)
+    assert set(first.samples_mapping[:, 0]) == {0, 1, 2}
+    del first
+    rows = rows[:1]
+    second, _, _ = config.build_datasets(context)
+    assert len(second) == 6
+    assert set(second.samples_mapping[:, 0]) == {0}
+    assert all(second[index]["input_ids"] for index in range(6))
+    assert sentinel.read_bytes() == b"another split"

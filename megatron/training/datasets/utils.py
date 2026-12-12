@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from megatron.core.datasets.blended_megatron_dataset_config import BlendedMegatronDatasetConfig
 from megatron.core.datasets.utils import get_blend_from_list
 from megatron.core.msc_utils import maybe_msc
+from megatron.training.datasets.base import DatasetConfig
 
 if TYPE_CHECKING:
     from megatron.training.config import PretrainConfigContainer
@@ -75,10 +76,12 @@ def get_blend_and_blend_per_split(
     return blend, blend_per_split
 
 
-def get_dataset_input_length(dataset: BlendedMegatronDatasetConfig) -> int:
+def get_dataset_input_length(dataset: BlendedMegatronDatasetConfig | DatasetConfig) -> int:
     """Return a dataset's output row width, using the derived physical pack width for SFT."""
     from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 
+    if isinstance(dataset, DatasetConfig):
+        return dataset.output_sequence_length
     if isinstance(dataset, SFTDatasetConfig):
         return dataset.packed_sequence_length or dataset.sequence_length
     return dataset.sequence_length
