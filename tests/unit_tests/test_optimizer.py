@@ -741,8 +741,10 @@ def test_chained_optimizer_get_parameters():
     assert result == opt1.params + opt2.params + opt3.params
 
 
-def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped():
-    """Test ChainedOptimizer reports skipped large-gradient updates as unsuccessful."""
+@pytest.mark.parametrize("dsa_indexer_clip_grad", [None, 0.5])
+def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped(dsa_indexer_clip_grad):
+    """Test ChainedOptimizer reports skipped large-gradient updates as unsuccessful,
+    including when the DSA indexer gradients are clipped separately."""
     from megatron.core import parallel_state
 
     class MockOptimizer:
@@ -760,6 +762,12 @@ def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped():
 
         def get_grad_norm(self):
             return 2.0
+
+        def get_dsa_split_parameters(self):
+            return [], [self.param]
+
+        def get_dsa_split_grad_norms(self):
+            return 0.0, 2.0
 
         def get_parameters(self):
             return [self.param]
@@ -779,7 +787,9 @@ def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped():
 
     Utils.initialize_model_parallel()
     try:
-        config = OptimizerConfig(clip_grad=0.0, grad_norm_skip_threshold=1.0)
+        config = OptimizerConfig(
+            clip_grad=0.0, grad_norm_skip_threshold=1.0, dsa_indexer_clip_grad=dsa_indexer_clip_grad
+        )
         param = torch.nn.Parameter(torch.ones(2, 2, device='cuda'))
         param.grad = torch.ones_like(param)
         optimizer = MockOptimizer(param, config)
@@ -796,44 +806,49 @@ def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped():
         Utils.destroy_model_parallel()
 
 
-def test_chained_optimizer_does_not_skip_update_for_large_mtp_grads():
+@pytest.mark.parametrize("dsa_indexer_clip_grad", [None, 0.5])
+def test_chained_optimizer_does_not_skip_update_for_large_mtp_grads(dsa_indexer_clip_grad):
     """MTP grad magnitude does not influence the grad-norm skip check.
 
     The skip threshold is evaluated against the main gradient norm only.
     Even when MTP grads produce a norm far above the skip threshold, the
-    update proceeds as long as the main norm is within bounds.
+    update proceeds as long as the main norm is within bounds. This also holds
+    when the DSA indexer grads are clipped separately, where the reported grad
+    norm comes from the DSA split norms and so includes the MTP grads.
     """
     from megatron.core import parallel_state
 
     class MockOptimizer:
-        """Mock that exposes real MTP grads for group-norm computation."""
+        """Mock whose grad-norm helpers are MegatronOptimizer's own."""
 
-        def __init__(self, main_param, mtp_param, config):
+        _filter_grads_for_norm = MegatronOptimizer._filter_grads_for_norm
+        get_grads_for_grad_norm = MegatronOptimizer.get_grads_for_grad_norm
+        get_grad_norm = MegatronOptimizer.get_grad_norm
+        has_grad_norm_group = MegatronOptimizer.has_grad_norm_group
+        get_dsa_split_parameters = MegatronOptimizer.get_dsa_split_parameters
+        get_dsa_split_grad_norms = MegatronOptimizer.get_dsa_split_grad_norms
+
+        def __init__(self, main_param, indexer_param, mtp_param, config):
             self.config = config
-            self.main_param = main_param
-            self.mtp_param = mtp_param
-            self.param_groups = [{"params": [main_param, mtp_param]}]
+            self.params = [main_param, indexer_param, mtp_param]
+            self.optimizer = SimpleNamespace(
+                param_groups=[
+                    {"params": [main_param, mtp_param], "is_dsa_indexer": False},
+                    {"params": [indexer_param], "is_dsa_indexer": True},
+                ]
+            )
+            self.param_groups = self.optimizer.param_groups
             self.step_called = False
             self.is_stub_optimizer = False
 
         def prepare_grads(self):
             return False
 
-        def get_grad_norm(self):
-            # Main grad norm safely below grad_norm_skip_threshold.
-            return 0.5
-
         def get_parameters(self):
-            return [self.main_param, self.mtp_param]
+            return self.params
 
         def get_grad_stats_parallel_group(self):
             return parallel_state.get_model_parallel_group()
-
-        def has_grad_norm_group(self, grad_norm_group):
-            return True
-
-        def get_grads_for_grad_norm(self, grad_norm_group=None):
-            return [self.mtp_param.grad]
 
         def step_with_ready_grads(self):
             self.step_called = True
@@ -842,15 +857,22 @@ def test_chained_optimizer_does_not_skip_update_for_large_mtp_grads():
     Utils.initialize_model_parallel()
     try:
         skip_threshold = 1.0
-        config = OptimizerConfig(clip_grad=1.0, grad_norm_skip_threshold=skip_threshold)
+        config = OptimizerConfig(
+            clip_grad=1.0,
+            grad_norm_skip_threshold=skip_threshold,
+            dsa_indexer_clip_grad=dsa_indexer_clip_grad,
+        )
+        # Main grad norm 0.5 and indexer grad norm 0.25: the main norm is below the threshold.
         main_param = torch.nn.Parameter(torch.ones(2, 2, device='cuda'))
         main_param.grad = torch.full_like(main_param, 0.25)
+        indexer_param = torch.nn.Parameter(torch.ones(2, 2, device='cuda'))
+        indexer_param.grad = torch.full_like(indexer_param, 0.125)
         mtp_param = torch.nn.Parameter(torch.ones(2, 2, device='cuda'))
         mtp_param.grad_norm_group = 'mtp'
-        # MTP grad norm (~20) is far above skip_threshold (1.0).
+        # MTP grad norm (20) is far above skip_threshold (1.0).
         mtp_param.grad = torch.full_like(mtp_param, 10.0)
 
-        optimizer = MockOptimizer(main_param, mtp_param, config)
+        optimizer = MockOptimizer(main_param, indexer_param, mtp_param, config)
         chained_optimizer = ChainedOptimizer([optimizer])
 
         update_successful, grad_norm, num_zeros_in_grad = chained_optimizer.step()
@@ -861,6 +883,11 @@ def test_chained_optimizer_does_not_skip_update_for_large_mtp_grads():
         # ... yet the update was not skipped, because skip uses the main norm only.
         assert update_successful is True
         assert optimizer.step_called is True
+        # The reported grad norm is unchanged: with DSA clipping it still includes MTP.
+        if dsa_indexer_clip_grad is None:
+            assert grad_norm == pytest.approx((0.5**2 + 0.25**2) ** 0.5)
+        else:
+            assert grad_norm == pytest.approx((0.5**2 + 0.25**2 + 20.0**2) ** 0.5)
     finally:
         Utils.destroy_model_parallel()
 
