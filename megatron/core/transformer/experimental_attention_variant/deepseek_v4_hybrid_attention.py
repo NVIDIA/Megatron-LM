@@ -31,7 +31,7 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import c
 from megatron.core.transformer.experimental_attention_variant.dsa_kernels import (
     use_fused_dsa_kernels,
 )
-from megatron.core.transformer.spec_utils import ModuleSpec, build_module
+from megatron.core.transformer.spec_utils import ModuleSpec, build_module, get_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import get_pg_size, is_te_min_version
@@ -164,6 +164,10 @@ class DSv4HybridSelfAttentionSubmodules:
 class DSv4HybridAttention(Attention):
     """DeepSeek-v4 Hybrid Attention layer."""
 
+    @staticmethod
+    def _uses_compressed_yarn(compress_ratio):
+        return compress_ratio > 1
+
     def __init__(
         self,
         config: MLATransformerConfig,
@@ -248,7 +252,7 @@ class DSv4HybridAttention(Attention):
                     f"{ratio_idx + 1} entries, got {len(self.config.csa_compress_ratios)}."
                 )
             compress_ratio = self.config.csa_compress_ratios[ratio_idx]
-        use_compressed_yarn = compress_ratio > 1
+        use_compressed_yarn = self._uses_compressed_yarn(compress_ratio)
         rope_base = (
             self.config.csa_compress_rotary_base if use_compressed_yarn else self.config.rotary_base
         )
@@ -486,6 +490,7 @@ class DSv4HybridAttention(Attention):
         sequence_len_offset=None,
         *,
         inference_params=None,
+        **core_attention_kwargs,
     ):
         """Forward pass for DeepSeek-v4 Hybrid Attention"""
         assert (
@@ -598,6 +603,7 @@ class DSv4HybridAttention(Attention):
                 boundary_hidden=boundary_hidden,
                 boundary_kv=boundary_kv,
                 out_rope=out_rope,
+                **core_attention_kwargs,
             )
         forced_released_tensors = [query, key, value]
         if boundary_kv is not None:
@@ -882,10 +888,15 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         )
 
         q_down_proj_kwargs = {}
-        if submodules.linear_q_down_proj in [TELinear]:
+        # The backend supplies a duplicated linear projection. Only TE requires
+        # an explicit parallel-mode selector; other builders own that contract.
+        q_down_proj_module = get_module(submodules.linear_q_down_proj)
+        if (
+            TELinear is not None
+            and isinstance(q_down_proj_module, type)
+            and issubclass(q_down_proj_module, TELinear)
+        ):
             q_down_proj_kwargs['parallel_mode'] = 'duplicated'
-        else:
-            raise ValueError(f"Unsupported linear_q_down_proj: {submodules.linear_q_down_proj}")
 
         self.linear_q_down_proj = build_module(
             submodules.linear_q_down_proj,
@@ -944,6 +955,10 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             config=self.config,
             eps=self.config.attention_latent_norm_epsilon,
         )
+
+    def _normalize_projected_query(self, query):
+        q_norm = _q_rms_norm_deterministic if self.config.deterministic_mode else _q_rms_norm
+        return q_norm(query, self.config.layernorm_epsilon)
 
     def get_query_key_value_tensors(
         self,
@@ -1073,8 +1088,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
 
             # q: [num_tokens, n, q_head_dim]
             q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
-            q_norm = _q_rms_norm_deterministic if self.config.deterministic_mode else _q_rms_norm
-            q = q_norm(q, self.config.layernorm_epsilon)
+            q = self._normalize_projected_query(q)
 
             boundary_rows = 0
             if boundary_kv_compressed is not None:

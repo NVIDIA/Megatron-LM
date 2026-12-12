@@ -30,6 +30,7 @@ from .fused_sparse_attention import (
 )
 from .fused_sparse_attention import _get_topk_alignment as get_flash_mla_topk_alignment
 from .fused_sparse_attention import _kl_loss_from_dense_scores
+from .thd_utils import padding_rows, restore_rows_, save_rows, zero_rows_
 
 _DSA: Any = None
 
@@ -133,6 +134,7 @@ class CSASparseAttnFunc(torch.autograd.Function):
         q_padding_mask: Tensor | None = None,
         out_rope: Optional[OutputRopeParams] = None,
         deterministic: bool = False,
+        max_padding_rows: int | None = None,
     ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
         """Run FlashMLA sparse-attention forward and save tensors for backward."""
         if q_padding_mask is not None:
@@ -159,6 +161,17 @@ class CSASparseAttnFunc(torch.autograd.Function):
             topk_length = topk_length.clone()
             if q_padding_mask is not None:
                 topk_length.masked_fill_(q_padding_mask, 1)
+        ctx.pad_rows = None
+        if q_padding_mask is not None:
+            # This Function owns out: clear undefined padding without retaining
+            # another full output allocation outside the autograd boundary.
+            if out.is_contiguous():
+                ctx.pad_rows = padding_rows(q_padding_mask, max_padding_rows)
+            if ctx.pad_rows is not None:
+                # Touch only the padding rows; backward reuses their indices.
+                zero_rows_(out, *ctx.pad_rows)
+            else:
+                out.masked_fill_(q_padding_mask[:, None, None], 0)
         if out_rope is not None:
             out_rope.apply_(out)
         ctx.out_rope = out_rope
@@ -189,9 +202,28 @@ class CSASparseAttnFunc(torch.autograd.Function):
         else:
             q, kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
 
+        restore = ()
         if ctx.q_padding_mask is not None:
-            dO = dO.masked_fill(ctx.q_padding_mask[:, None, None], 0)
-            lse = lse.masked_fill(ctx.q_padding_mask[:, None], 0)
+            if ctx.pad_rows is not None:
+                rows, keep = ctx.pad_rows
+                if q.is_contiguous():
+                    # mla_up_proj recompute refills q, zeroed in place by csa2, with raw
+                    # padding rows, which backward scores against lse 0 (exp can overflow).
+                    zero_rows_(q, rows, keep)
+                else:
+                    q = q.masked_fill(ctx.q_padding_mask[:, None, None], 0)
+                # Zero dO/lse padding rows in place for the kernel and restore them after
+                # it: the incoming gradient may be shared with another autograd consumer,
+                # and lse is this Function's saved tensor.
+                dO, lse = dO.contiguous(), lse.contiguous()
+                restore = tuple((t, save_rows(t, rows)) for t in (dO, lse))
+                zero_rows_(dO, rows, keep)
+                zero_rows_(lse, rows, keep)
+            else:
+                # Recompute may have refilled q with the unmasked projection.
+                q = q.masked_fill(ctx.q_padding_mask[:, None, None], 0)
+                dO = dO.masked_fill(ctx.q_padding_mask[:, None, None], 0)
+                lse = lse.masked_fill(ctx.q_padding_mask[:, None], 0)
         out, dO = undo_output_rope_for_backward(ctx.out_rope, out, dO)
         dq, dkv, d_sink = _csa_sparse_attention_backward(
             q,
@@ -205,7 +237,9 @@ class CSASparseAttnFunc(torch.autograd.Function):
             topk_length=ctx.topk_length,
             deterministic=ctx.deterministic,
         )
-        return (dq, dkv, d_sink, None, None, None, None, None, None, None, None)[
+        for tensor, saved in restore:
+            restore_rows_(tensor, rows, saved)
+        return (dq, dkv, d_sink, None, None, None, None, None, None, None, None, None)[
             : ctx.num_forward_inputs
         ]
 
@@ -221,6 +255,7 @@ def csa_sparse_attn(
     q_padding_mask=None,
     out_rope=None,
     deterministic: bool = False,
+    max_padding_rows: int | None = None,
 ):
     """Run fused attention for flat packed Q/KV and physical indices."""
     if query.ndim != 3 or kv.ndim != 2:
@@ -241,6 +276,7 @@ def csa_sparse_attn(
         q_padding_mask,
         out_rope,
         deterministic,
+        max_padding_rows,
     )
     return out.flatten(1)
 
@@ -560,6 +596,8 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         ctx.indexer_k_reduce_scatter_state = indexer_k_reduce_scatter_state
         ctx.compressed_kv_reduce_scatter_state = compressed_kv_reduce_scatter_state
         ctx.indexer_grad_is_sequence_major = not sparse_loss
+        if q_padding_mask is not None:
+            out_flat.masked_fill_(q_padding_mask[:, None, None], 0)
         if out_rope is not None:
             out_rope.apply_(out_flat)
         ctx.out_rope = out_rope
