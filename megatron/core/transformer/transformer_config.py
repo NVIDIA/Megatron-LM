@@ -1265,6 +1265,13 @@ class TransformerConfig(ModelParallelConfig):
     router replay, and not with moe_router_pre_softmax (softmax scores); all other calls take the
     unfused path."""
 
+    moe_router_defer_global_aux_loss: bool = False
+    """Overlap the global aux loss all-reduce with the rest of the forward pass. Each micro-batch's
+    loss and the gradients are the same as with the flag off (bitwise with deterministic kernels).
+    Applies only to training forwards that run the whole MoE layer in one call, outside CUDA-graph
+    capture and warmup. If the router is recomputed (full or ``moe`` recompute), the all-reduce
+    starts in the recomputed forward and the gain can be smaller."""
+
     moe_apply_probs_on_input: bool = False
     """Apply probs on input of experts instead of applying after activation and glu."""
 
@@ -3363,6 +3370,23 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "moe_expert_capacity_factor only works with aux_loss, "
                     "seq_aux_loss, global_aux_loss or none load balancing"
+                )
+
+        if self.moe_router_defer_global_aux_loss:
+            load_balancing_types = (
+                self.moe_router_load_balancing_type
+                if isinstance(self.moe_router_load_balancing_type, list)
+                else [self.moe_router_load_balancing_type]
+            )
+            if "global_aux_loss" not in load_balancing_types:
+                raise ValueError(
+                    "moe_router_defer_global_aux_loss requires the global_aux_loss load balancing"
+                )
+            if self.overlap_moe_expert_parallel_comm or self.moe_megakernel_backend is not None:
+                warnings.warn(
+                    "moe_router_defer_global_aux_loss has no effect with "
+                    "overlap_moe_expert_parallel_comm or moe_megakernel_backend; the global aux "
+                    "loss all-reduce stays synchronous"
                 )
 
         if self.moe_pad_expert_input_to_capacity:
