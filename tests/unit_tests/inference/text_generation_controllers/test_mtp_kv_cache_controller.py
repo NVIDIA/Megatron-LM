@@ -2037,7 +2037,9 @@ class TestExpertParallelForwardParity:
 
         controller = _make_controller(context, model, sp_enabled=sp_enabled, tp_size=tp_size)
         controller.num_mtp_depths = num_mtp_depths
-        controller.model_config.expert_model_parallel_size = 2
+        # Two replicas share the MoE collectives: an EP group inside one TP group would hold a
+        # single replica, whose ranks are never idle while a peer runs a forward.
+        controller.model_config.expert_model_parallel_size = 2 * tp_size
         controller._mtp_resolved_padded_count = (tp_size if sp_enabled else 2) if graphed else None
 
         patches = _identity_sp_patches()
