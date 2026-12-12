@@ -90,6 +90,7 @@ try:
         preprocess_state_dict_for_uneven_dtensor,
     )
     from megatron.core.transformer.fsdp_dtensor_checkpoint import (
+        get_model_ep_rank_and_size,
         handle_experts_in_state_dict,
         handle_fp8_extra_state_case,
         handle_mla_down_proj_in_state_dict,
@@ -584,9 +585,11 @@ def read_metadata(tracker_filename):
 
     # Get the max iteration retrieved across the ranks.
     if torch.distributed.is_initialized():
-        iters_cuda = torch.tensor([iteration], dtype=torch.long, device='cuda')
-        torch.distributed.all_reduce(iters_cuda, op=torch.distributed.ReduceOp.MAX)
-        max_iter = iters_cuda[0].item()
+        # Gloo, as in the checkpoint converter's single-process group, reduces CPU tensors.
+        device = "cpu" if torch.distributed.get_backend() == "gloo" else "cuda"
+        iters = torch.tensor([iteration], dtype=torch.long, device=device)
+        torch.distributed.all_reduce(iters, op=torch.distributed.ReduceOp.MAX)
+        max_iter = iters[0].item()
 
         # We should now have all the same iteration.
         # If not, print a warning and chose the maximum
@@ -2149,8 +2152,9 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     # layout used on disk. No-op for unfused models.
     apply(handle_mla_down_proj_in_state_dict)
     if config.num_moe_experts:
+        ep_rank, ep_size = get_model_ep_rank_and_size(model)
         state_dict['model'] = handle_experts_in_state_dict(
-            state_dict['model'], config.num_moe_experts
+            state_dict['model'], config.num_moe_experts, ep_rank=ep_rank, ep_size=ep_size
         )
     # Rename the MTP inner layer to the name used on disk. Runs last because the handlers
     # above resolve keys against live module paths, which still use the new name.
@@ -2867,6 +2871,16 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
             _set_arg('pipeline_model_parallel_size', force=True)
             _set_arg('virtual_pipeline_model_parallel_size', force=True)
             _set_arg('num_layers_per_virtual_pipeline_stage')
+            # The layer split across those stages: the saved model must be rebuilt stage by stage
+            # with the layers each stage held. A hybrid layer pattern carries its own split, and
+            # validation rejects these arguments next to it.
+            if getattr(args, 'hybrid_layer_pattern', None) is None:
+                _set_arg('num_virtual_stages_per_pipeline_rank')
+                _set_arg('pipeline_model_parallel_layout', force=True)
+                _set_arg('decoder_first_pipeline_num_layers', force=True)
+                _set_arg('decoder_last_pipeline_num_layers', force=True)
+                _set_arg('account_for_embedding_in_pipeline_split', force=True)
+                _set_arg('account_for_loss_in_pipeline_split', force=True)
             _set_arg('expert_model_parallel_size', force=True)
 
     return args, checkpoint_args
