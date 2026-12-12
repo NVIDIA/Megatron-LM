@@ -759,13 +759,21 @@ def exchange_loaded_tensors_broadcast(
             if parallelization_group == None
             else torch.distributed.get_global_rank(parallelization_group, rank)
         )
+        # NCCL does not support E8M0. Exchange a byte view while keeping the
+        # original dtype in the loaded state dict.
+        broadcast_tensor = (
+            local_ten.view(torch.uint8)
+            if local_ten.dtype == getattr(torch, "float8_e8m0fnu", None)
+            else local_ten
+        )
         # We can do async_op=True only if there is no CPU-copy follow-up
         torch.distributed.broadcast(
-            local_ten,
+            broadcast_tensor,
             src=global_src_rank,
             group=parallelization_group,
             async_op=orig_device is None,
         )
+        del broadcast_tensor
         # Move tensor back to CPU if originally was on CPU
         if orig_device is not None:
             all_loaded_tensors[shard_id] = local_ten.to(orig_device)
