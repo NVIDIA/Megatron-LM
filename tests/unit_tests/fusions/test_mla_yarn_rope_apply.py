@@ -849,6 +849,61 @@ def test_rotary_q_inplace_conversion_loads_before_stores(
         torch.testing.assert_close(actual, control, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not HAVE_TRITON, reason="Triton not available")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("input_format", ["sbhd", "thd"])
+def test_q_rope_backward_leaves_shared_gradient_unchanged(input_format):
+    """An addition passes the same gradient tensor to both operands, so it must stay unmodified."""
+    grad, cos, sin, token_idx, q_dim, batch_size, _, cu_seqlens = _q_inplace_test_data(
+        input_format, emb_dim=64
+    )
+    emb_dim = grad.shape[-1] - q_dim
+    expected_q_grad = _q_inplace_torch_reference(grad, cos, sin, token_idx, q_dim, "backward")
+    if input_format == "sbhd":
+        grad = grad.view(-1, batch_size, *grad.shape[1:])
+        expected_q_grad = expected_q_grad.view(grad.shape)
+    q = torch.randn_like(grad, requires_grad=True)
+    other = torch.randn_like(grad, requires_grad=True)
+
+    # Created before the RoPE call, so autograd runs its backward after the RoPE backward.
+    sibling = other * 2
+    query = fused_mla_rope_out_of_place(q, cos, sin, q_dim, emb_dim, cu_seqlens_q=cu_seqlens)
+    (query + sibling).backward(grad.clone())
+
+    torch.testing.assert_close(other.grad, grad * 2, rtol=0, atol=0)
+    torch.testing.assert_close(q.grad.float(), expected_q_grad.float(), **dtype_tols(grad.dtype))
+
+
+@pytest.mark.skipif(not HAVE_TRITON, reason="Triton not available")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_thd_backward_accepts_broadcast_gradients():
+    """``.sum().backward()`` gives each output an expanded gradient with all-zero strides."""
+    q, cos, sin, _, nope_dim, _, _, cu_seqlens = _q_inplace_test_data("thd", emb_dim=64)
+    total_seqlen, heads, _ = q.shape
+    emb_dim, v_dim = q.shape[-1] - nope_dim, 128
+    kv = torch.randn(total_seqlen, heads, nope_dim + v_dim, dtype=q.dtype, device="cuda")
+    k_pos_emb = torch.randn(total_seqlen, 1, emb_dim, dtype=q.dtype, device="cuda")
+
+    def input_grads(broadcast):
+        inputs = [t.clone().requires_grad_() for t in (q, kv, k_pos_emb)]
+        query = fused_mla_rope_out_of_place(
+            inputs[0], cos, sin, nope_dim, emb_dim, cu_seqlens_q=cu_seqlens
+        )
+        key, value = fused_mla_rope_kv_split(
+            inputs[1], inputs[2], cos, sin, emb_dim, nope_dim, v_dim, cu_seqlens_kv=cu_seqlens
+        )
+        outputs = (query, key, value)
+        if broadcast:
+            torch.autograd.backward([out.sum() for out in outputs])
+        else:
+            torch.autograd.backward(outputs, [torch.ones_like(out) for out in outputs])
+        return [t.grad for t in inputs]
+
+    names = ("q grad", "kv grad", "k_pos_emb grad")
+    for name, got, want in zip(names, input_grads(broadcast=True), input_grads(broadcast=False)):
+        torch.testing.assert_close(got, want, rtol=0, atol=0, msg=lambda m, n=name: f"{n}: {m}")
+
+
 @pytest.mark.experimental
 @pytest.mark.internal
 @pytest.mark.skipif(not is_torch_min_version("2.5.0"), reason="Requires PyTorch >= 2.5.0")
