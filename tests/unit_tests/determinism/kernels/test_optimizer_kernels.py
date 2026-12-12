@@ -13,6 +13,8 @@ import torch
 
 from megatron.core.optimizer import (
     Adam,
+    ChainedOptimizer,
+    FP32Optimizer,
     OptimizerConfig,
     _get_param_groups,
     get_standard_config_overrides,
@@ -102,6 +104,68 @@ class TestGradNormAndClip:
                 continue
             for j, (a, b) in enumerate(zip(ref, got)):
                 assert bytes_equal(a, b), f"clipped grad {j} differs on replay {i}"
+
+    @pytest.mark.parametrize("main_above_threshold", [False, True])
+    def test_chained_dsa_clip_step_replays(self, main_above_threshold):
+        """Replay a ChainedOptimizer step on the DSA split-clipping path with a skip threshold.
+
+        The DSA split norms, which include the separately normalized MTP grads, drive clipping
+        and the reported norm; the skip decision uses the main norm, which excludes them. The MTP
+        grads put the DSA norm far above the threshold, so only the main norm decides: below it,
+        every replay updates; above it, every replay skips and leaves params and state untouched.
+        """
+        seeded()
+        main_grads, indexer_grads, mtp_grads = _grads(num=32), _grads(num=8, seed=8), _grads(8, 9)
+        mtp_grads = [100 * g for g in mtp_grads]
+        main_norm = float(get_grad_norm_fp32(main_grads + indexer_grads))
+        threshold = main_norm / 2 if main_above_threshold else main_norm * 2
+        assert float(get_grad_norm_fp32(mtp_grads)) > threshold
+        params0 = [torch.randn_like(g) for g in main_grads + indexer_grads + mtp_grads]
+        config = OptimizerConfig(
+            optimizer="adam",
+            lr=1e-3,
+            clip_grad=1.0,
+            dsa_indexer_clip_grad=0.5,
+            grad_norm_skip_threshold=threshold,
+        )
+
+        def run_step():
+            params = [torch.nn.Parameter(p.clone()) for p in params0]
+            for p, g in zip(params, main_grads + indexer_grads + mtp_grads):
+                p.grad = g.clone()
+            main, indexer, mtp = params[:32], params[32:40], params[40:]
+            for p in mtp:
+                p.grad_norm_group = "mtp"
+            children = []
+            for half in (slice(None, None, 2), slice(1, None, 2)):
+                groups = [
+                    {"params": main[half] + mtp[half], "is_dsa_indexer": False},
+                    {"params": indexer[half], "is_dsa_indexer": True},
+                ]
+                children.append(FP32Optimizer(Adam(groups, lr=config.lr), config, None))
+            chained = ChainedOptimizer(children)
+            with RacingStreams():
+                update_successful, grad_norm, _ = chained.step()
+            torch.cuda.synchronize()
+            assert update_successful is not main_above_threshold
+            out = [torch.tensor(float(grad_norm), dtype=torch.float64)]
+            out += [p.detach().clone() for p in params] + [p.grad.clone() for p in params]
+            for child in children:
+                for p in params:
+                    state = child.optimizer.state.get(p, {})
+                    out += [state[k].clone() for k in sorted(state) if torch.is_tensor(state[k])]
+            return out
+
+        ref = run_step()
+        if main_above_threshold:
+            for p, p0 in zip(ref[1 : 1 + len(params0)], params0):
+                assert bytes_equal(p, p0), "a skipped step changed a parameter"
+            assert len(ref) == 1 + 2 * len(params0), "a skipped step created optimizer state"
+        for i in range(1, 4):
+            got = run_step()
+            assert len(got) == len(ref)
+            for j, (a, b) in enumerate(zip(ref, got)):
+                assert bytes_equal(a, b), f"chained DSA step tensor {j} differs on replay {i}"
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
