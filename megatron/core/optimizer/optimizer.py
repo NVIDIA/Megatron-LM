@@ -591,6 +591,21 @@ class MegatronOptimizer(ABC):
             return True
         return False
 
+    def clip_parameters_by_total_norm(
+        self,
+        parameters: List[torch.nn.Parameter],
+        max_norm: float,
+        total_norm: Union[float, torch.Tensor],
+        use_decoupled_grad: bool = False,
+    ) -> None:
+        """Clip ``parameters`` to ``max_norm`` using an already reduced ``total_norm``."""
+        clip_grad_by_total_norm_fp32(
+            parameters,
+            max_norm,
+            total_norm,
+            use_decoupled_grad=use_decoupled_grad,
+        )
+
     def clip_grad_norm(self, clip_grad: float) -> float:
         """Compute and return grad norm, also clip grads.
 
@@ -614,7 +629,7 @@ class MegatronOptimizer(ABC):
                 else:
                     main_params.append(p)
             if main_params:
-                clip_grad_by_total_norm_fp32(
+                self.clip_parameters_by_total_norm(
                     main_params,
                     clip_grad,
                     grad_norm,
@@ -624,7 +639,7 @@ class MegatronOptimizer(ABC):
                 group_grad_norm = self.grad_norms_by_group.get(grad_norm_group)
                 if group_grad_norm is None:
                     continue
-                clip_grad_by_total_norm_fp32(
+                self.clip_parameters_by_total_norm(
                     grouped_params,
                     clip_grad,
                     group_grad_norm,
@@ -641,7 +656,9 @@ class MegatronOptimizer(ABC):
         ):
             self._last_dsa_split_grad_norms = self.get_dsa_split_grad_norms()
 
-    def clip_grad_norm_separate_dsa_indexer(self, clip_grad: float) -> float:
+    def clip_grad_norm_separate_dsa_indexer(
+        self, clip_grad: float
+    ) -> Union[float, torch.Tensor]:
         """Clip non-indexer and DSA indexer gradients with independent norms."""
         indexer_params, non_indexer_params = self.get_dsa_split_parameters()
         indexer_grad_norm, non_indexer_grad_norm = self.get_dsa_split_grad_norms()
@@ -652,21 +669,21 @@ class MegatronOptimizer(ABC):
         # Per group: _uses_decoupled_grad reads param_list[0], so the answer belongs to the
         # parameters rather than to the config alone.
         if non_indexer_params and clip_grad > 0.0:
-            clip_grad_by_total_norm_fp32(
+            self.clip_parameters_by_total_norm(
                 non_indexer_params,
                 clip_grad,
                 non_indexer_grad_norm,
                 self._uses_decoupled_grad(non_indexer_params),
             )
         if indexer_params and indexer_clip_grad > 0.0:
-            clip_grad_by_total_norm_fp32(
+            self.clip_parameters_by_total_norm(
                 indexer_params,
                 indexer_clip_grad,
                 indexer_grad_norm,
                 self._uses_decoupled_grad(indexer_params),
             )
 
-        return math.sqrt(indexer_grad_norm**2 + non_indexer_grad_norm**2)
+        return _sqrt_sum_of_squares([indexer_grad_norm, non_indexer_grad_norm])
 
     def count_zeros(self) -> float:
         """Count number of zeros in model's gradients."""
@@ -1840,6 +1857,20 @@ class ProxyDict:
                 yield (idx, inner_key), value
 
 
+def _sqrt_sum_of_squares(
+    norms: List[Union[float, torch.Tensor]],
+) -> Union[float, torch.Tensor]:
+    """Return ``sqrt(sum(norm**2))``, staying on device when any norm is a tensor."""
+    if any(isinstance(norm, torch.Tensor) for norm in norms):
+        device = next(norm.device for norm in norms if isinstance(norm, torch.Tensor))
+        total = torch.zeros((), dtype=torch.float64, device=device)
+        for norm in norms:
+            value = norm.detach() if isinstance(norm, torch.Tensor) else total.new_tensor(norm)
+            total = total + value.to(dtype=torch.float64) ** 2
+        return total.sqrt()
+    return math.sqrt(sum(norm**2 for norm in norms))
+
+
 class ChainedOptimizer(MegatronOptimizer):
     """ChainedOptimizer is designed for a collection of optimizers.
 
@@ -2285,14 +2316,14 @@ class ChainedOptimizer(MegatronOptimizer):
                 non_indexer_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
             )
         else:
-            indexer_norm_sq = 0.0
-            non_indexer_norm_sq = 0.0
+            indexer_norms = []
+            non_indexer_norms = []
             for optimizer in self.chained_optimizers:
                 child_indexer_norm, child_non_indexer_norm = optimizer.get_dsa_split_grad_norms()
-                indexer_norm_sq += child_indexer_norm**2
-                non_indexer_norm_sq += child_non_indexer_norm**2
-            indexer_grad_norm = math.sqrt(indexer_norm_sq)
-            non_indexer_grad_norm = math.sqrt(non_indexer_norm_sq)
+                indexer_norms.append(child_indexer_norm)
+                non_indexer_norms.append(child_non_indexer_norm)
+            indexer_grad_norm = _sqrt_sum_of_squares(indexer_norms)
+            non_indexer_grad_norm = _sqrt_sum_of_squares(non_indexer_norms)
         return indexer_grad_norm, non_indexer_grad_norm
 
     @torch.no_grad()
@@ -2355,13 +2386,21 @@ class ChainedOptimizer(MegatronOptimizer):
         else:
             group_norms = []
             for optimizer in self.chained_optimizers:
+                if hasattr(optimizer, "norm_of_sharded_parameters"):
+                    grouped_params = [
+                        parameter
+                        for parameter in optimizer.get_parameters()
+                        if _get_param_grad_norm_group(parameter) == grad_norm_group
+                    ]
+                    group_norms.append(optimizer.norm_of_sharded_parameters(grouped_params))
+                    continue
                 grouped_grads = optimizer.get_grads_for_grad_norm(grad_norm_group)
                 norm = get_grad_norm_fp32(
                     grouped_grads,
                     grad_stats_parallel_group=optimizer.get_grad_stats_parallel_group(),
                 )
                 group_norms.append(norm if norm else 0.0)
-            return math.sqrt(sum([x**2 for x in group_norms]))
+            return _sqrt_sum_of_squares(group_norms)
 
     @torch.no_grad()
     def _compute_grad_norms_by_group(self) -> Dict[str, float]:
@@ -2418,14 +2457,14 @@ class ChainedOptimizer(MegatronOptimizer):
                 indexer_clip_grad = optimizer.config.dsa_indexer_clip_grad
                 indexer_params, non_indexer_params = optimizer.get_dsa_split_parameters()
                 if non_indexer_params and optimizer.config.clip_grad > 0.0:
-                    clip_grad_by_total_norm_fp32(
+                    optimizer.clip_parameters_by_total_norm(
                         non_indexer_params,
                         max_norm=optimizer.config.clip_grad,
                         total_norm=non_indexer_grad_norm,
                         use_decoupled_grad=use_decoupled_grad,
                     )
                 if indexer_params and indexer_clip_grad > 0.0:
-                    clip_grad_by_total_norm_fp32(
+                    optimizer.clip_parameters_by_total_norm(
                         indexer_params,
                         max_norm=indexer_clip_grad,
                         total_norm=indexer_grad_norm,
@@ -2443,7 +2482,7 @@ class ChainedOptimizer(MegatronOptimizer):
 
             if optimizer.config.clip_grad > 0.0:
                 if main_params:
-                    clip_grad_by_total_norm_fp32(
+                    optimizer.clip_parameters_by_total_norm(
                         main_params,
                         max_norm=optimizer.config.clip_grad,
                         total_norm=grad_norm,
@@ -2453,7 +2492,7 @@ class ChainedOptimizer(MegatronOptimizer):
                     group_grad_norm = self.grad_norms_by_group.get(grad_norm_group)
                     if group_grad_norm is None:
                         continue
-                    clip_grad_by_total_norm_fp32(
+                    optimizer.clip_parameters_by_total_norm(
                         grouped_params,
                         max_norm=optimizer.config.clip_grad,
                         total_norm=group_grad_norm,
