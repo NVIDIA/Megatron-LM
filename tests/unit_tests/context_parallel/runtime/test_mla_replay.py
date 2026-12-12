@@ -62,6 +62,11 @@ def test_mla_runtime_cp_projection_rope_replays(absorbed, fused_rope):
             params_dtype=torch.bfloat16,
             use_cpu_initialization=True,
             deterministic_mode=True,
+            # An explicit override (as muP derives) must reach AbsorbedMLA's
+            # softmax_scale the same way it reaches MLASelfAttention's, and the
+            # RoPE/projection dispatch this test replays must stay bit-exact
+            # with a non-default scale in play, not just the implicit default.
+            softmax_scale=1.0 / 64,
         )
         submodules = get_gpt_layer_with_transformer_engine_submodules(
             multi_latent_attention=True
