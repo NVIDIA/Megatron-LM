@@ -6265,7 +6265,7 @@ def build_train_valid_test_data_iterators(
                         group=mpu.get_data_parallel_group(with_context_parallel=True),
                     )
                     cfg.validation.eval_iters = eval_iters_tensor.tolist()
-            else:
+            elif valid_dataloaders[0] is not None:
                 local_eval_iters = len(valid_dataloaders[0])
                 eval_iters_tensor = torch.tensor([local_eval_iters], dtype=torch.long, device='cuda')
                 torch.distributed.all_reduce(
