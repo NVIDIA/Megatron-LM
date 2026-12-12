@@ -170,6 +170,11 @@ inference = [
     "tilelang>=0.1.12; sys_platform == 'linux'",
 ]
 
+inference-disagg = [
+    "ai-dynamo>=1.7.1; sys_platform == 'linux'",
+    "nixl>=1.5.2; sys_platform == 'linux'",
+]
+
 nvshmem = [
     "nvshmem4py-cu13>=0.4.1; sys_platform == 'linux'",
     "cupy-cuda13x>=14.2.0; sys_platform == 'linux'",
