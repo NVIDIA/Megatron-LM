@@ -104,6 +104,52 @@ class TestGradNormAndClip:
             for j, (a, b) in enumerate(zip(ref, got)):
                 assert bytes_equal(a, b), f"clipped grad {j} differs on replay {i}"
 
+    def test_get_grad_norm_fp32_mixed_dtype_replays(self):
+        """The precision-aware optimizer's decoupled gradients mix FP32 and BF16 when a model
+        keeps some parameters in FP32; the norm takes one fused l2-norm per dtype."""
+        seeded()
+        grads = _grads(num=64)
+        grads = [grads[0]] + [g.to(torch.bfloat16) for g in grads[1:]]
+
+        def fn(*grads):
+            return torch.tensor(
+                get_grad_norm_fp32(list(grads), 2), device="cuda", dtype=torch.float64
+            )
+
+        assert_replays_bit_exact(
+            fn,
+            tuple(grads),
+            replays=8,
+            backward=False,
+            contention=True,
+            what="get_grad_norm_fp32 (FP32 + BF16)",
+        )
+
+    def test_clip_grad_by_total_norm_mixed_dtype_replays(self):
+        seeded()
+        grads = _grads(num=64)
+        grads = [grads[0]] + [g.to(torch.bfloat16) for g in grads[1:]]
+        params = []
+        for g in grads:
+            p = torch.zeros_like(g)
+            p.decoupled_grad = g.clone()
+            params.append(p)
+        total_norm = get_grad_norm_fp32([p.decoupled_grad for p in params], 2)
+
+        ref = None
+        for i in range(4):
+            for p, g in zip(params, grads):
+                p.decoupled_grad.copy_(g)
+            with RacingStreams():
+                clip_grad_by_total_norm_fp32(params, 1.0, total_norm, use_decoupled_grad=True)
+            torch.cuda.synchronize()
+            got = [p.decoupled_grad.clone() for p in params]
+            if ref is None:
+                ref = got
+                continue
+            for j, (a, b) in enumerate(zip(ref, got)):
+                assert bytes_equal(a, b), f"clipped grad {j} differs on replay {i}"
+
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.single_rank
