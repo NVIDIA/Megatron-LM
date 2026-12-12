@@ -54,10 +54,12 @@ _DENSE_DUAL_ROPE_FIELDS = (
 )
 
 
-def gemma4_moe_layer_spec(config: MCoreGPTModelConfig | TransformerConfig) -> ModuleSpec:
+def gemma4_moe_layer_spec(
+    config: MCoreGPTModelConfig | TransformerConfig, vp_stage: int | None = None
+) -> ModuleSpec:
     """Return the Gemma 4 MoE block spec for a builder config or its transformer config."""
     transformer_config = config.transformer if isinstance(config, MCoreGPTModelConfig) else config
-    return gemma4_block_spec(transformer_config, use_transformer_engine=HAVE_TE)
+    return gemma4_block_spec(transformer_config, use_transformer_engine=HAVE_TE, vp_stage=vp_stage)
 
 
 def _install_softcapped_output_layer(model: GPTModel, config: TransformerConfig) -> None:
