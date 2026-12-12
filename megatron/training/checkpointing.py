@@ -285,8 +285,9 @@ def _resolve_load_iteration(
             tracker_filename = get_checkpoint_tracker_filename(load_dir)
             if maybe_msc.os.path.isfile(tracker_filename):
                 iteration, release = read_metadata(tracker_filename)
-    if ckpt_step:
+    if ckpt_step is not None:
         iteration = ckpt_step
+        release = False
     return iteration, release, tracker_filename
 
 
