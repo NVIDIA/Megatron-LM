@@ -23,6 +23,7 @@ import torch
 from hybrid_builders import hybrid_builder
 from megatron.core import mpu
 from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
+from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.datasets.data_schedule import get_batch_on_this_rank_for_sequence_packing
 from megatron.core.datasets.data_schedule_utils import get_local_real_seqlen_stats
 from megatron.core.enums import ModelType
@@ -96,6 +97,7 @@ def get_batch(
     data_iterator,
     vp_stage=None,
     pg_collection: Optional[ProcessGroupCollection] = None,
+    required_cp_layouts=None,
     *,
     collect_seqlen_stats=False,
 ):
@@ -125,11 +127,13 @@ def get_batch(
             pg_collection=pg_collection,
             config=cfg.model.transformer,
             return_context_parallel_batch=True,
+            required_cp_layouts=required_cp_layouts,
         )
 
     # The data section's predicates and the dataset's fields; the packing path above needs
     # neither them nor the length.
     cp_size = cfg.model.transformer.context_parallel_size
+    boundary_layout = get_cp_boundary_layout(cfg.model.transformer)
     tp_rank = mpu.get_tensor_model_parallel_rank()
     has_cu_seqlens = cfg.data.has_cu_seqlens()
     # Use the caller's pipeline group when it is given, so a model on its own grid places MTP by
@@ -153,9 +157,9 @@ def get_batch(
         and not has_cu_seqlens
     ):
         return ContextParallelBatch(
-            boundary_layout=cfg.model.transformer.linear_cp_layout,
-            batches_by_layout={cfg.model.transformer.linear_cp_layout: dict.fromkeys(BATCH_KEYS)},
-            packed_seq_params_by_layout={cfg.model.transformer.linear_cp_layout: None},
+            boundary_layout=boundary_layout,
+            batches_by_layout={boundary_layout: dict.fromkeys(BATCH_KEYS)},
+            packed_seq_params_by_layout={boundary_layout: None},
         )
 
     # The dataset's row width (the derived pack width for SFT).
@@ -211,18 +215,22 @@ def get_batch(
         }
 
     additional_layouts = set()
-    if (
-        cp_size > 1
-        and cfg.model.transformer.linear_cp_layout != cfg.model.transformer.attention_cp_layout
-    ):
-        additional_layouts.add(cfg.model.transformer.attention_cp_layout)
-    return get_batches_on_this_cp_rank(
+    if required_cp_layouts is not None:
+        additional_layouts.update(required_cp_layouts)
+    elif cp_size > 1:
+        additional_layouts.update(
+            (
+                cfg.model.transformer.linear_attention_cp_layout,
+                cfg.model.transformer.attention_cp_layout,
+            )
+        )
+    additional_layouts.discard(boundary_layout)
+    cp_batch = get_batches_on_this_cp_rank(
         batch,
-        boundary_layout=cfg.model.transformer.linear_cp_layout,
+        boundary_layout=boundary_layout,
         dynamic_cp=False,
         cp_group=get_context_parallel_group(),
         additional_layouts=additional_layouts,
-        use_per_sequence_balancing=cfg.data.use_per_sequence_balancing(),
         sequence_parallel=cfg.model.transformer.sequence_parallel,
         tp_group=tp_group,
         tp_cp_group=(
@@ -235,6 +243,8 @@ def get_batch(
         ),
         tokens_per_sample=seq_length,
     )
+    cp_batch.prepare_module_layouts()
+    return cp_batch
 
 
 def forward_step(
@@ -251,7 +261,7 @@ def forward_step(
         model (HybridModel): The Hybrid Model
         return_schedule_plan (bool): Whether to return the schedule plan instead of output tensor.
     """
-    args = get_args()
+    cfg = get_run_config()
     timers = get_timers()
 
     # Get the batch.
@@ -263,39 +273,30 @@ def forward_step(
             data_iterator,
             vp_stage,
             pg_collection=get_attr_wrapped_model(model, "pg_collection"),
+            required_cp_layouts=get_attr_wrapped_model(model, "cp_required_layouts"),
             collect_seqlen_stats=vp_stage in (None, 0)
             and get_attr_wrapped_model(model, "training"),
         )
         batch = cp_batch.get_batch()
         attention_mask = batch.get("attention_mask")
-        cu_seqlens = batch.get("cu_seqlens")
         labels = batch.get("labels")
         loss_mask = batch.get("loss_mask")
         position_ids = batch.get("position_ids")
         tokens = batch.get("tokens")
         packed_seq_params = cp_batch.get_packed_seq_params()
         padding_mask = batch.get("padding_mask")
-        # Offline logits KD: record this microbatch's global (un-CP-sharded)
-        # document boundaries so the saver can persist them alongside the
-        # logits _forward_hook is about to capture -- required for
-        # document-aware CP reassembly of packed (--sft) sequences. cu_seqlens
-        # (unpadded) is left in place of cu_seqlens_padded above cp_size == 1,
-        # where the batch dict never populates the padded variant.
-        from megatron.training.distillation.logits_saver import get_logits_saver
+        from megatron.training.distillation.utils import prepare_cached_logits_batch
 
-        saver = get_logits_saver()
-        if saver is not None:
-            cu_seqlens_padded = batch.get("cu_seqlens_padded")
-            saver.set_current_cu_seqlens(
-                cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens
-            )
+        prepare_cached_logits_batch(
+            cp_batch, pg_collection=get_attr_wrapped_model(model, "pg_collection")
+        )
 
     timers('batch-generator').stop()
 
     with stimer:
         if return_schedule_plan:
             assert (
-                args.overlap_moe_expert_parallel_comm
+                cfg.model.transformer.overlap_moe_expert_parallel_comm
             ), "overlap_moe_expert_parallel_comm must be enabled to return the schedule plan"
             output_tensor = model.build_schedule_plan(
                 tokens,
@@ -380,8 +381,8 @@ if __name__ == "__main__":
     # so its mere presence is a compatible fallback signal for an agent that predates NVRX_CYCLE.
     _NVRX_CYCLE_START = _env_float('NVRX_CYCLE_START_TIME')
     _IS_NVRX_RESTART = (
-        (_NVRX_CYCLE not in ('', '0') and _NVRX_CYCLE.isdigit()) or _NVRX_CYCLE_START is not None
-    )
+        _NVRX_CYCLE not in ('', '0') and _NVRX_CYCLE.isdigit()
+    ) or _NVRX_CYCLE_START is not None
     if _NVRX_LAUNCH_TIME is not None:
         _LAUNCH_SCRIPT_PRESRUN_TIME = None
         if _IS_NVRX_RESTART:

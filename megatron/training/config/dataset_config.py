@@ -381,8 +381,12 @@ class DataConfig:
         return dataset is not None and (self.is_sft() or bool(dataset.inter_document_masking))
 
     def use_per_sequence_balancing(self) -> bool:
-        """``get_batch``'s formula: inter-document masking balances the context-parallel split per
-        sequence, SFT does not. False for a loader-only section."""
+        """Identify ordinary unpadded IDM samples (legacy method name).
+
+        This is a data-format property, not a choice between two zigzag layouts.
+        SFT and loader-only sections return False.
+        """
+
         dataset = self.dataset
         return dataset is not None and bool(dataset.inter_document_masking) and not self.is_sft()
 

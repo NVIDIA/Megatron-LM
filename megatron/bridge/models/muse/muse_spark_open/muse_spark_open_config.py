@@ -69,12 +69,18 @@ class MuseSparkModelConfig(BridgeHybridModelConfig):
                 "Muse Spark Open splits tokens over the static context-parallel group; "
                 "dynamic context parallelism is not supported."
             )
-        if config.context_parallel_size > 1 and (
-            config.linear_cp_layout != "zigzag" or config.attention_cp_layout != "zigzag"
+        config._validate_cp_layouts()
+        if config.context_parallel_size > 1 and any(
+            layout != "zigzag"
+            for layout in (
+                config.global_cp_layout,
+                config.linear_attention_cp_layout,
+                config.attention_cp_layout,
+            )
         ):
             raise ValueError(
                 "Muse Spark Open splits tokens for context parallelism in the zigzag layout; set "
-                "linear_cp_layout and attention_cp_layout to 'zigzag'."
+                "global_cp_layout, linear_attention_cp_layout and attention_cp_layout to 'zigzag'."
             )
         if config.expert_tensor_parallel_size != 1:
             raise ValueError("Muse Spark Open currently requires expert_tensor_parallel_size=1.")

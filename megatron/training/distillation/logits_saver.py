@@ -56,6 +56,7 @@ from megatron.training.distillation.utils import (
     LOGPROBS_FORMAT_VERSION,
     LOGPROBS_TAR_MEMBER_SUFFIX,
     META_TAR_MEMBER,
+    PackedLogitsLayout,
     batched_tar_prefix,
     compute_dataset_hash,
     get_consumed_train_samples,
@@ -69,6 +70,7 @@ from megatron.training.distillation.utils import (
     storage_glob_with_caching,
     storage_makedirs,
     storage_move,
+    uses_logical_idm_cache,
     v2_batched_tar_filename,
     v2_pack_indices,
 )
@@ -198,6 +200,7 @@ class LogitsSaverHooks:
         p: Optional[float] = None,
         min_k: int = 1,
         save_dtype: str = 'fp16',
+        cp_layout: str = 'zigzag',
     ):
         assert k > 0, "Number of top log-probabilities to save must be positive"
         assert save_dir is not None, "Save directory must be provided"
@@ -217,6 +220,8 @@ class LogitsSaverHooks:
             )
 
         self.save_dir = save_dir
+        self.cp_layout = cp_layout
+        self._logical_idm_cache = uses_logical_idm_cache(get_run_config())
         self.k = k
         self.p = p
         self.min_k = min_k
@@ -273,7 +278,7 @@ class LogitsSaverHooks:
         # Surface the resulting load-time CP constraint up front rather than
         # only when a student's TeacherTarDataset construction later raises
         # or warns about it (see the cp_size_save checks there).
-        if is_packed_sequence_run(cfg.data) and self.cp_size > 1:
+        if is_packed_sequence_run(cfg.data) and self.cp_size > 1 and not self._logical_idm_cache:
             print_rank_last(
                 f"Cached-logits saver: writing packed (--sft) sequences with "
                 f"context-parallel size {self.cp_size}. Document padding is "
@@ -291,6 +296,8 @@ class LogitsSaverHooks:
         # just before the forward pass that _forward_hook fires on.
         self._accumulated_cu_seqlens: List[Optional[torch.Tensor]] = []
         self._pending_cu_seqlens: Optional[torch.Tensor] = None
+        self._pending_packed_layout: Optional[PackedLogitsLayout] = None
+        self._accumulated_packed_layouts: List[Optional[PackedLogitsLayout]] = []
         self._hook_handles: List[Any] = []
         self._loss_overrides: List[Tuple[torch.nn.Module, Any]] = []
 
@@ -325,7 +332,9 @@ class LogitsSaverHooks:
         global _ACTIVE_LOGITS_SAVER
         _ACTIVE_LOGITS_SAVER = self
 
-    def set_current_cu_seqlens(self, cu_seqlens_padded: Optional[torch.Tensor]) -> None:
+    def set_current_cu_seqlens(
+        self, cu_seqlens_padded: Optional[torch.Tensor], *, packed_layout=None
+    ) -> None:
         """Record the document boundaries for the microbatch about to run.
 
         Call this from ``forward_step``, immediately before invoking the
@@ -338,6 +347,7 @@ class LogitsSaverHooks:
         invocation and not needed again until the following microbatch.
         """
         self._pending_cu_seqlens = cu_seqlens_padded
+        self._pending_packed_layout = packed_layout
 
     def _forward_hook(
         self,
@@ -364,11 +374,15 @@ class LogitsSaverHooks:
             if result is not None:
                 self._accumulated_results.append(result)
                 self._accumulated_cu_seqlens.append(self._pending_cu_seqlens)
+                self._accumulated_packed_layouts.append(self._pending_packed_layout)
+            self._pending_cu_seqlens = None
+            self._pending_packed_layout = None
 
             if len(self._accumulated_results) == get_num_microbatches():
                 self._save_accumulated_log_probs()
                 self._accumulated_results.clear()
                 self._accumulated_cu_seqlens.clear()
+                self._accumulated_packed_layouts.clear()
 
             self._curr_mtp_passes = 0
         else:
@@ -405,6 +419,9 @@ class LogitsSaverHooks:
         for model_chunk, original_loss in self._loss_overrides:
             model_chunk.compute_language_model_loss = original_loss
         self._loss_overrides.clear()
+        self._pending_cu_seqlens = None
+        self._pending_packed_layout = None
+        self._accumulated_packed_layouts.clear()
 
     def _save_accumulated_log_probs(self) -> None:
         """Move accumulated top-K results to CPU and save to disk.
@@ -431,13 +448,22 @@ class LogitsSaverHooks:
         all_cu_seqlens = []
         any_cu_seqlens = False
 
-        for (values, indices), cu_seqlens in zip(
-            self._accumulated_results, self._accumulated_cu_seqlens
+        for (values, indices), cu_seqlens, packed_layout in zip(
+            self._accumulated_results,
+            self._accumulated_cu_seqlens,
+            self._accumulated_packed_layouts,
+            strict=True,
         ):
-            gathered = self._gather_full_cp_microbatch(values, indices, cu_seqlens)
+            if self._logical_idm_cache and packed_layout is None:
+                raise ValueError("Cached IDM saver requires the current producer's source mapping")
+            gathered = self._gather_full_cp_microbatch(
+                values, indices, cu_seqlens, packed_layout=packed_layout
+            )
             if gathered is None:
                 continue
             full_values, full_indices = gathered
+            if packed_layout is not None:
+                cu_seqlens = packed_layout.sample_boundaries()
             all_values.append(full_values.cpu())
             all_indices.append(full_indices.cpu())
             if cu_seqlens is not None:
@@ -562,6 +588,8 @@ class LogitsSaverHooks:
         values: torch.Tensor,
         indices: torch.Tensor,
         cu_seqlens: Optional[torch.Tensor] = None,
+        *,
+        packed_layout: Optional[PackedLogitsLayout] = None,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """Gather CP-local top-K tensors and reconstruct full sequence order on CP rank 0.
 
@@ -578,6 +606,8 @@ class LogitsSaverHooks:
         single whole-sequence zigzag.
         """
         if self.cp_size == 1:
+            if packed_layout is not None:
+                return packed_layout.restore([values]), packed_layout.restore([indices])
             return values, indices
 
         if self.cp_rank == 0:
@@ -593,9 +623,18 @@ class LogitsSaverHooks:
         if self.cp_rank != 0:
             return None
 
+        if packed_layout is not None:
+            return (
+                packed_layout.restore(values_gather_list),
+                packed_layout.restore(indices_gather_list),
+            )
         return (
-            reassemble_cp_sequence(values_gather_list, cu_seqlens=cu_seqlens),
-            reassemble_cp_sequence(indices_gather_list, cu_seqlens=cu_seqlens),
+            reassemble_cp_sequence(
+                values_gather_list, cu_seqlens=cu_seqlens, cp_layout=self.cp_layout
+            ),
+            reassemble_cp_sequence(
+                indices_gather_list, cu_seqlens=cu_seqlens, cp_layout=self.cp_layout
+            ),
         )
 
     def _compute_global_topk(

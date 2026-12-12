@@ -63,6 +63,7 @@ def test_chunkwise_cp_keeps_heads_when_cp_exceeds_head_count(monkeypatch, build_
             mamba_head_dim=16,
             mamba_num_groups=1,
             mamba_state_dim=8,
+            gdp_backend="fla",  # This constructor probe mocks the FLA backend above.
             linear_cp_mode="chunkwise",
             linear_cp_layout="contiguous",
             context_parallel_size=build_cp_size,
