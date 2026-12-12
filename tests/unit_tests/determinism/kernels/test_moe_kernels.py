@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 import megatron.core.extensions.transformer_engine as te_ext
 from megatron.core import parallel_state
-from megatron.core.activations import squared_relu
+from megatron.core.activations import fast_gelu, squared_relu
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import (
@@ -1502,12 +1502,19 @@ class TestMoEModules:
         ],
         ids=["multi-stream", "device-initiated"],
     )
+    # Gated tanh-approximate gelu runs bias_geglu_impl, then applies the router weights.
+    @pytest.mark.parametrize(
+        "activation", [{}, {"activation_func": fast_gelu}], ids=["swiglu", "tanh_geglu"]
+    )
     @pytest.mark.single_rank
-    def test_te_grouped_mlp_replays_on_uneven_experts(self, use_grouped_tensor):
+    def test_te_grouped_mlp_replays_on_uneven_experts(self, use_grouped_tensor, activation):
         self._init()
         seeded()
         config = _moe_config(
-            hidden_size=2048, ffn_hidden_size=4096, moe_use_grouped_tensor=use_grouped_tensor
+            hidden_size=2048,
+            ffn_hidden_size=4096,
+            moe_use_grouped_tensor=use_grouped_tensor,
+            **activation,
         )
         spec = get_gpt_layer_with_transformer_engine_spec(num_experts=8, moe_grouped_gemm=True)
         experts = get_submodules(spec.submodules.mlp).experts(
@@ -1526,7 +1533,7 @@ class TestMoEModules:
             (hidden, tokens_per_expert, probs),
             replays=3,
             contention=True,
-            what=f"TEGroupedMLP[grouped_tensor={use_grouped_tensor}]",
+            what=f"TEGroupedMLP[grouped_tensor={use_grouped_tensor}, {activation}]",
         )
 
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
@@ -2224,11 +2231,17 @@ class TestMoEModules:
         for fc in grouped_linears:
             assert isinstance(fc.get_quantizer("forward", 1), MXFP8Quantizer)
 
+    # Gated tanh-approximate gelu runs bias_geglu_impl in each expert, then applies its weights.
+    @pytest.mark.parametrize(
+        "activation", [{}, {"activation_func": fast_gelu}], ids=["swiglu", "tanh_geglu"]
+    )
     @pytest.mark.single_rank
-    def test_sequential_mlp_replays_on_uneven_experts(self):
+    def test_sequential_mlp_replays_on_uneven_experts(self, activation):
         self._init()
         seeded()
-        config = _moe_config(hidden_size=2048, ffn_hidden_size=4096, moe_grouped_gemm=False)
+        config = _moe_config(
+            hidden_size=2048, ffn_hidden_size=4096, moe_grouped_gemm=False, **activation
+        )
         submodules = get_gpt_layer_local_submodules(num_experts=8, moe_grouped_gemm=False)
         experts = get_submodules(submodules.mlp).experts(
             num_local_experts=8,
@@ -2246,7 +2259,7 @@ class TestMoEModules:
             (hidden, tokens_per_expert, probs),
             replays=3,
             contention=True,
-            what="SequentialMLP",
+            what=f"SequentialMLP[{activation}]",
         )
 
     @pytest.mark.parametrize(
