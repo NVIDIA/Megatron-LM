@@ -19,13 +19,35 @@ capped at 256.
 """
 
 import torch
+from packaging.version import Version
 
 from megatron.core.tuning import autotune_configs
 
-from .common import HAVE_TRITON, exp2, prepare_chunk_indices, prepare_chunk_offsets, tl, triton
+from .common import (
+    HAVE_TRITON,
+    IS_NVIDIA_BLACKWELL,
+    exp2,
+    prepare_chunk_indices,
+    prepare_chunk_offsets,
+    tl,
+    triton,
+)
+
+# Triton 3.6 and 3.7 miscompile four warps on Blackwell into a race, which returns different
+# bits on every call (fla-org/flash-linear-attention#945). They were measured clean on 3.9.
+_FOUR_WARPS = HAVE_TRITON and Version(triton.__version__) >= Version("3.9")
 
 
-@triton.heuristics(
+def _launch_config(sequences: int, heads: int, value_dim: int, key_dim: int, key_dtype) -> dict:
+    """`BV` and the compile options of one launch on Blackwell."""
+    if _FOUR_WARPS and key_dim in (64, 128, 192, 256) and key_dtype == torch.bfloat16:
+        for BV in (16, 32):
+            if sequences * heads * ((value_dim + BV - 1) // BV) <= 288:
+                return {"BV": BV, "num_warps": 4, "num_stages": 3}
+    return {"BV": 32, "num_warps": 2, "num_stages": 2}
+
+
+_with_flags = triton.heuristics(
     {
         'USE_G': lambda args: args['g'] is not None,
         'USE_INITIAL_STATE': lambda args: args['h0'] is not None,
@@ -35,7 +57,7 @@ from .common import HAVE_TRITON, exp2, prepare_chunk_indices, prepare_chunk_offs
         'IS_VARLEN': lambda args: args['cu_seqlens'] is not None,
     }
 )
-@triton.autotune(
+_autotuned = triton.autotune(
     configs=autotune_configs(
         [
             triton.Config({'BV': BV}, num_warps=num_warps, num_stages=num_stages)
@@ -46,6 +68,8 @@ from .common import HAVE_TRITON, exp2, prepare_chunk_indices, prepare_chunk_offs
     ),
     key=['H', 'K', 'V', 'BT', 'USE_G'],
 )
+
+
 @triton.jit(do_not_specialize=['T'])
 def chunk_gated_delta_product_fwd_kernel_h_blockdim64(
     k,
@@ -231,6 +255,15 @@ def chunk_gated_delta_product_fwd_kernel_h_blockdim64(
             tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
 
 
+# A Blackwell launch names its config (`_launch_config`) instead of autotuning:
+# the autotuner holds a first call's timed pick for every later launch of those dims,
+# whatever their row count may be, which causes a significant mismatch and slowdown.
+_kernel_by_launch = _with_flags(chunk_gated_delta_product_fwd_kernel_h_blockdim64)
+chunk_gated_delta_product_fwd_kernel_h_blockdim64 = _with_flags(
+    _autotuned(chunk_gated_delta_product_fwd_kernel_h_blockdim64)
+)
+
+
 def chunk_gated_delta_product_fwd_h(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -322,7 +355,11 @@ def chunk_gated_delta_product_fwd_h(
     def grid(meta):
         return (triton.cdiv(V, meta['BV']), N * H)
 
-    chunk_gated_delta_product_fwd_kernel_h_blockdim64[grid](
+    if IS_NVIDIA_BLACKWELL:
+        kernel, config = _kernel_by_launch, _launch_config(N, H, V, K, k.dtype)
+    else:
+        kernel, config = chunk_gated_delta_product_fwd_kernel_h_blockdim64, {}
+    kernel[grid](
         k=k,
         v=u,
         w=w,
@@ -342,5 +379,6 @@ def chunk_gated_delta_product_fwd_h(
         K=K,
         V=V,
         BT=BT,
+        **config,
     )
     return h, v_new, final_state

@@ -23,6 +23,7 @@ workspace when the explicit deterministic policy (or ``torch.use_deterministic_a
 Each kernel is replayed in that mode, including with Triton's autotune cache enabled.
 """
 
+import itertools
 from types import SimpleNamespace
 
 import pytest
@@ -838,7 +839,35 @@ def test_chunk_gated_delta_product_varlen_is_pinned(monkeypatch):
     fn, args = _gdp_case()
     fn(*args)
     torch.cuda.synchronize()
-    _assert_pinned(*tuners)
+    # On Blackwell a launch of the inter-chunk kernel names its config, past its autotuner.
+    _assert_pinned(*(tuners[1:] if chunk_h.IS_NVIDIA_BLACKWELL else tuners))
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.single_rank
+def test_gdp_inter_chunk_launch_config(monkeypatch):
+    """A Blackwell launch takes four warps up to 288 programs, to the bits of two warps."""
+    from megatron.core.ssm.ops.gdp import chunk_h
+
+    def config(sequences, key_dim=128, dtype=torch.bfloat16):
+        chosen = chunk_h._launch_config(sequences, 12, 48, key_dim, dtype)
+        return chosen["BV"], chosen["num_warps"]
+
+    four_warps = chunk_h._FOUR_WARPS
+    monkeypatch.setattr(chunk_h, "_FOUR_WARPS", True)
+    # 12 heads of 48 values: 3 programs a (sequence, head) at BV 16, 2 at BV 32.
+    assert [config(n) for n in (8, 9, 12, 13)] == [(16, 4), (32, 4), (32, 4), (32, 2)]
+    assert config(8, key_dim=96) == config(8, dtype=torch.float16) == (32, 2)
+    # Before Triton 3.9 every launch keeps two warps.
+    monkeypatch.setattr(chunk_h, "_FOUR_WARPS", False)
+    assert config(8) == (32, 2)
+    if chunk_h.IS_NVIDIA_BLACKWELL and four_warps:
+        # Each replay of the scan takes the next form.
+        two, four = dict(num_warps=2, num_stages=2), dict(num_warps=4, num_stages=3)
+        forms = itertools.cycle([dict(BV=32, **two), dict(BV=16, **four), dict(BV=32, **four)])
+        monkeypatch.setattr(chunk_h, "_launch_config", lambda *_: next(forms))
+        fn, args = _gdp_case()
+        assert_replays_bit_exact(fn, args, replays=40, backward=False, what="GDP scan forms")
 
 
 @pytest.mark.xfail(
