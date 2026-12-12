@@ -350,3 +350,25 @@ def test_shard_pg_collection_satisfies_mtp_hsm_groups():
         )
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(Utils.world_size < 2, reason="needs 2 ranks")
+def test_shard_pg_collection_sets_full_expert_dp_group():
+    """Expert-DP replicas need distinct checkpoint replica ids, so expt_dp_gtp_remat
+    must be set to the expert data-parallel group, not left as None."""
+    from megatron.core.utils import get_pg_rank, get_pg_size
+
+    Utils.initialize_model_parallel()
+    try:
+        world = Utils.world_size
+        shards = shards_module.build_inference_pg_collections_for_shards(
+            world, f"tp=1,dp={world},ep=1"
+        )
+        pgc = next(shard.pg_collection for shard in shards if shard.pg_collection is not None)
+        assert "expt_dp_gtp_remat" in vars(pgc)
+        ranks = torch.distributed.get_process_group_ranks
+        assert ranks(pgc.expt_dp_gtp_remat) == ranks(pgc.expt_dp)
+        assert get_pg_size(pgc.expt_dp_gtp_remat) == world
+        assert get_pg_rank(pgc.expt_dp_gtp_remat) == torch.distributed.get_rank()
+    finally:
+        Utils.destroy_model_parallel()
