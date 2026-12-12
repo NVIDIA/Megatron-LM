@@ -8,9 +8,9 @@ also requires the cuTile projection and aggregation-backward paths; Hopper can
 use the supported Triton/native combination selected by the same auto policy.
 """
 
-import inspect
 from collections import Counter
-from functools import wraps
+from collections.abc import Callable
+from functools import partial, wraps
 
 import pytest
 import torch
@@ -21,6 +21,7 @@ from megatron.core.extensions.te_cuda_graphs import set_te_cuda_graph_current_mi
 from megatron.core.fusions import fused_mhc_kernels
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
@@ -33,6 +34,7 @@ from megatron.core.pipeline_parallel.schedules import get_pp_rank_microbatches, 
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import random as tensor_parallel_random
 from megatron.core.tensor_parallel.random import (
+    CheckpointWithoutOutputManager,
     initialize_rng_tracker,
     model_parallel_cuda_manual_seed,
 )
@@ -171,24 +173,41 @@ def _count_recompute_rebuilds(monkeypatch):
     return rebuilds
 
 
-def _record_bda_managers(monkeypatch):
-    """Record whether each HyperConnectionModule bias-dropout-add was checkpointed for recompute."""
-    received = {}
+def _record_bda_checkpoint_fns(monkeypatch: pytest.MonkeyPatch) -> dict[int, list[bool]]:
+    """Record whether each HyperConnectionModule bias-dropout-add received a checkpoint_fn."""
+    received: dict[int, list[bool]] = {}
     original = HyperConnectionModule.fused_h_res_h_post_bda
-    signature = inspect.signature(original)
 
     def recording(self, *args, **kwargs):
-        # GPT layers checkpoint through the shared residual writer's checkpoint_fn,
-        # Hybrid wrappers pass the manager by keyword.
-        arguments = signature.bind(self, *args, **kwargs).arguments
-        checkpointed = (
-            arguments.get("manager") is not None or arguments.get("checkpoint_fn") is not None
-        )
-        received.setdefault(id(self), []).append(checkpointed)
+        # The residual write adapters checkpoint through the keyword-only checkpoint_fn.
+        received.setdefault(id(self), []).append(kwargs.get("checkpoint_fn") is not None)
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(HyperConnectionModule, "fused_h_res_h_post_bda", recording)
     return received
+
+
+def _finalize_with_output_check(
+    finalize: Callable[[CheckpointWithoutOutputManager | None, torch.Tensor, bool], None],
+    manager: CheckpointWithoutOutputManager | None,
+    hidden_states: torch.Tensor,
+    is_block_end: bool,
+) -> None:
+    """Finalize a Hybrid mHC recompute layer, then fail if its output lost its storage."""
+    finalize(manager, hidden_states, is_block_end)
+    # Suppress traceback tensor formatting, which would read the freed storage.
+    if hidden_states.untyped_storage().nbytes() == 0:
+        pytest.fail("finalize left the layer output without storage", pytrace=False)
+
+
+def _check_mhc_block_ends_stay_live(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail when finalizing a Hybrid mHC recompute block frees its boundary output.
+
+    A checkpointed boundary would otherwise fail later, in its next consumer, without
+    naming the cause.
+    """
+    checked = partial(_finalize_with_output_check, HybridStack._finalize_mhc_recompute_layer)
+    monkeypatch.setattr(HybridStack, "_finalize_mhc_recompute_layer", staticmethod(checked))
 
 
 def _attention_hyper_connection(layer):
@@ -352,17 +371,28 @@ class TestMHCTEGraphs:
             )
 
     @pytest.mark.parametrize(
-        "kind,fused",
+        "kind,fused,mhc_recompute_layer_num,attention_write_checkpointed",
         [
-            ("gpt", False),
-            ("gpt_moe", True),
-            ("hybrid", False),
-            ("hybrid_gdn", True),
-            ("hybrid_moe_mtp", True),
+            ("gpt", False, None, True),
+            ("gpt_moe", True, None, True),
+            # One-layer blocks end at each Hybrid attention write, which must stay live.
+            ("hybrid", False, 1, False),
+            ("hybrid_gdn", True, None, True),
+            ("hybrid_moe_mtp", True, None, True),
         ],
     )
-    def test_attention_graph_split_with_mhc_recompute(self, kind, fused, monkeypatch):
-        self._run(kind, [CudaGraphModule.attn], fused, monkeypatch, **_ATTENTION_GRAPH_SPLIT)
+    def test_attention_graph_split_with_mhc_recompute(
+        self, kind, fused, mhc_recompute_layer_num, attention_write_checkpointed, monkeypatch
+    ):
+        self._run(
+            kind,
+            [CudaGraphModule.attn],
+            fused,
+            monkeypatch,
+            attention_write_checkpointed=attention_write_checkpointed,
+            mhc_recompute_layer_num=mhc_recompute_layer_num,
+            **_ATTENTION_GRAPH_SPLIT,
+        )
 
     @pytest.mark.parametrize("kind", ["gpt_moe", "hybrid_moe_mtp"])
     def test_attention_graph_split_boundary(self, kind):
@@ -436,7 +466,18 @@ class TestMHCTEGraphs:
             ep=2,
         )
 
-    def _run(self, kind, scopes, fused, monkeypatch, tp=1, cp=1, ep=1, **overrides):
+    def _run(
+        self,
+        kind,
+        scopes,
+        fused,
+        monkeypatch,
+        tp=1,
+        cp=1,
+        ep=1,
+        attention_write_checkpointed: bool = True,
+        **overrides,
+    ):
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=tp,
             pipeline_model_parallel_size=1,
@@ -454,7 +495,8 @@ class TestMHCTEGraphs:
         expected_backend_calls = _expected_mhc_backend_calls(fused)
         backend_calls = _record_mhc_backend_calls(monkeypatch)
         rebuilds = _count_recompute_rebuilds(monkeypatch)
-        bda_managers = _record_bda_managers(monkeypatch)
+        checkpoint_fns = _record_bda_checkpoint_fns(monkeypatch)
+        _check_mhc_block_ends_stay_live(monkeypatch)
         init_num_microbatches_calculator(
             rank=0,
             global_batch_size=2,
@@ -587,15 +629,18 @@ class TestMHCTEGraphs:
             expected_output, expected_input_grad, expected_grads = step(reference, value)
             backend_calls["eager"].clear()
             rebuilds.clear()
-            bda_managers.clear()
+            checkpoint_fns.clear()
             actual_output, actual_input_grad, actual_grads = step(graphed, value)
             if attention_graph_split:
                 # mHC runs eagerly around the replayed graphs, and its recompute regions re-run.
                 assert expected_backend_calls <= set(backend_calls["eager"]), backend_calls
                 assert rebuilds["rebuild"] > 0
-                # The eager attention-side bias-dropout-add stays a recompute checkpoint.
+                # The eager attention-side bias-dropout-add receives a checkpoint_fn unless it
+                # ends its recompute block.
                 for layer in expected:
-                    assert bda_managers[id(_attention_hyper_connection(layer))] == [True]
+                    assert checkpoint_fns[id(_attention_hyper_connection(layer))] == [
+                        attention_write_checkpointed
+                    ]
             torch.testing.assert_close(actual_output, expected_output, rtol=2e-2, atol=2e-3)
             torch.testing.assert_close(actual_input_grad, expected_input_grad, rtol=2e-2, atol=2e-3)
             assert actual_grads.keys() == expected_grads.keys()
@@ -997,7 +1042,7 @@ def test_attention_graph_split_scheduler_thd_replay(kind, chunks, monkeypatch):
                     counted.reset = graph.reset
                     counted_graphs.append(counted)
                 layer.te_cuda_graphs = counted_graphs
-            bda_managers = _record_bda_managers(monkeypatch)
+            checkpoint_fns = _record_bda_checkpoint_fns(monkeypatch)
             for count in (4, 2, 4):
                 _, _, warmup, _ = get_pp_rank_microbatches(
                     count, chunks, 2, p2p_communicator=helper.p2p_communicator
@@ -1008,7 +1053,7 @@ def test_attention_graph_split_scheduler_thd_replay(kind, chunks, monkeypatch):
                 forwards, backwards, pending = [0] * chunks, [0] * chunks, {}
                 rebuilds.clear()
                 replays.clear()
-                bda_managers.clear()
+                checkpoint_fns.clear()
                 for entry in order:
                     chunk = abs(entry) - 1
                     if entry > 0:
@@ -1042,7 +1087,7 @@ def test_attention_graph_split_scheduler_thd_replay(kind, chunks, monkeypatch):
                 )
                 assert rebuilds["rebuild"] > 0
                 for layer in graphed_layers:
-                    assert bda_managers[id(_attention_hyper_connection(layer))] == [True] * count
+                    assert checkpoint_fns[id(_attention_hyper_connection(layer))] == [True] * count
                 for chunk in range(chunks):
                     actual = parameter_grads(chunk)
                     assert actual.keys() == expected_params[chunk, count].keys()
