@@ -1469,7 +1469,11 @@ def balanced_compute_cp_indexer_topk(
     Synthetic zigzag scoring is always fused; only ordinary-layout degenerate calls may
     fall back to the unfused reference scorer when they exceed the fused safe-row limit.
     """
+    from megatron.core.transformer.experimental_attention_variant.csa import csa_indexer_rotates_qk
     from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils as _cu
+
+    # ``k_seq_major`` comes from the indexer compressor, which rotates under the same predicate.
+    rotate_qk = csa_indexer_rotates_qk(config)
 
     if graph_dynamic_packs:
         # Defensive even for direct callers: the replay-dynamic path has no host route/layout
@@ -1549,7 +1553,8 @@ def balanced_compute_cp_indexer_topk(
             q = _cu.apply_thd_cp_local_rope_unfused(
                 q, rpe, nope_dim, pos_dim, cu_seqlens, gs, config
             )
-        q = rotate_activation(q)
+        if rotate_qk:
+            q = rotate_activation(q)
         use_fused_here = sz <= _cu.FUSED_INDEXER_MAX_SAFE_ROWS
         logical_layout = _layout_at(gs, sz)
         topk_layout, k_for_topk = logical_layout, k_seq_major
@@ -1664,7 +1669,8 @@ def balanced_compute_cp_indexer_topk(
         q = _rope_positions(
             q, pos_ids, logical_layout[0], nope_dim, pos_dim, indexer, config, int(max_seqlen_q)
         )
-        q = rotate_activation(q)
+        if rotate_qk:
+            q = rotate_activation(q)
         workspace = None
         if workspace_provider is not None:
             workspace = workspace_provider(
