@@ -29,6 +29,7 @@ from .mapping import (
     apply_factory_merges,
 )
 from .state_dict_utils import load_preprocess, save_preprocess
+from .strategies.checkpoint_directory import prepare_checkpoint_directory, prepared_writer_root
 from .strategies.common import COMMON_STATE_FNAME, load_common
 from .strategies.torch import (
     TorchDistLoadShardedStrategy,
@@ -372,6 +373,8 @@ def save(
     ] = None,
     content_metadata: Optional[dict] = None,
     verify_integrity: bool = False,
+    *,
+    shared_checkpoint_directory: bool = False,
 ) -> Optional[AsyncRequest]:
     """Saving entrypoint.
 
@@ -421,6 +424,9 @@ def save(
             Adds I/O overhead proportional to the total checkpoint size (one extra
             read pass over all files on rank 0).
 
+        shared_checkpoint_directory (bool): whether all ranks share the same native filesystem
+            root. If true, only rank zero prepares it. Otherwise also prepare missing local roots.
+
     Returns:
         AsyncRequest (optional): if `async_sharded_save` is True, returns
             async request that should be scheduled by the caller of this function.
@@ -428,14 +434,7 @@ def save(
     """
     from .strategies.fully_parallel import FullyParallelSaveStrategyWrapper
 
-    if torch.distributed.get_rank() == 0:
-        checkpoint_dir_path = maybe_msc.Path(str(checkpoint_dir))
-
-        if next(checkpoint_dir_path.iterdir(), None) is not None:
-            # Don't throw exception here since this could cause a cascade of failures
-            # without human intervention in cases where multiple jobs are queued up.
-            if torch.distributed.get_rank() == 0:
-                logger.warning("Overwriting old incomplete / corrupted checkpoint...")
+    prepare_checkpoint_directory(checkpoint_dir, shared=shared_checkpoint_directory)
 
     if not (
         isinstance(sharded_strategy, TorchDistSaveShardedStrategy)
@@ -472,13 +471,15 @@ def save(
         torch.distributed.barrier()
 
     if not async_sharded_save:
-        sharded_strategy.save(sharded_state_dict, checkpoint_dir)
+        with prepared_writer_root(checkpoint_dir):
+            sharded_strategy.save(sharded_state_dict, checkpoint_dir)
         metadata_finalize_fn()
         if verify_integrity:
             integrity_finalize_fn()
         return None
 
-    async_request = sharded_strategy.async_save(sharded_state_dict, checkpoint_dir)
+    with prepared_writer_root(checkpoint_dir):
+        async_request = sharded_strategy.async_save(sharded_state_dict, checkpoint_dir)
     async_request.finalize_fns.append(metadata_finalize_fn)
     if verify_integrity:
         async_request.finalize_fns.append(integrity_finalize_fn)

@@ -1046,9 +1046,6 @@ def save_checkpoint(
         state_dict = prepare_glu_checkpoint_for_save(state_dict, model_config)
         state_dict['num_floating_point_operations_so_far'] = num_floating_point_operations_so_far
         if ckpt_type == CheckpointType.GLOBAL and ckpt_format == 'torch_dist':
-            if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
-                # TODO Handle non-empty directories (e.g., after a crash during saving).
-                ensure_directory_exists(checkpoint_name, check_parent=False)
             if checkpointing_context is not None and 'save_strategy' in checkpointing_context:
                 save_strategy = checkpointing_context['save_strategy']
                 # Already saved once before - don't need to rerun sharding validation
@@ -1138,6 +1135,7 @@ def save_checkpoint(
                     preprocess_common_before_consistancy_check=preprocess_common_state_dict_fn,
                     content_metadata=_clean_metadata_for_serialization(sharded_sd_metadata),
                     verify_integrity=verify_integrity,
+                    shared_checkpoint_directory=checkpoint.ckpt_shared_directory,
                 )
             # [ModelOpt]: save sharded modelopt_state
             if has_nvidia_modelopt:
