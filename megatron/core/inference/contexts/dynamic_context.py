@@ -3694,6 +3694,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.reset_mamba_state()
         if not preserve_prefix_cache:
             self.kv_block_allocator.reset()
+            # Cached Mamba states are keyed by the hashes of these KV blocks.
+            if self.mamba_slot_allocator is not None:
+                self.mamba_slot_allocator.reset()
             # The dummy block is never acquired, so it is queued here. Padding rows, and the
             # block-table columns past a row's last block, point at it; a kernel must not read
             # it for a real row. Padding tokens map to it, but the fused MHA append skips their
@@ -3753,9 +3756,6 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.step_count = 0
             self.prefix_cache_lru_clock = 0
 
-        # Reset Mamba cache state.
-        if not preserve_prefix_cache and self.mamba_slot_allocator is not None:
-            self.mamba_slot_allocator.reset()
         if not preserve_prefix_cache:
             self.dynamo_helper.notify_kv_cache_cleared()
 
