@@ -152,6 +152,10 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             "(--ckpt-format fsdp_dtensor)."
         )
 
+    def checkpoint_parameters(self) -> dict[str, torch.nn.Parameter]:
+        """Resolve the checkpoint's optimizer keys to their owning model parameters."""
+        return {fqn: parameter for parameter, fqn in self._param_to_fqn.items()}
+
     def _param_to_group_meta(self) -> dict[str, Any]:
         """Map each locally-owned parameter's FQN to its param-group hyperparameters.
 
@@ -466,6 +470,14 @@ class FullyShardedChainedOptimizer(ChainedOptimizer):
     Each member owns disjoint parameters, so their ``fsdp_dtensor`` states merge into one mapping,
     and on load each member selects its own FQNs from it.
     """
+
+    def checkpoint_parameters(self) -> dict[str, torch.nn.Parameter]:
+        """Resolve optimizer checkpoint keys across the disjoint optimizer members."""
+        return {
+            fqn: parameter
+            for optimizer in self.chained_optimizers
+            for fqn, parameter in optimizer.checkpoint_parameters().items()
+        }
 
     @override
     def sharded_state_dict(

@@ -312,7 +312,12 @@ def save_checkpoint(sharded, path):
     """Mirrors the fsdp_dtensor save path in megatron/training/checkpointing.py."""
     import torch.distributed.checkpoint as dcp
 
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
+        preprocess_state_dict_for_uneven_dtensor,
+    )
+
     state_dict = preprocess(sharded, {"model": model_state_dict_for_preprocess(sharded)})
+    preprocess_state_dict_for_uneven_dtensor(state_dict)
     dcp.save(state_dict, checkpoint_id=path)
     dist.barrier()
     return snapshot(state_dict["model"])
@@ -323,6 +328,9 @@ def load_checkpoint(sharded, path, strict="assume_ok_unexpected"):
     import torch.distributed.checkpoint as dcp
     from torch.distributed.checkpoint import default_planner
 
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
+        preprocess_state_dict_for_uneven_dtensor,
+    )
     from megatron.core.transformer.fsdp_dtensor_checkpoint import validate_fsdp_dtensor_model_load
 
     state_dict = {"model": model_state_dict_for_preprocess(sharded)}
@@ -335,6 +343,7 @@ def load_checkpoint(sharded, path, strict="assume_ok_unexpected"):
 
     unexpected = validate_fsdp_dtensor_model_load(metadata, state_dict, path, strict=strict)
 
+    preprocess_state_dict_for_uneven_dtensor(state_dict)
     dcp.load_state_dict(
         state_dict=state_dict,
         storage_reader=reader,

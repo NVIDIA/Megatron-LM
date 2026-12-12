@@ -20,6 +20,7 @@ from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
 
 from megatron.core.distributed import DistributedDataParallelConfig
+from megatron.core.distributed.fsdp.mcore_adapter_v2 import checkpointable_state_dict
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
@@ -32,7 +33,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     save_checkpoint,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
-    attach_uneven_dtensor_metadata,
+    checkpointable_state_dicts,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
     preprocess_state_dict_for_uneven_dtensor,
@@ -43,10 +44,6 @@ from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.fsdp_dtensor_checkpoint import (
-    handle_experts_in_state_dict,
-    handle_swiglu_in_state_dict,
-)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
@@ -485,15 +482,15 @@ def test_metadata_attach_issues_no_collectives(
     optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
 
     def _fail(*args, **kwargs):
-        raise AssertionError("Attaching chunk metadata must not issue a collective.")
+        raise AssertionError("Deriving checkpoint coordinates must not issue a collective.")
 
     # Collectives the chunk metadata must not need. Megatron-FSDP's stable helper recovers each
     # shard's offset with one all_gather_object per DTensor; this path derives it from the layout.
     for name in ("all_gather", "all_gather_object", "all_gather_into_tensor", "all_reduce"):
         monkeypatch.setattr(dist, name, _fail)
-    attach_uneven_dtensor_metadata(model, model_state_dict, optimizer_state_dict)
+    model_view, _ = checkpointable_state_dicts(model, model_state_dict, optimizer_state_dict)
 
-    assert model_state_dict.keys() == dict(model.named_parameters()).keys()
+    assert model_view.keys() == dict(model.named_parameters()).keys()
 
 
 @pytest.mark.parametrize("ep_size", [1, 2, 4])
@@ -507,6 +504,9 @@ def test_ep_fsdp_checkpoint_roundtrip(
     Use MCore's existing global expert names and optimizer checkpoint format.
     EP=1 is the positive control; EP>1 exercises separate dense and expert-DP meshes.
     """
+    from megatron.training.checkpointing import preprocess_fsdp_dtensor_state_dict
+
+    pytest.importorskip("torch.distributed.checkpoint.protocol")
     world_size, rank = Utils.world_size, Utils.rank
     if world_size % ep_size:
         pytest.skip(f"world_size {world_size} is incompatible with EP={ep_size}.")
@@ -617,32 +617,31 @@ def test_ep_fsdp_checkpoint_roundtrip(
                 losses.append(loss)
             return losses
 
-        def checkpoint_state(model, optimizer_state):
-            state = {"model": model.state_dict_for_save_checkpoint(), "optimizer": optimizer_state}
-            if model.config.gated_linear_unit:
-                state["model"], state["optimizer"] = handle_swiglu_in_state_dict(
-                    model.module, state["model"], state["optimizer"]
-                )
-            state["model"] = handle_experts_in_state_dict(
-                state["model"], model.config.num_moe_experts
-            )
-            preprocess_state_dict_for_uneven_dtensor(state)
-            return state
-
         train(source, source_optimizer)
         with TempNamedDir(
             tmp_path_dist_ckpt / f"ep{ep_size}_{optimizer_name}_{activation}_mcore_roundtrip",
             sync=True,
         ) as path:
-            dcp.save(
-                checkpoint_state(source, source_optimizer.sharded_state_dict({})),
-                checkpoint_id=path,
-            )
+            state = {
+                "model": source.state_dict_for_save_checkpoint(),
+                "optimizer": source_optimizer.sharded_state_dict({}),
+            }
+            with checkpointable_state_dict(
+                state, [source], source_optimizer.checkpoint_parameters()
+            ):
+                state = preprocess_fsdp_dtensor_state_dict(source.config, state, source)
+                dcp.save(state, checkpoint_id=path)
             destination, destination_optimizer = build(seed=987)
             raw_model_state = destination.state_dict_for_save_checkpoint()
             raw_optimizer_state = destination_optimizer.sharded_state_dict({}, is_loading=True)
-            state = checkpoint_state(destination, raw_optimizer_state)
-            dcp.load(state, checkpoint_id=path)
+            # Preprocessing drops _extra_state keys in place; keep raw_model_state intact for the
+            # strict load_state_dict below.
+            state = {"model": dict(raw_model_state), "optimizer": raw_optimizer_state}
+            with checkpointable_state_dict(
+                state, [destination], destination_optimizer.checkpoint_parameters()
+            ):
+                state = preprocess_fsdp_dtensor_state_dict(destination.config, state, destination)
+                dcp.load(state, checkpoint_id=path)
             destination.load_state_dict(raw_model_state)
             destination_optimizer.load_state_dict(raw_optimizer_state)
 

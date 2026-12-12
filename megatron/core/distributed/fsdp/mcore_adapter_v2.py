@@ -16,15 +16,17 @@
 
 import contextlib
 import logging
-from contextlib import nullcontext
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from importlib.util import find_spec
 from typing import List, NamedTuple, Optional, Tuple, Type
 
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Partial, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement
 
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
@@ -32,6 +34,7 @@ from megatron.core.distributed.data_parallel_base import _BaseDataParallel
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import log_single_rank, unwrap_model
@@ -59,6 +62,10 @@ try:
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
         sync_model_weights_from_main_weights,
+    )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
+        checkpointable_like,
+        checkpointable_tensors_by_parameter,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
     from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import register_fsdp_module_hooks
@@ -129,6 +136,60 @@ def _initialize_symmetric_memory_communicators(
     """
     for group in groups:
         dist.barrier(group=group, device_ids=[device.index])
+
+
+@contextmanager
+def checkpointable_state_dict(
+    state_dict: dict,
+    model_chunks: Sequence[MegatronModule],
+    optimizer_parameters: Mapping[str, nn.Parameter] | None = None,
+) -> Iterator[None]:
+    """Expose checkpoint views using v2's packed-buffer geometry during DCP I/O."""
+    if find_spec("torch.distributed.checkpoint.protocol") is None:
+        raise RuntimeError("MFSDP v2 checkpoint I/O requires PyTorch CheckpointableTensor.")
+
+    shards = {
+        param: shard
+        for model in model_chunks
+        for param, shard in checkpointable_tensors_by_parameter(model).items()
+    }
+    leaves = []
+
+    def add_view(
+        entries: dict, key: str, parameter: nn.Parameter | None, is_model: bool = False
+    ) -> None:
+        tensor = entries[key]
+        if isinstance(tensor, DTensor):
+            if parameter not in shards:
+                raise ValueError(f"Missing MFSDP v2 buffer layout for checkpoint entry {key!r}.")
+            shard = shards[parameter]
+            view = shard if is_model else checkpointable_like(tensor, shard)
+            leaves.append((entries, key, tensor, view))
+
+    for index, model in enumerate(model_chunks):
+        section = "model" if len(model_chunks) == 1 else f"model{index}"
+        if section not in state_dict:
+            continue
+        parameters = model.state_dict_for_save_checkpoint(keep_vars=True)
+        entries = state_dict[section]
+        for key in entries:
+            parameter = parameters.get(key)
+            if isinstance(parameter, nn.Parameter) and parameter in shards:
+                add_view(entries, key, parameter, is_model=True)
+
+    if "optimizer" in state_dict:
+        for fqn, state in state_dict["optimizer"]["state"].items():
+            parameter = optimizer_parameters.get(fqn) if optimizer_parameters is not None else None
+            for key in state:
+                add_view(state, key, parameter)
+
+    try:
+        for entries, key, _, view in leaves:
+            entries[key] = view
+        yield
+    finally:
+        for entries, key, tensor, _ in leaves:
+            entries[key] = tensor
 
 
 class FullyShardedDataParallelV2(_BaseDataParallel):

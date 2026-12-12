@@ -12,6 +12,7 @@ import sys
 import threading
 import types
 from argparse import Namespace
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime
 from enum import Enum, auto
@@ -86,6 +87,7 @@ from .one_logger_utils import on_save_checkpoint_start, on_save_checkpoint_succe
 from .utils import append_to_progress_log, is_last_rank, print_rank_0, print_rank_last, warn_rank_0
 
 try:
+    from megatron.core.distributed.fsdp.mcore_adapter_v2 import checkpointable_state_dict
     from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
         preprocess_state_dict_for_uneven_dtensor,
     )
@@ -1147,42 +1149,56 @@ def save_checkpoint(
                 # TODO Handle non-empty directories (e.g., after a crash during saving).
                 ensure_directory_exists(checkpoint_name, check_parent=False)
 
-            if ckpt_format == 'fsdp_dtensor':
-                state_dict = preprocess_fsdp_dtensor_state_dict(cfg.model.transformer, state_dict, model[0])
-
-            if checkpoint.async_save:
-                from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import (
-                    FileSystemWriterAsync,
+            mfsdp_v2 = ckpt_format == 'fsdp_dtensor' and cfg.ddp.megatron_fsdp_version == 2
+            if mfsdp_v2:
+                optimizer_parameters = (
+                    optimizer.checkpoint_parameters() if 'optimizer' in state_dict else None
                 )
-                from nvidia_resiliency_ext.checkpointing.async_ckpt.state_dict_saver import (
-                    save_state_dict_async_plan,
-                )
-
-                planner = torch.distributed.checkpoint.DefaultSavePlanner()
-                coordinator_rank = 0
-                fs_storage_writer = FileSystemWriterAsync(
-                    checkpoint_name,
-                    thread_count=checkpoint.dist_ckpt_workers,
-                    use_msc=MultiStorageClientFeature.is_enabled(),
-                    use_cpu_shm_for_gpu_tensors=checkpoint.async_ckpt_use_cpu_shm,
-                )
-
-                pending_save = save_state_dict_async_plan(
-                    state_dict,
-                    fs_storage_writer,
-                    None,
-                    coordinator_rank,
-                    planner=planner,
-                    enable_cache=checkpoint.ckpt_assume_constant_structure,
-                )
-                async_save_request = get_save_and_finalize_callbacks(
-                    fs_storage_writer, pending_save
-                )
+                dcp_state = checkpointable_state_dict(state_dict, model, optimizer_parameters)
             else:
-                fs_storage_writer = torch.distributed.checkpoint.FileSystemWriter(checkpoint_name)
-                torch.distributed.checkpoint.save(
-                    state_dict=state_dict, storage_writer=fs_storage_writer
-                )
+                dcp_state = nullcontext()
+
+            with dcp_state:
+                if ckpt_format == 'fsdp_dtensor':
+                    state_dict = preprocess_fsdp_dtensor_state_dict(
+                        cfg.model.transformer, state_dict, model[0]
+                    )
+                    if not mfsdp_v2:
+                        preprocess_state_dict_for_uneven_dtensor(state_dict)
+
+                if checkpoint.async_save:
+                    from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import (
+                        FileSystemWriterAsync,
+                    )
+                    from nvidia_resiliency_ext.checkpointing.async_ckpt.state_dict_saver import (
+                        save_state_dict_async_plan,
+                    )
+
+                    planner = torch.distributed.checkpoint.DefaultSavePlanner()
+                    coordinator_rank = 0
+                    fs_storage_writer = FileSystemWriterAsync(
+                        checkpoint_name,
+                        thread_count=checkpoint.dist_ckpt_workers,
+                        use_msc=MultiStorageClientFeature.is_enabled(),
+                        use_cpu_shm_for_gpu_tensors=checkpoint.async_ckpt_use_cpu_shm,
+                    )
+
+                    pending_save = save_state_dict_async_plan(
+                        state_dict,
+                        fs_storage_writer,
+                        None,
+                        coordinator_rank,
+                        planner=planner,
+                        enable_cache=checkpoint.ckpt_assume_constant_structure,
+                    )
+                    async_save_request = get_save_and_finalize_callbacks(
+                        fs_storage_writer, pending_save
+                    )
+                else:
+                    fs_storage_writer = torch.distributed.checkpoint.FileSystemWriter(checkpoint_name)
+                    torch.distributed.checkpoint.save(
+                        state_dict=state_dict, storage_writer=fs_storage_writer
+                    )
         else:
             # [ModelOpt]: Inject modelopt_state into state_dict
             if has_nvidia_modelopt:
@@ -2128,6 +2144,7 @@ def _localize_redundant_extra_states(state_dict):
 
 
 def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
+    """Rewrite tensor keys and views to match the fsdp_dtensor checkpoint layout."""
     state_dict = raw_state_dict.copy()
     handle_fp8_extra_state_case(state_dict['model'])
 
@@ -2155,8 +2172,6 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     # Rename the MTP inner layer to the name used on disk. Runs last because the handlers
     # above resolve keys against live module paths, which still use the new name.
     apply(handle_mtp_in_state_dict)
-    preprocess_state_dict_for_uneven_dtensor(state_dict)
-
     return state_dict
 
 
@@ -2462,6 +2477,7 @@ def _load_base_checkpoint(
     use_megatron_fsdp=False,
     layer_key_alias_models=None,
     *,
+    fsdp_checkpoint_optimizer=None,
     checkpoint: Optional[CheckpointConfig] = None,
     finetune: Optional[bool] = None,
 ):
@@ -2615,51 +2631,66 @@ def _load_base_checkpoint(
         raw_model_state_dict = state_dict['model'].copy() if 'model' in state_dict else None
         model = state_dict.pop('_model')
         cfg = get_run_config()
-        state_dict = preprocess_fsdp_dtensor_state_dict(cfg.model.transformer, state_dict, model[0])
-        fs_storage_reader = torch.distributed.checkpoint.FileSystemReader(checkpoint_name)
-        state_dict_metadata = fs_storage_reader.read_metadata().state_dict_metadata
-        if gpt_compat_layer_maps is not None:
-            from megatron.core.dist_checkpointing.gpt_checkpoint_interop import (
-                retarget_fsdp_state_dict_to_gpt_checkpoint,
+        fsdp_version = getattr(getattr(cfg, 'ddp', None), 'megatron_fsdp_version', 1)
+        if fsdp_version == 2:
+            optimizer_parameters = (
+                fsdp_checkpoint_optimizer.checkpoint_parameters()
+                if 'optimizer' in state_dict
+                else None
             )
+            dcp_state = checkpointable_state_dict(state_dict, model, optimizer_parameters)
+        else:
+            dcp_state = nullcontext()
+        with dcp_state:
+            state_dict = preprocess_fsdp_dtensor_state_dict(
+                cfg.model.transformer, state_dict, model[0]
+            )
+            if fsdp_version == 1:
+                preprocess_state_dict_for_uneven_dtensor(state_dict)
+            fs_storage_reader = torch.distributed.checkpoint.FileSystemReader(checkpoint_name)
+            state_dict_metadata = fs_storage_reader.read_metadata().state_dict_metadata
+            if gpt_compat_layer_maps is not None:
+                from megatron.core.dist_checkpointing.gpt_checkpoint_interop import (
+                    retarget_fsdp_state_dict_to_gpt_checkpoint,
+                )
 
-            state_dict['model'] = retarget_fsdp_state_dict_to_gpt_checkpoint(
-                state_dict['model'],
-                gpt_compat_layer_maps,
-                tuple(key for key in state_dict_metadata if key.startswith('model.')),
-                checkpoint_prefix='model',
-            )
-            if 'optimizer' in state_dict:
-                state_dict['optimizer'] = retarget_fsdp_state_dict_to_gpt_checkpoint(
-                    state_dict['optimizer'],
+                state_dict['model'] = retarget_fsdp_state_dict_to_gpt_checkpoint(
+                    state_dict['model'],
                     gpt_compat_layer_maps,
-                    tuple(key for key in state_dict_metadata if key.startswith('optimizer.')),
-                    checkpoint_prefix='optimizer',
+                    tuple(key for key in state_dict_metadata if key.startswith('model.')),
+                    checkpoint_prefix='model',
                 )
+                if 'optimizer' in state_dict:
+                    state_dict['optimizer'] = retarget_fsdp_state_dict_to_gpt_checkpoint(
+                        state_dict['optimizer'],
+                        gpt_compat_layer_maps,
+                        tuple(key for key in state_dict_metadata if key.startswith('optimizer.')),
+                        checkpoint_prefix='optimizer',
+                    )
 
-        ckpt_type = CheckpointType.FSDP_DTENSOR
-        allow_partial_load = not checkpoint.strict_fsdp_dtensor_load
-        if allow_partial_load:
-            rank = torch.distributed.get_rank()
-            import time as _time
+            ckpt_type = CheckpointType.FSDP_DTENSOR
+            allow_partial_load = not checkpoint.strict_fsdp_dtensor_load
+            if allow_partial_load:
+                rank = torch.distributed.get_rank()
+                import time as _time
 
-            _time.sleep(rank * 0.001)  # Make that logs of different ranks do not overlap
-            print_diff_in_state_dicts(state_dict_metadata, state_dict)
-            # A partial load silently skips model weights the checkpoint does not have,
-            # leaving them at their initialized values. Report that, unless this is a
-            # fine-tune where loading only part of the model is the intent.
-            if not finetune:
-                validate_fsdp_dtensor_model_load(
-                    state_dict_metadata,
-                    state_dict,
-                    checkpoint_name,
-                    strict=checkpoint.dist_ckpt_strictness,
-                )
+                _time.sleep(rank * 0.001)  # Make that logs of different ranks do not overlap
+                print_diff_in_state_dicts(state_dict_metadata, state_dict)
+                # A partial load silently skips model weights the checkpoint does not have,
+                # leaving them at their initialized values. Report that, unless this is a
+                # fine-tune where loading only part of the model is the intent.
+                if not finetune:
+                    validate_fsdp_dtensor_model_load(
+                        state_dict_metadata,
+                        state_dict,
+                        checkpoint_name,
+                        strict=checkpoint.dist_ckpt_strictness,
+                    )
 
-        planner = default_planner.DefaultLoadPlanner(allow_partial_load=allow_partial_load)
-        torch.distributed.checkpoint.load_state_dict(
-            state_dict=state_dict, storage_reader=fs_storage_reader, planner=planner
-        )
+            planner = default_planner.DefaultLoadPlanner(allow_partial_load=allow_partial_load)
+            torch.distributed.checkpoint.load_state_dict(
+                state_dict=state_dict, storage_reader=fs_storage_reader, planner=planner
+            )
 
         if raw_optimizer_state_dict is not None:
             state_dict['optimizer'] = raw_optimizer_state_dict
@@ -3592,6 +3623,7 @@ def load_checkpoint(
                 param_group['lr'] = lr
         state_dict['_model'] = model
         load_kwargs['sharded_state_dict'] = state_dict
+        load_kwargs['fsdp_checkpoint_optimizer'] = gen_sd_optim
 
     adapter_resume = _is_adapter_resume(adapter_key_filter, finetune, loading_pretrained_checkpoint)
     if adapter_resume and load_kwargs.get('sharded_state_dict') is not None:
