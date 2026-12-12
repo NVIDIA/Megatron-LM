@@ -411,6 +411,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="torch-op",
     ),
     KernelEntry(
+        name="bert_packed_mean_pooling",
+        sources=("megatron/core/models/bert/bert_model.py",),
+        tests=(K + "test_bert_packed_pooling.py",),
+        kind="torch-op",
+        notes="Packed (THD) return_embeddings pooling sums each sequence's interior FP32 hidden "
+        "states into one row with index_add_, so the sum order follows kernel scheduling; the "
+        "token counts are a second index_add_ over 0/1 values, exact in any order. The replay "
+        "covers FP32 and BF16 hidden states with the hidden-state gradient under "
+        "torch.use_deterministic_algorithms(True), as --deterministic-mode sets it.",
+    ),
+    KernelEntry(
         name="tensor_parallel_mappings",
         sources=("megatron/core/tensor_parallel/mappings.py",),
         tests=(
