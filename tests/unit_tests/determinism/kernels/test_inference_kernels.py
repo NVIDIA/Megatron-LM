@@ -46,6 +46,7 @@ def _dev_scalar(value, dtype=torch.int32):
 @pytest.mark.parametrize("precision", ["bf16", "mxfp8"])
 def test_expert_weight_build_protects_source_storage(precision, monkeypatch):
     """Record source allocations before the builder can rebind their storage."""
+    from megatron.core.inference.moe import InferenceGroupedGemmBackend
     from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
     from megatron.core.inference.utils import InferenceMode
     from megatron.core.transformer.moe.experts import InferenceGroupedMLP
@@ -77,6 +78,7 @@ def test_expert_weight_build_protects_source_storage(precision, monkeypatch):
         _build_concatenated_mxfp8_weights=build,
         _build_concatenated_weights=build,
         _nvfp4_recipe=None,
+        inference_grouped_gemm_backend=InferenceGroupedGemmBackend.TORCH,
     )
     monkeypatch.setattr(
         InferenceGroupedMLP, "_expert_weights_use_mxfp8", lambda _: precision == "mxfp8"
@@ -150,6 +152,7 @@ def test_flashinfer_clamped_relu2_replays(precision, ep_rank):
         _flashinfer_clamp_limit=torch.full((1,), clamp_scale, device="cuda", dtype=torch.float32),
         _nvls_dispatcher=False,
         ep_group=SimpleNamespace(size=lambda: 2, rank=lambda: ep_rank),
+        config=SimpleNamespace(deterministic_mode=False, batch_invariant_mode=False),
     )
     routing = (torch.arange(rows, device="cuda", dtype=torch.int32) % 4).view(rows, 1)
     probabilities = torch.ones(rows, 1, device="cuda", dtype=torch.float32)
