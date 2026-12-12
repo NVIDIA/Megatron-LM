@@ -114,7 +114,8 @@ def test_fused_wgrad_losses_match_unfused(distributed_setup, num_microbatches, s
     torch.testing.assert_close(fused_losses, unfused_losses, rtol=1e-5, atol=1e-5)
 
 
-def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
+@pytest.mark.parametrize("prefetch_depth", [0, 2])
+def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup, prefetch_depth):
     device = distributed_setup.device
     world_size = distributed_setup.world_size
     mesh = init_device_mesh(device.type, (world_size,))
@@ -126,7 +127,13 @@ def test_mixed_fusion_in_one_unit_matches_unfused(distributed_setup):
             te.LayerNormLinear(16, 32, device=device, fuse_wgrad_accumulation=fuse),
             te.Linear(32, 16, device=device, fuse_wgrad_accumulation=False),
         )
-        with fully_shard_context(FsdpContext(device=device)) as context:
+        runtime_policy = RuntimePolicy(
+            prefetch_order=PrefetchOrder.RECORDED if prefetch_depth else PrefetchOrder.REGISTRATION,
+            max_inflight_reduce_scatter_inputs=prefetch_depth,
+        )
+        with fully_shard_context(
+            FsdpContext(device=device, runtime_policy=runtime_policy)
+        ) as context:
             fully_shard(model, mesh=mesh, placements=_SHARDED, grad_scale=0.5)
         optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
         fully_shard_optimizer(optimizer)

@@ -321,6 +321,14 @@ class DistributedDataParallelConfig:
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
 
+    fsdp_max_inflight_reduce_scatter_inputs: int = 0
+    """Maximum number of preallocated MFSDP v2 reduce-scatter inputs awaiting use.
+
+    Zero disables prefetch. Positive values require recorded execution order and take effect
+    after the first schedule completes. Prefetch supports NCCL symmetric-memory buffers
+    (``nccl_ub``).
+    """
+
     def finalize(self) -> None:
         """Resolve local defaults after recipe edits and before wrapper construction.
 
@@ -407,6 +415,11 @@ class DistributedDataParallelConfig:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
             if self.megatron_fsdp_version != 2:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
+        if self.fsdp_max_inflight_reduce_scatter_inputs < 0:
+            raise ValueError("fsdp_max_inflight_reduce_scatter_inputs must be non-negative.")
+        if self.fsdp_max_inflight_reduce_scatter_inputs:
+            if not self.use_megatron_fsdp or self.megatron_fsdp_version != 2:
+                raise ValueError("FSDP reduce-scatter input prefetch requires Megatron-FSDP v2.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):

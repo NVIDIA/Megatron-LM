@@ -386,7 +386,7 @@ class FsdpModule:
                 continue
             if not group.fuse_wgrad_accumulation:
                 continue
-            # The previous module may have already prepared this buffer during backward prefetch.
+            # The context or a previous module may have already prepared this buffer.
             if group.partial_grad is not None:
                 continue
             if not group.requires_inner_reduction:
@@ -399,6 +399,10 @@ class FsdpModule:
     def _bind_partial_gradients(self) -> None:
         for group in self._parameter_groups:
             if group.requires_grad and group.fuse_wgrad_accumulation:
+                if group.partial_grad_prefetch_event is not None:
+                    self.context.use_prefetched_partial_gradients(
+                        group, self.context.current_stream()
+                    )
                 group.bind_partial_gradients()
 
     def post_forward(self) -> None:
@@ -582,9 +586,9 @@ class FsdpModule:
     def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
         """Pack on compute and enqueue reduction on the inner reduction stream.
 
-        Fused groups prepare the buffer before backward; unfused groups allocate it here to
-        avoid extending its lifetime through backward compute. On return, the inner stream
-        contains the queued reduction and accumulation into main_grad.
+        Fused groups prepare the buffer before backward. Unfused groups take a prefetched input
+        when available or allocate one here. On return, the inner stream contains the queued
+        reduction and accumulation into main_grad.
         """
         current_stream = self.context.current_stream()
         inner_reduction_stream = self.context.inner_reduction_stream
@@ -592,6 +596,8 @@ class FsdpModule:
             with torch.cuda.stream(inner_reduction_stream):
                 group.allocate_partial_gradients()
             current_stream.wait_stream(inner_reduction_stream)
+        elif group.partial_grad_prefetch_event is not None:
+            self.context.use_prefetched_partial_gradients(group, current_stream)
         group.copy_partial_gradients()
         inner_reduction_stream.wait_stream(current_stream)
         with torch.cuda.stream(inner_reduction_stream):

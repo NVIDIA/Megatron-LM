@@ -115,6 +115,8 @@ class FsdpParameterGroup:
     # When allocated for inner reduction, partial_grad holds unscaled gradients.
     # For fused local accumulation, it aliases main_grad.
     partial_grad: DBuffer | None
+    # Set only while partial_grad is waiting to be consumed by the compute stream.
+    partial_grad_prefetch_event: torch.cuda.Event | None
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
     pre_optimizer_main_grad: DBuffer | None
@@ -387,6 +389,7 @@ class FsdpParameterGroup:
 
         self.main_grad = None
         self.partial_grad = None
+        self.partial_grad_prefetch_event = None
         self.pre_optimizer_main_grad = None
         self._optimizer_grad_view_installed = False
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
