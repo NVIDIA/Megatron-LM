@@ -39,7 +39,10 @@ from megatron.core.ops.ssm.gdp.kernels.fused_recurrent import (
     fused_recurrent_gated_delta_rule_update,
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
-from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
+from megatron.core.ssm.gdn_kernel_backend import (
+    check_deterministic_gdn_backend,
+    check_te_gdn_head_dims,
+)
 from megatron.core.utils import (
     deprecate_inference_params,
     get_pg_size,
@@ -142,6 +145,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 "gdn_kernel_backend='transformer_engine' requires TransformerEngine's "
                 "GatedDeltaNetAttention (GDN) support."
             )
+        check_te_gdn_head_dims(self.key_head_dim)
 
         # Q/K are expanded to the value-head count by
         # `_prepare_input_for_gated_delta_rule`, so this DPA instance operates on
