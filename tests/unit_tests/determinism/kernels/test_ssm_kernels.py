@@ -1011,6 +1011,127 @@ def test_fused_recurrent_gated_delta_rule_update_padding_replays():
     assert not torch.signbit(padded_out).any()
 
 
+@pytest.mark.single_rank
+def test_gdp_decode_fused_replays():
+    """One token per request through the single fused launch, some rows padded: the output
+    and both slot-indexed caches replay exactly."""
+    from megatron.core.ssm.ops.gdp.decode_fused import gdp_decode_fused
+
+    seeded()
+    n, H, K, V, M, W = 128, 16, 128, 64, 3, 4
+    slots = n + 8
+    conv_dim = M * H * V + (M + 1) * H * K
+    zx = torch.randn(n, 1, H * V + conv_dim + (M + 1) * H, device="cuda", dtype=torch.bfloat16)
+    conv_state = torch.randn(slots, conv_dim, W, device="cuda")
+    ssm_state = torch.randn(slots, H, K, V, device="cuda")
+    state_indices = torch.randperm(slots, device="cuda")[:n].to(torch.int32)
+    state_indices[::16] = -1
+    conv_w = torch.randn(conv_dim, W, device="cuda", dtype=torch.bfloat16)
+    conv_b = torch.randn(conv_dim, device="cuda", dtype=torch.bfloat16)
+    A_log = torch.randn(H, device="cuda")
+    dt_bias = torch.randn(H, device="cuda")
+    norm_w = torch.randn(H * V, device="cuda", dtype=torch.bfloat16)
+
+    def fn(zx, conv_state, ssm_state, state_indices, conv_w, conv_b, A_log, dt_bias, norm_w):
+        out = gdp_decode_fused(
+            zx, conv_state, ssm_state, state_indices, conv_w, conv_b, A_log, dt_bias, norm_w, 1e-5,
+            num_householder=M, num_heads=H, head_dim=V, state_dim=K,
+        )  # fmt: skip
+        return out, conv_state, ssm_state
+
+    ref_out, _ = assert_replays_bit_exact(
+        fn,
+        (zx, conv_state, ssm_state, state_indices, conv_w, conv_b, A_log, dt_bias, norm_w),
+        replays=4,
+        backward=False,
+        contention=True,
+        what="gdp_decode_fused",
+    )
+    padded_out = ref_out["out[0]"][state_indices < 0]
+    assert torch.equal(padded_out, torch.zeros_like(padded_out))
+
+
+@pytest.mark.parametrize(
+    "g_clamp, conv_state_dtype, ssm_state_dtype",
+    [
+        (None, torch.bfloat16, torch.float32),
+        (0.05, torch.bfloat16, torch.float32),
+        (None, torch.float32, torch.float32),
+        (None, torch.bfloat16, torch.bfloat16),
+    ],
+    ids=["no_clamp", "clamp_bites", "fp32_conv_state", "bf16_ssm_state"],
+)
+@pytest.mark.single_rank
+def test_gdp_decode_fused_stays_within_three_steps_of_the_chain(
+    g_clamp, conv_state_dtype, ssm_state_dtype
+):
+    """Against the kernels it fuses, on a conv state of activation values: the conv state bit for
+    bit, the SSM state to the last fp32 places or one step of a bfloat16 state, and each output
+    within three bfloat16 steps or 1e-4 of its head's RMS (the chain rounds before the norm)."""
+    from megatron.core.ssm import gated_delta_product as gdp
+
+    if not gdp.HAVE_MAMBA_SSM:
+        pytest.skip("needs mamba_ssm")
+    seeded()
+    n, H, K, V, M, W = 65, 4, 128, 64, 3, 4
+    slots = n + 2
+    conv_dim = M * H * V + (M + 1) * H * K
+    bf16 = dict(device="cuda", dtype=torch.bfloat16)
+    order = torch.randperm(slots, device="cuda")
+    idx = torch.cat([order[: n - 1], order.new_tensor([-1])])  # the last request is padding
+    free = order[n - 1 :]
+    conv_w = 0.5 * torch.randn(conv_dim, W, **bf16)
+    conv_b = 0.1 * torch.randn(conv_dim, **bf16)
+    A_log = torch.log(0.05 + 0.2 * torch.rand(H, device="cuda"))
+    dt_bias = torch.randn(H, device="cuda")
+    norm = gdp.ExtendedRMSNorm(H * V, eps=1e-5, group_size=V, norm_before_gate=False, **bf16)
+    torch.nn.init.normal_(norm.weight, mean=1.0, std=0.1)
+    conv_init = torch.randn(slots, conv_dim, W, **bf16).to(conv_state_dtype)
+    ssm_init = (0.1 * torch.randn(slots, H, K, V, device="cuda")).to(ssm_state_dtype)
+    (conv_c, ssm_c), (conv_f, ssm_f) = [(conv_init.clone(), ssm_init.clone()) for _ in range(2)]
+    geometry = dict(num_householder=M, num_heads=H, head_dim=V, state_dim=K)
+
+    def chain(zx):
+        z, vkq, ba = torch.split(zx, [H * V, conv_dim, H * (M + 1)], dim=-1)
+        x = gdp.causal_conv1d_update(vkq, conv_c, conv_w, conv_b, "silu", conv_state_indices=idx)
+        q, k, v, beta, g = gdp.gdp_decode_prepare(
+            x, ba, A_log=A_log, dt_bias=dt_bias, num_groups=H, **geometry
+        )
+        o, _ = gdp.fused_recurrent_gated_delta_rule_update(
+            q, k, v, state=ssm_c, g=g if g_clamp is None else g.clamp_min(-g_clamp), beta=beta,
+            state_indices=idx, use_qk_l2norm_in_kernel=True, steps_per_token=M, compact_output=True,
+        )  # fmt: skip
+        return norm(o.reshape(n, 1, H * V), z)
+
+    with torch.inference_mode():
+        for _ in range(6):
+            zx = torch.randn(n, 1, H * V + conv_dim + H * (M + 1), **bf16)
+            expected = chain(zx)
+            out = gdp.gdp_decode_fused(
+                zx, conv_f, ssm_f, idx, conv_w, conv_b, A_log, dt_bias, norm.weight, norm.eps,
+                g_clamp=g_clamp, **geometry,
+            )  # fmt: skip
+            steps = (out.view(torch.int16).int() - expected.view(torch.int16).int()).abs()
+            by_head = expected.float().reshape(n, H, V)
+            gap = (out.float().reshape(n, H, V) - by_head).abs()
+            small = gap <= 1e-4 * by_head.pow(2).mean(-1, keepdim=True).sqrt()
+            assert bool(((steps.reshape(n, H, V) <= 3) | small).all())
+            assert not out[-1].any()  # the padding request
+            if ssm_state_dtype == torch.bfloat16:
+                # A bfloat16 state turns a last-place gap into a whole step that the next token
+                # reads, so every token starts the chain from the fused kernel's state.
+                steps = (ssm_f.view(torch.int16).int() - ssm_c.view(torch.int16).int()).abs()
+                gap = (ssm_f.float() - ssm_c.float()).abs()
+                small = gap <= 1e-4 * ssm_c.float().pow(2).mean((-2, -1), keepdim=True).sqrt()
+                assert bool(((steps <= 1) | small).all())
+                ssm_c.copy_(ssm_f)
+    assert torch.equal(conv_f, conv_c)
+    if ssm_state_dtype == torch.float32:
+        assert (ssm_f - ssm_c).abs().max() <= 1e-5 * ssm_c.abs().max()
+    # The slots of no request are untouched.
+    assert torch.equal(conv_f[free], conv_init[free]) and torch.equal(ssm_f[free], ssm_init[free])
+
+
 @pytest.mark.parametrize("S", [1, 4])
 @pytest.mark.parametrize("M", [1, 2, 3])
 @pytest.mark.single_rank

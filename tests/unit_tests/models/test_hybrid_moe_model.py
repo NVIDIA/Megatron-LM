@@ -430,6 +430,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
         "_value_": 1,
     },
     "inference_disable_triton_nvls_kernels": False,
+    "inference_gdp_disable_fused_decode": False,
     "moe_router_force_biased": None,
     "inference_grouped_gemm_backend": "vllm",
     "inference_flashinfer_mxfp8_token_capacity": None,

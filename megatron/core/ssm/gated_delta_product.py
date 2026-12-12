@@ -132,6 +132,7 @@ from megatron.core.ssm.ops.gdp import (
     gdp_prefill_prepare,
 )
 from megatron.core.ssm.ops.gdp.common import CHUNK_SIZE as GDP_INFERENCE_CHUNK_SIZE
+from megatron.core.ssm.ops.gdp.decode_fused import gdp_decode_fused
 
 logger = logging.getLogger(__name__)
 
@@ -1259,6 +1260,24 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
     # mirror the static ``forward`` math with batch/seq repurposed for the
     # packed dynamic layout.
     # ------------------------------------------------------------------
+    def _fused_decode_applies(
+        self, zVKQba, conv_state, batch_indices, intermediate_conv_state
+    ) -> bool:
+        """Whether this decode step is the form the single fused kernel covers."""
+        return (
+            zVKQba.shape[1] == 1
+            and batch_indices is not None
+            and intermediate_conv_state is None
+            and zVKQba.dtype == torch.bfloat16
+            and conv_state.dtype in (torch.bfloat16, torch.float32)
+            and self.rmsnorm
+            and not self.norm_before_gate
+            and self.nheads_local_cp == self.ngroups_local_cp
+            and conv_state.shape[-1] == self.d_conv
+            and self.cp.get_conv1d_weight().dtype == zVKQba.dtype
+            and not self.config.inference_gdp_disable_fused_decode
+        )
+
     def ssm_decode(
         self,
         zVKQba: torch.Tensor,
@@ -1293,6 +1312,25 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         )
         assert replay_context is None, "ReplaySSM supports only Mamba-2 mixers."
         assert self.cp is not None, "Headwise geometry is required for GDP inference"
+
+        if self._fused_decode_applies(zVKQba, conv_state, batch_indices, intermediate_conv_state):
+            return gdp_decode_fused(
+                zVKQba.contiguous(),
+                conv_state,
+                ssm_state,
+                batch_indices,
+                rearrange(self.cp.get_conv1d_weight(), "d 1 w -> d w"),
+                self.cp.get_conv1d_bias(),
+                self.cp.get_A_log(),
+                self.cp.get_dt_bias(),
+                self.norm.weight,
+                self.norm.eps,
+                num_householder=self.num_householder,
+                num_heads=self.nheads_local_cp,
+                head_dim=self.headdim,
+                state_dim=self.d_state,
+                g_clamp=self.config.gdp_g_clamp_value,
+            )
 
         # Keep the sequence dimension so the shared helpers apply: their (b, l, ...)
         # reshapes give exactly the layouts the fla recurrent kernel wants here, i.e.
