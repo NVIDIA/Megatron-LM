@@ -25,6 +25,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.attention import Attention
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.csa import (
+    CompressedSparseAttention,
     CompressedSparseAttentionBuilder,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
@@ -385,11 +386,18 @@ class DSv4HybridAttention(Attention):
                 or (self.config.fp4 and is_te_min_version("2.7.0.dev0"))
             )
         ):
-            # For fp8/fp4 training, the output of the fused core_attn is saved by itself, and
-            # linear_proj also saves the quantized tensor of this output. Here we set the
-            # linear_proj to save the original input tensors to avoid the extra memory usage of
-            # the quantized tensor.
-            set_save_original_input(self.linear_proj)
+            # The final linear reads the grouped projection's output. When this input is
+            # offloaded, TE's native MXFP8 weight-gradient operand is a smaller backup.
+            # TE drops the forward rowwise buffer and restores the columnwise data and scales.
+            offload_wgrad_operand = (
+                self.offload_attn_proj
+                and self._uses_te_batched_linear
+                and self.config.tensor_model_parallel_size == 1
+                and self.config.fp8_recipe == "mxfp8"
+                and is_te_min_version("2.22.0dev0")
+            )
+            if not offload_wgrad_operand:
+                set_save_original_input(self.linear_proj)
 
     @property
     def _linear_o_group_proj_weight(self) -> torch.nn.Parameter:
@@ -586,6 +594,17 @@ class DSv4HybridAttention(Attention):
         core_attn_manager = off_interface(
             self.offload_core_attention and self.training, query, "core_attn"
         )
+        checkpoint_args = {}
+        if (
+            core_attn_manager.offload
+            and use_thd_cp
+            and self.qkv_up_checkpoint is not None
+            and not self.offload_qkv_linear
+            and type(self.core_attention) is CompressedSparseAttention
+        ):
+            # qkv_up_proj_and_rope_apply receives the squeezed local hidden states
+            # and their already-exchanged left boundary at positions one and five.
+            checkpoint_args["checkpoint_inputs"] = self.qkv_up_checkpoint.restored_inputs(1, 5)
         with core_attn_manager as query:
             core_attn_out = apply_module(self.core_attention)(
                 query,
@@ -598,12 +617,24 @@ class DSv4HybridAttention(Attention):
                 boundary_hidden=boundary_hidden,
                 boundary_kv=boundary_kv,
                 out_rope=out_rope,
+                **checkpoint_args,
             )
         forced_released_tensors = [query, key, value]
         if boundary_kv is not None:
             forced_released_tensors.append(boundary_kv)
         core_attn_out = core_attn_manager.group_offload(
-            core_attn_out, forced_released_tensors=forced_released_tensors
+            core_attn_out,
+            forced_released_tensors=forced_released_tensors,
+            # With fused output RoPE, packed attention returns a view of the input
+            # that the grouped projection saves for its weight gradient below.
+            keep_output_resident=(
+                core_attn_manager.offload
+                and out_rope is not None
+                and packed_seq
+                and self._uses_te_batched_linear
+                and self.linear_o_group_proj.save_original_input
+                and self.linear_o_group_proj.weight.requires_grad
+            ),
         )
 
         if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
