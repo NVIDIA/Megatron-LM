@@ -8095,15 +8095,20 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
     @pytest.mark.skipif(not HAVE_TORCH_MEMORY_SAVER, reason="requires torch_memory_saver")
     @pytest.mark.parametrize("kv_cache_management_mode", ["offload", "recompute"])
     @torch.inference_mode()
-    def test_stop_while_suspended_resumes_memory_region(self, kv_cache_management_mode):
-        """A STOP that reaches a suspended engine resumes its torch_memory_saver region.
+    def test_stop_while_suspended_allocates_nothing_and_next_context_works(
+        self, kv_cache_management_mode
+    ):
+        """An engine that stops while suspended allocates nothing, and the next context works.
 
-        The coordinator accepts STOP from SUSPENDED, and the engine then shuts down without
-        a resume. Every context allocates under one region tag, so a context discarded with
-        its region paused would hand unmapped blocks to the next context in the process.
+        The coordinator accepts STOP from SUSPENDED, and the engine then shuts down without a
+        resume, possibly while another workload holds the memory the suspend released. Every
+        context allocates under one torch_memory_saver region tag, so the stopped context's
+        freed blocks return, unmapped, to the pool the next context allocates from.
         """
         test_config = DynamicEngineTestConfig(
-            kv_cache_management_mode=kv_cache_management_mode, static_kv_memory_pointers=True
+            kv_cache_management_mode=kv_cache_management_mode,
+            static_kv_memory_pointers=True,
+            context_buffer_size_gb=1.0,
         )
         env = self._build_test_env(test_config)
         engine, context = env.engine, env.engine.context
@@ -8129,13 +8134,35 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         assert not context.is_tensor_state_allocated
         engine.state = EngineState.SUSPENDED
 
+        # Another workload takes the memory the suspend released, leaving half the KV
+        # buffer free, and the engine stops. Restoring the region now would run out of
+        # memory, and torch_memory_saver would end the process.
+        region_bytes = context.memory_buffer.numel() * context.memory_buffer.element_size()
+        torch.cuda.synchronize()
+        workload = torch.empty(
+            torch.cuda.mem_get_info()[0] - region_bytes // 2, dtype=torch.uint8, device="cuda"
+        )
         engine.schedule_requests()
         assert engine.state == EngineState.STOPPING
-        assert context.is_tensor_state_allocated
-        # The region is mapped again, so its memory can be written.
-        context.memory_buffer.fill_(1)
-        torch.cuda.synchronize()
-        assert bool((context.memory_buffer == 1).all())
+        assert not context.is_tensor_state_allocated
+
+        # The workload ends. Discard the stopped engine, so its blocks return to the
+        # region's pool, and build the next one in the process.
+        del workload, env, engine, context, socket
+        gc.collect()
+        torch.cuda.empty_cache()
+        env = self._build_test_env(test_config)
+        engine, context = env.engine, env.engine.context
+
+        # Its memory can be written, and it can suspend and resume.
+        for value in (1, 2):
+            context.memory_buffer.fill_(value)
+            torch.cuda.synchronize()
+            assert bool((context.memory_buffer == value).all())
+            engine.suspend()
+            assert not context.is_tensor_state_allocated
+            engine.resume()
+            assert context.is_tensor_state_allocated
 
     @pytest.mark.internal
     @pytest.mark.skipif(
