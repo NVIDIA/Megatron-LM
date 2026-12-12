@@ -446,6 +446,8 @@ def test_energon_group_bucket_enum_with_custom_missing_is_rejected(tmp_path):
         _BucketKeyWithHashDescriptor.IMAGE,
         _EnumContainerWithCustomMeta.BucketKey.IMAGE,
     ],
+    # Custom member names can contain memory addresses; CI replays IDs in new processes.
+    ids=["hash", "eq", "getattribute", "member-name", "hash-descriptor", "metaclass"],
 )
 def test_energon_group_bucket_enum_with_custom_dict_hooks_is_rejected(tmp_path, bucket_key):
     """Enum hooks invoked by dictionary reconstruction remain outside the allowlist."""
