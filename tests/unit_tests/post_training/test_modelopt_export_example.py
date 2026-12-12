@@ -5,9 +5,9 @@
 import json
 from types import SimpleNamespace
 
+import modelopt.torch.quantization as mtq
 import pytest
 import torch
-import modelopt.torch.quantization as mtq
 from modelopt.torch.export import quantized_weight_export
 from modelopt.torch.quantization.nn import TensorQuantizer
 from safetensors import safe_open
