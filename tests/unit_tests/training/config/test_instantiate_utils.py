@@ -3,6 +3,8 @@
 import enum
 import functools
 import logging
+import sys
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -244,6 +246,30 @@ class TestLocate:
         """Test _locate with valid path."""
         result = _locate("builtins.str")
         assert result == str
+
+    def test_locate_traverses_module_alias(self, monkeypatch):
+        module = ModuleType("locate_test_module")
+        module.alias = logging
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+        assert _locate("locate_test_module.alias.getLogger") is logging.getLogger
+
+    def test_locate_rejects_traversal_through_non_module(self):
+        with pytest.raises(ImportError, match="non-module object"):
+            _locate("builtins.str.upper")
+
+    def test_locate_rejects_instance_before_reading_property(self, monkeypatch):
+        class Holder:
+            @property
+            def value(self):
+                pytest.fail("The resolver read an attribute on an instance")
+
+        module = ModuleType("locate_test_module")
+        module.holder = Holder()
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+        with pytest.raises(ImportError, match="non-module object"):
+            _locate("locate_test_module.holder.value")
 
     def test_locate_empty_path(self):
         """Test _locate with empty path."""
@@ -517,11 +543,15 @@ class KwTarget:
         self.kwargs = dict(kwargs)
 
 
+def unexpected_kwarg_target() -> None:
+    pytest.fail("A value under an unexpected keyword should never be instantiated")
+
+
 def test_drops_unexpected_kwargs_and_warns(caplog: pytest.LogCaptureFixture) -> None:
     config = {
         "_target_": _target_qualname(DummyTarget),
         "a": 10,
-        "foo": 123,  # unexpected key that should be dropped
+        "foo": {"_target_": _target_qualname(unexpected_kwarg_target)},
     }
 
     with caplog.at_level(logging.WARNING):
@@ -553,9 +583,13 @@ def test_allows_kwargs_when_target_accepts_var_kwargs(caplog: pytest.LogCaptureF
 
 
 def test_raises_on_unexpected_kwargs_in_strict_mode() -> None:
-    config = {"_target_": _target_qualname(DummyTarget), "a": 10, "foo": 123}
+    config = {
+        "_target_": _target_qualname(DummyTarget),
+        "a": 10,
+        "foo": {"_target_": _target_qualname(unexpected_kwarg_target)},
+    }
 
-    with pytest.raises(InstantiationException):
+    with pytest.raises(InstantiationException, match="Unexpected config keys"):
         instantiate(config, mode=InstantiationMode.STRICT)
 
 
