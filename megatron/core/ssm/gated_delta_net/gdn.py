@@ -28,7 +28,10 @@ from megatron.core.ssm.gated_delta_net.common import (
     get_parameter_local_cp,
     l2norm,
 )
-from megatron.core.ssm.gdn_kernel_backend import check_deterministic_gdn_backend
+from megatron.core.ssm.gdn_kernel_backend import (
+    check_deterministic_gdn_backend,
+    check_te_gdn_head_dims,
+)
 from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
 from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
     causal_conv1d_varlen_carry_states,
@@ -142,6 +145,7 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
                 "gdn_kernel_backend='transformer_engine' requires TransformerEngine's "
                 "GatedDeltaNetAttention (GDN) support."
             )
+        check_te_gdn_head_dims(self.key_head_dim)
 
         # Q/K are expanded to the value-head count by
         # `_prepare_input_for_gated_delta_rule`, so this DPA instance operates on
