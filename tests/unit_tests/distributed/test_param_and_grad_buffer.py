@@ -1137,13 +1137,16 @@ def test_expert_parallel_params_get_separate_buffers(use_distributed_optimizer: 
     Utils.destroy_model_parallel()
 
 
-def _buffer_for_layout_test(param_dtype, layer_wise, num_optimizer_shards, ddp_config, group):
+def _buffer_for_layout_test(
+    param_dtype, layer_wise, num_optimizer_shards, ddp_config, group, grad_dtype=torch.float32
+):
     params = [torch.nn.Parameter(torch.zeros(4)) for _ in range(2)]
     for param in params:
         param.is_managed_by_layer_wise_optimizer = layer_wise
     return SimpleNamespace(
         params=params,
         param_dtype=param_dtype,
+        grad_dtype=grad_dtype,
         ddp_config=ddp_config,
         num_optimizer_shards=num_optimizer_shards,
         data_parallel_group=group,
@@ -1152,12 +1155,40 @@ def _buffer_for_layout_test(param_dtype, layer_wise, num_optimizer_shards, ddp_c
             SimpleNamespace(
                 params_list=[param],
                 params_with_extra_main_grads=[],
-                grad_data=torch.arange(4, dtype=torch.float32),
+                grad_data=torch.arange(4, dtype=grad_dtype),
                 gradient_scaling_factor=1.0,
             )
             for param in params
         ],
     )
+
+
+@pytest.mark.parametrize("force_single_bucket_group", [False, True])
+@pytest.mark.parametrize(("num_optimizer_shards", "num_instances"), [(None, 1), (1, 1), (1, 2)])
+def test_fp8_bucket_group_grad_dtypes(
+    num_optimizer_shards, num_instances, force_single_bucket_group
+):
+    """Keep each group all-reduce compatible, including sharded and partial DistOpt layouts."""
+    config = DistributedDataParallelConfig(
+        use_distributed_optimizer=True, num_distributed_optimizer_instances=num_instances
+    )
+    pg = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+    fp8, bias, router = [
+        _buffer_for_layout_test(dtype, True, num_optimizer_shards, config, pg, grad_dtype)
+        for dtype, grad_dtype in (
+            (torch.uint8, torch.bfloat16),
+            (torch.bfloat16, torch.bfloat16),
+            (torch.float32, torch.float32),
+        )
+    ]
+    groups = partition_buckets([fp8, bias, router], force_single_bucket_group)
+    group_for_param = {param: group for group in groups for param in group.params}
+    merged = group_for_param[fp8.params[-1]]
+    assert all(group_for_param[p] is merged for p in bias.params)
+    assert all(len({b.grad_data.dtype for b in group.buckets}) == 1 for group in groups)
+    router_groups = {group_for_param[p] for p in router.params}
+    assert merged not in router_groups
+    assert len(router_groups) == (1 if force_single_bucket_group else len(router.buckets))
 
 
 @pytest.mark.parametrize("compact_first", [True, False])

@@ -1917,9 +1917,10 @@ def partition_buckets(
     overlap of communication kernels with computation kernels.
 
     A bucket group runs one set of collectives with one DDP config, so the buffers are first
-    partitioned by optimizer ownership (LayerWise-managed or not), layout and DDP config. Buckets of
-    different partitions never share a group. Partitions with an fp8 buffer come first, as the
-    fp8 buckets lead the grouping below; the others keep their buffer order.
+    partitioned by optimizer ownership (LayerWise-managed or not), layout, DDP config and gradient
+    dtype. Coalesced all-reduce requires one dtype per group, including when sharded buffers
+    all-reduce across optimizer instances or when an iteration forces all-reduce.
+    Partitions with an fp8 buffer come first. The others keep their buffer order.
 
     The grouping strategy within each partition is:
     1. If force_single_bucket_group is True, put all buckets of the partition into a single
@@ -1963,6 +1964,7 @@ def partition_buckets(
                 == is_layer_wise
                 and partition[0].ddp_config == buffer.ddp_config
                 and partition[0].num_optimizer_shards == buffer.num_optimizer_shards
+                and partition[0].grad_dtype == buffer.grad_dtype
             ),
             None,
         )
