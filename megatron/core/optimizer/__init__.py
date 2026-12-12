@@ -712,6 +712,10 @@ def _get_megatron_optimizer_based_on_param_groups(
                 param_update_in_fp32=True,
                 main_params_rounding=config.main_params_rounding,
                 main_params_rounding_seed=config.main_params_rounding_seed,
+                defer_sub_optimizer_init=(
+                    config.use_distributed_optimizer
+                    and not model_chunks[0].ddp_config.use_megatron_fsdp
+                ),
                 **optimizer_defaults,
             )
             init_state_fn = None

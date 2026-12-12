@@ -56,6 +56,7 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         overlap_cpu_optimizer_d2h_h2d: bool = True,
         main_params_rounding: rounding.RoundingMode = "nearest",
         main_params_rounding_seed: int = 0,
+        defer_sub_optimizer_init: bool = False,
         **kwargs,
     ):
         super(HybridDeviceOptimizer, self).__init__(
@@ -85,7 +86,8 @@ class HybridDeviceOptimizer(torch.optim.Optimizer):
         self.main_params_rounding_seed = main_params_rounding_seed
         self.sub_optimizer_kwargs = kwargs
 
-        self._init_sub_optimizers()
+        if not defer_sub_optimizer_init:
+            self._init_sub_optimizers()
         self._register_load_state_dict_hooks()
 
     def _set_gpu_optimizer_grads(self):
