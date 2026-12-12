@@ -84,6 +84,20 @@ class TestInferenceUtils:
         tokenizer = _tokenizer()
         assert detokenize_tokens(tokenizer, [5, 11, 2]) == "5 11"
 
+    def test_metadata_sync_goes_to_the_first_layer_with_an_inference_dispatcher(self, monkeypatch):
+        """A MoE layer without an inference dispatcher does not use up its forward's refresh."""
+        dispatcher = SimpleNamespace(_runs_metadata_sync=False)
+        moe_layers = [SimpleNamespace(), SimpleNamespace(_inference_token_dispatcher=dispatcher)]
+        monkeypatch.setattr(inference_utils, "moe_layer_cache", moe_layers)
+        monkeypatch.setattr(inference_utils, "_moe_metadata_sync_initialized", False)
+        # Keep the installed cache: a cache owner left by an earlier test would make a
+        # per-model cache rebuild it from the empty module below.
+        monkeypatch.setattr(inference_utils, "_moe_layer_cache_owner", None, raising=False)
+
+        inference_utils.set_moe_metadata_sync(torch.nn.Module())
+
+        assert dispatcher._runs_metadata_sync is True
+
     def test_moe_cache_follows_the_current_model(self, monkeypatch):
         """Metadata sync and decode padding act on a replacement model, not a stale cache."""
         from megatron.core.inference import utils as inference_utils
