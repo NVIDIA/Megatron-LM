@@ -1204,8 +1204,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         training_path=False,
         notes="MXFP8Tensor dispatches the Megatron quantize kernel (replayed: "
         "test_mxfp8_quantize_replays) or FlashInfer mxfp8_quantize / mm_mxfp8 / fused MoE, which need "
-        "flashinfer on Blackwell. The clamped CUTLASS BF16/MXFP8 adapters are replayed "
-        "by test_flashinfer_clamped_relu2_replays with top-k=1, including CUDA graphs; "
+        "flashinfer on Blackwell. Row-padded weights (TP shards whose rows are not 16-aligned) and "
+        "the dense mm_mxfp8 on them, through torch scaled_mm (the inference default) and FlashInfer "
+        "(which needs the padded rows % 32), are replayed by "
+        "test_row_padded_mxfp8_weight_quantize_replays and test_row_padded_mm_mxfp8_replays, which "
+        "also check that the padding rows never reach the real output columns; the load-time "
+        "conversion and refit of BF16 shards TE could not store by "
+        "test_deferred_mxfp8_weight_conversion_replays. The clamped CUTLASS BF16/MXFP8 adapters "
+        "are replayed by test_flashinfer_clamped_relu2_replays with top-k=1, including CUDA graphs; "
         "the default atomic top-k finalize and routed backend are not covered by that test.",
     ),
     KernelEntry(

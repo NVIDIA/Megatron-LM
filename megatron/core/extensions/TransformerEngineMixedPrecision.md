@@ -36,7 +36,9 @@ FP4 model) while the enclosing policy still decides *whether* they are quantized
 combine `fp8_param: true` (or `fp4_param: true`) with
 `param_storage_follows_model_init: true`: the parameters are quantized only when
 the enclosing model-init context stores quantized parameters, so layers that
-`first_last_layers_bf16` keeps in BF16 keep BF16 parameters. It cannot be combined
+`first_last_layers_bf16` keeps in BF16, or the MTP block under `keep_mtp_in_bf16`, keep
+BF16 parameters. Without it, an explicit `fp8_param: true` stores quantized parameters in
+those layers too, in training and in inference. It cannot be combined
 with `inherit_model_init_context`. See
 `examples/quantization/fp4_experts_mxfp8_other_linears.yaml`, which keeps the routed
 experts of an FP4 MoE model in FP4 and runs the other linears in MXFP8.
@@ -49,6 +51,16 @@ recipe is not modified. Explicit `fp8_param: false` or
 `inherit_model_init_context: false` disables automatic inheritance. BF16 recipes
 and other backends retain their existing storage defaults. The inference exception
 does not depend on gradient mode or `model.eval()`.
+
+With `transformer_impl="inference_optimized"`, a linear whose local (tensor-parallel)
+weight shard TE cannot store in MXFP8, because a dimension is not a multiple of 32, is
+built in BF16 instead. If the MXFP8 storage policy selects it (the global policy, or a
+per-module recipe, e.g. with `fp8_param: true`), it is quantized to MCore
+MXFP8 storage when the checkpoint is converted for inference
+(`quantize_model_to_mxfp8`), with its rows zero-padded for the GEMM, so the selected
+module scope does not depend on the tensor-parallel size. See
+`examples/quantization/mxfp8_moe_experts_and_ssm_in_proj.yaml` for an inference scope
+that quantizes only the MoE experts and the SSM input projection.
 
 The validation precision configurations rely on self.training. They have not
 yet been verified compatible with cuda-graphs and/or activation recompute.
