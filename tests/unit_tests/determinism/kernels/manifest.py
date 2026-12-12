@@ -337,6 +337,32 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "bit at each BLOCK_H (it shares the autotuning key).",
     ),
     KernelEntry(
+        name="fused_mhc_single_pass",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/mhc/fused_single_pass.py",),
+        tests=("tests/unit_tests/bridge/deepseek/test_deepseek_v41_fused_mhc.py",),
+        kind="triton",
+        notes="Bitwise aggregation and BDA comparisons, per-GPU dispatch, and gradient replay "
+        "through the single-pass chain with and without recompute.",
+    ),
+    KernelEntry(
+        name="v41_single_pass_residual",
+        sources=(
+            "megatron/bridge/models/deepseek/deepseek_v41/modeling/mhc/owner.py",
+            "megatron/bridge/models/deepseek/deepseek_v41/modeling/mhc/grad_add.py",
+        ),
+        tests=("tests/unit_tests/bridge/deepseek/test_deepseek_v41_mhc.py",),
+        kind="triton",
+        notes="V4.1 mapping, contraction, and ordered gradient addition.",
+    ),
+    KernelEntry(
+        name="single_pass_mhc_bda_backward_cute",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/mhc/bda_backward_cute.py",),
+        tests=("tests/unit_tests/bridge/deepseek/test_deepseek_v41_fused_mhc.py",),
+        kind="cutedsl",
+        notes="Compare all four gradients bitwise with Triton across launches and check the "
+        "fallback for a width outside the VR200 kernel contract.",
+    ),
+    KernelEntry(
         name="fused_mhc_kernels",
         sources=(
             "megatron/core/fusions/fused_mhc_kernels.py",
