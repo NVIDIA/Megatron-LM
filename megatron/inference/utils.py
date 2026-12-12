@@ -230,7 +230,13 @@ def get_model_for_inference(
             pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         tokenizer_config = get_run_config().tokenizer
         builder = get_model_builder(args, tokenizer_config, pg_collection=pg_collection)
-        model = builder.build_distributed_models(pg_collection=pg_collection, wrap_with_ddp=False)
+        # Inference weights never receive gradients. Building without autograd makes TE
+        # allocate quantized (e.g. --fp8-param-gather) parameters with row-wise data only
+        # instead of also allocating the column-wise copy that only backward GEMMs read.
+        with torch.no_grad():
+            model = builder.build_distributed_models(
+                pg_collection=pg_collection, wrap_with_ddp=False
+            )
 
     # Load checkpoint. Inference must not start from random weights.
     checkpoint = get_run_config().checkpoint
