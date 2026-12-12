@@ -9,7 +9,7 @@ import re
 from collections import ChainMap, defaultdict
 from dataclasses import replace
 from logging import getLogger
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import torch
 import torch.nn.functional
@@ -953,6 +953,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         else:
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
+
+    def _get_offloadable_main_params(self) -> Iterator[torch.Tensor]:
+        # Precision-aware mode puts DDP buffer views in param_groups and stores master
+        # weights inside the inner optimizer; shard_fp32_groups also alias DDP buffers.
+        if (
+            self.ddp_config.use_megatron_fsdp
+            or self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+        ):
+            return
+        for group in self.shard_fp32_from_float16_groups:
+            for param in group:
+                if param is not None:
+                    yield param
 
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
