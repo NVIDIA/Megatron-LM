@@ -35,6 +35,7 @@ from megatron.bridge.models.gemma.modeling_gemma4.model import (
     _install_ple_forward,
     _install_tied_kv,
     gemma4_block_spec,
+    gemma4_dense_te_attention_unavailable_reason,
     get_gemma4_layer_spec,
     install_gemma4_dense_load_state_aliases,
     wire_gemma4_kv_sharing,
@@ -104,12 +105,14 @@ class Gemma4DenseModelBuilder(GPTModelBuilder):
         config = model_config.transformer
         if vp_stage is not None or config.pipeline_model_parallel_size != 1:
             raise NotImplementedError("Gemma 4 dense models currently support PP=1 only.")
-        if config.context_parallel_size != 1:
-            # The dense layer spec uses the local DotProductAttention, which asserts CP=1 deep
-            # inside layer construction; fail here with a message that names the knob instead.
+        te_unavailable = gemma4_dense_te_attention_unavailable_reason(config, HAVE_TE)
+        if config.context_parallel_size != 1 and te_unavailable is not None:
+            # Without TE attention the layer spec uses the local DotProductAttention, which asserts
+            # CP=1 deep inside layer construction; fail here with a message that names the reason.
             raise NotImplementedError(
-                "Gemma 4 dense models currently support CP=1 only: their layer spec uses the local "
-                "DotProductAttention, which does not implement context parallelism."
+                f"Gemma 4 dense models support CP > 1 only with Transformer Engine attention: "
+                f"{te_unavailable}, and the local DotProductAttention does not implement context "
+                "parallelism."
             )
         if model_config.vocab_size is None:
             raise ValueError("Gemma 4 vocab_size must be configured before model construction.")
@@ -125,7 +128,9 @@ class Gemma4DenseModelBuilder(GPTModelBuilder):
         try:
             model = GPTModel(
                 config=config,
-                transformer_layer_spec=get_gemma4_layer_spec(config),
+                transformer_layer_spec=get_gemma4_layer_spec(
+                    config, use_transformer_engine=HAVE_TE
+                ),
                 vocab_size=padded_vocab_size,
                 max_sequence_length=model_config.seq_length,
                 **logit_dtype_kwarg(GPTModel, model_config.logit_dtype),

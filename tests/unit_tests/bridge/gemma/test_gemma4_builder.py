@@ -28,6 +28,7 @@ from transformers import Gemma4TextConfig
 
 from megatron.bridge.models.gemma.gemma4_bridge import Gemma4Bridge
 from megatron.bridge.models.gemma.gemma4_builder import (
+    HAVE_TE,
     Gemma4DenseModelBuilder,
     Gemma4ModelBuilder,
     gemma4_moe_layer_spec,
@@ -291,7 +292,7 @@ class TestGemma4DenseModelBuilder:
         assert gpt_kwargs["share_embeddings_and_output_weights"] is True
         assert gpt_kwargs["pre_process"] is True and gpt_kwargs["post_process"] is True
         assert gpt_kwargs["pg_collection"] == "pgs"
-        mocks.layer_spec.assert_called_once_with(transformer)
+        mocks.layer_spec.assert_called_once_with(transformer, use_transformer_engine=HAVE_TE)
         mocks.rope.assert_called_once_with(transformer)
         assert model.rotary_pos_emb == "dual-rope"
         mocks.attach_ple.assert_called_once_with(model, transformer, transformer)
@@ -314,15 +315,29 @@ class TestGemma4DenseModelBuilder:
 
         mocks.attach_ple.assert_not_called()
 
-    @pytest.mark.parametrize(
-        ("field", "value", "match"),
-        [("pipeline_model_parallel_size", 2, "PP=1"), ("context_parallel_size", 2, "CP=1")],
-    )
-    def test_rejects_unsupported_parallelism(self, model_config, field, value, match):
-        setattr(model_config.transformer, field, value)
+    def test_rejects_pipeline_parallelism(self, model_config):
+        model_config.transformer.pipeline_model_parallel_size = 2
 
-        with pytest.raises(NotImplementedError, match=match):
+        with pytest.raises(NotImplementedError, match="PP=1"):
             Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
+
+    def test_rejects_context_parallelism_without_te(self, model_config):
+        """CP > 1 needs TE attention: the local DotProductAttention asserts CP == 1."""
+        model_config.transformer.context_parallel_size = 2
+
+        with patch(f"{_BUILDER}.HAVE_TE", False):
+            with pytest.raises(NotImplementedError, match="Transformer Engine is not available"):
+                Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
+
+    def test_builds_context_parallel_model_with_te_attention(self, model_config):
+        model_config.transformer.context_parallel_size = 2
+
+        with patch(f"{_BUILDER}.HAVE_TE", True):
+            _, _, mocks = self._build(model_config)
+
+        mocks.layer_spec.assert_called_once_with(
+            model_config.transformer, use_transformer_engine=True
+        )
 
     def test_rejects_virtual_pipeline_stage(self, model_config):
         with pytest.raises(NotImplementedError, match="PP=1"):

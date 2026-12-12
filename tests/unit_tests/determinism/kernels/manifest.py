@@ -489,7 +489,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "attention (replayed per backend); global layers use plain TE causal attention, covered by "
         "transformer_engine_wrappers. Explicit masks run as TE arbitrary masks, which TE runs "
         "unfused: a vision model's sliding layers open image blocks with the window composed in, "
-        "and a caller's padding reaches global layers the same way.",
+        "and a caller's padding reaches global layers the same way. Dense layers built with TE "
+        "(get_gemma4_layer_spec) run Megatron Core's TEDotProductAttention in the same two modes, "
+        "the global layer at head_dim 512, replayed per backend in test_dense_te_attention_replays.",
     ),
     # ---------------------------------------------------------------- MoE
     KernelEntry(

@@ -55,6 +55,7 @@ from megatron.bridge.models.gemma.modeling_gemma4.model import (
     _logit_softcapping,
     _patch_ple_block_threading,
     gemma4_block_spec,
+    gemma4_dense_te_attention_unavailable_reason,
     get_gemma4_layer_spec,
     stack_gemma4_layer_masks,
     wire_gemma4_kv_sharing,
@@ -174,6 +175,52 @@ class TestGemma4LayerSpec:
         )
         assert layer_spec.submodules.post_self_attn_layernorm is Gemma4RMSNorm
         assert layer_spec.submodules.post_mlp_layernorm is Gemma4RMSNorm
+
+    def test_get_gemma4_layer_spec_with_te_builds_from_te(self):
+        """use_transformer_engine=True routes attention through TE, which is what allows CP > 1."""
+        pytest.importorskip("transformer_engine")
+        from megatron.core.extensions.transformer_engine import (
+            TEColumnParallelLinear,
+            TEDotProductAttention,
+        )
+
+        attention = get_gemma4_layer_spec(
+            _config(), use_transformer_engine=True
+        ).submodules.self_attention
+
+        assert attention.module is Gemma4DenseSelfAttention
+        assert attention.submodules.core_attention is TEDotProductAttention
+        assert attention.submodules.linear_qkv is TEColumnParallelLinear
+
+    def test_get_gemma4_layer_spec_keeps_local_attention_for_vision_image_masks(self):
+        cfg = _config(text_config=SimpleNamespace(use_bidirectional_attention="vision"))
+
+        attention = get_gemma4_layer_spec(
+            cfg, use_transformer_engine=True
+        ).submodules.self_attention
+
+        assert attention.submodules.core_attention is Gemma4DotProductAttention
+
+    @pytest.mark.parametrize(
+        ("use_transformer_engine", "text_config", "reason"),
+        [
+            (False, None, "Transformer Engine is not available"),
+            (True, None, None),
+            (True, SimpleNamespace(use_bidirectional_attention=None), None),
+            (True, SimpleNamespace(use_bidirectional_attention="vision"), "image masks"),
+        ],
+    )
+    def test_gemma4_dense_te_attention_unavailable_reason(
+        self, use_transformer_engine, text_config, reason
+    ):
+        got = gemma4_dense_te_attention_unavailable_reason(
+            _config(text_config=text_config), use_transformer_engine
+        )
+
+        if reason is None:
+            assert got is None
+        else:
+            assert reason in got
 
     def test_double_wide_mlp_only_applies_to_shared_kv_layers(self, monkeypatch):
         mlp_builders = []
@@ -1878,6 +1925,8 @@ class TestGemma4SharedKVTraining:
         # final norm stop assuming CUDA, and MCore's torch.compile'd activations run eagerly.
         monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
         monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+        # Build the local spec even when TE is installed: TE layers need CUDA.
+        monkeypatch.setattr("megatron.bridge.models.gemma.gemma4_builder.HAVE_TE", False)
         monkeypatch.setattr(
             "megatron.core.transformer.transformer_block.LayerNormImpl", WrappedTorchNorm
         )
