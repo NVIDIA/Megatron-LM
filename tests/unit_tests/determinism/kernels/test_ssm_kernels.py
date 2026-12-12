@@ -858,6 +858,57 @@ def test_chunk_gated_delta_product_varlen_replays(M):
     )
 
 
+@pytest.mark.single_rank
+def test_chunk_gated_delta_product_varlen_row_past_2pow31():
+    """A row whose keys start past 2^31 elements of a packed launch replays to the bits of the
+    same row launched alone. Needs ~19 GiB of GPU memory."""
+    from megatron.core.ssm.ops.gdp.chunk import chunk_gated_delta_product_varlen
+
+    if torch.cuda.mem_get_info()[0] < 21 * 2**30:
+        pytest.skip("not enough free GPU memory")
+    seeded()
+    H, K, V, T = 8, 256, 64, 133  # T: two chunks and a partial one
+    lead = 2**31 // (H * K)
+    qk = torch.nn.functional.normalize(torch.randn(1, T, H, K, device="cuda"), dim=-1).bfloat16()
+    v = torch.randn(1, T, H, V, device="cuda", dtype=torch.bfloat16)
+    g = -torch.rand(1, T, H, device="cuda") * 0.1
+    beta = torch.rand(1, T, H, device="cuda", dtype=torch.bfloat16)
+    initial_state = 0.1 * torch.randn(1, H, K, V, device="cuda")
+    replays = []
+
+    def fn(qk, v, g, beta, initial_state):
+        # Every other replay packs the row behind `lead` tokens of zeros, a sequence of their own.
+        skip = lead * (len(replays) % 2)
+        replays.append(skip)
+
+        def packed(x):
+            full = x.new_zeros(1, skip + T, *x.shape[2:])
+            full[:, skip:] = x
+            return full
+
+        lengths = [skip, T] if skip else [T]
+        cu_seqlens = torch.tensor([0, *lengths], device="cuda").cumsum(0).to(torch.int32)
+        states = initial_state.new_zeros(len(lengths), H, K, V)
+        states[-1] = initial_state[0]
+        key = packed(qk)
+        o, final_state = chunk_gated_delta_product_varlen(
+            key,
+            key,
+            packed(v),
+            packed(g),
+            packed(beta),
+            1,
+            cu_seqlens,
+            initial_state=states,
+            output_final_state=True,
+        )
+        return o[:, skip:].clone(), final_state[-1].clone()
+
+    assert_replays_bit_exact(
+        fn, (qk, v, g, beta, initial_state), replays=4, backward=False, what="GDP row past 2^31"
+    )
+
+
 @pytest.mark.parametrize("gate_in_kernel", [False, True])
 @pytest.mark.single_rank
 def test_fused_recurrent_gated_delta_rule_update_replays(gate_in_kernel):
