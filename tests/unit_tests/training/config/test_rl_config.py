@@ -263,6 +263,201 @@ def test_uses_separate_inference_model(
     )
 
 
+# Batch-invariant RL: training at TP 2, EP 2, expert TP 1 on 8 ranks, an 8-expert MoE.
+BI_TRAINING = dict(
+    batch_invariant_mode=True,
+    transformer_impl="transformer_engine",
+    num_moe_experts=8,
+    tensor_model_parallel_size=2,
+    expert_model_parallel_size=2,
+    expert_tensor_parallel_size=1,
+    batch_invariant_peer_tp_size=None,
+    moe_ep_invariant_combine=False,
+    inference_shards=None,
+    world_size=8,
+)
+IO = dict(transformer_impl="inference_optimized")
+EP_INVARIANT = dict(moe_ep_invariant_combine=True)
+
+
+def _pools(*eps, tp=2, expt_tp=1):
+    """A disaggregated prefill + decode layout, one 4-rank pool per EP size."""
+    roles = ("prefill", "decode")
+    return "+".join(
+        f"tp={tp},dp={4 // tp},ep={ep},expt_tp={expt_tp},role={role}"
+        for ep, role in zip(eps, roles)
+    )
+
+
+def _combine_ep(rl_kwargs, **training):
+    cfg = RLConfig(**{"perform_rl_step": True, **GRPO_4x3, **rl_kwargs})
+    return cfg.batch_invariant_moe_combine_ep_size(**{**BI_TRAINING, **training})
+
+
+@pytest.mark.parametrize(
+    "rl_kwargs, training, expected",
+    [
+        # Only batch-invariant RL with MoE has a combine to reproduce.
+        (dict(perform_rl_step=False), {}, None),
+        (dict(rl_inference_expert_model_parallel_size=8), dict(batch_invariant_mode=False), None),
+        (dict(), dict(num_moe_experts=None), None),
+        # TE rollout models combine with training's unpermute on the partition training passes
+        # them in their config copy: training's EP, whatever their own EP. This includes
+        # disaggregated pools, which take the EP from their shard spec.
+        (dict(), {}, 2),
+        (dict(rl_inference_expert_model_parallel_size=8), {}, 2),
+        (dict(), dict(inference_shards=_pools(4, 4)), 2),
+        (dict(), dict(inference_shards=_pools(1, 4)), 2),
+        # Inference-optimized rollouts round once per rollout EP rank: training reproduces that.
+        (dict(), IO, 2),
+        (dict(rl_inference_expert_model_parallel_size=8), IO, 8),
+        (dict(), dict(**IO, inference_shards=_pools(4, 4)), 4),
+        # batch_invariant_peer_tp_size, which rollout models copy, gives every model the
+        # row-parallel partition lcm(TP, peer TP): here 4 shards for training's TP 2 and the
+        # rollouts' TP 4, and 2 for training's TP 2 and the rollouts' TP 1.
+        (dict(rl_inference_tensor_model_parallel_size=4), dict(batch_invariant_peer_tp_size=4), 2),
+        (dict(rl_inference_tensor_model_parallel_size=4), dict(batch_invariant_peer_tp_size=12), 2),
+        (
+            dict(rl_inference_tensor_model_parallel_size=1),
+            dict(num_moe_experts=None, batch_invariant_peer_tp_size=2),
+            None,
+        ),
+        (dict(), dict(inference_shards=_pools(2, 2, tp=4), batch_invariant_peer_tp_size=4), 2),
+        # moe_ep_invariant_combine gives the same bits at every supported EP size, so training
+        # needs no combine partition, and inference-optimized rollouts may use expert TP > 1
+        # or several EP sizes.
+        (dict(rl_inference_expert_model_parallel_size=8), EP_INVARIANT, None),
+        (dict(rl_inference_expert_model_parallel_size=8), dict(**IO, **EP_INVARIANT), None),
+        (dict(), dict(**IO, **EP_INVARIANT, expert_tensor_parallel_size=2), None),
+        (dict(), dict(**IO, **EP_INVARIANT, inference_shards=_pools(2, 4)), None),
+        # Both options together: rollout pools at another TP and at several EP sizes.
+        (
+            dict(),
+            dict(
+                **IO,
+                **EP_INVARIANT,
+                inference_shards=_pools(2, 4, tp=4),
+                batch_invariant_peer_tp_size=4,
+            ),
+            None,
+        ),
+    ],
+)
+def test_batch_invariant_moe_combine_ep_size(rl_kwargs, training, expected):
+    assert _combine_ep(rl_kwargs, **training) == expected
+
+
+@pytest.mark.parametrize(
+    "rl_kwargs, training, match",
+    [
+        # A different TP splits every row-parallel GEMM's reduction differently, MoE or not,
+        # unless batch_invariant_peer_tp_size gives every model one partition.
+        (
+            dict(rl_inference_tensor_model_parallel_size=4),
+            {},
+            "training tensor-parallel size \\(2\\).*Set --batch-invariant-peer-tp-size 4;",
+        ),
+        (
+            dict(rl_inference_tensor_model_parallel_size=1),
+            dict(num_moe_experts=None),
+            "Set --batch-invariant-peer-tp-size 2;",
+        ),
+        (dict(), dict(inference_shards=_pools(2, 2, tp=4)), "rollout models use TP \\[4\\]"),
+        # Rollout models copy training's peer TP, so 2 leaves the TP 4 rollouts on 4 shards
+        # and training on 2; 3 gives 12 and 6.
+        (
+            dict(rl_inference_tensor_model_parallel_size=4),
+            dict(batch_invariant_peer_tp_size=2),
+            "TP \\[4\\] with --batch-invariant-peer-tp-size 2,",
+        ),
+        (
+            dict(rl_inference_tensor_model_parallel_size=4),
+            dict(batch_invariant_peer_tp_size=3),
+            "Set --batch-invariant-peer-tp-size 4;",
+        ),
+        # Local linears reduce one partial per rank, whatever the peer TP.
+        (
+            dict(rl_inference_tensor_model_parallel_size=4),
+            dict(transformer_impl="local", batch_invariant_peer_tp_size=4),
+            "needs --transformer-impl transformer_engine or inference_optimized",
+        ),
+        # So does a different expert TP; a shard's expert TP defaults to its TP. Neither
+        # option covers expert linears.
+        (dict(rl_inference_expert_tensor_model_parallel_size=2), {}, "expert tensor-parallel"),
+        (
+            dict(),
+            dict(inference_shards="tp=2,dp=2,ep=2,role=prefill+tp=2,dp=2,ep=2,role=decode"),
+            "expert tensor-parallel",
+        ),
+        (
+            dict(rl_inference_expert_tensor_model_parallel_size=2),
+            dict(**EP_INVARIANT, batch_invariant_peer_tp_size=2),
+            "which neither --batch-invariant-peer-tp-size",
+        ),
+        # Without moe_ep_invariant_combine, inference-optimized rollouts sum expert-TP and EP
+        # partials together,
+        (
+            dict(),
+            dict(**IO, expert_tensor_parallel_size=2),
+            "expert_tensor_parallel_size 1 .* or --moe-ep-invariant-combine",
+        ),
+        # and partition the experts physically: one EP size across the pools.
+        (
+            dict(),
+            dict(**IO, inference_shards=_pools(2, 4)),
+            "one expert-parallel size across the rollout models, or --moe-ep-invariant-combine",
+        ),
+        # With it, every rollout EP size must be one its combine tree supports.
+        (dict(rl_inference_expert_model_parallel_size=3), EP_INVARIANT, "got EP=3, experts=8"),
+        (
+            dict(rl_inference_expert_model_parallel_size=3),
+            dict(**IO, **EP_INVARIANT),
+            "got EP=3, experts=8",
+        ),
+    ],
+)
+def test_batch_invariant_rl_rejects_rollouts_that_cannot_reproduce_training(
+    rl_kwargs, training, match
+):
+    with pytest.raises(ValueError, match=match):
+        _combine_ep(rl_kwargs, **training)
+
+
+def test_validate_args_builds_the_combine_ep_into_the_training_config():
+    """validate_args derives the combine EP, so the training config is built with it and every
+    config copied from that one (rollout models, per-layer configs) carries it."""
+    import copy
+
+    from megatron.training.argument_utils import core_transformer_config_from_args
+
+    dp = int(os.environ.get("WORLD_SIZE", "1"))
+    argv = (
+        "test_rl_config.py --num-layers 2 --hidden-size 128 --num-attention-heads 8 "
+        f"--micro-batch-size 1 --global-batch-size {12 * dp} --seq-length 32 "
+        f"--max-position-embeddings 32 --perform-rl-step --grpo-prompts-per-step {4 * dp} "
+        "--grpo-group-size 3 --num-experts 8 --moe-token-dispatcher-type alltoall "
+        "--batch-invariant-mode --bf16 --attention-backend flash --flash-attention-version 3 "
+        "--attention-dropout 0.0 --rl-inference-expert-model-parallel-size 4"
+    ).split()
+    with patch("sys.argv", argv):
+        args = validate_args(parse_args())
+    config = core_transformer_config_from_args(args)
+    assert args.batch_invariant_moe_combine_ep_size == 1
+    assert copy.deepcopy(config).batch_invariant_moe_combine_ep_size == 1
+    rollout_tp_2 = ["--rl-inference-tensor-model-parallel-size", "2"]
+    with (
+        patch("sys.argv", argv + rollout_tp_2),
+        pytest.raises(ValueError, match="training tensor-parallel size"),
+    ):
+        validate_args(parse_args())
+    # validate_args passes main's options to the derivation: the peer TP admits the rollout TP,
+    # and the EP-invariant combine needs no combine partition.
+    with patch("sys.argv", argv + rollout_tp_2 + ["--batch-invariant-peer-tp-size", "2"]):
+        assert validate_args(parse_args()).batch_invariant_moe_combine_ep_size == 1
+    with patch("sys.argv", argv + ["--moe-ep-invariant-combine"]):
+        assert validate_args(parse_args()).batch_invariant_moe_combine_ep_size is None
+
+
 def test_validate_run_at_every_call_site():
     from megatron.core.optimizer import OptimizerConfig
     from megatron.training.config import (

@@ -567,6 +567,7 @@ def unpermute(
     drop_and_pad: bool = False,
     pad_offsets: Optional[torch.Tensor] = None,
     batch_invariant_inverse_map: Optional[torch.Tensor] = None,
+    batch_invariant_ep_size: Optional[int] = None,
     ep_invariant_combine: bool = False,
 ) -> torch.Tensor:
     """
@@ -596,6 +597,9 @@ def unpermute(
         batch_invariant_inverse_map (torch.Tensor, optional): Fixed-shape
             `[2, num_tokens, topk]` map from token/top-k slot to permuted row and
             global expert id. Used by batch-invariant CUDA graph paths.
+        batch_invariant_ep_size (int, optional): EP size of the combine that the
+            batch-invariant unpermute reproduces; it fixes where partial sums round.
+            Required in batch-invariant mode.
         ep_invariant_combine (bool, optional): Under batch-invariant mode, sum each
             token's expert rows over the fixed combine tree of ``ep_invariant_combine``
             so the result does not depend on the expert-parallel size
@@ -628,12 +632,16 @@ def unpermute(
         assert (
             batch_invariant_inverse_map is not None
         ), "batch-invariant MoE unpermute requires the AllToAll inverse map"
+        assert (
+            batch_invariant_ep_size is not None
+        ), "batch-invariant MoE unpermute requires the EP size of the combine it reproduces"
         return batch_invariant_unpermute(
             permuted_tokens,
             restore_shape,
             probs=probs,
             num_experts=routing_map.size(1),
             inverse_map=batch_invariant_inverse_map,
+            ep_size=batch_invariant_ep_size,
             ep_invariant=ep_invariant_combine,
         )
 

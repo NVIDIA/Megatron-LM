@@ -1777,6 +1777,20 @@ def validate_args(args, defaults={}):
     if (args.skip_train or rl_skips_optimizer) and not args.no_load_optim:
         args.no_load_optim = True
         warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
+    # Training's batch-invariant MoE combine reproduces the rollouts'; derived here so every
+    # config built from or copied from the training config carries it.
+    args.batch_invariant_moe_combine_ep_size = rl_cfg.batch_invariant_moe_combine_ep_size(
+        batch_invariant_mode=args.batch_invariant_mode,
+        transformer_impl=args.transformer_impl,
+        num_moe_experts=args.num_experts,
+        tensor_model_parallel_size=args.tensor_model_parallel_size,
+        expert_model_parallel_size=args.expert_model_parallel_size,
+        expert_tensor_parallel_size=args.expert_tensor_parallel_size,
+        batch_invariant_peer_tp_size=args.batch_invariant_peer_tp_size,
+        moe_ep_invariant_combine=args.moe_ep_invariant_combine,
+        inference_shards=args.inference_shards,
+        world_size=args.world_size,
+    )
     rl_cfg.validate_run(
         cuda_graph_impl=args.cuda_graph_impl,
         recompute_granularity=args.recompute_granularity,
@@ -2397,6 +2411,8 @@ def _add_network_size_args(parser):
         "gtp_weight_remat_size",
         # internal/derived: controlled only via --expert-tensor-parallel-num-weight-shards
         "expert_gtp_weight_remat_size",
+        # internal/derived: validate_args derives it from the RL rollout layout
+        "batch_invariant_moe_combine_ep_size",
         # Constructed from the dedicated flat CLI arguments below.
         "wide_residual",
         # Parsed manually as a JSON object below.
