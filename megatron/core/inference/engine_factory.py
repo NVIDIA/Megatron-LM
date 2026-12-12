@@ -7,7 +7,11 @@ from typing import Any
 
 import torch.distributed as dist
 
-from megatron.core.inference.config import InferenceConfig, layer_types_from_model
+from megatron.core.inference.config import (
+    InferenceConfig,
+    layer_types_from_model,
+    mtp_layer_types_from_model,
+)
 from megatron.core.inference.contexts.dynamic_context import DynamicInferenceContext
 from megatron.core.inference.disaggregation.coordinator_setup import (
     configure_prebuilt_disagg_engine,
@@ -92,6 +96,10 @@ def build_dynamic_inference_engine(
     # reads from the layer types.
     if inference_config.layer_type_list is None:
         inference_config.layer_type_list = layer_types_from_model(model)
+    if inference_config.mtp_layer_type_list is None:
+        # The context reads None as a non-hybrid head, one attention layer by construction, and
+        # gives it the MTP draft KV plane. A hybrid head's layers come from the model's pattern.
+        inference_config.mtp_layer_type_list = mtp_layer_types_from_model(model)
     if disaggregated:
         assignment = resolve_inference_shard(
             inference_config.disaggregation_shards, dist.get_world_size(), dist.get_rank()
