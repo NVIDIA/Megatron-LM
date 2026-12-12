@@ -8,16 +8,19 @@ import torch
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConnectionHybridLayer
+from megatron.core.models.hybrid.layers.utils import Symbols, create_layer_config
 from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.ssm.gated_delta_net.kda import KimiDeltaAttention
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
     MultiTokenPredictionLayer,
 )
+from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from tests.unit_tests.models.hybrid.external_layer import ExternalGainConfig, ExternalGainLayer
 
@@ -268,6 +271,45 @@ def test_kda_gate_projections_in_model_estimate(two_stage_gates, include_backwar
     model = _model(config, [layer], post_process=False)
     # MACs per token: QKV 384, beta 32, convolution 72, recurrence 128, output 128.
     # Direct gates add 256 MACs; the two 16 -> 4 -> 8 gates add 192.
+    assert model.estimate_flops(**BATCH_STATS, include_backward=include_backward) == expected
+
+
+@pytest.mark.parametrize("stack_attention_variant", [None, "dsa"])
+@pytest.mark.parametrize("include_backward,expected", [(False, 3024), (True, 9072)])
+def test_mla_layer_counts_dense_attention(stack_attention_variant, include_backward, expected):
+    """A '+' layer is dense MLA, also when a D layer makes the stack's attention variant DSA."""
+    stack_config = MLATransformerConfig(
+        num_layers=2,
+        hidden_size=8,
+        num_attention_heads=2,
+        num_query_groups=2,
+        ffn_hidden_size=16,
+        multi_latent_attention=True,
+        q_lora_rank=3,
+        kv_lora_rank=4,
+        qk_head_dim=2,
+        qk_pos_emb_head_dim=2,
+        v_head_dim=3,
+        apply_rope_fusion=False,
+        add_bias_linear=False,
+        experimental_attention_variant=stack_attention_variant,
+        dsa_indexer_n_heads=2,
+        dsa_indexer_head_dim=4,
+        dsa_indexer_topk=1,
+    )
+    # HybridStack builds each '+' layer from its own config.
+    config = create_layer_config(stack_config, Symbols.MLA)
+    attention = _bare(MLASelfAttention, config, core_attention=IdentityOp())
+    layer = _bare(
+        TransformerLayer,
+        config,
+        self_attention=attention,
+        cross_attention=IdentityOp(),
+        mlp=IdentityOp(),
+    )
+    model = _model(config, [layer], post_process=False)
+    # MACs per token: Q LoRA 51, KV LoRA 76, RoPE key 16, output 48. Causal attention adds
+    # 2 heads * (4 + 3) per squared sequence length. Top-k 1 would make sparse DSA smaller.
     assert model.estimate_flops(**BATCH_STATS, include_backward=include_backward) == expected
 
 
