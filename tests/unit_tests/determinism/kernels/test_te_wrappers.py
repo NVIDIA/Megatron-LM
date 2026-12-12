@@ -837,6 +837,43 @@ class TestTEWrappers:
             module, (x,), replays=3, contention=True, what=f"TENorm[{normalization}]"
         )
 
+    @pytest.mark.parametrize("case", ["fp32_input", "autocast"])
+    def test_te_norm_batch_invariant_mixed_dtype_replays(self, case):
+        """Replay the batch-invariant TENorm RMSNorm on an fp32 input, through the patched
+        forward and its dtype casts: an fp32 residual stream into a bf16 norm, and an fp32 norm
+        under bf16 autocast. Both return bf16 and give an fp32 input gradient."""
+        from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+            _te_rmsnorm_forward_patched,
+        )
+
+        seeded()
+        params_dtype = torch.float32 if case == "autocast" else torch.bfloat16
+        config = _config(
+            normalization="RMSNorm", params_dtype=params_dtype, bf16=case == "fp32_input"
+        )
+        module = TENorm(config, HIDDEN, eps=1e-5).cuda()
+        with torch.no_grad():
+            module.weight.uniform_(0.5, 1.5)
+        x = torch.randn(TOKENS, 2, HIDDEN, device="cuda", dtype=torch.float32, requires_grad=True)
+        grad_output = torch.randn(TOKENS, 2, HIDDEN, device="cuda", dtype=torch.bfloat16)
+        autocast = torch.autocast("cuda", dtype=torch.bfloat16, enabled=case == "autocast")
+        # Only the "triton" backend substitutes the RMSNorm; "te_native" keeps TE's.
+        with set_batch_invariant_mode(True, backend="triton"), autocast:
+            assert (
+                type(module).forward is _te_rmsnorm_forward_patched
+            ), "the batch-invariant RMSNorm forward must be selected"
+            outputs, grads = assert_module_replays_bit_exact(
+                module,
+                (x,),
+                replays=3,
+                grad_output=grad_output,
+                contention=True,
+                what=f"batch-invariant TENorm[RMSNorm, {case}]",
+            )
+        assert outputs["out"].dtype is torch.bfloat16
+        assert grads["in[0]"].dtype is torch.float32
+        assert grads["chunk0.weight"].dtype is params_dtype
+
     @pytest.mark.skipif(TEFusedMLP is None, reason="TE operation-based MLP is unavailable")
     @pytest.mark.parametrize("hash_threshold", [None, 0])
     def test_te_fused_mlp_builder_replays(self, hash_threshold):
