@@ -472,7 +472,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replayed through packed SelfAttention in test_runtime_cp_attention.py. "
         "Batch-invariant all-gather CP attention on FA4 (sbhd and thd) is replayed at CP2/CP4 "
         "in test_te_wrappers.py. "
-        "QB-capable TE routing replays probabilities, gradients, and atomic histograms.",
+        "QB-capable TE routing replays probabilities, gradients, and atomic histograms. "
+        "Canonical cuDNN grouped MLP dispatch replays BF16 forward and MXFP8/NVFP4 "
+        "forward/backward; BF16 atomic dprob explicitly rejects deterministic backward.",
     ),
     KernelEntry(
         name="kitchen_extension",
@@ -600,10 +602,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
+            K + "test_te_wrappers.py",
         ),
         kind="te-wrapper",
         notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
-        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
+        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial. "
+        "test_te_wrappers covers the canonical cuDNN grouped MLP selection and precision-specific "
+        "determinism contract with discrete expert parameters.",
     ),
     KernelEntry(
         name="moe_fused_a2a",
