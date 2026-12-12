@@ -3,6 +3,7 @@
 """Hybrid data-parallel placement and training tests for the MFSDP v2 adapter."""
 
 import os
+from dataclasses import replace
 
 import pytest
 import torch
@@ -198,6 +199,30 @@ def test_hybrid_matches_zero3_reference(
     model, optimizer = _build_model_and_optimizer(
         config, outer_size, outer_strategy, inner_strategy, optimizer_name
     )
+    actual = _train(model, optimizer, microbatches=microbatches)
+    assert torch.isfinite(reference).all()
+    torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)
+
+
+@pytest.mark.parametrize("microbatches", [1, 2])
+@pytest.mark.parametrize("outer_strategy", ["no_shard", "optim"], ids=["hsdp", "hfsdp"])
+def test_hybrid_per_token_loss_matches_zero3_reference(
+    model_parallel_cleanup, outer_strategy, microbatches
+):
+    """Per-token loss scales gradients by the whole hybrid mesh, as ZeRO-3 over all ranks does.
+
+    SGD keeps a wrong gradient scale visible in the losses; Muon would normalize it away.
+    """
+    config = replace(_config(), calculate_per_token_loss=True)
+    Utils.initialize_model_parallel(1, 1, num_distributed_optimizer_instances=1)
+    model, optimizer = _build_model_and_optimizer(config, 1, "no_shard")
+    reference = _train(model, optimizer, microbatches=microbatches)
+    del model, optimizer
+    destroy_model_parallel()
+
+    outer_size = 2
+    Utils.initialize_model_parallel(1, 1, num_distributed_optimizer_instances=outer_size)
+    model, optimizer = _build_model_and_optimizer(config, outer_size, outer_strategy)
     actual = _train(model, optimizer, microbatches=microbatches)
     assert torch.isfinite(reference).all()
     torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)
