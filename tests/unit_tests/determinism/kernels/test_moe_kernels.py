@@ -2607,3 +2607,62 @@ def test_ep_invariant_tree_replays(weighted):
     assert_replays_bit_exact(
         fn, inputs, replays=3, contention=True, what=f"EP-invariant tree, weighted={weighted}"
     )
+
+
+@pytest.mark.parametrize("hidden,intermediate", [(768, 4096), (1536, 7168)])
+def test_flashinfer_nemotron_local_experts_replays(hidden, intermediate):
+    """Exercise FlashInfer weight packing, padded routing and graph replay."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("FlashInfer Nemotron requires SM103")
+    api = pytest.importorskip("flashinfer.fused_moe.nemotron_mxfp8")
+    if not hasattr(api, "refit_nemotron_mxfp8_weights"):
+        pytest.skip("requires FlashInfer Nemotron refit")
+    from megatron.core.inference.moe.flashinfer_nemotron import FlashInferNemotronExperts
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+
+    # Expert 128 reads x[0] through FC1 and doubles its activation through FC2.
+    # Every other expert and output channel has zero weights.
+    weights = []
+    for rows, cols, gain in ((intermediate, hidden, 1.0), (hidden, intermediate, 2.0)):
+        matrix = torch.zeros(rows, cols, device="cuda", dtype=torch.bfloat16)
+        matrix[0, 0] = gain
+        part = MXFP8Tensor.from_bf16(matrix, backend="triton")
+        data = part.data.repeat(128, 1, 1)
+        data[1:].zero_()
+        weights.append(
+            MXFP8Tensor(data=data, scale=part.scale.flatten().repeat(128, 1), backend="triton")
+        )
+
+    owner = FlashInferNemotronExperts(*weights, local_expert_offset=128)
+    x = torch.zeros(4, hidden, device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = x.new_tensor([-1, 2, 512, 2])
+    ids = torch.full((4, 10), -1, device="cuda", dtype=torch.int32)
+    ids[:3, 1] = 128
+    probs = torch.full((4, 10), 0.25, device="cuda")
+    out = torch.empty_like(x, dtype=torch.float32)
+    # Squared clamped ReLU followed by MXFP8 rounding yields [0, 4, 256].
+    # Multiply by FC2's weight 2 and routing probability 1/4. Row 3 is padding.
+    reference = torch.zeros_like(out)
+    reference[:, 0] = reference.new_tensor([0, 2, 128, 0])
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(3):
+            owner.run(x, ids, probs, out=out)
+        expected = out.clone()
+    torch.cuda.current_stream().wait_stream(side)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(expected, reference, rtol=0, atol=0)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=side):
+        owner.run(x, ids, probs, out=out)
+    for _ in range(3):
+        graph.replay()
+        torch.cuda.synchronize()
+        assert bytes_equal(out, expected)
+    # Refit the same captured graph with the opposite FC2 weight.
+    weights[1].data[0].copy_(-weights[1].data[0].float())
+    owner.refit()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, -reference, rtol=0, atol=0)

@@ -468,7 +468,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
         # Inference-optimized mode setup
         if config.transformer_impl == "inference_optimized":
-            if config.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER:
+            if (
+                config.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+                and not getattr(self.experts, "_use_flashinfer_nemotron", False)
+            ):
                 assert HAVE_FLASHINFER, (
                     "inference_grouped_gemm_backend='flashinfer' requires flashinfer-python. "
                     "Install flashinfer-python or set "
