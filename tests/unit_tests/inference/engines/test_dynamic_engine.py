@@ -1728,6 +1728,9 @@ class DynamicEngineTestConfig:
     cuda_graph_max_tokens: int = 512
     cuda_graph_warmup_steps: int = 3
     fp8: bool = False
+    mxfp8: bool = False
+    inference_flashinfer_mxfp8_token_capacity: Optional[int] = None
+    moe_ffn_hidden_size: Optional[int] = None
     fp8_recipe: str = "tensorwise"
     zero_model_parameters: bool = False
     batch_invariant_mode: bool = False
@@ -2268,10 +2271,10 @@ class DynamicInferenceEngineTestBase:
                 hidden_size=(
                     test_config.hidden_size
                     if test_config.hidden_size is not None
-                    else (128 if test_config.fp8 else 32)
+                    else (128 if test_config.fp8 or test_config.mxfp8 else 32)
                 ),
                 num_attention_heads=4,
-                use_cpu_initialization=True,
+                use_cpu_initialization=not test_config.mxfp8,
                 cuda_graph_impl=effective_cuda_graph_impl,
                 inference_rng_tracker=True,
                 tensor_model_parallel_size=test_config.tensor_model_parallel_size,
@@ -2279,6 +2282,7 @@ class DynamicInferenceEngineTestBase:
                 expert_model_parallel_size=test_config.expert_model_parallel_size,
                 expert_tensor_parallel_size=test_config.expert_tensor_parallel_size,
                 num_moe_experts=num_moe_experts,
+                moe_ffn_hidden_size=test_config.moe_ffn_hidden_size,
                 moe_grouped_gemm=moe_grouped_gemm,
                 moe_router_pre_softmax=test_config.moe_router_pre_softmax,
                 moe_token_dispatcher_type=test_config.moe_token_dispatcher_type,
@@ -2286,9 +2290,15 @@ class DynamicInferenceEngineTestBase:
                 pipeline_dtype=torch.bfloat16,
                 add_bias_linear=test_config.expert_model_parallel_size == 1
                 and not (test_config.transformer_impl == "inference_optimized"),
-                fp8="hybrid" if test_config.fp8 else None,
-                fp8_recipe=test_config.fp8_recipe if test_config.fp8 else None,
-                fp8_param=test_config.fp8 and test_config.fp8_recipe == "mxfp8",
+                fp8="hybrid" if test_config.fp8 or test_config.mxfp8 else None,
+                fp8_recipe=(
+                    "mxfp8"
+                    if test_config.mxfp8
+                    else (test_config.fp8_recipe if test_config.fp8 else None)
+                ),
+                fp8_param=(
+                    test_config.mxfp8 or (test_config.fp8 and test_config.fp8_recipe == "mxfp8")
+                ),
                 quant_recipe=quant_recipe,
                 attention_backend=(
                     AttnBackend.flash if test_config.batch_invariant_mode else AttnBackend.auto
@@ -2306,7 +2316,15 @@ class DynamicInferenceEngineTestBase:
                     else InferenceCudaGraphScope.none
                 ),
                 transformer_impl=test_config.transformer_impl,
-                inference_grouped_gemm_backend=test_config.inference_grouped_gemm_backend,
+                # MXFP8 MoE runs on FlashInfer; every other model keeps the test config's backend.
+                inference_grouped_gemm_backend=(
+                    "flashinfer"
+                    if test_config.mxfp8
+                    else test_config.inference_grouped_gemm_backend
+                ),
+                inference_flashinfer_mxfp8_token_capacity=(
+                    test_config.inference_flashinfer_mxfp8_token_capacity
+                ),
                 inference_moe_nvfp4_recipe=test_config.inference_moe_nvfp4_recipe,
                 activation_func=(
                     squared_relu
@@ -2543,6 +2561,10 @@ class DynamicInferenceEngineTestBase:
         else:
             raise ValueError(f"Invalid model provider {test_config.model_provider}")
 
+        if test_config.mxfp8:
+            from megatron.core.inference.quantization.utils import quantize_model_to_mxfp8
+
+            quantize_model_to_mxfp8(model, backend="triton")
         is_mxfp8_scenario = test_config.fp8 and test_config.fp8_recipe == "mxfp8"
         if is_mxfp8_scenario:
             from megatron.core.inference.quantization.utils import _has_mxfp8_storage
