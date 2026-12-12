@@ -443,6 +443,16 @@ class TextGenerationController(MTPControllerMixin):
         self._async_sched_selected_log_probs_cpu_buffer = torch.empty(
             context.max_tokens, dtype=torch.float32, device="cpu", pin_memory=True
         )
+        # Pinned staging for the CPU row indices that compaction sends to the GPU whenever a
+        # request finishes. A pageable host-to-device copy first waits for every kernel already
+        # queued on the stream -- the in-flight successor forward -- so the host would stall for
+        # the rest of that forward. Slots rotate; a slot is rewritten only after a later sample
+        # event has been synchronized, by which point its earlier copy has run.
+        self._index_staging_pinned = [
+            torch.empty(max(max_logits, max_requests), dtype=torch.int64, pin_memory=True)
+            for _ in range(4)
+        ]
+        self._index_staging_slot = 0
         self._async_sched_top_n_log_probs_cpu_buffer = None
         self._async_sched_top_n_token_ids_cpu_buffer = None
         self._async_sched_top_n_capacity = 0
@@ -2185,6 +2195,23 @@ class TextGenerationController(MTPControllerMixin):
         finally:
             routing_record.release()
 
+    def _indices_to_device(self, idxs: Tensor, device) -> Tensor:
+        """Copy CPU indices to `device` through a pinned staging slot, without the stream sync a
+        pageable host-to-device copy performs."""
+        staging = getattr(self, "_index_staging_pinned", None)
+        count = idxs.numel()
+        if (
+            staging is None
+            or idxs.device.type != "cpu"
+            or torch.device(device).type != "cuda"
+            or count > staging[0].numel()
+        ):
+            return idxs.to(device)
+        slot = staging[self._index_staging_slot]
+        self._index_staging_slot = (self._index_staging_slot + 1) % len(staging)
+        slot[:count].copy_(idxs)
+        return slot[:count].to(device, non_blocking=True)
+
     def _compact_async_sched_forward(self, survivor_idxs: Tensor) -> None:
         """Compact pending forward outputs into survivor order.
 
@@ -2223,7 +2250,9 @@ class TextGenerationController(MTPControllerMixin):
             self._async_sched_forward.token_row_indices = survivor_token_row_indices
             return
 
-        survivor_token_idxs_cuda = survivor_token_idxs.to(self._all_logits_cuda.device)
+        survivor_token_idxs_cuda = self._indices_to_device(
+            survivor_token_idxs, self._all_logits_cuda.device
+        )
         survivor_token_row_indices = (
             pending_token_row_indices[survivor_token_idxs_cuda]
             if pending_token_row_indices is not None
@@ -2240,7 +2269,7 @@ class TextGenerationController(MTPControllerMixin):
         gpu_view = context.gpu_view
         survivor_count = survivor_idxs.numel()
         survivor_idxs_cpu = survivor_idxs.to("cpu")
-        survivor_idxs_cuda = survivor_idxs.to(gpu_view.temperature.device)
+        survivor_idxs_cuda = self._indices_to_device(survivor_idxs, gpu_view.temperature.device)
         for metadata in context.active_request_metadata.values():
             compacted_metadata = metadata[survivor_idxs_cpu]
             metadata[:survivor_count].copy_(compacted_metadata)
