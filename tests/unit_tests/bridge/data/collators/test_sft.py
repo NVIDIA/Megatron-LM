@@ -24,6 +24,47 @@ from megatron.bridge.data.collators.sft import (
 from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
 
 
+@pytest.mark.parametrize("raw_template", [None, "{{ 'wrong template' }}"])
+def test_chat_uses_megatron_metadata_template(tmp_path, raw_template):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from megatron.bridge.data.conversation_processing import (
+        build_assistant_loss_mask,
+        get_processor_tokenizer,
+        tokenize_chat_example,
+    )
+    from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
+
+    backend = Tokenizer(models.WordLevel({"[UNK]": 0, "hello": 1, "answer": 2}, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    raw = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", chat_template=raw_template
+    )
+    raw.save_pretrained(tmp_path)
+    template = (
+        "{% for message in messages %}{% if message['role'] == 'assistant' %}"
+        "{% generation %}{{ message['content'] }}{% endgeneration %}"
+        "{% else %}{{ message['content'] + ' ' }}{% endif %}{% endfor %}"
+    )
+    wrapper = MegatronTokenizerText(
+        str(tmp_path), {"library": "huggingface", "chat_template": template}
+    )
+    conversation = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    result = tokenize_chat_example(conversation, wrapper)
+    assert (
+        result.input_ids.tolist()
+        == wrapper.apply_chat_template(conversation, tokenize=True, return_dict=True)["input_ids"]
+        == [1, 2]
+    )
+    assert result.assistant_mask.tolist() == [False, True]
+    assert build_assistant_loss_mask(conversation, result.input_ids, wrapper).tolist() == [0, 1]
+    assert get_processor_tokenizer(wrapper).chat_template == raw_template
+
+
 class _TextChatTokenizer:
     pad_token_id = 0
     pad_token = "<pad>"

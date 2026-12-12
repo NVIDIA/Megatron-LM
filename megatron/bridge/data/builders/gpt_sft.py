@@ -594,11 +594,22 @@ def _write_hf_examples(
 
 
 def _hf_jsonl_index_paths(output_path: Path, index_mapping_dir: str | None = None) -> list[Path]:
-    """Return adjacent and configured external indexes for backward-compatible rewrites."""
+    """Return this split's memmap and global sample-map caches for rewrites."""
     from megatron.bridge.data.datasets.utils import _index_fn
 
     bases = {_index_fn(str(output_path), directory) for directory in (None, index_mapping_dir)}
-    return [Path(base + suffix) for base in bases for suffix in (".npy", ".info")]
+    paths = [Path(base + suffix) for base in bases for suffix in (".npy", ".info")]
+    # _get_samples_mapping keys by path/settings, not source contents. All
+    # variants for this exact split become stale when its JSONL is rewritten.
+    prefix = re.escape(f"{output_path.name}_{output_path.name}_indexmap_")
+    pattern = re.compile(prefix + r"(?:\d+ep_)?(?:\d+mns_)?\d+msl_\d+\.\d{2}ssp_\d+s\.npy")
+    directories = {output_path.parent}
+    if index_mapping_dir is not None:
+        directories.add(Path(index_mapping_dir))
+    for directory in directories:
+        if directory.is_dir():
+            paths.extend(path for path in directory.iterdir() if pattern.fullmatch(path.name))
+    return paths
 
 
 def _remove_hf_materialized_split(

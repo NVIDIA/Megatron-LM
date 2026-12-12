@@ -31,6 +31,7 @@ import torch
 
 from megatron.bridge.data.datasets.utils import GENERATION_REGEX, IGNORE_INDEX
 from megatron.bridge.data.visual_inputs import GenericVisualInputs
+from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase
 
 CHATML_ASSISTANT_ROLE = "assistant"
 _LEGACY_CHAT_ROLE_ALIASES = {"human": "user", "gpt": CHATML_ASSISTANT_ROLE}
@@ -435,6 +436,13 @@ def get_processor_tokenizer(processor: Any) -> Any:
 
         break
     return current
+
+
+def _chat_template_owners(processor: Any, tokenizer: Any) -> tuple[Any, Any]:
+    """Keep a Megatron wrapper's metadata-selected template authoritative."""
+    if isinstance(processor, MegatronTokenizerBase) and _get_chat_template(processor):
+        return processor, processor
+    return tokenizer, processor
 
 
 def _as_token_id_list(token_ids: Any) -> list[int]:
@@ -883,7 +891,7 @@ def tokenize_chat_example(
     selected_template_owner = None
     selected_tokenize_kwargs = None
     seen: set[int] = set()
-    for template_owner in (tokenizer, processor):
+    for template_owner in _chat_template_owners(processor, tokenizer):
         if template_owner is None or id(template_owner) in seen:
             continue
         seen.add(id(template_owner))
@@ -1168,7 +1176,7 @@ def infer_assistant_mask_boundary_config(processor: Any) -> AssistantMaskBoundar
         declared = _get_explicit_attribute(owner, "assistant_mask_boundary_config")
         if callable(declared):
             return declared()
-    template = _get_chat_template(tokenizer, processor)
+    template = _get_chat_template(*_chat_template_owners(processor, tokenizer))
 
     if template is None:
         # Kimi-K3 owns rendering in a custom tokenizer rather than a Jinja
@@ -1417,7 +1425,7 @@ def _assistant_mask_from_hf_chat_template(
     conversation = _conversation_from_example(example_or_conversation)
     chat_template_kwargs = chat_template_kwargs_from_example(example_or_conversation)
     seen: set[int] = set()
-    for template_owner in (tokenizer, processor):
+    for template_owner in _chat_template_owners(processor, tokenizer):
         if id(template_owner) in seen:
             continue
         seen.add(id(template_owner))
@@ -1941,6 +1949,7 @@ def build_assistant_loss_mask(
     conversation_roles = [turn.get("role") for turn in conversation] if conversation else None
 
     mask = _assistant_mask_from_hf_chat_template(example_or_conversation, ids, processor, tokenizer)
+    template_owner, fallback_owner = _chat_template_owners(processor, tokenizer)
     if boundary_config is not None:
         boundary_scan_is_safe = not boundary_config.rendered_turn_end_roles and (
             not conversation
@@ -1951,11 +1960,11 @@ def build_assistant_loss_mask(
         )
         if mask is None or float(mask.sum().item()) == 0.0:
             boundary_mask = _assistant_mask_from_conversation_turns(
-                example_or_conversation, ids, tokenizer, tokenizer, boundary_config
+                example_or_conversation, ids, template_owner, tokenizer, boundary_config
             )
-            if boundary_mask is None and processor is not tokenizer:
+            if boundary_mask is None and fallback_owner is not template_owner:
                 boundary_mask = _assistant_mask_from_conversation_turns(
-                    example_or_conversation, ids, processor, tokenizer, boundary_config
+                    example_or_conversation, ids, fallback_owner, tokenizer, boundary_config
                 )
             if boundary_mask is None and boundary_scan_is_safe:
                 boundary_mask = _assistant_mask_from_boundary_config(
@@ -1971,16 +1980,16 @@ def build_assistant_loss_mask(
             boundary_token_mask = _assistant_mask_from_conversation_turns(
                 example_or_conversation,
                 ids,
-                tokenizer,
+                template_owner,
                 tokenizer,
                 boundary_config,
                 include_content=False,
             )
-            if boundary_token_mask is None and processor is not tokenizer:
+            if boundary_token_mask is None and fallback_owner is not template_owner:
                 boundary_token_mask = _assistant_mask_from_conversation_turns(
                     example_or_conversation,
                     ids,
-                    processor,
+                    fallback_owner,
                     tokenizer,
                     boundary_config,
                     include_content=False,

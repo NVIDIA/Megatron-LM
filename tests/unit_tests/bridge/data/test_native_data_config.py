@@ -124,6 +124,31 @@ def test_global_batch_loader_is_rejected_before_building_packed_data(packing):
     assert data.to_cfg_dict() == before
 
 
+@pytest.mark.parametrize("pp", [1, 2])
+def test_fixed_sft_rows_match_execution_width(pp):
+    cfg = _sft_common()
+    cfg.model = GPTModelConfig(
+        transformer=TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            pipeline_model_parallel_size=pp,
+            pipeline_dtype=torch.float32,
+            max_seq_length_per_sample=128,
+        ),
+        vocab_size=128,
+        seq_length=256,
+    )
+    cfg.data.dataset = GPTSFTDatasetConfig(seq_length=64, dataset_root="/unused")
+    with pytest.raises(ValueError, match="Fixed-shape native datasets"):
+        cfg._validate_data_section()
+    cfg.model.transformer.max_seq_length_per_sample = 64
+    cfg._validate_data_section()
+    cfg.model.transformer.max_seq_length_per_sample = 128
+    cfg.model.transformer.variable_seq_lengths = True
+    cfg._validate_data_section()
+
+
 def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monkeypatch):
     data = DataConfig(dataset=MockGPTSFTDatasetConfig(seq_length=16, vocab_size=128))
     data.validate()
@@ -420,3 +445,53 @@ def test_hf_rewrite_invalidates_external_jsonl_indexes(tmp_path, monkeypatch):
         assert len(dataset) == len(rows)
         assert [dataset[index] for index in range(len(dataset))] == rows
         del dataset
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_hf_rewrite_invalidates_global_sample_maps(tmp_path, monkeypatch, external):
+    from megatron.bridge.data.builders import gpt_sft
+    from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+
+    # Each distributed test rank has its own source directory and cache.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(gpt_sft, "get_rank_safe", lambda: 0)
+    index_dir = tmp_path / "indexes" if external else tmp_path
+    index_dir.mkdir(exist_ok=True)
+    sentinel = (
+        index_dir / "other_dataset.jsonl_other_dataset.jsonl_indexmap_6mns_14msl_0.00ssp_1234s.npy"
+    )
+    sentinel.write_bytes(b"another split")
+    config = GPTSFTDatasetConfig(
+        seq_length=16,
+        hf_dataset=HFDatasetSourceConfig(path_or_dataset="json", split="train"),
+        preprocessing=PromptCompletionSFTPreprocessingConfig(
+            prompt_column="input", completion_column="output", separator=" "
+        ),
+        hf_output_root=str(tmp_path),
+        hf_rewrite=True,
+        do_validation=False,
+        do_test=False,
+        memmap_workers=1,
+        dataset_kwargs={
+            "global_sample_mapping": True,
+            "index_mapping_dir": str(index_dir) if external else None,
+        },
+    )
+    tokenizer = SimpleNamespace(
+        eos_id=0, eod=0, pad_id=0, tokenize=lambda text: [ord(c) for c in text]
+    )
+    rows = [{"input": str(i), "output": "answer"} for i in range(3)]
+    monkeypatch.setattr(gpt_sft, "_load_hf_examples", lambda *args: rows)
+    context = DatasetBuildContext(
+        6, 0, 0, tokenizer=tokenizer, dataloader=DataloaderConfig(dataloader_type="single")
+    )
+    first, _, _ = config.build_datasets(context)
+    assert set(first.samples_mapping[:, 0]) == {0, 1, 2}
+    del first
+    rows = rows[:1]
+    second, _, _ = config.build_datasets(context)
+    assert len(second) == 6
+    assert set(second.samples_mapping[:, 0]) == {0}
+    assert all(second[index]["input_ids"] for index in range(6))
+    assert sentinel.read_bytes() == b"another split"

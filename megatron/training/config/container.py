@@ -891,6 +891,16 @@ class PretrainConfigContainer(ConfigContainerBase):
             if execution_bound is not None and execution_bound < width:
                 raise ValueError("The model execution width must cover the dataset output width.")
             if (
+                self.data.dataloader.dataloader_type in (None, "single", "cyclic")
+                and not transformer.variable_seq_lengths
+                and execution_bound is not None
+                and execution_bound != width
+            ):
+                raise ValueError(
+                    "Fixed-shape native datasets require model.transformer.max_seq_length_per_sample "
+                    "to equal dataset.output_sequence_length."
+                )
+            if (
                 getattr(self.model, "position_embedding_type", "learned_absolute") == "learned_absolute"
                 and self.model.seq_length < width
             ):

@@ -21,7 +21,7 @@ from megatron.training.config import DataConfig, DataloaderConfig
 
 @pytest.mark.parametrize("suffix", ["pyd", "pickle", "pkl", "pickle.gz"])
 def test_energon_decoder_rejects_pickle_reducers(suffix, capsys):
-    from webdataset.autodecode import Decoder
+    from webdataset import autodecode
 
     from megatron.bridge.utils.safe_pickle import safe_webdataset_basic_handler
 
@@ -32,9 +32,14 @@ def test_energon_decoder_rejects_pickle_reducers(suffix, capsys):
     payload = pickle.dumps(Payload())
     if suffix.endswith(".gz"):
         payload = gzip.compress(payload)
-    decoder = Decoder([], post=[safe_webdataset_basic_handler])
-    with pytest.raises(Exception, match="decod|Restricted"):
+    decoder = autodecode.Decoder([], post=[safe_webdataset_basic_handler])
+    decoding_error = getattr(autodecode, "DecodingError", pickle.UnpicklingError)
+    with pytest.raises((decoding_error, pickle.UnpicklingError)) as error:
         decoder({"__key__": "sample", suffix: payload})
+    cause = (
+        error.value if isinstance(error.value, pickle.UnpicklingError) else error.value.__cause__
+    )
+    assert isinstance(cause, pickle.UnpicklingError)
     assert "UNSAFE DECODER CALLED" not in capsys.readouterr().out
     assert decoder({"json": b'{"answer": 1}'})["json"] == {"answer": 1}
     assert decoder({"pickle": pickle.dumps([1, "ok"])})["pickle"] == [1, "ok"]
@@ -113,7 +118,7 @@ def test_mock_vlm_accepts_explicit_collator_without_model_registration(monkeypat
 
 
 def test_energon_builder_accepts_explicit_collator_without_model_registration(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
     pytest.importorskip("megatron.energon")
     from megatron.bridge.data.builders.energon import (
@@ -136,6 +141,7 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(
             archive.addfile(info, io.BytesIO(payload))
     prepare_webdataset(tmp_path, {"train": "train.*"}, num_workers=1)
     from PIL import Image
+    from webdataset import autodecode
 
     from megatron.bridge.data.energon.task_encoder_utils import ChatMLSample, ChatMLWebdataset
     from megatron.energon import WorkerConfig
@@ -162,8 +168,16 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(
         decoded = factory._decoder({"conversation.json": b'[]', "jpg": encoded_image.getvalue()})
         assert decoded["conversation.json"] == []
         assert decoded["jpg"].shape == (3, 4, 4)
-        with pytest.raises(Exception, match="decod|Restricted"):
+        decoding_error = getattr(autodecode, "DecodingError", pickle.UnpicklingError)
+        with pytest.raises((decoding_error, pickle.UnpicklingError)) as error:
             factory._decoder({"pickle.gz": gzip.compress(pickle.dumps(Payload()))})
+        cause = (
+            error.value
+            if isinstance(error.value, pickle.UnpicklingError)
+            else error.value.__cause__
+        )
+        assert isinstance(cause, pickle.UnpicklingError)
+        assert "UNSAFE FACTORY DECODER" not in capsys.readouterr().out
     (tmp_path / ".nv-meta" / "dataset.yaml").write_text(
         "__module__: megatron.bridge.data.energon.task_encoder_utils\n"
         "__class__: ChatMLWebdataset\n"
