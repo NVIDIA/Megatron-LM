@@ -1689,17 +1689,20 @@ class TransformerConfig(ModelParallelConfig):
     inference_grouped_gemm_backend: Literal['flashinfer', 'torch', 'vllm'] = "vllm"
     """Specifies the backend to use for grouped GEMM operations during inference.
     Options:
-    - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and tanh-clamped
-      squared-ReLU MXFP8, and TRT-LLM routed block-scale MoE for unclamped MXFP8.
-      The MXFP8 paths retain canonical expert weights
-      for refit and also store a derived execution copy, increasing
-      expert-weight memory relative to the torch backend.
+    - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and TRT-LLM routed
+      block-scale MoE by default for MXFP8. See inference_flashinfer_backend.
     - 'torch': Uses torch.nn.functional.grouped_mm (mcore_fused_moe with Triton kernels).
       Supports both BF16 and MXFP8.
     - 'vllm': Uses vLLM's Triton fused MoE kernel for BF16. Avoids physical token
       permutation via indirect addressing. MXFP8 expert layers use MCore's scaled
       grouped-GEMM path, allowing per-layer mixed BF16/MXFP8 policies.
     """
+
+    inference_flashinfer_backend: Literal["trtllm", "cutlass", "auto"] = "trtllm"
+    """FlashInfer kernel for MXFP8 experts. TRT-LLM is the default. For tanh-clamped
+    squared ReLU, CUTLASS computes the same activation and can be faster at high concurrency.
+    For clamped MXFP8, `auto` selects TRT-LLM when the global expert count is divisible by
+    four and greater than the router top-k. Otherwise it selects CUTLASS."""
 
     moe_training_matches_inference: bool = False
     """Run the training MoE forward through generation's FlashInfer routed MXFP8 or
@@ -2560,6 +2563,27 @@ class TransformerConfig(ModelParallelConfig):
         if self.expert_model_parallel_size > 1 and self.num_moe_experts is None:
             raise ValueError("num_moe_experts must be non None to use expert-parallel.")
 
+        if self.inference_flashinfer_backend not in ("trtllm", "cutlass", "auto"):
+            raise ValueError(
+                f"Unknown inference_flashinfer_backend: {self.inference_flashinfer_backend}"
+            )
+        if (
+            self.num_moe_experts is not None
+            and self.inference_flashinfer_backend == "cutlass"
+            and not (
+                self.transformer_impl == "inference_optimized"
+                and InferenceGroupedGemmBackend.from_config(self.inference_grouped_gemm_backend)
+                == InferenceGroupedGemmBackend.FLASHINFER
+                and self.fp8
+                and self.fp8_recipe == Fp8Recipe.mxfp8
+                and self.activation_func_tanh_clamp_scale is not None
+            )
+        ):
+            raise ValueError(
+                "inference_flashinfer_backend='cutlass' requires inference-optimized FlashInfer "
+                "MXFP8 experts with tanh-clamped squared ReLU."
+            )
+
         if self.inference_moe_nvfp4_recipe is not None and (
             self.transformer_impl != "inference_optimized" or self.num_moe_experts is None
         ):
@@ -2668,6 +2692,14 @@ class TransformerConfig(ModelParallelConfig):
                 if not math.isfinite(self.activation_func_tanh_clamp_scale):
                     raise ValueError("FlashInfer ClampedRelu2 requires a finite clamp scale.")
                 if mxfp8_enabled:
+                    if self.num_moe_experts % 4 or self.num_moe_experts <= self.moe_router_topk:
+                        if self.inference_flashinfer_backend == "trtllm":
+                            raise ValueError(
+                                "FlashInfer TRT-LLM requires num_moe_experts divisible by 4 and "
+                                "greater than moe_router_topk. Use --inference-flashinfer-backend "
+                                "cutlass for this clamped MXFP8 configuration."
+                            )
+                        self.inference_flashinfer_backend = "cutlass"
                     expert_hidden = (
                         self.moe_latent_size
                         if self.moe_latent_size is not None
@@ -2680,21 +2712,19 @@ class TransformerConfig(ModelParallelConfig):
                     )
                     if expert_hidden % 128 or expert_ffn % 128:
                         raise ValueError(
-                            "FlashInfer CUTLASS MXFP8 requires expert hidden and FFN "
+                            "FlashInfer clamped MXFP8 requires expert hidden and FFN "
                             f"dimensions divisible by 128; got ({expert_hidden}, {expert_ffn})."
                         )
                 if self.add_bias_linear:
-                    raise ValueError(
-                        "FlashInfer CUTLASS ClampedRelu2 requires add_bias_linear=False."
-                    )
+                    raise ValueError("FlashInfer ClampedRelu2 requires add_bias_linear=False.")
                 if self.batch_invariant_mode:
                     raise ValueError(
-                        "FlashInfer CUTLASS ClampedRelu2 does not support batch_invariant_mode."
+                        "FlashInfer ClampedRelu2 does not support batch_invariant_mode."
                     )
                 if self.inference_flashinfer_mxfp8_token_capacity is not None:
                     raise ValueError(
                         "inference_flashinfer_mxfp8_token_capacity is supported only by the "
-                        "unclamped routed backend, not CUTLASS ClampedRelu2."
+                        "unclamped routed backend; bounded ClampedRelu2 is not supported."
                     )
 
             if mxfp8_enabled:

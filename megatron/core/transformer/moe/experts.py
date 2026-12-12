@@ -1499,8 +1499,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
             and self._activation_clamp_scale is not None
         ):
+            routed = (
+                self._uses_mxfp8_weights and self.config.inference_flashinfer_backend != "cutlass"
+            )
             self._flashinfer_clamp_limit = torch.full(
-                (1,), self._activation_clamp_scale, dtype=torch.float32, device=device
+                (self.num_local_experts if routed else 1,),
+                self._activation_clamp_scale,
+                dtype=torch.float32,
+                device=device,
             )
 
     def _resolve_flashinfer_activation_type(self):
@@ -1625,7 +1631,9 @@ class InferenceGroupedMLP(TEGroupedMLP):
         use_flashinfer = (
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
         )
-        use_flashinfer_cutlass = use_flashinfer and self._activation_clamp_scale is not None
+        use_flashinfer_cutlass = (
+            use_flashinfer and self.config.inference_flashinfer_backend == "cutlass"
+        )
         backend = resolve_mxfp8_backend(self.inference_grouped_gemm_backend)
         if use_flashinfer_cutlass:
             require_flashinfer_cutlass_mxfp8()
@@ -1812,13 +1820,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 for tensor in tensors:
                     if tensor.is_cuda:
                         tensor.record_stream(torch.cuda.current_stream(tensor.device))
-        self._build_flashinfer_clamp_limit(self.linear_fc1.weight0.device)
+        weight_device = self.linear_fc1.weight0.device
         if InferenceGroupedMLP._expert_weights_use_mxfp8(self):
             self._build_concatenated_mxfp8_weights()
         else:
             self._build_concatenated_weights()
             if self._nvfp4_recipe is not None:
                 self._build_flashinfer_nvfp4_weights()
+        self._build_flashinfer_clamp_limit(weight_device)
         self._concatenated_weights_built = True
 
     def _flashinfer_forward(self, hidden_states, routing_map, probs):
@@ -1864,6 +1873,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     out=out,
                     token_capacity=self._flashinfer_mxfp8_token_capacity,
                     use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+                    activation_clamp_limit=self._flashinfer_clamp_limit,
                 )
             return output, None
         if self._nvfp4_weights is not None:

@@ -48,8 +48,8 @@ version = "1.0.0+9edee0c"
 
 [[manifest.dependency-metadata]]
 name = "flashinfer-jit-cache"
-version = "0.7.6+cu130"
-requires-dist = ["flashinfer-jit-cache-sm80==0.7.6", "flashinfer-jit-cache-sm89==0.7.6", "flashinfer-jit-cache-sm90a==0.7.6", "flashinfer-jit-cache-sm100a==0.7.6", "flashinfer-jit-cache-sm103a==0.7.6", "flashinfer-jit-cache-sm110a==0.7.6 ; platform_machine == 'aarch64'", "flashinfer-jit-cache-sm120f==0.7.6", "flashinfer-jit-cache-sm121a==0.7.6 ; platform_machine == 'aarch64'"]
+version = "0.7.7+cu130"
+requires-dist = ["flashinfer-jit-cache-sm80==0.7.7", "flashinfer-jit-cache-sm89==0.7.7", "flashinfer-jit-cache-sm90a==0.7.7", "flashinfer-jit-cache-sm100a==0.7.7", "flashinfer-jit-cache-sm103a==0.7.7", "flashinfer-jit-cache-sm110a==0.7.7 ; platform_machine == 'aarch64'", "flashinfer-jit-cache-sm120f==0.7.7", "flashinfer-jit-cache-sm121a==0.7.7 ; platform_machine == 'aarch64'"]
 
 [[manifest.dependency-metadata]]
 name = "transformer-engine"
@@ -1586,7 +1586,7 @@ source = { git = "https://github.com/deepseek-ai/FlashMLA?rev=nv_dev#b7643bd5452
 
 [[package]]
 name = "flashinfer-jit-cache"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 dependencies = [
     { name = "flashinfer-jit-cache-sm100a", marker = "sys_platform == 'linux'" },
@@ -1599,83 +1599,83 @@ dependencies = [
     { name = "flashinfer-jit-cache-sm90a", marker = "sys_platform == 'linux'" },
 ]
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:9af419efbdb1e5ee5ba7fcded1b1b52aac1a67ee26a22fbd22a47d229317682a" },
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:8f1b5d58cd2a81a3f919e22591fa45a1834f40788da09f68bea893ca352efa4e" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache-0.7.7+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:a2b28f35a500732e7e4c9828da2813b814bc729118c919946676e0e81d86093f" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:7dc8f5fef8f61542f12314684107b61909dcf271e749879133d1ccd135736e9c" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm100a"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm100a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:6091ea47ea7d38ff4d08218271d6ac8db1988be96cf6c31d9cd3bde9c385047f" },
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm100a-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:e5d902aad8b468bad3c832d097ae7db79e129f35581a7d6a23acded72c61fe8d" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm100a-0.7.7+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f28b986466e5078de51e17e6098d5f5f1eba5dc5a778d989935b580974174d85" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm100a-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:084012e7a4929dc8433619d9cd35c114f9fc274f731b81eaefcca83844803432" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm103a"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm103a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:4afc467e52341660a33cf2baffe1e2f34b40f1701d7d4038ab22f9e5986291a6" },
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm103a-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:c7be05395d5db5f6acd7a201b176731a59e4c4af01aca6f085764e3cd2894b70" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm103a-0.7.7+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:b1c3bcce00e6f398c7579b64eb6454872f478341d20985f8cfac9f59ae95beb9" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm103a-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:de6df71158d66249edf6b3a0b63518eed55531d3aade8620cc64f0e4205017f1" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm110a"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm110a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:a19ee7fa5aeeddc36ea608cde8ff19a592f8f668e4aa2dfb5b14977dac6acc9d" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm110a-0.7.7+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:092fc9a8725c0005e474d9b828f2759706da04d25bce54c091ecd9af37659406" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm120f"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm120f-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:e77461441a1c3678a939a4ae2cf1638f3a1d0141b6127277ac2d0e12cce9a764" },
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm120f-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:43cd8f94a867585c0618ebf37ab31dec2d964a4cc5faf2d4c462f16887844e49" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm120f-0.7.7+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:935ae1a04de8e539e16dca4eaeb351a958153e6f5f64e96fd02ff93f1041c87e" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm120f-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:fc3b7c02fa94c8dfe63b84e491298aa2d5b1ca72aaafe40440984ce7a640ef21" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm121a"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm121a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:f075aae329b4fb2dda9eaaaa76a02647875489e7a4e47a35ed5bedb8eafb7888" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm121a-0.7.7+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:d2473c315e3c8df83d7d8d77d239687fd435a3dd70a9aa5845bcdbe2f0fe0efa" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm80"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm80-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:3597f4865966debddd582585aac843403534d1ca39f68d693a0d8b922e0fbfbe" },
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm80-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:587898cd61df90a0e0e5070f5599da1a4dfd89a566f21d9208030459ca59b140" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm80-0.7.7+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:c765c316807c15331bebf88f0151748f439f6bd1dbd6f8883131f5f3a0001ab3" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm80-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:17b4ecaf15c4167a4102e8c403ea4ae2fa48b07de7974c00054eca5dce3a26c0" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm89"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm89-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:0b43f560638ccb59ea7bc88b21b0d524b56756e5ff5da88719b103a7eaaf3f69" },
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm89-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:0beb5127c9afab0f559ce2f86d6e9ad88fdb28d9cebe481cdbbf9fd45ff76761" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm89-0.7.7+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:657ef060f11820da33bbfa51c43ed1228ddf6e187d3fc99da2c5391214b53b28" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm89-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:0cdc8cb122541b86abc60482d99252ac719ea28eb850109d403dc67eb7701d7d" },
 ]
 
 [[package]]
 name = "flashinfer-jit-cache-sm90a"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
 wheels = [
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm90a-0.7.6+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:d1000a8b979a9ceabc0cdf0e47ac3d66054282ac69345019c05fb6c0e039fb1b" },
-    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_jit_cache_sm90a-0.7.6+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2602085034a3c2451bfac5a139ec91fb1495fe9e335707291c54b01223b93092" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm90a-0.7.7+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:0ee2886a8c0c75e4a7fc652d5ab8208c2af237b4117ad8af56c9b9bd56d6e040" },
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.7/flashinfer_jit_cache_sm90a-0.7.7+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:2d484adbca8c7cc55dcffc116fca89cfc8eb02899125bad63d59dd4343b67896" },
 ]
 
 [[package]]
 name = "flashinfer-python"
-version = "0.7.6"
+version = "0.7.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apache-tvm-ffi" },
@@ -1698,9 +1698,9 @@ dependencies = [
     { name = "torch", marker = "sys_platform == 'never'" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/40/85a861cb9ea90bd053f6377e9410b883165e177068bbdb408b34d31caa9e/flashinfer_python-0.7.6.tar.gz", hash = "sha256:287a31d0c8314c4370483208a03a2e608c9771ba15f4fe7e7367b53c16627008", size = 106158275, upload-time = "2026-11-25T06:31:03.555Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/43/2a/5acb2b77431b5689fdb712ddfc68c396ca4dc3bd7df5e869e8a85728a658/flashinfer_python-0.7.7.tar.gz", hash = "sha256:f3165eb22eb688b10fce0e2c5755c8b263ad31dc1e7bba2b8475d89fe34cbf02", size = 112805093, upload-time = "2026-12-10T03:19:37.547Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/21/aecb0936639aab5dfbf5e6b15fc9a4c73e89f7b5fbb92b8bf41da68b126a/flashinfer_python-0.7.6-py3-none-any.whl", hash = "sha256:09384212478e110c8fa8c3bdf858d964f6182b7ea5d5ad5cd5f93dfba5e2dd6c", size = 96869148, upload-time = "2026-11-25T06:30:58.544Z" },
+    { url = "https://files.pythonhosted.org/packages/56/b7/2d543221aebca705dafd99594ece26881cd722416510ec19b666dfe1bf49/flashinfer_python-0.7.7-py3-none-any.whl", hash = "sha256:9ff70a41185f5840157d26898638d60fd4173b960b47c43f3e6f6c4ebfc10531", size = 103679130, upload-time = "2026-12-10T03:19:32.717Z" },
 ]
 
 [[package]]
@@ -3013,18 +3013,18 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'dev'", specifier = "~=0.50" },
     { name = "flash-attn-4", extras = ["cu13"], marker = "extra == 'dev'", specifier = "==4.0.0b34" },
     { name = "flash-linear-attention", marker = "extra == 'ssm'", specifier = "==0.5.1" },
-    { name = "flashinfer-jit-cache", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm100a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm103a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm110a", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm120f", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm121a", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm80", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm89", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-jit-cache-sm90a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
-    { name = "flashinfer-python", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6" },
-    { name = "flashinfer-python", marker = "extra == 'dev'", specifier = ">=0.7.6,<0.8.0" },
-    { name = "flashinfer-python", marker = "extra == 'inference'", specifier = ">=0.7.6,<0.8.0" },
+    { name = "flashinfer-jit-cache", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm100a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm103a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm110a", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm120f", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm121a", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm80", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm89", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-jit-cache-sm90a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7", index = "https://flashinfer.ai/whl/cu130" },
+    { name = "flashinfer-python", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.7" },
+    { name = "flashinfer-python", marker = "extra == 'dev'", specifier = ">=0.7.7,<0.8.0" },
+    { name = "flashinfer-python", marker = "extra == 'inference'", specifier = ">=0.7.7,<0.8.0" },
     { name = "flask-restful", marker = "extra == 'mlm'" },
     { name = "flask-restful", marker = "extra == 'training'" },
     { name = "gigatoken", marker = "extra == 'inference'", specifier = "==0.11.0" },
@@ -3552,7 +3552,7 @@ wheels = [
 
 [[package]]
 name = "nccl-extensions"
-version = "0.1.0"
+version = "0.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cuda-core", marker = "sys_platform != 'win32'" },
@@ -3562,14 +3562,14 @@ dependencies = [
     { name = "packaging", marker = "sys_platform != 'win32'" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/24/77/a02842f3e7d6aef181733f94d313a1ff4b3db2726e2c067d7946e8f34cc3/nccl_extensions-0.1.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:d85e203e284b50dad3846d6fb0d35560378537689f23d92a16c67f7d854025d7", size = 22282239, upload-time = "2026-09-02T15:38:26.362Z" },
-    { url = "https://files.pythonhosted.org/packages/f3/3c/b043c1f8ca2766d48e30e9cc5a0d65d51aef77e3a8d18dbbaa95fd5386e2/nccl_extensions-0.1.0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:54d46bee108f0bc18cdc35dbe17bba6452d6a38a270fa5e8ccde03267460fa87", size = 22589285, upload-time = "2026-09-02T15:38:53.213Z" },
-    { url = "https://files.pythonhosted.org/packages/90/8b/0d98ca96c8625af88d834230b34115fac032ed69eb84c8bde7c38b956d16/nccl_extensions-0.1.0-cp313-cp313-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3678bce16864064a9f8774ec69f5c023cb2cbcd91db60a7f98e7c87fd4f18a50", size = 22265222, upload-time = "2026-09-02T15:39:12.533Z" },
-    { url = "https://files.pythonhosted.org/packages/5b/66/0f0a3fe84ffdf6ddfb13c01a036ea370519204820cc8c53303f479c43a09/nccl_extensions-0.1.0-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3328dc1cfeed0ddf37caac00be8c49b3e4f727dce0e7980f8831696165619a4f", size = 22564580, upload-time = "2026-09-02T15:39:32.862Z" },
-    { url = "https://files.pythonhosted.org/packages/f0/21/ad0697074c2050fd7b6ee6f1909f1bb75019b710319baf1907d6d8a65476/nccl_extensions-0.1.0-cp314-cp314-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:de0ac4801a9ca851a13b2abe3825a8c60fe2a12c637d96b675ea564b31db9152", size = 22253849, upload-time = "2026-09-02T15:39:57.124Z" },
-    { url = "https://files.pythonhosted.org/packages/d9/3d/2af7630a67b2c2d96e4ad520a3a04957e92b66dbc0c886520aa96b7b5c57/nccl_extensions-0.1.0-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:28f2513696bd03453857db32a5f6144631f874efb23b5fede4c6218e6026d6b1", size = 22531955, upload-time = "2026-09-02T15:40:20.373Z" },
-    { url = "https://files.pythonhosted.org/packages/6b/8e/0a04f409518bfe3703519e494e876f3b1f363692392f8523dce23e19e2a1/nccl_extensions-0.1.0-cp314-cp314t-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:11226949d4daaa9c95ca1b0de4227712291954ae50f8408d97e19af2c0f45d19", size = 22368463, upload-time = "2026-09-02T15:40:40.951Z" },
-    { url = "https://files.pythonhosted.org/packages/e2/af/3a54416ac5e5ec08254195216e9708b8e91371d436e5c5459348400fdb98/nccl_extensions-0.1.0-cp314-cp314t-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:647f28b3a7a7d5c5c40cc7db544ed7ff362ac091b28e806de93c6215d2af45fe", size = 22546859, upload-time = "2026-09-02T15:41:02.116Z" },
+    { url = "https://files.pythonhosted.org/packages/f9/59/5c16430f297fcf38d33d0bfde869e74c9204f862903cb313a712137fafaa/nccl_extensions-0.3.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:daab9ea4c1a83fc2e8b942b7038e6551fb5fa394156cdba6c8c22dec6d74d0b9", size = 26603663, upload-time = "2026-12-05T02:41:18.394Z" },
+    { url = "https://files.pythonhosted.org/packages/42/a2/5bf26c39f4bce5c6fb21c3f1f45f159653b98a9bd2042dbf8e5184e16f34/nccl_extensions-0.3.0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b1b11e145b96726987a0c39fc3ebad81b969881412063df126503acf9516c87a", size = 26965339, upload-time = "2026-12-05T02:41:39.333Z" },
+    { url = "https://files.pythonhosted.org/packages/63/d0/5b9ff030b8f278bf92706d9e470b830b950bad9d98b813d8a2bf2f7bbdfd/nccl_extensions-0.3.0-cp313-cp313-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:42fa3cc36296ddf7f6ff199b8b97d4c2101837da709af1e55df7b72e63d939e2", size = 26589168, upload-time = "2026-12-05T02:42:04.425Z" },
+    { url = "https://files.pythonhosted.org/packages/42/cd/5ec5649915b12fd4072087f25fa247279e864dbbfd6a4bc214c7e3d0abaa/nccl_extensions-0.3.0-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:6f7f67f865af50bbec657cd946aaba03f191839d329cbefd123d83759bfe1733", size = 26946551, upload-time = "2026-12-05T02:42:23.13Z" },
+    { url = "https://files.pythonhosted.org/packages/39/f7/e8cc7c9370080438b27c1b24f344dba1c64c3e11c3dd03bc7fc26e7b57ca/nccl_extensions-0.3.0-cp314-cp314-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:bf28fef7a4514224cf5d1e12f42e9cba6adc4268fb8689f5bc7b69142478d457", size = 26580937, upload-time = "2026-12-05T02:42:45.365Z" },
+    { url = "https://files.pythonhosted.org/packages/98/2d/698cdae76bfcdb56b783e774821a059834ff4d0d3952d5b5a3e40f0e16ea/nccl_extensions-0.3.0-cp314-cp314-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9de381a61febea035f5ecd0e2ccf3f8ecca47e3014d3c59fceda476c5c046584", size = 26910769, upload-time = "2026-12-05T02:43:06.498Z" },
+    { url = "https://files.pythonhosted.org/packages/a5/1f/12cfed1e986d5b625a6fe071b6f4c41179ba08023dae6cc534d588008214/nccl_extensions-0.3.0-cp314-cp314t-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:f93a62f9cc3db46522e3d317e486e2acd269ab67c327c03b385c5bc63b64a081", size = 26680085, upload-time = "2026-12-05T02:43:31.813Z" },
+    { url = "https://files.pythonhosted.org/packages/01/cd/fe57ec11c34114b18589c45d5433a1f575dff6b516d84c8a29ac08e050fa/nccl_extensions-0.3.0-cp314-cp314t-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:74236f7c74849c6204acbf183371b2743188c576fdb75e0f41903b6c16488ae8", size = 26914588, upload-time = "2026-12-05T02:43:49.6Z" },
 ]
 
 [[package]]
