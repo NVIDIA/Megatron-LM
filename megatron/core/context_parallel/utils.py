@@ -160,14 +160,11 @@ def _get_batch_on_this_cp_rank_padded_zigzag(
 
 def _build_packed_seq_params(
     batch: Dict[str, Any],
-    layout: CPLayout,
-    cp_size: int,
     tokens_per_sample: int | None,
-    use_logical_qkv_seqlens: bool = False,
     pad_between_seqs: bool | None = None,
     tp_cp_group: torch.distributed.ProcessGroup | None = None,
 ) -> PackedSeqParams | None:
-    """Build packed sequence metadata for one physical CP layout."""
+    """Keep logical sequence lengths separate from physical padded offsets for every CP layout."""
     cu_seqlens = batch.get('cu_seqlens')
     if cu_seqlens is None:
         return None
@@ -177,12 +174,7 @@ def _build_packed_seq_params(
     if cu_seqlens_padded is not None:
         cu_seqlens_padded = cu_seqlens_padded.squeeze(0)
     physical_cu_seqlens = cu_seqlens_padded if cu_seqlens_padded is not None else cu_seqlens
-    qkv_cu_seqlens = (
-        cu_seqlens
-        if (layout == "contiguous" and cp_size > 1) or use_logical_qkv_seqlens
-        else physical_cu_seqlens
-    )
-    if layout == "contiguous" and cp_size > 1 and pad_between_seqs is None:
+    if pad_between_seqs is None:
         # TE's sync-free default uses object identity. Independently materialized
         # but equal boundaries are still unpadded and must remain eligible for FA.
         pad_between_seqs = cu_seqlens_padded is not None and not torch.equal(
@@ -193,8 +185,8 @@ def _build_packed_seq_params(
     local_cp_size = batch.get('local_cp_size')
     return PackedSeqParams(
         qkv_format="thd",
-        cu_seqlens_q=qkv_cu_seqlens,
-        cu_seqlens_kv=qkv_cu_seqlens,
+        cu_seqlens_q=cu_seqlens,
+        cu_seqlens_kv=cu_seqlens,
         cu_seqlens_q_padded=cu_seqlens_padded,
         cu_seqlens_kv_padded=cu_seqlens_padded,
         max_seqlen_q=max_seqlen,
@@ -287,10 +279,7 @@ def get_batches_on_this_cp_rank(
         packed_seq_params_by_layout = {
             layout: _build_packed_seq_params(
                 layout_batch,
-                layout,
-                cp_size,
                 tokens_per_sample,
-                use_logical_qkv_seqlens=layout == "zigzag",
                 pad_between_seqs=(zigzag_metadata.pad_between_seqs if layout == "zigzag" else None),
                 tp_cp_group=tp_cp_group if dynamic_cp else None,
             )
@@ -353,8 +342,6 @@ def get_batches_on_this_cp_rank(
     packed_seq_params_by_layout = {
         layout: _build_packed_seq_params(
             batches_by_layout[layout],
-            layout,
-            cp_size,
             tokens_per_sample,
             tp_cp_group=tp_cp_group if dynamic_cp else None,
         )

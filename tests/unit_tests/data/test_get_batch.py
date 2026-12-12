@@ -925,18 +925,20 @@ def test_metadata_only_cp_batch_skips_sharding():
     assert cp_batch.get_packed_seq_params("zigzag") is not None
 
 
-def test_size_one_cp_batch_without_group_skips_sharding():
+@pytest.mark.parametrize("layout", ["contiguous", "zigzag"])
+@pytest.mark.parametrize("padded", [False, True])
+def test_size_one_cp_batch_without_group_skips_sharding(layout, padded):
     tokens = torch.arange(8).view(1, 8)
     batch = {
         "tokens": tokens,
-        "cu_seqlens": torch.tensor([[0, 3, 8]], dtype=torch.int32),
-        "cu_seqlens_padded": None,
+        "cu_seqlens": torch.tensor([[0, 3, 5 if padded else 8]], dtype=torch.int32),
+        "cu_seqlens_padded": torch.tensor([[0, 4, 8]], dtype=torch.int32) if padded else None,
         "max_seqlen": torch.tensor([5], dtype=torch.int32),
     }
 
     with patch("megatron.core.utils.get_batch_on_this_cp_rank") as shard_batch:
         cp_batch = get_batches_on_this_cp_rank(
-            batch, boundary_layout="zigzag", dynamic_cp=False, cp_group=None, tokens_per_sample=8
+            batch, boundary_layout=layout, dynamic_cp=False, cp_group=None, tokens_per_sample=8
         )
 
     shard_batch.assert_not_called()
@@ -944,6 +946,11 @@ def test_size_one_cp_batch_without_group_skips_sharding():
     packed_seq_params = cp_batch.get_packed_seq_params()
     assert packed_seq_params is not None
     torch.testing.assert_close(packed_seq_params.cu_seqlens_q, batch["cu_seqlens"].squeeze(0))
+    torch.testing.assert_close(packed_seq_params.cu_seqlens_kv, batch["cu_seqlens"].squeeze(0))
+    expected_padded = batch["cu_seqlens_padded"].squeeze(0) if padded else None
+    torch.testing.assert_close(packed_seq_params.cu_seqlens_q_padded, expected_padded)
+    torch.testing.assert_close(packed_seq_params.cu_seqlens_kv_padded, expected_padded)
+    assert packed_seq_params.pad_between_seqs is padded
 
 
 def test_intermediate_stage_dynamic_cp_shards_padding_mask_without_token_tensors():
@@ -1029,13 +1036,7 @@ def test_get_batch_builds_required_cp_layouts():
     )
 
 
-@pytest.mark.parametrize(
-    ("linear_cp_layout", "cp_size", "use_actual_lengths"),
-    [("zigzag", 2, False), ("contiguous", 1, False), ("contiguous", 2, True)],
-)
-def test_packed_seq_params_expose_actual_thd_lengths_for_contiguous_cp(
-    linear_cp_layout, cp_size, use_actual_lengths
-):
+def test_packed_seq_params_expose_actual_thd_lengths():
     actual_cu_seqlens = torch.tensor([[0, 3, 5]], dtype=torch.int32)
     padded_cu_seqlens = torch.tensor([[0, 4, 8]], dtype=torch.int32)
     max_seqlen = torch.tensor([4], dtype=torch.int32)
@@ -1046,27 +1047,22 @@ def test_packed_seq_params_expose_actual_thd_lengths_for_contiguous_cp(
         "local_cp_size": None,
         "max_seqlen": max_seqlen,
     }
-    packed_seq_params = _build_packed_seq_params(
-        batch, linear_cp_layout, cp_size, tokens_per_sample=8
-    )
+    packed_seq_params = _build_packed_seq_params(batch, tokens_per_sample=8)
     assert packed_seq_params is not None
-    expected_cu_seqlens = actual_cu_seqlens[0] if use_actual_lengths else padded_cu_seqlens[0]
-    assert torch.equal(packed_seq_params.cu_seqlens_q, expected_cu_seqlens)
-    assert torch.equal(packed_seq_params.cu_seqlens_kv, expected_cu_seqlens)
+    assert torch.equal(packed_seq_params.cu_seqlens_q, actual_cu_seqlens[0])
+    assert torch.equal(packed_seq_params.cu_seqlens_kv, actual_cu_seqlens[0])
     assert torch.equal(packed_seq_params.cu_seqlens_q_padded, padded_cu_seqlens[0])
     assert packed_seq_params.total_tokens == 8
 
 
 @pytest.mark.parametrize("padding", ["absent", "equal", "actual"])
-def test_contiguous_packed_metadata_marks_actual_padding(padding):
+def test_packed_metadata_marks_actual_padding(padding):
     cu = torch.tensor([[0, 3, 8]], dtype=torch.int32)
     padded = None if padding == "absent" else cu.clone()
     if padding == "actual":
         padded = torch.tensor([[0, 4, 12]], dtype=torch.int32)
     params = _build_packed_seq_params(
         {"cu_seqlens": cu, "cu_seqlens_padded": padded, "max_seqlen": torch.tensor([8])},
-        "contiguous",
-        2,
         tokens_per_sample=8,
     )
     assert params.pad_between_seqs is (padding == "actual")
