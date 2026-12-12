@@ -102,13 +102,6 @@ class DataloaderConfig:
     """Fail on resume if external-dataloader state is missing or cannot be restored, instead of
     continuing from the start of the dataloader."""
 
-    build_on_every_rank: bool = False
-    """Build the datasets and a data loader on every rank, every tensor-parallel rank and pipeline
-    stage included, instead of only on tensor-parallel rank 0 of the first and last pipeline
-    stages. Forward steps that read their own batch on every rank need it, such as
-    megatron.training.forward_steps.vlm_step. Ranks of one data-parallel replica read the same
-    samples."""
-
     def validate(self) -> None:
         """Check the loader settings without mutation."""
         if self.dataloader_type is not None and self.dataloader_type not in DATALOADER_TYPES:
