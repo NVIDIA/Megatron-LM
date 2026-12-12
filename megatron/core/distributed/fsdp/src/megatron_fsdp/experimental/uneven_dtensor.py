@@ -173,7 +173,7 @@ def uneven_dtensor_to_full_tensor(dtensor: nn.Parameter) -> torch.Tensor:
             "[Megatron-FSDP] uneven_dtensor_to_full_tensor() expects a sharded parameter owned "
             "by Megatron-FSDP."
         )
-    index = parameter_group._sharded_parameter_to_index.get(dtensor)
+    index = parameter_group.get_index(dtensor)
     if index is None:
         raise TypeError(
             "[Megatron-FSDP] uneven_dtensor_to_full_tensor() expects the sharded parameter, "

@@ -462,6 +462,14 @@ class FsdpParameterGroup:
             module, parameter_name = get_parameter_owner(owning_module, fqn)
             module._parameters[parameter_name] = parameter
 
+    def get_index(self, parameter: nn.Parameter) -> int | None:
+        """Return the logical-tensor index of a sharded parameter in this group's buffers.
+
+        The same index addresses the parameter in every buffer of the group, such as
+        ``main_weight`` and ``main_grad``. Returns None for any other tensor.
+        """
+        return self._sharded_parameter_to_index.get(parameter)
+
     def bind_sharded_parameters(self) -> None:
         """Install sharded parameter references without changing storage."""
         for fsdp_parameter in self.fsdp_parameters:
@@ -857,7 +865,8 @@ def as_dtensor(parameter: nn.Parameter, tensor: torch.Tensor | None = None) -> D
     state such as Adam's ``exp_avg``. Factored state with a different shape is not supported.
     """
     group = get_containing_parameter_group(parameter)
-    index = group._sharded_parameter_to_index[parameter]
+    if group is None or (index := group.get_index(parameter)) is None:
+        raise ValueError("as_dtensor() expects a sharded parameter owned by Megatron-FSDP.")
     buffer = group.main_weight
     if tensor is None:
         tensor = parameter.detach()
