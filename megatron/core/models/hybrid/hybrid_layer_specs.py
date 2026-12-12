@@ -27,7 +27,10 @@ from megatron.core.ssm.gated_delta_product import (
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
 from megatron.core.ssm.mamba_mixer import MambaMixer, MambaMixerSubmodules
 from megatron.core.ssm.mlp_layer import MLPLayer
-from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
+from megatron.core.ssm.wide_residual_mamba_layer import (
+    WideResidualMambaLayer,
+    WideResidualMambaLayerSubmodules,
+)
 from megatron.core.tensor_parallel import (
     InferenceColumnParallelLinear,
     InferenceLayerNormColumnParallelLinear,
@@ -79,7 +82,11 @@ from megatron.core.transformer.transformer_layer import (
     TransformerLayer,
     TransformerLayerSubmodules,
 )
-from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
+from megatron.core.transformer.wide_residual import build_wide_residual_stack
+from megatron.core.transformer.wide_residual_transformer_layer import (
+    WideResidualTransformerLayer,
+    WideResidualTransformerLayerSubmodules,
+)
 
 # This should be private and should not be used outside of this file.
 moe = get_moe_module_spec(
@@ -655,10 +662,19 @@ def _get_wide_residual_hybrid_stack_spec(stack_spec: ModuleSpec) -> ModuleSpec:
             return spec
         if not isinstance(spec, ModuleSpec):
             raise TypeError(f"Expected a ModuleSpec or IdentityOp, got {spec!r}.")
-        return replace(spec, module=module)
+        wide_submodules = (
+            WideResidualMambaLayerSubmodules
+            if module is WideResidualMambaLayer
+            else WideResidualTransformerLayerSubmodules
+        )
+        layer = spec.submodules
+        if not isinstance(layer, wide_submodules):
+            layer = wide_submodules(**{f.name: getattr(layer, f.name) for f in fields(layer)})
+        return replace(spec, module=module, submodules=layer)
 
     return replace(
         stack_spec,
+        build_hook=build_wide_residual_stack,
         submodules=replace(
             submodules,
             mamba_layer=layer_spec(WideResidualMambaLayer, submodules.mamba_layer),

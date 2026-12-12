@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import fields, replace
+from functools import partial
+from itertools import pairwise
 from typing import Generic, Literal, NamedTuple, Optional, TypeAlias, TypeVar, overload
 
 import torch
 from torch import Tensor, nn
 
 from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
+from megatron.core.transformer.spec_utils import ModuleSpec
 
 ResidualBranchOutput: TypeAlias = Tensor | tuple[Tensor, Optional[Tensor]]
 ResidualConnectionState: TypeAlias = tuple[Tensor, ...]
@@ -37,6 +41,117 @@ class ResidualBranchInput(NamedTuple, Generic[_StateT]):
 
     branch_input: Tensor
     state: _StateT
+
+
+class ResidualStreamHandoff:
+    """Pass one value by reference from a producer to the next read in the same forward.
+
+    The caller owns the slot. Forwards that can overlap must use separate slots.
+    The producer and consumer agree on the payload type. Taking a value
+    releases the slot's reference and makes it available for the next producer.
+    """
+
+    def __init__(self):
+        self._pending = None
+
+    def put(self, value):
+        """Store a value until the consumer takes it."""
+        if self._pending is not None:
+            raise RuntimeError("the previous residual stream handoff has not been consumed")
+        if value is None:
+            raise ValueError("a residual stream handoff requires a value")
+        self._pending = value
+
+    def take(self):
+        """Consume the pending value exactly once."""
+        value, self._pending = self._pending, None
+        if value is None:
+            raise RuntimeError("no residual stream handoff is pending")
+        return value
+
+
+def residual_endpoints(layer):
+    """Resolve the layer's (read, write) field pairs to modules in branch execution order."""
+    return tuple(
+        (getattr(layer, read), getattr(layer, write))
+        for read, write in layer.submodules_config.residual_endpoint_fields()
+    )
+
+
+def apply_residual_fusion_specs(
+    stack_spec, num_layers, *, layer_offset=0, handoff_factory=ResidualStreamHandoff
+):
+    """Give each adjacent write/read pair its own handoff for this stack build.
+
+    A participating submodule spec's with_residual_fusion method returns its updated submodules
+    and (read, write) spec pairs in branch order.
+    A layer's physical number determines which handoffs its endpoints use.
+    """
+    if num_layers < 1:
+        return stack_spec
+    boundaries = (None, *(handoff_factory() for _ in range(num_layers - 1)), None)
+
+    def resolve_submodules(submodules, layer_number):
+        index = layer_number - layer_offset - 1
+        incoming, outgoing = boundaries[index : index + 2]
+        submodules, branches = submodules.with_residual_fusion(
+            layer_number, has_incoming=incoming is not None, has_outgoing=outgoing is not None
+        )
+        # The stack owns the two outer handoffs. Each additional branch adds one internal seam.
+        internal = (handoff_factory() for _ in branches[1:])
+        handoffs = (incoming, *internal, outgoing)
+        endpoints = {}
+        for (read, write), (before, after) in zip(branches, pairwise(handoffs), strict=True):
+            for (name, module), handoff in ((read, before), (write, after)):
+                if handoff is None:
+                    continue
+                endpoint = module if isinstance(module, ModuleSpec) else ModuleSpec(module)
+                endpoints[name] = replace(endpoint, params={**endpoint.params, "handoff": handoff})
+        return replace(submodules, **endpoints)
+
+    layers = {}
+    for field in fields(stack_spec.submodules):
+        spec = getattr(stack_spec.submodules, field.name)
+        if isinstance(spec, ModuleSpec) and hasattr(spec.submodules, "with_residual_fusion"):
+            resolve = partial(resolve_submodules, spec.submodules)
+            layers[field.name] = replace(spec, params={**spec.params, "residual_fusion": resolve})
+    return replace(stack_spec, submodules=replace(stack_spec.submodules, **layers))
+
+
+def build_residual_fusion_stack(
+    constructor, config, submodules, *, is_enabled, get_endpoints, make_binder, **kwargs
+):
+    """Apply the recipe to the local schedule, construct the stack, then bind its physical layers."""
+    layer_configs = kwargs.get("layer_config_list")
+    layer_types = kwargs.get("layer_type_list")
+    if not is_enabled(config, **kwargs) or (layer_configs is None) == (layer_types is None):
+        # The stack constructor owns schedule validation.
+        return constructor(config, submodules=submodules, **kwargs)
+
+    spec = apply_residual_fusion_specs(
+        ModuleSpec(constructor, submodules=submodules),
+        len(layer_configs if layer_configs is not None else layer_types),
+        layer_offset=kwargs.get("pp_layer_offset", 0),
+    )
+    stack = constructor(config, submodules=spec.submodules, **kwargs)
+
+    physical_layers = stack.physical_layers()
+    bind = make_binder(stack)
+    last_index = len(physical_layers) - 1
+    branches = (
+        (layer, read, write)
+        for index, layer in enumerate(physical_layers)
+        for read, write in get_endpoints(layer, index == 0, index == last_index)
+    )
+    for index, ((source, _, write), (target, read, _)) in enumerate(pairwise(branches)):
+        handoff = getattr(write, "handoff", None)
+        if handoff is None or handoff is not getattr(read, "handoff", None):
+            raise ValueError(
+                f"Residual write at branch {index} and read at branch {index + 1} "
+                "must share a handoff"
+            )
+        bind(source, write, target, read)
+    return stack
 
 
 class ResidualConnection(nn.Module, ABC):

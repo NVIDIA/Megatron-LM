@@ -21,6 +21,7 @@ from typing import Sequence
 
 import torch
 
+from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
@@ -38,7 +39,12 @@ from megatron.core.transformer.residual_recompute import ResidualStreamRecompute
 from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
-from megatron.core.transformer.wide_residual import StreamwiseSigmoidWideResidualRead
+from megatron.core.transformer.wide_residual import (
+    DeferredWrite,
+    WriteReadNorm,
+    build_shortcut_residual_read,
+    load_residual_state,
+)
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_pg_size
 
@@ -192,18 +198,25 @@ class ShortcutMoEBlock(MegatronModule):
                 "A ShortcutMoE pair must agree on whether it carries a wide residual stream."
             )
 
+        self.fuses_residual_seams = False
+        self.fused_shortcut_read = False
         self.shortcut_residual_read = None
         if moe_layer.config.wide_residual is not None and not self.is_mtp_layer:
-            self.shortcut_residual_read = StreamwiseSigmoidWideResidualRead(
-                config=moe_layer.config,
-                layer_number=moe_layer.layer_number,
-                branch_name="shortcut_routed",
-            )
             outer_read = moe_layer._get_residual_connection_for_mlp(operation="read")
             if outer_read is None:
                 raise ValueError(
                     "A wide-residual shortcut read requires an outer MoE residual connection."
                 )
+            self.fuses_residual_seams = isinstance(outer_read, WriteReadNorm)
+            self.shortcut_residual_read = build_shortcut_residual_read(
+                compute_layer, moe_layer, self.fuses_residual_seams
+            )
+            self.fused_shortcut_read = isinstance(self.shortcut_residual_read, WriteReadNorm)
+            if self.fused_shortcut_read:
+                self.sharded_state_dict_keys_map = {
+                    "shortcut_residual_read.weight": "shortcut_pre_mlp_layernorm.weight"
+                }
+                self.register_load_state_dict_pre_hook(load_residual_state)
             if (
                 self.shortcut_residual_read.residual_stream_hidden_size
                 != outer_read.residual_stream_hidden_size
@@ -221,7 +234,7 @@ class ShortcutMoEBlock(MegatronModule):
 
         shortcut_norm_spec = TENorm
         self.shortcut_pre_mlp_layernorm = build_module(
-            shortcut_norm_spec,
+            IdentityOp if self.fused_shortcut_read else shortcut_norm_spec,
             config=self.config,
             hidden_size=self.config.hidden_size,
             eps=self.config.layernorm_epsilon,
@@ -258,17 +271,25 @@ class ShortcutMoEBlock(MegatronModule):
                 "which issue no TP-group collectives"
             )
 
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        state = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        if self.fused_shortcut_read:
+            apply_prefix_mapping(
+                state, {prefix + k: prefix + v for k, v in self.sharded_state_dict_keys_map.items()}
+            )
+        return state
+
     def _read_shortcut_hidden(
         self,
         hidden_states: torch.Tensor,
         *,
         recompute_context: ResidualStreamRecomputeContext | None,
-    ) -> torch.Tensor:
-        """Read the pair input used only by shortcut routing."""
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Read the shortcut input, including the dispatcher operand when fused."""
 
         if self.shortcut_residual_read is None:
             return hidden_states
-        if recompute_context is not None:
+        if recompute_context is not None and not self.fused_shortcut_read:
             return recompute_context.checkpoint(
                 apply_module(self.shortcut_residual_read), hidden_states
             )
@@ -282,7 +303,10 @@ class ShortcutMoEBlock(MegatronModule):
         recompute_context: ResidualStreamRecomputeContext | None = None,
     ):
         """Run shortcut normalization, routing, and dispatch preprocessing."""
-        if recompute_context is not None:
+        preprocess_input = None
+        if self.fused_shortcut_read:
+            shortcut_input, preprocess_input = shortcut_hidden
+        elif recompute_context is not None:
             shortcut_input = recompute_context.checkpoint(
                 apply_module(self.shortcut_pre_mlp_layernorm), shortcut_hidden
             )
@@ -296,12 +320,27 @@ class ShortcutMoEBlock(MegatronModule):
         if recompute_context is not None and self.config.fine_grained_activation_offloading:
             # Replay reconstructs this norm output; exclude it from saved-tensor offloading.
             self.off_interface.mark_not_offload(shortcut_input)
-        shortcut_input, padding_mask, _, _ = self.moe_layer._maybe_unflatten_for_moe(
+        router_input, router_mask, _, mbs = self.moe_layer._maybe_unflatten_for_moe(
             shortcut_input, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
         )
         probs, routing_map = self.moe_layer.mlp.route(
-            shortcut_input, padding_mask, packed_seq_params=packed_seq_params
+            router_input, router_mask, packed_seq_params=packed_seq_params
         )
+        if mbs is not None and self.fuses_residual_seams:
+            # Fused residual returns outputs in packed format when mbs > 1
+            # Reorder the router's [seq, batch] outputs to match the packed expert input.
+            # Keeping activations packed avoids transposing full-width gradients and replaying
+            # MXFP8 columns separately for the latent projection's weight gradient.
+            seq = router_input.size(0)
+            probs = probs.reshape(seq, mbs, -1).transpose(0, 1).reshape_as(probs)
+            routing_map = routing_map.reshape(seq, mbs, -1).transpose(0, 1).reshape_as(routing_map)
+            if padding_mask is not None:
+                padding_mask = padding_mask.reshape(1, -1)
+        else:
+            shortcut_input, padding_mask = router_input, router_mask
+
+        if preprocess_input is not None:
+            shortcut_input = preprocess_input
         return self.moe_layer.mlp.preprocess(
             shortcut_input, probs, routing_map, padding_mask, packed_seq_params=packed_seq_params
         )
@@ -326,9 +365,13 @@ class ShortcutMoEBlock(MegatronModule):
             pre_mlp_output, residual, mlp_state = self.moe_layer._pre_mlp_layernorm_and_residual(
                 hidden_states, residual_stream_recompute_context=recompute_context
             )
-        pre_mlp_output, _, _, moe_unflatten_mbs = self.moe_layer._maybe_unflatten_for_moe(
-            pre_mlp_output, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
-        )
+        moe_unflatten_mbs = None
+        if not self.fuses_residual_seams:
+            # The shared expert preserves token order in either layout. Use the routed branch's
+            # [seq, batch] order here so mlp.postprocess adds outputs for the same token.
+            pre_mlp_output, _, _, moe_unflatten_mbs = self.moe_layer._maybe_unflatten_for_moe(
+                pre_mlp_output, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
+            )
         shared_expert_output = self.moe_layer.mlp.shared_experts_compute(pre_mlp_output)
         return shared_expert_output, moe_unflatten_mbs, residual, mlp_state
 
@@ -343,6 +386,17 @@ class ShortcutMoEBlock(MegatronModule):
         recompute_context: ResidualStreamRecomputeContext | None = None,
     ):
         """Join routed/shared output, apply shortcut post-norm, and finish residual/BDA."""
+        if self.fuses_residual_seams and isinstance(
+            self.moe_layer.residual_write_mlp, DeferredWrite
+        ):
+            routed = self.moe_layer.mlp.postprocess(combined_output, None)
+            return self.moe_layer.residual_write_mlp(
+                (routed, None),
+                state=mlp_state,
+                shared=shared_expert_output,
+                dropout_probability=0.0,
+                training=self.training,
+            )
         output = self.moe_layer.mlp.postprocess(combined_output, shared_expert_output)
         post_norm_input = output
         post_norm_manager = self.off_interface(
