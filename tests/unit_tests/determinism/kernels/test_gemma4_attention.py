@@ -72,6 +72,8 @@ def _select_deterministic_backend(monkeypatch, backend):
     clear_nvte_env_vars()
     monkeypatch.setenv("NVTE_FUSED_ATTN", "1" if backend == "fused" else "0")
     monkeypatch.setenv("NVTE_FLASH_ATTN", "1" if backend == "flash" else "0")
+    # Otherwise TE falls back to unfused attention when the named backend cannot serve it.
+    monkeypatch.setenv("NVTE_UNFUSED_ATTN", "1" if backend == "unfused" else "0")
     monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")
     # TE caches its backend choice per AttentionParams and only re-selects when the params
     # change, so an env flip alone would replay the previously chosen backend.
@@ -126,7 +128,8 @@ def _qkv(head_dim=HEAD_DIM):
 def _replay_or_skip(fn, inputs, what):
     try:
         result = assert_replays_bit_exact(fn, inputs, replays=4, contention=True, what=what)
-    except (RuntimeError, AssertionError) as error:
+    # TE raises ValueError when it has no backend left for the input.
+    except (RuntimeError, AssertionError, ValueError) as error:
         if "backend" in str(error).lower() and "avail" in str(error).lower():
             pytest.skip(f"{what}: {error}")
         raise

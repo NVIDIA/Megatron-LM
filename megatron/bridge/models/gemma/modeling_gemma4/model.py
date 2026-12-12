@@ -206,7 +206,9 @@ def gemma4_dense_te_attention_unavailable_reason(
     """Say why the dense layer spec cannot use Transformer Engine attention.
 
     Context parallelism needs TE attention: the local DotProductAttention does not implement it.
-    Vision-language configs with image masks stay on the local ``Gemma4DotProductAttention``.
+    Vision-language configs stay on the local ``Gemma4DotProductAttention``, which applies the
+    attention masks their model passes (image blocks, padding, document boundaries). TE causal
+    attention would ignore those masks.
 
     Args:
         config: The dense transformer config, or None for the default spec.
@@ -217,9 +219,8 @@ def gemma4_dense_te_attention_unavailable_reason(
     """
     if not use_transformer_engine:
         return "Transformer Engine is not available"
-    text_config = getattr(config, "text_config", None)
-    if getattr(text_config, "use_bidirectional_attention", None) == "vision":
-        return "vision-language image masks need the local attention"
+    if hasattr(config, "text_config"):
+        return "vision-language models need the local attention for their attention masks"
     return None
 
 
