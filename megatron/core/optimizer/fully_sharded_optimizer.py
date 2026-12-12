@@ -17,8 +17,9 @@ from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from ..transformer.module import MegatronModule
 from ..utils import is_te_min_version
+from .clip_grads import all_reduce_sum_fixed_order
 from .grad_scaler import MegatronGradScaler
-from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
+from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer, _deterministic_grad_norm
 from .optimizer_config import OptimizerConfig
 from .param_norm_constraints import get_param_norm_recipe
 
@@ -358,11 +359,16 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             if local_grad.numel() > 0:
                 total_norm_squared += local_grad.float().pow(2).sum() / replication
 
-        torch.distributed.all_reduce(
-            total_norm_squared,
-            op=torch.distributed.ReduceOp.SUM,
-            group=self.get_grad_stats_parallel_group(),
-        )
+        if _deterministic_grad_norm(self):
+            total_norm_squared = all_reduce_sum_fixed_order(
+                total_norm_squared, group=self.get_grad_stats_parallel_group()
+            )
+        else:
+            torch.distributed.all_reduce(
+                total_norm_squared,
+                op=torch.distributed.ReduceOp.SUM,
+                group=self.get_grad_stats_parallel_group(),
+            )
         return total_norm_squared.sqrt()
 
     @override
