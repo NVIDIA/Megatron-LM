@@ -282,6 +282,11 @@ def setup_model_and_optimizer(
     optimizer='adam',
     param_layout='padded',
     muon_scalar_optimizer='adam',
+    chunked_optimizer_state_offload=False,
+    optimizer_state_offload_chunk_size_mb=0,
+    optimizer_state_offload_fraction=1.0,
+    use_precision_aware_optimizer=False,
+    initialize_optimizer_state=True,
     cp=1,
     ep=1,
     etp=1,
@@ -384,6 +389,10 @@ def setup_model_and_optimizer(
         muon_scalar_optimizer=muon_scalar_optimizer,
         # Must match the DDP setting (the distributed optimizer checks it).
         reuse_grad_buf_for_mxfp8_param_ag=ddp_config.reuse_grad_buf_for_mxfp8_param_ag,
+        chunked_optimizer_state_offload=chunked_optimizer_state_offload,
+        optimizer_state_offload_chunk_size_mb=optimizer_state_offload_chunk_size_mb,
+        optimizer_state_offload_fraction=optimizer_state_offload_fraction,
+        use_precision_aware_optimizer=use_precision_aware_optimizer,
     )
     if use_megatron_fsdp:
         # The FSDP DTensor sharded-state path may materialize missing optimizer
@@ -415,25 +424,28 @@ def setup_model_and_optimizer(
         if not hasattr(optimizer, 'optimizer'):
             optimizer.init_state_fn(optimizer)
         else:
-            optimizer.init_state_fn(optimizer.optimizer)
+            optimizer.init_state_fn(optimizer.optimizer, optimizer.config)
 
-    if isinstance(optimizer, ChainedOptimizer):
-        _init_states(optimizer)
-    else:
-        if hasattr(optimizer, 'optimizer_state_keys'):
-            state_keys = optimizer.optimizer_state_keys
+    if initialize_optimizer_state:
+        if isinstance(optimizer, ChainedOptimizer):
+            _init_states(optimizer)
         else:
-            state_keys = ("exp_avg", "exp_avg_sq")
-        for group in optimizer.optimizer.param_groups:
-            for p in group['params']:
-                if len(optimizer.optimizer.state[p]) == 0:
-                    for key in state_keys:
-                        optimizer.optimizer.state[p][key] = torch.rand_like(p.data)
+            if hasattr(optimizer, 'optimizer_state_keys'):
+                state_keys = optimizer.optimizer_state_keys
+            else:
+                state_keys = ("exp_avg", "exp_avg_sq")
+            for group in optimizer.optimizer.param_groups:
+                for p in group['params']:
+                    if len(optimizer.optimizer.state[p]) == 0:
+                        for key in state_keys:
+                            optimizer.optimizer.state[p][key] = torch.rand_like(p.data)
 
     # Megatron-FSDP owns the model/main-parameter synchronization and its
     # DistributedOptimizer intentionally does not implement this legacy copy.
     if not use_megatron_fsdp:
         optimizer.reload_model_params()
+    if chunked_optimizer_state_offload:
+        optimizer.offload_optimizer_state_for_forward()
     if HAVE_NVRX:
         CachedMetadataFileSystemReader.clear_metadata_cache()
     else:

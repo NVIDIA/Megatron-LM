@@ -625,6 +625,33 @@ class PretrainConfigContainer(ConfigContainerBase):
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
         )
+        if (
+            effective_optim.chunked_optimizer_state_offload
+            and effective_optim.optimizer_state_offload_fraction > 0.0
+        ):
+            if effective.checkpoint.save_optim or effective.checkpoint.load_optim:
+                assert self.checkpoint.ckpt_format == "torch_dist", (
+                    "chunked optimizer state offload requires --ckpt-format torch_dist when "
+                    "optimizer state is saved or loaded because its sharded load hooks preserve "
+                    "CPU canonical storage"
+                )
+            if effective.checkpoint.save_optim:
+                assert not self.checkpoint.async_save, (
+                    "chunked optimizer state offload does not support --async-save when optimizer "
+                    "state is saved because the background writer can retain tensors backed by "
+                    "reusable pinned CPU buffers"
+                )
+                if (
+                    self.checkpoint.ckpt_convert_format is not None
+                    and not self.validation.skip_train
+                ):
+                    assert self.checkpoint.ckpt_convert_format == "torch_dist", (
+                        "chunked optimizer state offload requires --ckpt-convert-format "
+                        "torch_dist when optimizer state is saved"
+                    )
+            assert (
+                transformer.cuda_graph_impl != "full_iteration"
+            ), "chunked optimizer state offload does not support full-iteration CUDA graphs"
         # A conversion run saves its optimizer under --ckpt-convert-format, which the check above
         # does not see. A skip_train run builds no optimizer, and --no-save-optim skips its state.
         if (

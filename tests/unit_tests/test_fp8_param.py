@@ -105,8 +105,8 @@ class TestFP8Param:
         layer_spec_fn=get_gpt_layer_with_transformer_engine_spec,
         **config_kwargs,
     ):
-        model_parallel_cuda_manual_seed(_SEED)
         args = get_args()
+        model_parallel_cuda_manual_seed(_SEED, te_rng_tracker=args.te_rng_tracker)
         cfg_container = get_run_config()
         config = core_transformer_config_from_args(args)
         transformer_layer_spec = layer_spec_fn(
@@ -387,6 +387,17 @@ class TestFP8Param:
 
         loss_list = []
         eval_loss_list = []
+        delay_master_offload = (
+            not inference
+            and args.chunked_optimizer_state_offload
+            and args.reuse_grad_buf_for_mxfp8_param_ag
+            and args.overlap_param_gather
+        )
+        pre_forward_param_sync = (
+            not inference
+            and args.chunked_optimizer_state_offload
+            and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
+        )
 
         # Production starts overlapped training with parameter-gather pre-hooks disabled: model
         # initialization/checkpoint loading has already populated the forward weights, and the
@@ -408,8 +419,18 @@ class TestFP8Param:
 
         for i in range(num_steps):
             if not inference:
+                if args.chunked_optimizer_state_offload and not pre_forward_param_sync:
+                    optimizer.offload_optimizer_state_for_forward(
+                        offload_master=not delay_master_offload
+                    )
                 gpt_model[0].zero_grad_buffer()
                 optimizer.zero_grad()
+                if pre_forward_param_sync:
+                    optimizer.ensure_master_weights_for_pre_forward_param_sync()
+                    optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
+                    optimizer.offload_optimizer_state_for_forward(
+                        offload_master=not delay_master_offload
+                    )
 
             if i in save_at_steps:
                 # Mirror production save_checkpoint_and_time: when the forward pre-hook is disabled
@@ -444,7 +465,11 @@ class TestFP8Param:
                 and args.overlap_param_gather
                 and forward_pre_hook_enabled
             ):
+                # Each DistOpt staging entry restores its own offloaded master window.
                 self.copy_main_params_to_param_buffer(gpt_model, optimizer)
+
+            if delay_master_offload:
+                optimizer.offload_optimizer_state_for_forward()
 
             gpt_model[0].set_is_first_microbatch()
             output = gpt_model[0].forward(
@@ -476,6 +501,8 @@ class TestFP8Param:
             for name, param in gpt_model[0].named_parameters():
                 assert param.main_grad is not None
 
+            if args.chunked_optimizer_state_offload:
+                optimizer.prefetch_optimizer_state_for_gradient_finalization()
             update_successful, _, _ = optimizer.step()
             assert update_successful
 
@@ -494,6 +521,32 @@ class TestFP8Param:
                         (input_ids, labels, position_ids, attention_mask, loss_mask),
                     )
                 )
+
+        if not inference and args.chunked_optimizer_state_offload:
+            optimizer.offload_optimizer_state_for_forward()
+            managers = []
+            pending = [optimizer]
+            while pending:
+                current = pending.pop()
+                manager = getattr(current, '_optimizer_state_offloader', None)
+                if manager is not None:
+                    managers.append(manager)
+                pending.extend(getattr(current, 'chained_optimizers', ()))
+            assert managers
+            for manager in managers:
+                for param in manager.selected_params:
+                    for value in manager.optimizer.state[param].values():
+                        if isinstance(value, torch.Tensor) and value.numel() == param.numel():
+                            assert value.device.type == 'cpu'
+            assert any(
+                param.device.type == 'cpu'
+                or (
+                    isinstance(manager.optimizer.state[param].get('master_param'), torch.Tensor)
+                    and manager.optimizer.state[param]['master_param'].device.type == 'cpu'
+                )
+                for manager in managers
+                for param in manager.selected_params
+            )
 
         if self.cuda_graph_helper is not None and self.cuda_graph_helper.graphs_created():
             self.cuda_graph_helper.delete_cuda_graphs()
@@ -537,6 +590,94 @@ class TestFP8Param:
         )
         torch.testing.assert_close(loss, loss_ref, atol=1e-4, rtol=1e-4)
         torch.testing.assert_close(eval_loss, eval_loss_ref, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
+    @pytest.mark.parametrize("recipe", ["blockwise", "mxfp8"])
+    def test_chunked_optimizer_state_offload(self, recipe):
+        """Adam DistOpt keeps FP8-gather updates equivalent while state/master are offloaded."""
+
+        arch = get_device_arch_version()
+        if recipe == "blockwise" and arch != 9:
+            pytest.skip("blockwise FP8 is Hopper-only")
+        if recipe == "mxfp8" and arch < 10:
+            pytest.skip("mxfp8 requires Blackwell architecture or newer")
+
+        common = dict(overlap_param_gather=True, overlap_grad_reduce=True, num_steps=3)
+        offloaded = self._run_test_helper(
+            1,
+            recipe,
+            fp8_param_gather=True,
+            chunked_optimizer_state_offload=True,
+            optimizer_state_offload_chunk_size_mb=1,
+            optimizer_state_offload_fraction=1.0,
+            ckpt_format='torch_dist',
+            **common,
+        )
+        reference = self._run_test_helper(1, recipe, fp8_param_gather=True, **common)
+        torch.testing.assert_close(offloaded, reference, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
+    def test_precision_aware_mxfp8_chunked_optimizer_state_offload(self):
+        """Precision-aware FusedAdam masters and moments remain CPU canonical with MXFP8."""
+
+        if get_device_arch_version() < 10:
+            pytest.skip("mxfp8 requires Blackwell architecture or newer")
+
+        common = dict(
+            overlap_param_gather=True,
+            overlap_grad_reduce=True,
+            num_steps=3,
+            use_precision_aware_optimizer=True,
+            exp_avg_dtype='bf16',
+            exp_avg_sq_dtype='bf16',
+        )
+        offloaded = self._run_test_helper(
+            1,
+            "mxfp8",
+            fp8_param_gather=True,
+            chunked_optimizer_state_offload=True,
+            optimizer_state_offload_chunk_size_mb=1,
+            optimizer_state_offload_fraction=1.0,
+            ckpt_format='torch_dist',
+            **common,
+        )
+        reference = self._run_test_helper(1, "mxfp8", fp8_param_gather=True, **common)
+        torch.testing.assert_close(offloaded, reference, atol=1e-4, rtol=1e-4)
+
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
+    @pytest.mark.parametrize("recipe", ["blockwise", "mxfp8"])
+    def test_muon_layer_wise_fp8_chunked_optimizer_state_offload(self, recipe):
+        """Compact Muon FP8 gather stays equivalent with chunked state/master offload."""
+
+        arch = get_device_arch_version()
+        if recipe == "blockwise" and arch != 9:
+            pytest.skip("blockwise FP8 is Hopper-only")
+        if recipe == "mxfp8" and arch < 10:
+            pytest.skip("mxfp8 requires Blackwell architecture or newer")
+
+        common = dict(
+            optimizer="muon",
+            muon_tp_mode="duplicated",
+            layer_wise_param_layout="compact",
+            overlap_param_gather=True,
+            overlap_grad_reduce=True,
+            num_steps=3,
+        )
+        offloaded = self._run_test_helper(
+            1,
+            recipe,
+            fp8_param_gather=True,
+            chunked_optimizer_state_offload=True,
+            optimizer_state_offload_chunk_size_mb=1,
+            optimizer_state_offload_fraction=1.0,
+            ckpt_format='torch_dist',
+            **common,
+        )
+        reference = self._run_test_helper(1, recipe, fp8_param_gather=True, **common)
+        torch.testing.assert_close(offloaded, reference, atol=1e-4, rtol=1e-4)
 
     @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
     @pytest.mark.parametrize("tp_size", [2])

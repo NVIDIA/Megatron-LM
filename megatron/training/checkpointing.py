@@ -793,6 +793,16 @@ def save_grads(save_dir, state_dict, iteration, grad_label):
     )
 
 
+def _is_chunked_optimizer_state_offload_enabled(optimizer) -> bool:
+    """Return whether ``optimizer`` has chunked CPU state offload enabled."""
+    optimizer_config = getattr(optimizer, "config", None) if optimizer is not None else None
+    return bool(
+        optimizer_config is not None
+        and getattr(optimizer_config, "chunked_optimizer_state_offload", False)
+        and getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
+    )
+
+
 # Reports the save to the fault-tolerance monitor (no-op if FT is not enabled); reentrant.
 @ft_integration.checkpoint_save_section()
 def save_checkpoint(
@@ -869,6 +879,21 @@ def save_checkpoint(
     save_format = checkpoint.ckpt_format if ckpt_format is None else ckpt_format
     verify_integrity = checkpoint.verify_integrity if verify_integrity is None else verify_integrity
     save_policy = dict(save=save_root, ckpt_format=save_format, verify_integrity=verify_integrity)
+
+    # Keep the safety invariant even when arguments came through a validation path that does not
+    # perform the flat CLI cross-check, or were mutated after startup.
+    if _is_chunked_optimizer_state_offload_enabled(optimizer) and checkpoint.save_optim:
+        if checkpoint.async_save:
+            raise RuntimeError(
+                "chunked optimizer state offload does not support --async-save when optimizer "
+                "state is saved because reusable pinned CPU buffers cannot be handed to a "
+                "background writer"
+            )
+        if save_format != "torch_dist":
+            raise RuntimeError(
+                "chunked optimizer state offload requires --ckpt-format torch_dist; checkpoint "
+                "arguments may have overwritten the startup setting during resume"
+            )
 
     if checkpoint.async_save and not is_empty_async_queue():
         print_rank_0(
@@ -3160,6 +3185,21 @@ def load_checkpoint(
     if model_sharded_state_dict_modifier is not None and ckpt_format != 'torch_dist':
         raise NotImplementedError(
             f'model_sharded_state_dict_modifier requires a torch_dist checkpoint, got {ckpt_format}'
+        )
+
+    if (
+        ckpt_format not in (None, 'torch_dist')
+        and restore_training_state
+        and load_optim
+        and not release
+        and not finetune
+        and optimizer is not None
+        and not getattr(optimizer, 'is_stub_optimizer', False)
+        and _is_chunked_optimizer_state_offload_enabled(optimizer)
+    ):
+        raise RuntimeError(
+            "chunked optimizer state offload requires a torch_dist checkpoint when loading "
+            f"optimizer state, got {ckpt_format!r}"
         )
 
     load_kwargs = {}

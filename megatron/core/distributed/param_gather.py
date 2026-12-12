@@ -59,10 +59,20 @@ def _layerwise_gather_sources(
     if not quantized:
         return params
     for param in params:
-        assert getattr(param, 'main_param', None) is not None, (
+        main_param = getattr(param, 'main_param', None)
+        assert main_param is not None, (
             "LayerWise quantized param gather needs the owner's FP32 main_param to stage the "
             "all-gather source."
         )
+        if not main_param.is_cuda:
+            # A CPU-bound master means chunked optimizer-state offload has already started (or
+            # not yet finished) moving it; its pinned buffer may be an in-flight D2H/H2D target,
+            # so staging from it would silently gather stale weights.
+            raise RuntimeError(
+                "fp8 param-gather staging found a CPU-resident fp32 master; restore the "
+                "optimizer masters (ensure_master_weights_for_param_sync) before dispatching "
+                "a LayerWise parameter all-gather under chunked optimizer-state offload"
+            )
     return [param.main_param.to(torch.bfloat16) for param in params]
 
 

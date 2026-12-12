@@ -6,6 +6,10 @@ Adam update. These run once per step on every parameter, so any drift here chang
 whole trajectory even when the model kernels are deterministic.
 """
 
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -20,6 +24,9 @@ from megatron.core.optimizer import (
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
+from megatron.core.optimizer.cpu_offloading.chunked_optimizer_state_offload import (
+    ChunkedOptimizerStateOffloader,
+)
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
@@ -262,6 +269,89 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype, rounding_mode: st
                 assert not bytes_equal(
                     reference[index], different_seed[index]
                 ), f"BF16 parameter {index} did not change with the rounding seed"
+
+
+def _replay_chunked_optimizer_state_offload_step(offload_fraction: float) -> None:
+    """Replay chunked optimizer-state and master-weight H2D/compute/D2H overlap bit-exactly."""
+    assert int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "1")) > 1
+    seeded()
+    initial = [torch.randn(65536, device="cuda", dtype=torch.float32) for _ in range(6)]
+    gradients = [torch.randn_like(value) for value in initial]
+    # One FP32 parameter's two moments = 65536 * 4 * 2 = 512 KiB, yielding >= 3 chunks.
+    chunk_size_bytes = 65536 * torch.float32.itemsize * 2
+
+    def run_steps():
+        params = [torch.nn.Parameter(value.clone()) for value in initial]
+        optimizer = Adam(params, lr=1e-3, weight_decay=0.1, betas=(0.9, 0.95), eps=1e-8)
+        offloader = ChunkedOptimizerStateOffloader(
+            optimizer=optimizer,
+            master_params=params,
+            chunk_size_bytes=chunk_size_bytes,
+            offload_fraction=offload_fraction,
+            state_dtypes=(torch.float32, torch.float32),
+        )
+        assert len(offloader.chunks) >= 3
+        with RacingStreams():
+            for _ in range(3):
+                offloader.prefetch_for_step()
+                for param, grad in zip(params, gradients):
+                    param.grad = grad.clone()
+                offloader.step()
+                optimizer.zero_grad(set_to_none=True)
+                offloader.offload_for_forward()
+        offloader.synchronize_for_checkpoint()
+        torch.cuda.synchronize()
+        values = [param.detach().cpu().clone() for param in params]
+        for param in params:
+            state = optimizer.state[param]
+            values.extend(
+                state[key].detach().cpu().clone()
+                for key in sorted(state)
+                if torch.is_tensor(state[key])
+            )
+        return values
+
+    reference = run_steps()
+    for replay in range(1, 4):
+        candidate = run_steps()
+        assert len(reference) == len(candidate)
+        for index, (left, right) in enumerate(zip(reference, candidate)):
+            assert bytes_equal(
+                left, right
+            ), f"Chunked offload tensor {index} differs on replay {replay}"
+
+
+@pytest.mark.parametrize("offload_fraction", [0.5, 1.0])
+@pytest.mark.single_rank
+def test_chunked_optimizer_state_offload_step_replays(offload_fraction: float) -> None:
+    """Replay chunked offload under competing CUDA streams with multiple device connections."""
+    # determinism/__init__.py defaults CUDA_DEVICE_MAX_CONNECTIONS=1 before CUDA starts, which
+    # serializes RacingStreams and transfer streams into one hardware queue. Launch a focused
+    # subprocess with multiple connections so concurrent H2D/compute/D2H scheduling is exercised.
+    if int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "1")) > 1:
+        _replay_chunked_optimizer_state_offload_step(offload_fraction)
+        return
+
+    env = os.environ.copy()
+    env["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    root = Path(__file__).resolve().parents[4]
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(root), env.get("PYTHONPATH"))))
+    script = (
+        "import sys; "
+        "from tests.unit_tests.determinism.kernels.test_optimizer_kernels import "
+        "_replay_chunked_optimizer_state_offload_step; "
+        "_replay_chunked_optimizer_state_offload_step(float(sys.argv[1]))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(offload_fraction)],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("non_owner_has_main_param", [False, True])

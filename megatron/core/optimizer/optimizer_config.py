@@ -540,6 +540,19 @@ class OptimizerConfig:
     pin_cpu_params: bool = True
     """If True, pin the optimizer parameters to CPU memory."""
 
+    chunked_optimizer_state_offload: bool = False
+    """Keep selected optimizer tensor states and master weights on CPU between updates."""
+
+    optimizer_state_offload_chunk_size_mb: int = 0
+    """Target GPU staging-window size for optimizer tensor state, in MiB.
+
+    Zero restores all selected tensor state together. Master weights are restored in one full
+    window and are not bounded by this value.
+    """
+
+    optimizer_state_offload_fraction: float = 1.0
+    """Fraction of optimizer parameter bundles whose state and master weights are offloaded."""
+
     main_params_rounding: str = 'nearest'
     """How FP32 main params are rounded when copied back to BF16 model params after each
     optimizer step: 'nearest' (round-to-nearest-even, the default) or 'stochastic'.
@@ -774,6 +787,66 @@ class OptimizerConfig:
                 "code path of this flag."
             )
 
+        assert (
+            self.optimizer_state_offload_chunk_size_mb >= 0
+        ), "optimizer_state_offload_chunk_size_mb must be non-negative"
+        assert (
+            0.0 <= self.optimizer_state_offload_fraction <= 1.0
+        ), "optimizer_state_offload_fraction must be in [0.0, 1.0]"
+
+        if self.chunked_optimizer_state_offload and self.optimizer_state_offload_fraction > 0.0:
+            # 'dist_muon' is the deprecated alias for muon + the layer-wise path.
+            is_muon = self.optimizer in ('muon', 'dist_muon')
+            assert (
+                self.optimizer == 'adam' or is_muon
+            ), "chunked optimizer state offload currently supports Adam and Muon"
+            assert (
+                not self.optimizer_cpu_offload
+            ), "chunked_optimizer_state_offload and optimizer_cpu_offload are mutually exclusive"
+            assert (
+                not self.optimizer_cuda_graph
+            ), "chunked optimizer state offload does not support optimizer CUDA graphs"
+
+            if self.use_precision_aware_optimizer:
+                assert self.main_params_dtype in fp32, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "main_params_dtype=torch.float32"
+                )
+                supported_state_dtypes = (torch.float32, torch.bfloat16, 'fp32', 'bf16')
+                assert self.exp_avg_dtype in supported_state_dtypes, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "exp_avg_dtype to be torch.float32 or torch.bfloat16"
+                )
+                assert self.exp_avg_sq_dtype in supported_state_dtypes, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "exp_avg_sq_dtype to be torch.float32 or torch.bfloat16"
+                )
+
+            if is_muon:
+                assert (
+                    will_be_layer_wise
+                ), "Muon optimizer state offload requires LayerWiseDistributedOptimizer"
+                assert self.bf16, "Muon optimizer state offload currently requires bf16"
+                assert self.layer_wise_param_layout == "compact", (
+                    "Muon optimizer state offload requires the compact LayerWise layout "
+                    "(--layer-wise-param-layout compact)"
+                )
+                assert 'layer_sharded' not in (self.muon_tp_mode, muon_expert_tp_mode), (
+                    "Muon chunked optimizer state offload does not support "
+                    "muon_tp_mode='layer_sharded' or muon_expert_tp_mode='layer_sharded'"
+                )
+                assert not muon_modes_are_hybrid(self), (
+                    "Muon chunked optimizer state offload does not support hybrid Muon TP modes "
+                    "(separate dense and expert Muon optimizers)"
+                )
+            else:
+                assert not self.use_layer_wise_distributed_optimizer, (
+                    "Adam optimizer state offload does not support " "LayerWiseDistributedOptimizer"
+                )
+                assert (
+                    self.use_distributed_optimizer
+                ), "Adam optimizer state offload requires use_distributed_optimizer"
+
         if self.overlap_param_gather_with_optimizer_step:
             assert self.use_distributed_optimizer, (
                 '--overlap-param-gather-with-optimizer-step only supported with '
@@ -806,6 +879,14 @@ class OptimizerConfig:
                 "When `--fp8-param-gather` is enabled, the optimizer cpu offload "
                 "must be used in conjunction with `--fp8-recipe delayed`."
             )
+
+        if self.chunked_optimizer_state_offload and self.optimizer_state_offload_fraction > 0.0:
+            assert (
+                not ddp_config.use_megatron_fsdp
+            ), "chunked optimizer state offload is not supported with Megatron FSDP"
+            assert (
+                not use_torch_fsdp2
+            ), "chunked optimizer state offload is not supported with Torch FSDP2"
 
         if (
             (self.reuse_grad_buf_for_mxfp8_param_ag or ddp_config.reuse_grad_buf_for_mxfp8_param_ag)

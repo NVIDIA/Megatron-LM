@@ -1657,6 +1657,22 @@ def validate_args(args, defaults={}):
         args.attention_softmax_in_fp32 = True
 
     if args.optimizer not in ('sgd', 'adam'):
+        if (
+            args.optimizer in ('muon', 'dist_muon')
+            and args.chunked_optimizer_state_offload
+            and args.optimizer_state_offload_fraction > 0.0
+        ):
+            _, will_be_layer_wise = resolve_layer_wise_distributed_optimizer(
+                args.optimizer,
+                args.use_distributed_optimizer,
+                getattr(args, 'use_layer_wise_distributed_optimizer', False),
+            )
+            assert will_be_layer_wise, (
+                "Muon optimizer state offload requires the LayerWise distributed optimizer "
+                "(--use-distributed-optimizer) so non-Muon parameter groups are routed through "
+                "a sibling DistributedOptimizer"
+            )
+
         assert not args.use_torch_fsdp2, "Emerging optimizer does not support Torch-FSDP2 for now."
         if args.use_megatron_fsdp:
             # The Megatron-FSDP checks above already cover v2, Muon and fsdp_dtensor checkpoints.
@@ -1792,6 +1808,53 @@ def validate_args(args, defaults={}):
             context_parallel_size=args.context_parallel_size, inference_shards=args.inference_shards
         ),
     )
+
+    if args.chunked_optimizer_state_offload and args.optimizer_state_offload_fraction > 0.0:
+        if args.optimizer_state_offload_chunk_size_mb == 0:
+            warn_rank_0(
+                "optimizer state offload is enabled with chunk size 0, so all "
+                "selected optimizer tensor state is temporarily restored together. Set "
+                "--optimizer-state-offload-chunk-size-mb to a positive value to bound the "
+                "tensor-state GPU window. Selected master weights always use one full "
+                "restore window regardless of chunk size."
+            )
+        assert (
+            not args.use_megatron_fsdp
+        ), "chunked optimizer state offload does not support Megatron-FSDP"
+        assert (
+            not args.use_torch_fsdp2
+        ), "chunked optimizer state offload does not support Torch-FSDP2"
+        if not args.no_save_optim or not args.no_load_optim:
+            assert args.ckpt_format == 'torch_dist', (
+                "chunked optimizer state offload requires --ckpt-format torch_dist when "
+                "optimizer state is saved or loaded because its sharded load hooks preserve "
+                "CPU canonical storage"
+            )
+        if not args.no_save_optim:
+            assert not args.async_save, (
+                "chunked optimizer state offload does not support --async-save when optimizer "
+                "state is saved because the background writer can retain tensors backed by "
+                "reusable pinned CPU buffers"
+            )
+            if args.ckpt_convert_format is not None:
+                assert args.ckpt_convert_format == 'torch_dist', (
+                    "chunked optimizer state offload requires --ckpt-convert-format torch_dist "
+                    "when optimizer state is saved"
+                )
+        assert (
+            args.cuda_graph_impl != 'full_iteration'
+        ), "chunked optimizer state offload does not support full-iteration CUDA graphs"
+        if (
+            args.optimizer in ('muon', 'dist_muon')
+            and args.fp8_param_gather
+            and args.overlap_param_gather
+        ):
+            warn_rank_0(
+                "Muon compact FP8 parameter gather with chunked optimizer state offload "
+                "forces LayerWise-owned pre-forward parameter buckets to complete before "
+                "masters are offloaded; sibling DistributedOptimizer gathers and "
+                "optimizer-state transfers remain overlapped."
+            )
 
     # Local checkpointing and replication prerequisites, the async-save worker requirement and a
     # replication jump without replication are checked by CheckpointConfig.validate().
@@ -2869,7 +2932,9 @@ def _add_training_args(parser):
     group.add_argument('--optimizer-cuda-graph', action='store_true',
                        help='Enable CUDA graph for optimizer step')
     group.add_argument('--optimizer-offload-fraction', type=float, default=1.0,
-                          help='Ratio of optimizer state to offload to CPU')
+                       help='Fraction used by --optimizer-cpu-offload. This is distinct from '
+                       '--optimizer-state-offload-fraction, and the two offload modes are '
+                       'mutually exclusive.')
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
                        help="Use torch.optim.Optimizer instead of Megatron's optimizer in optimizer cpu offload mode.")
     group.add_argument('--overlap-cpu-optimizer-d2h-h2d', action='store_true', default=False,
@@ -2878,6 +2943,23 @@ def _add_training_args(parser):
                        help='Disable pinning of CPU memory for gradients.')
     group.add_argument('--no-pin-cpu-params', action='store_false', dest='pin_cpu_params',
                        help='Disable pinning of CPU memory for parameters.')
+    group.add_argument('--chunked-optimizer-state-offload', action='store_true',
+                       help='Keep selected optimizer tensor states and master weights in CPU '
+                       'memory between updates. GPU tensor-state updates run in bounded chunks, '
+                       'while selected master weights use one full restore window.')
+    group.add_argument('--optimizer-state-offload-chunk-size-mb', type=int, default=0,
+                       help='Target size of each optimizer tensor-state staging buffer in MiB. '
+                       'Two buffers can be live for overlap (roughly 2x this value per active '
+                       'offload manager). Zero temporarily restores all selected tensor state for '
+                       'one full GPU update. A single atomic parameter state may exceed this soft '
+                       'target and is reported at runtime. This value does not bound the selected '
+                       'master-weight window, which is always restored in full.')
+    group.add_argument('--optimizer-state-offload-fraction', type=float, default=1.0,
+                       help='Fraction of optimizer parameter bundles to offload. Selected bundles '
+                       'always include both tensor state and any separate master weight. This is '
+                       'distinct from --optimizer-offload-fraction, which belongs to '
+                       '--optimizer-cpu-offload; the modes are mutually exclusive. Zero disables '
+                       'optimizer state offload even when its flag is set.')
     group.add_argument('--main-params-rounding', type=str, default='nearest',
                        choices=['nearest', 'stochastic'],
                        help='Rounding used when copying FP32 main params back to BF16 model '
@@ -3102,7 +3184,9 @@ def _add_distributed_args(parser):
                        help='Layout of LayerWise-managed parameters. padded (default) uses '
                        'equal-size shards and reduce-scatters gradients. compact removes shard '
                        'padding, all-reduces gradients and gathers whole parameters from their '
-                       'owners. Both layouts load the same torch_dist optimizer checkpoints.')
+                       'owners. Blockwise FP8 parameter gather and Muon chunked optimizer-state '
+                       'offload require compact. Both layouts load the same torch_dist optimizer '
+                       'checkpoints.')
     group.add_argument('--use-nccl-ub', action='store_true', dest='nccl_ub',
                        help='Use the userbuffer registration for DP/FSDP communication buffers.'
                        'This option will reduce GPU SM usage for the DP/FSDP communication,'
