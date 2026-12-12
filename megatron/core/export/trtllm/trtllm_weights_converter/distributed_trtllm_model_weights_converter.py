@@ -58,6 +58,7 @@ class DistributedTRTLLMModelWeightsConverter:
             scales = {}
         self.transformer_config = transformer_config
         self.trtllm_model_weights = {}
+        self._cuda_copy_devices: set[torch.device] = set()
         self.storage_type = str_dtype_to_torch(dtype)
         self.activation = activation
         self.scales = scales
@@ -107,6 +108,8 @@ class DistributedTRTLLMModelWeightsConverter:
                 val.size(), dtype=val.dtype, layout=val.layout, device="cpu", pin_memory=True
             )
         self.trtllm_model_weights[layer_name].copy_(val, non_blocking=True)
+        if val.is_cuda:
+            self._cuda_copy_devices.add(val.device)
 
     def _convert_transformer_layer(self, layer_name: str, val: torch.Tensor):
         """Convert Transformer layers to TRTLLM weights
@@ -257,48 +260,55 @@ class DistributedTRTLLMModelWeightsConverter:
             tokenizer_vocab_size (int): The vocab size of the tokenizer
         """
 
-        # First step is to convert input model layer names to equivalent trtllm layer names
-        model_state_dict = TRTLLMLayers.rename_input_layer_names_to_trtllm_layer_names(
-            model_state_dict=model_state_dict, trtllm_conversion_dict=trtllm_conversion_dict
-        )
+        try:
+            # First step is to convert input model layer names to equivalent trtllm layer names
+            model_state_dict = TRTLLMLayers.rename_input_layer_names_to_trtllm_layer_names(
+                model_state_dict=model_state_dict, trtllm_conversion_dict=trtllm_conversion_dict
+            )
 
-        # Convert the non transformer layers
-        for layer_name in NON_TRANSFORMER_LAYERS_NAMES:
-            if layer_name not in model_state_dict:
-                continue
-            if (
-                layer_name in TRTLLMLayers.vocab_embedding.value
-                or layer_name in TRTLLMLayers.lm_head.value
-            ):
-                # For embedding layers alone we do some pre processing
-                embed_val = self._get_remove_vocab_padding(
-                    layer_name, model_state_dict, tokenizer_vocab_size
-                )
-                model_state_dict[layer_name] = embed_val
-            # TODO : Check if this handling of position embedding is right.
-            if layer_name == TRTLLMLayers.position_embedding.value:
-                position_embedding = model_state_dict[layer_name]
-                req_position_embedding = position_embedding.chunk(self.inference_tp_size)[
-                    self.tp_rank
-                ]
-                model_state_dict[layer_name] = req_position_embedding.T
-            if layer_name == TRTLLMLayers.final_layernorm_weight.value:
-                # Same as layernorm1p in NeMo
+            # Convert the non transformer layers
+            for layer_name in NON_TRANSFORMER_LAYERS_NAMES:
+                if layer_name not in model_state_dict:
+                    continue
                 if (
-                    self.transformer_config.layernorm_zero_centered_gamma
-                    and self.transformer_config.normalization == "LayerNorm"
+                    layer_name in TRTLLMLayers.vocab_embedding.value
+                    or layer_name in TRTLLMLayers.lm_head.value
                 ):
-                    model_state_dict[layer_name] = model_state_dict[layer_name] + 1.0
-            self._convert_non_transformer_layer(
-                model_state_dict=model_state_dict, layer_name=layer_name
-            )
+                    # For embedding layers alone we do some pre processing
+                    embed_val = self._get_remove_vocab_padding(
+                        layer_name, model_state_dict, tokenizer_vocab_size
+                    )
+                    model_state_dict[layer_name] = embed_val
+                # TODO : Check if this handling of position embedding is right.
+                if layer_name == TRTLLMLayers.position_embedding.value:
+                    position_embedding = model_state_dict[layer_name]
+                    req_position_embedding = position_embedding.chunk(self.inference_tp_size)[
+                        self.tp_rank
+                    ]
+                    model_state_dict[layer_name] = req_position_embedding.T
+                if layer_name == TRTLLMLayers.final_layernorm_weight.value:
+                    # Same as layernorm1p in NeMo
+                    if (
+                        self.transformer_config.layernorm_zero_centered_gamma
+                        and self.transformer_config.normalization == "LayerNorm"
+                    ):
+                        model_state_dict[layer_name] = model_state_dict[layer_name] + 1.0
+                self._convert_non_transformer_layer(
+                    model_state_dict=model_state_dict, layer_name=layer_name
+                )
 
-        if not HAVE_TQDM:
-            raise ImportError(
-                "tqdm is required for DistributedTRTLLMModelWeightsConverter, please install it with `pip install tqdm`"
-            )
+            if not HAVE_TQDM:
+                raise ImportError(
+                    "tqdm is required for DistributedTRTLLMModelWeightsConverter, please install it with `pip install tqdm`"
+                )
 
-        for layer_name, value in tqdm(
-            model_state_dict.items(), desc="Converting to TRTLLM Weights"
-        ):
-            self._convert_transformer_layer(layer_name, value)
+            for layer_name, value in tqdm(
+                model_state_dict.items(), desc="Converting to TRTLLM Weights"
+            ):
+                self._convert_transformer_layer(layer_name, value)
+        finally:
+            # Complete queued copies before the host can read the pinned weights.
+            cuda_copy_devices = self._cuda_copy_devices
+            self._cuda_copy_devices = set()
+            for device in cuda_copy_devices:
+                torch.cuda.current_stream(device).synchronize()
