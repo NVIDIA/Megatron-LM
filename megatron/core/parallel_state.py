@@ -301,6 +301,27 @@ def update_pg_timeout(
             raise e
 
 
+def _get_singleton_nccl_options(backend):
+    """Request lazy initialization only when the default group confirms NCCL2 for nccl."""
+    dist = torch.distributed
+    nccl2 = getattr(dist, "ProcessGroupNCCL2", None)
+    if backend not in (None, "nccl") or nccl2 is None or dist.get_backend() != "nccl":
+        return None
+
+    # Both the default group and the requested subgroup use the "nccl" registration.
+    # Its legacy implementation shares Options but does not support lazy initialization.
+    if not isinstance(dist.group.WORLD._get_backend(torch.device("cuda")), nccl2):
+        return None
+    options_type = getattr(getattr(dist, "ProcessGroupNCCL", None), "Options", None)
+    if options_type is None:
+        return None
+    options = options_type()
+    if not hasattr(options, "lazy_init"):
+        return None
+    options.lazy_init = True
+    return options
+
+
 def create_group(
     ranks=None,
     timeout=None,
@@ -309,7 +330,23 @@ def create_group(
     use_local_synchronization=False,
     group_desc=None,
 ):
-    """Creates a ProcessGroup."""
+    """Create a distinct process group and track it on its member ranks.
+
+    With NCCL2, an unconfigured singleton can initialize its communicator on first use.
+    Such a group can serve as a split source after its first operation.
+
+    Args:
+        ranks: Global ranks in the group. The default includes all ranks.
+        timeout: Timeout for operations on the group.
+        backend: Distributed backend. The default uses the world group's backend.
+        pg_options: Backend-specific options. Explicit options take precedence.
+        use_local_synchronization: Synchronize only group members during creation.
+        group_desc: Optional description of the group.
+
+    Returns:
+        The new process group on member ranks. On nonmembers, PyTorch returns
+        `None` with local synchronization or `GroupMember.NON_GROUP_MEMBER` otherwise.
+    """
     kwargs = {
         "ranks": ranks,
         "timeout": timeout,
@@ -328,6 +365,8 @@ def create_group(
             # So need to unset timeout here if caller doesn't set value. Otherwise there is
             # type error.
             kwargs.pop("timeout")
+    if pg_options is None and isinstance(ranks, (list, tuple, range)) and len(ranks) == 1:
+        kwargs["pg_options"] = _get_singleton_nccl_options(backend)
     group = torch.distributed.new_group(**kwargs)
     global _global_process_group_list
     if _global_process_group_list is None:
