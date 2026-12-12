@@ -289,11 +289,11 @@ def _padded_layout(rows, ffn, n_used):
     return perm, _dev_scalar(n_used)
 
 
-def test_inference_moe_activations_replay():
+@pytest.mark.parametrize("rows,ffn,n_used", [(8192, 2688, 6000), (4096, 96, 37)])
+def test_inference_moe_activations_replay(rows, ffn, n_used):
     from megatron.core.inference.moe import activations
 
     seeded()
-    rows, ffn, n_used = 8192, 2688, 6000
     perm, n_used_t = _padded_layout(rows, ffn, n_used)
     x2 = torch.randn(rows, 2 * ffn, device="cuda", dtype=torch.bfloat16)
     x1 = torch.randn(rows, ffn, device="cuda", dtype=torch.bfloat16) * 5
@@ -705,6 +705,31 @@ def test_batch_invariant_mxfp8_permute_replays():
     # Padding rows are zeroed by a kernel over the live rows, not a whole-buffer memset.
     _, _, _, padding_data, padding_scales = logical_rows(hidden_states, probs)
     assert not padding_data.any() and not padding_scales.any()
+
+
+def test_unpermute_replays_with_a_partially_used_buffer():
+    """One expert per token makes atomic accumulation exact, isolating the row bounds."""
+    from megatron.core.inference.moe.permute import unpermute_tokens
+
+    seeded()
+    rows, n_used, valid, hidden = 4096, 515, 520, 64
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    probs = torch.ones(rows, device="cuda", dtype=torch.float32)
+    # Unused expert rows point to token zero so an overrun changes a live result.
+    mapping = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    mapping[:n_used] = torch.arange(n_used, device="cuda", dtype=torch.int32)
+    mapping[1:n_used:2] = -1
+    used_rows, valid_tokens = _dev_scalar(n_used), _dev_scalar(valid)
+    expected = torch.full((rows, hidden), 7.0, device="cuda", dtype=torch.float32)
+    expected[:valid] = 0
+    expected[:n_used:2] = x[:n_used:2].float()
+
+    def run(expert_output):
+        out = torch.full_like(expected, 7.0)
+        return unpermute_tokens(expert_output, probs, mapping, rows, used_rows, valid_tokens, out)
+
+    torch.testing.assert_close(run(x), expected, atol=0, rtol=0)
+    assert_replays_bit_exact(run, (x,), backward=False, what="unpermute_tokens (bounded rows)")
 
 
 def _unpermute_case():
