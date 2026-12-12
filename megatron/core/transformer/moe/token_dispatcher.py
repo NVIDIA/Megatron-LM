@@ -1891,6 +1891,9 @@ class _NCCLEPManager(_DispatchManager):
         self._zc_quant = self.zero_copy and bool(config.fp8 or config.fp4)
         # Grown by grow_recv_capacity() after an overflow, to the peak the dropped step needed.
         self._recv_capacity_override = None
+        # Sequences per BSHD microbatch, set by the dispatcher; sizes the bound with
+        # max_seq_length_per_sample.
+        self.micro_batch_size: int | None = None
         if not self.eager:
             # Accumulated device-side per dispatch, so the happy path never syncs.
             self.over_budget = torch.zeros(1, dtype=torch.bool, device='cuda')
@@ -1950,6 +1953,7 @@ class _NCCLEPManager(_DispatchManager):
         self.tokens_per_expert: Optional[torch.Tensor] = None
         self.num_local_tokens: Optional[int] = None
         self._is_thd: bool = False
+        self._is_fixed_length_packed: bool = False
 
     def setup_metadata(
         self,
@@ -1980,27 +1984,55 @@ class _NCCLEPManager(_DispatchManager):
             self.token_probs = self.token_probs.masked_fill(padding_rows, 0)
         self.num_local_tokens = num_tokens
         # tokens_per_sample marks fixed-length samples (inter-document masking), whose per-rank
-        # count is fixed like BSHD; only variable-length packing needs the config bound.
-        self._is_thd = (
-            packed_seq_params is not None
-            and packed_seq_params.qkv_format == "thd"
-            and packed_seq_params.tokens_per_sample is None
-        )
+        # count is the same every microbatch; only variable-length packing needs the config bound.
+        packed = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        self._is_thd = packed and packed_seq_params.tokens_per_sample is None
+        self._is_fixed_length_packed = packed and not self._is_thd
 
     def _dispatch_token_bound(self) -> int:
         """Upper bound on the tokens one rank feeds into a dispatch, fixed at bootstrap.
 
-        BSHD microbatches all have the first microbatch's shape. Packed (THD) microbatches vary
-        per rank and per step, so the bound comes from the config: max_seqlen_per_dp_cp_rank is
-        the per-CP-rank ceiling the mcore packing schedulers enforce, otherwise seq_length is the
-        packed length, split over CP. Both are sequence-parallel slices under TP. The bound is
-        identical on every rank, as NCCL EP bootstrap requires, so a rank whose input exceeds it
-        is a configuration error.
+        BSHD microbatches carry ``micro_batch_size`` sequences of at most
+        max_seq_length_per_sample tokens, split over CP and, under sequence parallelism, TP. When
+        the config sets that length, the bound comes from it, so later microbatches may be longer
+        than the first (a model that runs forwards of different lengths in one step); a fixed
+        sequence length gives the first microbatch's count, as before. Without it, the bound is
+        the first microbatch's count. So is it for fixed-length packed samples (tokens_per_sample):
+        their per-rank count never changes, and their hidden states may reach the MoE layer
+        flattened to one row, so the hidden-state batch size does not count their samples.
+        Variable-length packed (THD) microbatches vary per rank and per step, so the
+        bound comes from the config: max_seqlen_per_dp_cp_rank is the per-CP-rank ceiling the
+        mcore packing schedulers enforce, otherwise seq_length is the packed length, split over
+        CP. Both are sequence-parallel slices under TP. The bound is identical on every rank, as
+        NCCL EP bootstrap requires, so a rank whose input exceeds it is a configuration error.
         """
-        if not self._is_thd:
-            return self.num_local_tokens
         config = self.config
         tp_size = config.tensor_model_parallel_size if config.sequence_parallel else 1
+        if not self._is_thd:
+            micro_batch_size = self.micro_batch_size
+            if (
+                self._is_fixed_length_packed
+                or config.max_seq_length_per_sample is None
+                or micro_batch_size is None
+            ):
+                return self.num_local_tokens
+            per_sequence = -(
+                -config.max_seq_length_per_sample // (config.context_parallel_size * tp_size)
+            )
+            bound = micro_batch_size * per_sequence
+            if self.num_local_tokens > bound:
+                raise RuntimeError(
+                    f"'ncclep' got {self.num_local_tokens} tokens on this rank, above the {bound} "
+                    f"per-rank bound from max_seq_length_per_sample "
+                    f"({micro_batch_size} sequences of at most {per_sequence} tokens); raise "
+                    "max_seq_length_per_sample to the longest sequence the model runs."
+                )
+            utils.log_single_rank(
+                logger,
+                logging.INFO,
+                f"ncclep: max dispatch tokens per rank {bound} from max_seq_length_per_sample",
+            )
+            return bound
         if config.max_seqlen_per_dp_cp_rank is not None:
             bound = -(-config.max_seqlen_per_dp_cp_rank // tp_size)
             source = "max_seqlen_per_dp_cp_rank"
@@ -2109,13 +2141,22 @@ class _NCCLEPManager(_DispatchManager):
         # opaque ProcessGroup._get_backend()._comm_ptr() access that dynamo cannot trace.
         self._ensure_bootstrap()
         if hidden_states.shape[0] > self._max_tokens_per_rank:
-            remedy = (
-                "raise max_seqlen_per_dp_cp_rank or max_seq_length_per_sample to the real "
-                "per-rank maximum"
-                if self._is_thd
-                else "non-packed (BSHD) inputs are sized from the first microbatch, so later "
-                "microbatches must not carry more tokens per rank"
-            )
+            if self._is_thd:
+                remedy = (
+                    "raise max_seqlen_per_dp_cp_rank or max_seq_length_per_sample to the real "
+                    "per-rank maximum"
+                )
+            elif self._is_fixed_length_packed:
+                remedy = (
+                    "fixed-length packed inputs (tokens_per_sample) are sized from the first "
+                    "microbatch, so later microbatches must not carry more tokens per rank"
+                )
+            else:
+                remedy = (
+                    "non-packed (BSHD) inputs are sized from max_seq_length_per_sample, or from "
+                    "the first microbatch when it is unset; set it to the longest sequence the "
+                    "model runs"
+                )
             raise RuntimeError(
                 f"'ncclep' dispatch got {hidden_states.shape[0]} tokens on this rank, above the "
                 f"{self._max_tokens_per_rank} its NCCL EP buffers were sized for at bootstrap; "
@@ -2437,6 +2478,9 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         """
         self.hidden_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
+        if isinstance(self._comm_manager, _NCCLEPManager) and len(self.hidden_shape) == 3:
+            # Sequence-first [s, b, h]: NCCL EP sizes BSHD buffers per sequence of the microbatch.
+            self._comm_manager.micro_batch_size = self.hidden_shape[1]
 
         # Initialize metadata
         if not self.config.moe_virtual_expert_load_balance:
