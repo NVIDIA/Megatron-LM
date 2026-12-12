@@ -322,6 +322,8 @@ def _roll_tensor_packed_seq(tensor, dims, packed_seq_params, cp_group):
 
     With CP > 1, each physical document length must be divisible by ``2 * cp_size``.
     Slots after the final physical boundary roll as a separate segment and end in zero.
+    When ``cu_seqlens_q_padded`` is set, slots whose next token is padding are zeroed,
+    so a default all-ones loss mask does not count padding as a target.
     """
 
     ndim = tensor.dim()
@@ -363,7 +365,39 @@ def _roll_tensor_packed_seq(tensor, dims, packed_seq_params, cp_group):
 
     rolled_tensor.index_copy_(sequence_dim, first_ends, first_received)
     rolled_tensor.index_copy_(sequence_dim, second_ends, second_received)
-    return rolled_tensor
+    if packed_seq_params.cu_seqlens_q_padded is None:
+        return rolled_tensor
+    valid = _zigzag_continuation_mask(
+        tensor.shape[sequence_dim],
+        cu_seqlens.to(device=tensor.device),
+        local_boundaries,
+        cp_group.rank(),
+        cp_size,
+    )
+    shape = [1] * ndim
+    shape[sequence_dim] = tensor.shape[sequence_dim]
+    return rolled_tensor.masked_fill_(~valid.view(shape), 0)
+
+
+def _zigzag_continuation_mask(local_length, real_cu_seqlens, local_boundaries, cp_rank, cp_size):
+    """Return the local rows whose next token is a real token of the same document.
+
+    Zigzag CP gives rank ``r`` chunks ``r`` and ``2 * cp_size - 1 - r`` of every physical
+    document, so a local row maps back to its position in the document before it is
+    compared with the document's real length. Rows after the final physical boundary
+    are left as they are.
+    """
+    rows = torch.arange(local_length, device=local_boundaries.device)
+    doc = torch.bucketize(rows, local_boundaries[1:], right=True)
+    in_pack = doc < local_boundaries.numel() - 1
+    doc = doc.clamp_max(local_boundaries.numel() - 2)
+    offset = rows - local_boundaries[doc]
+    chunk = torch.div(local_boundaries[doc + 1] - local_boundaries[doc], 2, rounding_mode='floor')
+    second = offset >= chunk
+    chunk_index = torch.where(second, 2 * cp_size - 1 - cp_rank, cp_rank)
+    position = chunk_index * chunk + offset - second.long() * chunk
+    real_length = (real_cu_seqlens[1:] - real_cu_seqlens[:-1]).long()[doc]
+    return ~in_pack | (position + 1 < real_length)
 
 
 def roll_tensor_precomputed_embeddings(
