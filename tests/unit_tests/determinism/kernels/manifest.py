@@ -600,7 +600,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_inference_kernels.py",
         ),
         kind="te-wrapper",
-        notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
+        notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert; "
+        "InferenceGroupedMLP with SwiGLU options and gated squared ReLU on the torch and vLLM "
+        "backends. "
         "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
     ),
     KernelEntry(
@@ -617,8 +619,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_moe_kernels.py",),
         kind="te-wrapper",
         notes="FusedSharedExpertMLP's grouped TE ops replay on the unfused scaled-GLU route and on "
-        "TE's fused grouped MLP (test_fused_shared_expert_replays, Blackwell). The dense "
-        "SharedExpertMLP composes TE linears and the registered activation fusions.",
+        "TE's fused grouped MLP (test_fused_shared_expert_replays, Blackwell). Under InferenceMode "
+        "the fused shared expert (use_grouped_gemm_for_shared_expert) runs its linears and the "
+        "bounded_silu_mul Triton kernel; its forward and overlapped methods replay bit-exactly. "
+        "The dense SharedExpertMLP composes TE linears and the registered activation fusions.",
     ),
     KernelEntry(
         name="moe_paged_stash",
@@ -974,6 +978,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
         training_path=False,
         notes="Batch-invariant paths replay bit-exactly; the atomic default unpermute is the negative control. "
+        "SwiGLU options (clamp, linear offset, interleave), the squared-ReLU gate of the GLU kernels and "
+        "input-side routing probabilities replay too. The batch-invariant clamped SwiGLU matches "
+        "training's fused kernel, and the batch-invariant gated squared ReLU training's unfused GLU, "
+        "bit for bit. "
         "Ordinary vLLM MoE also covers parallel alignment, tiled slot reduction, and decode/prefill hints. "
         "ordered_reduce_scatter_v (multi-rank) is not replayed here. The BF16 expert GEMM "
         "(torch grouped_mm) is checked row-invariant in test_moe_batch_invariant.py.",
