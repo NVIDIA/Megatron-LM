@@ -400,32 +400,6 @@ def _is_mxfp8_attention_active() -> bool:
     )
 
 
-def _prepare_mla_core_attention_value(parallel_attention, query, value, packed_seq_params):
-    """Prepare value tensor for MLA core attention THD execution."""
-    orig_v_dim = value.shape[-1] if value is not None else None
-    padded_v_dim = orig_v_dim
-    need_v_pad = (
-        packed_seq_params is not None
-        and packed_seq_params.qkv_format == "thd"
-        and parallel_attention.config.experimental_attention_variant is None
-        and value is not None
-        and query.shape[-1] != orig_v_dim
-    )
-    if need_v_pad:
-        value = F.pad(value, [0, query.shape[-1] - orig_v_dim])
-        padded_v_dim = value.shape[-1]
-    return value, need_v_pad, orig_v_dim, padded_v_dim
-
-
-def _trim_mla_core_attention_output(core_attn_out, need_v_pad, orig_v_dim, padded_v_dim):
-    """Trim THD MLA core attention output back to the original V dimension."""
-    if need_v_pad:
-        if core_attn_out.ndim == 2:
-            core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-1], -1, padded_v_dim)
-        core_attn_out = core_attn_out[..., :orig_v_dim]
-    return core_attn_out
-
-
 def _up_proj_input(projection: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Return the up-projection input, copied to contiguous memory if ``projection`` needs it.
 
@@ -645,51 +619,6 @@ class MultiLatentAttention(Attention):
             # the quantized tensor.
             set_save_original_input(self.linear_proj)
 
-    def _run_core_attention(
-        self,
-        query,
-        key,
-        value,
-        attention_mask,
-        packed_seq_params=None,
-        attn_mask_type=None,
-        **extra_kwargs,
-    ):
-        """Run MLA core attention with the THD value pad/trim workaround."""
-        value, need_v_pad, orig_v_dim, padded_v_dim = _prepare_mla_core_attention_value(
-            self, query, value, packed_seq_params
-        )
-        if attn_mask_type is None:
-            attn_mask_type = self.attn_mask_type
-
-        orig_v_head_dim = None
-        if (
-            need_v_pad
-            and value is not None
-            and hasattr(self.core_attention, 'hidden_size_per_attention_head_v')
-        ):
-            orig_v_head_dim = self.core_attention.hidden_size_per_attention_head_v
-            if value.shape[-1] == orig_v_head_dim:
-                orig_v_head_dim = None
-            else:
-                self.core_attention.hidden_size_per_attention_head_v = value.shape[-1]
-
-        try:
-            core_attn_out = self.core_attention(
-                query,
-                key,
-                value,
-                attention_mask,
-                packed_seq_params=packed_seq_params,
-                attn_mask_type=attn_mask_type,
-                **extra_kwargs,
-            )
-        finally:
-            if orig_v_head_dim is not None:
-                self.core_attention.hidden_size_per_attention_head_v = orig_v_head_dim
-
-        return _trim_mla_core_attention_output(core_attn_out, need_v_pad, orig_v_dim, padded_v_dim)
-
     def _absorbs_cached_latents(self, inference_context: BaseInferenceContext) -> bool:
         """Whether this step attends over the cached latents with absorbed attention.
 
@@ -804,9 +733,6 @@ class MultiLatentAttention(Attention):
         core_attn_manager = off_interface(
             self.offload_core_attention and self.training, query, "core_attn"
         )
-        needs_output_trim = False
-        orig_v_dim = None
-        padded_v_dim = None
         if self.checkpoint_core_attention and self.training:
             assert not self._use_fused_q_uproj, (
                 "use_fused_mla_q_uproj is incompatible with checkpoint_core_attention: "
@@ -824,7 +750,7 @@ class MultiLatentAttention(Attention):
         else:
             if inference_context is None or inference_context.is_static_batching():
                 with core_attn_manager as query:
-                    core_attn_out = self._run_core_attention(
+                    core_attn_out = self.core_attention(
                         query,
                         key,
                         value,
@@ -834,9 +760,6 @@ class MultiLatentAttention(Attention):
                         **core_attention_extra_kwargs,
                     )
             elif self.cache_mla_latents:
-                value, need_v_pad, orig_v_dim, padded_v_dim = _prepare_mla_core_attention_value(
-                    self, query, value, packed_seq_params
-                )
                 # Dynamic batching attention kernel.
                 q, k, v = (query, key, value)
                 cu_query_lengths, max_seqlen_q = inference_context.cu_query_lengths()
@@ -861,7 +784,6 @@ class MultiLatentAttention(Attention):
                 # Only rearrange if not in absorption mode (Flash MLA handles format correctly)
                 if not absorbed:
                     core_attn_out = rearrange(core_attn_out, 's b h d -> s b (h d)')
-                needs_output_trim = need_v_pad
             forced = [
                 t
                 for t in [query, key, value]
@@ -879,11 +801,6 @@ class MultiLatentAttention(Attention):
 
             # Flatten back: [seq, batch, num_heads * v_head_dim]
             core_attn_out = core_attn_out.view(core_attn_out.size(0), core_attn_out.size(1), -1)
-
-        if needs_output_trim:
-            core_attn_out = _trim_mla_core_attention_output(
-                core_attn_out, need_v_pad, orig_v_dim, padded_v_dim
-            )
 
         if thd_packed_seq:
             # reshape to same output shape as unpacked case
