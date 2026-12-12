@@ -240,6 +240,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     value.key = value.key.replace(current_dtype_fqn, legacy_dtype_fqn, 1)
                     break
 
+        self._normalize_legacy_dtype_keys(state_dict)
+
+    @staticmethod
+    def _normalize_legacy_dtype_keys(state_dict: dict) -> None:
+        """Rename pre-3.1 `(param_dtype, grad_dtype)` buffer keys to `_get_dtype_key(param_dtype)`.
+
+        Tuple keys only occur in state saved before version 3.1, so this needs no checkpoint
+        version. Parameter-state files written by `save_parameter_state` do not store one.
+        """
+
         def normalize_dtype_keys(dtype_state):
             if not isinstance(dtype_state, dict):
                 return
@@ -2601,6 +2611,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         )
 
         if data_parallel_rank == 0:
+            # Files saved before version 3.1 (`--ckpt-format torch`) key each buffer by its
+            # (param_dtype, grad_dtype) tuple.
+            self._normalize_legacy_dtype_keys(state_dict)
             # Do nothing if "--fp8-param-gather" is not used.
             self.split_state_dict_if_needed(state_dict)
 
