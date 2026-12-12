@@ -316,6 +316,7 @@ def pretrain_until_warmup(monkeypatch, run_config):
             fault_tolerance=run_config.fault_tolerance,
             checkpoint=run_config.checkpoint,
             train=Namespace(micro_batch_size=9),
+            validation=Namespace(eval_micro_batch_size=5),
             logger=Namespace(log_progress=False, tensor_metrics=[]),
             validate=lambda: None,
             finalize=lambda: None,
@@ -357,7 +358,11 @@ def test_pretrain_passes_model_config_and_runtime_batch(
     assert passed_config is config
     assert passed_group is tp_group
     assert inputs == dict(
-        seq_length=16, micro_batch_size=9, padded_vocab_size=padded_vocab, logit_dtype=torch.float32
+        seq_length=16,
+        micro_batch_size=9,
+        padded_vocab_size=padded_vocab,
+        logit_dtype=torch.float32,
+        eval_micro_batch_size=5,
     )
 
 
@@ -370,3 +375,42 @@ def test_warmup_skips_without_model_config(tp_group, monkeypatch, caplog):
         kernel_warmup.warmup_training_kernels(None, tp_group, seq_length=8, micro_batch_size=2)
     if torch.distributed.get_rank() == 0:  # log_single_rank logs on rank 0 only
         assert "Skipping training-kernel warmup" in caplog.text
+
+
+@pytest.mark.parametrize("eval_micro_batch_size,add_bias", [(None, False), (3, True)])
+def test_warms_up_the_evaluation_residual_kernel(
+    tp_group, eval_micro_batch_size, add_bias, monkeypatch
+):
+    """Evaluation uses its own bias-dropout-add function, which no training step compiles.
+
+    Under cuda_graph_impl="full_iteration" the first evaluation step is captured, so the
+    function has to be compiled before that, for the call evaluation makes.
+    """
+    from megatron.core.fusions import fused_bias_dropout
+
+    config, inputs = configuration(tp_group, torch.bfloat16)
+    config.cross_entropy_loss_fusion = False
+    config.add_bias_linear = add_bias
+    warmed_shapes = []
+    compiled = fused_bias_dropout.bias_dropout_add_fused_inference
+
+    def recording_inference(x_with_bias, residual, prob):
+        warmed_shapes.append(tuple(x_with_bias[0].shape))
+        return compiled(x_with_bias, residual, prob)
+
+    monkeypatch.setattr(fused_bias_dropout, "bias_dropout_add_fused_inference", recording_inference)
+    _warmup_training_kernels(
+        config, tp_group, **inputs, eval_micro_batch_size=eval_micro_batch_size
+    )
+    batch = eval_micro_batch_size or inputs["micro_batch_size"]
+    shape = (inputs["seq_length"], batch, config.hidden_size)
+    assert set(warmed_shapes) == {shape}
+
+    # The evaluation call, as TransformerLayer and MambaLayer make it: grad enabled around
+    # bias-dropout-add inside evaluation's no_grad(), detached activations, a parameter bias.
+    x = torch.full(shape, 2.0, device="cuda", dtype=torch.bfloat16)
+    residual = torch.full_like(x, 3.0)
+    bias = torch.nn.Parameter(torch.ones_like(x[0, 0])) if add_bias else None
+    with torch.no_grad(), torch.enable_grad(), torch.compiler.set_stance("fail_on_recompile"):
+        output = compiled((x, bias), residual, config.hidden_dropout)
+    torch.testing.assert_close(output, torch.full_like(x, 6.0 if add_bias else 5.0))

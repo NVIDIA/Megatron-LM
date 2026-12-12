@@ -1331,7 +1331,10 @@ class PagedStashRunner:
             )
 
             kwargs['data_iterator'] = data_list
-            result = self.forward_backward_func(*args, **kwargs)
+            # The retry runs dropless, which reads receive sizes on the host, so it must not be
+            # captured; the next step captures again with the static capacity restored.
+            with FullCudaGraphWrapper.defer_capture() if num_tries > 1 else nullcontext():
+                result = self.forward_backward_func(*args, **kwargs)
 
             stash_overflow_ranks, overbudget_ranks, host_spill_ranks = self.check_moe_overflow()
             if stash_overflow_ranks == 0 and overbudget_ranks == 0:
