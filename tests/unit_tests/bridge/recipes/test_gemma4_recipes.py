@@ -114,28 +114,17 @@ def test_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkey
 
 
 @pytest.mark.parametrize("mode", [None, "vl"])
-def test_recipe_builds_the_text_model_and_restores_the_conversion_mode(
-    mode, hf_config_reads, monkeypatch
-):
+def test_recipe_builds_the_text_only_model(mode, hf_config_reads, monkeypatch):
     if mode is not None:
         monkeypatch.setenv(CONVERSION_MODE, mode)
     cfg = gemma4.gemma4_e4b_pretrain_2gpu_h100_bf16_config()
-    # The dense language model, not the vision-language model the checkpoint describes.
+    # The dense language model, not the vision-language model the checkpoint describes, whatever
+    # the bridge's environment switch says.
     assert type(cfg.model) is Gemma4DenseModelConfig
+    assert cfg.model.hf_model_text_only
     assert hf_config_reads == [(HF_ID, False, None)]
     assert cfg.model.extra_checkpoint_metadata == {"hf_model_id": HF_ID}
     assert os.environ.get(CONVERSION_MODE) == mode
-
-
-def test_conversion_mode_is_restored_when_the_config_cannot_be_read(monkeypatch):
-    def fail(*args, **kwargs):
-        raise OSError("config unavailable")
-
-    monkeypatch.setattr("megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry", fail)
-    monkeypatch.setenv(CONVERSION_MODE, "vl")
-    with pytest.raises(OSError, match="config unavailable"):
-        gemma4.gemma4_e4b_pretrain_2gpu_h100_bf16_config()
-    assert os.environ[CONVERSION_MODE] == "vl"
 
 
 # Bridge's finalized values (b690617f9) for the architecture, convergence and execution settings.

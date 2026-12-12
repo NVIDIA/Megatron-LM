@@ -39,8 +39,6 @@ the variables below; export them before launching.
     TORCH_NCCL_AVOID_RECORD_STREAMS=1 TORCH_NCCL_HIGH_PRIORITY=1
 """
 
-import os
-
 from megatron.bridge import AutoBridge
 from megatron.bridge.models.common.recipes.common import _pretrain_common
 from megatron.training.config import PretrainConfigContainer
@@ -62,17 +60,10 @@ def gemma4_e4b_pretrain_2gpu_h100_bf16_config() -> PretrainConfigContainer:
     reduce optimizer memory, for example with optimizer CPU offload.
     """
     cfg = _pretrain_common()
-    # gemma-4-E4B-it is a vision-language checkpoint. As in Bridge, build its language model only:
-    # the Gemma 4 bridge converts the text model while GEMMA4_CONVERSION_MODE is "text".
-    conversion_mode = os.environ.get("GEMMA4_CONVERSION_MODE")
-    os.environ["GEMMA4_CONVERSION_MODE"] = "text"
-    try:
-        cfg.model = AutoBridge.from_hf_pretrained("google/gemma-4-E4B-it").get_model_config()
-    finally:
-        if conversion_mode is None:
-            del os.environ["GEMMA4_CONVERSION_MODE"]
-        else:
-            os.environ["GEMMA4_CONVERSION_MODE"] = conversion_mode
+    # gemma-4-E4B-it is a vision-language checkpoint; as in Bridge, train its language model only.
+    cfg.model = AutoBridge.from_hf_pretrained(
+        "google/gemma-4-E4B-it", text_only=True
+    ).get_model_config()
     transformer = cfg.model.transformer
     transformer.tensor_model_parallel_size = 2
     transformer.sequence_parallel = True

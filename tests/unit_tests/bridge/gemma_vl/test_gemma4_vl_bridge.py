@@ -17,12 +17,15 @@
 
 """Unit tests for Gemma4Bridge (CausalLM) and Gemma4VLBridge (ConditionalGeneration)."""
 
+import copy
+import dataclasses
+import json
 from collections import Counter
 from unittest.mock import Mock
 
 import pytest
 import torch
-from transformers import GenerationConfig, SiglipVisionConfig
+from transformers import Gemma4Config, GenerationConfig, SiglipVisionConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import MegatronModelBridge
@@ -732,6 +735,105 @@ class TestGemma4VLBridgeConversionMode:
             bridge._conversion_mode()
 
 
+def _serve_hf_config(monkeypatch, config):
+    """Serve a Hugging Face config at AutoBridge's config-loading boundary, so no test reads the Hub."""
+    monkeypatch.setattr(
+        "megatron.bridge.conversion.auto_bridge.safe_load_config_with_retry",
+        lambda path, *args, **kwargs: copy.deepcopy(config),
+    )
+
+
+def _config_fields(model_config) -> dict:
+    """Every field of a builder config, its transformer config's included."""
+    fields = {
+        field.name: getattr(model_config, field.name)
+        for field in dataclasses.fields(model_config)
+        if field.name != "transformer"
+    }
+    for field in dataclasses.fields(model_config.transformer):
+        fields["transformer." + field.name] = getattr(model_config.transformer, field.name)
+    return fields
+
+
+class TestGemma4VLBridgeTextOnly:
+    """``text_only=True``: a ``Gemma4ForCausalLM`` view of the checkpoint's language model."""
+
+    @pytest.mark.parametrize("enable_moe_block", [False, True], ids=["dense", "moe"])
+    def test_text_only_view_builds_the_text_mode_config(self, monkeypatch, enable_moe_block):
+        from megatron.bridge.models import AutoBridge
+
+        config = Gemma4Config(
+            architectures=["Gemma4ForConditionalGeneration"],
+            **_vl_toy_config(enable_moe_block, shared_kv=not enable_moe_block),
+        )
+        _serve_hf_config(monkeypatch, config)
+        monkeypatch.setenv("GEMMA4_CONVERSION_MODE", "text")
+        text_mode = AutoBridge.from_hf_pretrained("gemma4-toy").get_model_config()
+        # The view does not depend on the environment, which here asks for the full model.
+        monkeypatch.setenv("GEMMA4_CONVERSION_MODE", "vl")
+        bridge = AutoBridge.from_hf_pretrained("gemma4-toy", text_only=True)
+        text_only = bridge.get_model_config()
+
+        assert type(bridge._model_bridge) is Gemma4Bridge
+        assert bridge.text_only
+        assert bridge.hf_pretrained.config.architectures == ["Gemma4ForCausalLM"]
+        expected_class = Gemma4ModelConfig if enable_moe_block else Gemma4DenseModelConfig
+        assert type(text_only) is type(text_mode) is expected_class
+        # The projection is recorded, so a restored config reopens the same view.
+        assert text_only.hf_model_text_only and not text_mode.hf_model_text_only
+        actual = _config_fields(text_only)
+        expected = _config_fields(text_mode)
+        expected["hf_model_text_only"] = True
+        assert actual == expected
+
+    def test_text_view_reads_only_language_weights_under_text_names(self, tmp_path):
+        from safetensors.torch import save_file
+
+        from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import _Gemma4TextStateSource
+
+        weights = {
+            "model.language_model.embed_tokens.weight": torch.randn(8, 4),
+            "model.language_model.layers.0.self_attn.q_proj.weight": torch.randn(4, 4),
+            "model.language_model.norm.weight": torch.ones(4),
+        }
+        save_file(weights, tmp_path / "language.safetensors")
+        weight_map = dict.fromkeys(weights, "language.safetensors")
+        # The view must not open the vision or audio towers' shard.
+        for name in (
+            "vision_tower.patch_embedder",
+            "embed_vision",
+            "audio_tower.conv",
+            "embed_audio",
+        ):
+            weight_map[f"model.{name}.weight"] = "deliberately-absent.safetensors"
+        index = {"weight_map": weight_map, "metadata": {}}
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+
+        source = _Gemma4TextStateSource(tmp_path, revision=None, hub_kwargs={})
+        expected = {
+            name.replace("model.language_model.", "model.", 1): tensor
+            for name, tensor in weights.items()
+        }
+        assert set(source.keys()) == set(expected)
+        for name, tensor in source.load_tensors(list(expected)).items():
+            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+        with pytest.raises(KeyError, match="Not a Gemma 4 language model tensor"):
+            source.load_tensors(["model.vision_tower.patch_embedder.weight"])
+
+    def test_standalone_text_checkpoint_is_its_own_text_view(self):
+        hf_pretrained = Mock(spec=PreTrainedCausalLM)
+
+        assert Gemma4Bridge().text_only_pretrained(hf_pretrained) is hf_pretrained
+
+    def test_diffusion_gemma_has_no_text_view(self):
+        from megatron.bridge.models.gemma.diffusion_gemma.diffusion_gemma_bridge import (
+            DiffusionGemmaBridge,
+        )
+
+        with pytest.raises(ValueError, match="does not support text_only=True"):
+            DiffusionGemmaBridge().text_only_pretrained(Mock(spec=PreTrainedCausalLM))
+
+
 class TestGemma4VLBridgeModelConfigMoE:
     def test_returns_config(self, bridge, mock_hf_pretrained_moe):
         assert isinstance(
@@ -1255,6 +1357,67 @@ class TestGemma4VLWeightRoundTrip:
             Gemma4VLModelConfig if enable_moe_block else Gemma4DenseVLModelConfig
         )
         assert type(models[0].model_config) is expected_config_class
+        assert set(exported) == set(expected)
+        for name, tensor in exported.items():
+            assert tensor.dtype == expected[name].dtype, name
+            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
+
+    @pytest.mark.parametrize(
+        ("enable_moe_block", "shared_kv"),
+        [(True, False), (False, False), (False, True)],
+        ids=["moe", "dense", "dense-shared-kv"],
+    )
+    def test_text_only_view_loads_and_exports_the_language_model(
+        self, tmp_path_dist_ckpt, monkeypatch, enable_moe_block, shared_kv
+    ):
+        from transformers import Gemma4ForConditionalGeneration
+
+        from megatron.bridge.models import AutoBridge
+        from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+        config = Gemma4Config(**_vl_toy_config(enable_moe_block, shared_kv=shared_kv))
+        for sub_config in (config, config.text_config, config.vision_config):
+            sub_config._attn_implementation = "eager"
+        torch.manual_seed(1234)
+        hf_model = Gemma4ForConditionalGeneration(config).to(torch.bfloat16)
+
+        variant = "moe" if enable_moe_block else "dense-shared-kv" if shared_kv else "dense"
+        with TempNamedDir(tmp_path_dist_ckpt / f"gemma4_text_only_{variant}") as hf_path:
+            if torch.distributed.get_rank() == 0:
+                hf_model.save_pretrained(hf_path)
+            torch.distributed.barrier()
+            source = _saved_tensors(hf_path)
+            monkeypatch.setenv("GEMMA4_CONVERSION_MODE", "text")
+            text_mode_models = AutoBridge.from_hf_pretrained(hf_path).get_model(wrap_with_ddp=False)
+            monkeypatch.delenv("GEMMA4_CONVERSION_MODE")
+            bridge = AutoBridge.from_hf_pretrained(hf_path, text_only=True)
+            models = bridge.get_model(wrap_with_ddp=False)
+            exported = {
+                name: tensor
+                for name, tensor in bridge.export_hf_weights(models, cpu=True, show_progress=False)
+            }
+
+        assert type(bridge._model_bridge) is Gemma4Bridge
+        # The same model with the same weights as GEMMA4_CONVERSION_MODE=text ...
+        expected_state = {
+            name: tensor
+            for name, tensor in text_mode_models[0].state_dict().items()
+            if isinstance(tensor, torch.Tensor)
+        }
+        state = {
+            name: tensor
+            for name, tensor in models[0].state_dict().items()
+            if isinstance(tensor, torch.Tensor)
+        }
+        assert set(state) == set(expected_state)
+        for name, tensor in expected_state.items():
+            torch.testing.assert_close(state[name], tensor, rtol=0, atol=0, msg=name)
+        # ... and it exports the language model under Gemma4ForCausalLM's names.
+        expected = {
+            name.replace("model.language_model.", "model.", 1): tensor
+            for name, tensor in source.items()
+            if name.startswith("model.language_model.")
+        }
         assert set(exported) == set(expected)
         for name, tensor in exported.items():
             assert tensor.dtype == expected[name].dtype, name
