@@ -467,8 +467,8 @@ def save(
         torch.distributed.barrier()
 
     def integrity_finalize_fn():
-        if torch.distributed.get_rank() == 0:
-            save_integrity_manifest(checkpoint_dir)
+        # Collective: hashing is split across all ranks, rank 0 writes the manifest.
+        save_integrity_manifest(checkpoint_dir)
         torch.distributed.barrier()
 
     if not async_sharded_save:
