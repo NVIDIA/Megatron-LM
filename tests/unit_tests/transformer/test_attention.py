@@ -401,12 +401,15 @@ class TestClipQK:
         # current_max_attn_logits should be reset
         assert attention.core_attention.current_max_attn_logits is None
 
-    def test_clip_qk_mixed_logits(self):
-        """Test clip_qk with mixed logits (some above, some below threshold)."""
+    @pytest.mark.parametrize("num_attention_heads", [4, 8])
+    @pytest.mark.parametrize("logits", [(200.0, -8.0, 0.0, 50.0), (200.0, -8.0, -0.0, 100.0)])
+    def test_clip_qk_mixed_logits(self, num_attention_heads, logits):
+        """Clipping one query group preserves groups at or below the threshold."""
         transformer_config = TransformerConfig(
             num_layers=2,
             hidden_size=128,
-            num_attention_heads=4,
+            num_attention_heads=num_attention_heads,
+            num_query_groups=4,
             use_cpu_initialization=True,
             qk_clip=True,
             qk_clip_threshold=100.0,
@@ -422,21 +425,55 @@ class TestClipQK:
         )
         attention.cuda()
 
-        # Save original weights
-        original_weight = attention.linear_qkv.weight.data.clone()
-
-        # Set mixed current_max_attn_logits (some above, some below threshold)
+        weight = attention.linear_qkv.weight
+        weight.main_param = weight.detach().float().clone()
+        expected_weight = weight.detach().clone()
+        expected_groups = expected_weight.view(4, -1, expected_weight.shape[-1])
+        qk_rows = (attention.query_projection_size + attention.kv_projection_size) // 4
+        expected_groups[0, :qk_rows].mul_(0.5**0.5)
         attention.core_attention.current_max_attn_logits = torch.tensor(
-            [80.0, 150.0, 90.0, 200.0], device='cuda'
-        )
+            logits, device='cuda'
+        ).repeat_interleave(num_attention_heads // 4)
 
-        # Call clip_qk
         attention.clip_qk()
 
-        # Weights should be updated since at least one head exceeds threshold
-        assert not torch.equal(attention.linear_qkv.weight.data, original_weight)
-        # current_max_attn_logits should be reset
+        torch.testing.assert_close(weight, expected_weight)
+        torch.testing.assert_close(weight.main_param, expected_weight.float())
         assert attention.core_attention.current_max_attn_logits is None
+
+    def test_clip_qk_keeps_unclipped_groups_exact(self):
+        """Groups at or below the threshold keep their weights bit for bit."""
+        transformer_config = TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            qk_clip=True,
+            # In bfloat16, 61 * (1 / 61) rounds to 0.99609375.
+            qk_clip_threshold=61.0,
+            qk_clip_alpha=0.5,
+        )
+        attention = SelfAttention(
+            transformer_config,
+            get_gpt_layer_with_transformer_engine_submodules().self_attention.submodules,
+            layer_number=1,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(
+                required_pgs=['tp', 'cp', 'dp']
+            ),
+        )
+        attention.cuda()
+
+        weight = attention.linear_qkv.weight
+        original_groups = weight.detach().clone().view(4, -1, weight.shape[-1])
+        attention.core_attention.current_max_attn_logits = torch.tensor(
+            [122.0, 61.0, 30.5, -8.0], device='cuda', dtype=torch.bfloat16
+        )
+
+        attention.clip_qk()
+
+        groups = weight.detach().view(4, -1, weight.shape[-1])
+        assert torch.equal(groups[1:], original_groups[1:])
+        assert not torch.equal(groups[0], original_groups[0])
 
 
 @pytest.mark.parametrize("output_gate", [False, True])
