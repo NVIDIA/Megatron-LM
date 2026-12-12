@@ -2053,12 +2053,6 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("The TE MoE backend requires transformer_impl='transformer_engine'")
         if self.moe_router_dtype == "fp64":
             raise ValueError("The TE MoE backend requires FP32 router probabilities")
-        if self.cuda_graph_impl != "none" or self.enable_cuda_graph or self.external_cuda_graph:
-            if self.moe_expert_rank_capacity_factor is None:
-                raise ValueError(
-                    "The TE MoE backend requires fixed receive capacity for CUDA graphs; "
-                    "set moe_expert_rank_capacity_factor"
-                )
         if self.moe_expert_rank_capacity_factor is not None and (
             not math.isfinite(self.moe_expert_rank_capacity_factor)
             or self.moe_expert_rank_capacity_factor <= 0
@@ -4638,12 +4632,26 @@ class TransformerConfig(ModelParallelConfig):
         ), 'cuda_graph_modules must be empty when cuda_graph_impl="full_iteration".'
 
         if self.moe_megakernel_backend == "te" and self.cuda_graph_impl != "none":
-            if {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess} & set(
-                self.cuda_graph_modules
-            ):
+            if self.cuda_graph_impl != "transformer_engine" and {
+                CudaGraphModule.moe_router,
+                CudaGraphModule.moe_preprocess,
+            } & set(self.cuda_graph_modules):
                 raise ValueError(
-                    "The TE MoE backend requires whole-MoE CUDA graph capture; "
-                    "moe_router/moe_preprocess scopes are not supported"
+                    "The TE MoE backend supports moe_router/moe_preprocess partial capture "
+                    "only with cuda_graph_impl='transformer_engine'"
+                )
+            # Scope and legacy flags are normalized above. Mixer/dense-MLP graphs and TE
+            # router/preprocess graphs leave the expert backend eager. Only graphs including
+            # the expert dispatch/compute/combine need a fixed receive shape.
+            captures_moe = (
+                self.cuda_graph_impl == "full_iteration"
+                or not self.cuda_graph_modules
+                or CudaGraphModule.moe in self.cuda_graph_modules
+            )
+            if captures_moe and self.moe_expert_rank_capacity_factor is None:
+                raise ValueError(
+                    "The TE MoE backend requires fixed receive capacity when CUDA graphs "
+                    "capture MoE; set moe_expert_rank_capacity_factor"
                 )
 
         if self.moe_megakernel_backend == "mok":

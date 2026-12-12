@@ -136,6 +136,25 @@ training; these packing options do not enable mHC capture by themselves.
 The same training `--cuda-graph-modules` options apply as for `local`, and the default is likewise
 whole-layer training capture when the flag is omitted.
 
+With `--moe-megakernel-backend te`, partial MoE capture is supported by this TE graph
+implementation. `moe_router` captures pre-MLP normalization and routing; adding
+`moe_preprocess` also captures contiguous input preparation, fixed-width expert
+indices and FP32 routing weights, and padding-mask application. The graph returns
+these tensors to the eager TE expert backend, preserving their autograd connections.
+Shared experts also remain eager for this backend.
+
+These partial scopes allow dropless MoE without `--moe-expert-rank-capacity-factor`.
+EP buffer creation, dynamic receive-count exchange and synchronization, receive
+allocation, weight-scale preparation, activation quantization, and expert execution
+remain outside the graph. Capturing `moe`, the whole layer, or the full iteration
+still requires fixed receive capacity. The `local` implementation does not support
+partial MoE capture with this backend. Pre-MLP normalization recompute is disabled
+for these TE partial scopes because its output remains a graph output consumed by
+the eager experts.
+
+The `mamba` scope is independent of MoE capture. Selecting it (alone or together
+with `attn` and partial MoE scopes) does not require fixed MoE receive capacity.
+
 ### Hybrid models: one graph per mixer and feed-forward pair
 
 `HybridModel` runs each block as two layers: a mixer (attention, GDN, and similar) without a

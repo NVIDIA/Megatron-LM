@@ -619,11 +619,13 @@ class TopKRouter(Router):
     def _dense_route_indices_dtype(self) -> Optional[torch.dtype]:
         """Return the route-index dtype for Flex backends that consume dense top-k indices."""
         config = self.config
-        # Megakernels adapt the boolean routing map independently of native dispatchers.
-        if config.moe_megakernel_backend is not None:
+        # TE consumes compact top-k pairs directly. Other megakernels still
+        # adapt the authoritative boolean routing map themselves.
+        te_megakernel = config.moe_megakernel_backend == "te"
+        if config.moe_megakernel_backend is not None and not te_megakernel:
             return None
         fused_dense_routing = (
-            config.moe_token_dispatcher_type == "flex"
+            (config.moe_token_dispatcher_type == "flex" or te_megakernel)
             and config.moe_expert_capacity_factor is None
             and config.moe_router_fusion
             and fused_topk_with_score_function_supports_topk_indices
@@ -635,7 +637,9 @@ class TopKRouter(Router):
         if config.moe_virtual_expert_load_balance:
             # The MoonEP planner consumes int64 IDs for every routing mode.
             return torch.int64
-        elif fused_dense_routing and backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS:
+        elif fused_dense_routing and (
+            te_megakernel or backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
+        ):
             return torch.int64
         elif (
             fused_dense_routing
@@ -656,7 +660,8 @@ class TopKRouter(Router):
         [num_tokens, num_experts] probs. The layout follows from the config alone.
         """
         return dense_output and (
-            self.config.moe_virtual_expert_load_balance
+            self.config.moe_megakernel_backend == "te"
+            or self.config.moe_virtual_expert_load_balance
             or self.config.moe_flex_dispatcher_backend in COMPACT_ROUTE_PROBS_FLEX_BACKENDS
         )
 

@@ -2,6 +2,7 @@
 """Contracts and distributed numerical checks for the NCCL EP TE backend."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -64,7 +65,6 @@ def test_te_backend_precision_config(precision):
         ({"fp8": "e4m3", "fp8_recipe": "blockwise"}, "mxfp8|MXFP8"),
         ({"moe_router_dtype": "fp64"}, "FP32"),
         ({"moe_apply_probs_on_input": True}, "moe_apply_probs_on_input"),
-        ({"cuda_graph_impl": "full_iteration"}, "fixed receive capacity"),
         ({"moe_megakernel_backend_config": {"max_tokens_per_rank": 0}}, "positive integer"),
         ({"moe_megakernel_backend_config": {"max_tokens_per_rank": True}}, "positive integer"),
         ({"moe_megakernel_backend_config": {"unknown": 64}}, "only max_tokens_per_rank"),
@@ -109,23 +109,71 @@ def test_te_backend_rejects_unsupported_config(overrides, match):
         te_config(**overrides)
 
 
-@pytest.mark.parametrize("cuda_graph_impl", ["local", "transformer_engine", "full_iteration"])
-def test_te_fixed_capacity_cuda_graph_config(cuda_graph_impl):
-    te_config(
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"cuda_graph_impl": "local", "cuda_graph_modules": ["attn"]},
+        {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["attn"]},
+        {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["mamba"]},
+        {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["attn", "mamba"]},
+        {"cuda_graph_impl": "transformer_engine", "cuda_graph_modules": ["moe_router"]},
+        {
+            "cuda_graph_impl": "transformer_engine",
+            "cuda_graph_modules": ["moe_router", "moe_preprocess"],
+        },
+        {"enable_cuda_graph": True, "cuda_graph_modules": ["attn"]},
+        {"external_cuda_graph": True, "cuda_graph_modules": ["attn"]},
+        {"cuda_graph_impl": "transformer_engine", "cuda_graph_scope": "attn"},
+        {
+            "cuda_graph_impl": "transformer_engine",
+            "cuda_graph_modules": ["attn", "mlp"],
+            "num_layers": 2,
+            "moe_layer_freq": [0, 1],
+        },
+    ],
+)
+def test_te_cuda_graph_leaves_moe_eager(overrides):
+    te_config(moe_expert_rank_capacity_factor=None, **overrides)
+
+
+@pytest.mark.parametrize(
+    "cuda_graph_impl,modules",
+    [
+        ("local", []),
+        ("local", ["moe"]),
+        ("transformer_engine", []),
+        ("transformer_engine", ["moe"]),
+        ("full_iteration", []),
+    ],
+)
+@pytest.mark.parametrize("capacity_factor", [None, 16.0])
+def test_te_cuda_graph_requires_capacity_for_moe(cuda_graph_impl, modules, capacity_factor):
+    options = dict(
         cuda_graph_impl=cuda_graph_impl,
-        cuda_graph_modules=[] if cuda_graph_impl == "full_iteration" else ["moe"],
-        moe_expert_rank_capacity_factor=16.0,
+        cuda_graph_modules=modules,
+        moe_expert_rank_capacity_factor=capacity_factor,
     )
+    if capacity_factor is None:
+        with pytest.raises(ValueError, match="fixed receive capacity"):
+            te_config(**options)
+    else:
+        te_config(**options)
 
 
 @pytest.mark.parametrize("scope", ["moe_router", "moe_preprocess"])
-def test_te_cuda_graph_rejects_partial_moe_scope(scope):
-    with pytest.raises(ValueError, match="whole-MoE"):
+@pytest.mark.parametrize("capacity_factor", [None, 16.0])
+def test_te_cuda_graph_rejects_local_partial_moe_scope(scope, capacity_factor):
+    with pytest.raises(ValueError, match="transformer_engine"):
         te_config(
-            cuda_graph_impl="transformer_engine",
+            cuda_graph_impl="local",
             cuda_graph_modules=[scope],
-            moe_expert_rank_capacity_factor=16.0,
+            moe_expert_rank_capacity_factor=capacity_factor,
         )
+
+
+def test_te_cuda_graph_preprocess_requires_router():
+    with pytest.raises(AssertionError, match="only supported with moe_router"):
+        te_config(cuda_graph_impl="transformer_engine", cuda_graph_modules=["moe_preprocess"])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -155,11 +203,14 @@ def _assert_relative_error(actual, expected, tolerance, name):
 
 
 @pytest.mark.launch_on_gb200
-@pytest.mark.parametrize("precision", ["bf16", "mxfp8", "mxfp8_params", "mxfp8_wire"])
+@pytest.mark.parametrize(
+    "precision", ["bf16", "mxfp8", "mxfp8_params", "mxfp8_wire", "mxfp8_params_wire"]
+)
 @pytest.mark.parametrize("static_capacity", [False, True])
 @pytest.mark.parametrize("accumulate_main_grad", [False, True])
+@pytest.mark.parametrize("compact_routes", [False, True])
 def test_te_mega_op_matches_native_moe(
-    precision, static_capacity, accumulate_main_grad, monkeypatch
+    precision, static_capacity, accumulate_main_grad, compact_routes, monkeypatch
 ):
     """Compare two in-flight microbatches against separately computed native gradients."""
     from tests.unit_tests.test_utilities import Utils
@@ -183,12 +234,16 @@ def test_te_mega_op_matches_native_moe(
     from megatron.core.transformer.moe.moe_layer import MoELayer
     from megatron.core.transformer.spec_utils import get_submodules
 
-    options = {"gradient_accumulation_fusion": accumulate_main_grad}
+    options = {
+        "gradient_accumulation_fusion": accumulate_main_grad,
+        "moe_mlp_glu_interleave_size": 32,
+        "moe_use_grouped_tensor": True,
+    }
     if precision != "bf16":
         options.update(fp8="e4m3", fp8_recipe="mxfp8")
-    if precision == "mxfp8_params":
+    if precision in ("mxfp8_params", "mxfp8_params_wire"):
         options["fp8_param"] = True
-    if precision == "mxfp8_wire":
+    if precision in ("mxfp8_wire", "mxfp8_params_wire"):
         options.update(moe_dispatch_fwd_dtype="mxfp8", moe_combine_bwd_dtype="mxfp8")
     if static_capacity:
         options["moe_expert_rank_capacity_factor"] = 16.0
@@ -233,6 +288,7 @@ def test_te_mega_op_matches_native_moe(
         torch.manual_seed(177 + Utils.rank)
         records = []
         buffers = []
+        mega_ops = []
         for batch in range(2):
             hidden = torch.randn(32, 1, 512, device="cuda", dtype=torch.bfloat16)
             reference_hidden = hidden.clone().requires_grad_()
@@ -250,19 +306,31 @@ def test_te_mega_op_matches_native_moe(
                 "route",
                 lambda *args, weights=reference_probs, mask=routes, **kwargs: (weights, mask),
             )
+            candidate_weights, candidate_routes = candidate_probs, routes
+            if compact_routes:
+                candidate_weights, candidate_routes = routing_map_to_indices(
+                    candidate_probs, routes, 2
+                )
+                # Compact router order need not match the adapter's expert-ID order.
+                candidate_weights = candidate_weights.flip(1)
+                candidate_routes = candidate_routes.flip(1).long()
             monkeypatch.setattr(
                 candidate,
                 "route",
-                lambda *args, weights=candidate_probs, mask=routes, **kwargs: (weights, mask),
+                lambda *args, weights=candidate_weights, mask=candidate_routes, **kwargs: (
+                    weights,
+                    mask,
+                ),
             )
             with get_fp8_context(reference_config):
                 reference_out, _ = reference(reference_hidden)
             with get_fp8_context(candidate_config):
                 candidate_out, _ = candidate(candidate_hidden)
             mega_op = candidate.megakernel_experts._mega_op[0]
+            mega_ops.append(mega_op)
             assert mega_op[0].buffer is mega_op[-1].buffer
             buffers.append(mega_op[0].buffer)
-            tolerance = 0.12 if precision == "mxfp8_wire" else 0.02
+            tolerance = 0.12 if precision in ("mxfp8_wire", "mxfp8_params_wire") else 0.02
             _assert_relative_error(candidate_out, reference_out, tolerance, "output")
             records.append(
                 (
@@ -275,6 +343,7 @@ def test_te_mega_op_matches_native_moe(
                 )
             )
         assert buffers[0] is not buffers[1]
+        assert mega_ops[0] is mega_ops[1]
         reference_grad_sums = {}
         for (
             candidate_out,
@@ -323,6 +392,284 @@ def test_te_mega_op_matches_native_moe(
     finally:
         ep.ep_finalize()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize(
+    "preprocess,compact_routes",
+    [(False, True), (True, True), (True, False)],
+    ids=["router", "router-preprocess", "dense-preprocess"],
+)
+def test_te_partial_cuda_graph_matches_eager(preprocess, compact_routes, monkeypatch):
+    """Replay changing routes with native MXFP8 experts, two slots and real main_grad buffers.
+
+    PP2 gives the first stage two outstanding microbatches and the second stage an
+    interleaved schedule. PP1 deliberately captures one slot, which cannot safely be
+    reused for two outstanding forwards. No native EP overlap scheduling is enabled.
+    """
+    from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+    from megatron.core.extensions.te_cuda_graphs import set_te_cuda_graph_current_microbatch
+    from megatron.core.fp8_utils import get_fp8_context
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.num_microbatches_calculator import (
+        destroy_num_microbatches_calculator,
+        init_num_microbatches_calculator,
+    )
+    from megatron.core.pipeline_parallel.schedules import (
+        get_pp_rank_microbatches,
+        get_schedule_table,
+    )
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import (
+        initialize_rng_tracker,
+        model_parallel_cuda_manual_seed,
+    )
+    from megatron.core.transformer.cuda_graphs import (
+        TECudaGraphHelper,
+        convert_te_cuda_graph_schedule_table_to_order,
+    )
+    from tests.unit_tests.test_utilities import Utils
+
+    if not torch.cuda.is_available() or Utils.world_size < 4 or Utils.world_size % 4:
+        pytest.skip("requires a multiple of four CUDA ranks for PP2/EP2")
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("requires Blackwell MXFP8 EP kernels")
+    pytest.importorskip("transformer_engine.pytorch.ep")
+    from transformer_engine.pytorch import ep, ops
+
+    if not all(hasattr(ops, name) for name in ("MoeDispatch", "MoeCombine")):
+        pytest.skip("requires TE with NCCL EP dispatch/combine operations")
+
+    initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
+    Utils.initialize_model_parallel(pipeline_model_parallel_size=2, expert_model_parallel_size=2)
+    helper = None
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    try:
+        with torch.cuda.stream(stream):
+            model_parallel_cuda_manual_seed(1234)
+            groups = ProcessGroupCollection.use_mpu_process_groups()
+            init_num_microbatches_calculator(
+                rank=Utils.rank,
+                global_batch_size=2 * groups.dp.size(),
+                micro_batch_size=1,
+                data_parallel_size=groups.dp.size(),
+                decrease_batch_size_if_needed=False,
+            )
+            modules = ["moe_router"] + (["moe_preprocess"] if preprocess else [])
+            config = te_config(
+                num_layers=2,
+                pipeline_model_parallel_size=2,
+                pipeline_dtype=torch.bfloat16,
+                cuda_graph_impl="transformer_engine",
+                cuda_graph_modules=modules,
+                cuda_graph_warmup_steps=1,
+                use_te_rng_tracker=True,
+                fp8="e4m3",
+                fp8_recipe="mxfp8",
+                fp8_param=True,
+                gradient_accumulation_fusion=True,
+                moe_mlp_glu_interleave_size=32,
+                moe_use_grouped_tensor=True,
+                moe_router_fusion=compact_routes,
+                moe_router_load_balancing_type="aux_loss",
+                moe_aux_loss_coeff=1e-2,
+                moe_dispatch_fwd_dtype="mxfp8",
+                moe_combine_bwd_dtype="mxfp8",
+                moe_shared_expert_intermediate_size=512 if preprocess else None,
+            )
+            eager_config = replace(config, cuda_graph_impl="none", cuda_graph_modules=[])
+
+            def build_model(model_config):
+                with get_fp8_context(model_config, is_init=True):
+                    return GPTModel(
+                        config=model_config,
+                        transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(
+                            num_experts=4, moe_grouped_gemm=True
+                        ),
+                        vocab_size=128,
+                        max_sequence_length=32,
+                        pre_process=False,
+                        post_process=False,
+                        pg_collection=groups,
+                    ).cuda()
+
+            candidate_module = build_model(config)
+            reference_module = build_model(eager_config)
+            reference_module.load_state_dict(candidate_module.state_dict())
+            candidate, reference = [
+                DistributedDataParallel(
+                    module.config,
+                    DistributedDataParallelConfig(),
+                    module,
+                    disable_bucketing=True,
+                    pg_collection=groups,
+                )
+                for module in (candidate_module, reference_module)
+            ]
+            layer = candidate_module.decoder.layers[0]
+            backend = layer.mlp.megakernel_experts
+            native_forward = backend.forward
+            buffers, received_routes, preprocessing_flags = [], [], []
+            native_parameters = {
+                name: (parameter, parameter.main_grad)
+                for name, parameter in layer.mlp.experts.named_parameters()
+            }
+            expert_hooks = []
+
+            def expert_hook(module, *_):
+                assert not torch.cuda.is_current_stream_capturing()
+                expert_hooks.append(module)
+
+            for linear in (layer.mlp.experts.linear_fc1, layer.mlp.experts.linear_fc2):
+                linear.register_forward_pre_hook(expert_hook)
+
+            def eager_body(*args, **kwargs):
+                assert not torch.cuda.is_current_stream_capturing()
+                received_routes.append(args[2].detach().clone())
+                preprocessing_flags.append(kwargs.get("routing_preprocessed", False))
+                output = native_forward(*args, **kwargs)
+                buffers.append(backend._mega_op[0][0].buffer)
+                return output
+
+            monkeypatch.setattr(backend, "forward", eager_body)
+            shared_calls = []
+            if preprocess:
+
+                def shared_hook(*_):
+                    assert not torch.cuda.is_current_stream_capturing()
+                    shared_calls.append(True)
+
+                layer.mlp.shared_experts.register_forward_pre_hook(shared_hook)
+
+            helper = TECudaGraphHelper([candidate], config, 32, 1, pg_collection=groups)
+            _, _, warmup, _ = get_pp_rank_microbatches(
+                2,
+                1,
+                config.microbatch_group_size_per_vp_stage,
+                forward_only=False,
+                p2p_communicator=helper.p2p_communicator,
+            )
+            order = convert_te_cuda_graph_schedule_table_to_order(
+                warmup, 1, get_schedule_table(2, 1, config.microbatch_group_size_per_vp_stage)
+            )
+            torch.manual_seed(177 + Utils.rank)
+
+            def inputs():
+                batches = []
+                for mb in range(2):
+                    hidden = torch.randn(32, 1, 512, device="cuda", dtype=torch.bfloat16)
+                    mask = torch.zeros(1, 32, device="cuda", dtype=torch.bool)
+                    mask[:, -(1 + 4 * mb) :] = True
+                    batches.append((hidden, mask, torch.randn_like(hidden)))
+                return batches
+
+            def run(model, batches):
+                model.zero_grad_buffer()
+                model.module.set_is_first_microbatch()
+                model_layer = model.module.decoder.layers[0]
+                forward_idx, backward_idx, pending, outputs, dinputs = 0, 0, {}, {}, {}
+                for entry in order:
+                    if entry > 0:
+                        mb = forward_idx
+                        forward_idx += 1
+                        hidden, mask, _ = batches[mb]
+                        hidden = hidden.clone().requires_grad_()
+                        set_te_cuda_graph_current_microbatch(model, mb)
+                        with get_fp8_context(model.config):
+                            output, _ = model_layer(hidden, attention_mask=None, padding_mask=mask)
+                        outputs[mb] = output.detach().clone()
+                        pending[mb] = hidden, output
+                    else:
+                        mb = backward_idx
+                        backward_idx += 1
+                        hidden, output = pending.pop(mb)
+                        output.backward(batches[mb][2])
+                        dinputs[mb] = hidden.grad.detach().clone()
+                assert not pending
+                gradients = {
+                    name: parameter.main_grad.detach().clone()
+                    for name, parameter in model_layer.named_parameters()
+                    if parameter.requires_grad
+                }
+                return outputs, dinputs, gradients
+
+            # Establish EP, expert kernels and the padding-mask graph input before capture.
+            warmup_inputs = inputs()
+            run(reference, warmup_inputs)
+            run(candidate, warmup_inputs)
+            native_calls = len(buffers)
+            hooks_before_capture = len(expert_hooks)
+            shared_before_capture = len(shared_calls)
+            helper.create_cudagraphs()
+            assert helper.graphs_created() and helper.num_microbatches == 2
+            assert len(layer.te_cuda_graphs) == 2
+            assert len(buffers) == native_calls
+            assert len(expert_hooks) == hooks_before_capture
+            assert len(shared_calls) == shared_before_capture
+
+            for _ in range(2):
+                batches = inputs()
+                expected = run(reference, batches)
+                start = len(buffers)
+                actual = run(candidate, batches)
+                assert len(buffers) == start + 2
+                assert buffers[start] is not buffers[start + 1]
+                assert not torch.equal(received_routes[start], received_routes[start + 1])
+                assert preprocessing_flags[start:] == [preprocess, preprocess]
+                assert len(expert_hooks) == hooks_before_capture + 4
+                hooks_before_capture = len(expert_hooks)
+                for kind, got, want in zip(("output", "dinput", "main_grad"), actual, expected):
+                    assert got.keys() == want.keys()
+                    for name in got:
+                        _assert_relative_error(got[name], want[name], 0.02, f"{kind}:{name}")
+                for name, parameter in layer.mlp.experts.named_parameters():
+                    original_parameter, original_main_grad = native_parameters[name]
+                    assert parameter is original_parameter
+                    assert parameter.main_grad is original_main_grad
+                    assert parameter.grad is None
+                    assert parameter.grad_added_to_main_grad
+                if preprocess:
+                    assert len(shared_calls) == shared_before_capture + 2
+                    shared_before_capture = len(shared_calls)
+    finally:
+        if helper is not None and helper.graphs_created():
+            helper.delete_cuda_graphs()
+        torch.cuda.current_stream().wait_stream(stream)
+        ep.ep_finalize()
+        destroy_num_microbatches_calculator()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("padding", [False, True])
+def test_te_compact_routes_preserve_zero_weights_and_padding(padding, monkeypatch):
+    """Compact routes bypass map conversion, with the same sequence-first padding semantics."""
+    from megatron.core.transformer.moe.megakernel.te_fused_moe_op import backend
+
+    def unexpected_adapter(*args, **kwargs):
+        raise AssertionError("Compact routes must not launch the dense-map adapter")
+
+    monkeypatch.setattr(backend, "routing_map_to_indices", unexpected_adapter)
+    layer = SimpleNamespace(config=SimpleNamespace(moe_router_topk=2, num_moe_experts=4))
+    indices = torch.tensor([[3, 0], [1, 2], [2, 0], [0, 3], [2, 1], [3, 0]])
+    probabilities = torch.tensor(
+        [[0.0, 0.3], [0.2, 0.5], [0.6, 0.2], [0.1, 0.8], [0.4, 0.0], [0.7, 0.1]], requires_grad=True
+    )
+    mask = torch.tensor([[False, True, False], [False, False, True]]) if padding else None
+    weights, routes = backend.TEFusedMoEOp._routing_inputs(layer, probabilities, indices, mask)
+    expected_routes = indices.clone()
+    expected_weights = probabilities.detach().clone()
+    expected_gradient = torch.ones_like(probabilities)
+    if padding:
+        # [batch=0, seq=1] -> row 2; [batch=1, seq=2] -> row 5.
+        expected_routes[[2, 5]] = -1
+        expected_weights[[2, 5]] = 0
+        expected_gradient[[2, 5]] = 0
+    torch.testing.assert_close(routes, expected_routes)
+    torch.testing.assert_close(weights, expected_weights)
+    weights.sum().backward()
+    torch.testing.assert_close(probabilities.grad, expected_gradient)
 
 
 @pytest.mark.launch_on_gb200

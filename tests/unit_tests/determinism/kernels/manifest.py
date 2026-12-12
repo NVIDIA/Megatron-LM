@@ -583,6 +583,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/moe/test_moe_ep_invariant_combine.py",
             K + "test_moe_kernels.py",
+            K + "test_te_fused_moe_op.py",
         ),
         kind="torch-op",
         notes="MoELayer replay through the allgather / alltoall dispatchers (EP=1, EP=2) and flex+DeepEP when available; "
@@ -591,7 +592,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "backward, and its MXFP8 training-stack quantization. The megakernel branch passes the "
         "padding mask to a stand-in backend that runs MOK route compaction: replayed under stream "
         "contention against the reference semantics, and in a CUDA graph whose static mask "
-        "changes between replays.",
+        "changes between replays. Native TE backend routing and its prepared-input boundary "
+        "are exercised by the TE MoE operation replay test.",
     ),
     KernelEntry(
         name="moe_experts",

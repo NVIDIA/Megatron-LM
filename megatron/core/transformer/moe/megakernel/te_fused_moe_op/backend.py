@@ -54,6 +54,7 @@ class TEFusedMoEOp(MegakernelBackend):
         )
         self._native_experts = (routed_experts, shared_experts)
         self._mega_op = None
+        self._mega_op_parameters = None
         self._ep_config = None
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
@@ -64,6 +65,32 @@ class TEFusedMoEOp(MegakernelBackend):
         """Discard per-layer state before the runner releases the shared EP context."""
         self._ep_config = None
         self._mega_op = None
+        self._mega_op_parameters = None
+
+    def _get_megamoe_op(self, buffer):
+        """Reuse the operation graph, with an independent EP buffer for every invocation.
+
+        TE saves the current buffer in each invocation's autograd context. Updating
+        the dispatch/combine bindings therefore does not overwrite the state of an
+        earlier microbatch whose backward has not run yet. Native expert pre-hooks
+        still execute on every call, including parameter gathering and main_grad setup.
+        """
+        experts, _ = self._native_experts
+        parameters = tuple(
+            (name, id(param), param.device, param.dtype, param.requires_grad)
+            for linear in (experts.linear_fc1, experts.linear_fc2)
+            for name, param in linear.named_parameters(recurse=False)
+        )
+        # A checkpoint loaded with assign=True, or module conversion, can replace
+        # parameters. Rebind the graph then; ordinary gathers update the same objects.
+        if self._mega_op is None or parameters != self._mega_op_parameters:
+            self._mega_op = (self._make_megamoe_op(buffer),)
+            self._mega_op_parameters = parameters
+        (mega_op,) = self._mega_op
+        mega_op[0].buffer = mega_op[-1].buffer = buffer
+        if mega_op.training != self.training:
+            mega_op.train(self.training)
+        return mega_op
 
     def _initialize_ep(self, num_tokens: int) -> None:
         """Size the NCCL EP context once and verify its explicit process-group owner."""
@@ -155,18 +182,70 @@ class TEFusedMoEOp(MegakernelBackend):
         mega_op.register_forward_pre_hook(experts._make_fused_impl_pre_forward_hook())
         return mega_op
 
+    def _routing_inputs(self, probs, routing_map, padding_mask):
+        """Accept compact router pairs, retaining the authoritative dense-map fallback."""
+        topk = self.config.moe_router_topk
+        if routing_map.dtype in (torch.int32, torch.int64) and routing_map.shape[-1] == topk:
+            if probs.shape != routing_map.shape:
+                raise ValueError(
+                    "Compact routing probabilities and indices must have the same shape"
+                )
+            indices = routing_map.reshape(-1, topk).contiguous()
+            weights = probs.reshape(-1, topk).float().contiguous()
+            if padding_mask is not None:
+                if padding_mask.ndim != 2 or padding_mask.numel() != indices.shape[0]:
+                    raise ValueError("padding_mask must be [batch, seq] with one entry per token")
+                if padding_mask.device != weights.device:
+                    raise ValueError("padding_mask must be on the probs device")
+                # Hidden states/router rows are sequence-first; the layer mask is batch-first.
+                mask = padding_mask.transpose(0, 1).reshape(-1, 1).bool()
+                indices = indices.masked_fill(mask, -1)
+                weights = weights.masked_fill(mask, 0)
+            return weights, indices
+        return routing_map_to_indices(
+            probs.reshape(-1, self.config.num_moe_experts).contiguous(),
+            routing_map.reshape(-1, self.config.num_moe_experts).contiguous(),
+            topk,
+            padding_mask,
+        )
+
+    def prepare_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        probs: torch.Tensor,
+        routing_map: torch.Tensor,
+        padding_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Prepare fixed-shape graph outputs without initializing EP or receiving tokens.
+
+        Preserve the logical hidden-state shape for the eager backend's output view.
+        The compact weights remain differentiable, including through padding masking.
+        Receive counts, buffers, and TE operand preparation belong to ``forward``.
+        """
+        weights, indices = self._routing_inputs(probs, routing_map, padding_mask)
+        return hidden_states.contiguous(), weights, indices
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         probs: torch.Tensor,
         routing_map: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
+        *,
+        routing_preprocessed: bool = False,
     ) -> torch.Tensor:
         """Run NCCL EP and grouped MLP, retaining per-forward routing state for backward."""
         from transformer_engine.pytorch import ep
 
         if hidden_states.dtype != torch.bfloat16:
             raise TypeError("The TE MoE backend requires BF16 hidden states")
+        if routing_preprocessed:
+            # Partial graph replay already produced compact, masked routing inputs.
+            weights, indices = probs, routing_map
+        else:
+            hidden_states, weights, indices = self.prepare_inputs(
+                hidden_states, probs, routing_map, padding_mask
+            )
         shape = hidden_states.shape
         tokens = hidden_states.reshape(-1, shape[-1]).contiguous()
         self._initialize_ep(tokens.shape[0])
@@ -187,15 +266,7 @@ class TEFusedMoEOp(MegakernelBackend):
             dispatch_fwd_quant_recipe=config.dispatch_fwd_quant_recipe,
             combine_bwd_quant_recipe=config.combine_bwd_quant_recipe,
         )
-        self._mega_op = (self._make_megamoe_op(buffer),)
-        (mega_op,) = self._mega_op
-        mega_op.train(self.training)
-        weights, indices = routing_map_to_indices(
-            probs.reshape(-1, self.config.num_moe_experts).contiguous(),
-            routing_map.reshape(-1, self.config.num_moe_experts).contiguous(),
-            config.top_k,
-            padding_mask,
-        )
+        mega_op = self._get_megamoe_op(buffer)
         experts, shared_experts = self._native_experts
         fc1_recipe = _get_fp8_autocast_recipe_for_quant_params(
             experts.linear_fc1.te_quant_params, experts.linear_fc1.training

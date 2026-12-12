@@ -19,6 +19,7 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_rout
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
@@ -784,7 +785,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]] | list[torch.Tensor]:
         """Forward pass for the MoE layer.
 
         The forward pass comprises four main steps:
@@ -805,7 +806,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 (see ``ChunkedRouterReplay``). Being an argument, they are also what a
                 recompute of this call replays.
         Returns:
-            A tuple containing the output tensor and the MLP bias, if any.
+            A tuple containing the output tensor and the MLP bias, if any. During TE
+            partial graph capture, a list of tensors consumed by the eager continuation.
         """
         if self.training and self.attn_tp_group.size() > 1 and not self.config.sequence_parallel:
             raise ValueError(
@@ -829,18 +831,44 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     packed_seq_params=packed_seq_params,
                     replay_topk_idx=replay_topk_idx,
                 )
+                if (
+                    self.config.moe_megakernel_backend == "te"
+                    and self.config.cuda_graph_impl == "transformer_engine"
+                    and CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
+                    and self.training
+                ):
+                    from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
+                    if is_graph_capturing():
+                        hidden_states, probs, routing_map = self.megakernel_experts.prepare_inputs(
+                            hidden_states, probs, routing_map, padding_mask
+                        )
+                        raise TEMoECudaGraphPartialCaptureSignal(
+                            self,
+                            "te_preprocess",
+                            hidden_states=hidden_states,
+                            probs=probs,
+                            routing_map=routing_map,
+                        )
                 # Like dropless HybridEP, the megakernel gives padding tokens no routes and skips
                 # them.
                 return apply_module(self.megakernel_experts)(
                     hidden_states, probs, routing_map, padding_mask
                 )
 
-            if self.moe_layer_recompute and self.training:
-                output = precision_aware_checkpoint(
-                    megakernel_forward, self.config, self.tp_group, hidden_states, padding_mask
-                )
-            else:
-                output = megakernel_forward(hidden_states, padding_mask)
+            try:
+                if self.moe_layer_recompute and self.training:
+                    output = precision_aware_checkpoint(
+                        megakernel_forward, self.config, self.tp_group, hidden_states, padding_mask
+                    )
+                else:
+                    output = megakernel_forward(hidden_states, padding_mask)
+            except TEMoECudaGraphPartialCaptureSignal as signal:
+                # The TE backend has no token dispatcher. Expose routing tensors directly;
+                # its experts, shared experts, EP buffers, and receive-size work stay eager.
+                if self.config.moe_megakernel_backend != "te":
+                    raise
+                return signal.get_early_return_outputs(hidden_states, None)
             return output, None
 
         # MoE forward: route -> dispatch -> compute -> combine
