@@ -9359,7 +9359,8 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
             # so admission wants a reserve block past the pool.
             (1, 47, 1, True, None, False),
             # The last decode steps need 2k = 6 lookahead tokens; the old check counted k = 3.
-            (3, 33, 13, True, None, False),
+            # Admission needs only 6 blocks here, so only the decode term rejects it.
+            (3, 33, 12, True, None, False),
             # A checkpoint with one token left is a 47-token prompt that wants the reserve.
             (1, 40, 8, True, None, False),
             # Just inside the bound: no reserve, and the last decode step's lookahead fits.
