@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Exercise the conversion checkpoint envelope using real distributed checkpoint I/O."""
 
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from megatron.bridge.conversion.checkpoint import (
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.utils import unwrap_model
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -41,6 +43,71 @@ def test_auto_config_uses_tracker_not_newer_unpublished_directory(tmp_path_dist_
             torch.distributed.barrier()
             restored = AutoBridge.from_auto_config(str(directory), str(directory / "reference"))
             assert restored.hf_pretrained.text_config.vocab_size == 256
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_modelopt_quantized_weights_and_ranges_round_trip(tmp_path_dist_ckpt):
+    mtq = pytest.importorskip("modelopt.torch.quantization")
+    from transformers import LlamaConfig
+
+    from megatron.bridge import AutoBridge
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        bridge = AutoBridge.from_hf_config(
+            LlamaConfig(
+                architectures=["LlamaForCausalLM"],
+                hidden_size=64,
+                intermediate_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=128,
+                vocab_size=128,
+            )
+        )
+        config = bridge.get_model_config()
+        models = bridge.get_model(config, load_weights=False, wrap_with_ddp=False)
+        [model] = unwrap_model(models)
+        mtq.quantize(model, deepcopy(mtq.FP8_DEFAULT_CFG))
+        ranges = {}
+        for name, module in model.named_modules():
+            if isinstance(module, mtq.nn.TensorQuantizer) and module.is_enabled:
+                if name.endswith("input_quantizer"):
+                    module.amax = torch.tensor(3.0, device="cuda")
+                ranges[name] = module.amax.detach().clone()
+        assert ranges
+        # TE can fuse the layer norms that the ModelOpt restore spec keeps separate.
+        # Compare the quantized projection weights under their shared module names.
+        weights = {
+            name.removesuffix(".weight_quantizer")
+            + ".weight": model.get_parameter(name.removesuffix(".weight_quantizer") + ".weight")
+            .detach()
+            .clone()
+            for name in ranges
+            if name.endswith(".weight_quantizer")
+        }
+        assert weights
+        assert not config.restore_modelopt_state
+
+        with TempNamedDir(tmp_path_dist_ckpt / "modelopt-roundtrip") as directory:
+            save_megatron_model(models, directory)
+            assert not config.restore_modelopt_state
+            restored_config, _ = load_model_config(directory)
+            assert restored_config.restore_modelopt_state
+            [restored] = unwrap_model(load_megatron_model(bridge, directory))
+            restored_ranges = {
+                name: module.amax
+                for name, module in restored.named_modules()
+                if isinstance(module, mtq.nn.TensorQuantizer) and module.is_enabled
+            }
+            assert ranges.keys() == restored_ranges.keys()
+            for name, value in ranges.items():
+                torch.testing.assert_close(restored_ranges[name], value, rtol=0, atol=0)
+            restored_weights = dict(restored.named_parameters())
+            for name, value in weights.items():
+                torch.testing.assert_close(restored_weights[name], value, rtol=0, atol=0)
     finally:
         Utils.destroy_model_parallel()
 
