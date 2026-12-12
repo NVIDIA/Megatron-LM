@@ -1034,6 +1034,128 @@ def test_optimizer_shards_cover_every_param(num_distributed_optimizer_instances:
     Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("bucket_size", [None, 9000])
+@pytest.mark.parametrize("num_distributed_optimizer_instances", [1, 2])
+def test_grad_shard_range_matches_optimizer(
+    bucket_size: Optional[int], num_distributed_optimizer_instances: int
+):
+    """``get_grad_shard_range`` is the part of each param that the distributed optimizer of this
+    rank owns, and the union over the buffer's data-parallel group is the whole param.
+
+    The optimizer's ranges, the reduce-scatter output and the all-gather input are all this rank's
+    ``_ParamAndGradBucket.get_shard_range`` of each bucket."""
+    Utils.initialize_model_parallel(
+        num_distributed_optimizer_instances=num_distributed_optimizer_instances
+    )
+
+    _, param_and_grad_buffer, bucket_groups = get_model_and_buffers(
+        input_dim=100,
+        output_dim=100,
+        num_layers=3,
+        bias=True,
+        shared_embedding=False,
+        bucket_size=bucket_size,
+        use_distributed_optimizer=True,
+        overlap_grad_reduce=False,
+        average_in_collective=False,
+        num_distributed_optimizer_instances=num_distributed_optimizer_instances,
+    )
+
+    group = param_and_grad_buffer.data_parallel_group
+    shard_ranges = {
+        bucket.grad_data.data_ptr(): (bucket, bucket.get_shard_range(group.rank(), group.size()))
+        for bucket in param_and_grad_buffer.buckets
+    }
+
+    owned = {}
+    for bucket_index, bucket in enumerate(param_and_grad_buffer.buckets):
+        shard_start, shard_end = bucket.get_shard_range(group.rank(), group.size())
+        param_map = DistributedOptimizer._build_model_gbuf_range(
+            param_and_grad_buffer, bucket_index
+        )["param_map"]
+        for param, param_ranges in param_map.items():
+            owned[param] = (param_ranges["param"].start, param_ranges["param"].end)
+            in_bucket = param_ranges["gbuf_world_in_bucket"]
+            assert shard_start <= in_bucket.start < in_bucket.end <= shard_end
+
+    # The reduce-scatter writes into, and the all-gather reads from, the same shard of each bucket.
+    from megatron.core.distributed import param_and_grad_buffer as param_and_grad_buffer_module
+
+    with (
+        mock.patch.object(
+            param_and_grad_buffer_module,
+            "dist_reduce_scatter_func",
+            wraps=param_and_grad_buffer_module.dist_reduce_scatter_func,
+        ) as reduce_scatter,
+        mock.patch.object(
+            param_and_grad_buffer_module,
+            "dist_all_gather_func",
+            wraps=param_and_grad_buffer_module.dist_all_gather_func,
+        ) as all_gather_into_tensor,
+    ):
+        for bucket_group in bucket_groups:
+            bucket_group.finish_grad_sync()
+            bucket_group.start_param_sync()
+    assert reduce_scatter.call_count == len(param_and_grad_buffer.buckets)
+    assert all_gather_into_tensor.call_count == len(param_and_grad_buffer.buckets)
+    for call in reduce_scatter.call_args_list:
+        local_view, bucket_data = call.args[0], call.args[1]
+        bucket, (shard_start, shard_end) = shard_ranges[bucket_data.data_ptr()]
+        expected = bucket.grad_data[shard_start:shard_end]
+        assert local_view.data_ptr() == expected.data_ptr()
+        assert local_view.numel() == expected.numel()
+    for call in all_gather_into_tensor.call_args_list:
+        bucket_data, local_view = call.args[0], call.args[1]
+        bucket = next(b for b in param_and_grad_buffer.buckets if b.param_data is bucket_data)
+        shard_start, shard_end = bucket.get_shard_range(group.rank(), group.size())
+        expected = bucket.param_data[shard_start:shard_end]
+        assert local_view.data_ptr() == expected.data_ptr()
+        assert local_view.numel() == expected.numel()
+
+    for param in param_and_grad_buffer.params:
+        assert param_and_grad_buffer.get_grad_shard_range(param) == owned.get(param, (0, 0))
+        assert param_and_grad_buffer.get_grad_shard_range_union(param, param.main_grad, group) == (
+            0,
+            param.numel(),
+        )
+        # The union is cached: a second call needs no collective.
+        with mock.patch.object(torch.distributed, "all_gather") as all_gather:
+            assert param_and_grad_buffer.get_grad_shard_range_union(
+                param, param.main_grad, group
+            ) == (0, param.numel())
+            all_gather.assert_not_called()
+
+    # A param that is not in the buffer has no shard range.
+    assert param_and_grad_buffer.get_grad_shard_range(torch.nn.Parameter(torch.zeros(4))) is None
+
+    Utils.destroy_model_parallel()
+
+
+def test_grad_shard_range_without_distributed_optimizer():
+    """Without a distributed optimizer the buffer is not sharded, so there is no shard range."""
+    Utils.initialize_model_parallel()
+
+    _, param_and_grad_buffer, _ = get_model_and_buffers(
+        input_dim=100,
+        output_dim=100,
+        num_layers=2,
+        bias=True,
+        shared_embedding=False,
+        bucket_size=None,
+        use_distributed_optimizer=False,
+        overlap_grad_reduce=False,
+        average_in_collective=False,
+    )
+    group = param_and_grad_buffer.data_parallel_group
+    for param in param_and_grad_buffer.params:
+        assert param_and_grad_buffer.get_grad_shard_range(param) is None
+        assert (
+            param_and_grad_buffer.get_grad_shard_range_union(param, param.main_grad, group) is None
+        )
+
+    Utils.destroy_model_parallel()
+
+
 @pytest.mark.parametrize("use_distributed_optimizer", [False, True])
 def test_expert_parallel_params_get_separate_buffers(use_distributed_optimizer: bool):
     """Verify that expert-parallel params (allreduce=False) land in separate buffers

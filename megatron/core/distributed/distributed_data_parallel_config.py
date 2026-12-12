@@ -53,6 +53,18 @@ class DistributedDataParallelConfig:
        different value. None is replaced with `num_distributed_optimizer_instances`.
     """
 
+    shard_embedding_grad_allreduce: bool = field(default=False, kw_only=True)
+    """If true, the all-reduce of tied embedding (and position-embedding) gradients across
+       pipeline stages only covers the part of the gradient inside the embedding group's
+       distributed-optimizer shards, instead of the whole gradient. After the DP reduce-scatter
+       nothing else reads the rest of the gradient, so the optimizer sees the same values while
+       the all-reduce moves about 1/DP of the bytes. Only takes effect when the grad buffers
+       are reduce-scattered into optimizer shards (distributed optimizer with a sharded buffer
+       layout); otherwise (and when gradient reduction is forced to an all-reduce) the whole
+       gradient is reduced. Keyword-only, so that positional arguments
+       of the fields after it keep their meaning.
+    """
+
     check_for_nan_in_grad: bool = False
     """
     If true, check for NaNs and Infs in gradients _before_ communication collective.

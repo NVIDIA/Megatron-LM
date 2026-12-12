@@ -332,10 +332,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Build mapping between params and their grad buffers.
 
         This method does the initial setup for the method above. This setup
-        includes determining the shard ranges into the param_and_grad_buffer
-        for each data-parallel (DP) rank. Each DP rank keeps range info for
-        all other DP ranks, for the purpose of creating args for
-        reduce-scatter and all-gather.
+        includes determining this data-parallel (DP) rank's shard range into
+        the param_and_grad_buffer. The range comes from
+        _ParamAndGradBucket.get_shard_range, which also gives the local views
+        for the reduce-scatter and all-gather.
         """
 
         data_parallel_rank = param_and_grad_buffer.data_parallel_group.rank()
@@ -353,27 +353,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             f"by the group the optimizer shards over."
         )
 
+        # Local DP rank's shard of this bucket; the reduce-scatter and all-gather use the same one.
         bucket = param_and_grad_buffer.buckets[bucket_index]
-        gbuf_size = bucket.grad_data.numel()
-        assert (
-            gbuf_size % data_parallel_world_size == 0
-        ), f"Each bucket's buffer size should be divisible by {data_parallel_world_size}"
-        max_gbuf_range_size = gbuf_size // data_parallel_world_size
-
-        # All world ranges (i.e., across all data parallel ranks).
-        gbuf_world_all_ranges = []
-        for r in range(data_parallel_world_size):
-            # Compute start of chunk in this bucket.
-            gbuf_world_start = r * max_gbuf_range_size
-            gbuf_world_end = min(gbuf_size, gbuf_world_start + max_gbuf_range_size)
-            # Add bucket's offset in grad buffer.
-            gbuf_world_range = Range(
-                gbuf_world_start + bucket.offset, gbuf_world_end + bucket.offset
-            )
-            gbuf_world_all_ranges.append(gbuf_world_range)
-
-        # Local DP's ranges.
-        gbuf_world_range = gbuf_world_all_ranges[data_parallel_rank]
+        gbuf_world_start, gbuf_world_end = bucket.get_shard_range(
+            data_parallel_rank, data_parallel_world_size
+        )
+        # Add bucket's offset in grad buffer.
+        gbuf_world_range = Range(gbuf_world_start + bucket.offset, gbuf_world_end + bucket.offset)
 
         # Get each param's ranges.
         param_range_map = cls._build_model_gbuf_param_range_map(
