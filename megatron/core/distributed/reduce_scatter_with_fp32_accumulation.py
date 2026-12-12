@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 
 from typing import Any, Optional
@@ -65,7 +65,7 @@ def reduce_scatter_with_fp32_accumulation(
         input_tensor (torch.Tensor): Input tensor that needs to be reduce-scattered.
         op (torch.distributed.ReduceOp): Only torch.distributed.ReduceOp.SUM is supported.
         group (torch.distributed.ProcessGroup): Process group to use for reduce-scatter.
-        async_op (bool): Only False is supported right now.
+        async_op (bool): Whether to run asynchronously and return a work handle.
         all_to_all_output_tensor (torch.Tensor, optional): Caller-provided scratch matching
             input_tensor's shape and dtype, for callers with their own buffer pool. Allocated
             internally when omitted; must stay alive until .wait() returns.
