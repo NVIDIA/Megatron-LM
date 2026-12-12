@@ -67,6 +67,7 @@ import torch
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
 from megatron.core.datasets.megatron_dataset import LowLevelDataset
 from megatron.core.datasets.utils import Split
+from megatron.training.datasets.mock_batch_lengths import MockBatchLengths
 from megatron.training.datasets.sft_dataset import (
     IGNORE_INDEX,
     MockSFTDataset,
@@ -836,6 +837,19 @@ class VarlenDataset(SFTDataset):
         }
 
 
+class _BatchMockSource:
+    """Configuration for a split-local length distribution."""
+
+    def __init__(self, spec):
+        self.spec = spec
+        self.vocab_size = spec.get("vocab_size")
+        if self.vocab_size is None or self.vocab_size < 2:
+            raise ValueError("Generated mock data requires vocab_size >= 2")
+
+    def __len__(self):
+        return MockSFTLowLevelDataset.size
+
+
 class MockVarlenDataset(MockSFTDataset):
     """Mock variable-length dataset for benchmarking the varlen path.
 
@@ -856,6 +870,30 @@ class MockVarlenDataset(MockSFTDataset):
     data; it is guarded against in argument validation.
     """
 
+    def __init__(self, dataset, dataset_path, indices, num_samples, index_split, config):
+        super().__init__(dataset, dataset_path, indices, num_samples, index_split, config)
+        if isinstance(dataset, _BatchMockSource):
+            from megatron.training.global_vars import get_run_config
+
+            run = get_run_config()
+            if run.data.dataloader.dataloader_type not in (None, "single"):
+                raise ValueError("Global-batch mock distributions require the sequential sampler")
+            train = run.train
+            if (
+                train.rampup_batch_size
+                or train.step_batch_size_schedule
+                or train.decrease_batch_size_if_needed
+            ):
+                raise ValueError(
+                    "Global-batch mock distributions require a fixed global batch size"
+                )
+            batch_size = train.global_batch_size
+            if index_split != Split.train:
+                batch_size = run.validation.eval_global_batch_size or batch_size
+            self.batch_lengths = MockBatchLengths(
+                dataset.spec, batch_size, config.sequence_length, config.random_seed
+            )
+
     @staticmethod
     def build_low_level_dataset(dataset_path: str, config: GPTDatasetConfig) -> LowLevelDataset:
         if config.varlen_mock_dataset_config_json is None:
@@ -870,6 +908,12 @@ class MockVarlenDataset(MockSFTDataset):
         else:
             mock_config = load_json_arg(config.varlen_mock_dataset_config_json)
         mock_config.setdefault("vocab_size", getattr(config.tokenizer, "vocab_size", None))
+        batch_options = {"count", "target_tokens", "alignment", "pack_policy", "seed"}
+        if mock_config.get("mode") == "distribution" and (
+            mock_config.get("type") in ("fix", "uniform", "grouped")
+            or batch_options.intersection(mock_config)
+        ):
+            return _BatchMockSource(mock_config)
         return MockSFTLowLevelDataset(**mock_config)
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
@@ -880,7 +924,11 @@ class MockVarlenDataset(MockSFTDataset):
 
         # The low-level dataset returns ``length`` content tokens. Appending
         # EOD provides the extra target so the next-token shift preserves length.
-        raw = self.dataset[int(self.indices[idx % len(self.indices)])]
+        if isinstance(self.dataset, _BatchMockSource):
+            length = self.batch_lengths[idx]
+            raw = np.arange(length, dtype=np.int64) % (self.dataset.vocab_size - 1) + 1
+        else:
+            raw = self.dataset[int(self.indices[idx % len(self.indices)])]
 
         # MockVarlenDataset only implements the THD (packed) path; SBHD
         # validation is a real-data numerical-reference mode (guarded against
