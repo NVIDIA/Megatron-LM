@@ -132,6 +132,7 @@ def test_packed_schedule_pipeline_cp_and_hybrid_sp(dynamic_cp, cp_size, hybrid):
                 num_moe_experts=4,
                 moe_router_topk=2,
                 moe_aux_loss_coeff=0.01,
+                moe_token_dispatcher_type="alltoall",
                 sequence_parallel=True,
                 tensor_model_parallel_size=2,
                 context_parallel_size=cp_size,

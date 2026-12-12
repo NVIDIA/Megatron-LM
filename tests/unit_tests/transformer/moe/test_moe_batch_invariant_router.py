@@ -218,6 +218,7 @@ class TestTrainingAndInferenceRouters:
             moe_router_enable_expert_bias=True,
             moe_router_topk_scaling_factor=scaling_factor,
             moe_router_dtype="fp32",
+            moe_token_dispatcher_type="alltoall",
             add_bias_linear=False,
             bf16=True,
             params_dtype=torch.bfloat16,

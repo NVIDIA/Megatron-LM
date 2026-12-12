@@ -250,6 +250,7 @@ class TestFp4DenseMxfp8Model:
                 moe_ffn_hidden_size=128,
                 moe_router_topk=2,
                 moe_grouped_gemm=True,
+                moe_token_dispatcher_type="alltoall",
             )
         kwargs.update(overrides)
         config = TransformerConfig(**kwargs)

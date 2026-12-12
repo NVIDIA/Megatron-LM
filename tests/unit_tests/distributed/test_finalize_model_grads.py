@@ -172,6 +172,7 @@ class TestUpdateRouterQBBeta:
             hidden_size=12,
             num_attention_heads=4,
             num_moe_experts=num_experts,
+            moe_token_dispatcher_type="alltoall",
             use_cpu_initialization=True,
             moe_router_load_balancing_type="quantile_balancing",
             moe_router_score_function="softmax",

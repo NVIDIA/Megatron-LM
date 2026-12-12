@@ -958,6 +958,7 @@ def _moe_config(**overrides):
         moe_aux_loss_coeff=0.01,
         moe_router_dtype="fp32",
         moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
         gated_linear_unit=True,
         activation_func=F.silu,
         bias_activation_fusion=True,
@@ -1311,11 +1312,11 @@ class TestMoEModules:
         not (HAVE_TE_ROUTER and moe_utils.fused_topk_with_score_function_supports_topk_indices),
         reason="TE dense fused router output is not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("expert_bias", [False, True], ids=["no_bias", "bias"])
     @pytest.mark.single_rank
     def test_topk_router_dense_indices_replays(self, backend, expert_bias):
-        """With TE dense fused output, flex deepep/ncclep routers return dense int64
+        """With TE dense fused output, flex ncclep routers return dense int64
         [tokens, topk] indices next to compact [tokens, topk] probs gathered at the indices, and
         count expert loads from the indices."""
         self._init()
@@ -1353,7 +1354,7 @@ class TestMoEModules:
         ),
         reason="TE fused_topk_with_aux_loss_scores is not available",
     )
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
+    @pytest.mark.parametrize("backend", ["ncclep"])
     @pytest.mark.parametrize("router_dtype", ["fp32", None], ids=["fp32_logits", "bf16_logits"])
     def test_topk_router_fused_aux_scores_replays(self, backend, router_dtype):
         """moe_router_fused_aux_scores: one TE kernel for top-k, aux-loss scores and both
@@ -1594,6 +1595,7 @@ class TestMoEModules:
             moe_router_enable_expert_bias=True,
             moe_router_dtype="fp32",
             moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
             activation_func=F.silu if gated else squared_relu,
             gated_linear_unit=gated,
             add_bias_linear=False,
@@ -1640,6 +1642,7 @@ class TestMoEModules:
             moe_router_enable_expert_bias=True,
             moe_router_dtype="fp32",
             moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
             activation_func=squared_relu,
             add_bias_linear=False,
             bf16=True,
@@ -1806,6 +1809,7 @@ class TestMoEModules:
             num_attention_heads=4,
             num_moe_experts=4,
             moe_router_topk=2,
+            moe_token_dispatcher_type="alltoall",
             moe_shared_expert_intermediate_size=256,
             activation_func=F.silu,
             gated_linear_unit=True,
@@ -2282,6 +2286,7 @@ class TestMoEModules:
                 marks=pytest.mark.single_rank,
             ),
             pytest.param("alltoall", 2, {"moe_permute_fusion": HAVE_TE_PERMUTE}, id="alltoall-ep2"),
+            # DeepEP v1 is deprecated but still runs; keep this replay until its code is removed.
             pytest.param(
                 "flex",
                 2,

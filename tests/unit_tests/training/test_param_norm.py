@@ -38,6 +38,7 @@ def _build_tiny_moe_gpt(
         moe_shared_expert_intermediate_size=None if add_bias_linear else 16,
         moe_router_topk=1,
         moe_router_pre_softmax=True,
+        moe_token_dispatcher_type="alltoall",
         tensor_model_parallel_size=tensor_parallel_size,
         expert_model_parallel_size=expert_parallel_size,
         expert_tensor_parallel_size=expert_tensor_parallel_size,

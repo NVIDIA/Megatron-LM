@@ -1701,7 +1701,14 @@ def validate_args(args, defaults={}):
             )
 
     if args.fake_process_group:
-        assert args.moe_token_dispatcher_type != "flex", "Fake process group is not supported with flex token dispatcher."
+        # An unset dispatcher means flex for MoE models (see TransformerConfig).
+        uses_flex = args.moe_token_dispatcher_type == "flex" or (
+            args.moe_token_dispatcher_type is None and args.num_experts
+        )
+        assert not uses_flex, (
+            "Fake process group is not supported with flex token dispatcher, the default for MoE "
+            "models; set --moe-token-dispatcher-type alltoall."
+        )
         # Disable gloo process groups for fake process group
         args.use_gloo_process_groups = False
         warn_rank_0('use_gloo_process_groups is set to False for fake process group.')

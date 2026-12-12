@@ -2717,6 +2717,7 @@ class TestMultiTokenPrediction:
         args.context_parallel_size = cp
         args.position_embedding_type = 'rope'
         args.num_experts = 8
+        args.moe_token_dispatcher_type = "alltoall"
         args.train_iters = 1
         args.ckpt_format = 'torch_dist'
         args.moe_router_topk = 2
@@ -4202,6 +4203,7 @@ class TestMultiTokenPredictionHybrid:
             moe_router_topk=2,
             moe_aux_loss_coeff=0.01,
             moe_grouped_gemm=True,
+            moe_token_dispatcher_type="alltoall",
             add_bias_linear=False,
             use_cpu_initialization=True,
             hidden_dropout=0.0,

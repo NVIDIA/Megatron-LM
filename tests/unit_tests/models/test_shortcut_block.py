@@ -41,6 +41,7 @@ def _shortcut_config(*, parallel: bool = False, wide_residual: WideResidualConfi
         moe_shortcut_connection=True,
         moe_shortcut_post_norm=True,
         moe_shortcut_parallel=parallel,
+        moe_token_dispatcher_type="alltoall",
         add_bias_linear=False,
         wide_residual=wide_residual,
     )

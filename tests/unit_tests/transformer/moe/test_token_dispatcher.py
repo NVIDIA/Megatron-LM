@@ -30,7 +30,6 @@ from megatron.core.transformer.moe.moe_utils import get_capacity, pad_routing_ma
 from megatron.core.transformer.moe.token_dispatcher import (
     MoEAlltoAllTokenDispatcher,
     MoEFlexTokenDispatcher,
-    _DeepepManager,
     _HybridEPManager,
     _NCCLEPManager,
 )
@@ -706,12 +705,6 @@ class TestAllgatherDispatcher:
         container.dispatcher_dropless_test()
 
 
-def is_deep_ep_available():
-    from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP
-
-    return HAVE_DEEP_EP
-
-
 def is_deep_ep_v2_available():
     from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP_V2
 
@@ -736,6 +729,7 @@ def test_hybridep_pad_uneven_dispatch_inputs_metadata(monkeypatch):
         num_attention_heads=4,
         num_moe_experts=4,
         moe_router_topk=2,
+        moe_token_dispatcher_type="alltoall",
         moe_hybridep_pad_uneven_dispatch_inputs=True,
     )
     manager.moe_expert_rank_capacity_factor = None
@@ -955,6 +949,25 @@ def test_ncclep_dispatch_guard_names_the_right_remedy(monkeypatch, is_thd):
     message = str(excinfo.value)
     assert ("max_seq_length_per_sample" in message) is is_thd
     assert ("first microbatch" in message) is not is_thd
+
+
+def test_ncclep_rejects_a_larger_later_microbatch(monkeypatch):
+    """Non-packed buffers keep the first microbatch's per-rank token bound. A later, larger
+    microbatch, such as a larger evaluation microbatch, is rejected, and the error names the
+    alltoall opt-out of the flex/ncclep default."""
+    bootstrapped = []
+    monkeypatch.setattr(token_dispatcher, "is_nccl_ep_bootstrapped", lambda: bool(bootstrapped))
+    monkeypatch.setattr(
+        token_dispatcher, "ensure_nccl_ep_bootstrapped", lambda *a, **kw: bootstrapped.append(kw)
+    )
+    manager = _ncclep_manager_stub()
+    manager.num_local_tokens = 100  # the first (training) microbatch
+    manager._ensure_bootstrap()
+    assert manager._max_tokens_per_rank == 128
+
+    with pytest.raises(RuntimeError, match="moe_token_dispatcher_type='alltoall'"):
+        manager.dispatch(torch.zeros(192, manager.hidden_dim))
+    assert len(bootstrapped) == 1
 
 
 def test_hybridep_sparse_fallback_marks_empty_routes_invalid(monkeypatch):
@@ -1207,15 +1220,14 @@ def test_flex_dense_metadata_preserves_invalid_routes():
     assert expanded_probs.shape == (2, 4, 2)
 
 
-@pytest.mark.parametrize("backend", ["deepep", "ncclep"])
-def test_flex_dense_metadata_expands_compact_probs(backend):
-    """deepep/ncclep: dense indices arrive with compact [num_tokens, topk] probs, which are
+def test_flex_dense_metadata_expands_compact_probs():
+    """ncclep: dense indices arrive with compact [num_tokens, topk] probs, which are
     expanded like the indices, one copy per expert-TP rank."""
     dispatcher = object.__new__(MoEFlexTokenDispatcher)
     dispatcher.tp_size = 2
     dispatcher.ep_size = 2
     dispatcher.num_local_experts = 2
-    dispatcher.config = SimpleNamespace(moe_flex_dispatcher_backend=backend)
+    dispatcher.config = SimpleNamespace(moe_flex_dispatcher_backend="ncclep")
     routing_map = torch.tensor([[0, 3], [3, 1]], dtype=torch.int64)
     probs = torch.tensor([[0.6, 0.4], [0.7, 0.3]])
 
@@ -1225,11 +1237,10 @@ def test_flex_dense_metadata_expands_compact_probs(backend):
     assert torch.equal(expanded_probs, torch.tensor([[0.6, 0.6, 0.4, 0.4], [0.7, 0.7, 0.3, 0.3]]))
 
 
-@pytest.mark.parametrize("manager_cls", [_DeepepManager, _NCCLEPManager])
-def test_dense_required_manager_takes_compact_probs(manager_cls):
+def test_dense_required_manager_takes_compact_probs():
     """The manager takes the router's compact per-route probs as they are, with the dense
     indices as int64, and rejects full-width probs next to dense indices."""
-    manager = object.__new__(manager_cls)
+    manager = object.__new__(_NCCLEPManager)
     manager.num_experts = 4
     manager.router_topk = 2
     manager.capacity_factor = None
@@ -1283,8 +1294,8 @@ def test_hybridep_dispatch_passes_dense_routing_metadata(monkeypatch):
 
 
 @pytest.mark.skipif(
-    not is_deep_ep_available() and not is_deep_ep_v2_available() and not is_hybrid_ep_available(),
-    reason="Deep EP, Deep EP v2 and Hybrid EP are not available",
+    not is_deep_ep_v2_available() and not is_hybrid_ep_available() and not is_nccl_ep_available(),
+    reason="Deep EP v2, Hybrid EP and NCCL EP are not available",
 )
 class TestFlexDispatcher:
     def setup_method(self, method):
@@ -1338,11 +1349,8 @@ class TestFlexDispatcher:
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.internal
-    @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
-    def test_dense_required_backend_forward_backward(self, backend):
-        if backend == "deepep" and not is_deep_ep_available():
-            pytest.skip("Deep EP is not available")
-        if backend == "ncclep" and not is_nccl_ep_available():
+    def test_dense_required_backend_forward_backward(self):
+        if not is_nccl_ep_available():
             pytest.skip("NCCL EP is not available")
         if not fused_topk_with_score_function_supports_topk_indices:
             pytest.skip("Dense TE routing output is not available")
@@ -1356,7 +1364,7 @@ class TestFlexDispatcher:
             moe_router_load_balancing_type="aux_loss",
             moe_token_dispatcher_type="flex",
             moe_router_fusion=True,
-            moe_flex_dispatcher_backend=backend,
+            moe_flex_dispatcher_backend="ncclep",
             hidden_size=1024,
             test_dtype=torch.bfloat16,
         )
@@ -1366,9 +1374,7 @@ class TestFlexDispatcher:
     @pytest.mark.internal
     @pytest.mark.parametrize("tp_size,ep_size", [(1, 8), (8, 1), (4, 2)])
     @pytest.mark.parametrize("permute_fusion", permute_fusion_params)
-    @pytest.mark.parametrize(
-        "moe_flex_dispatcher_backend", ["deepep", "deepepv2", "hybridep", "ncclep"]
-    )
+    @pytest.mark.parametrize("moe_flex_dispatcher_backend", ["deepepv2", "hybridep", "ncclep"])
     @pytest.mark.parametrize("moe_permute_fusion_into_hybridep", [True, False])
     def test_forward_backward(
         self,
@@ -1378,8 +1384,6 @@ class TestFlexDispatcher:
         moe_flex_dispatcher_backend,
         moe_permute_fusion_into_hybridep,
     ):
-        if moe_flex_dispatcher_backend == "deepep" and not is_deep_ep_available():
-            pytest.skip("Deep EP is not available")
         if moe_flex_dispatcher_backend == "deepepv2" and not is_deep_ep_v2_available():
             pytest.skip("Deep EP v2 is not available")
         if moe_flex_dispatcher_backend == "hybridep" and not is_hybrid_ep_available():

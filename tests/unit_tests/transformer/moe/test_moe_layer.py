@@ -57,6 +57,7 @@ def _megakernel_moe_layer(monkeypatch, backend, **config_overrides):
         activation_func=torch.nn.functional.silu,
         gradient_accumulation_fusion=True,
         moe_megakernel_backend="mok",
+        moe_token_dispatcher_type="alltoall",
         add_bias_linear=False,
         bf16=True,
         use_cpu_initialization=True,
@@ -96,6 +97,7 @@ def _moe_transformer_layer(monkeypatch, backend=None, num_experts=4, **config_ov
     if backend is not None:
         config_overrides["moe_megakernel_backend"] = "mok"
         monkeypatch.setattr(moe_layer_module, "build_megakernel_backend", lambda **kwargs: backend)
+    config_overrides.setdefault("moe_token_dispatcher_type", "alltoall")
     config = TransformerConfig(
         num_layers=1,
         hidden_size=128,
@@ -141,7 +143,7 @@ class TestMoELayerInit:
         Utils.initialize_model_parallel(1, 1)
         try:
             model_parallel_cuda_manual_seed(123)
-            config = TransformerConfig(
+            kwargs = dict(
                 num_layers=1,
                 hidden_size=128,
                 num_attention_heads=4,
@@ -149,6 +151,11 @@ class TestMoELayerInit:
                 add_bias_linear=False,
                 use_cpu_initialization=True,
             )
+            default = TransformerConfig(**kwargs)
+            assert default.moe_token_dispatcher_type == "flex"
+            assert default.moe_flex_dispatcher_backend == "ncclep"
+            # NCCL EP needs expert TP x EP > 1, so build this single-rank layer on alltoall.
+            config = TransformerConfig(**kwargs, moe_token_dispatcher_type="alltoall")
             submodules = get_submodules(
                 get_gpt_layer_with_transformer_engine_submodules(num_experts=2).mlp
             )
@@ -179,6 +186,7 @@ class TestMoELayerInit:
                 activation_func=torch.nn.functional.silu,
                 gradient_accumulation_fusion=True,
                 moe_megakernel_backend="mok",
+                moe_token_dispatcher_type="alltoall",
                 add_bias_linear=False,
                 bf16=True,
                 use_cpu_initialization=True,
@@ -614,6 +622,7 @@ class TestInterleaveTransformerBlock:
             moe_ffn_hidden_size=256,
             use_cpu_initialization=True,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             add_bias_linear=False,
         )
         self.parallel_transformer_block = TransformerBlock(

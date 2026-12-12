@@ -204,6 +204,7 @@ def _config(**overrides):
         attention_dropout=0.0,
         hidden_dropout=0.0,
         deterministic_mode=True,
+        moe_token_dispatcher_type="alltoall",
     )
     kwargs.update(overrides)
     return TransformerConfig(**kwargs)
