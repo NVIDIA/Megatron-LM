@@ -309,7 +309,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_tensor_parallel_kernels.py",),
         kind="triton",
         notes="Embedding weight gradient added into main_grad from sorted per-token partial sums "
-        "in a fixed order; bit-identical to PyTorch's embedding backward followed by main_grad.add_.",
+        "in a fixed order, or compact native backward and identical row stores for short microbatches; "
+        "bit-identical to PyTorch's embedding backward followed by main_grad.add_.",
     ),
     KernelEntry(
         name="fused_moe_residual_add",

@@ -16,7 +16,10 @@ from megatron.core.fusions.fused_embedding_wgrad import (
     accumulate_embedding_wgrad,
     can_accumulate_embedding_wgrad,
 )
-from megatron.core.tensor_parallel.layers import VocabParallelEmbedding
+from megatron.core.tensor_parallel.layers import (
+    EmbeddingWithGradAccumulationFusion,
+    VocabParallelEmbedding,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import init_method_normal
@@ -58,6 +61,71 @@ def _assert_same_bits(actual, expected):
     assert actual.dtype == expected.dtype and actual.shape == expected.shape
     mismatch = actual.view(torch.uint8) != expected.view(torch.uint8)
     assert not bool(mismatch.any()), f"{int(mismatch.sum())} bytes differ"
+
+
+def test_short_embedding_backward_avoids_vocab_sized_temporary():
+    """A short microbatch must not allocate a dense vocabulary-sized weight gradient."""
+    ids = torch.arange(1024, device="cuda") % 37
+    weight = torch.nn.Parameter(torch.zeros(VOCAB, 128, device="cuda", dtype=torch.bfloat16))
+    weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+    grad = torch.randn(1024, 128, device="cuda", dtype=torch.bfloat16)
+    expected = torch.ops.aten.embedding_dense_backward(grad, ids, VOCAB, -1, False).float()
+    # Warm the backward and allocator before measuring its live temporary storage.
+    EmbeddingWithGradAccumulationFusion.apply(ids, weight).backward(grad)
+    weight.main_grad.zero_()
+    output = EmbeddingWithGradAccumulationFusion.apply(ids, weight)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    live = torch.cuda.memory_allocated()
+    output.backward(grad)
+    torch.cuda.synchronize()
+    peak = torch.cuda.max_memory_allocated() - live
+    _assert_same_bits(weight.main_grad, expected)
+    assert peak < weight.numel() * weight.element_size() // 2
+
+
+@pytest.mark.parametrize(
+    "num_tokens,kind,grad_dtype",
+    [
+        (1, "same", torch.bfloat16),
+        (127, "few", torch.float32),
+        (1024, "same", torch.bfloat16),
+        (3072, "few", torch.bfloat16),
+    ],
+)
+def test_short_embedding_accumulates_like_dense_backward(num_tokens, kind, grad_dtype):
+    """Compact IDs must preserve native duplicate-token summation and low-precision rounding."""
+    torch.manual_seed(17)
+    ids = _token_ids(kind, num_tokens).view(1, num_tokens)
+    weight = torch.nn.Parameter(torch.zeros(VOCAB, 128, device="cuda", dtype=grad_dtype))
+    weight.main_grad = torch.randn(VOCAB, 128, device="cuda")
+    expected = weight.main_grad.clone()
+    for _ in range(2):
+        grad = torch.randn(128, 1, num_tokens, device="cuda", dtype=grad_dtype).permute(1, 2, 0)
+        assert not grad.is_contiguous() or num_tokens == 1
+        expected.add_(torch.ops.aten.embedding_dense_backward(grad, ids, VOCAB, -1, False))
+        EmbeddingWithGradAccumulationFusion.apply(ids, weight).backward(grad)
+        _assert_same_bits(weight.main_grad, expected)
+        assert weight.grad is None and weight.grad_added_to_main_grad
+
+
+@pytest.mark.parametrize("grad_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("subnormal_source", ["main_grad", "grad"])
+def test_short_embedding_preserves_subnormal_values(grad_dtype, subnormal_source):
+    """Adding duplicate-token rows must retain the subnormals that native add_ preserves."""
+    ids = torch.tensor([5, 5], device="cuda")
+    weight = torch.nn.Parameter(torch.zeros(128, 8, device="cuda", dtype=grad_dtype))
+    weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+    tiny = torch.finfo(torch.float32).tiny
+    if subnormal_source == "main_grad":
+        weight.main_grad[5].fill_(tiny / 2)
+    grad = torch.full(
+        (2, 8), tiny / 4 if subnormal_source == "grad" else 0, device="cuda", dtype=grad_dtype
+    )
+    expected = weight.main_grad.clone()
+    expected.add_(torch.ops.aten.embedding_dense_backward(grad, ids, 128, -1, False))
+    EmbeddingWithGradAccumulationFusion.apply(ids, weight).backward(grad)
+    _assert_same_bits(weight.main_grad, expected)
 
 
 @pytest.mark.parametrize("kind", ["uniform", "zipf", "few", "runs", "same", "edges"])
