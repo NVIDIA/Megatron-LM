@@ -1,9 +1,13 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import GDPPackedTrainingPlan
 
 
 @dataclass
@@ -49,6 +53,9 @@ class PackedSeqParams:
         cu_seqlens_q_padded[-1] == max_seqlen then this additional sequence index will not be
         included.
         """
+        # Ordinary copies start with a fresh plan. Local graph capture explicitly
+        # binds the recorded fixed layout to its own offset buffer.
+        self._gdp_packed_plan: "GDPPackedTrainingPlan | None" = None
         if self.local_cp_size is not None:
             resolve_cp_group(None, self)
         cu_seqlens = (
