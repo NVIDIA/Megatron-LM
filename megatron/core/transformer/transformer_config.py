@@ -1268,6 +1268,10 @@ class TransformerConfig(ModelParallelConfig):
     moe_apply_probs_on_input: bool = False
     """Apply probs on input of experts instead of applying after activation and glu."""
 
+    moe_combine_in_fp32: bool = False
+    """Apply router weights during MoE token combine (unpermute) instead of inside the expert MLP,
+    multiplying and summing expert outputs in FP32 before casting back to the model dtype."""
+
     moe_latent_size: Optional[int] = None
     """Latent projection dimension for MoE. If None, MoE latent projections are not used."""
 
@@ -2756,6 +2760,10 @@ class TransformerConfig(ModelParallelConfig):
                     )
 
         if self.moe_training_matches_inference:
+            if self.moe_combine_in_fp32:
+                raise ValueError(
+                    "moe_training_matches_inference is incompatible with moe_combine_in_fp32."
+                )
             if self.transformer_impl != "inference_optimized":
                 raise ValueError(
                     "moe_training_matches_inference requires "
@@ -3083,6 +3091,7 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_hybridep_pad_uneven_dispatch_inputs": False,
                 "moe_token_dropping": False,
                 "moe_apply_probs_on_input": False,
+                "moe_combine_in_fp32": False,
             }
             for name, value in required_values.items():
                 require(getattr(self, name) == value, f"{name}={value!r}")
@@ -3176,6 +3185,8 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError("MOK requires add_bias_linear=False")
             if self.moe_apply_probs_on_input:
                 raise ValueError("MOK does not support moe_apply_probs_on_input")
+            if self.moe_combine_in_fp32:
+                raise ValueError("MOK does not support moe_combine_in_fp32")
             if self.glu_linear_offset != 0.0:
                 raise ValueError("MOK requires glu_linear_offset=0.0")
             if self.activation_func_tanh_clamp_scale is not None:
@@ -4918,6 +4929,29 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     f"Token dispatcher type: {self.moe_token_dispatcher_type} does not support "
                     f"variable sequence length, please use alltoall dispatcher instead."
+                )
+
+        if self.moe_combine_in_fp32:
+            if self.moe_router_dtype != "fp32":
+                raise ValueError(
+                    "moe_combine_in_fp32 requires moe_router_dtype='fp32', "
+                    f"got {self.moe_router_dtype!r}."
+                )
+            if self.moe_token_dispatcher_type != "alltoall":
+                raise ValueError(
+                    "moe_combine_in_fp32 is only supported with "
+                    "moe_token_dispatcher_type='alltoall', "
+                    f"got {self.moe_token_dispatcher_type!r}."
+                )
+            if self.moe_permute_fusion:
+                raise ValueError("moe_combine_in_fp32 is not supported with moe_permute_fusion.")
+            if self.moe_apply_probs_on_input:
+                raise ValueError(
+                    "moe_combine_in_fp32 cannot be combined with moe_apply_probs_on_input."
+                )
+            if self.use_transformer_engine_op_fuser:
+                raise ValueError(
+                    "moe_combine_in_fp32 is not supported with use_transformer_engine_op_fuser."
                 )
 
         if self.moe_permute_fusion:

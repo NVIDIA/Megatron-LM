@@ -2341,6 +2341,64 @@ class TestMoEModules:
             finally:
                 torch.utils.deterministic.fill_uninitialized_memory = prev_fill
 
+    @pytest.mark.parametrize(
+        "grouped_gemm",
+        [
+            pytest.param(False, id="sequential_mlp"),
+            pytest.param(
+                True,
+                id="te_grouped_mlp",
+                marks=pytest.mark.skipif(not HAVE_TE, reason="TE is required for TEGroupedMLP"),
+            ),
+        ],
+    )
+    def test_moe_layer_combine_in_fp32_replays(self, grouped_gemm):
+        """MoELayer with ``moe_combine_in_fp32=True`` applies FP32 router weights during
+        AlltoAll ``unpermute`` and replays outputs and router/expert gradients bit-exactly."""
+        self._init(ep=1)
+        seeded()
+        config = _moe_config(
+            moe_token_dispatcher_type="alltoall",
+            expert_model_parallel_size=1,
+            moe_grouped_gemm=grouped_gemm,
+            moe_combine_in_fp32=True,
+            moe_permute_fusion=False,
+            moe_router_load_balancing_type="none",
+            moe_aux_loss_coeff=0.0,
+        )
+        if grouped_gemm:
+            mlp_spec = get_gpt_layer_with_transformer_engine_spec(
+                num_experts=8, moe_grouped_gemm=True
+            ).submodules.mlp
+        else:
+            mlp_spec = get_gpt_layer_local_submodules(num_experts=8, moe_grouped_gemm=False).mlp
+        layer = MoELayer(config, get_submodules(mlp_spec)).cuda()
+        layer.set_layer_number(0)
+        if grouped_gemm:
+            assert isinstance(layer.experts, TEGroupedMLP)
+            assert not layer.experts._with_fused_impl
+        else:
+            assert isinstance(layer.experts, SequentialMLP)
+
+        hidden = torch.randn(2048, 2, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        grad_output = torch.randn_like(hidden)
+        with deterministic_algorithms(True):
+            outputs, grads = assert_module_replays_bit_exact(
+                layer,
+                (hidden,),
+                replays=3,
+                grad_output=grad_output,
+                contention=True,
+                what=f"MoELayer[alltoall, moe_combine_in_fp32, grouped_gemm={grouped_gemm}]",
+            )
+        assert layer.token_dispatcher.probs is None
+        router_grad_keys = [name for name in grads if "router" in name]
+        assert router_grad_keys, "backward must produce router gradients via FP32 combine"
+        for name in router_grad_keys:
+            assert grads[name].abs().max().item() > 0, f"zero router gradient for {name}"
+        for tensor in (*outputs.values(), *grads.values()):
+            assert torch.isfinite(tensor).all()
+
     @pytest.mark.parametrize("recompute", [False, True], ids=["no_recompute", "moe_recompute"])
     @pytest.mark.single_rank
     def test_moe_layer_replay_topk_idx_replays(self, recompute):
