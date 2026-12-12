@@ -1055,17 +1055,31 @@ def test_run_async_sched_forward_primer(is_valid):
 
 @pytest.mark.parametrize(
     "mode, expected_order",
-    [(AsyncScheduleMode.LEGACY, ["base", "mtp"]), (AsyncScheduleMode.ASYNC, ["mtp", "base"])],
+    [
+        (AsyncScheduleMode.LEGACY, ["init", "base", "mtp"]),
+        (AsyncScheduleMode.ASYNC, ["mtp", "init", "base"]),
+    ],
 )
 def test_dummy_forward_matches_mode_forward_order(mode, expected_order):
-    """Real and idle EP ranks issue MTP and base collectives in the same order."""
+    """Real and idle EP ranks issue MTP, init and base collectives in the same order.
+
+    Context init can run blocking host-side EP collectives (the NCCL dispatcher's batch
+    sync, the token-capacity decode-only sync), so its position relative to the MTP
+    passes' MoE collectives must match the real step's: legacy steps run
+    init -> forward -> MTP, async steps run the pending forward's MTP before init.
+    """
     context = _make_async_sched_context()
     context.config.async_sched_mode = mode
     controller = _make_async_sched_controller(context)
     input_ids = torch.tensor([[1]])
     position_ids = torch.tensor([[0]])
     order = []
-    controller._dynamic_step_context_init = mock.Mock(return_value=(input_ids, position_ids, None))
+
+    def init(**_):
+        order.append("init")
+        return input_ids, position_ids, None
+
+    controller._dynamic_step_context_init = mock.Mock(side_effect=init)
     controller._run_dummy_base_forward = mock.Mock(side_effect=lambda *_: order.append("base"))
     controller._run_dummy_serial_mtp_forward = mock.Mock(side_effect=lambda: order.append("mtp"))
 
@@ -1077,32 +1091,103 @@ def test_dummy_forward_matches_mode_forward_order(mode, expected_order):
 
 @pytest.mark.parametrize(
     "num_speculative_tokens, ep_size, expected_order",
-    [(0, 2, ["base"]), (2, 1, ["base"]), (2, 2, ["mtp", "base"])],
+    [(0, 2, ["init", "base"]), (2, 1, ["init", "base"]), (2, 2, ["mtp", "init", "base"])],
 )
 def test_async_sched_primer_matches_dummy_mtp_order(
     num_speculative_tokens, ep_size, expected_order
 ):
-    """An EP primer inserts dummy MTP collectives only when its peers do."""
+    """An EP primer inserts dummy MTP collectives only when its peers do, before init.
+
+    Peers with a pending forward run its MTP before their init, so the primer's mirror
+    must also precede its init (and any host-side EP sync the init issues).
+    """
     context = _make_async_sched_context(total_request_count=1)
     model_config = SimpleNamespace(
         params_dtype=torch.float32,
         expert_model_parallel_size=ep_size,
         num_moe_experts=4 if ep_size > 1 else None,
         moe_enable_routing_replay=False,
+        moe_pad_experts_for_cuda_graph_inference=False,
     )
     controller = _make_async_sched_controller(context, model_config)
     controller.num_speculative_tokens = num_speculative_tokens
     controller._async_sched_forward = AsyncScheduleForwardState()
-    controller._dynamic_step_context_init = mock.Mock(
-        return_value=(torch.tensor([[1]]), torch.tensor([[0]]), "bookkeeping")
-    )
     order = []
+
+    def init(**_):
+        order.append("init")
+        return torch.tensor([[1]]), torch.tensor([[0]]), "bookkeeping"
+
+    controller._dynamic_step_context_init = mock.Mock(side_effect=init)
     controller._run_dummy_serial_mtp_forward = mock.Mock(side_effect=lambda: order.append("mtp"))
     controller._run_async_sched_forward = mock.Mock(side_effect=lambda *_: order.append("base"))
 
     controller._run_async_sched_forward_primer()
 
     assert order == expected_order
+
+
+@pytest.mark.parametrize("graphed", [True, False], ids=["graphed", "eager"])
+def test_async_sched_mtp_mirror_pads_experts_by_previous_graph_decision(graphed):
+    """Consecutive dummy steps and a primer pad experts as the previous step's init did.
+
+    The mirror runs before its step's init and stands in for the previous forward's MTP,
+    which a serving peer runs with the expert padding of its previous init. Padded and
+    dropless MoE dispatch issue different collectives (only dropless gathers token counts),
+    so the mirror must follow the saved graph decision, not the context's graph flag, which
+    the previous dummy step's reset cleared.
+    """
+    context = _make_async_sched_context(total_request_count=1)
+    graph_flag = [False]
+    context.using_cuda_graph_this_step = lambda: graph_flag[0]
+    context.reset = mock.Mock(side_effect=lambda **_: graph_flag.__setitem__(0, False))
+    model_config = SimpleNamespace(
+        params_dtype=torch.float32,
+        expert_model_parallel_size=2,
+        num_moe_experts=4,
+        moe_router_topk=2,
+        moe_enable_routing_replay=False,
+        moe_pad_experts_for_cuda_graph_inference=True,
+    )
+    controller = _make_async_sched_controller(context, model_config)
+    controller._unwrapped_model = SimpleNamespace(config=model_config)
+    controller.num_speculative_tokens = 2
+    controller._moe_dispatch_spans_ranks = lambda: True
+    expert_padding = [not graphed]  # Stale, opposite to the decision.
+    mirror_padding = []
+
+    def init(**_):
+        # As the real init: an EP-synced graph decision, and padding set from it.
+        graph_flag[0] = graphed
+        controller._mtp_resolved_padded_count = 8 if graphed else None
+        expert_padding[0] = graphed
+        return torch.tensor([[1]]), torch.tensor([[0]]), None
+
+    controller._dynamic_step_context_init = mock.Mock(side_effect=init)
+    controller._run_dummy_base_forward = mock.Mock()
+    controller._run_async_sched_forward = mock.Mock()
+    controller._run_dummy_serial_mtp_forward = mock.Mock(
+        side_effect=lambda: mirror_padding.append(expert_padding[0])
+    )
+    controller._mtp_resolved_padded_count = 8 if graphed else None
+
+    def set_padding(model, set_to=False, capacity_factor=None):
+        assert model is controller._unwrapped_model
+        assert capacity_factor == (2.0 if set_to else None)
+        expert_padding[0] = set_to
+
+    with mock.patch(
+        "megatron.core.inference.text_generation_controllers.text_generation_controller."
+        "set_decode_expert_padding",
+        side_effect=set_padding,
+    ):
+        controller.dummy_forward()
+        controller.dummy_forward()
+        assert not graph_flag[0]  # The real reset clears the flag after every dummy step.
+        controller._async_sched_forward = AsyncScheduleForwardState()
+        controller._run_async_sched_forward_primer()
+
+    assert mirror_padding == [graphed] * 3
 
 
 def test_async_sched_router_returns_empty_result_without_active_requests():
