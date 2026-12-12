@@ -2,12 +2,15 @@
 """Tests for selective wide-residual replay and offload ownership."""
 
 import copy
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+import megatron.core.full_cuda_graph as full_cuda_graph
+from megatron.core.full_cuda_graph import FullCudaGraphWrapper, StaticBufferLoader
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
@@ -18,16 +21,19 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
     wide_residual_hybrid_inference_stack_spec,
     wide_residual_hybrid_stack_spec,
 )
+from megatron.core.models.hybrid.shortcut_block import ShortcutMoEBlock
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface,
     PipelineOffloadManager,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.rerun_state_machine import RerunMode, RerunStateMachine
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.tensor_parallel.random import initialize_rng_tracker
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_connection import (
     ResidualBranchOutput,
     ResidualConnection,
@@ -244,6 +250,53 @@ class _MambaMixer(_TransformerBranch):
     pass
 
 
+class _TwoStageMambaMixer(_MambaMixer, TwoStageAttentionLayer):
+    def supports_two_stage_attention(self) -> bool:
+        return True
+
+    def forward_pre_attn_and_core_attn(self, hidden_states, **_kwargs):
+        return F.gelu(self.projection(hidden_states))
+
+    def forward_post_core_attn(self, ssm_output):
+        return ssm_output, None
+
+
+class _ShortcutMoEMLP(nn.Module):
+    """Minimal MoE MLP implementing the ShortcutMoEBlock protocol."""
+
+    def __init__(self, config, *args, **kwargs):
+        super().__init__()
+        del args, kwargs
+        self.router_proj = nn.Linear(config.hidden_size, config.hidden_size)
+        self.expert_proj = nn.Linear(config.hidden_size, config.hidden_size)
+        self.shared_proj = nn.Linear(config.hidden_size, config.hidden_size)
+
+    def route(self, hidden_states, padding_mask=None, packed_seq_params=None):
+        del padding_mask, packed_seq_params
+        return torch.sigmoid(self.router_proj(hidden_states)), None
+
+    def preprocess(
+        self, hidden_states, probs, routing_map, padding_mask=None, packed_seq_params=None
+    ):
+        del routing_map, padding_mask, packed_seq_params
+        return hidden_states, probs
+
+    def dispatch(self, hidden_states, probs):
+        return hidden_states, probs
+
+    def routed_experts_compute(self, hidden_states, probs):
+        return F.gelu(self.expert_proj(hidden_states)) * probs, None
+
+    def combine(self, output):
+        return output
+
+    def shared_experts_compute(self, hidden_states):
+        return F.gelu(self.shared_proj(hidden_states))
+
+    def postprocess(self, combined_output, shared_expert_output):
+        return combined_output + shared_expert_output
+
+
 class _RecordingTransformerLayer(WideResidualTransformerLayer):
     def forward(self, *args, **kwargs):
         self.received_residual_recompute_kwarg = "residual_stream_recompute_context" in kwargs
@@ -405,6 +458,24 @@ def _recording_mamba_spec() -> ModuleSpec:
     spec = _mamba_spec()
     spec.module = _RecordingMambaLayer
     return spec
+
+
+def _two_stage_mamba_spec() -> ModuleSpec:
+    return ModuleSpec(
+        module=WideResidualMambaLayer,
+        submodules=MambaLayerSubmodules(
+            norm=_ConfigNorm, mixer=_TwoStageMambaMixer, mamba_bda=get_bias_dropout_add
+        ),
+    )
+
+
+def _shortcut_moe_spec() -> ModuleSpec:
+    return ModuleSpec(
+        module=WideResidualTransformerLayer,
+        submodules=TransformerLayerSubmodules(
+            pre_mlp_layernorm=_ConfigNorm, mlp=_ShortcutMoEMLP, mlp_bda=get_bias_dropout_add
+        ),
+    )
 
 
 def _assert_matching_gradients(reference: nn.Module, recomputed: nn.Module) -> None:
@@ -1156,3 +1227,127 @@ class TestResidualStreamRecomputeIntegration:
             assert layer._get_residual_connection_for_mlp(operation=operation) is None
         assert not layer.received_residual_recompute_kwarg
         assert hidden_states.grad is not None
+
+    def test_full_iteration_cuda_graph_replay_with_shortcut_and_wide_residual(self):
+        """Capture and replay shortcut MoE + wide residual + residual_stream recompute."""
+        graphed_config = TransformerConfig(
+            num_layers=4,
+            hidden_size=8,
+            num_attention_heads=2,
+            normalization="RMSNorm",
+            hidden_dropout=0.0,
+            bias_dropout_fusion=False,
+            use_cpu_initialization=True,
+            num_moe_experts=2,
+            moe_router_topk=1,
+            moe_token_dispatcher_type="alltoall",
+            moe_pad_expert_input_to_capacity=True,
+            moe_expert_capacity_factor=1.0,
+            moe_shortcut_connection=True,
+            moe_shortcut_post_norm=True,
+            wide_residual=WideResidualConfig(
+                num_streams=3,
+                streamwise_sigmoid_init_scale=0.01,
+                learned_retention=True,
+                retention_init=0.999,
+                retention_max_forget=0.10,
+            ),
+            recompute_granularity="selective",
+            recompute_modules=["residual_stream"],
+            residual_stream_recompute_num_layers=4,
+            cuda_graph_impl="full_iteration",
+        )
+        reference_config = copy.deepcopy(graphed_config)
+        reference_config.cuda_graph_impl = "none"
+        reference_config.recompute_granularity = None
+        reference_config.recompute_modules = ["core_attn"]
+        reference_config.residual_stream_recompute_num_layers = None
+
+        submodules = HybridStackSubmodules(
+            mamba_layer=_two_stage_mamba_spec(), moe_layer=_shortcut_moe_spec()
+        )
+        layer_types = [Symbols.MAMBA, Symbols.MOE, Symbols.MAMBA, Symbols.MOE]
+
+        torch.manual_seed(1234)
+        reference = HybridStack(
+            reference_config,
+            submodules,
+            layer_type_list=layer_types,
+            post_layer_norm=False,
+            pg_collection=_process_groups(),
+        ).cuda()
+        graphed = HybridStack(
+            graphed_config,
+            submodules,
+            layer_type_list=layer_types,
+            post_layer_norm=False,
+            pg_collection=_process_groups(),
+        ).cuda()
+        graphed.load_state_dict(reference.state_dict())
+
+        assert len(graphed.layers) == 2
+        assert all(isinstance(layer, ShortcutMoEBlock) for layer in graphed.layers)
+
+        first_input = torch.randn(4, 2, graphed_config.hidden_size, device="cuda")
+        second_input = torch.randn(4, 2, graphed_config.hidden_size, device="cuda")
+        static_input = first_input.detach().clone().requires_grad_(True)
+
+        def forward_backward_func(**_):
+            graphed.zero_grad(set_to_none=False)
+            if static_input.grad is not None:
+                static_input.grad.zero_()
+            output = graphed(hidden_states=static_input, attention_mask=None)
+            loss = output.square().mean()
+            loss.backward()
+            return [{"loss": loss}]
+
+        step_kwargs = dict(
+            model=[torch.nn.Identity()],
+            data_iterator=None,
+            num_microbatches=1,
+            seq_length=4,
+            forward_only=False,
+        )
+
+        FullCudaGraphWrapper.reset_cuda_graph()
+        StaticBufferLoader.static_buffers = {"training": [], "validation": []}
+        full_cuda_graph._shared_graph_pool = None
+        machine = RerunStateMachine(mode=RerunMode.DISABLED)
+        try:
+            with (
+                patch("megatron.core.full_cuda_graph.get_all_rng_states", return_value={}),
+                patch(
+                    "megatron.core.full_cuda_graph.get_rerun_state_machine", return_value=machine
+                ),
+            ):
+                wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
+                # Eager warmup, then capture on the first input.
+                for _ in range(2):
+                    first_result = wrapper(**step_kwargs)
+                torch.cuda.synchronize()
+                assert FullCudaGraphWrapper.cuda_graph["training"] is not None
+                first_loss = first_result[0]["loss"].detach().clone()
+
+                # Replay the captured graph on a second input.
+                with torch.no_grad():
+                    static_input.copy_(second_input)
+                replayed_result = wrapper(**step_kwargs)
+                torch.cuda.synchronize()
+                replayed_loss = replayed_result[0]["loss"].detach().clone()
+        finally:
+            FullCudaGraphWrapper.reset_cuda_graph()
+            StaticBufferLoader.static_buffers = {"training": [], "validation": []}
+            full_cuda_graph._shared_graph_pool = None
+            torch.cuda.synchronize()
+
+        reference_input = second_input.detach().clone().requires_grad_(True)
+        reference_loss = (
+            reference(hidden_states=reference_input, attention_mask=None).square().mean()
+        )
+        reference_loss.backward()
+
+        assert not torch.allclose(replayed_loss, first_loss)
+        torch.testing.assert_close(replayed_loss, reference_loss)
+        torch.testing.assert_close(static_input.grad, reference_input.grad)
+        assert all(parameter.grad is not None for parameter in graphed.parameters())
+        _assert_matching_gradients(reference, graphed)
