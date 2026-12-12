@@ -2054,3 +2054,33 @@ def test_offload_resident_groups_preserve_forward_chunks(monkeypatch, fraction):
         torch.cuda.synchronize()
         off_interface.reset_instance()
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
+@pytest.mark.parametrize("yarn", [False, True])
+def test_cached_rotary_views_survive_cache_growth_without_a_host_backup(yarn):
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+    from megatron.core.models.common.embeddings.yarn_rotary_pos_embedding import YarnRotaryEmbedding
+
+    cls = YarnRotaryEmbedding if yarn else RotaryEmbedding
+    rope = cls(64, 1.0)
+    rope.get_cached_cos_sin(64, dtype=torch.bfloat16, packed_seq=True)
+    cos, sin = rope.get_cached_cos_sin(19, dtype=torch.bfloat16, packed_seq=True)
+    expected = [t.clone() for t in (cos, sin)]
+    assert torch._C._is_alias_of(cos, rope.cos_cached)
+    assert torch._C._is_alias_of(sin, rope.sin_cached)
+    group = OffloadTensorGroup("core_attn")
+    chunk = _make_warmup_chunk([group])
+    for i, t in enumerate((cos, sin, cos.clone())):
+        group.push_tensor((1, i), t)
+    chunk.bulk_offload_group(group)
+    torch.cuda.current_stream().wait_stream(chunk.d2h_stream)
+
+    new_cos, new_sin = rope.get_cached_cos_sin(128, offset=1, dtype=torch.float32, packed_seq=True)
+    assert not torch._C._is_alias_of(cos, new_cos)
+    assert not torch._C._is_alias_of(sin, new_sin)
+    for i, source in enumerate(expected):
+        actual = group.pop_tensor((1, i))
+        torch.testing.assert_close(actual, source, rtol=0, atol=0)
+    assert isinstance(group.pop_tensor((1, 2)), tuple)
+    assert group.total_offload_bytes == cos.numel() * cos.element_size()
