@@ -1955,6 +1955,45 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         return param_state
 
+    @staticmethod
+    def _grouped_param_sharded_metadata(model_param, sharded_by_data_ptr):
+        """The checkpoint tensors of a parameter that holds one tensor per GEMM, in GEMM order.
+
+        A grouped linear with a single grouped weight or bias holds the tensors of its GEMMs in
+        one parameter, a tensor stacked along dim 0 or a Transformer Engine GroupedTensor, and
+        saves one checkpoint tensor per GEMM whose data is that GEMM's part of the parameter
+        (TEGroupedLinear._split_grouped_checkpoint_tensor), so that the checkpoint is the same as
+        with one parameter per GEMM. Returns None unless the parameter's GEMM tensors are the
+        data of checkpoint tensors in `sharded_by_data_ptr` (keyed by data pointer and shape)
+        and lie one after another in the parameter, as its optimizer state does.
+        """
+        if hasattr(model_param, "split_into_quantized_tensors"):
+            gemm_tensors = model_param.quantized_tensors
+            if gemm_tensors is None:
+                gemm_tensors = model_param.split_into_quantized_tensors()
+        elif model_param.dim() >= 2:
+            gemm_tensors = model_param.unbind(0)
+        else:
+            return None
+        sharded_metadata = []
+        next_data_ptr = None
+        for gemm_tensor in gemm_tensors:
+            if type(gemm_tensor) is not torch.Tensor:
+                return None
+            data_ptr = gemm_tensor.data_ptr()
+            if next_data_ptr is not None and data_ptr != next_data_ptr:
+                return None
+            next_data_ptr = data_ptr + gemm_tensor.numel() * gemm_tensor.element_size()
+            gemm_metadata = sharded_by_data_ptr.get((data_ptr, tuple(gemm_tensor.shape)))
+            if gemm_metadata is None:
+                return None
+            sharded_metadata.append(gemm_metadata)
+        if sum(gemm_metadata.data.numel() for gemm_metadata in sharded_metadata) != (
+            model_param.numel()
+        ):
+            return None
+        return sharded_metadata
+
     def sharded_param_state_fully_reshardable(
         self,
         model_sharded_state_dict: ShardedStateDict,
@@ -2010,8 +2049,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         model_sharded_state_dict, _ = extract_sharded_tensors_and_factories(
             model_sharded_state_dict
         )
+        sharded_by_data_ptr = {}
         for sh_base in nested_values(model_sharded_state_dict):
             param_to_sharded_metadata[get_checkpoint_parameter_id(sh_base.data)] = sh_base
+            if type(sh_base.data) is torch.Tensor and sh_base.data.numel() > 0:
+                data_key = (sh_base.data.data_ptr(), tuple(sh_base.data.shape))
+                sharded_by_data_ptr[data_key] = sh_base
 
         prefix = 'optimizer.state'
         model_space_state = {}
@@ -2045,19 +2088,28 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     param_world_end,
                     bucket_id,
                 ) in buffer.param_index_map.items():
-                    try:
-                        sharded_metadata = param_to_sharded_metadata[id(model_param)]
-                    except KeyError as e:
-                        raise ValueError(
-                            f"Model param {model_param} not in model_sharded_state_dict."
-                            f" Hint: {KEEP_VARS_HINT}"
-                        ) from e
-                    assert (
-                        sharded_metadata.flattened_range is None
-                    ), f"Flattened model tensor not supported ({sharded_metadata})"
-
-                    # Note: replica_id is exactly the same as in the model param
-                    replica_id = sharded_metadata.replica_id
+                    if id(model_param) in param_to_sharded_metadata:
+                        grouped = False
+                        param_metadata = [param_to_sharded_metadata[id(model_param)]]
+                    else:
+                        # A grouped parameter saves its state as one tensor per GEMM, under the
+                        # keys and offsets of the per-GEMM checkpoint tensors.
+                        grouped = True
+                        param_metadata = self._grouped_param_sharded_metadata(
+                            model_param, sharded_by_data_ptr
+                        )
+                        if param_metadata is None:
+                            raise ValueError(
+                                f"Model param {model_param} not in model_sharded_state_dict."
+                                f" Hint: {KEEP_VARS_HINT}"
+                            )
+                    for sharded_metadata in param_metadata:
+                        assert (
+                            sharded_metadata.flattened_range is None
+                        ), f"Flattened model tensor not supported ({sharded_metadata})"
+                    split_sizes = [
+                        sharded_metadata.data.numel() for sharded_metadata in param_metadata
+                    ]
 
                     # Adjust indices to account for stripped bucket-end padding.
                     # param_world_start/end are indices in the buffer (with padding),
@@ -2074,7 +2126,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             # Numel unpadded is not needed.
                             continue
                         assert adjusted_end <= world_tensors[state_key].numel(), (
-                            f"'{sharded_metadata.key}' range [{adjusted_start}, {adjusted_end})"
+                            f"'{param_metadata[0].key}' range [{adjusted_start}, {adjusted_end})"
                             f" runs past the coalesced buffer"
                             f" ({world_tensors[state_key].numel()} elements);"
                             f" bucket-padding adjustment is wrong."
@@ -2085,17 +2137,25 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             len(state_ten),
                             param_world_end - param_world_start,
                         )
-                        state_ten = state_ten.reshape(sharded_metadata.data.shape)
-                        replace_kwargs = dict(
-                            key=f'{prefix}.{state_key}.{sharded_metadata.key}',
-                            data=state_ten,
-                            dtype=state_ten.dtype,
-                            replica_id=replica_id,
-                        )
-                        if isinstance(sharded_metadata, ShardedTensorFactory):
-                            replace_kwargs.pop('dtype')
-                        tensors[state_key] = replace(sharded_metadata, **replace_kwargs)
-                        tensors[state_key].validate_metadata_integrity()
+                        sharded_state = []
+                        for sharded_metadata, state_part in zip(
+                            param_metadata, state_ten.split(split_sizes)
+                        ):
+                            state_part = state_part.reshape(sharded_metadata.data.shape)
+                            # Note: replica_id is exactly the same as in the model param
+                            replace_kwargs = dict(
+                                key=f'{prefix}.{state_key}.{sharded_metadata.key}',
+                                data=state_part,
+                                dtype=state_part.dtype,
+                                replica_id=sharded_metadata.replica_id,
+                            )
+                            if isinstance(sharded_metadata, ShardedTensorFactory):
+                                replace_kwargs.pop('dtype')
+                            sharded_state.append(replace(sharded_metadata, **replace_kwargs))
+                            sharded_state[-1].validate_metadata_integrity()
+                        # load_parameter_state_from_fully_reshardable joins the GEMM tensors of
+                        # a grouped parameter back.
+                        tensors[state_key] = sharded_state if grouped else sharded_state[0]
                     model_space_state[param_idx] = tensors
                     param_idx += 1
 
@@ -2718,7 +2778,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         if k == "step":
                             # Handle torch Adam "step" state separately.
                             continue
-                        v_flat = v.flatten()
+                        if isinstance(v, list):
+                            # The state of a grouped parameter, saved one tensor per GEMM.
+                            v_flat = torch.cat([gemm_state.flatten() for gemm_state in v])
+                        else:
+                            v_flat = v.flatten()
                         v_flat = v_flat[
                             param_range_map["param"].start : param_range_map["param"].end
                         ]
