@@ -90,6 +90,7 @@ class FsdpParameter:
     # Tied weights register one physical parameter under multiple FQNs, all relative
     # to the containing group's owning_module.
     fqns: tuple[str, ...]
+    # The optimizer holds this parameter. Its weight and .grad use the optimizer layout.
     sharded: nn.Parameter
     unsharded: nn.Parameter
 
@@ -118,8 +119,8 @@ class FsdpParameterGroup:
     # Optimizer-layout view into main_grad storage, avoiding a second allocation.
     # This is None exactly when main_grad is None.
     pre_optimizer_main_grad: DBuffer | None
-    # Whether the last installed .grad views use a distinct optimizer layout.
-    _optimizer_grad_view_installed: bool
+    # Whether backward can add to main_grad if the sharded .grad views are attached.
+    _main_grad_is_fresh_if_grads: bool
     # dtype of the reduce-scatter input (partial_grad): MixedPrecisionPolicy.grad_comm_dtype,
     # or main_grad's dtype when unset.
     grad_comm_dtype: torch.dtype
@@ -388,7 +389,7 @@ class FsdpParameterGroup:
         self.main_grad = None
         self.partial_grad = None
         self.pre_optimizer_main_grad = None
-        self._optimizer_grad_view_installed = False
+        self._main_grad_is_fresh_if_grads = True
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -679,9 +680,9 @@ class FsdpParameterGroup:
             return
         if buffer is self.main_grad:
             if self._main_grad_is_stale():
-                # The step's first backward. Once .grad is installed, later ones accumulate.
+                # The first backward must clear the accumulator before TE adds to it.
                 buffer.local_buffer.zero_()
-                self._install_sharded_grads(buffer)
+                self._install_sharded_grads()
             elif self.grad_scale != 1:
                 # main_grad holds the scaled sum after each accumulation. Undo the scale
                 # before TE adds raw gradients, then rescale in accumulate_local_gradients().
@@ -726,6 +727,7 @@ class FsdpParameterGroup:
                 del parameter.main_grad
             if self.grad_scale != 1:
                 self.main_grad.local_buffer.mul_(self.grad_scale)
+            self._main_grad_is_fresh_if_grads = True
             return
         for fsdp_parameter in self.fsdp_parameters:
             if fsdp_parameter.unsharded.grad is None:
@@ -751,15 +753,14 @@ class FsdpParameterGroup:
                 else:
                     torch.mul(grad.to(scale_dtype), self.grad_scale, out=destination)
         if stale:
-            self._install_sharded_grads(self.main_grad)
+            self._main_grad_is_fresh_if_grads = True
+            self._install_sharded_grads()
 
     def _main_grad_is_stale(self) -> bool:
         """Whether the next contribution must overwrite main_grad before accumulation."""
-        # Final reduction left .grad pointing at the optimizer's view of main_grad.
-        # In ZeRO-1/HFSDP that view can cover only part of the buffer. For example,
-        # zero_grad(False) might leave main_grad as [0, 0, old, old]. Overwrite it
-        # with the first contribution so the old values do not enter the new sum.
-        if self._optimizer_grad_view_installed:
+        # In ZeRO-1/HFSDP, zero_grad(False) after a step may clear only the
+        # optimizer slice. Start the next sum by overwriting the whole accumulator.
+        if not self._main_grad_is_fresh_if_grads:
             return True
 
         has_any_grad = False
@@ -777,12 +778,10 @@ class FsdpParameterGroup:
     def reduce_inner_gradients(self) -> None:
         """Reduce and release partial_grad across DP-inner, accumulating into main_grad.
 
-        main_grad rests at the DP-outer-Partial accumulation placement, accumulating
-        each backward through the standard zero_grad contract, and ``.grad`` binds to
-        it. The last-microbatch DP-outer reduction is applied separately by
-        ``reduce_outer_gradients``; the caller (``_reduce_gradient_groups``)
-        decides when and on which stream to run it, which is what lets the DP-outer
-        reduction overlap the next group's DP-inner reduction.
+        ``main_grad`` holds the DP-outer-Partial sum. Sharded ``.grad`` views have the
+        optimizer layout from the first backward, but hold unfinished contributions
+        until ``reduce_outer_gradients`` fills them. To discard an unfinished sum, use
+        ``zero_grad(set_to_none=True)``; in-place zeroing only clears the attached views.
         """
         assert self.main_grad is not None
         partial_grad = self.partial_grad
@@ -807,7 +806,8 @@ class FsdpParameterGroup:
                 self.main_grad.local_buffer.copy_(reduced_grad.local_buffer)
 
         if stale:
-            self._install_sharded_grads(self.main_grad)
+            self._main_grad_is_fresh_if_grads = True
+            self._install_sharded_grads()
         self.partial_grad = None
 
     def reduce_outer_gradients(self) -> None:
@@ -815,7 +815,7 @@ class FsdpParameterGroup:
 
         All-reduce (HSDP) or reduce-scatter (HFSDP) the accumulator across DP-outer
         into ``pre_optimizer_main_grad`` (the persistent buffer's optimizer-layout
-        view), then bind each sharded ``.grad`` to it. Runs after
+        view backing each sharded ``.grad``). Runs after
         ``reduce_inner_gradients`` on the last microbatch; the caller can run it on
         its own stream to overlap the DP-inner reductions (see
         ``FsdpModule._reduce_gradient_groups``). main_grad and its view are
@@ -824,18 +824,17 @@ class FsdpParameterGroup:
         assert self.main_grad is not None
         assert self.pre_optimizer_main_grad is not None
         if self.pre_optimizer_main_grad is self.main_grad:
-            # Optimizer layout equals the accumulation layout (e.g. plain DP): no
-            # DP-outer axis to reduce, so grads already rest finalized.
-            self._install_sharded_grads(self.main_grad)
             return
         self.main_grad.redistribute(self.main_weight.placements, out=self.pre_optimizer_main_grad)
-        self._install_sharded_grads(self.pre_optimizer_main_grad)
+        # When pre_optimizer_main_grad is narrower than main_grad, zero_grad(set_to_none=False)
+        # clears only the optimizer shard. Overwrite all of main_grad on the next step.
+        self._main_grad_is_fresh_if_grads = False
 
-    def _install_sharded_grads(self, grad_buffer: DBuffer) -> None:
-        """Bind each sharded parameter's ``.grad`` to the given reduced gradient buffer."""
+    def _install_sharded_grads(self) -> None:
+        """Attach the optimizer's gradient views to the sharded parameters."""
+        assert self.pre_optimizer_main_grad is not None
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            fsdp_parameter.sharded.grad = grad_buffer.get_dtensor(index)
-        self._optimizer_grad_view_installed = grad_buffer is not self.main_grad
+            fsdp_parameter.sharded.grad = self.pre_optimizer_main_grad.get_dtensor(index)
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:
