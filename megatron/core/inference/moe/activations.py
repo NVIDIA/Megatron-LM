@@ -102,6 +102,7 @@ def padded_squared_relu(
     n_used: torch.Tensor,
     clamp_scale: Optional[float] = None,
     zero_padding: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Squared ReLU activation that skips rows beyond n_used and alignment-padding rows.
 
@@ -114,9 +115,12 @@ def padded_squared_relu(
         zero_padding: write zeros to alignment-padding rows instead of leaving them
             undefined. MXFP8 quantization and grouped GEMM cannot skip dummy rows through
             ``permutation_map``. Rows beyond n_used remain undefined.
+        out: Where to write the result, shaped like ``x``. It may be ``x`` itself, since
+            the activation works element by element. None allocates a new tensor.
     """
     M, N = x.shape
-    out = torch.empty(M, N, dtype=x.dtype, device=x.device)
+    if out is None:
+        out = torch.empty(M, N, dtype=x.dtype, device=x.device)
     BLOCK_N = min(triton.next_power_of_2(N), 1024)
     NUM_BLOCKS = min(M, 512)
     _squared_relu_kernel[(NUM_BLOCKS,)](
