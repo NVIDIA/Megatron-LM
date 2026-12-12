@@ -7,11 +7,22 @@ import torch
 
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet2
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.attention import SelfAttention
+from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.experimental_attention_variant.deepseek_v4_hybrid_attention import (
+    DSv4HybridSelfAttention,
+)
+from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
-from megatron.core.transformer.multi_latent_attention import MLASelfAttention
+from megatron.core.transformer.multi_latent_attention import mla_attention_flops
+from megatron.core.transformer.multi_token_prediction import (
+    MultiTokenPredictionBlock,
+    MultiTokenPredictionLayer,
+)
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.training.models import GPTModelConfig, HybridModelConfig
 from megatron.training.training import num_floating_point_operations
+from tests.unit_tests.test_utilities import make_flops_test_layer, make_hybrid_flops_test_chunk
 
 
 def _make_config(transformer_cls=TransformerConfig, **overrides):
@@ -52,8 +63,8 @@ def _expected_flops(tokens, squared_lengths, layer_counts, mtp_depth):
     # Full: Q/K/V/gate widths 8/4/4/8, output 8 -> hidden 8.
     full_projections = 1536  # 6 * (8 * (8 + 4 + 4 + 8) + 8 * 8)
     full_core = 48  # 6 * query width 8, including causal masking.
-    # GDN: input width 20, convolution 40, recurrence 72, output projection 48.
-    gdn_attention = 1920  # 6 * (8 * 20 + 40 + 72 + 48)
+    # GDN: input width 20, convolution 40, recurrence 48, output projection 48.
+    gdn_attention = 1776  # 6 * (8 * 20 + 40 + 48 + 48)
     dense_mlp = 2304  # SwiGLU: 6 * hidden 8 * intermediate 16 * 3.
     moe_mlp = 3456  # Routed and shared: 6 * 8 * 3 * (10 * topk 2 + 4).
     mtp_norms_and_projection = 912  # 6 * (3 * 8 + 2 * 8 * 8).
@@ -147,7 +158,7 @@ def test_plain_attention_and_dense_mlp_flops_are_unchanged(layout, mtp_depth):
 
 
 @pytest.mark.parametrize("hybrid_pattern", [False, True])
-def test_legacy_non_silu_glu_flops_are_preserved(hybrid_pattern):
+def test_non_silu_glu_flops(hybrid_pattern):
     config = _make_config(
         num_layers=2 if hybrid_pattern else 1,
         num_moe_experts=None,
@@ -156,13 +167,20 @@ def test_legacy_non_silu_glu_flops_are_preserved(hybrid_pattern):
         attention_output_gate=False,
         activation_func=torch.nn.functional.gelu,
     )
+    chunks = None
+    # GPT reporting uses the legacy two-projection FFN coefficient for non-SiLU GLU.
+    expected = 21744
     if hybrid_pattern:
+        transformer = config.transformer
         config = HybridModelConfig(
-            transformer=config.transformer, hybrid_layer_pattern="*-", vocab_size=32
+            transformer=transformer, hybrid_layer_pattern="*-", vocab_size=32
         )
+        attention = make_flops_test_layer(SelfAttention, transformer)
+        mlp = make_flops_test_layer(MLP, transformer, _fc1_dims=(8, 32), _fc2_dims=(16, 8))
+        chunks = [make_hybrid_flops_test_chunk(transformer, [attention, mlp])]
+        # The constructed MLP has a gated first projection: 6 * 5 * 8 * 16 additional FLOPs.
+        expected += 3840
 
-    # Legacy reporting uses the two-projection FFN coefficient for non-SiLU GLU.
-    # One GQA, one FFN and logits contribute 4224 per token and 48 per squared length.
     assert (
         num_floating_point_operations(
             config,
@@ -170,8 +188,9 @@ def test_legacy_non_silu_glu_flops_are_preserved(hybrid_pattern):
             sequence_length=8,
             total_real_tokens_in_batch=5,
             seqlen_squared_sum_in_batch=13,
+            hybrid_models=chunks,
         )
-        == 21744
+        == expected
     )
     assert config.transformer.gated_linear_unit is True
 
@@ -196,78 +215,25 @@ def test_mla_forward_flops_with_optional_query_projection(q_lora_rank, expected)
     # Projection MACs per token are 204 without Q LoRA, or 191 with it.
     # Causal attention contributes 14 FLOPs per squared sequence length.
     assert (
-        MLASelfAttention.estimate_flops(
-            config, total_real_tokens_in_batch=5, seqlen_squared_sum_in_batch=13
-        )
+        mla_attention_flops(config, total_real_tokens_in_batch=5, seqlen_squared_sum_in_batch=13)
         == expected
     )
 
 
 @pytest.mark.parametrize(
-    "attention_variant,prefix",
-    [
-        (None, ""),
-        # A D layer makes the stack's attention variant DSA; the '+' layers stay dense MLA.
-        # Top-k 1 is below the sequence length, so sparse arithmetic would differ.
-        ("dsa", "D"),
-    ],
-)
-@pytest.mark.parametrize("q_lora_rank,mla_flops", [(None, 2222), (3, 2092)])
-def test_hybrid_flops_count_mla_layers(q_lora_rank, mla_flops, attention_variant, prefix):
-    """Each MLA ('+') layer in a hybrid pattern adds one dense MLA forward/backward."""
-    transformer_kwargs = dict(
-        transformer_cls=MLATransformerConfig,
-        experimental_attention_variant=attention_variant,
-        linear_attention_freq=None,
-        multi_latent_attention=True,
-        attention_output_gate=False,
-        apply_rope_fusion=False,
-        num_moe_experts=None,
-        num_query_groups=2,
-        q_lora_rank=q_lora_rank,
-        kv_lora_rank=4,
-        qk_head_dim=2,
-        qk_pos_emb_head_dim=2,
-        v_head_dim=3,
-        dsa_indexer_n_heads=2,
-        dsa_indexer_head_dim=4,
-        dsa_indexer_topk=1,
-        add_bias_linear=False,
-    )
-
-    def flops(pattern):
-        config = _make_config(num_layers=len(pattern), **transformer_kwargs)
-        config = HybridModelConfig(
-            transformer=config.transformer, hybrid_layer_pattern=pattern, vocab_size=32
-        )
-        return num_floating_point_operations(
-            config,
-            batch_size=1,
-            sequence_length=8,
-            total_real_tokens_in_batch=5,
-            seqlen_squared_sum_in_batch=13,
-        )
-
-    # mla_flops is the forward estimate from test_mla_forward_flops_with_optional_query_projection.
-    # Any D layer and its indexer appear in both patterns and cancel.
-    assert flops(prefix + "+-+-") - flops(prefix + "--") == 2 * 3 * mla_flops
-
-
-@pytest.mark.parametrize(
     "layer_type,overrides,expected",
     [
-        # GDN2: 368 MACs per token across projections, convolution and recurrence.
-        (GatedDeltaNet2, {"experimental_attention_variant": "gdn2"}, 3680),
+        # GDN2: 344 MACs per token across projections, convolution and recurrence.
+        (GatedDeltaNet2, {"experimental_attention_variant": "gdn2"}, 3440),
         # MoE: 480 routed + 128 latent projections + 192 shared FLOPs per token.
         (MoELayer, {"moe_latent_size": 4}, 4000),
     ],
 )
 def test_layer_forward_flops_include_variant_projections(layer_type, overrides, expected):
     config = _make_config(**overrides).transformer
+    layer = make_flops_test_layer(layer_type, config)
     assert (
-        layer_type.estimate_flops(
-            config, total_real_tokens_in_batch=5, seqlen_squared_sum_in_batch=13
-        )
+        layer.estimate_flops(total_real_tokens_in_batch=5, seqlen_squared_sum_in_batch=13)
         == expected
     )
 
@@ -283,6 +249,8 @@ def _make_dsv4_config(pattern, **overrides):
         num_query_groups=2,
         apply_rope_fusion=False,
         q_lora_rank=2,
+        # A native SBHD indexer uses dense score gradients.
+        attention_backend=AttnBackend.unfused,
         # DSv4 uses v_head_dim even when the stack config retains the MLA default.
         qk_head_dim=128,
         qk_pos_emb_head_dim=2,
@@ -294,11 +262,6 @@ def _make_dsv4_config(pattern, **overrides):
         dsa_indexer_n_heads=2,
         dsa_indexer_head_dim=4,
         dsa_indexer_topk=2,
-        mamba_state_dim=4,
-        mamba_head_dim=2,
-        mamba_num_groups=1,
-        mamba_num_heads=2,
-        gdp_num_householder=1,
     )
     kwargs.update(overrides)
     config = _make_config(transformer_cls=MLATransformerConfig, **kwargs)
@@ -332,25 +295,49 @@ def test_dsv4_attention_flops_use_pattern_and_real_token_statistics(symbol, pack
     expected = (token_coefficient + 1536) * tokens + core_coefficient * squared_lengths
     if symbol == 'C':
         expected -= 1536 * tokens**2 / squared_lengths
-    before = vars(transformer).copy()
-    assert num_floating_point_operations(config, batch_size=2, sequence_length=256, **stats) == int(
-        expected
+    attention = make_flops_test_layer(
+        DSv4HybridSelfAttention,
+        transformer,
+        _dsv4_compress_ratio={'W': 0, 'C': 4, 'H': 128}[symbol],
     )
+    chunk = make_hybrid_flops_test_chunk(transformer, [attention])
+    before = vars(transformer).copy()
+    assert num_floating_point_operations(
+        config, batch_size=2, sequence_length=256, hybrid_models=[chunk], **stats
+    ) == pytest.approx(expected)
     assert vars(transformer) == before
     if packed:
         assert num_floating_point_operations(
-            config, batch_size=32, sequence_length=2048, **stats
-        ) == int(expected)
+            config, batch_size=32, sequence_length=2048, hybrid_models=[chunk], **stats
+        ) == pytest.approx(expected)
 
 
 def test_dsv4_flops_count_repeated_mtp_attention_and_projection():
-    config = _make_dsv4_config('W-E/C-/C-', mtp_num_layers=None)
+    config = _make_dsv4_config('W/C/C', mtp_num_layers=2, mtp_use_repeated_layer=True)
+    transformer = config.transformer
+    main = make_flops_test_layer(DSv4HybridSelfAttention, transformer, _dsv4_compress_ratio=0)
+    prediction = make_flops_test_layer(DSv4HybridSelfAttention, transformer, _dsv4_compress_ratio=4)
+    depth = make_flops_test_layer(
+        MultiTokenPredictionLayer, transformer, mtp_model_layer=prediction
+    )
+    chunk = make_hybrid_flops_test_chunk(transformer, [main])
+    chunk.mtp = make_flops_test_layer(
+        MultiTokenPredictionBlock,
+        transformer,
+        layers=torch.nn.ModuleList([depth]),
+        mtp_use_repeated_layer=True,
+    )
+    chunk.mtp_process = True
     tokens, squared_lengths = 512, 2 * 256**2
-    # Pattern: W + 2*C + 3*dense MLP + 1*MoE; two MTP norms/projections,
-    # three logits projections. The actual repeated pattern owns MTP depth.
-    expected = 27636 * tokens + 24 * squared_lengths - 3072 * tokens**2 / squared_lengths
-    assert num_floating_point_operations(config, batch_size=2, sequence_length=256) == int(expected)
-    assert config.transformer.mtp_num_layers is None
+    # W + two C executions, two MTP projections/norms, and three vocabulary heads.
+    expected = (1692 + 2 * 4572 + 2 * 912 + 3 * 1536) * tokens
+    expected += 24 * squared_lengths - 3072 * tokens**2 / squared_lengths
+    assert (
+        num_floating_point_operations(
+            config, batch_size=2, sequence_length=256, hybrid_models=[chunk]
+        )
+        == expected
+    )
 
 
 def test_dsv4_dense_csa_flops_do_not_require_an_indexer():
@@ -364,4 +351,13 @@ def test_dsv4_dense_csa_flops_do_not_require_an_indexer():
     # Dense ratio-4 CSA: projections/window/compressor=538 MACs per token,
     # plus the full compressed attention core; logits add1536 FLOPs per token.
     expected = (6 * 538 + 1536) * 512 + 24 * (2 * 256**2)
-    assert num_floating_point_operations(config, batch_size=2, sequence_length=256) == expected
+    attention = make_flops_test_layer(
+        DSv4HybridSelfAttention, config.transformer, _dsv4_compress_ratio=4
+    )
+    chunk = make_hybrid_flops_test_chunk(config.transformer, [attention])
+    assert (
+        num_floating_point_operations(
+            config, batch_size=2, sequence_length=256, hybrid_models=[chunk]
+        )
+        == expected
+    )

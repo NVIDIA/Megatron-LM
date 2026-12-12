@@ -62,6 +62,7 @@ def _train(
 
 
 @pytest.mark.parametrize("dp_mode", ["fsdp", "hsdp", "hfsdp"])
+@pytest.mark.parametrize("num_groups_in_flight", [0, 2, 8])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
 @pytest.mark.parametrize("weight_decay_method", ["decoupled", "independent", "l2", "palm"])
 @pytest.mark.parametrize(
@@ -81,9 +82,19 @@ def _train(
     ],
 )
 def test_muon_matches_reference(
-    distributed_setup, dp_mode, dtype, weight_decay_method, nesterov, kernel_options
+    distributed_setup,
+    dp_mode,
+    dtype,
+    weight_decay_method,
+    nesterov,
+    kernel_options,
+    num_groups_in_flight,
 ):
-    """FSDP, HSDP, HFSDP, and unsharded Muon should produce identical loss curves."""
+    """FSDP, HSDP, HFSDP, and unsharded Muon should produce identical loss curves.
+
+    Each linear layer is its own FSDP group, so several groups' communication is in flight at once;
+    with 8, all four Muon groups are.
+    """
     world_size = distributed_setup.world_size
     if dp_mode == "fsdp":
         if world_size < 2 or world_size % 2:
@@ -116,7 +127,9 @@ def test_muon_matches_reference(
     reference = copy.deepcopy(model).float()
     reference_params = dict(reference.named_parameters())
     with fully_shard_context(FsdpContext(device=device)):
-        fully_shard(model, mesh=mesh, placements=placements)
+        for layer in model.modules():
+            if isinstance(layer, nn.Linear):
+                fully_shard(layer, mesh=mesh, placements=placements)
     params = dict(model.named_parameters())
     kwargs = dict(
         lr=0.05,
@@ -127,7 +140,9 @@ def test_muon_matches_reference(
     )
     excluded_names = ["block2.3.weight", "block2.3.bias"]
     muon_names = [name for name in params if name not in excluded_names]
-    optimizer = muon.FsdpMuon([params[name] for name in muon_names], **kwargs)
+    optimizer = muon.FsdpMuon(
+        [params[name] for name in muon_names], num_groups_in_flight=num_groups_in_flight, **kwargs
+    )
     fully_shard_optimizer(optimizer, precision_aware=True)
     reference_optimizer = Muon([reference_params[name] for name in muon_names], **kwargs)
     other_optimizer = torch.optim.SGD([params[n] for n in excluded_names], lr=0.01, foreach=False)
@@ -138,4 +153,49 @@ def test_muon_matches_reference(
     inputs = torch.randn(5, 4, 8, device=device, dtype=dtype)
     reference_losses = _train(reference, (reference_optimizer, reference_other), inputs)
     losses = _train(model, (optimizer, other_optimizer), inputs)
+    torch.testing.assert_close(losses, reference_losses, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("weight_decay_method", ["decoupled", "independent", "l2", "palm"])
+@pytest.mark.parametrize("nesterov", [False, True], ids=["momentum", "nesterov"])
+def test_muon_batches_each_optimizer_group(distributed_setup, weight_decay_method, nesterov):
+    """One FSDP group holds two optimizer groups of two matrices each.
+
+    Each optimizer group is updated as one batch with its own learning rate and weight decay.
+    """
+    mesh = init_device_mesh("cuda", (distributed_setup.world_size,))
+    placements = Placements(
+        dp_axes=[0], parameter=[RowAtomic()], gradient=[RowAtomic()], optimizer=[RowAtomic()]
+    )
+    torch.manual_seed(1234)
+    model = nn.Sequential(*(nn.Linear(8, 8, bias=False) for _ in range(4)))
+    model = model.to(distributed_setup.device)
+    reference = copy.deepcopy(model)
+    with fully_shard_context(FsdpContext(device=distributed_setup.device)):
+        fully_shard(model, mesh=mesh, placements=placements)
+    kwargs = dict(
+        lr=0.05,
+        momentum=0.9,
+        nesterov=nesterov,
+        weight_decay=0.1,
+        weight_decay_method=weight_decay_method,
+    )
+    optimizer = muon.FsdpMuon(
+        [
+            {"params": [model[0].weight, model[2].weight]},
+            {"params": [model[1].weight, model[3].weight], "lr": 0.02, "weight_decay": 0.3},
+        ],
+        **kwargs,
+    )
+    fully_shard_optimizer(optimizer, precision_aware=True)
+    reference_optimizer = Muon(
+        [
+            {"params": [reference[0].weight, reference[2].weight]},
+            {"params": [reference[1].weight, reference[3].weight], "lr": 0.02, "weight_decay": 0.3},
+        ],
+        **kwargs,
+    )
+    inputs = torch.randn(5, 4, 8, device=distributed_setup.device)
+    reference_losses = _train(reference, (reference_optimizer,), inputs)
+    losses = _train(model, (optimizer,), inputs)
     torch.testing.assert_close(losses, reference_losses, atol=0, rtol=0)

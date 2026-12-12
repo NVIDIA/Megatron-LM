@@ -24,6 +24,7 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
     get_layer_type_list_from_layer_config_list,
+    validate_layer_group,
     validate_segment_layers,
 )
 from megatron.core.models.hybrid.layers import utils as layer_utils
@@ -45,7 +46,7 @@ from megatron.core.transformer.hyper_connection import (
     HyperConnectionModule,
     learned_output_contract,
 )
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
 from megatron.core.transformer.residual_recompute import (
     build_recompute_block_end_plan,
     build_recompute_layer_managers,
@@ -88,6 +89,7 @@ class HybridStackSubmodules:
     moe_layer: ModuleSpec | type | None = None
     mtp_block_spec: ModuleSpec | None = None
     mtp_stack_submodules: "HybridStackSubmodules | None" = None
+    final_norm: ModuleSpec | type = TENorm
 
 
 class HybridStack(MegatronModule):
@@ -106,7 +108,11 @@ class HybridStack(MegatronModule):
             pipeline segment. When provided by HybridModel, pipeline stage selection has already
             been done via '|' separators in the pattern. Exactly one of ``layer_type_list`` or
             ``layer_config_list`` must be provided.
-        pp_layer_offset (int, optional): the global layer offset for this pipeline
+        schedule_group_sizes (Sequence[int], optional): number of consecutive layers in each
+            EP-overlap schedule entry, for example ``(1, 2, 1)`` for ``M[*E]-``. Read them from
+            ``HybridLayerPattern.schedule_group_sizes``. Only the EP-overlap schedule uses them.
+            Defaults to one entry per layer.
+        pp_layer_offset (int, optional): the global physical layer offset for this pipeline
             segment. Defaults to 0.
         post_layer_norm (bool, optional): whether to include a final layer norm.
             Defaults to True.
@@ -141,6 +147,7 @@ class HybridStack(MegatronModule):
         name: str | None = None,
         layer_config_list: Sequence[TransformerConfig] | None = None,
         boundary_layout: CPLayout | None = None,
+        schedule_group_sizes: Sequence[int] | None = None,
     ) -> None:
         """
         Args:
@@ -162,6 +169,26 @@ class HybridStack(MegatronModule):
             )
             layer_config_list = validate_segment_layers(segment, config)
 
+        if schedule_group_sizes is not None:
+            # Schedule entries only group layers for EP overlap. All modules and configs stay
+            # physical. Custom layers have no symbol, so only multi-layer groups map to one.
+            schedule_group_sizes = tuple(schedule_group_sizes)
+            if any(size < 1 for size in schedule_group_sizes) or sum(schedule_group_sizes) != len(
+                layer_config_list
+            ):
+                raise ValueError(
+                    f"schedule_group_sizes {schedule_group_sizes} do not partition "
+                    f"{len(layer_config_list)} layers."
+                )
+            group_start = 0
+            for size in schedule_group_sizes:
+                if size > 1:
+                    validate_layer_group(
+                        get_layer_type_list_from_layer_config_list(
+                            layer_config_list[group_start : group_start + size]
+                        )
+                    )
+                group_start += size
         for layer_config in layer_config_list:
             if layer_utils.get_custom_layer_type(layer_config) is None:
                 segment = layer_utils.get_layer_symbol_from_config(layer_config)
@@ -199,6 +226,7 @@ class HybridStack(MegatronModule):
         self._mhc_block_end_plan: Optional[Tuple[bool, ...]] = None
 
         self.layer_config_list = layer_config_list
+        self.schedule_group_sizes = schedule_group_sizes
         self._has_custom_layers = any(
             layer_utils.get_custom_layer_type(layer_config) is not None
             for layer_config in self.layer_config_list
@@ -328,6 +356,7 @@ class HybridStack(MegatronModule):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
+                        name=(name + f".layers.{i}") if name is not None else None,
                     )
                 elif type(layer_config) is layer_utils.MLPLayerConfig:
                     self._assert_submodule_configured(submodules, "mlp_layer")
@@ -417,7 +446,8 @@ class HybridStack(MegatronModule):
 
         if self.post_process and self.post_layer_norm:
             # Final layer norm before output.
-            self.final_norm = TENorm(
+            self.final_norm = build_module(
+                submodules.final_norm,
                 config=self.config,
                 hidden_size=self.config.hidden_size,
                 eps=self.config.layernorm_epsilon,
@@ -544,6 +574,13 @@ class HybridStack(MegatronModule):
         used by internal code to bypass the input provided by the
         forward_step_func"""
         self.input_tensor = input_tensor
+
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Sum the layers executed on this pipeline chunk, including shortcut pairs."""
+        return sum(
+            estimate_layer_flops(layer, forward_grad_enabled=forward_grad_enabled, **kwargs)
+            for layer in self.physical_layers()
+        )
 
     def physical_layers(self) -> tuple[nn.Module, ...]:
         """Return one layer per layer_type_list entry, in execution order.
@@ -918,7 +955,10 @@ class HybridStack(MegatronModule):
                                 physical_layer_idx, hidden_states
                             )
 
-                    if residual_stream_recompute_context is not None:
+                    if (
+                        residual_stream_recompute_context is not None
+                        and self.config.residual_stream_recompute_num_layers != 1
+                    ):
                         residual_stream_recompute_context.finalize(hidden_states)
                     self._finalize_mhc_recompute_layer(
                         manager=mhc_manager,
