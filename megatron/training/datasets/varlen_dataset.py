@@ -402,7 +402,8 @@ class VarlenDataset(SFTDataset):
             targets_list = targets_list[: max_len + 1]
             if tokens_list[-1] != eod:
                 tokens_list[-1] = eod
-                targets_list[-1] = eod
+                if targets_list[-1] != IGNORE_INDEX:
+                    targets_list[-1] = eod
 
         # 4. Ensure EOD is the last token (unconditional for short samples).
         if tokens_list[-1] != eod:
