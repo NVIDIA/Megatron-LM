@@ -34,8 +34,6 @@ repos=(
     "Megatron-LM,/opt/Megatron-LM"
     "NeMo,/opt/NeMo"
     "DeepEP,/opt/DeepEP"
-    "Export-Deploy,/opt/Export-Deploy"
-    "Evaluator,/opt/Evaluator"
     "Run,/opt/Run"
 )
 

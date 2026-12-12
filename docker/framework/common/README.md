@@ -10,8 +10,8 @@ from the selected GitHub NVIDIA/Megatron-LM revision at `/opt/Megatron-LM`.
 Do not install its project, run its `uv sync` or add its `src` to `PYTHONPATH`.
 Its training and diffusion APIs are not provided by MLM's conversion package.
 
-The image also contains `/opt/Evaluator`, `/opt/Export-Deploy`, `/opt/NeMo` and
-`/opt/Run`. Their revisions and the complete MCore SHA are recorded by
+The final image also contains `/opt/NeMo` and `/opt/Run`. Their revisions and
+the complete MCore SHA are recorded by
 `/opt/NeMo-FW/print_sha.sh`. The existing repository-status JSON remains a list;
 a sibling `*.bridge_source.json` report records observed package provenance.
 
@@ -31,3 +31,8 @@ The Framework manifest at `/opt/NeMo-FW/pyproject.toml` identifies the local MLM
 source. Dependency sync must use `--inexact --no-install-package megatron-core
 --no-install-package megatron-bridge` to preserve the preinstalled provider.
 Do not bypass a failed source check by reinstalling another revision.
+
+The final assembly excludes Export-Deploy, Evaluator and `nvidia-lm-eval`.
+Build the base with `VLLM_WHEEL_SRC=vllm_wheel_none` when these consumers are
+not needed. Ray supports Python workloads; Java workers and Python-to-Java
+cross-language calls are unsupported because its optional Java archive is removed.
