@@ -151,7 +151,8 @@ class Gemma4DenseModelBuilder(GPTModelBuilder):
         if pre_process:
             _attach_ple_modules(model, config, config)
         wire_gemma4_kv_sharing(model)
-        _install_ple_forward(model)
+        # TE causal attention ignores attention_mask, so refuse masks that need it applied.
+        _install_ple_forward(model, reject_document_masks=te_unavailable is None)
         install_gemma4_dense_load_state_aliases(model)
         _install_softcapped_output_layer(model, config)
         return model

@@ -61,6 +61,7 @@ from megatron.bridge.models.gemma.modeling_gemma4.model import (
     wire_gemma4_kv_sharing,
 )
 from megatron.core import parallel_state, tensor_parallel
+from megatron.core.datasets.gpt_dataset import _get_ltor_masks_and_position_ids
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.common.embeddings.rotary_pos_embedding import apply_rotary_pos_emb
 from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
@@ -2178,6 +2179,38 @@ class TestGemma4DenseTEAttention:
             cp2 = torch.cat([grads_cp2[name].flatten() for name in names])
             error = ((cp2 - cp1).norm() / cp1.norm()).item()
             assert error < 0.1, f"layer {layer + 1}: relative gradient error {error:.1e}"
+
+    @pytest.mark.parametrize("reset_attention_mask", [False, True])
+    def test_rejects_masks_that_te_attention_would_ignore(self, reset_attention_mask):
+        """A document-reset mask raises, since TE causal attention would let documents mix."""
+        Utils.initialize_model_parallel(1, 1)
+        try:
+            tensor_parallel.model_parallel_cuda_manual_seed(0)
+            model = self._build(self._hf_config(128), seed=0)
+            tokens = torch.randint(1, 256, (self.SEQ,), device="cuda")
+            tokens[self.SEQ // 2] = 0  # the first document ends here
+            # The mask Megatron's GPT dataset makes; True hides a key.
+            mask, _, position_ids = _get_ltor_masks_and_position_ids(
+                tokens,
+                eod_token=0,
+                reset_position_ids=False,
+                reset_attention_mask=reset_attention_mask,
+                eod_mask_loss=False,
+                create_attention_mask=True,
+            )
+            inputs = {
+                "input_ids": tokens[None],
+                "position_ids": position_ids[None],
+                "attention_mask": mask[None],
+            }
+            if reset_attention_mask:
+                with pytest.raises(ValueError, match="reset_attention_mask"):
+                    model(**inputs)
+            else:
+                # A causal mask asks for nothing beyond what TE causal attention does.
+                model(**inputs)
+        finally:
+            Utils.destroy_model_parallel()
 
     def test_loads_a_checkpoint_saved_with_the_local_attention(
         self, monkeypatch, tmp_path_dist_ckpt

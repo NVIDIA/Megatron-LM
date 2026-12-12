@@ -224,6 +224,44 @@ def gemma4_dense_te_attention_unavailable_reason(
     return None
 
 
+def reject_gemma4_dense_document_masks(
+    attention_mask: Tensor | None,
+    packed_seq_params: PackedSeqParams | None,
+    cp_group: torch.distributed.ProcessGroup | None = None,
+) -> None:
+    """Reject a mask that hides earlier tokens, which TE causal attention would ignore.
+
+    Dense models on TE attention never read ``attention_mask``. That loses nothing for a causal
+    mask or for padding at the end, but a mask that hides the first token from a later one, as
+    ``reset_attention_mask`` and left padding produce, would have no effect. Packed sequences keep
+    documents apart through ``packed_seq_params`` instead. Context-parallel ranks hold different
+    query rows, so they agree on the verdict over ``cp_group``.
+
+    Args:
+        attention_mask: Megatron Core mask. In its query-by-key form, ``[b, 1, s_q, s_k]``, True
+            hides a key; a ``[b, s]`` padding mask is not checked.
+        packed_seq_params: Document boundaries of a packed batch, or None.
+        cp_group: Context-parallel group, whose ranks hold different query rows.
+
+    Raises:
+        ValueError: If an unpacked batch's mask hides the first token from a later one.
+    """
+    if attention_mask is None or packed_seq_params is not None or attention_mask.dim() < 3:
+        return
+    hides_first_token = attention_mask[..., 0].any()
+    if cp_group is not None and cp_group.size() > 1:
+        hides_first_token = hides_first_token.to(torch.int32)
+        torch.distributed.all_reduce(
+            hides_first_token, op=torch.distributed.ReduceOp.MAX, group=cp_group
+        )
+    if hides_first_token:
+        raise ValueError(
+            "Gemma 4 dense models on Transformer Engine attention ignore attention_mask, so this "
+            "mask, which hides earlier tokens as reset_attention_mask or left padding does, would "
+            "have no effect. Set reset_attention_mask=False."
+        )
+
+
 # ---------------------------------------------------------------------------
 # Gemma4DenseSelfAttention: v_norm + shared KV + k_eq_v
 # ---------------------------------------------------------------------------
@@ -1445,8 +1483,12 @@ def _patch_ple_block_threading(decoder: "torch.nn.Module") -> None:
     decoder._gemma4_ple_threading_patched = True
 
 
-def _install_ple_forward(model: "torch.nn.Module") -> None:
-    """Patch model.forward() to compute PLE and inject as per_layer_inputs."""
+def _install_ple_forward(model: "torch.nn.Module", reject_document_masks: bool = False) -> None:
+    """Patch model.forward() to compute PLE and inject as per_layer_inputs.
+
+    With ``reject_document_masks``, each forward first calls
+    ``reject_gemma4_dense_document_masks``.
+    """
     _patch_ple_block_threading(model.decoder)
     _orig_class_forward = type(model).forward
 
@@ -1463,6 +1505,8 @@ def _install_ple_forward(model: "torch.nn.Module") -> None:
         runtime_gather_output=None,
         **kwargs,
     ):
+        if reject_document_masks:
+            reject_gemma4_dense_document_masks(attention_mask, packed_seq_params, self.cp_group)
         if decoder_input is None and getattr(self, "pre_process", True):
             decoder_input = self.embedding(input_ids=input_ids, position_ids=position_ids)
             if getattr(self.config, "scale_embeddings_by_hidden_size", False):

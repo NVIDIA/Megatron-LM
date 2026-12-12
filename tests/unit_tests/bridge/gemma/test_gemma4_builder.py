@@ -297,7 +297,7 @@ class TestGemma4DenseModelBuilder:
         assert model.rotary_pos_emb == "dual-rope"
         mocks.attach_ple.assert_called_once_with(model, transformer, transformer)
         mocks.wire_kv.assert_called_once_with(model)
-        mocks.ple_forward.assert_called_once_with(model)
+        mocks.ple_forward.assert_called_once_with(model, reject_document_masks=HAVE_TE)
         mocks.aliases.assert_called_once_with(model)
         assert isinstance(model.output_layer, Gemma4OutputLayer)
 
@@ -338,6 +338,8 @@ class TestGemma4DenseModelBuilder:
         mocks.layer_spec.assert_called_once_with(
             model_config.transformer, use_transformer_engine=True
         )
+        # TE causal attention ignores attention_mask, so the forward refuses masks that need it.
+        assert mocks.ple_forward.call_args.kwargs == {"reject_document_masks": True}
 
     def test_rejects_virtual_pipeline_stage(self, model_config):
         with pytest.raises(NotImplementedError, match="PP=1"):
