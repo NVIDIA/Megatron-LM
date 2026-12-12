@@ -1,5 +1,6 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/88c69034ade976b6fa21e9851c4d56b1274cb2ee/docker/Dockerfile.fw_final
 # Source license: Apache-2.0. Original notices are retained below.
+# Framework assembly alignment: https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/ac435bacf28ebce7227946efb11db05544988715
 
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 #
@@ -31,7 +32,8 @@ ARG MCORE_SHA
 ARG MCORE_REF
 ARG MBRIDGE_SHA
 ENV MCORE_SHA=${MCORE_SHA} MCORE_REF=${MCORE_REF} MBRIDGE_SHA=${MBRIDGE_SHA}
-RUN python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
 
 ##############################################################################
 ##
@@ -41,30 +43,14 @@ RUN python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.jso
 
 # Clone FW repositories
 RUN git clone --depth 1 https://github.com/NVIDIA-NeMo/NeMo.git && \
-    git clone --depth 1 https://github.com/NVIDIA-NeMo/Export-Deploy.git && \
-    git clone --depth 1 https://github.com/NVIDIA-NeMo/Evaluator.git && \
     git clone --depth 1 https://github.com/NVIDIA-NeMo/Run
 
 ARG NEMO_COMMIT
-ARG NEMO_EXPORT_DEPLOY_COMMIT
-ARG NEMO_EVALUATOR_COMMIT
 ARG NEMO_RUN_COMMIT
 
 # Update FW repository commit
 RUN    git -C /opt/NeMo fetch origin "$NEMO_COMMIT" && \
        git -C /opt/NeMo checkout --detach FETCH_HEAD && \
-       pushd /opt/Export-Deploy && \
-        git pull && \
-        git fetch origin $NEMO_EXPORT_DEPLOY_COMMIT && \
-        git checkout FETCH_HEAD && \
-        echo "Container built with NeMo-Export-Deploy commit hash: $NEMO_EXPORT_DEPLOY_COMMIT" && \
-    popd && \
-    pushd /opt/Evaluator && \
-        git pull && \
-        git fetch origin $NEMO_EVALUATOR_COMMIT && \
-        git checkout FETCH_HEAD && \
-        echo "Container built with NeMo-Eval commit hash: $NEMO_EVALUATOR_COMMIT" && \
-    popd && \
     pushd /opt/Run && \
         git pull && \
         git fetch origin $NEMO_RUN_COMMIT && \
@@ -81,7 +67,7 @@ RUN chmod 755 /opt/NeMo-FW \
  && find /opt/NeMo-FW/stubs -type d -exec chmod 755 {} + \
  && find /opt/NeMo-FW/stubs -type f -exec chmod 644 {} +
 COPY docker/framework/common/preserve_base_runtime.py /opt/preserve_base_runtime.py
-RUN \
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
     cd /opt/NeMo-FW && \
     BASE_RUNTIME_UV_ARGS="" && \
     if [ "${MBRIDGE_PRESERVE_BASE_RUNTIME:-False}" = "True" ]; then \
@@ -90,10 +76,10 @@ RUN \
     uv sync --no-cache-dir --all-groups --inexact \
         --no-install-package megatron-core --no-install-package megatron-bridge ${BASE_RUNTIME_UV_ARGS} && \
     python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
-    python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
     uv pip list && \
     chmod +x print_sha.sh && \
-    ./print_sha.sh
+    bash /tmp/with_driverless_cuda.sh ./print_sha.sh
 
 ##############################################################################
 ##
@@ -103,16 +89,13 @@ RUN \
 
 RUN pip install "fastapi==0.139.1" \
     "starlette==1.3.1" \
-    "prometheus-fastapi-instrumentator>=8.0.0" \
     "urllib3>=2.7.0" \
     "aiohttp>=3.14.4" \
     "jaraco-context>=6.1.0" \
     "wheel>=0.46.2" \
-    "python-multipart>=0.0.22" \
     "setuptools>=80.10.2" \
     "pillow>=13.0.0" \
     "protobuf==6.33.5" \
-    "xgrammar>=0.1.32" \
     "tornado>=6.5.9" \
     "black==26.3.1" \
     "onnx==1.21.0" \
@@ -124,48 +107,32 @@ RUN pip install "fastapi==0.139.1" \
     # pip targets system Python; explicitly remove the virtualenv copy too.
     uv pip uninstall --python /opt/venv/bin/python opencv-python-headless && \
     uv pip uninstall --python /usr/bin/python3 --system --break-system-packages \
-        opencv-python-headless nvidia-dali-cuda130
+        opencv-python-headless nvidia-dali-cuda130 pynvvideocodec
 
-RUN python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
 
-# FFmpeg 9.0.1 fixes CVE-2026-65703, CVE-2026-64835, and CVE-2026-64834.
-# Upgrade the system installation that owns the bundled libraries without resolving dependencies.
-RUN uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps \
-    "pynvvideocodec==2.2.3" && \
-    python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
+# Patch the system fsspec copy as well as the virtualenv dependency override.
+# GHSA-27vj-qcqg-25rc: unsafe reference templates can execute arbitrary Python code.
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
+    uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps \
+    "fsspec[http]>=2026.6.0" && \
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
 
 # Remove PyTorch's bundled third-party onnx source tree (build artifact, not used at runtime).
 # The actual onnx Python package is managed above via pip/uv; this stale copy triggers CVE scanners.
 RUN rm -rf /opt/pytorch/pytorch/third_party/onnx
 
-# Rebuild wandb-core with fixed x/crypto and gRPC versions compatible with wandb 0.29.0.
-ARG TARGETARCH
-RUN CRYPTO_VERSION=0.56.0 && \
-    GRPC_VERSION=1.83.2 && \
-    GO_VERSION=1.27.0 && \
-    WANDB_VERSION=$(python3 -c "import wandb; print(wandb.__version__)") && \
-    WANDB_CORE_BIN=/opt/venv/lib/python3.12/site-packages/wandb/bin/wandb-core && \
-    curl -fsSL "https://dl.google.com/go/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" | tar -C /tmp -xz && \
-    export PATH="/tmp/go/bin:$PATH" && \
-    export GOPATH=/tmp/gopath && \
-    git clone --depth 1 --branch "v${WANDB_VERSION}" https://github.com/wandb/wandb.git /tmp/wandb-src && \
-    cd /tmp/wandb-src/core && \
-    go get golang.org/x/crypto@v${CRYPTO_VERSION} google.golang.org/grpc@v${GRPC_VERSION} && \
-    go mod tidy && \
-    go mod vendor && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" \
-        -o "${WANDB_CORE_BIN}" ./cmd/wandb-core/ && \
-    rm -rf /tmp/wandb-src /tmp/go /tmp/gopath
-
 # Patch wandb-core (dist-packages copy) with fixed go-git, x/crypto, gRPC-Go, and Go versions.
-# This stock upstream binary ships with go-git v5.17.2 and is a separate wandb install from the
-# /opt/venv copy rebuilt above, so it must be rebuilt against its own wandb version (resolved via
-# the system interpreter that owns dist-packages) to avoid a python/wandb-core version mismatch.
-# Preserve the system source's newer x/crypto version to avoid downgrading x/net.
+# Framework sync preserves the inherited wandb instead of installing another copy.
+# Resolve the version with the system interpreter that owns this binary.
+# Keep module pins at or above the system source's own core/go.mod versions.
+ARG TARGETARCH
 RUN GO_GIT_VERSION=5.19.2 && \
-    CRYPTO_VERSION=0.57.0 && \
-    GRPC_VERSION=1.83.2 && \
-    GO_VERSION=1.26.5 && \
+    CRYPTO_VERSION=0.58.0 && \
+    NET_VERSION=0.62.0 && \
+    GRPC_VERSION=1.84.0 && \
+    GO_VERSION=1.27.4 && \
     WANDB_VERSION=$(/usr/bin/python3 -c "import wandb; print(wandb.__version__)") && \
     WANDB_CORE_BIN=/usr/local/lib/python3.12/dist-packages/wandb/bin/wandb-core && \
     curl -fsSL "https://dl.google.com/go/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" | tar -C /tmp -xz && \
@@ -174,12 +141,16 @@ RUN GO_GIT_VERSION=5.19.2 && \
     git clone --depth 1 --branch "v${WANDB_VERSION}" https://github.com/wandb/wandb.git /tmp/wandb-src && \
     cd /tmp/wandb-src/core && \
     go get github.com/go-git/go-git/v5@v${GO_GIT_VERSION} && \
-    go get golang.org/x/crypto@v${CRYPTO_VERSION} google.golang.org/grpc@v${GRPC_VERSION} && \
+    go get golang.org/x/crypto@v${CRYPTO_VERSION} golang.org/x/net@v${NET_VERSION} \
+        google.golang.org/grpc@v${GRPC_VERSION} && \
     go mod tidy && \
     go mod vendor && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" \
         -o "${WANDB_CORE_BIN}" ./cmd/wandb-core/ && \
     rm -rf /tmp/wandb-src /tmp/go /tmp/gopath
+
+# Remove Ray's optional Java archive; Python workloads do not require it.
+RUN rm -f /opt/venv/lib/python3.12/site-packages/ray/jars/ray_dist.jar
 
 ##############################################################################
 ##
@@ -189,12 +160,14 @@ RUN GO_GIT_VERSION=5.19.2 && \
 
 WORKDIR /workspace
 
-RUN --mount=type=bind,source=docker/framework/common/check_flash_attn_4.py,target=/opt/check_flash_attn_4.py \
+RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
+    --mount=type=bind,source=docker/framework/common/check_flash_attn_4.py,target=/opt/check_flash_attn_4.py \
     python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
-    python /opt/check_flash_attn_4.py && \
-    python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
+    bash /tmp/with_driverless_cuda.sh python /opt/check_flash_attn_4.py && \
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
     cd /opt/Megatron-Bridge && \
-    python /opt/NeMo-FW/bridge_source.py
+    bash /tmp/with_driverless_cuda.sh python /opt/NeMo-FW/bridge_source.py && \
+    uv cache clean
 
 ARG NVIDIA_BUILD_ID
 ENV NVIDIA_BUILD_ID=${NVIDIA_BUILD_ID:-<unknown>}
