@@ -128,8 +128,8 @@ ARG NVTE_CUDA_ARCHS="80;90;100"
 # concurrently; the uv sync below then caps concurrent sources to keep the compiler budget.
 ARG NVTE_BUILD_THREADS_PER_JOB
 # Keep compiled wheels separate when the CPU or TE GPU targets change. The frontend
-# suffix forces TE to rebuild against the 1.33 headers rather than reuse an old wheel.
-RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS}-cudnn-fe-1.33,target=/root/.cache/uv \
+# suffix forces TE to rebuild against the 1.35 headers rather than reuse an old wheel.
+RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS}-cudnn-fe-1.35,target=/root/.cache/uv \
     bash -ex <<"EOF"
     export TMS_CUDA_MAJOR="$("${CUDA_HOME:-/usr/local/cuda}"/bin/nvcc --version | sed -n 's/.*release \([0-9][0-9]*\).*/\1/p' | head -1)"
     test -n "$TMS_CUDA_MAJOR"
@@ -419,8 +419,8 @@ ARG JET_API_VERSION
 ENV PATH="$PATH:/opt/jet/bin"
 RUN --mount=type=secret,id=JET_INDEX_URLS bash -ex <<"EOF"
     JET_INDEX_URLS=$(cat /run/secrets/JET_INDEX_URLS)
-    python -m venv /opt/jet 
-    /opt/jet/bin/pip install --no-cache-dir $JET_INDEX_URLS \
+    python -m venv /opt/jet
+    uv --no-config pip install --python /opt/jet/bin/python --no-cache-dir $JET_INDEX_URLS \
         "jet-api==$JET_API_VERSION" "setuptools<82.0.0"
 EOF
 

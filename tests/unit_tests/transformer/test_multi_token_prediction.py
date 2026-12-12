@@ -34,10 +34,12 @@ from megatron.core.parallel_state import (
     get_tensor_model_parallel_group,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel import scatter_to_sequence_parallel_region
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.random import checkpoint as tensor_parallel_checkpoint
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import multi_token_prediction as mtp_module
+from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.hyper_connection import learned_output_contract
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.multi_token_prediction import (
@@ -123,8 +125,8 @@ def test_checkpointed_forward_uses_layer_tp_group_not_global(precision, monkeypa
     )
     calls = []
 
-    def fake_tensor_parallel_checkpoint(function, distribute_saved_activations, *args):
-        calls.append(("tensor_parallel", None))
+    def fake_tensor_parallel_checkpoint(function, distribute_saved_activations, *args, tp_group):
+        calls.append(("tensor_parallel", tp_group))
         return function(*args)
 
     def fake_te_checkpoint(
@@ -163,7 +165,7 @@ def test_checkpointed_forward_uses_layer_tp_group_not_global(precision, monkeypa
     output = layer._checkpointed_forward(torch.ones(2, 1, 4), torch.full((2, 1, 4), 2.0))
 
     assert torch.equal(output, torch.full((2, 1, 4), 3.0))
-    expected = ("te", tp_group) if precision == "fp4" else ("tensor_parallel", None)
+    expected = ("te", tp_group) if precision == "fp4" else ("tensor_parallel", tp_group)
     assert calls == [expected]
 
 
@@ -2677,6 +2679,7 @@ class TestMultiTokenPrediction:
             share_embeddings_and_output_weights=not args.untie_embeddings_and_output_weights,
             position_embedding_type=args.position_embedding_type,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         return model
@@ -4113,6 +4116,69 @@ class TestMultiTokenPredictionHybrid:
         destroy_num_microbatches_calculator()
         MTPLossLoggingHelper.tracker = {}
 
+    def test_mtp_gradient_to_external_projection_with_sequence_parallelism(self, monkeypatch):
+        """The MTP loss reaches the external embedding projection on both TP ranks."""
+        if Utils.world_size % 2:
+            pytest.skip("requires a world size divisible by TP2")
+        Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+        tp_group = get_tensor_model_parallel_group()
+        monkeypatch.setattr(
+            MTPLossAutoScaler, "main_loss_backward_scale", torch.ones((), device="cuda")
+        )
+
+        hidden_size = 32
+        torch.manual_seed(_SEED)
+        projection = torch.nn.Linear(hidden_size, hidden_size, bias=False).cuda()
+        features = torch.randn(16, 1, hidden_size).cuda()
+        positions = torch.arange(16, device="cuda").unsqueeze(0)
+        tokens = torch.randint(32, (1, 16)).cuda()
+        labels = tokens.roll(-1, dims=1)
+
+        def projection_gradient(sequence_parallel):
+            torch.manual_seed(_SEED)
+            model_parallel_cuda_manual_seed(_SEED)
+            config = TransformerConfig(
+                num_layers=1,
+                hidden_size=hidden_size,
+                num_attention_heads=4,
+                ffn_hidden_size=64,
+                tensor_model_parallel_size=2,
+                sequence_parallel=sequence_parallel,
+                freeze_base_model_for_mtp=True,
+                mtp_num_layers=1,
+                mtp_detach_heads=False,
+                hidden_dropout=0.0,
+                attention_dropout=0.0,
+                gradient_accumulation_fusion=False,
+                use_cpu_initialization=True,
+            )
+            model = HybridModel(
+                config=config,
+                hybrid_stack_spec=hybrid_stack_spec,
+                vocab_size=32,
+                max_sequence_length=16,
+                hybrid_layer_pattern="-/-",
+                position_embedding_type="none",
+            ).cuda()
+            projection.zero_grad(set_to_none=True)
+            embeddings = projection(features)
+            if sequence_parallel:
+                embeddings = scatter_to_sequence_parallel_region(embeddings, group=tp_group)
+            loss = model(
+                input_ids=tokens,
+                position_ids=positions,
+                attention_mask=None,
+                decoder_input=embeddings,
+                labels=labels,
+            )
+            loss.mean().backward()
+            return projection.weight.grad
+
+        expected = projection_gradient(False)
+        assert expected is not None and expected.norm() > 0
+        actual = projection_gradient(True)
+        torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-6)
+
     @pytest.mark.parametrize("tp,cp", [(1, 1), (2, 1), (1, 2), (2, 2)])
     @pytest.mark.parametrize("with_mask", [False, True])
     @pytest.mark.parametrize("precomputed", [False, True])
@@ -4545,6 +4611,7 @@ class TestMultiTokenPredictionHybrid:
             share_embeddings_and_output_weights=not args.untie_embeddings_and_output_weights,
             position_embedding_type=args.position_embedding_type,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         return model
 
@@ -4753,6 +4820,7 @@ class TestMultiTokenPredictionHybrid:
             assert kwargs["mtp_input_mask"] is mtp_input_mask
             assert kwargs["metric_avg_group"] is metric_avg_group
             assert kwargs["main_hidden_states"] is hidden_states
+            assert kwargs["tp_group"] is model.tp_group
             return kwargs["main_hidden_states"]
 
         monkeypatch.setattr(
@@ -4932,15 +5000,20 @@ class TestMultiTokenPredictionHybrid:
         torch.testing.assert_close(output, labels.to(dtype=hidden_states.dtype) + 1000.0)
 
     @pytest.mark.parametrize("compute_mtp_loss", [True, False])
+    @pytest.mark.parametrize("spec_tokens,block_graph", [(1, False), (1, True), (0, False)])
     def test_compute_mtp_loss_does_not_control_speculative_decoding(
-        self, monkeypatch, compute_mtp_loss
+        self, monkeypatch, compute_mtp_loss, spec_tokens, block_graph
     ):
         """Test the auxiliary MTP switch does not disable speculative-decoding state capture."""
         model, hidden_states, call_counts, _ = self._make_forward_stub()
+        buffer = None
+        if block_graph:
+            model.config.inference_cuda_graph_scope = InferenceCudaGraphScope.block
+            buffer = hidden_states.new_full((4, *hidden_states.shape[1:]), -1)
         inference_context = types.SimpleNamespace(
             is_dynamic_batching=lambda: True,
-            num_speculative_tokens=1,
-            mtp_decoder_hidden_states=None,
+            num_speculative_tokens=spec_tokens,
+            mtp_decoder_hidden_states=buffer,
             config=types.SimpleNamespace(materialize_only_last_token_logits=False),
         )
 
@@ -4965,7 +5038,14 @@ class TestMultiTokenPredictionHybrid:
             )
 
         torch.testing.assert_close(output, hidden_states.transpose(0, 1).contiguous())
-        torch.testing.assert_close(inference_context.mtp_decoder_hidden_states, hidden_states)
+        if block_graph:
+            assert inference_context.mtp_decoder_hidden_states is buffer
+            torch.testing.assert_close(buffer[: hidden_states.shape[0]], hidden_states)
+            assert torch.all(buffer[hidden_states.shape[0] :] == -1)
+        elif spec_tokens:
+            assert inference_context.mtp_decoder_hidden_states is hidden_states
+        else:
+            assert inference_context.mtp_decoder_hidden_states is None
         assert call_counts.pop("decoder_input") is None
         assert call_counts.pop("mtp_input_mask") is None
         assert call_counts == {"mtp": 0, "mtp_loss": 0, "main_loss": 0}

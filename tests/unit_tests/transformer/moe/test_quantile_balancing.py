@@ -456,13 +456,18 @@ def test_qb_router_maintains_float32_bias_and_bounds():
     assert router.qb_bin_bounds.dtype == torch.float32
 
 
-def test_qb_paged_stash_retry_discards_failed_attempt_histogram():
+@pytest.mark.parametrize("layer_list", ["moe_layers", "megakernel_moe_layers"])
+def test_qb_paged_stash_retry_discards_failed_attempt_histogram(layer_list):
     from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 
     histogram = torch.ones(3, 7, dtype=torch.int32)
     histogram_ptr = histogram.data_ptr()
     runner = PagedStashRunner.__new__(PagedStashRunner)
-    runner.moe_layers = [SimpleNamespace(router=SimpleNamespace(qb_histogram=histogram))]
+    runner.moe_layers = []
+    runner.megakernel_moe_layers = []
+    getattr(runner, layer_list).append(
+        SimpleNamespace(router=SimpleNamespace(qb_histogram=histogram))
+    )
 
     runner._reset_qb_histograms()
 

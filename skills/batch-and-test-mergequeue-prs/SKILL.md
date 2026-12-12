@@ -97,30 +97,33 @@ description after pushes; pass bodies through files or structured API payloads.
 Use only `Run Merge-Queue jobs` as the batch's test-scope label. It selects the
 same configuration branch as an actual merge-group event: L1 functional tests
 with one repetition, normal training steps and golden comparisons, merge-group
-cadence filtering, full unit buckets, dev images, AWS H100 routing, MBridge L1,
+cadence filtering, full unit buckets, dev images, AWS H100 routing,
 and no NeMo RL downstream run. Do not inherit source PR scope, image, or
 downstream labels. Platform eligibility and PR approval controls still apply.
 See [mcore-cicd](../mcore-cicd/SKILL.md) for the shared configuration reference.
 
-Apply labels before CI starts. Labels alone do not trigger the workflow. After
-pushing, use `/ok to test` when required by the contribution workflow; draft
-auto-sync may be disabled. Verify that a `CICD Megatron-LM` run appears on
-`pull-request/<batch PR>` for the pushed head.
+Apply labels before pushing the batch head: `configure` reads them when the run
+starts, before the `/ci` gate. If you label later, rerun the workflow. Labels
+alone do not trigger the workflow. After pushing, post `/ci <full-batch-head-sha>` on the batch PR. It copies the head to
+`pull-request/<batch PR>` when needed (never post `/ok to test` yourself) and
+releases the run's `public-ci` gate. Verify that a
+`CICD Megatron-LM` run appears on `pull-request/<batch PR>` for the pushed head.
 
 - Inspect the configure job's actual outputs: expect `merge_queue_jobs=true`,
   `scope=L1`, `lightweight=false`, `n_repeat=1`, `cadence=mergegroup`,
   `cadence_bypass=false`, `unit_testmon_eligible=false`, `lts=false`,
-  `run_functional=true`, `run_h100_functional=true`, `run_mbridge=true`,
-  `mbridge_suite=L1`, and `run_nemo_rl=false`. GB200 functional jobs retain their
-  existing approval, unit-test, maintainer, and feature gates; downstream feature
-  gates still apply.
+  `run_functional=true`, `run_h100_functional=true`, and
+  `run_nemo_rl=false`. GB200 functional jobs retain their
+  existing approval, unit-test, maintainer, and feature gates.
 - CI may test a synthetic merge SHA rather than the source head. Record it and
   compare its tree with the expected source patches on its actual upstream base.
   Do not call a different or stale revision validated.
-- Approve the batch's `cicd-wait-in-queue` job by approving its pending `test`
-  environment deployment. Verify the exact run ID, `pull-request/<batch PR>`
-  ref, and full batch head first; use the live pending deployment's environment
-  ID and review state `approved`. This approval is part of the full workflow.
+- Confirm that run's `cicd-wait-for-ci-command` job passed (the `/ci` gate on
+  the `public-ci` environment), then approve the batch's `cicd-wait-in-queue`
+  job by approving its pending deployment for the `test` environment, never
+  `public-ci`. Verify the exact run ID, `pull-request/<batch PR>` ref, and full
+  batch head first; use the live pending `test` deployment's environment ID and
+  review state `approved`. This approval is part of the full workflow.
   Keep repository-wide full-test switches, concurrency limits, environment
   protections, and other runs' pending deployments unchanged. If approval is
   unavailable, report the gate and the reason. Verify that the job completes

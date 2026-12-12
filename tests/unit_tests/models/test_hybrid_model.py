@@ -28,6 +28,7 @@ from megatron.core.models.hybrid.hybrid_layer_specs import (
 )
 from megatron.core.models.hybrid.hybrid_model import HybridModel, _hybrid_logging_pg_kwargs
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
@@ -259,6 +260,8 @@ def test_hybrid_model_with_custom_process_groups(tmp_path, tp_size, cp_size, pp_
         embd_group, _ = torch.distributed.new_subgroups_by_enumeration(
             embd_rank_groups, timeout=timedelta(minutes=30)
         )
+        if embd_group == torch.distributed.GroupMember.NON_GROUP_MEMBER:
+            embd_group = None
 
         # Create model with custom process groups
         from megatron.core.process_groups_config import ProcessGroupCollection
@@ -332,6 +335,7 @@ class TestHybridModel:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="M*-",  # 1 Mamba, 1 attention, 1 MLP
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method):
@@ -404,6 +408,7 @@ class TestHybridModel:
                 vocab_size=100,
                 max_sequence_length=4,
                 hybrid_layer_pattern="-/M",
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
         assert model_config.tp_comm_overlap is True
@@ -425,6 +430,7 @@ class TestHybridModel:
                 vocab_size=100,
                 max_sequence_length=4,
                 hybrid_layer_pattern="-",
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
     @pytest.mark.parametrize("mtp_num_layers", [0, 1, 3])
@@ -451,6 +457,7 @@ class TestHybridModel:
                 vocab_size=100,
                 max_sequence_length=4,
                 hybrid_layer_pattern="-/-/-",
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
         assert config.mtp_num_layers == mtp_num_layers
@@ -475,6 +482,7 @@ class TestHybridModel:
                 vocab_size=100,
                 max_sequence_length=4,
                 hybrid_layer_pattern=pattern,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
         assert config.mtp_hsm is True
@@ -495,6 +503,7 @@ class TestHybridModel:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="-/-/-",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         assert config.mtp_num_layers == 2
@@ -521,6 +530,7 @@ class TestHybridModel:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="M*-/*",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         placement.assert_called_once()
@@ -533,12 +543,14 @@ class TestHybridModel:
             def __init__(self):
                 super().__init__()
                 self.mtp_input_mask = None
+                self.inference_context = None
 
             def prepare_cp_layout(self, **kwargs):
                 return SimpleNamespace(**kwargs)
 
             def forward(self, **kwargs):
                 self.mtp_input_mask = kwargs["mtp_input_mask"]
+                self.inference_context = kwargs["inference_params"]
                 hidden_states = kwargs["hidden_states"]
                 return torch.cat((hidden_states, hidden_states), dim=0)
 
@@ -567,6 +579,7 @@ class TestHybridModel:
         labels = input_ids.clone()
         loss_mask = torch.ones_like(input_ids, dtype=torch.float32)
         mtp_input_mask = input_ids != 2
+        inference_context = StaticInferenceContext(micro_batch_size, sequence_length)
 
         output = self.model(
             input_ids=input_ids,
@@ -575,10 +588,12 @@ class TestHybridModel:
             labels=labels,
             loss_mask=loss_mask,
             mtp_input_mask=mtp_input_mask,
+            inference_context=inference_context,
         )
 
         assert output.shape == labels.shape
         assert self.model.mtp.mtp_input_mask is mtp_input_mask
+        assert self.model.mtp.inference_context is inference_context
         assert captured_loss_args["mtp_input_mask"] is mtp_input_mask
         assert captured_loss_args["metric_avg_group"] is self.model.pg_collection.dp_cp
 
@@ -704,6 +719,7 @@ class TestHybridModel:
             vocab_size=vocab_size,
             max_sequence_length=12,
             hybrid_layer_pattern="M*-",  # 1 Mamba, 1 attention, 1 MLP
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         sequence_length = model.max_sequence_length
@@ -795,6 +811,52 @@ class TestHybridModel:
 
         self.model.load_state_dict(torch.load(path))
 
+    def test_grouped_sharded_state_dict_keeps_ungrouped_checkpoint_keys(self):
+        """A bracketed pattern saves the same checkpoint keys as its ungrouped pattern."""
+
+        def sharded_state_dict(hybrid_layer_pattern):
+            model_config = TransformerConfig(
+                num_layers=2, hidden_size=256, num_attention_heads=4, use_cpu_initialization=True
+            )
+            model = HybridModel(
+                config=model_config,
+                hybrid_stack_spec=hybrid_stack_spec,
+                vocab_size=100,
+                max_sequence_length=4,
+                hybrid_layer_pattern=hybrid_layer_pattern,
+            )
+            return model.sharded_state_dict()
+
+        grouped_state_dict = sharded_state_dict("[*-]")
+        grouped_keys = {value.key for value in grouped_state_dict.values() if hasattr(value, "key")}
+        ungrouped_keys = {
+            value.key for value in sharded_state_dict("*-").values() if hasattr(value, "key")
+        }
+
+        assert grouped_keys == ungrouped_keys
+        assert "decoder.layers.0.self_attention.linear_qkv.weight" in grouped_keys
+        assert "decoder.layers.1.mlp.linear_fc1.weight" in grouped_keys
+        assert "decoder.final_norm.weight" in grouped_keys
+
+    def test_ungrouped_sharded_state_dict_keeps_hybrid_final_norm_key(self):
+        """Non-grouped patterns keep ``final_norm`` so older hybrid checkpoints load."""
+        model_config = TransformerConfig(
+            num_layers=2, hidden_size=256, num_attention_heads=4, use_cpu_initialization=True
+        )
+        model = HybridModel(
+            config=model_config,
+            hybrid_stack_spec=hybrid_stack_spec,
+            vocab_size=100,
+            max_sequence_length=4,
+            hybrid_layer_pattern="*-",
+        )
+
+        sharded_state_dict = model.sharded_state_dict()
+        sharded_keys = {value.key for value in sharded_state_dict.values() if hasattr(value, "key")}
+
+        assert "decoder.final_norm.weight" in sharded_keys
+        assert "decoder.final_layernorm.weight" not in sharded_keys
+
     def test_layer_numbers(self):
         """
         The layer numbers should start at one (for the embedding # layer) and go up
@@ -836,6 +898,7 @@ class TestHybridQKLayernorm:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="M*-",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def _get_attention_layer(self, model):
@@ -945,6 +1008,7 @@ class TestHybridMLAQKLayernorm(TestHybridQKLayernorm):
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="M+-",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def test_qk_l2_norm_from_config(self):
@@ -1006,6 +1070,7 @@ class TestHybridDSAQKLayernorm(TestHybridQKLayernorm):
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern="MD-",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def test_qk_l2_norm_from_config(self):
@@ -1067,6 +1132,7 @@ class _MLAQKNormTestBase:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern=self.hybrid_layer_pattern,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def _get_mla_attention(self, model):
@@ -1342,6 +1408,7 @@ class TestMLADownProjFusion:
             vocab_size=100,
             max_sequence_length=4,
             hybrid_layer_pattern=pattern,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def _get_layer_with_mla(self, model):
@@ -1487,6 +1554,7 @@ class TestHybridWithDynamicInference:
             vocab_size=128,
             max_sequence_length=DynamicInferenceContext.TOKEN_ROUNDER,
             hybrid_layer_pattern="M*",  # 1 Mamba, 1 attention
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         self.model = Float16Module(self.model.config, self.model)
 
@@ -1598,6 +1666,7 @@ class TestHybridModelWithYarn:
             hybrid_layer_pattern="M*-",  # 1 Mamba, 1 attention, 1 MLP
             position_embedding_type='yarn',
             rotary_base=10000,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method):
