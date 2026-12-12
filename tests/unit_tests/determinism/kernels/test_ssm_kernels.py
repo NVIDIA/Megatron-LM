@@ -538,8 +538,9 @@ def test_replayssm_spec_step_replays(act_dtype):
 # --- causal conv (Megatron Triton variants) ---------------------------------------------------
 
 
+@pytest.mark.parametrize("silu_activation", [True, None], ids=["silu", "linear"])
 @pytest.mark.single_rank
-def test_causal_conv1d_update_replays():
+def test_causal_conv1d_update_replays(silu_activation):
     from megatron.core.ssm.ops.common.causal_conv1d_triton import causal_conv1d_update
 
     seeded()
@@ -550,7 +551,7 @@ def test_causal_conv1d_update_replays():
     bias = torch.randn(dim, device="cuda", dtype=torch.bfloat16)
 
     def fn(x, conv_state, weight, bias):
-        out = causal_conv1d_update(x, conv_state, weight, bias, True, None)
+        out = causal_conv1d_update(x, conv_state, weight, bias, silu_activation, None)
         return out, conv_state
 
     assert_replays_bit_exact(
