@@ -402,6 +402,14 @@ class ShortcutMoEBlock(MegatronModule):
         assert self.overlap_mode
 
         torch.cuda.current_stream().wait_stream(self._get_a2a_overlap_stream())
+        # The dispatch outputs are allocated on the side stream and read on the main stream,
+        # and the side stream starts the next dispatch after waiting only for that layer's
+        # route_ready_event, not for the whole main stream. The join above therefore does not
+        # order a later reuse of this memory after the main stream's reads; the mark does.
+        # During a full-iteration CUDA graph capture the allocator holds marked blocks until
+        # the capture ends unless it runs with graph_capture_record_stream_reuse:True
+        # (PYTORCH_CUDA_ALLOC_CONF), which that mode needs anyway for the marks autograd adds
+        # in the backward pass.
         dispatched_input.record_stream(torch.cuda.current_stream())
         dispatched_probs.record_stream(torch.cuda.current_stream())
         return dispatched_input, dispatched_probs
@@ -427,7 +435,8 @@ class ShortcutMoEBlock(MegatronModule):
 
         combine_stream = self._get_a2a_overlap_stream()
         combine_stream.wait_stream(torch.cuda.current_stream())
-        output.record_stream(combine_stream)
+        # No ``output.record_stream(combine_stream)``: the caller keeps ``output`` referenced
+        # until _wait_combine has joined the side stream (see forward).
         with torch.cuda.stream(combine_stream):
             return self.moe_layer.mlp.combine(output)
 
@@ -739,6 +748,13 @@ class ShortcutMoEBlock(MegatronModule):
             )
             if overlap:
                 combined_output = self._wait_combine(combined_output)
+            # The main stream kept computing while the combine read ``output`` on the side
+            # stream. ``output`` belongs to the main stream, so once the join above has run its
+            # memory can only be reused by work ordered after the combine; release it only now.
+            # A record_stream mark would protect it too, but the allocator would hold the block
+            # until the GPU caught up with the free, and during a CUDA graph capture until the
+            # capture ends.
+            del output
 
             # Ensure the combine autograd node is scheduled first before shared_experts
             set_tensor_grad_fn_sequence_sr(combined_output, torch.iinfo(torch.int).max)
