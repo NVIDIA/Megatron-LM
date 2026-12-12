@@ -58,6 +58,7 @@ from megatron.core.inference.engines.dynamic import requests as dynamic_engine_r
 from megatron.core.inference.engines.dynamic_engine import EngineState, RequestEntry
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_request import (
+    MEDIA_SPANS_FIELD,
     PREFIX_EOS_TOKEN_ID_FIELD,
     PREFIX_EXPANDED_TOKEN_COUNT_FIELD,
     PREFIX_MEDIA_COUNT_FIELD,
@@ -240,6 +241,7 @@ def _call_build_vlm_request(
     imgs_sizes=None,
     sampling_params=None,
     precomputed_block_hashes=None,
+    media_spans=None,
 ):
     if imgs_sizes is None:
         imgs_sizes = torch.tensor([[2, 2]])
@@ -259,6 +261,7 @@ def _call_build_vlm_request(
             media_hash_keychain=media_hash_keychain,
             offload_params=offload_params,
             precomputed_block_hashes=precomputed_block_hashes,
+            media_spans=media_spans,
         )
 
 
@@ -414,6 +417,60 @@ def test_build_vlm_request_stitches_expanded_multimodal_prefix():
     wrapper.expand_image_tokens.assert_not_called()
 
 
+def test_build_vlm_request_prefix_spans_exclude_generated_media_tokens():
+    engine, wrapper = _build_mock_vlm_engine(torch.ones(2, 4))
+    wrapper.get_preexpanded_media_token_id.return_value = 99
+    stitching_metadata = {PREFIX_MEDIA_COUNT_FIELD: 1, PREFIX_EXPANDED_TOKEN_COUNT_FIELD: 5}
+
+    # Position 3 is a generated media-token ID, not an embedding slot.
+    request = _call_build_vlm_request(
+        engine,
+        torch.tensor([10, 99, 99, 99, 2, 30, 40], dtype=torch.int64),
+        media_tokens_preexpanded=False,
+        offload_params=stitching_metadata,
+        media_spans=[(1, 2)],
+    )
+
+    assert request.image_token_mask.tolist() == [-1, 0, 1, -1, -1, -1, -1]
+    wrapper.build_preexpanded_media_token_mask.assert_not_called()
+
+
+def test_build_vlm_request_takes_media_spans_from_offload_params():
+    engine, wrapper = _build_mock_vlm_engine(torch.ones(2, 4))
+    wrapper.get_preexpanded_media_token_id.return_value = 99
+    offload_params = {
+        PREFIX_MEDIA_COUNT_FIELD: 1,
+        PREFIX_EXPANDED_TOKEN_COUNT_FIELD: 5,
+        MEDIA_SPANS_FIELD: [(1, 2)],
+    }
+
+    request = _call_build_vlm_request(
+        engine,
+        torch.tensor([10, 99, 99, 99, 2, 30, 40], dtype=torch.int64),
+        media_tokens_preexpanded=False,
+        offload_params=offload_params,
+    )
+
+    assert request.image_token_mask.tolist() == [-1, 0, 1, -1, -1, -1, -1]
+    wrapper.build_preexpanded_media_token_mask.assert_not_called()
+
+
+def test_build_vlm_request_media_spans_expand_only_real_compact_media_tokens():
+    engine, wrapper = _build_mock_vlm_engine(torch.ones(2, 4))
+    wrapper.expand_image_tokens.return_value = ([[-2, 10, -1, -1, 20]], [[None, None, 0, 1, None]])
+
+    request = _call_build_vlm_request(
+        engine,
+        torch.tensor([99, 10, 99, 20], dtype=torch.int64),
+        media_tokens_preexpanded=False,
+        media_spans=[(2, 1)],
+    )
+
+    assert wrapper.expand_image_tokens.call_args.args[0] == [[-2, 10, 99, 20]]
+    assert request.prompt_tokens.tolist() == [99, 10, 99, 99, 20]
+    assert request.image_token_mask.tolist() == [-1, -1, 0, 1, -1]
+
+
 def test_build_vlm_request_rejects_expanded_prefix_longer_than_prompt():
     engine, _ = _build_mock_vlm_engine(torch.ones(2, 4))
     stitching_metadata = {PREFIX_MEDIA_COUNT_FIELD: 1, PREFIX_EXPANDED_TOKEN_COUNT_FIELD: 10}
@@ -425,36 +482,6 @@ def test_build_vlm_request_rejects_expanded_prefix_longer_than_prompt():
             media_tokens_preexpanded=False,
             offload_params=stitching_metadata,
         )
-
-
-@pytest.mark.parametrize(
-    ("stitched_tokens", "imgs_sizes", "expected", "found"),
-    [
-        ([10, 99, 99, 20, 7, 2, 30, 99, 99], [[2, 2], [3, 3]], 1, 2),
-        ([10, 99, 99, 20, 7, 2, 30, 99], [[2, 2]], 0, 1),
-    ],
-    ids=["preexpanded-suffix", "placeholder-without-new-media"],
-)
-def test_build_vlm_request_rejects_unexpected_placeholders_after_expanded_prefix(
-    stitched_tokens, imgs_sizes, expected, found
-):
-    engine, wrapper = _build_mock_vlm_engine(torch.ones(4, 4))
-    wrapper.build_preexpanded_media_token_mask.return_value = torch.tensor(
-        [-1, 0, 1, -1, -1, -1], dtype=torch.int64
-    )
-    stitching_metadata = {PREFIX_MEDIA_COUNT_FIELD: 1, PREFIX_EXPANDED_TOKEN_COUNT_FIELD: 6}
-
-    with pytest.raises(
-        ValueError, match=rf"Expected {expected} compact media placeholder\(s\) .* found {found}"
-    ):
-        _call_build_vlm_request(
-            engine,
-            torch.tensor(stitched_tokens, dtype=torch.int64),
-            media_tokens_preexpanded=False,
-            offload_params=stitching_metadata,
-            imgs_sizes=torch.tensor(imgs_sizes),
-        )
-    wrapper.expand_image_tokens.assert_not_called()
 
 
 def test_expanded_prefix_metadata_reports_every_missing_preparer_field():
@@ -1181,6 +1208,7 @@ def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
         "media_hash_keychain": ["shared-image"],
         "modality": "image",
         "media_tokens_preexpanded": True,
+        "media_spans": [[1, 1]],
     }
     message = [
         msgpack.packb([submit, 17, params.serialize(), media_meta], use_bin_type=True),
@@ -1207,6 +1235,7 @@ def test_schedule_requests_skips_cached_media_payload_and_preprocessing():
         "offload_params": None,
         "media_hash_keychain": ("shared-image",),
         "media_tokens_preexpanded": True,
+        "media_spans": [[1, 1]],
     }
 
 

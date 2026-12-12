@@ -25,6 +25,8 @@ from megatron.core.inference.inference_request import (
     compute_media_cache_key,
     deserialize_ndarray,
     deserialize_tensor,
+    media_mask_from_spans,
+    media_spans_from_mask,
     prepare_multimodal_data,
     resolve_multimodal_data_for_engine,
     serialize_multimodal_data,
@@ -33,6 +35,7 @@ from megatron.core.inference.inference_request import (
     split_packed_media_items,
     unwrap_serialized_tensors,
     update_inference_hash,
+    validate_media_spans,
 )
 from megatron.core.inference.sampling_params import SamplingParams
 
@@ -376,6 +379,38 @@ def test_prepared_multimodal_data_reuses_computed_content_key():
 def test_multimodal_serialization_rejects_user_media_cache_key():
     with pytest.raises(ValueError, match="computed automatically"):
         serialize_multimodal_data({"image": [b"image"], "media_hash_keychain": ["user-provided"]})
+
+
+@pytest.mark.parametrize(
+    ("spans", "num_tokens", "expected_mask", "expected_spans"),
+    [
+        pytest.param([], 3, [-1, -1, -1], [], id="no-media"),
+        pytest.param([(0, 2), (4, 2)], 6, [0, 1, -1, -1, 2, 3], [(0, 2), (4, 2)], id="at-the-ends"),
+        pytest.param([(1, 1), (2, 2)], 5, [-1, 0, 1, 2, -1], [(1, 3)], id="adjacent-runs-merge"),
+    ],
+)
+def test_media_spans_and_mask_round_trip(spans, num_tokens, expected_mask, expected_spans):
+    mask = media_mask_from_spans(spans, num_tokens)
+
+    assert mask.tolist() == expected_mask
+    assert media_spans_from_mask(mask) == expected_spans
+
+
+def test_validate_media_spans_rejects_malformed_spans():
+    assert validate_media_spans([[0, 2], (3, 1)], 4) == [(0, 2), (3, 1)]
+
+    for spans in (
+        "0,1",
+        [[0]],
+        [[0.0, 1]],
+        [[True, 1]],
+        [[0, 0]],
+        [[2, 1], [0, 1]],
+        [[0, 2], [1, 2]],
+        [[3, 2]],
+    ):
+        with pytest.raises(ValueError):
+            validate_media_spans(spans, 4)
 
 
 def test_compute_block_hashes_batched():
@@ -749,6 +784,29 @@ def test_vlm_checkpoint_preserves_video_timing_metadata_and_mask():
     assert checkpoint.video_fps == [29.97]
     assert checkpoint.image_token_mask is image_token_mask
     assert checkpoint.media_tokens_preexpanded is True
+
+
+def test_merged_vlm_request_serializes_media_spans_from_the_last_segment_mask():
+    request = DynamicVLMInferenceRequest(
+        request_id=5,
+        prompt_tokens=torch.tensor([10, 99, 99, 5]),
+        sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=0),
+        generated_tokens=[99, 8],
+        num_img_embeddings_per_tile=0,
+        imgs=torch.ones(1, 3, 4, 4),
+        num_tiles=None,
+        imgs_sizes=torch.tensor([[1, 1]]),
+        decoder_seq_length=0,
+        image_token_mask=torch.tensor([-1, 0, 1, -1]),
+    )
+    record = DynamicInferenceRequestRecord.from_request(request)
+    record.checkpoint()
+
+    merged = record.merge()
+
+    assert not isinstance(merged, DynamicVLMInferenceRequest)
+    assert merged.media_spans == [(1, 2)]
+    assert merged.serialize()["media_spans"] == [(1, 2)]
 
 
 def test_checkpoint_preserves_runtime_state_without_aliasing():

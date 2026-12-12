@@ -719,7 +719,7 @@ def test_tokenize_with_media_slots_lowers_slots_to_model_tokens(
     )
 
     with expectation:
-        tokens = _tokenize_chat_template_sync(
+        tokens, _ = _tokenize_chat_template_sync(
             tokenizer,
             messages=[],
             media_slots=[("__S0__", modality, 0)],
@@ -773,12 +773,25 @@ def _endpoint_prompt_tokens(messages, multimodal_prompt_config):
         messages, media_slots, multimodal_prompt_config
     )
     tokenizer = _SegmentTokenizer()
-    return _tokenize_with_media_slots(
+    tokens, _ = _tokenize_with_media_slots(
         tokenizer.apply_chat_template(template_messages),
         media_slots,
         tokenizer,
         multimodal_prompt_config,
     )
+    return tokens
+
+
+def test_tokenize_with_media_slots_records_only_slot_positions_and_keeps_literal_media_text_whole():
+    tokens, media_placeholder_positions = _tokenize_with_media_slots(
+        "A <image> B __S0__ C",
+        [("__S0__", "image", 0)],
+        _SegmentTokenizer(),
+        _omni_multimodal_prompt_config("preserve", False),
+    )
+
+    assert tokens == ["A ", 99, " B ", "<img>", 99, "</img>", " C"]
+    assert media_placeholder_positions == [4]
 
 
 @pytest.mark.parametrize(
@@ -1245,13 +1258,13 @@ _MEDIA_HISTORY = [10, 42, 2, 20, 2]
 _TEXT_HISTORY = [10, 2, 20, 2]
 
 
-def _fake_tokenize(history, suffix):
+def _fake_tokenize(history, suffix, positions=()):
     """Stands in for either tokenize helper: the two-message history render, or history + turn."""
 
     def tokenize(_tokenizer, messages, *_args, add_generation_prompt=True, **_kwargs):
         if len(messages) == 2 and not add_generation_prompt:
-            return list(history)
-        return [*history, *suffix]
+            return list(history), []
+        return [*history, *suffix], list(positions)
 
     return tokenize
 
@@ -1456,6 +1469,95 @@ async def test_multimodal_prefix_stitching_submits_exact_prefix_and_compact_suff
     assert client.prompt_tokens == [expected_prompt]
     assert client.offload_params == [expected_offload]
     assert client.multi_modal_data != [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tokenizer_cls", "prompt_token_ids", "echoed_spans", "request_kwargs"),
+    [
+        pytest.param(_PrefixStitchingTokenizer, (100, 99, 99, 101), [[1, 2]], {}, id="plain"),
+        # Dropping the replayed BOS moves every span left by one.
+        pytest.param(
+            _BosPrefixStitchingTokenizer,
+            (1, 100, 99, 99, 101),
+            [[2, 2]],
+            {"add_BOS": False},
+            id="bos-dropped",
+        ),
+    ],
+)
+async def test_exact_prefix_sends_prompt_media_spans(
+    tokenizer_cls, prompt_token_ids, echoed_spans, request_kwargs
+):
+    app, client = _prefix_stitching_app(tokenizer=tokenizer_cls())
+    request_json = _image_history_request(
+        [200, 2], prompt_token_ids, current_content=[_TEXT_PART, _IMAGE_BLOCK], **request_kwargs
+    )
+    request_json["messages"][1]["prompt_media_spans"] = echoed_spans
+
+    with mock.patch.object(
+        chat_completions_module,
+        "_tokenize_chat_template_sync",
+        side_effect=_fake_tokenize(_MEDIA_HISTORY, [30, 99], positions=[1, 6]),
+    ):
+        response = await app.test_client().post(CHAT_PATH, json=request_json)
+
+    assert response.status_code == 200, await response.get_data(as_text=True)
+    assert client.prompt_tokens == [[100, 99, 99, 101, 200, 2, 30, 99]]
+    # The echoed prefix run, then the only real placeholder of the new turn.
+    media_spans = serialize_multimodal_data(client.multi_modal_data[0])["media_spans"]
+    assert media_spans == [(1, 2), (7, 1)]
+
+
+@pytest.mark.asyncio
+async def test_exact_prefix_without_echoed_media_spans_sends_none():
+    app, client = _prefix_stitching_app()
+    request_json = _image_history_request([200, 2], current_content=[_TEXT_PART, _IMAGE_BLOCK])
+
+    with mock.patch.object(
+        chat_completions_module,
+        "_tokenize_chat_template_sync",
+        side_effect=_fake_tokenize(_MEDIA_HISTORY, [30, 99], positions=[1, 6]),
+    ):
+        response = await app.test_client().post(CHAT_PATH, json=request_json)
+
+    assert response.status_code == 200, await response.get_data(as_text=True)
+    assert "media_spans" not in serialize_multimodal_data(client.multi_modal_data[0])
+
+
+@pytest.mark.asyncio
+async def test_retokenized_chat_sends_media_spans_only_for_real_placeholders():
+    app, client = _prefix_stitching_app()
+    request_json = _image_history_request(
+        [200, 2], current_content=[_TEXT_PART, _IMAGE_BLOCK], prevent_retokenization=False
+    )
+    # Token 99 at index 3 is literal media text from the history, not a placeholder.
+    history = [10, 42, 2, 99, 2]
+
+    with mock.patch.object(
+        chat_completions_module,
+        "_tokenize_chat_template_sync",
+        side_effect=_fake_tokenize(history, [30, 42], positions=[1, 6]),
+    ):
+        response = await app.test_client().post(CHAT_PATH, json=request_json)
+
+    assert response.status_code == 200, await response.get_data(as_text=True)
+    assert client.prompt_tokens == [[*history, 30, 42]]
+    media_spans = serialize_multimodal_data(client.multi_modal_data[0])["media_spans"]
+    assert media_spans == [(1, 1), (6, 1)]
+
+
+@pytest.mark.asyncio
+async def test_reply_media_spans_are_returned_on_the_message_for_the_next_turn():
+    reply = completed_reply("req-1", [10, 2], [30], media_spans=[[1, 2]])
+    app, _ = _prefix_stitching_app(client=ReplyingClient([reply]))
+
+    response = await app.test_client().post(
+        CHAT_PATH, json={"messages": [_user("hi")], "return_tokenized_data": True, "max_tokens": 1}
+    )
+
+    message = (await response.get_json())["choices"][0]["message"]
+    assert message["prompt_media_spans"] == [[1, 2]]
 
 
 @pytest.mark.asyncio

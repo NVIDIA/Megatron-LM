@@ -5,7 +5,7 @@ import logging
 import math
 import warnings
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -449,6 +449,7 @@ class RequestIntakeMixin:
         media_tokens_preexpanded: bool = False,
         offload_params: Optional[Dict] = None,
         media_hash_keychain: Optional[Tuple[str, ...]] = None,
+        media_spans: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> asyncio.Future[DynamicInferenceRequest]:
         """Add request to inference context.
 
@@ -489,6 +490,9 @@ class RequestIntakeMixin:
             media_hash_keychain (Optional[Tuple[str, ...]]): Media identities computed by the submitting
                 inference client. Direct callers may omit it and let the engine derive
                 an identity from the resolved media tensors.
+            media_spans (Optional[Sequence[Tuple[int, int]]]): ``(offset, length)`` media runs of the
+                prompt: expanded runs for an exact prefix, then length-1 compact placeholders to
+                expand. Other media-token IDs stay text. When omitted, every media token counts.
 
         Return:
             Returns an asyncio `Future[DynamicInferenceRequest]` for the user to wait on.
@@ -565,6 +569,7 @@ class RequestIntakeMixin:
                     media_tokens_preexpanded=media_tokens_preexpanded,
                     offload_params=offload_params,
                     media_hash_keychain=media_hash_keychain,
+                    media_spans=media_spans,
                 )
             finally:
                 nvtx_range_pop(nvtx_range)
