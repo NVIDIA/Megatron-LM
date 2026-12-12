@@ -15,6 +15,7 @@ from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.pipeline_parallel.utils import (
     AbstractSchedulePlan,
     ScheduleNode,
+    ScheduleNodeInputWrapper,
     get_comp_stream,
     set_streams,
 )
@@ -25,14 +26,33 @@ Shape = Union[List[int], torch.Size]
 
 
 def _release_tensor_storage(tensors):
-    """Release tensor storage after all backward users are done."""
+    """Release tensor storage after all backward users are done.
+
+    Supports flat or nested ``dict``/``list``/``tuple`` containers. Storage-free
+    ``ScheduleNodeInputWrapper`` leaves and non-differentiable tensors are
+    skipped so caller-owned or logging-retained tensors are never invalidated.
+    """
     if tensors is None:
         return
 
-    for tensor in tensors:
-        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
-            tensor.record_stream(torch.cuda.current_stream())
-            tensor.untyped_storage().resize_(0)
+    if isinstance(tensors, torch.Tensor):
+        if (
+            not isinstance(tensors, ScheduleNodeInputWrapper)
+            and tensors.is_cuda
+            and tensors.requires_grad
+        ):
+            tensors.record_stream(torch.cuda.current_stream())
+            tensors.untyped_storage().resize_(0)
+        return
+
+    if isinstance(tensors, dict):
+        for value in tensors.values():
+            _release_tensor_storage(value)
+        return
+
+    if isinstance(tensors, (list, tuple)):
+        for item in tensors:
+            _release_tensor_storage(item)
 
 
 def combined_1f1b_schedule_for_no_pipelining(
@@ -481,6 +501,7 @@ def combined_forward_backward_step(
             post_backward=post_backward,
         )
     _release_tensor_storage(loss_node_inputs_to_release)
+    loss_node_inputs_to_release = None
 
     # forward post process
     num_tokens = None
@@ -488,9 +509,15 @@ def combined_forward_backward_step(
         from megatron.core.pipeline_parallel.schedules import forward_step_calc_loss
 
         loss_node = ScheduleNode(
-            loss_func, get_comp_stream, f_schedule_plan.event, name="loss_func"
+            loss_func, get_comp_stream, f_schedule_plan.event, free_input=True, name="loss_func"
         )
-        loss_func = loss_node.forward
+        if loss_func is not None:
+            # Wrap model output in a 1-tuple so ScheduleNode.forward never unpacks
+            # structured tuple/namedtuple outputs into multiple positional arguments.
+            def _run_loss_node(model_output, **kwargs):
+                return loss_node.forward((model_output,), **kwargs)
+
+            loss_func = _run_loss_node
         output_tensor, num_tokens = forward_step_calc_loss(
             f_model,
             output_tensor,

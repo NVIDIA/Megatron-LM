@@ -7,6 +7,7 @@ from typing import Callable, Optional
 
 import torch
 from torch.autograd import Variable
+from torch.autograd.graph import GradientEdge
 
 from megatron.core.utils import (
     get_pg_rank,
@@ -200,6 +201,204 @@ def make_viewless(e):
     return e
 
 
+def _rebuild_tuple(original, items):
+    """Reconstruct a tuple or namedtuple with mapped items."""
+    if hasattr(original, "_fields"):
+        return type(original)(*items)
+    return tuple(items)
+
+
+def _map_structured_tensors(value, fn):
+    """Apply ``fn`` to every tensor leaf in nested dict/list/tuple containers.
+
+    Non-tensor leaves are preserved verbatim, and containers whose leaves are
+    unchanged by ``fn`` are returned without copying.
+    """
+    if isinstance(value, torch.Tensor):
+        return fn(value)
+    if isinstance(value, dict):
+        changed = False
+        mapped = {}
+        for key, item in value.items():
+            new_item = _map_structured_tensors(item, fn)
+            changed = changed or (new_item is not item)
+            mapped[key] = new_item
+        return mapped if changed else value
+    if isinstance(value, list):
+        changed = False
+        mapped = []
+        for item in value:
+            new_item = _map_structured_tensors(item, fn)
+            changed = changed or (new_item is not item)
+            mapped.append(new_item)
+        return mapped if changed else value
+    if isinstance(value, tuple):
+        changed = False
+        mapped = []
+        for item in value:
+            new_item = _map_structured_tensors(item, fn)
+            changed = changed or (new_item is not item)
+            mapped.append(new_item)
+        return _rebuild_tuple(value, mapped) if changed else value
+    return value
+
+
+def _prepare_structured_input(value, stream, free_input, *, allow_non_tensor_leaf=False):
+    """Detach tensor leaves at a ScheduleNode input boundary.
+
+    Differentiable tensor leaves receive a detached grad source (or a
+    storage-free ``ScheduleNodeInputWrapper`` when ``free_input=True``).
+    Non-differentiable tensors are detached and stream-recorded without being
+    retained in ``self.inputs`` (their grad source is ``None``). Non-tensor
+    metadata leaves inside ``dict``/``list``/``tuple`` containers are forwarded
+    verbatim with a ``None`` grad source.
+    """
+    if isinstance(value, torch.Tensor):
+        real_input = make_viewless(value).detach()
+        # Backward releases retained inputs after enqueueing their kernels.
+        # Protect every CUDA input until this consumer stream finishes, even
+        # when the detached leaf keeps its storage through forward.
+        if value.is_cuda:
+            value.record_stream(stream)
+        if not value.requires_grad:
+            return real_input, None
+        real_input.requires_grad_(True)
+        if free_input:
+            grad_source = ScheduleNodeInputWrapper(real_input)
+            real_input = grad_source.unwrap_real_tensor()
+        else:
+            grad_source = real_input
+        return real_input, grad_source
+    if value is None:
+        return None, None
+    if isinstance(value, dict):
+        real_dict = {}
+        grad_dict = {}
+        for key, item in value.items():
+            real_item, grad_item = _prepare_structured_input(
+                item, stream, free_input, allow_non_tensor_leaf=True
+            )
+            real_dict[key] = real_item
+            grad_dict[key] = grad_item
+        return real_dict, grad_dict
+    if isinstance(value, list):
+        real_list = []
+        grad_list = []
+        for item in value:
+            real_item, grad_item = _prepare_structured_input(
+                item, stream, free_input, allow_non_tensor_leaf=True
+            )
+            real_list.append(real_item)
+            grad_list.append(grad_item)
+        return real_list, grad_list
+    if isinstance(value, tuple):
+        real_items = []
+        grad_items = []
+        for item in value:
+            real_item, grad_item = _prepare_structured_input(
+                item, stream, free_input, allow_non_tensor_leaf=True
+            )
+            real_items.append(real_item)
+            grad_items.append(grad_item)
+        return _rebuild_tuple(value, real_items), _rebuild_tuple(value, grad_items)
+    if allow_non_tensor_leaf:
+        return value, None
+    raise TypeError(
+        "ScheduleNode inputs must be tensors, None, or nested dict/list/tuple containers, "
+        f"got {type(value).__name__}"
+    )
+
+
+def get_schedule_gradient_edge(tensor: torch.Tensor) -> Optional[GradientEdge]:
+    """Return a GradientEdge for ``tensor`` that survives Python GC of ``tensor``.
+
+    A Python ``torch.autograd.Function`` node (such as ``MakeViewlessTensor`` or
+    a custom fused output-processor kernel) drops its underlying C++ ``cdata``
+    when the last Python tensor referencing it is garbage-collected, even if a
+    ``GradientEdge`` retains the Python wrapper. Anchoring on a storage-free
+    C++ ``view_as`` node keeps the C++ ``shared_ptr<Node>`` alive without
+    retaining any activation storage.
+    """
+    if not tensor.requires_grad:
+        return None
+    edge = torch.autograd.graph.get_gradient_edge(tensor)
+    if isinstance(edge.node, torch.autograd.function.BackwardCFunction):
+        edge = torch.autograd.graph.get_gradient_edge(tensor.view_as(tensor))
+    return edge
+
+
+def _extract_output_edges(value):
+    """Build a structure-aligned tree of autograd GradientEdges (or None)."""
+    if isinstance(value, torch.Tensor):
+        return get_schedule_gradient_edge(value)
+    if isinstance(value, dict):
+        return {key: _extract_output_edges(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_extract_output_edges(item) for item in value]
+    if isinstance(value, tuple):
+        return _rebuild_tuple(value, (_extract_output_edges(item) for item in value))
+    return None
+
+
+def _collect_structured_backward_pairs(edges, grads, pairs):
+    """Pair differentiable output edges with non-None incoming leaf gradients."""
+    if edges is None or grads is None:
+        return
+    if isinstance(edges, GradientEdge):
+        if not isinstance(grads, torch.Tensor):
+            raise TypeError(f"Expected tensor gradient for output edge, got {type(grads).__name__}")
+        pairs.append((edges, grads))
+        return
+    if isinstance(edges, dict):
+        if not isinstance(grads, dict) or edges.keys() != grads.keys():
+            raise ValueError(
+                "Structured output gradients must match output dict keys: "
+                f"expected {sorted(edges.keys())}, "
+                f"got {sorted(grads.keys()) if isinstance(grads, dict) else type(grads).__name__}"
+            )
+        for key, edge in edges.items():
+            _collect_structured_backward_pairs(edge, grads[key], pairs)
+        return
+    if isinstance(edges, list):
+        if not isinstance(grads, list) or len(edges) != len(grads):
+            raise ValueError(
+                "Structured output gradients must match output list length: "
+                f"expected {len(edges)}, "
+                f"got {len(grads) if isinstance(grads, list) else type(grads).__name__}"
+            )
+        for edge, grad in zip(edges, grads):
+            _collect_structured_backward_pairs(edge, grad, pairs)
+        return
+    if isinstance(edges, tuple):
+        if not isinstance(grads, tuple) or len(edges) != len(grads):
+            raise ValueError(
+                "Structured output gradients must match output tuple length: "
+                f"expected {len(edges)}, "
+                f"got {len(grads) if isinstance(grads, tuple) else type(grads).__name__}"
+            )
+        for edge, grad in zip(edges, grads):
+            _collect_structured_backward_pairs(edge, grad, pairs)
+        return
+    raise TypeError(f"Unexpected output edge type: {type(edges).__name__}")
+
+
+def _collect_structured_grads(grad_source):
+    """Collect ``.grad`` from every retained leaf inside a structured input tree."""
+    if isinstance(grad_source, torch.Tensor):
+        return grad_source.grad
+    if grad_source is None:
+        return None
+    if isinstance(grad_source, dict):
+        return {key: _collect_structured_grads(item) for key, item in grad_source.items()}
+    if isinstance(grad_source, list):
+        return [_collect_structured_grads(item) for item in grad_source]
+    if isinstance(grad_source, tuple):
+        return _rebuild_tuple(
+            grad_source, (_collect_structured_grads(item) for item in grad_source)
+        )
+    return None
+
+
 def set_ideal_affinity_for_current_gpu():
     """Set CPU affinity for the current GPU to optimize host-device transfers."""
     import uuid
@@ -256,6 +455,13 @@ class ScheduleNode:
 
     This class represents a computational node in the pipeline schedule.
     It handles the execution of forward and backward operations on a stream.
+
+    Node inputs and outputs may be ``torch.Tensor`` objects, ``None``, or
+    nested ``dict``/``list``/``tuple`` (including ``namedtuple``) containers
+    holding tensor leaves and non-tensor metadata. Differentiable tensor leaves
+    preserve their autograd edges across the node boundary, while
+    non-differentiable or unused leaves are cleanly ignored in backward without
+    retaining unnecessary activation storage.
     """
 
     def __init__(
@@ -312,49 +518,33 @@ class ScheduleNode:
             )
         return output_grads
 
-    def forward(self, inputs=()):
+    def forward(self, inputs=(), **kwargs):
         """Schedule node forward"""
         if not isinstance(inputs, tuple):
             inputs = (inputs,)
-        return self._forward(*inputs)
+        return self._forward(*inputs, **kwargs)
 
-    def _forward(self, *inputs):
+    def _forward(self, *inputs, **kwargs):
         # Lazy initialization of stream
         if isinstance(self.stream, Callable):
             self.stream = self.stream()
         with self.stream_acquire_context(f"{self.name} forward"):
             self.inputs = []
             real_inputs = []
-            for input in inputs:
-                if isinstance(input, torch.Tensor):
-                    real_input = make_viewless(input).detach()
-                    real_input.requires_grad_(input.requires_grad)
-                    # Backward releases retained inputs after enqueueing their kernels.
-                    # Protect every input until this consumer stream finishes, even
-                    # when the detached leaf keeps its storage through forward.
-                    input.record_stream(self.stream)
-                    if self.free_input:
-                        grad_source = ScheduleNodeInputWrapper(real_input)
-                        real_input = grad_source.unwrap_real_tensor()
-                    else:
-                        grad_source = real_input
-                    real_inputs.append(real_input)
-                    self.inputs.append(grad_source)
-                else:
-                    assert input is None, "ScheduleNode inputs must be tensors or None"
-                    real_inputs.append(None)
-                    self.inputs.append(None)
+            for inp in inputs:
+                real_input, grad_source = _prepare_structured_input(
+                    inp, self.stream, self.free_input
+                )
+                real_inputs.append(real_input)
+                self.inputs.append(grad_source)
 
             data = tuple(real_inputs)
             # Full recompute: skip the graph now, rebuild it by re-running at backward.
             grad_ctx = torch.no_grad() if self.forward_no_grad else nullcontext()
             with grad_ctx:
-                data = self.forward_func(*data)
+                data = self.forward_func(*data, **kwargs)
 
-            if not isinstance(data, tuple):
-                data = make_viewless(data)
-            else:
-                data = tuple([make_viewless(e) if isinstance(e, torch.Tensor) else e for e in data])
+            data = _map_structured_tensors(data, make_viewless)
 
             if self.forward_no_grad:
                 # no_grad does not make the output graph-free: forward_func may re-enter
@@ -362,20 +552,10 @@ class ScheduleNode:
                 # torch.enable_grad), and the output then carries a grad_fn that pins the
                 # tensors it was built from for as long as the output is retained, i.e.
                 # across the forward->backward gap when it becomes the next segment's input.
-                if isinstance(data, tuple):
-                    data = tuple(e.detach() if isinstance(e, torch.Tensor) else e for e in data)
-                else:
-                    data = data.detach()
+                data = _map_structured_tensors(data, lambda tensor: tensor.detach())
 
             outputs = data if isinstance(data, tuple) else (data,)
-            self._output_edges = tuple(
-                (
-                    torch.autograd.graph.get_gradient_edge(output)
-                    if isinstance(output, torch.Tensor) and output.requires_grad
-                    else None
-                )
-                for output in outputs
-            )
+            self._output_edges = tuple(_extract_output_edges(output) for output in outputs)
 
         return data
 
@@ -394,9 +574,18 @@ class ScheduleNode:
             assert len(output_edges) == len(
                 output_grads
             ), f"{len(output_edges)} outputs is not equal to {len(output_grads)} output gradients"
-            backward_pairs = tuple(
-                (edge, grad) for edge, grad in zip(output_edges, output_grads) if edge is not None
-            )
+            backward_pairs = []
+            for edge, grad in zip(output_edges, output_grads):
+                if edge is None or grad is None:
+                    continue
+                if isinstance(edge, GradientEdge):
+                    if not isinstance(grad, torch.Tensor):
+                        raise TypeError(
+                            f"Expected tensor gradient for output edge, got {type(grad).__name__}"
+                        )
+                    backward_pairs.append((edge, grad))
+                else:
+                    _collect_structured_backward_pairs(edge, grad, backward_pairs)
             backward_edges = tuple(edge for edge, _ in backward_pairs)
             backward_grads = tuple(grad for _, grad in backward_pairs)
             grads_to_record = self.backward_func(backward_edges, backward_grads)
@@ -414,7 +603,7 @@ class ScheduleNode:
 
     def get_grad(self):
         """Get the grad of inputs"""
-        grad = tuple(source.grad if source is not None else None for source in self.inputs)
+        grad = tuple(_collect_structured_grads(source) for source in self.inputs)
         # multiple in, multiple out
         if len(grad) == 1:
             grad = grad[0]
