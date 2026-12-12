@@ -22,12 +22,13 @@ Usage:
 """
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 
 from megatron.core import parallel_state
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.utils import get_pg_size
 
 
 @dataclass
@@ -84,6 +85,8 @@ class MoEMetricsTracker:
 
     def __init__(self):
         self._metrics: Dict[str, MetricEntry] = {}
+        self._pp_prealigned: bool = False
+        self._last_synced_names: Optional[List[str]] = None
 
     # =========================================================================
     # Public API
@@ -182,7 +185,7 @@ class MoEMetricsTracker:
         Returns:
             Formatted log string for console output.
         """
-        metric_names = self._resolve_names(track_names)
+        metric_names = list(self._resolve_names(track_names))
 
         if force_initialize and num_layers is None:
             raise ValueError("num_layers must be provided when force_initialize=True.")
@@ -199,12 +202,21 @@ class MoEMetricsTracker:
         # Pre-create entries on PP ranks that lack MoE layers.
         # Tensor size must be (num_layers + mtp_num_layers) to match ranks that
         # recorded via record(), otherwise all_reduce across PP will hang.
+        pp_prealigned = force_initialize and track_names is not None
         if force_initialize:
             init_size = num_layers + (mtp_num_layers or 0)
             for name in metric_names:
                 self.ensure_initialized(name, init_size)
 
-        self._sync_metrics(metric_names, pg_collection)
+        self._pp_prealigned = pp_prealigned
+        self._last_synced_names = None
+        try:
+            self._sync_metrics(metric_names, pg_collection)
+            if self._last_synced_names is not None:
+                metric_names = self._last_synced_names
+        finally:
+            self._pp_prealigned = False
+            self._last_synced_names = None
 
         scalars = self._aggregate(
             loss_scale, num_moe_layers, metric_names, percentiles, num_hash_layers
@@ -252,7 +264,9 @@ class MoEMetricsTracker:
         if name not in self._metrics:
             if device is None:
                 device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
-            self._metrics[name] = MetricEntry(values=torch.zeros(num_layers, device=device))
+            self._metrics[name] = MetricEntry(
+                values=torch.zeros(num_layers, device=device), needs_dp_avg=False
+            )
 
     # =========================================================================
     # Private implementation
@@ -266,19 +280,77 @@ class MoEMetricsTracker:
             return [track_names]
         return track_names
 
+    def _align_metrics_across_pp(
+        self, metric_names: List[str], pp_group: Optional[torch.distributed.ProcessGroup]
+    ) -> List[str]:
+        """Ensure every rank in *pp_group* has matching zero-padded entries for all metrics.
+
+        Pipeline stages without MoE layers never call :meth:`record`, so their
+        ``_metrics`` dictionary lacks keys recorded on other stages. Without alignment,
+        those ranks would skip the PP ``all_reduce`` and deadlock ranks that do hold
+        MoE layers.
+        """
+        if pp_group is None or get_pg_size(pp_group) <= 1:
+            return metric_names
+
+        local_specs: Dict[str, Tuple[Tuple[int, ...], torch.dtype, str]] = {}
+        for name in metric_names:
+            if name in self._metrics:
+                v = self._metrics[name].values
+                local_specs[name] = (tuple(v.shape), v.dtype, v.device.type)
+
+        gathered_specs: List[Optional[Dict[str, Tuple[Tuple[int, ...], torch.dtype, str]]]] = [
+            None
+        ] * get_pg_size(pp_group)
+        torch.distributed.all_gather_object(gathered_specs, local_specs, group=pp_group)
+
+        merged_specs: Dict[str, Tuple[Tuple[int, ...], torch.dtype, str]] = {}
+        for rank_specs in gathered_specs:
+            assert rank_specs is not None
+            for name, spec in rank_specs.items():
+                if name not in merged_specs:
+                    merged_specs[name] = spec
+                elif merged_specs[name][:2] != spec[:2]:
+                    raise RuntimeError(
+                        f"MoE metric '{name}' has mismatched shape/dtype across pipeline "
+                        f"stages: {merged_specs[name][:2]} vs {spec[:2]}"
+                    )
+
+        # Use a deterministic order identical on every PP rank so collectives match.
+        aligned_names = sorted(merged_specs.keys())
+        for name in aligned_names:
+            if name not in self._metrics:
+                shape, dtype, dev_type = merged_specs[name]
+                device: Union[str, int] = (
+                    torch.cuda.current_device()
+                    if dev_type == "cuda" and torch.cuda.is_available()
+                    else "cpu"
+                )
+                self._metrics[name] = MetricEntry(
+                    values=torch.zeros(shape, dtype=dtype, device=device), needs_dp_avg=False
+                )
+        return aligned_names
+
     def _sync_metrics(
         self, metric_names: List[str], pg_collection: Optional[ProcessGroupCollection] = None
     ) -> None:
         """All-reduce metrics across distributed ranks.
 
-        Reduction order: PP collect → reduce_group sum → avg_group avg → DP avg.
+        Reduction order: reduce_group sum → avg_group avg → DP avg → PP collect.
+
+        Stage-local reductions run before the PP sum so each pipeline stage reduces its
+        own layers using its recorded group metadata; stages without MoE layers hold
+        zero-filled entries and receive the exact reduced per-layer values after the
+        final PP all-reduce.
         """
         if pg_collection is None:
             pp_group = parallel_state.get_pipeline_model_parallel_group()
             dp_group = None
         else:
             pp_group = pg_collection.pp
-            dp_group = getattr(pg_collection, 'dp_cp_gtp_remat', None)
+            dp_group = getattr(pg_collection, 'dp_cp_gtp_remat', None) or getattr(
+                pg_collection, 'dp', None
+            )
         # The metric DP-average must span gtp_remat peers (they hold distinct tokens), else the
         # displayed value is a 1/gtp_remat subsample and looks noisy. Use the gtp_remat-inclusive
         # group; CP ranks (already summed in reduce_group) average as a no-op.
@@ -287,6 +359,10 @@ class MoEMetricsTracker:
                 with_context_parallel=False, partial_data_parallel=False
             )
 
+        if not self._pp_prealigned and pp_group is not None and get_pg_size(pp_group) > 1:
+            metric_names = self._align_metrics_across_pp(metric_names, pp_group)
+            self._last_synced_names = metric_names
+
         for name in metric_names:
             if name not in self._metrics:
                 continue
@@ -294,18 +370,19 @@ class MoEMetricsTracker:
             entry = self._metrics[name]
             v = entry.values
 
-            torch.distributed.all_reduce(v, group=pp_group)
-
-            if entry.reduce_group is not None:
+            if entry.reduce_group is not None and get_pg_size(entry.reduce_group) > 1:
                 torch.distributed.all_reduce(v, group=entry.reduce_group)
 
-            if entry.avg_group is not None:
+            if entry.avg_group is not None and get_pg_size(entry.avg_group) > 1:
                 torch.distributed.all_reduce(
                     v, group=entry.avg_group, op=torch.distributed.ReduceOp.AVG
                 )
 
-            if entry.needs_dp_avg:
+            if entry.needs_dp_avg and dp_group is not None and get_pg_size(dp_group) > 1:
                 torch.distributed.all_reduce(v, group=dp_group, op=torch.distributed.ReduceOp.AVG)
+
+            if pp_group is not None and get_pg_size(pp_group) > 1:
+                torch.distributed.all_reduce(v, group=pp_group)
 
     @staticmethod
     def _count_moe_layers(
