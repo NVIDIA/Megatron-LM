@@ -337,6 +337,14 @@ def test_make_viewless_tensor():
     assert torch.equal(inp, util.make_viewless_tensor(inp, True, False))
 
 
+def test_make_viewless_tensor_shares_storage():
+    base = torch.rand((4, 6))
+    view = base[1:3]
+    out = util.make_viewless_tensor(view, requires_grad=False, keep_graph=False)
+    assert out._base is None and torch.equal(out, view)
+    assert out.data_ptr() == view.data_ptr()
+
+
 def test_safely_set_viewless_tensor_data():
     tensor = torch.zeros((3, 4))
     new_data_tensor = torch.tensor(np.random.rand(3, 4))
