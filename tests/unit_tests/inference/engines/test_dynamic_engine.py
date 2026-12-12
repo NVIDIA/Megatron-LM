@@ -7762,7 +7762,7 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
             return req.prompt_log_probs, req.prompt_top_n_logprobs
 
         # Run non-chunked baseline (all 512 tokens in one pass)
-        baseline_log_probs, baseline_top_n = get_log_probs(chunked=False, max_tokens=1000)
+        baseline_log_probs, baseline_top_n = get_log_probs(chunked=False, max_tokens=1024)
 
         # Run chunked (512 tokens split across 256-token boundaries)
         chunked_log_probs, chunked_top_n = get_log_probs(chunked=True, max_tokens=256)

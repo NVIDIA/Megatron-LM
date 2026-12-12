@@ -429,7 +429,7 @@ class TestDynamicContext:
         context = DynamicInferenceContext(
             model_config=model_config,
             inference_config=InferenceConfig(
-                max_sequence_length=32,
+                max_sequence_length=16,
                 buffer_size_gb=0.02,
                 block_size_tokens=8,
                 max_tokens=16,
@@ -476,7 +476,7 @@ class TestDynamicContext:
             num_layers=2,
             kv_channels=64,
             num_attention_heads=8,
-            max_sequence_length=256,
+            max_sequence_length=64,
             buffer_size_gb=0.01,
             block_size_tokens=16,
             max_tokens=64,
@@ -515,7 +515,7 @@ class TestDynamicContext:
             num_layers=2,
             kv_channels=64,
             num_attention_heads=8,
-            max_sequence_length=1024,
+            max_sequence_length=512,
             buffer_size_gb=0.05,
             block_size_tokens=block_size,
             max_tokens=512,
@@ -687,7 +687,7 @@ class TestDynamicContext:
             num_layers=2,
             kv_channels=64,
             num_attention_heads=8,
-            max_sequence_length=512,
+            max_sequence_length=200,
             buffer_size_gb=0.1,
             block_size_tokens=128,
             max_tokens=200,  # setting low, but >= context.max_requests.
@@ -723,9 +723,43 @@ class TestDynamicContext:
             flash_attention_version=3,
             attention_dropout=0.0,
         )
-        inference_config = InferenceConfig(max_tokens=max_tokens, max_requests=8)
+        inference_config = InferenceConfig(
+            max_tokens=max_tokens, max_sequence_length=max_tokens, max_requests=8
+        )
         with pytest.raises(ValueError, match=match):
             DynamicInferenceContext(model_config, inference_config)
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize(
+        "max_sequence_length,max_tokens,enable_chunked_prefill,raises",
+        [(129, 128, False, True), (128, 128, False, False), (4096, 128, True, False)],
+    )
+    def test_unchunked_prefill_requires_max_tokens_cover_max_sequence_length(
+        self, max_sequence_length, max_tokens, enable_chunked_prefill, raises
+    ):
+        """Without chunked prefill, an evicted request is re-prefilled whole (prompt +
+        generated tokens, up to max_sequence_length), so max_tokens must cover it."""
+        self._setup_model_parallel_group(1, 1)
+
+        def build():
+            return self._get_dynamic_context(
+                params_dtype=torch.float32,
+                num_layers=2,
+                kv_channels=8,
+                num_attention_heads=2,
+                max_sequence_length=max_sequence_length,
+                buffer_size_gb=0.01,
+                block_size_tokens=32,
+                max_tokens=max_tokens,
+                enable_chunked_prefill=enable_chunked_prefill,
+                max_requests=8,
+            )
+
+        if raises:
+            with pytest.raises(ValueError, match="Enable chunked prefill"):
+                build()
+        else:
+            assert build().max_tokens == max_tokens
 
     @pytest.mark.internal
     @rounder_override(64)
@@ -736,7 +770,7 @@ class TestDynamicContext:
             num_layers=2,
             kv_channels=16,
             num_attention_heads=8,
-            max_sequence_length=2048,
+            max_sequence_length=max_tokens,
             buffer_size_gb=0.01,
             block_size_tokens=128,
             max_tokens=max_tokens,
@@ -785,7 +819,7 @@ class TestDynamicContext:
             num_layers=2,
             kv_channels=16,
             num_attention_heads=8,
-            max_sequence_length=2048,
+            max_sequence_length=1064,
             buffer_size_gb=0.01,
             block_size_tokens=128,
             max_tokens=1064,
@@ -4593,7 +4627,7 @@ class TestDynamicContext:
             num_layers=2,
             kv_channels=8,
             num_attention_heads=2,
-            max_sequence_length=128,
+            max_sequence_length=64,
             buffer_size_gb=0.01,
             block_size_tokens=16,
             max_tokens=64,
@@ -4645,7 +4679,7 @@ class TestDynamicContext:
             num_layers=2,
             kv_channels=8,
             num_attention_heads=2,
-            max_sequence_length=128,
+            max_sequence_length=64,
             buffer_size_gb=0.01,
             block_size_tokens=16,
             max_tokens=64,
@@ -4780,7 +4814,7 @@ class TestDynamicContext:
             num_layers=2,
             kv_channels=8,
             num_attention_heads=2,
-            max_sequence_length=128,
+            max_sequence_length=64,
             buffer_size_gb=0.01,
             block_size_tokens=16,
             max_tokens=64,
