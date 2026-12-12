@@ -2636,8 +2636,19 @@ class TransformerConfig(ModelParallelConfig):
                         "cannot be combined with FP8 inference or fp4_param."
                     )
 
-            # Gated linear units (SwiGLU/GeGLU) are supported by the torch and vLLM
-            # grouped-GEMM backends, and SwiGLU by FlashInfer per-token NVFP4.
+            if (
+                self.moe_apply_probs_on_input
+                and self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+            ):
+                raise ValueError(
+                    "moe_apply_probs_on_input is not supported with "
+                    "inference_grouped_gemm_backend='flashinfer': the FlashInfer MoE kernels "
+                    "apply routing probabilities only to the expert output. Select "
+                    "inference_grouped_gemm_backend 'torch' or 'vllm'."
+                )
+
+            # Gated linear units (SwiGLU, gated squared ReLU) are supported by the torch and
+            # vLLM grouped-GEMM backends, and SwiGLU by FlashInfer per-token NVFP4.
             if (
                 self.gated_linear_unit
                 and self.inference_grouped_gemm_backend
@@ -2646,8 +2657,8 @@ class TransformerConfig(ModelParallelConfig):
             ):
                 raise ValueError(
                     "--transformer-impl='inference_optimized' supports gated linear units "
-                    "(SwiGLU/GeGLU) only with --inference-grouped-gemm-backend torch or vllm, "
-                    "or with inference_moe_nvfp4_recipe, "
+                    "(SwiGLU, gated squared ReLU) only with --inference-grouped-gemm-backend "
+                    "torch or vllm, or with inference_moe_nvfp4_recipe, "
                     f"got '{self.inference_grouped_gemm_backend}'."
                 )
 
@@ -2753,6 +2764,20 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(
                         "batch_invariant_mode with inference-optimized MoE and expert "
                         "parallelism requires inference_moe_token_dispatcher_type='nvls'."
+                    )
+                # Training has no fused SwiGLU with a linear offset: only its unfused GLU
+                # applies one, rounding each step to BF16, while the batch-invariant SwiGLU
+                # kernels round once, as the fused training SwiGLU does.
+                if (
+                    self.gated_linear_unit
+                    and self.activation_func == F.silu
+                    and self.glu_linear_offset != 0.0
+                ):
+                    raise ValueError(
+                        "batch_invariant_mode with inference-optimized SwiGLU experts does not "
+                        "support glu_linear_offset: training applies the offset only in its "
+                        "unfused GLU, whose per-step BF16 roundings the batch-invariant SwiGLU "
+                        "kernels do not reproduce, so inference would not match training."
                     )
 
         if self.moe_training_matches_inference:
@@ -4210,6 +4235,31 @@ class TransformerConfig(ModelParallelConfig):
                 raise ValueError(
                     "use_te_activation_func must be False "
                     "when activation_func_clamp_value is not None for SwiGLU"
+                )
+
+        # The Transformer Engine GLU activations have no linear offset, so the paths that use
+        # them would train without glu_linear_offset while every other path applies it.
+        if self.gated_linear_unit and self.glu_linear_offset != 0.0:
+            if self.use_te_activation_func:
+                raise ValueError(
+                    "glu_linear_offset is not supported with use_te_activation_func: the "
+                    "Transformer Engine GLU activations have no linear offset. Set "
+                    "use_te_activation_func=False."
+                )
+            # The inference-optimized spec builds grouped experts (InferenceGroupedMLP, which
+            # trains as TEGroupedMLP) whatever moe_grouped_gemm says.
+            grouped_experts = self.moe_grouped_gemm or (
+                self.transformer_impl == "inference_optimized" and self.num_moe_experts is not None
+            )
+            if (
+                self.use_transformer_engine_op_fuser
+                and grouped_experts
+                and self.activation_func == F.silu
+            ):
+                raise ValueError(
+                    "glu_linear_offset with SwiGLU experts is not supported with "
+                    "use_transformer_engine_op_fuser: the fused grouped-MLP SwiGLU has no "
+                    "linear offset. Unset use_transformer_engine_op_fuser."
                 )
 
         if self.apply_rope_fusion:
