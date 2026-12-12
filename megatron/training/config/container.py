@@ -1336,7 +1336,11 @@ def update_train_iters(train: TrainingConfig, *, seq_length: int | None = None) 
         consumed_samples = 0
         while consumed_samples < train.train_samples:
             calculator.update(consumed_samples, consistency_check=False)
-            consumed_samples += calculator.get_current_global_batch_size()
+            batch_size = calculator.get_current_global_batch_size()
+            # A training step needs a full scheduled batch, even if some microbatches fit.
+            if consumed_samples + batch_size > train.train_samples:
+                break
+            consumed_samples += batch_size
             iterations += 1
         train.train_iters = iterations
     else:
