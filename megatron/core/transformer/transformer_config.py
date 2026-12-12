@@ -2008,6 +2008,60 @@ class TransformerConfig(ModelParallelConfig):
                 f"tensor-parallel size, got {self.tensor_model_parallel_size}."
             )
 
+    def validate_flashinfer_cutlass_mxfp8_expert_shapes(
+        self, expert_weights_use_mxfp8: Optional[bool] = None
+    ) -> None:
+        """Check that each rank's expert weights suit FlashInfer CUTLASS MXFP8 experts.
+
+        The FlashInfer CUTLASS MXFP8 path (ClampedRelu2 experts) packs each rank's
+        [E, F / ETP, H] FC1 and [E, H, F / ETP] FC2 weights and needs both dimensions divisible
+        by 128. The FFN F is sharded over the expert tensor-parallel ranks; the hidden (or latent)
+        dimension H is not. Experts that a quant_recipe keeps in BF16 run FlashInfer's BF16
+        CUTLASS kernel instead, which needs neither, as do experts in the BF16 first and last
+        layers of first_last_layers_bf16. __post_init__ runs this check, and the inference
+        experts run it again when built, with the precision their weights were built in. That
+        covers a quant_recipe's per-module precision, first_last_layers_bf16's per-layer
+        precision, and a config whose parallel layout was changed after construction (such as
+        an RL inference model's).
+
+        Args:
+            expert_weights_use_mxfp8: Whether the expert weights are stored in MXFP8. None
+                assumes they are unless a quant_recipe or first_last_layers_bf16 is set: these
+                select a module's or a layer's precision when it is built, so the experts check
+                themselves then.
+
+        Raises:
+            ValueError: If the path is configured, the expert weights use MXFP8, and a dimension
+                of a rank's shard is not divisible by 128.
+        """
+        if not (
+            self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
+            and self.activation_func_tanh_clamp_scale is not None
+            and self.fp8
+            and self.fp8_recipe == Fp8Recipe.mxfp8
+        ):
+            return
+        if expert_weights_use_mxfp8 is None:
+            expert_weights_use_mxfp8 = self.quant_recipe is None and not self.first_last_layers_bf16
+        if not expert_weights_use_mxfp8:
+            return
+        expert_hidden = (
+            self.moe_latent_size if self.moe_latent_size is not None else self.hidden_size
+        )
+        expert_ffn = (
+            self.moe_ffn_hidden_size
+            if self.moe_ffn_hidden_size is not None
+            else self.ffn_hidden_size
+        )
+        etp = self.expert_tensor_parallel_size
+        if expert_hidden % 128 or expert_ffn % (128 * etp):
+            raise ValueError(
+                "FlashInfer CUTLASS MXFP8 requires expert hidden and per-rank FFN dimensions "
+                f"divisible by 128; got hidden {expert_hidden} and FFN {expert_ffn} split over "
+                f"{etp} expert tensor-parallel ranks (the FFN is moe_ffn_hidden_size, or "
+                "ffn_hidden_size when that is unset)."
+            )
+
     def _validate_te_fused_moe_op(self) -> None:
         """Validate the NCCL EP plus TE grouped-MLP execution contract."""
         if not self.num_moe_experts or not self.moe_grouped_gemm:
@@ -2667,22 +2721,7 @@ class TransformerConfig(ModelParallelConfig):
             ):
                 if not math.isfinite(self.activation_func_tanh_clamp_scale):
                     raise ValueError("FlashInfer ClampedRelu2 requires a finite clamp scale.")
-                if mxfp8_enabled:
-                    expert_hidden = (
-                        self.moe_latent_size
-                        if self.moe_latent_size is not None
-                        else self.hidden_size
-                    )
-                    expert_ffn = (
-                        self.moe_ffn_hidden_size
-                        if self.moe_ffn_hidden_size is not None
-                        else self.ffn_hidden_size
-                    )
-                    if expert_hidden % 128 or expert_ffn % 128:
-                        raise ValueError(
-                            "FlashInfer CUTLASS MXFP8 requires expert hidden and FFN "
-                            f"dimensions divisible by 128; got ({expert_hidden}, {expert_ffn})."
-                        )
+                self.validate_flashinfer_cutlass_mxfp8_expert_shapes()
                 if self.add_bias_linear:
                     raise ValueError(
                         "FlashInfer CUTLASS ClampedRelu2 requires add_bias_linear=False."
