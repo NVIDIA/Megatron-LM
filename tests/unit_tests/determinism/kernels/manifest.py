@@ -884,6 +884,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             C + "test_gpt_model.py",
+            "tests/unit_tests/distributed/test_param_and_grad_buffer_offload.py",
             "tests/unit_tests/distributed/test_param_storage_copyback.py",
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
