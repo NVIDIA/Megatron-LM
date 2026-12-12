@@ -303,6 +303,10 @@ def _resolve_pretrained_wrapper_cls(
     supported architectures use :class:`PreTrainedCausalLM`.
     """
     architectures = getattr(config, "architectures", None) or []
+    if "ErgoForCausalLM" in architectures:
+        from megatron.bridge.models.ergo.ergo_pretrained import ErgoPretrained
+
+        return ErgoPretrained
     if "NemotronH_Omni_Reasoning_V3" in architectures:
         from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_hf_pretrained import (
             Nemotron35VLPretrained,
@@ -1989,7 +1993,8 @@ class AutoBridge(Generic[MegatronModelT]):
         Args:
             model_config: Optional config with user overrides already applied.
                 When omitted, :meth:`get_model_config` supplies the defaults.
-            load_weights: Load Hugging Face weights before distributed wrapping.
+            load_weights: Load Hugging Face weights during construction. Model families
+                with a sharded importer can load directly into MFSDPv2 parameter shards.
             hf_path: Optional Hugging Face checkpoint path to load instead of
                 the bridge's original source.
             pg_collection: Existing process groups. Standalone single-process
@@ -2027,7 +2032,18 @@ class AutoBridge(Generic[MegatronModelT]):
             )
 
         original_perform_initialization = transformer_config.perform_initialization
-        original_pre_wrap_hooks = list(model_config.pre_wrap_hooks)
+        ddp = kwargs.get("ddp_config")
+        checkpoint_hooks = model_config.pre_wrap_hooks
+        if (
+            load_weights
+            and getattr(ddp, "use_megatron_fsdp", False)
+            and ddp.megatron_fsdp_version == 2
+            and kwargs.get("wrap_with_ddp", True)
+            and getattr(type(self._model_bridge), "LOAD_AFTER_MFSDP_V2_WRAP", False)
+        ):
+            # A meta-initialized model has no storage until MFSDP builds its uneven shards.
+            checkpoint_hooks = model_config.post_wrap_hooks
+        original_checkpoint_hooks = list(checkpoint_hooks)
         original_extra_metadata = model_config.extra_checkpoint_metadata
         original_extra_metadata_snapshot = (
             dict(original_extra_metadata) if original_extra_metadata is not None else None
@@ -2048,9 +2064,9 @@ class AutoBridge(Generic[MegatronModelT]):
                     self._set_source_metadata(
                         model_config, hf_model_id=hf_path, hf_model_revision=None
                     )
-                model_config.pre_wrap_hooks[:] = [
+                checkpoint_hooks[:] = [
                     partial(self._model_bridge.load_weights_hf_to_megatron, pretrained),
-                    *original_pre_wrap_hooks,
+                    *original_checkpoint_hooks,
                 ]
 
             model_config.finalize()
@@ -2076,7 +2092,7 @@ class AutoBridge(Generic[MegatronModelT]):
             succeeded = True
         finally:
             transformer_config.perform_initialization = original_perform_initialization
-            model_config.pre_wrap_hooks[:] = original_pre_wrap_hooks
+            checkpoint_hooks[:] = original_checkpoint_hooks
             if not succeeded:
                 model_config.extra_checkpoint_metadata = (
                     dict(original_extra_metadata_snapshot)
