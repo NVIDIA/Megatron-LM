@@ -555,6 +555,35 @@ class TestMXFP8Tensor:
         assert tensor.data.dtype == torch.float8_e4m3fn
         assert tensor.backend == "flashinfer"
 
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(
+        not FLASHINFER_MXFP8_QUANTIZE,
+        reason="FlashInfer MXFP8 quantization requires FlashInfer on SM 100+",
+    )
+    @pytest.mark.parametrize("layout", ["transpose", "row_slice", "column_slice"])
+    def test_flashinfer_reads_strided_input(self, layout):
+        """FlashInfer quantizes the strided views the Triton backend reads by their values."""
+        torch.manual_seed(42)
+        x = TestMxfp8Quantize._make_layout_input(layout, torch.bfloat16)
+        assert not x.is_contiguous()
+        expected = MXFP8Tensor.from_bf16(x.contiguous(), backend="flashinfer")
+
+        tensor = MXFP8Tensor.from_bf16(x, backend="flashinfer")
+
+        assert torch.equal(tensor.data.view(torch.uint8), expected.data.view(torch.uint8))
+        assert torch.equal(tensor.scale, expected.scale)
+
+    @pytest.mark.skipif(
+        not HAVE_FLASHINFER or FLASHINFER_MXFP8_QUANTIZE,
+        reason="Checks FlashInfer MXFP8 quantization below SM 100",
+    )
+    def test_flashinfer_rejects_strided_input_below_sm100(self):
+        """Below SM 100 a strided input raises instead of returning buffers FlashInfer never wrote."""
+        x = TestMxfp8Quantize._make_layout_input("transpose", torch.bfloat16)
+
+        with pytest.raises(RuntimeError, match="SM100"):
+            MXFP8Tensor.from_bf16(x, backend="flashinfer")
+
     def test_from_bf16_invalid_backend(self):
         """from_bf16 with invalid backend raises ValueError."""
         from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
