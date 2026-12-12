@@ -110,6 +110,14 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="nvls_byte_weight_all_gather",
+        sources=("megatron/core/ops/collectives/nvls_byte_all_gather.py",),
+        tests=(K + "test_nvls_byte_all_gather.py",),
+        kind="dispatch",
+        notes="Byte-only dispatch to existing multimem_all_gather_v; replay covers uneven/empty "
+        "shards, changing-payload cross-stream scratch reuse, quantized data/scales and Adam.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),

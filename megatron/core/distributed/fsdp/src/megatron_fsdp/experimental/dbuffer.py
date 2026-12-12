@@ -32,6 +32,8 @@ from .range import Range, intersect_ranges
 from .uneven_all_gather import symmetric_all_gather
 
 if TYPE_CHECKING:
+    from megatron.core.ops.collectives.nvls_byte_all_gather import NVLSByteAllGather
+
     from .quantized_dbuffer import QuantizedDBuffer
 
 
@@ -458,7 +460,11 @@ class DBuffer:
         return destination
 
     def redistribute(
-        self, new_placements: Iterable[Placement], *, out: "DBuffer | None" = None
+        self,
+        new_placements: Iterable[Placement],
+        *,
+        out: "DBuffer | None" = None,
+        all_gather_transport: "NVLSByteAllGather | None" = None,
     ) -> "DBuffer":
         """Redistribute with multi-axis gathers/views or a single-axis reduction.
 
@@ -491,7 +497,7 @@ class DBuffer:
             self.placements[axis].is_shard() and new_placements[axis].is_replicate()
             for axis in changed_axes
         ):
-            return self.allgather(changed_axes, out=out)
+            return self.allgather(changed_axes, out=out, all_gather_transport=all_gather_transport)
         if len(changed_axes) != 1:
             raise NotImplementedError(
                 "Only all-gather and sharding views support multiple changed placement axes."
@@ -517,7 +523,11 @@ class DBuffer:
         )
 
     def allgather(
-        self, mesh_axis: int | Iterable[int], *, out: "DBuffer | None" = None
+        self,
+        mesh_axis: int | Iterable[int],
+        *,
+        out: "DBuffer | None" = None,
+        all_gather_transport: "NVLSByteAllGather | None" = None,
     ) -> "DBuffer":
         """Gather one or more sharded axes into Replicate placements.
 
@@ -557,6 +567,31 @@ class DBuffer:
             placements[axis] = Replicate()
             view = out.view(placements)
             group = self.mesh.get_group(axis)
+            if (
+                all_gather_transport is not None
+                and self.mesh.ndim == 1
+                and inp.dtype == torch.uint8
+            ):
+                # Cache immutable layout metadata, never allocation addresses. Gathered
+                # Parameter storage can be released and restored between calls.
+                if not hasattr(self, "_nvls_gather_ranges"):
+                    self._nvls_gather_ranges: dict[
+                        tuple[int, int, int], tuple[tuple[int, int], ...]
+                    ] = {}
+                key = (axis, view.offset, view.local_buffer.numel())
+                if key not in self._nvls_gather_ranges:
+                    parts = [
+                        self.layout.get_rank_range(self.mesh, input_placements, peer)
+                        for peer in dist.get_process_group_ranks(group)
+                    ]
+                    self._nvls_gather_ranges[key] = tuple(
+                        (part.start - view.offset, part.numel) for part in parts
+                    )
+                if all_gather_transport.try_all_gather(
+                    inp.local_buffer, view.local_buffer, self._nvls_gather_ranges[key], group
+                ):
+                    inp = view
+                    continue
             if self.layout.has_equal_shard_sizes:
                 # Symmetric-memory registration is scoped to the collective's process
                 # group, so rendezvous both buffers on the all-gather's mesh axis.

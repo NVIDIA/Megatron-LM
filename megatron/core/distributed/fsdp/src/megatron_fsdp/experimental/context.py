@@ -17,6 +17,7 @@
 import enum
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING
 from weakref import WeakKeyDictionary
 
 import torch
@@ -24,6 +25,9 @@ from torch import nn
 
 from .execution_order import ExecutionEvent, ExecutionOrder
 from .runtime_policy import PrefetchOrder, RuntimePolicy
+
+if TYPE_CHECKING:
+    from megatron.core.ops.collectives.nvls_byte_all_gather import NVLSByteAllGather
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -107,6 +111,17 @@ class FsdpContext:
         self._gradient_finalization_mode = gradient_finalization_mode
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
+        self.all_gather_transport: "NVLSByteAllGather | None" = None
+        if runtime_policy.nvls_all_gather_scratch_mb < 0:
+            raise ValueError("nvls_all_gather_scratch_mb must be nonnegative.")
+        if runtime_policy.nvls_all_gather_scratch_mb:
+            if self.use_symmetric_memory:
+                raise ValueError("NVLS byte gathers and NCCL symmetric-memory staging cannot mix.")
+            from megatron.core.ops.collectives.nvls_byte_all_gather import NVLSByteAllGather
+
+            self.all_gather_transport = NVLSByteAllGather(
+                device, runtime_policy.nvls_all_gather_scratch_mb
+            )
         self.execution_order = ExecutionOrder()
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED

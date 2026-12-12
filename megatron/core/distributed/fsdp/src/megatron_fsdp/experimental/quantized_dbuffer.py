@@ -16,6 +16,7 @@
 
 import functools
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -39,6 +40,10 @@ from .placement import BlockAtomic, RowAtomic, ShardLayout
 
 _MXFP8_DTYPE = tex.DType.kFloat8E4M3
 _MXFP8_BLOCK_SIZE = 32
+
+
+if TYPE_CHECKING:
+    from megatron.core.ops.collectives.nvls_byte_all_gather import NVLSByteAllGather
 
 
 @functools.cache
@@ -388,6 +393,7 @@ class QuantizedDBuffer:
         out: "QuantizedDBuffer | None" = None,
         rowwise: bool = True,
         columnwise: bool = True,
+        all_gather_transport: "NVLSByteAllGather | None" = None,
     ) -> "QuantizedDBuffer":
         """Redistribute the selected planes, returning ``out`` or a new wrapper."""
         new_placements = tuple(new_placements)
@@ -395,10 +401,18 @@ class QuantizedDBuffer:
             if not (rowwise and columnwise):
                 raise NotImplementedError("redistribute() without `out` requires every plane.")
             return self._from_planes(
-                self.rowwise_data.redistribute(new_placements),
-                self.columnwise_data.redistribute(new_placements),
-                self.rowwise_scale.redistribute(new_placements),
-                self.columnwise_scale.redistribute(_block_atomic_to_flat(new_placements)),
+                self.rowwise_data.redistribute(
+                    new_placements, all_gather_transport=all_gather_transport
+                ),
+                self.columnwise_data.redistribute(
+                    new_placements, all_gather_transport=all_gather_transport
+                ),
+                self.rowwise_scale.redistribute(
+                    new_placements, all_gather_transport=all_gather_transport
+                ),
+                self.columnwise_scale.redistribute(
+                    _block_atomic_to_flat(new_placements), all_gather_transport=all_gather_transport
+                ),
             )
         if out.mesh != self.mesh:
             raise ValueError(f"Expected out mesh {self.mesh!r}, got {out.mesh!r}.")
@@ -411,18 +425,29 @@ class QuantizedDBuffer:
             self.planes_for(rowwise=rowwise, columnwise=columnwise),
             out.planes_for(rowwise=rowwise, columnwise=columnwise),
         ):
-            plane.redistribute(out_plane.placements, out=out_plane)
+            plane.redistribute(
+                out_plane.placements, out=out_plane, all_gather_transport=all_gather_transport
+            )
         return out
 
     def allgather(
-        self, mesh_axis: int | Iterable[int], *, out: "QuantizedDBuffer | None" = None
+        self,
+        mesh_axis: int | Iterable[int],
+        *,
+        out: "QuantizedDBuffer | None" = None,
+        all_gather_transport: "NVLSByteAllGather | None" = None,
     ) -> "QuantizedDBuffer":
         """Gather one or more axes in every plane, reusing ``out`` when supplied."""
         # Materialize generators once so every plane gathers the same axes.
         if not isinstance(mesh_axis, int):
             mesh_axis = tuple(mesh_axis)
         if out is None:
-            return self._from_planes(*(plane.allgather(mesh_axis) for plane in self.planes))
+            return self._from_planes(
+                *(
+                    plane.allgather(mesh_axis, all_gather_transport=all_gather_transport)
+                    for plane in self.planes
+                )
+            )
         for plane, out_plane in zip(self.planes, out.planes):
-            plane.allgather(mesh_axis, out=out_plane)
+            plane.allgather(mesh_axis, out=out_plane, all_gather_transport=all_gather_transport)
         return out
