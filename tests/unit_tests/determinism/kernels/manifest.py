@@ -226,6 +226,25 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "output (cross_entropy_mxfp8_grad) when TE supports grad_quantizer.",
     ),
     KernelEntry(
+        name="tiled_cross_entropy",
+        sources=("megatron/core/fusions/fused_cross_entropy_triton.py",),
+        tests=(K + "test_tiled_cross_entropy.py",),
+        kind="triton",
+        notes="TP1 loss and logits gradient over fixed 4-row by 4096-column tiles: per-row "
+        "normalizers fold the vocabulary tiles in a fixed order and every gradient element has "
+        "one store. Replayed with preserved logits and with privately owned logits whose "
+        "storage the backward reuses for the gradient.",
+    ),
+    KernelEntry(
+        name="owned_gradient_cast",
+        sources=("megatron/core/fusions/owned_gradient_cast.py",),
+        tests=(K + "test_tiled_cross_entropy.py",),
+        kind="torch-op",
+        notes="Packs a registered private FP32 loss gradient to BF16 in its own storage with "
+        "ordered, non-overlapping copies on one stream. Replayed through the output-head "
+        "backward that consumes it.",
+    ),
+    KernelEntry(
         name="liger_cross_entropy",
         sources=("megatron/core/ops/loss/liger_cross_entropy.py",),
         tests=(K + "test_liger_loss.py",),
@@ -297,6 +316,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
     ),
     KernelEntry(
+        name="fused_frozen_inference",
+        sources=("megatron/core/fusions/fused_frozen_inference.py",),
+        tests=(K + "test_frozen_inference_kernels.py",),
+        kind="triton",
+        notes="No-grad single-pass interleaved RoPE (strided per-head input) and SiLU gated "
+        "linear unit for a frozen encoder; elementwise with unique stores.",
+    ),
+    KernelEntry(
         name="fused_row_copy",
         sources=("megatron/core/fusions/fused_row_copy.py",),
         tests=(K + "test_fused_triton_kernels.py",),
@@ -355,7 +382,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_streamwise_residual_ops.py", K + "test_inference_triton_pdl.py"),
         kind="triton",
         notes="Fused streamwise read/write with fixed-order controller-gradient reductions; "
-        "replay covers identity carry and learned retention.",
+        "replay covers identity carry and learned retention, and the eight-warp FP32 write "
+        "backward on both backward tiles.",
     ),
     # ---------------------------------------------------------------- apex CUDA extensions and local TP layers
     KernelEntry(
@@ -388,12 +416,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/core/tensor_parallel/layers.py",),
         tests=(
             K + "test_tensor_parallel_kernels.py",
+            K + "test_tiled_cross_entropy.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
         ),
         kind="torch-op",
         notes="VocabParallelEmbedding (weight[idx] deterministic branch vs F.embedding, and the main_grad "
         "accumulation of gradient_accumulation_fusion) and local Column/RowParallelLinear "
-        "incl. apex fused_weight_gradient_mlp_cuda gradient-accumulation fusion.",
+        "incl. apex fused_weight_gradient_mlp_cuda gradient-accumulation fusion. With "
+        "MEGATRON_OWNED_LOGIT_GRAD_CAST=1 the linear backward casts a registered private loss "
+        "gradient in place (replayed in test_tiled_cross_entropy.py).",
     ),
     KernelEntry(
         name="muse_glimmer_vision_position_table",
@@ -1098,7 +1129,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ssm/gated_delta_product.py",
             "megatron/core/ssm/context_parallel/gdp_cudnn.py",
         ),
-        tests=(K + "test_ssm_kernels.py", R + 'test_ssm_replay.py'),
+        tests=(
+            K + "test_ssm_kernels.py",
+            R + 'test_ssm_replay.py',
+            "tests/unit_tests/ssm/test_gdp_norm_out_recompute.py",
+        ),
         kind="dispatch",
         notes="Dispatches FLA chunk_gated_delta_product / l2_norm, causal_conv1d and the Megatron "
         "GDP forks (chunk_gated_delta_product_varlen, fused_recurrent_gated_delta_rule_update), all "
@@ -1108,15 +1143,25 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "as outputs. cuDNN GDP CP=1 and packed CP=4 replay the training output and all five input "
         "gradients through the real dispatch, including CP summaries and saved-context reuse. "
         "Runtime chunkwise full-head gating and headwise helper convolution/collectives "
-        "are replayed in runtime/test_ssm_replay.py.",
+        "are replayed in runtime/test_ssm_replay.py. The gdp_norm_out recompute replays the "
+        "output normalization during backward; ssm/test_gdp_norm_out_recompute.py compares "
+        "its output and every gradient bitwise against the saved-activation path over three "
+        "updates.",
     ),
     KernelEntry(
         name="rope_dispatch",
         sources=("megatron/core/models/common/embeddings/rope_utils.py",),
-        tests=(K + "test_te_wrappers.py", R + 'test_mla_replay.py', R + 'test_indexer_replay.py'),
+        tests=(
+            K + "test_te_wrappers.py",
+            K + "test_frozen_inference_kernels.py",
+            R + 'test_mla_replay.py',
+            R + 'test_indexer_replay.py',
+        ),
         kind="dispatch",
         notes="apply_rotary_pos_emb selects TE fused RoPE (replayed in test_te_wrappers.py), "
-        "flash-attn apply_rotary_emb (not in the CI container) or the unfused torch path.",
+        "flash-attn apply_rotary_emb (not in the CI container) or the unfused torch path. With "
+        "frozen_inference_fusion, the unfused interleaved path under no_grad runs the single-pass "
+        "Triton RoPE (replayed in test_frozen_inference_kernels.py).",
     ),
     KernelEntry(
         name="mla_rope_dispatch",

@@ -242,6 +242,12 @@ class TransformerConfig(ModelParallelConfig):
     hidden_dropout: float = 0.1
     """Dropout probability for transformer hidden state."""
 
+    attention_saved_lse_cudnn_backward: bool = False
+    """Opt in to qualified BF16 TP1 FA2 saved-LSE/native cuDNN backward.
+
+    Unsupported shapes/layouts/precision retain the original TE attention path.
+    """
+
     attention_dropout: float = 0.1
     """Post attention dropout probability."""
 
@@ -680,6 +686,11 @@ class TransformerConfig(ModelParallelConfig):
     apply_rope_fusion: bool = False
     """If True, use fused RoPE kernel."""
 
+    frozen_inference_fusion: bool = False
+    """If True, a module running under no_grad uses single-pass kernels for unfused interleaved
+    RoPE and the SiLU gated linear unit. Intended for a frozen encoder; training paths that
+    record autograd state are unaffected."""
+
     use_fused_weighted_squared_relu: bool = False
     """If True, uses the fused squared relu kernel: for MoE experts, the per-token
     weighted variant; for the dense MLP, the tanh soft-clamped variant when
@@ -730,7 +741,7 @@ class TransformerConfig(ModelParallelConfig):
     recompute_modules: Optional[List[str]] = None
     """The submodules to recompute.
     choices: "core_attn", "moe_act", "layernorm", "mla_up_proj", "mlp", "moe",
-    "shared_experts", "gdn", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "mhc",
+    "shared_experts", "gdn", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "gdp_norm_out", "mhc",
     "shortcut_pre_mlp_layernorm", "residual_stream", "dsa_simple_routing",
     "dsa_indexer_k", "dsa_selected_scores".
     default: ["core_attn"].
@@ -746,6 +757,8 @@ class TransformerConfig(ModelParallelConfig):
     "gdp_in_proj": recompute the GatedDeltaProduct input projection and its CP gather/split
     preprocessing.
     "gdp_qkv": recompute the GatedDeltaProduct causal conv and QKV preparation.
+    "gdp_norm_out": recompute GDP gated output normalization and layouts. Requires
+            gdp_in_proj, TP1/CP1, unquantized eager atomic forward, and no activation offloading.
     "mhc": recompute HyperConnection intermediate activations via
             CheckpointWithoutOutput + CheckpointWithoutOutputManager. Requires
             enable_mhc_connections=True. Cannot be used with "mlp".
@@ -764,8 +777,9 @@ class TransformerConfig(ModelParallelConfig):
             instead of saving roughly O(batch * seq_len * dsa_indexer_topk) of them. Only the
             sparse KL objective materializes these, so this has no effect without
             dsa_indexer_use_sparse_loss.
-    "moe_act", "layernorm", "mla_up_proj", "gdn_norm_out", "gdp_in_proj", "gdp_qkv", "mhc",
-    "shortcut_pre_mlp_layernorm", and "residual_stream" use output-discarding checkpointing;
+    "moe_act", "layernorm", "mla_up_proj", "gdn_norm_out", "gdp_in_proj", "gdp_qkv",
+    "gdp_norm_out", "mhc", "shortcut_pre_mlp_layernorm", and "residual_stream" use
+    output-discarding checkpointing;
     "core_attn", "mlp", "moe", "shared_experts", and "gdn" use normal checkpointing.
     """
 
@@ -3469,6 +3483,7 @@ class TransformerConfig(ModelParallelConfig):
                     "gdn_norm_out",
                     "gdp_in_proj",
                     "gdp_qkv",
+                    "gdp_norm_out",
                     "mhc",
                     "shortcut_pre_mlp_layernorm",
                     "residual_stream",

@@ -357,6 +357,24 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             and "gdp_qkv" in self.config.recompute_modules
         )
 
+        self.recompute_norm_out = (
+            self.config.recompute_granularity == "selective"
+            and "gdp_norm_out" in self.config.recompute_modules
+        )
+        if self.recompute_norm_out and (
+            not self.recompute_in_proj
+            or self.config.tensor_model_parallel_size != 1
+            or self.config.context_parallel_size != 1
+            or self.config.fp8
+            or self.config.fp4
+            or self.config.fine_grained_activation_offloading
+            or self.config.cuda_graph_impl not in (None, 'none')
+        ):
+            raise ValueError(
+                "gdp_norm_out requires gdp_in_proj, eager unquantized TP1/CP1, "
+                "and no activation offloading."
+            )
+
         self.offload_gdp_qkv = (
             self.config.fine_grained_activation_offloading
             and "gdp_qkv" in self.config.offload_modules
@@ -537,6 +555,10 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             self.nheads_local_cp = self.nheads_local_tp
             self.ngroups_local_cp = self.ngroups_local_tp
 
+    def supports_two_stage_attention(self) -> bool:
+        """Both execution paths register replay at the output-projection boundary."""
+        return True
+
     def forward_pre_attn_and_core_attn(
         self,
         hidden_states,
@@ -553,7 +575,13 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
 
     def forward_post_core_attn(self, y):
         """Apply GDP's output projection to a recurrence output."""
-        return self.out_proj(y)
+        output, bias = self.out_proj(y)
+        if self.recompute_norm_out and self.training and torch.is_grad_enabled():
+            # Restore z/VKQ before the norm checkpoint unpacks its gate. Hooks run
+            # in registration order, before output-projection backward.
+            self.norm_out_in_proj_checkpoint.discard_output_and_register_recompute(output)
+            self.norm_out_checkpoint.discard_output_and_register_recompute(output)
+        return output, bias
 
     def _make_headwise_cp_helper(
         self, cp_group: torch.distributed.ProcessGroup
@@ -670,6 +698,13 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             runtime_cp=runtime_cp,
             backend="fla" if inference_context is not None else None,
         )
+        if (
+            self.recompute_norm_out
+            and self.training
+            and torch.is_grad_enabled()
+            and inference_context is None
+        ):
+            return self.forward_post_core_attn(y)
         return self.out_proj(y)
 
     def _packed_metadata(
@@ -826,16 +861,37 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         if self.recompute_qkv:
             qkv_checkpoint.discard_output_and_register_recompute(core_attn_out)
 
-        y = self._postprocess(
-            core_attn_out, z, packed_seq_params=packed_seq_params, runtime_cp=runtime_cp
+        recompute_norm_out = (
+            self.recompute_norm_out
+            and self.training
+            and torch.is_grad_enabled()
+            and conv_state is None
+            and ssm_state is None
         )
+        if recompute_norm_out:
+            self.norm_out_checkpoint = tensor_parallel.CheckpointWithoutOutput()
+            y = self.norm_out_checkpoint.checkpoint(
+                partial(
+                    self._postprocess, packed_seq_params=packed_seq_params, runtime_cp=runtime_cp
+                ),
+                core_attn_out,
+                z,
+            )
+        else:
+            y = self._postprocess(
+                core_attn_out, z, packed_seq_params=packed_seq_params, runtime_cp=runtime_cp
+            )
 
         # Commit the offload group downstream of core_attn_out: the commit node's
         # backward, which waits on the reload event, then runs before the recompute
         # hook on core_attn_out unpacks the saved conv input.
         y = qkv_manager.group_offload(y, forced_released_tensors=[])
 
-        if self.recompute_in_proj:
+        if recompute_norm_out:
+            # Each bound hook owns this forward's checkpoint even when a later
+            # microbatch reuses the module before backward.
+            self.norm_out_in_proj_checkpoint = in_proj_checkpoint
+        elif self.recompute_in_proj:
             # Hook on the mixer output so the recompute runs at the very start of this
             # mixer's backward: z is needed by the output norm, and VKQ is needed by the
             # causal conv backward or by the QKV recompute hook on core_attn_out, all of

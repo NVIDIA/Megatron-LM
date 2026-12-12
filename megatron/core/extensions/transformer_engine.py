@@ -2860,6 +2860,10 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             layer_number=layer_number,
             **extra_kwargs,
         )
+        if self.config.attention_saved_lse_cudnn_backward:
+            from megatron.core.extensions.attention_saved_lse import install_saved_lse_attention
+
+            install_saved_lse_attention(self)
 
         # TE creates a head-sharded learnable softmax_offset but does not mark it TP.
         # Mark it so clip-norm includes every rank's sink grads. The helper asserts

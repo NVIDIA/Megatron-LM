@@ -2757,6 +2757,10 @@ def _add_regularization_args(parser):
                        'The default of 1 keeps the bit-exact per-matrix path; raise '
                        '(e.g. to 32) to cut kernel launches on MoE expert homes at '
                        'the cost of bitwise parity (baddbmm vs addmm rounding).')
+    group.add_argument('--muon-expert-ns-batch-size', type=int, choices=(1, 32), default=1,
+                       help='Batch supported duplicated-mode expert Newton-Schulz matrices.')
+    group.add_argument('--muon-ns-cuda-graphs', action='store_true', default=False,
+                       help='Replay local Muon Newton-Schulz kernels with unchanged math.')
     group.add_argument('--muon-use-syrk', action='store_true',
                        help='Use the Triton SYRK kernel for the symmetric-output '
                        'Newton-Schulz GEMMs in Muon (~1/3 off '
@@ -2828,6 +2832,13 @@ def _add_training_args(parser):
                        dest='check_for_large_grads')
     group.add_argument('--tp-comm-overlap-cfg', type=str, default=None,
                        help='Config file when tp_comm_overlap is enabled.')
+
+    group.add_argument('--moe-grouped-expert-buffers', action='store_true', default=False,
+                       help='Use shared BF16 expert output/input-gradient buffers with native TE GEMMs.')
+    group.add_argument('--prewarm-gdp-kernels', action='store_true', default=False,
+                       help='Warm a separate GDP mixer before starting data workers.')
+    group.add_argument('--release-initial-grad-sync-cache', action='store_true', default=False,
+                       help='Release unused CUDA allocator blocks before initial gradient finalization.')
 
     # deprecated
     group.add_argument('--checkpoint-activations', action='store_true',
@@ -3209,9 +3220,9 @@ def _add_tokenizer_args(parser):
 def _add_data_args(parser):
     from megatron.training.config import DataloaderConfig
 
-    # The loader options (--dataloader-type, --num-workers, --no-data-sharding, --no-pin-memory,
-    # --no-persistent-workers) come from DataloaderConfig's fields; drop_last stays config-only
-    # until the loader consumers read it.
+    # The loader options (--dataloader-type, --num-workers, --dataloader-prefetch-factor,
+    # --no-data-sharding, --no-pin-memory, --no-persistent-workers) come from DataloaderConfig's
+    # fields; drop_last stays config-only until the loader consumers read it.
     ArgumentGroupFactory(DataloaderConfig, exclude=["drop_last"]).build_group(parser, "dataloader")
 
     group = parser.add_argument_group(title='data and dataloader')

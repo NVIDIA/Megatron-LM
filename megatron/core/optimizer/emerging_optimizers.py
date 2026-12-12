@@ -311,9 +311,37 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         tp_mode: Literal["blockwise", "duplicated", "distributed", "auto"] = "duplicated",
         use_syrk: bool = False,
         split_qkv_per_head: bool = False,
+        ns_cuda_graphs: bool = False,
+        expert_ns_batch_size: int = 1,
     ) -> None:
         if split_qkv_per_head and not split_qkv:
             raise ValueError("split_qkv_per_head requires split_qkv=True")
+        self._expert_ns_batch = None
+        self._expert_ns_replay = None
+        if expert_ns_batch_size not in (1, 32):
+            raise ValueError("expert_ns_batch_size supports only 1 (disabled) or 32")
+        self.expert_ns_batch_size = expert_ns_batch_size
+        if expert_ns_batch_size > 1:
+            if (
+                type(self) is not TensorParallelMuon
+                or tp_mode != "duplicated"
+                or use_syrk
+                or num_ns_steps != 16
+                or nesterov
+                or fp32_matmul_prec != "medium"
+                or not use_decoupled_weight_decay
+                or coefficient_type != "polar_express"
+                or scale_mode != "spectral"
+                or extra_scale_factor != 0.2
+                or pg_collection is None
+                or pg_collection.expt_tp.size() != 1
+                or pg_collection.expt_gtp_remat.size() != 1
+            ):
+                raise ValueError("Unsupported duplicated-mode expert Muon batching recipe")
+            from megatron.core.optimizer.muon_expert_batching import new_expert_replay
+
+            self._expert_ns_replay = new_expert_replay()
+
         if num_ns_steps < 1:
             raise ValueError(f"num_ns_steps must be at least 1, got {num_ns_steps}")
         if use_syrk and not is_emerging_optimizers_min_version(_SYRK_MIN_EO_VERSION):
@@ -322,6 +350,12 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 f"{get_emerging_optimizers_version()} is installed. Upgrade "
                 "emerging_optimizers or drop --muon-use-syrk."
             )
+
+        self._ns_cuda_graph_replay = None
+        if ns_cuda_graphs:
+            from megatron.core.optimizer.muon_ns_cuda_graph import MuonNewtonSchulzCudaGraphs
+
+            self._ns_cuda_graph_replay = MuonNewtonSchulzCudaGraphs(newton_schulz_tp)
 
         def scaled_orthogonalize_fn(
             grad: torch.Tensor,
@@ -348,7 +382,8 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             # Only forward the kwarg when enabled; older emerging_optimizers do not
             # accept it at all, and __init__ has already rejected use_syrk on those.
             ns_kwargs = {"use_syrk": True} if use_syrk else {}
-            orth_grad = newton_schulz_tp(
+            ns_kernel = self._ns_cuda_graph_replay or newton_schulz_tp
+            orth_grad = ns_kernel(
                 grad,
                 steps=num_ns_steps,
                 coefficient_type=coefficient_type,
@@ -389,6 +424,24 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             fp32_matmul_prec=fp32_matmul_prec,
             scaled_orthogonalize_fn=scaled_orthogonalize_fn,
         )
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        """Keep native EMA, weight decay and update; batch only owned expert NS."""
+        if self.expert_ns_batch_size == 1:
+            return super().step(closure)
+        if closure is not None or self._expert_ns_batch is not None:
+            raise RuntimeError("Expert batching rejects closures and reentrant steps")
+        from megatron.core.optimizer.muon_expert_batching import ExpertMuonBatch
+
+        batch = ExpertMuonBatch(self, self._expert_ns_replay, self.expert_ns_batch_size)
+        self._expert_ns_batch = batch
+        try:
+            result = super().step(closure)
+            batch.finish()
+            return result
+        finally:
+            self._expert_ns_batch = None
 
     @staticmethod
     def _all_gather_tensor(t, group, dim):
@@ -713,6 +766,10 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         Returns:
             The orthogonalized gradient tensor.
         """
+        if self._expert_ns_batch is not None:
+            result = self._expert_ns_batch.consume(p, grad)
+            if result is not None:
+                return result
         # TODO(deyuf): switch to group
         if self.pg_collection:
             tp_group = (
@@ -922,6 +979,10 @@ def _muon_registry_config_to_kwargs(
             kwargs["tp_mode"] = _muon_bucket_tp_mode(config, is_expert_bucket)
         return kwargs
     kwargs.update(_kwargs_from_config(cls, "muon", config))
+    # LayerShardedMuon runs its own Newton-Schulz and takes neither the replay option nor
+    # duplicated-mode expert batching.
+    kwargs.pop("ns_cuda_graphs", None)
+    kwargs.pop("expert_ns_batch_size", None)
     # Layer sharding routes whole matrices to NS homes and implements no QKV split. An expert
     # bucket owns no QKV: the per-head flag belongs to the dense bucket and is dropped here.
     if kwargs.pop("split_qkv_per_head", False) and not is_expert_bucket:
@@ -948,6 +1009,10 @@ def _muon_registry_config_to_kwargs(
 def _adaptive_muon_config_to_kwargs(config, model_chunks, pg_collection) -> Dict[str, Any]:
     """Convert OptimizerConfig to TensorParallelAdaptiveMuon constructor kwargs."""
     kwargs = _muon_config_to_kwargs(config, model_chunks, pg_collection)
+    # The adaptive variant's constructor takes neither the Newton-Schulz replay option nor
+    # duplicated-mode expert batching.
+    kwargs.pop("ns_cuda_graphs", None)
+    kwargs.pop("expert_ns_batch_size", None)
     kwargs.update(_kwargs_from_config(TensorParallelAdaptiveMuon, "adaptive_muon", config))
     return kwargs
 

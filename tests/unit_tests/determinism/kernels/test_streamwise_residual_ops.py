@@ -33,8 +33,8 @@ def _padded_controller_logits(values: tuple[float, ...]) -> torch.Tensor:
 @pytest.mark.parametrize("fp32_residual", [False, True], ids=("bf16_residual", "fp32_residual"))
 @pytest.mark.parametrize(
     "stream_width,backward_tile",
-    [(256, (64, 128)), (1024, (16, 512))],
-    ids=("shared_tile", "wide_backward_tile"),
+    [(256, (64, 128)), (1024, (16, 512)), (1408, (32, 256)), (2048, (16, 512))],
+    ids=("shared_tile", "wide_backward_tile", "eight_warp_shared_tile", "eight_warp_wide_tile"),
 )
 def test_fused_streamwise_read_write_replays_fwd_bwd(
     with_retention, fp32_residual, stream_width, backward_tile
@@ -42,7 +42,8 @@ def test_fused_streamwise_read_write_replays_fwd_bwd(
     """Replay fused outputs and every activation/controller gradient under contention.
 
     A width of 1024 selects the 16 x 512 backward tile; a width of 256 keeps the backward
-    kernels on the forward tile.
+    kernels on the forward tile. With an FP32 residual and three streams, widths of 1408 and
+    2048 launch the write backward with eight warps, on the forward and the 16 x 512 tile.
     """
 
     seeded()

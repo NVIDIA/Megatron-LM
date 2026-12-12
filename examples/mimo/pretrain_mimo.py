@@ -14,6 +14,8 @@ suppress_duplicate_logs_off_rank0()
 import argparse
 from functools import partial
 
+import torch
+
 from examples.mimo.model_providers import resolve_provider
 from examples.mimo.model_providers.nemotron_moe_vlm import add_model_provider_args
 from examples.mimo.training.args import (
@@ -38,7 +40,7 @@ from megatron.training.argument_utils import (
     pretrain_cfg_container_from_args,
 )
 from megatron.training.arguments import parse_args, validate_args
-from megatron.training.global_vars import set_args, set_run_config
+from megatron.training.global_vars import get_timers, set_args, set_run_config
 from megatron.training.models import MimoBuildConfig
 from megatron.training.training import pretrain
 from megatron.training.vocab_utils import calculate_padded_vocab_size
@@ -102,6 +104,7 @@ def main() -> None:
     provider = resolve_provider(args)
 
     prefetch_loader = None
+    training_stream = None
     initialize_distributed()
     # The grid/rank-layout args model a single encoder region; the builder itself is
     # generic over any number of encoder grids in the topology.
@@ -154,6 +157,18 @@ def main() -> None:
             depth=args.mimo_encoder_prefetch_depth,
             debug=args.mimo_encoder_prefetch_debug,
         )
+        if args.mimo_encoder_prefetch_prioritize_training_stream:
+            # Everything this thread launched so far is on the default stream.
+            torch.cuda.synchronize()
+            nonlocal training_stream
+            training_stream = torch.cuda.Stream(priority=-1)
+            torch.cuda.set_stream(training_stream)
+        if args.mimo_encoder_prefetch_stream_timer:
+            # The consumer stream waits on each feature-ready event before use.
+            # Do not make interval logging drain unrelated future image encodes.
+            get_timers()('interval-time', log_level=0).set_cuda_sync_stream(
+                torch.cuda.current_stream()
+            )
         prefetch_loader.start()
         return (prefetch_loader, *iterators[1:])
 

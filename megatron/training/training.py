@@ -1839,6 +1839,16 @@ def pretrain(
     # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
     dataloader_state_groups = _dataloader_state_groups(model)
 
+    if getattr(args, 'moe_grouped_expert_buffers', False):
+        from megatron.core.extensions.grouped_expert_buffers import enable_grouped_expert_buffers
+
+        enable_grouped_expert_buffers()
+
+    if getattr(args, 'prewarm_gdp_kernels', False):
+        from megatron.training.startup_memory import prewarm_gdp_kernels
+
+        prewarm_gdp_kernels(model, args.seq_length, args.micro_batch_size)
+
     # Data stuff. Dataset index / dataloader construction (GPTDataset/BlendedDataset
     # index building or loading from the cache) can be a multi-second chunk of
     # startup on its own -- the 'data_loading' span group exists exactly for this.
@@ -4851,6 +4861,12 @@ def train(
     # Preserve a builder-installed finalize hook; only default it when unset.
     if config.finalize_model_grads_func is None:
         config.finalize_model_grads_func = finalize_model_grads
+    if getattr(args, 'release_initial_grad_sync_cache', False):
+        from megatron.training.startup_memory import release_initial_grad_sync_cache
+
+        config.finalize_model_grads_func = release_initial_grad_sync_cache(
+            config.finalize_model_grads_func
+        )
 
     if cfg.logger.log_energy:
         energy_monitor.setup()

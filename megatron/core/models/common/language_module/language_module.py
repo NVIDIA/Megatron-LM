@@ -181,7 +181,12 @@ class LanguageModule(MegatronModule):
 
     # pylint: disable=line-too-long
     def compute_language_model_loss(
-        self, labels: Tensor, logits: Tensor, return_argmax: bool = False
+        self,
+        labels: Tensor,
+        logits: Tensor,
+        return_argmax: bool = False,
+        *,
+        inplace_backward: bool = False,
     ) -> Union[Tensor, Tuple[Tensor, Optional[Tensor]]]:
         """Computes the language model loss (Cross entropy across vocabulary)
 
@@ -191,16 +196,26 @@ class LanguageModule(MegatronModule):
             return_argmax (bool): Also return the argmax of the logits over the full vocabulary,
                 [seq length, batch size], when the cross entropy finds it in the same pass (TE's
                 fused cross entropy), else None.
+            inplace_backward (bool): Explicitly transfer private logits to one loss backward.
+                No other consumer may read their storage after backward. The default preserves
+                logits.
 
         Returns:
             Tensor: Loss tensor of dimensions [batch size, sequence_length], with return_argmax
             as a tuple with the argmax.
         """
+        if inplace_backward and not (
+            self.config.cross_entropy_loss_fusion
+            and self.config.cross_entropy_fusion_impl == 'triton'
+        ):
+            raise ValueError("Private backward requires fused Triton cross entropy")
         # [b s] => [s b]
         labels = labels.transpose(0, 1).contiguous()
         argmax = None
         parameters = inspect.signature(self.vocab_parallel_cross_entropy).parameters
         kwargs = {}
+        if inplace_backward:
+            kwargs["inplace_backward"] = True
         if "batch_invariant_tp_shards" in parameters:
             # The batch-invariant softmax denominator uses the row-parallel shard definition.
             kwargs["batch_invariant_tp_shards"] = self.config.batch_invariant_tp_shards
