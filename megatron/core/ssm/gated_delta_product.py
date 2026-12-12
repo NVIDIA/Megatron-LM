@@ -1180,7 +1180,15 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
 
         return beta, g
 
-    def _postprocess(self, core_attn_out, z, packed_seq_params=None, *, runtime_cp: _GDPRuntimeCP):
+    def _postprocess(
+        self,
+        core_attn_out,
+        z,
+        packed_seq_params=None,
+        *,
+        runtime_cp: _GDPRuntimeCP,
+        gate_in_place: bool = False,
+    ):
         """Switch back to (l, b, d) layout, scatter across CP ranks, and apply the
         gated output norm."""
         y = rearrange(core_attn_out, "b l h p -> l b (h p)").contiguous()
@@ -1193,7 +1201,9 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             # the gated norm's flattening preserves this unit-column-stride view,
             # so in_proj recompute can discard and restore the norm's saved gate.
             # Headwise CP and larger batches keep their existing materialization.
-            keep_gate_view = (
+            # Dynamic inference keeps the view at any row count: its rows flatten the
+            # same way, and no saved gate holds the projection there.
+            keep_gate_view = gate_in_place or (
                 self.recompute_in_proj
                 and (runtime_cp.group.size() == 1 or runtime_cp.chunkwise)
                 and z.shape[1] == 1
@@ -1363,12 +1373,15 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         #
         # Decode has no CP exchange. Keep speculative output batch-first so the
         # shared dynamic path can flatten it without copying a transposed result.
+        # The norm reads the gate where the projection left it: no copy of z.
         if zVKQba.shape[1] > 1:
             y = rearrange(core_attn_out, "n t h d -> n t (h d)")
-            return self.norm(y, z.contiguous()) if self.rmsnorm else y
+            return self.norm(y, z) if self.rmsnorm else y
 
         # ``_postprocess`` returns sequence-first; the transpose is free at l == 1.
-        return self._postprocess(core_attn_out, z, runtime_cp=runtime_cp).transpose(0, 1)
+        return self._postprocess(
+            core_attn_out, z, runtime_cp=runtime_cp, gate_in_place=True
+        ).transpose(0, 1)
 
     def ssm_prefill(
         self,
@@ -1532,7 +1545,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
 
         # post_conv_ssm inside _postprocess is a no-op here: dynamic inference asserts
         # cp_size == 1.
-        return self._postprocess(core_attn_out, z, runtime_cp=runtime_cp)
+        return self._postprocess(core_attn_out, z, runtime_cp=runtime_cp, gate_in_place=True)
 
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None):
         """
