@@ -1,0 +1,220 @@
+# Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/88c69034ade976b6fa21e9851c4d56b1274cb2ee/docker/Dockerfile.fw_final
+# Source license: Apache-2.0. Original notices are retained below.
+
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+ARG NEMO_FW_FINAL_BASE_IMAGE
+FROM ${NEMO_FW_FINAL_BASE_IMAGE} AS nemo_fw_final
+
+# The CI base image runs as UID 1000, while framework assembly writes to root-owned system paths.
+# Assembly runs as root; the Bridge layer restores ownership to UID 1000.
+USER root
+SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
+
+WORKDIR /opt
+RUN git config --global --add safe.directory /opt/Megatron-LM && \
+    git config --global --add safe.directory /opt/Megatron-Bridge
+
+ARG MCORE_SHA
+ARG MCORE_REF
+ARG MBRIDGE_SHA
+ENV MCORE_SHA=${MCORE_SHA} MCORE_REF=${MCORE_REF} MBRIDGE_SHA=${MBRIDGE_SHA}
+RUN python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
+
+##############################################################################
+##
+## Install NeMo-FW features
+##
+##############################################################################
+
+# Clone FW repositories
+RUN git clone --depth 1 https://github.com/NVIDIA-NeMo/NeMo.git && \
+    git clone --depth 1 https://github.com/NVIDIA-NeMo/Export-Deploy.git && \
+    git clone --depth 1 https://github.com/NVIDIA-NeMo/Evaluator.git && \
+    git clone --depth 1 https://github.com/NVIDIA-NeMo/Run
+
+ARG NEMO_COMMIT
+ARG NEMO_EXPORT_DEPLOY_COMMIT
+ARG NEMO_EVALUATOR_COMMIT
+ARG NEMO_RUN_COMMIT
+
+# Update FW repository commit
+RUN    git -C /opt/NeMo fetch origin "$NEMO_COMMIT" && \
+       git -C /opt/NeMo checkout --detach FETCH_HEAD && \
+       pushd /opt/Export-Deploy && \
+        git pull && \
+        git fetch origin $NEMO_EXPORT_DEPLOY_COMMIT && \
+        git checkout FETCH_HEAD && \
+        echo "Container built with NeMo-Export-Deploy commit hash: $NEMO_EXPORT_DEPLOY_COMMIT" && \
+    popd && \
+    pushd /opt/Evaluator && \
+        git pull && \
+        git fetch origin $NEMO_EVALUATOR_COMMIT && \
+        git checkout FETCH_HEAD && \
+        echo "Container built with NeMo-Eval commit hash: $NEMO_EVALUATOR_COMMIT" && \
+    popd && \
+    pushd /opt/Run && \
+        git pull && \
+        git fetch origin $NEMO_RUN_COMMIT && \
+        git checkout FETCH_HEAD && \
+        echo "Container built with NeMo-Run commit hash: $NEMO_RUN_COMMIT" && \
+    popd
+
+# Sync environment
+COPY --chmod=644 docker/framework/common/fw_pyproject.toml /opt/NeMo-FW/pyproject.toml
+COPY --chmod=644 docker/framework/common/_version.py docker/framework/common/print_sha.sh /opt/NeMo-FW/
+COPY docker/framework/common/stubs/ /opt/NeMo-FW/stubs/
+# Enroot/Pyxis extraction needs traversable directories, including the parent created above.
+RUN chmod 755 /opt/NeMo-FW \
+ && find /opt/NeMo-FW/stubs -type d -exec chmod 755 {} + \
+ && find /opt/NeMo-FW/stubs -type f -exec chmod 644 {} +
+COPY docker/framework/common/preserve_base_runtime.py /opt/preserve_base_runtime.py
+RUN \
+    cd /opt/NeMo-FW && \
+    BASE_RUNTIME_UV_ARGS="" && \
+    if [ "${MBRIDGE_PRESERVE_BASE_RUNTIME:-False}" = "True" ]; then \
+        BASE_RUNTIME_UV_ARGS="--no-install-package nvidia-cudnn-frontend --no-install-package transformer-engine --no-install-package transformer-engine-torch"; \
+    fi && \
+    uv sync --no-cache-dir --all-groups --inexact \
+        --no-install-package megatron-core --no-install-package megatron-bridge ${BASE_RUNTIME_UV_ARGS} && \
+    python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
+    python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
+    uv pip list && \
+    chmod +x print_sha.sh && \
+    ./print_sha.sh
+
+##############################################################################
+##
+## Address CVE and pip package management
+##
+##############################################################################
+
+RUN pip install "fastapi==0.139.1" \
+    "starlette==1.3.1" \
+    "prometheus-fastapi-instrumentator>=8.0.0" \
+    "urllib3>=2.7.0" \
+    "aiohttp>=3.14.4" \
+    "jaraco-context>=6.1.0" \
+    "wheel>=0.46.2" \
+    "python-multipart>=0.0.22" \
+    "setuptools>=80.10.2" \
+    "pillow>=13.0.0" \
+    "protobuf==6.33.5" \
+    "xgrammar>=0.1.32" \
+    "tornado>=6.5.9" \
+    "black==26.3.1" \
+    "onnx==1.21.0" \
+    "notebook>=7.6.3" \
+    "jupyterlab>=4.6.4" \
+    "jupyter-server>=2.20.0" \
+    "mistune>=3.3.0" \
+    "GitPython>=3.2.1,<4" && \
+    # pip targets system Python; explicitly remove the virtualenv copy too.
+    uv pip uninstall --python /opt/venv/bin/python opencv-python-headless && \
+    uv pip uninstall --python /usr/bin/python3 --system --break-system-packages \
+        opencv-python-headless nvidia-dali-cuda130
+
+RUN python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
+
+# FFmpeg 9.0.1 fixes CVE-2026-65703, CVE-2026-64835, and CVE-2026-64834.
+# Upgrade the system installation that owns the bundled libraries without resolving dependencies.
+RUN uv pip install --python /usr/bin/python3 --system --break-system-packages --no-deps \
+    "pynvvideocodec==2.2.3" && \
+    python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json
+
+# Remove PyTorch's bundled third-party onnx source tree (build artifact, not used at runtime).
+# The actual onnx Python package is managed above via pip/uv; this stale copy triggers CVE scanners.
+RUN rm -rf /opt/pytorch/pytorch/third_party/onnx
+
+# Rebuild wandb-core with fixed x/crypto and gRPC versions compatible with wandb 0.29.0.
+ARG TARGETARCH
+RUN CRYPTO_VERSION=0.56.0 && \
+    GRPC_VERSION=1.83.2 && \
+    GO_VERSION=1.27.0 && \
+    WANDB_VERSION=$(python3 -c "import wandb; print(wandb.__version__)") && \
+    WANDB_CORE_BIN=/opt/venv/lib/python3.12/site-packages/wandb/bin/wandb-core && \
+    curl -fsSL "https://dl.google.com/go/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" | tar -C /tmp -xz && \
+    export PATH="/tmp/go/bin:$PATH" && \
+    export GOPATH=/tmp/gopath && \
+    git clone --depth 1 --branch "v${WANDB_VERSION}" https://github.com/wandb/wandb.git /tmp/wandb-src && \
+    cd /tmp/wandb-src/core && \
+    go get golang.org/x/crypto@v${CRYPTO_VERSION} google.golang.org/grpc@v${GRPC_VERSION} && \
+    go mod tidy && \
+    go mod vendor && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" \
+        -o "${WANDB_CORE_BIN}" ./cmd/wandb-core/ && \
+    rm -rf /tmp/wandb-src /tmp/go /tmp/gopath
+
+# Patch wandb-core (dist-packages copy) with fixed go-git, x/crypto, gRPC-Go, and Go versions.
+# This stock upstream binary ships with go-git v5.17.2 and is a separate wandb install from the
+# /opt/venv copy rebuilt above, so it must be rebuilt against its own wandb version (resolved via
+# the system interpreter that owns dist-packages) to avoid a python/wandb-core version mismatch.
+# Preserve the system source's newer x/crypto version to avoid downgrading x/net.
+RUN GO_GIT_VERSION=5.19.2 && \
+    CRYPTO_VERSION=0.57.0 && \
+    GRPC_VERSION=1.83.2 && \
+    GO_VERSION=1.26.5 && \
+    WANDB_VERSION=$(/usr/bin/python3 -c "import wandb; print(wandb.__version__)") && \
+    WANDB_CORE_BIN=/usr/local/lib/python3.12/dist-packages/wandb/bin/wandb-core && \
+    curl -fsSL "https://dl.google.com/go/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" | tar -C /tmp -xz && \
+    export PATH="/tmp/go/bin:$PATH" && \
+    export GOPATH=/tmp/gopath && \
+    git clone --depth 1 --branch "v${WANDB_VERSION}" https://github.com/wandb/wandb.git /tmp/wandb-src && \
+    cd /tmp/wandb-src/core && \
+    go get github.com/go-git/go-git/v5@v${GO_GIT_VERSION} && \
+    go get golang.org/x/crypto@v${CRYPTO_VERSION} google.golang.org/grpc@v${GRPC_VERSION} && \
+    go mod tidy && \
+    go mod vendor && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" \
+        -o "${WANDB_CORE_BIN}" ./cmd/wandb-core/ && \
+    rm -rf /tmp/wandb-src /tmp/go /tmp/gopath
+
+##############################################################################
+##
+## Finalize FW container
+##
+##############################################################################
+
+WORKDIR /workspace
+
+RUN --mount=type=bind,source=docker/framework/common/check_flash_attn_4.py,target=/opt/check_flash_attn_4.py \
+    python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
+    python /opt/check_flash_attn_4.py && \
+    python /opt/NeMo-FW/bridge_source.py --output /opt/NeMo-FW/bridge_source.json && \
+    cd /opt/Megatron-Bridge && \
+    python /opt/NeMo-FW/bridge_source.py
+
+ARG NVIDIA_BUILD_ID
+ENV NVIDIA_BUILD_ID=${NVIDIA_BUILD_ID:-<unknown>}
+LABEL com.nvidia.build.id="${NVIDIA_BUILD_ID}"
+ARG NVIDIA_BUILD_REF
+LABEL com.nvidia.build.ref="${NVIDIA_BUILD_REF}"
+ARG RC_DATE=00.00
+ARG TARGETARCH
+COPY --chmod=644 docker/framework/common/README.md README.md
+
+# NOTICES.txt file points to where the OSS source code is archived
+RUN echo "This distribution includes open source which is archived at the following URL: https://opensource.nvidia.com/oss/teams/nvidia/nemo/${RC_DATE}:linux-${TARGETARCH}/index.html" > NOTICES.txt && \
+    echo "For further inquiries or assistance, contact us at oss-requests@nvidia.com" >> NOTICES.txt
+
+# Force legacy CPU offload path until llama OOMs with new path are fixed
+# ENV NVTE_CPU_OFFLOAD_V1="1"
+
+LABEL com.nvidia.mcore.revision="${MCORE_SHA}" \
+      com.nvidia.bridge.source="NVIDIA/Megatron-LM"
+
+RUN chown -R 1000:1000 /opt/NeMo-FW /opt/venv
+USER 1000
+WORKDIR /workspace

@@ -1,8 +1,12 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
-import time, os
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import math
+import os
+import time
 
-from .global_vars import get_one_logger, get_args
+from megatron.core._rank_utils import safe_get_world_size
 from megatron.training.global_vars import get_run_config
+
+from .global_vars import get_one_logger
 
 _one_logger_utils_version = "1.2.0-mlm"
 
@@ -33,7 +37,6 @@ def on_train_start(iteration, consumed_train_samples, train_samples, seq_length,
         num_floating_point_operations_so_far (int): flops so far
     """
     cfg = get_run_config()
-    args = get_args()
     one_logger = get_one_logger()
 
     if one_logger:
@@ -68,7 +71,7 @@ def on_train_start(iteration, consumed_train_samples, train_samples, seq_length,
                 'is_save_checkpoint_enabled': save is not None,
                 'save_checkpoint_strategy': 'async' if async_save else 'sync',
             }
-            if log_throughput:
+            if log_throughput and math.isfinite(num_floating_point_operations_so_far):
                 e2e_metrics.update({
                     'train_tflop_start': float(num_floating_point_operations_so_far) / (10**12),
                 })
@@ -130,14 +133,18 @@ def _produce_e2e_metrics(log_throughput=False, throughput=None):
                 'last_logged_train_iterations_finish_time': get_timestamp_in_ms(),
             }
 
-            if log_throughput:
+            if (
+                log_throughput
+                and math.isfinite(total_flops_since_current_train_start)
+                and math.isfinite(num_floating_point_operations_so_far)
+            ):
                 if train_duration:
                     train_throughput_per_gpu = total_flops_since_current_train_start / (train_duration * 10**12 * world_size)
                 else:
                     train_throughput_per_gpu = 0.0
 
                 train_throughput_per_gpu_max = one_logger.store_get('train_throughput_per_gpu_max')
-                if throughput:
+                if throughput and math.isfinite(throughput):
                     train_throughput_per_gpu_max = max(throughput, train_throughput_per_gpu_max)
                     one_logger.store_set('train_throughput_per_gpu_max', train_throughput_per_gpu_max)
 
@@ -251,12 +258,15 @@ def on_save_checkpoint_start(async_save):
                 'save_checkpoint_count': save_checkpoint_count,
             })
             productive_metrics = {
-                'train_tflop_productive_end': float(num_floating_point_operations_so_far) / (10**12),
                 'train_iterations_productive_end': iteration,
                 'train_samples_productive_end': consumed_train_samples,
                 'train_iterations_time_total_productive': train_duration,
                 'validation_iterations_time_total_productive': eval_duration,
             }
+            if math.isfinite(num_floating_point_operations_so_far):
+                productive_metrics['train_tflop_productive_end'] = (
+                    float(num_floating_point_operations_so_far) / (10**12)
+                )
             if async_save:
                 productive_metrics.update({
                     'save_checkpoint_async_count': save_checkpoint_count,
@@ -268,7 +278,6 @@ def on_pretrain_start():
     """ Function to be called at the start of pretrain function to track E2E meta data
     """
     cfg = get_run_config()
-    args = get_args()
     one_logger = get_one_logger()
 
     if one_logger:
@@ -282,15 +291,15 @@ def on_pretrain_start():
 
             one_logger.log_metrics({
                 'train_iterations_warmup': 5,
-                'data_parallel_size' : args.data_parallel_size,
-                'context_parallel_size': args.context_parallel_size,
+                'data_parallel_size' : cfg.get_data_parallel_size(),
+                'context_parallel_size': cfg.model.transformer.context_parallel_size,
                 'global_batch_size': cfg.train.global_batch_size,
                 'micro_batch_size': cfg.train.micro_batch_size,
-                'pipeline_model_parallel_size': args.pipeline_model_parallel_size,
-                'tensor_model_parallel_size': args.tensor_model_parallel_size,
-                'expert_model_parallel_size' : args.expert_model_parallel_size,
-                'world_size': args.world_size,
-                'model_seq_length': args.seq_length,
+                'pipeline_model_parallel_size': cfg.model.transformer.pipeline_model_parallel_size,
+                'tensor_model_parallel_size': cfg.model.transformer.tensor_model_parallel_size,
+                'expert_model_parallel_size' : cfg.model.transformer.expert_model_parallel_size,
+                'world_size': safe_get_world_size(),
+                'model_seq_length': cfg.model.transformer.max_seq_length_per_sample,
                 'app_tag_run_name': app_tag_run_name,
                 'app_tag_run_version': app_tag_run_version,
                 'is_log_throughput_enabled': cfg.logger.log_throughput,

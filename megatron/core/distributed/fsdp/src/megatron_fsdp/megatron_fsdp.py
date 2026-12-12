@@ -10,7 +10,7 @@
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
-# limitations under the License.import functools
+# limitations under the License.
 
 import functools
 import importlib
@@ -45,6 +45,7 @@ from .utils import (
     all_sharding_strategies_in,
     any_sharding_strategy_in,
     get_sharding_strategy,
+    is_torch_min_version,
     log_single_rank,
 )
 
@@ -512,10 +513,15 @@ class MegatronFSDP(torch.nn.Module):
         prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
         wait_bucket_ready=True,
         bwd=False,
+        recompute=False,
     ):
         """
         All-gather parameters across the data parallel group and wait for
         the all-gather operation to complete.
+
+        `prefetch`, `prefetch_order`, `bwd` and `recompute` are passed through to
+        `AllGatherPipeline.all_gather_params`, which documents them. If
+        `wait_bucket_ready`, block until the buckets of `params` are gathered.
         """
         if all_sharding_strategies_in(self.ddp_config, ["no_shard"]):
             return
@@ -539,6 +545,7 @@ class MegatronFSDP(torch.nn.Module):
                 and (self.microbatch_count == 0 or self.model_auto_sync)
             ),
             bwd=bwd,
+            recompute=recompute,
         )
         if wait_bucket_ready:
             for param in params:
@@ -593,6 +600,7 @@ class MegatronFSDP(torch.nn.Module):
         self.forward_hooks = {}
         self.backward_pre_hooks = {}
         self.grad_acc_hooks = {}
+        self.grad_acc_nodes = []
 
         """
         An FSDP unit is a module designed to manage the lifecycle of model parameters
@@ -861,6 +869,7 @@ class MegatronFSDP(torch.nn.Module):
                 params=param_list,
                 prefetch=fsdp_forward_prefetch,
                 prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
+                recompute=input_training_state == TrainingState.PRE_BACKWARD,
             )
             return None
 
@@ -1131,6 +1140,14 @@ class MegatronFSDP(torch.nn.Module):
         self.pre_backward = partial(_root_pre_backward, module=None, skip_backward_hook=True)
         self.post_backward = _root_post_backward
 
+        def _post_accumulate_hook(param):
+            if getattr(param, 'skip_backward_post_hook', False) or (
+                param.grad is None and not getattr(param, 'grad_added_to_main_grad', False)
+            ):
+                return
+            _process_post_backward_gradients([param])
+
+        use_tensor_post_hook = is_torch_min_version("2.8.0")
         fsdp_modules = []
         for name, module in root_module.named_modules():
             # Set post backward hook for TE grouped gemm if enabled comm overlap
@@ -1194,15 +1211,19 @@ class MegatronFSDP(torch.nn.Module):
                 # Only register grad acc hook for parameters that require gradients.
                 if not param.requires_grad:
                     continue
-                self.grad_acc_hooks[f"grad_acc and reduce for {self.param_to_name[param]}"] = (
-                    param.register_post_accumulate_grad_hook(
-                        lambda p: (
-                            None
-                            if getattr(p, 'skip_backward_post_hook', False)
-                            else _process_post_backward_gradients([p])
-                        )
+
+                hook_name = f"grad_acc and reduce for {self.param_to_name[param]}"
+                if use_tensor_post_hook:
+                    self.grad_acc_hooks[hook_name] = param.register_post_accumulate_grad_hook(
+                        _post_accumulate_hook
                     )
-                )
+                else:
+                    # Before PyTorch 2.8, tensor post-accumulate hooks skip None gradients.
+                    grad_acc = torch.autograd.graph.get_gradient_edge(param).node
+                    self.grad_acc_nodes.append(grad_acc)
+                    self.grad_acc_hooks[hook_name] = grad_acc.register_hook(
+                        lambda *_, p=param: _post_accumulate_hook(p)
+                    )
 
         # Register root module pre- and post-backward hooks in cases where the
         # forward function of root module is not called, but rather the forward
@@ -1368,18 +1389,16 @@ class MegatronFSDP(torch.nn.Module):
                 )
         else:
             self.synchronize_param_gather()
-            for bucket_id in range(self.all_gather_pipeline.num_buckets):
+            # Leave sharded weights to the forward pre-hooks, which gather them one FSDP unit at a
+            # time and over DP-Outer when needed, as they do after finish_grad_sync().
+            bucket_ids = [
+                bucket_id
+                for bucket_id, group in enumerate(self.param_and_grad_buffer.parameter_groups)
+                if group.model_weight_buffer is not None and not group.has_sharded_model_weights()
+            ]
+            for bucket_id in bucket_ids:
                 self.all_gather_pipeline.async_bucket_gather(bucket_id=bucket_id, bwd=False)
-                group = self.param_and_grad_buffer.parameter_groups[bucket_id]
-                if group.model_weight_buffer is None:
-                    continue
-
-                if group.model_weight_buffer.is_data_distributed:
-                    # If model weight is sharded, we wait for the all-gather to complete and
-                    # then release the bucket immediately to save memory usage.
-                    self.all_gather_pipeline.wait_bucket_ready(bucket_id, False)
-
-            for bucket_id in range(self.all_gather_pipeline.num_buckets):
+            for bucket_id in bucket_ids:
                 self.all_gather_pipeline.wait_bucket_ready(bucket_id, False)
 
     def start_grad_sync(self, *unused):

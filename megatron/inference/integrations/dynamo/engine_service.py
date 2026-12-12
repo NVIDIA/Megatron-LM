@@ -27,7 +27,7 @@ from megatron.training.initialize import initialize_megatron
 def _extra_args(parser):
     parser = add_inference_args(add_modelopt_args(parser))
     parser.add_argument("--dynamo-parent-event-address", required=True)
-    return add_engine_service_args(parser)
+    return add_engine_service_args(parser, include_coordinator_host=False)
 
 
 async def _serve() -> None:
@@ -39,7 +39,9 @@ async def _serve() -> None:
             "NCCL handoff across independent worker process groups is not supported"
         )
     engine_class = DynamoDynamicInferenceEngine if disaggregated else DynamicInferenceEngine
-    engine = get_dynamic_inference_engine(engine_class=engine_class)
+    engine = get_dynamic_inference_engine(
+        engine_class=engine_class, disaggregation_role=args.role if disaggregated else None
+    )
 
     replica_group = (
         engine.pg_collection.expt_dp
@@ -65,7 +67,7 @@ async def _serve() -> None:
 
     try:
         address = await engine.start_listening_to_data_parallel_coordinator(
-            inference_coordinator_port=args.coordinator_port, hostname=args.coordinator_host
+            inference_coordinator_port=args.coordinator_port
         )
         if dist.get_rank() == 0:
             endpoint = InferenceEngineEndpoint.from_engine(
@@ -83,7 +85,7 @@ def main() -> None:
     )
     args.return_log_probs = True
     args.skip_prompt_log_probs = True
-    set_run_config(inference_cfg_container_from_args(args, build_model_config=False))
+    set_run_config(inference_cfg_container_from_args(args))
     initialize_runtime_services(args)
     initialize_megatron()
     try:

@@ -14,6 +14,12 @@ import torch
 from megatron.core.inference.quantization.mxfp8_quantize import mxfp8_quantize, mxfp8_quantize_into
 from megatron.core.inference.quantization.mxfp8_tensor import HAVE_FLASHINFER, MXFP8Tensor
 
+# FlashInfer's MXFP8 quantization kernel requires Blackwell (SM 100+); on older GPUs its
+# ``backend="flashinfer"`` path raises, so the cases that run it are skipped there.
+FLASHINFER_MXFP8_QUANTIZE = (
+    HAVE_FLASHINFER and torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+)
+
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
     pytest.mark.internal,
@@ -128,6 +134,80 @@ def ref_swizzle(input_matrix) -> torch.Tensor:
 
 
 class TestMxfp8Quantize:
+
+    @staticmethod
+    def _make_layout_input(layout, dtype):
+        if layout == "transpose":
+            return torch.randn(160, 129, device="cuda", dtype=dtype).t()
+        if layout == "row_slice":
+            return torch.randn(258, 160, device="cuda", dtype=dtype)[::2]
+        if layout == "column_slice":
+            return torch.randn(129, 320, device="cuda", dtype=dtype)[:, ::2]
+        if layout == "offset":
+            return torch.randn(130, 160, device="cuda", dtype=dtype)[1:]
+        return torch.randn(129, 160, device="cuda", dtype=dtype)
+
+    @pytest.mark.parametrize(
+        "layout", ["transpose", "row_slice", "column_slice", "offset", "contiguous"]
+    )
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    @pytest.mark.parametrize("api", ["allocate", "into_uint8", "into_e8m0", "tensor"])
+    def test_input_layout_matches_contiguous(self, layout, dtype, api):
+        """Read logical values for each layout without changing inputs or output storage."""
+        x = self._make_layout_input(layout, dtype)
+        original = x.clone()
+        expected_data, expected_scale = mxfp8_quantize(x.contiguous())
+
+        if api == "allocate":
+            data, scale = mxfp8_quantize(x)
+        elif api == "tensor":
+            quantized = MXFP8Tensor.from_bf16(x, backend="triton")
+            data, scale = quantized.data, quantized.scale
+        else:
+            data = torch.empty_like(expected_data)
+            scale = torch.full_like(expected_scale.view(torch.uint8), 0xFF)
+            if api == "into_e8m0":
+                scale = scale.view(torch.float8_e8m0fnu)
+            pointers = (data.data_ptr(), scale.data_ptr())
+            mxfp8_quantize_into(x, data, scale)
+            assert (data.data_ptr(), scale.data_ptr()) == pointers
+
+        torch.testing.assert_close(
+            data.view(torch.uint8), expected_data.view(torch.uint8), atol=0, rtol=0
+        )
+        torch.testing.assert_close(
+            scale.view(torch.uint8), expected_scale.view(torch.uint8), atol=0, rtol=0
+        )
+        torch.testing.assert_close(x, original, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("layout", ["transpose", "row_slice", "column_slice"])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_strided_input_cuda_graph_replay(self, layout, dtype):
+        """Captured input normalization must read updated values on every replay."""
+        x = self._make_layout_input(layout, dtype)
+        expected_data, expected_scale = mxfp8_quantize(x.contiguous())
+        data, scale = torch.empty_like(expected_data), torch.empty_like(expected_scale)
+        pointers = (data.data_ptr(), scale.data_ptr())
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            mxfp8_quantize_into(x, data, scale)
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            mxfp8_quantize_into(x, data, scale)
+
+        for _ in range(3):
+            x.copy_(torch.randn(x.shape, device=x.device, dtype=dtype))
+            expected_data, expected_scale = mxfp8_quantize(x.contiguous())
+            graph.replay()
+            assert (data.data_ptr(), scale.data_ptr()) == pointers
+            torch.testing.assert_close(
+                data.view(torch.uint8), expected_data.view(torch.uint8), atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                scale.view(torch.uint8), expected_scale.view(torch.uint8), atol=0, rtol=0
+            )
 
     @pytest.mark.parametrize(
         "M,K",
@@ -279,8 +359,8 @@ class TestMXFP8Tensor:
 
     @pytest.mark.parametrize("backend", ["triton", "flashinfer"])
     def test_copy_preserves_storage_and_logical_metadata(self, backend):
-        if backend == "flashinfer" and not HAVE_FLASHINFER:
-            pytest.skip("FlashInfer not available")
+        if backend == "flashinfer" and not FLASHINFER_MXFP8_QUANTIZE:
+            pytest.skip("FlashInfer MXFP8 quantization requires FlashInfer on SM 100+")
 
         source = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16)
         tensor = MXFP8Tensor.from_bf16(source, backend=backend)
@@ -462,10 +542,10 @@ class TestMXFP8Tensor:
     @pytest.mark.parametrize("M,K", [(16, 128), (64, 256), (128, 2688)])
     def test_from_bf16_flashinfer(self, M, K):
         """from_bf16 with flashinfer backend produces valid output."""
-        from megatron.core.inference.quantization.mxfp8_tensor import HAVE_FLASHINFER, MXFP8Tensor
+        from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 
-        if not HAVE_FLASHINFER:
-            pytest.skip("FlashInfer not available")
+        if not FLASHINFER_MXFP8_QUANTIZE:
+            pytest.skip("FlashInfer MXFP8 quantization requires FlashInfer on SM 100+")
 
         torch.manual_seed(42)
         x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)

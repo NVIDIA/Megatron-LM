@@ -22,7 +22,9 @@ from torch.distributed.tensor import DTensor, Shard
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+    FsdpContext,
     Placements,
+    SchedulePolicy,
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
@@ -41,7 +43,10 @@ from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.fsdp_dtensor_checkpoint import handle_experts_in_state_dict
+from megatron.core.transformer.fsdp_dtensor_checkpoint import (
+    handle_experts_in_state_dict,
+    handle_swiglu_in_state_dict,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
@@ -113,13 +118,19 @@ def _default_placements() -> Placements:
     return Placements(dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)])
 
 
-def test_post_wrap_assign_true_load_raises(distributed_setup):
+@pytest.mark.parametrize("register_hooks", [True, False])
+def test_post_wrap_assign_true_load_raises(distributed_setup, register_hooks):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     checkpoint = nn.Linear(4, 4, bias=False, device=device).state_dict()
     model = nn.Linear(4, 4, bias=False, device=device)
-    with fully_shard_context(device=device):
-        fully_shard(model, mesh=mesh, placements=_default_placements())
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(
+            model,
+            mesh=mesh,
+            placements=_default_placements(),
+            schedule_policy=SchedulePolicy(register_hooks=register_hooks),
+        )
 
     with pytest.raises(RuntimeError, match=r"load_state_dict\(assign=True\)"):
         model.load_state_dict(checkpoint, assign=True)
@@ -134,7 +145,7 @@ def _build_sharded(
         # source; a correct load must overwrite them.
         for parameter in model.parameters():
             nn.init.zeros_(parameter)
-    with fully_shard_context(device=device):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model.fc1, mesh=mesh, placements=_default_placements())
         fully_shard(model.fc2, mesh=mesh, placements=_default_placements())
     optimizer = torch.optim.Adam(model.parameters(), lr=0.02)
@@ -149,7 +160,7 @@ def _build_packed_sharded(
 ) -> tuple[nn.Module, torch.optim.Optimizer]:
     """Shard a :class:`_PackedModel`, whose packing no canonical ``Shard(0)`` split describes."""
     model = _PackedModel().to(device=device)
-    with fully_shard_context(device=device):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model.block, mesh=mesh, placements=_default_placements())
         fully_shard(model.linear, mesh=mesh, placements=_default_placements())
     optimizer = torch.optim.Adam(model.parameters(), lr=0.02)
@@ -171,7 +182,7 @@ def _build_tied_sharded(
         for parameter in model.parameters():
             nn.init.zeros_(parameter)
     # A tied weight cannot belong to two FsdpModules, so the parent owns the whole group.
-    with fully_shard_context(device=device):
+    with fully_shard_context(FsdpContext(device=device)):
         fully_shard(model, mesh=mesh, placements=_default_placements())
     optimizer = torch.optim.Adam(model.parameters(), lr=0.02)
     fully_shard_optimizer(optimizer)
@@ -486,7 +497,11 @@ def test_metadata_attach_issues_no_collectives(
 
 
 @pytest.mark.parametrize("ep_size", [1, 2, 4])
-def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_size):
+@pytest.mark.parametrize("activation", ["gelu", "swiglu"])
+@pytest.mark.parametrize(("optimizer_name", "layer_pattern"), [("adam", "*E"), ("muon", "*-*E")])
+def test_ep_fsdp_checkpoint_roundtrip(
+    distributed_setup, tmp_path_dist_ckpt, ep_size, optimizer_name, layer_pattern, activation
+):
     """MCore checkpoint save/load reproduces uninterrupted BF16 MoE training.
 
     Use MCore's existing global expert names and optimizer checkpoint format.
@@ -495,6 +510,8 @@ def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_
     world_size, rank = Utils.world_size, Utils.rank
     if world_size % ep_size:
         pytest.skip(f"world_size {world_size} is incompatible with EP={ep_size}.")
+    if optimizer_name == "muon":
+        pytest.importorskip("emerging_optimizers")
 
     Utils.initialize_model_parallel(1, 1, expert_model_parallel_size=ep_size)
     try:
@@ -505,7 +522,7 @@ def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_
             torch.manual_seed(seed)
             model_parallel_cuda_manual_seed(seed)
             config = TransformerConfig(
-                num_layers=2,
+                num_layers=len(layer_pattern),
                 hidden_size=64,
                 num_attention_heads=4,
                 num_moe_experts=8,
@@ -521,6 +538,10 @@ def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_
                 use_cpu_initialization=False,
                 bf16=True,
                 params_dtype=torch.bfloat16,
+                gated_linear_unit=activation == "swiglu",
+                activation_func=(
+                    torch.nn.functional.silu if activation == "swiglu" else torch.nn.functional.gelu
+                ),
                 hidden_dropout=0.0,
                 attention_dropout=0.0,
                 attention_backend=AttnBackend.unfused,
@@ -530,7 +551,7 @@ def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_
                 hybrid_stack_spec=hybrid_stack_spec,
                 vocab_size=128,
                 max_sequence_length=8,
-                hybrid_layer_pattern="*E",
+                hybrid_layer_pattern=layer_pattern,
                 pg_collection=groups,
             ).cuda()
             model = FullyShardedDataParallel(
@@ -547,18 +568,27 @@ def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_
                 module=model,
                 pg_collection=groups,
             )
+            # Adam keeps BF16 precision-aware moments; Muon uses the config defaults.
+            adam_state = (
+                dict(
+                    use_precision_aware_optimizer=True,
+                    exp_avg_dtype=torch.bfloat16,
+                    exp_avg_sq_dtype=torch.bfloat16,
+                )
+                if optimizer_name == "adam"
+                else {}
+            )
             optimizer = get_megatron_optimizer(
                 OptimizerConfig(
-                    optimizer="adam",
+                    optimizer=optimizer_name,
                     lr=0.001,
                     weight_decay=0.1,
                     bf16=True,
                     params_dtype=torch.bfloat16,
                     use_distributed_optimizer=False,
                     clip_grad=0.0,
-                    use_precision_aware_optimizer=True,
-                    exp_avg_dtype=torch.bfloat16,
-                    exp_avg_sq_dtype=torch.bfloat16,
+                    muon_split_qkv=False,
+                    **adam_state,
                 ),
                 [model],
                 use_gloo_process_groups=False,
@@ -587,25 +617,34 @@ def test_ep_fsdp_checkpoint_roundtrip(distributed_setup, tmp_path_dist_ckpt, ep_
                 losses.append(loss)
             return losses
 
-        def checkpoint_state(model, optimizer, *, is_loading=False):
-            state = {
-                "model": handle_experts_in_state_dict(
-                    model.state_dict_for_save_checkpoint(), model.config.num_moe_experts
-                ),
-                "optimizer": optimizer.sharded_state_dict({}, is_loading=is_loading),
-            }
+        def checkpoint_state(model, optimizer_state):
+            state = {"model": model.state_dict_for_save_checkpoint(), "optimizer": optimizer_state}
+            if model.config.gated_linear_unit:
+                state["model"], state["optimizer"] = handle_swiglu_in_state_dict(
+                    model.module, state["model"], state["optimizer"]
+                )
+            state["model"] = handle_experts_in_state_dict(
+                state["model"], model.config.num_moe_experts
+            )
             preprocess_state_dict_for_uneven_dtensor(state)
             return state
 
         train(source, source_optimizer)
-        with TempNamedDir(tmp_path_dist_ckpt / f"ep{ep_size}_mcore_roundtrip", sync=True) as path:
-            dcp.save(checkpoint_state(source, source_optimizer), checkpoint_id=path)
+        with TempNamedDir(
+            tmp_path_dist_ckpt / f"ep{ep_size}_{optimizer_name}_{activation}_mcore_roundtrip",
+            sync=True,
+        ) as path:
+            dcp.save(
+                checkpoint_state(source, source_optimizer.sharded_state_dict({})),
+                checkpoint_id=path,
+            )
             destination, destination_optimizer = build(seed=987)
             raw_model_state = destination.state_dict_for_save_checkpoint()
-            state = checkpoint_state(destination, destination_optimizer, is_loading=True)
+            raw_optimizer_state = destination_optimizer.sharded_state_dict({}, is_loading=True)
+            state = checkpoint_state(destination, raw_optimizer_state)
             dcp.load(state, checkpoint_id=path)
             destination.load_state_dict(raw_model_state)
-            destination_optimizer.load_state_dict(state["optimizer"])
+            destination_optimizer.load_state_dict(raw_optimizer_state)
 
         expected_losses = train(source, source_optimizer)
         actual_losses = train(destination, destination_optimizer)
