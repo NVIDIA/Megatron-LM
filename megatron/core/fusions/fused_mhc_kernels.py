@@ -71,6 +71,20 @@ except ImportError:
     pass
 
 
+def _cutile_autotune_enabled() -> bool:
+    """Whether to time cuTile launch configurations and keep the fastest.
+
+    The candidates split their reductions differently (for example by ``SPLIT_K``), so a
+    timed pick can change the arithmetic from one process to the next. In deterministic
+    mode every launch uses its fixed default configuration instead.
+    """
+    if not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        return False
+    from megatron.core.tuning import use_deterministic_mode
+
+    return not use_deterministic_mode()
+
+
 # ---------------------------------------------------------------------------
 # Check Triton availability
 # ---------------------------------------------------------------------------
@@ -911,7 +925,7 @@ if _CUTILE_AVAILABLE:
         cache_key = (N_batch, hc, num_iterations)
         cached = _sinkhorn_fwd_best_cfg.get(cache_key)
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not _cutile_autotune_enabled():
             ts = cached if cached is not None else math.gcd(N_batch, 128)
             ct.launch(
                 stream,
@@ -971,7 +985,7 @@ if _CUTILE_AVAILABLE:
                 (go, mi, grad_input, ws_M, ws_rs, ws_cs, eps, hc, num_iterations, ts),
             )
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not _cutile_autotune_enabled():
             ts = cached if cached is not None else math.gcd(N_batch, 128)
             _alloc_and_launch(ts)
         else:
@@ -1298,7 +1312,7 @@ if _CUTILE_AVAILABLE:
         cache_key_a = ('hpb_bwd_g_x_orig', sb, n, C)
         cached_a = _hpb_bwd_g_x_orig_best_cfg.get(cache_key_a)
 
-        if cached_a is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached_a is not None or not _cutile_autotune_enabled():
             if cached_a is not None:
                 ts, tc = cached_a
             else:
@@ -1345,7 +1359,7 @@ if _CUTILE_AVAILABLE:
             _ct_hpb_bwd_g_hp_hr_bias_kernel if bias is not None else _ct_hpb_bwd_g_hp_hr_kernel
         )
 
-        if cached_b is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached_b is not None or not _cutile_autotune_enabled():
             if cached_b is not None:
                 ts, tc = cached_b
             else:
@@ -1681,7 +1695,7 @@ if _CUTILE_AVAILABLE:
                 split_k,
             )
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not _cutile_autotune_enabled():
             tm = cached if cached is not None else default_tm
             ct.launch(stream, (math.ceil(M / tm),), _ct_reduce_compute_h_kernel, _make_args(tm))
         else:
@@ -1742,7 +1756,7 @@ if _CUTILE_AVAILABLE:
         cache_key = (M, N, K)
         cached = _proj_rms_fwd_best_cfg.get(cache_key)
 
-        if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+        if cached is not None or not _cutile_autotune_enabled():
             if cached is not None:
                 tm, tn, tk, split_k = cached
             else:
@@ -2411,7 +2425,7 @@ if _CUTILE_AVAILABLE:
             cache_key = ('grad_x_weight', M, N, K)
             cached = _fused_grad_x_weight_best_cfg.get(cache_key)
 
-            if cached is not None or not _CUTILE_EXPERIMENTAL_AVAILABLE:
+            if cached is not None or not _cutile_autotune_enabled():
                 if cached is not None:
                     tm, tn, tk = cached
                 else:
