@@ -214,7 +214,12 @@ def _run_step(model, ddp, optimizer, gen, in_dtype):
         ),
         (
             "precision_aware_gpu",
-            dict(use_distributed_optimizer=True, bf16=True, use_precision_aware_optimizer=True),
+            dict(
+                use_distributed_optimizer=True,
+                bf16=True,
+                fp32_norm=True,
+                use_precision_aware_optimizer=True,
+            ),
             True,
             True,
         ),
