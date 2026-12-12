@@ -32,6 +32,7 @@ from megatron.core.models.hybrid.layers.hybrid_hyper_connection import HyperConn
 from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
+    shortcut_layer_paths,
 )
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group, resolve_tp_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -254,10 +255,22 @@ class HybridStack(MegatronModule):
                 tp_group=self.tp_group,
                 tp_cp_group=self.tp_cp_group,
             )
-        # Build layers from the pre-selected segment
+        # Build each layer with the model's recipe under its final path (shortcut MoE regroups
+        # layers, mHC adds inner_layer) so construction and finish_init() resolve the same rule.
+        layer_paths = (
+            shortcut_layer_paths(self.layer_config_list)
+            if self.config.moe_shortcut_connection
+            else [str(i) for i in range(len(self.layer_config_list))]
+        )
         self.layers = nn.ModuleList()
         for i, layer_config in enumerate(self.layer_config_list):
+            layer_config.quant_recipe = self.config.quant_recipe
             layer_number = i + 1 + pp_layer_offset
+            layer_name = None
+            if name is not None:
+                layer_name = f"{name}.layers.{layer_paths[i]}"
+                if self.config.enable_mhc_connections:
+                    layer_name += ".inner_layer"
             if layer_config.fp8:
                 quant_init_context = get_fp8_context(
                     layer_config, i + pp_layer_offset, is_init=True
@@ -278,7 +291,7 @@ class HybridStack(MegatronModule):
                         pp_layer_offset=pp_layer_offset,
                         is_mtp_layer=is_mtp_layer,
                         mtp_layer_number=mtp_layer_number,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                     if (
                         layer.config is not layer_config
@@ -298,7 +311,7 @@ class HybridStack(MegatronModule):
                         pp_layer_offset=pp_layer_offset,
                         pg_collection=pg_collection,
                         is_mtp_layer=is_mtp_layer,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.AttentionLayerConfig:
                     self._assert_submodule_configured(submodules, "attention_layer")
@@ -310,7 +323,7 @@ class HybridStack(MegatronModule):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.DSALayerConfig:
                     self._assert_submodule_configured(submodules, "dsa_layer")
@@ -322,7 +335,7 @@ class HybridStack(MegatronModule):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.CSALayerConfig:
                     csa_layer_spec_name = (
@@ -338,7 +351,7 @@ class HybridStack(MegatronModule):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.MLALayerConfig:
                     mla_layer_spec_name = (
@@ -367,7 +380,7 @@ class HybridStack(MegatronModule):
                         pg_collection=pg_collection,
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.MoELayerConfig:
                     self._assert_submodule_configured(submodules, "moe_layer")
@@ -379,7 +392,7 @@ class HybridStack(MegatronModule):
                         is_mtp_layer=is_mtp_layer,
                         add_layer_offset=False,
                         hash_moe_layer_threshold=hash_moe_layer_threshold,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.GDNLayerConfig:
                     gdn_layer_spec_name = (
@@ -398,7 +411,7 @@ class HybridStack(MegatronModule):
                         # Set to False as we do not want to change offset.
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 elif type(layer_config) is layer_utils.KDALayerConfig:
                     self._assert_submodule_configured(submodules, "kda_layer")
@@ -411,7 +424,7 @@ class HybridStack(MegatronModule):
                         # Set to False as we do not want to change offset.
                         add_layer_offset=False,
                         pp_layer_offset=pp_layer_offset,
-                        name=(name + f".layers.{i}") if name is not None else None,
+                        name=layer_name,
                     )
                 else:
                     raise ValueError(
