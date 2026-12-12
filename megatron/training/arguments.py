@@ -3211,11 +3211,8 @@ def _add_data_args(parser):
 
     # The loader options (--dataloader-type, --num-workers, --no-data-sharding, --no-pin-memory,
     # --no-persistent-workers) come from DataloaderConfig's fields; drop_last stays config-only
-    # until the loader consumers read it, and so does build_on_every_rank, for the config-driven
-    # entry point's forward steps (the scripts' steps read their batch on tensor-parallel rank 0).
-    ArgumentGroupFactory(
-        DataloaderConfig, exclude=["drop_last", "build_on_every_rank"]
-    ).build_group(parser, "dataloader")
+    # until the loader consumers read it.
+    ArgumentGroupFactory(DataloaderConfig, exclude=["drop_last"]).build_group(parser, "dataloader")
 
     group = parser.add_argument_group(title='data and dataloader')
 

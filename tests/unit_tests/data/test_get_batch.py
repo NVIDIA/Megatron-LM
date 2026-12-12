@@ -1816,10 +1816,7 @@ def test_packed_sequence_dataset_built_on_rank(
         patch.object(
             global_vars,
             "get_run_config",
-            return_value=SimpleNamespace(
-                model=SimpleNamespace(transformer=config),
-                data=SimpleNamespace(dataloader=SimpleNamespace(build_on_every_rank=False)),
-            ),
+            return_value=SimpleNamespace(model=SimpleNamespace(transformer=config)),
         ),
     ):
         for vp_stage in vp_stages:

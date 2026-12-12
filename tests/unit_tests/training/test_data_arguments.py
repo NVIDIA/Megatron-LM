@@ -206,16 +206,14 @@ def test_loader_flags_feed_the_section():
 
 def test_loader_options_are_generated_from_the_dataloader_config():
     """The loader options come from DataloaderConfig's fields (ArgumentGroupFactory): one action
-    per field except the config-only drop_last and build_on_every_rank, its help the field
-    docstring; the snapshot test above pins their names, defaults, types and choices to the legacy
-    registrations."""
+    per field except drop_last, its help the field docstring; the snapshot test above pins their
+    names, defaults, types and choices to the legacy registrations."""
     from dataclasses import fields
 
     from megatron.training.config import DataloaderConfig
 
     actions = _actions_by_dest(_full_parser())
-    config_only = {"drop_last", "build_on_every_rank"}
-    assert not config_only & set(actions)
+    assert "drop_last" not in actions
     helps = {
         "dataloader_type": "Single pass vs multiple pass data loader.",
         "num_workers": "Dataloader number of workers.",
@@ -226,7 +224,7 @@ def test_loader_options_are_generated_from_the_dataloader_config():
         "dataloader_load": "Directory to restore external-dataloader state",
         "strict_dataloader_state_load": "Fail on resume if external-dataloader state",
     }
-    assert {f.name for f in fields(DataloaderConfig)} == set(helps) | config_only
+    assert {f.name for f in fields(DataloaderConfig)} == set(helps) | {"drop_last"}
     for dest, prefix in helps.items():
         assert actions[dest].help.startswith(prefix), (dest, actions[dest].help)
     # The three store-false flags carry the factory's two spellings (no metadata narrows them).
