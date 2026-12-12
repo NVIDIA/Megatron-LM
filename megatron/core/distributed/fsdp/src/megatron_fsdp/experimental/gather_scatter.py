@@ -28,33 +28,10 @@ from .dbuffer import DBuffer
 from .range import intersect_ranges
 
 
-def gather(
+def build_gather_ops(
     source: DBuffer, destination: dict[int, torch.Tensor], *, tensor_to_owner: dict[int, int]
-) -> list[dist.Work]:
-    """Gather full tensors from local chunks to their owners via P2P.
-
-    The source buffers must share dtype and device type across ranks.
-
-    For each participating parameter (a key of `tensor_to_owner`):
-
-    - If this rank owns it, each shard is placed at its tensor-relative offset in
-      `destination[i]`. Fully local parameters are copied straight into `destination[i]`.
-    - Otherwise, this rank's local chunk is sent to the owner.
-
-    Args:
-        source: Sharded buffer containing this rank's local parameter chunks. A separate
-            DBuffer with the same layout can hold computed inputs such as momentum updates.
-        destination: Preallocated contiguous full tensor per owned parameter, with the
-            source's dtype and device and the matching number of elements in any shape.
-            Receives write directly into these tensors. Entries for parameters this rank
-            does not own are never written to.
-        tensor_to_owner: Participating tensor index to owner global rank. Each owner must
-            hold a nonempty shard of its tensor; see `assign_owner_work`.
-
-    Returns:
-        The posted P2P works, empty if this rank has none. Wait on each before using the
-        destination, and keep the buffers alive until then.
-    """
+) -> list[dist.P2POp]:
+    """Build P2P gather ops (and execute local owner copies) without launching communication."""
     mesh = source.mesh
     this_rank = mesh.get_rank()
     layout = source.layout
@@ -92,30 +69,29 @@ def gather(
             else:
                 ops.append(dist.P2POp(dist.irecv, chunk, peer=src_rank))
 
-    return dist.batch_isend_irecv(ops) if ops else []
+    return ops
 
 
-def scatter(
-    source: dict[int, torch.Tensor], destination: DBuffer, *, tensor_to_owner: dict[int, int]
+def gather(
+    source: DBuffer, destination: dict[int, torch.Tensor], *, tensor_to_owner: dict[int, int]
 ) -> list[dist.Work]:
-    """Scatter full result tensors from the owners to the other ranks via P2P.
+    """Gather full tensors from local chunks to their owners via P2P.
 
-    All source tensors and destination buffers must share dtype and device type across ranks.
+    The source buffers must share dtype and device type across ranks.
 
     For each participating parameter (a key of `tensor_to_owner`):
 
-    - If this rank owns it, `source[i]` is viewed flat and each rank's
-      shard is sliced out and sent to it directly. The owner keeps its own result chunk.
-    - Otherwise, if this rank holds elements of the parameter, the chunk is received directly
-      into `destination.get_tensor_view(i)`. The owner's local destination shard is unchanged.
+    - If this rank owns it, each shard is placed at its tensor-relative offset in
+      `destination[i]`. Fully local parameters are copied straight into `destination[i]`.
+    - Otherwise, this rank's local chunk is sent to the owner.
 
     Args:
-        source: Contiguous full result tensor per owned parameter, with the destination's dtype
-            and device and the matching number of elements in any shape. Entries for parameters
-            this rank does not own are never read.
-        destination: Sharded result buffer. P2P receives write only remote-owned participating
-            tensor shards; other tensors and padding are unchanged. This may
-            be a separate scratch DBuffer for updates the caller will apply later.
+        source: Sharded buffer containing this rank's local parameter chunks. A separate
+            DBuffer with the same layout can hold computed inputs such as momentum updates.
+        destination: Preallocated contiguous full tensor per owned parameter, with the
+            source's dtype and device and the matching number of elements in any shape.
+            Receives write directly into these tensors. Entries for parameters this rank
+            does not own are never written to.
         tensor_to_owner: Participating tensor index to owner global rank. Each owner must
             hold a nonempty shard of its tensor; see `assign_owner_work`.
 
@@ -123,6 +99,14 @@ def scatter(
         The posted P2P works, empty if this rank has none. Wait on each before using the
         destination, and keep the buffers alive until then.
     """
+    ops = build_gather_ops(source, destination, tensor_to_owner=tensor_to_owner)
+    return dist.batch_isend_irecv(ops) if ops else []
+
+
+def build_scatter_ops(
+    source: dict[int, torch.Tensor], destination: DBuffer, *, tensor_to_owner: dict[int, int]
+) -> list[dist.P2POp]:
+    """Build P2P scatter ops without launching communication."""
     mesh = destination.mesh
     this_rank = mesh.get_rank()
     layout = destination.layout
@@ -158,4 +142,36 @@ def scatter(
                 continue
             ops.append(dist.P2POp(dist.isend, flat[offset : offset + numel], peer=dest))
 
+    return ops
+
+
+def scatter(
+    source: dict[int, torch.Tensor], destination: DBuffer, *, tensor_to_owner: dict[int, int]
+) -> list[dist.Work]:
+    """Scatter full result tensors from the owners to the other ranks via P2P.
+
+    All source tensors and destination buffers must share dtype and device type across ranks.
+
+    For each participating parameter (a key of `tensor_to_owner`):
+
+    - If this rank owns it, `source[i]` is viewed flat and each rank's
+      shard is sliced out and sent to it directly. The owner keeps its own result chunk.
+    - Otherwise, if this rank holds elements of the parameter, the chunk is received directly
+      into `destination.get_tensor_view(i)`. The owner's local destination shard is unchanged.
+
+    Args:
+        source: Contiguous full result tensor per owned parameter, with the destination's dtype
+            and device and the matching number of elements in any shape. Entries for parameters
+            this rank does not own are never read.
+        destination: Sharded result buffer. P2P receives write only remote-owned participating
+            tensor shards; other tensors and padding are unchanged. This may
+            be a separate scratch DBuffer for updates the caller will apply later.
+        tensor_to_owner: Participating tensor index to owner global rank. Each owner must
+            hold a nonempty shard of its tensor; see `assign_owner_work`.
+
+    Returns:
+        The posted P2P works, empty if this rank has none. Wait on each before using the
+        destination, and keep the buffers alive until then.
+    """
+    ops = build_scatter_ops(source, destination, tensor_to_owner=tensor_to_owner)
     return dist.batch_isend_irecv(ops) if ops else []
