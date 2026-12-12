@@ -1542,8 +1542,24 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         # Potentially chunk the MLP computation during prefill to minimize the peak activation size
         should_chunk_mlp_for_prefill = (
             self.config.mlp_chunks_for_prefill > 1
-            and inference_context is not None
-            and not inference_context.is_decode_only()
+            and (
+                (inference_context is not None and not inference_context.is_decode_only())
+                or (
+                    inference_context is None
+                    and not self.training
+                    and not torch.is_grad_enabled()
+                    # Per-chunk capacity would change which real tokens the router drops.
+                    and (
+                        not self.is_moe_layer
+                        or (
+                            self.config.moe_expert_capacity_factor is None
+                            and self.config.moe_expert_rank_capacity_factor is None
+                            # MoonEP binds its runtime to the whole-call token count.
+                            and not self.config.moe_virtual_expert_load_balance
+                        )
+                    )
+                )
+            )
             and not isinstance(self.mlp, IdentityOp)
             and not self.config.transformer_impl == "inference_optimized"
         )
@@ -2226,6 +2242,7 @@ class MoETransformerLayer(TransformerLayer):
         else:
             return super()._forward_mlp(
                 hidden_states,
+                inference_context=inference_context,
                 padding_mask=padding_mask,
                 packed_seq_params=packed_seq_params,
                 input_ids=input_ids,
