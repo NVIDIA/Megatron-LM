@@ -2,6 +2,7 @@
 
 """Megatron distributed optimizer."""
 
+import functools
 import gc
 import itertools
 import logging
@@ -9,7 +10,7 @@ import re
 from collections import ChainMap, defaultdict
 from dataclasses import replace
 from logging import getLogger
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import torch
 import torch.nn.functional
@@ -147,6 +148,158 @@ def _is_trailing_padding_only_shard(
     return data_parallel_rank * gbuf_local_numel >= gbuf_world_numel_unpadded
 
 
+# Elements that the helpers below take at a time, so that their int32 temporaries stay small
+# next to the shard of a large param, such as an embedding shard of a billion elements.
+_REMAINDER_CHUNK_NUMEL = 1 << 22
+
+
+def _chunks(numel: int):
+    """The slices of `[0, numel)` that the remainder helpers take at a time."""
+    return (
+        slice(start, min(start + _REMAINDER_CHUNK_NUMEL, numel))
+        for start in range(0, numel, _REMAINDER_CHUNK_NUMEL)
+    )
+
+
+def join_param_remainder(
+    param: torch.Tensor, remainder: torch.Tensor, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """The fp32 main weight that Transformer Engine's FusedAdam keeps, under
+    `store_param_remainders`, as a bf16 param and an int16 remainder. It is joined a chunk at a
+    time on the device of `remainder`, into `out` where given, a contiguous fp32 tensor of their
+    size on any device, else into a new tensor there.
+
+    The remainder is the low 16 bits of the fp32 bits. The bf16 param is the high 16 bits, their
+    magnitude rounded up when the low half is 0x8000 or more, which is when the int16 remainder is
+    negative.
+    """
+    device = remainder.device
+    if out is None:
+        out = torch.empty(remainder.shape, dtype=torch.float32, device=device)
+    flat_out, flat_param = out.view(-1), param.reshape(-1).view(torch.int16)
+    flat_remainder = remainder.reshape(-1)
+    for chunk in _chunks(flat_out.numel()):
+        part_remainder = flat_remainder[chunk]
+        part = flat_param[chunk].to(device=device, dtype=torch.int32)
+        part -= part_remainder.lt(0).to(torch.int32)
+        part <<= 16
+        part |= part_remainder.to(torch.int32).bitwise_and_(0xFFFF)
+        flat_out[chunk].copy_(part.view(torch.float32))
+    return out
+
+
+def split_main_param(main: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The bf16 param and the int16 remainder that FusedAdam keeps, under
+    `store_param_remainders`, for the fp32 main weight `main`: the inverse of
+    `join_param_remainder`, bit for bit."""
+    high = torch.empty(main.shape, dtype=torch.int16, device=main.device)
+    low = torch.empty_like(high)
+    bits, flat_high, flat_low = main.reshape(-1).view(torch.int32), high.view(-1), low.view(-1)
+    for chunk in _chunks(bits.numel()):
+        part_low = bits[chunk] << 16
+        part_low >>= 16
+        part_high = bits[chunk] >> 16
+        part_high += part_low.lt(0).to(torch.int32)
+        flat_high[chunk] = part_high
+        flat_low[chunk] = part_low
+    return high.view(torch.bfloat16), low
+
+
+def _bf16_steps(param: torch.Tensor) -> torch.Tensor:
+    """The bf16 values of `param` as signed int32 counts of units in the last place from zero:
+    -0 and +0 are both 0, and neighbouring values differ by one, also across zero."""
+    bits = param.view(torch.int16).to(torch.int32)
+    return torch.where(bits.lt(0), bits.bitwise_and(0x7FFF).neg(), bits)
+
+
+def _are_int16_integers(main: torch.Tensor) -> torch.Tensor:
+    """Whether the fp32 tensor `main` is all integers in the int16 range, as int16 remainders cast
+    to fp32 are, as a bool tensor on the device of `main`."""
+    return (main.eq(main.trunc()) & main.ge(-32768) & main.le(32767)).all()
+
+
+def _remainders_in(main: torch.Tensor) -> torch.Tensor:
+    """The int16 remainders that the fp32 tensor `main` holds where it is integers in the int16
+    range. Other values are clamped into that range, for a `torch.where` that discards them."""
+    return main.clamp(-32768, 32767).to(torch.int16)
+
+
+def holds_param_remainders(mains_and_params: Iterable[Tuple[torch.Tensor, torch.Tensor]]) -> bool:
+    """Whether fp32 tensors loaded together as the main weights of bf16 params, given as pairs of
+    such a tensor and its param (or a shard of it), hold the int16 remainders of
+    `store_param_remainders` cast to fp32 instead: all of them integers in the int16 range, some
+    of which are not a main weight of their param. A load reads its states this way where its
+    checkpoint does not record how it holds the master copies (`param_state_param_remainders`).
+
+    Remainders are integers wherever they are saved, and main weights are not, but where a param
+    keeps integer values, as an untouched norm weight or bias does: one state that is not all
+    integers shows main weights for all of them. A param that FusedAdam steps is its main weight
+    rounded to nearest even, or, under `store_param_remainders`, rounded away from zero on a tie
+    (`split_main_param`), so a main weight and its param differ by at most one unit in the last
+    place; non-finite params are not compared. Integer states within one unit in the last place of
+    their params, as main weights of integer values loaded over the model weights they were saved
+    with, are main weights; joined with the params, they would give the params.
+
+    Each pair is read once, a chunk at a time on the device of its param, so the pairs can come
+    from a generator, and the result is read back once per device, after the last pair.
+    """
+    integers, differs = {}, {}
+    for main, param in mains_and_params:
+        device = param.device
+        if device not in integers:
+            integers[device] = torch.ones((), dtype=torch.bool, device=device)
+            differs[device] = torch.zeros((), dtype=torch.bool, device=device)
+        flat_main, flat_param = main.reshape(-1), param.reshape(-1)
+        for chunk in _chunks(flat_main.numel()):
+            part, part_param = flat_main[chunk].to(device), flat_param[chunk]
+            integers[device] &= _are_int16_integers(part)
+            distance = _bf16_steps(split_main_param(part)[0]) - _bf16_steps(part_param)
+            differs[device] |= (distance.abs().gt(1) & torch.isfinite(part_param)).any()
+    return all(bool(flag) for flag in integers.values()) and any(
+        bool(flag) for flag in differs.values()
+    )
+
+
+class _MainParamLoad:
+    """A load of main params in progress (`_main_param_load`): whether its format holds the
+    "param" states of bf16 params as fp32 main weights whatever the optimizer keeps
+    (`fp32_param_states`), which a load into an optimizer that keeps remainders splits into
+    params; what the checkpoint records those states hold (`param_remainders`: True for int16
+    remainders, False for fp32 main weights, None where it records nothing), which the loader
+    sets; what the states being set hold (`holds_remainders`); and whether this rank found
+    remainders that nothing recorded."""
+
+    def __init__(self, fp32_param_states: bool):
+        self.fp32_param_states = fp32_param_states
+        self.param_remainders: Optional[bool] = None
+        self.holds_remainders = False
+        self.found = False
+
+
+def _main_param_load(*, fp32_param_states: bool):
+    """Run the decorated loader method as one load of main params (`_MainParamLoad`) of a format
+    that holds the "param" states of bf16 params as fp32 main weights whatever the optimizer keeps
+    (`fp32_param_states`), as the formats that gather them into fp32 buffers do, or in the dtype
+    the optimizer keeps them in. The optimizer holds the load as `_load_in_progress` only while
+    the loader runs, also when it raises, so nothing of a load reaches the next one, and states set
+    outside a load are set as given."""
+
+    def decorate(loader):
+        @functools.wraps(loader)
+        def load(self, *args, **kwargs):
+            self._load_in_progress = _MainParamLoad(fp32_param_states)
+            try:
+                result = loader(self, *args, **kwargs)
+                self._finish_main_param_load()
+                return result
+            finally:
+                self._load_in_progress = None
+
+        return load
+
+    return decorate
+
+
 class Range:
     """
     A range represents a start and end points for indexing a shard
@@ -201,6 +354,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         'fully_sharded_model_space',
         'fsdp_dtensor',
     }
+
+    # The load of main params in progress (`_main_param_load`), None outside a load, also for an
+    # optimizer built without __init__.
+    _load_in_progress = None
 
     def _back_compat_normalize_loaded_dtype_keys(
         self,
@@ -1150,6 +1307,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             if isinstance(self.optimizer, HybridDeviceOptimizer):
                 self.optimizer.dummy_step()
 
+        # What the param state holds as the master copies of bf16 params, and the loads that would
+        # truncate them, rejected before any state is set (`_param_remainders_in_param_state`).
+        param_remainders = None
+        if 'param_state' in state_dict:
+            param_remainders = self._param_remainders_in_param_state(
+                state_dict.get('param_state_sharding_type'),
+                state_dict.get('param_state_param_remainders'),
+            )
+
         # Get the Torch optimizer's state dict.
         # - This 'inner' optimizer at this point is unallocated, and only
         #   contains an integer ordering of parameters within each group, and
@@ -1207,25 +1373,29 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                 group_order
                             ]
 
-                            # Allocate dummy tensors.
+                            # Allocate the states as FusedAdam initializes them: zero moments,
+                            # and master copies of the params, which int16 remainders of zero
+                            # complete exactly. A load overwrites them, but a row that the
+                            # checkpoint does not provide keeps them through the loading template
+                            # (`get_parameter_state_dp_zero` with `empty_data`).
                             numel = len(param_range_map["gbuf_world"])
-                            init_shard = lambda dtype=torch.float32: torch.empty(
+                            init_shard = lambda dtype=torch.float32: torch.zeros(
                                 (numel,), dtype=dtype, device=torch.cuda.current_device()
                             )
 
-                            # For precision_aware_optimizer, the empty tensors should also be
+                            # For precision_aware_optimizer, the tensors should also be
                             #  initialized with the correct dtype.
                             tensors = {
                                 key: init_shard(self._get_state_key_dtype(key))
                                 for key in self.optimizer_state_keys
                             }
                             if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-                                if self.config.store_param_remainders and self.config.bf16:
+                                if self._records_param_remainders():
                                     tensors["master_param"] = init_shard(torch.int16)
                                 else:
                                     tensors["master_param"] = init_shard(
                                         self.config.main_params_dtype
-                                    )
+                                    ).copy_(self._model_param_shard(model_param).reshape(-1))
                             state_dict_state.append((state_order, tensors))
 
             # Sort by state order (see method docstring for details).
@@ -1299,11 +1469,17 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             if sharding_type == 'dp_zero_gather_scatter':
                 self.load_parameter_state_from_dp_zero(param_state)
             elif sharding_type == 'fully_reshardable':
-                self.load_parameter_state_from_fully_reshardable(param_state)
+                self.load_parameter_state_from_fully_reshardable(
+                    param_state, param_remainders=param_remainders
+                )
             elif sharding_type == 'dp_reshardable':
-                self.load_parameter_state_from_dp_reshardable(param_state)
+                self.load_parameter_state_from_dp_reshardable(
+                    param_state, param_remainders=param_remainders
+                )
             elif sharding_type == 'fully_sharded_model_space':
-                self.load_parameter_state_from_fs_model_space(param_state)
+                self.load_parameter_state_from_fs_model_space(
+                    param_state, param_remainders=param_remainders
+                )
             else:
                 raise NotImplementedError(f'Unknown sharding_type: {sharding_type}')
 
@@ -1427,6 +1603,294 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         return expanded_model_params, expanded_shard_main_params, expanded_start_offsets
 
+    def _keeps_master_remainders(self):
+        """Whether the optimizer keeps the master copies of its bf16 params as the int16
+        remainders of `store_param_remainders` (Transformer Engine's FusedAdam)."""
+        return bool(
+            self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            and getattr(self.optimizer, "store_param_remainders", False)
+        )
+
+    def _has_bf16_buffers(self):
+        """Whether this optimizer has bf16 params, alike on every DP rank."""
+        return any(buffer.param_dtype == torch.bfloat16 for buffer in self.buffers)
+
+    def _records_param_remainders(self):
+        """Whether a bf16 run keeps the master copies of its bf16 params as int16 remainders, as
+        `sharded_state_dict` records it (`param_state_param_remainders`). Global rank 0 saves the
+        common state that holds it for every rank. It depends on the configuration only, which
+        every rank of a chained position shares: FusedAdam derives `store_param_remainders` from
+        it, and a stub optimizer saves no optimizer state (its `state_dict` needs the optimizer,
+        and the checkpoint save skips it). So it is alike on every rank, also on one whose params
+        are all quantized; FusedAdam keeps the master copy of a quantized param in fp32
+        nonetheless."""
+        return bool(self._keeps_master_remainders() and self.config.bf16)
+
+    def _has_fp32_master_copies(self):
+        """Whether this optimizer keeps the master copies of its bf16 params in fp32, as every
+        optimizer but a precision-aware one with another `main_params_dtype` does. The
+        configuration alone decides it, alike on every rank."""
+        return not (
+            self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            and not isinstance(self.optimizer, HybridDeviceOptimizer)
+            and self.optimizer.name_to_dtype_map["master_param"] != torch.float32
+        )
+
+    def _param_remainders_in_param_state(self, sharding_type, saved_remainders):
+        """Whether the param state of a `sharding_type` checkpoint, saved by an optimizer that kept
+        the master copies of its bf16 params as int16 remainders or not (`saved_remainders`, the
+        checkpoint's `param_state_param_remainders`), holds those remainders as their "param"
+        states (True) or fp32 main weights (False). None for a checkpoint that does not record it.
+
+        The formats that gather the state into fp32 buffers hold main weights in either case. The
+        others hold each master copy in the dtype it was kept in, which torch DCP casts to the
+        dtype of this optimizer's: remainders cast to fp32 are exact and join with the params into
+        main weights, but fp32 main weights cast to int16 are truncated, so such a load is
+        rejected, as is one of remainders into an optimizer whose master copies are not fp32
+        (`_has_fp32_master_copies`), which they are not exact in. The record and the
+        configuration decide either, so every rank loads or rejects alike. A checkpoint without
+        the record loads as before; where the format holds the master copies in the dtype they
+        were kept in and this optimizer keeps int16 remainders, DP rank 0 warns that only the
+        record could tell remainders from truncated main weights.
+        """
+        keeps_saved_dtype = sharding_type in ('dp_reshardable', 'fully_sharded_model_space')
+        if saved_remainders is None:
+            if (
+                keeps_saved_dtype
+                and self._records_param_remainders()
+                and self.data_parallel_group.rank() == 0
+            ):
+                logger.warning(
+                    f"This {sharding_type} checkpoint does not record whether it holds the master "
+                    f"copies of its bf16 params as int16 remainders, as checkpoints saved before "
+                    f"they recorded it do. Torch DCP casts them to the int16 remainders that this "
+                    f"optimizer keeps under store_param_remainders, which keeps remainders exact "
+                    f"and truncates fp32 main weights: the load is right only if the checkpoint "
+                    f"was saved with store_param_remainders on."
+                )
+            return None
+        if not keeps_saved_dtype:
+            return False
+        if not saved_remainders and self._records_param_remainders():
+            raise RuntimeError(
+                f"This {sharding_type} checkpoint holds the fp32 main weights of an optimizer "
+                f"without store_param_remainders, and torch DCP has cast them to the int16 master "
+                f"copies that this optimizer keeps under store_param_remainders, which truncates "
+                f"them. Load it with store_param_remainders off, or without its optimizer state."
+            )
+        if saved_remainders and not self._has_fp32_master_copies():
+            raise RuntimeError(
+                f"This {sharding_type} checkpoint holds the master copies of its bf16 params as "
+                f"the int16 remainders of store_param_remainders. Only an optimizer with fp32 "
+                f"master copies loads them exactly and joins them with the params into main "
+                f"weights, and torch DCP has cast them to the master copies of this optimizer, "
+                f"which are not fp32. Load it with such an optimizer, or without its optimizer "
+                f"state."
+            )
+        return bool(saved_remainders)
+
+    def _loads_fp32_state_of_bf16_param(self, model_param, loaded):
+        """Whether a load in progress sets `loaded`, an fp32 state of the bf16, not quantized,
+        `model_param` (or a shard of it): a main weight, or int16 remainders cast to fp32 in its
+        place. Outside a load, as for a caller that sets the states itself, they are set as given,
+        neither read for remainders nor split."""
+        return (
+            self._load_in_progress is not None
+            and model_param.dtype == torch.bfloat16
+            and not self._is_distopt_quantized_param(model_param)
+            and loaded.dtype == torch.float32
+        )
+
+    def _joins_loaded_remainders_of(self, model_param, loaded):
+        """Whether `loaded` is the fp32 "param" state of the bf16, not quantized, `model_param` (or
+        a shard of it) in a load whose param states hold int16 remainders in place of main
+        weights, which `_main_weights_from_param_state` joins with the param."""
+        return (
+            self._loads_fp32_state_of_bf16_param(model_param, loaded)
+            and self._load_in_progress.holds_remainders
+        )
+
+    def _model_param_shard(self, model_param):
+        """The shard of `model_param` that this rank's optimizer state covers. The precision-aware
+        optimizer steps that shard itself, so it is read from the optimizer's params, as
+        `_set_main_param_and_optimizer_states` reads it, also of a `HybridDeviceOptimizer`."""
+        if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            group_index, group_order = self.model_param_group_index_map[model_param]
+            return self.optimizer.param_groups[group_index]["params"][group_order].detach()
+        param_range = self._get_model_param_range_map(model_param)["param"]
+        return model_param.detach().view(-1)[param_range.start : param_range.end]
+
+    def _join_main_param(self, model_param, remainder, out=None):
+        """The fp32 main weights of the bf16 `model_param`, joined from its param shard and the
+        int16 remainders `remainder` that the precision-aware optimizer keeps for it under
+        `store_param_remainders`, into `out` (`join_param_remainder`). The join runs on the device
+        the remainders come back on, so a caller that stages the states on the CPU
+        (Megatron-Bridge's `stage_precision_aware_optimizer_state_on_cpu`) joins there."""
+        return join_param_remainder(self._model_param_shard(model_param), remainder, out=out)
+
+    def _main_weights_from_param_state(self, param, loaded):
+        """The fp32 main weights of the bf16 `param` for its loaded fp32 "param" state `loaded`:
+        `loaded` itself where the load's param states hold main weights, else, on the device of
+        `param`, the int16 remainders that `loaded` holds cast to fp32, joined with the param a
+        chunk at a time. A shard of recorded remainders that is not all integers in the int16
+        range holds an fp32 master copy, as FusedAdam keeps it for a quantized param, and loads as
+        it is; that is chosen on the device, so the load does not wait for each shard."""
+        if not self._load_in_progress.holds_remainders:
+            return loaded
+        main = torch.empty(loaded.shape, dtype=torch.float32, device=param.device)
+        integers = torch.ones((), dtype=torch.bool, device=param.device)
+        flat_main, flat_loaded, flat_param = main.view(-1), loaded.reshape(-1), param.reshape(-1)
+        for chunk in _chunks(flat_main.numel()):
+            part = flat_loaded[chunk].to(param.device)
+            integers &= _are_int16_integers(part)
+            join_param_remainder(flat_param[chunk], _remainders_in(part), out=flat_main[chunk])
+        for chunk in _chunks(flat_main.numel()):
+            part = flat_loaded[chunk].to(param.device)
+            flat_main[chunk] = torch.where(integers, flat_main[chunk], part)
+        return main
+
+    def _fp32_main_param_to_set(self, sharded_model_param, loaded):
+        """The master copy that the precision-aware optimizer sets for the fp32 "param" state
+        `loaded` of the bf16 `sharded_model_param`: fp32 main weights
+        (`_main_weights_from_param_state`), which `set_scaled_state` casts to master copies of
+        another dtype, or under `store_param_remainders` their int16 remainders. Main weights
+        split into the remainders and the param, which is written; remainders loaded in their
+        place stay with the param the model weights loaded. Either runs a chunk at a time on the
+        device of the param."""
+        param = sharded_model_param.detach()
+        if not self._keeps_master_remainders():
+            return self._main_weights_from_param_state(param, loaded)
+        holds_remainders = self._load_in_progress.holds_remainders
+        remainder = torch.empty(param.shape, dtype=torch.int16, device=param.device)
+        flat_remainder, flat_param = remainder.view(-1), param.view(-1)
+        flat_loaded = loaded.reshape(-1)
+        for chunk in _chunks(flat_remainder.numel()):
+            part = flat_loaded[chunk].to(param.device)
+            if holds_remainders:
+                flat_remainder[chunk] = _remainders_in(part)
+                continue
+            # The remainders complete the main weights only with the param they were split from,
+            # which differs from a param rounded to nearest even on a tie.
+            flat_param[chunk], flat_remainder[chunk] = split_main_param(part)
+        return remainder
+
+    def _set_states_of_params(self, states):
+        """Set the main params and optimizer states of a load from `states`, a function that
+        returns the pairs of a model param and the states this rank loads for it, alike each time
+        it is called. Where the checkpoint does not record what its "param" states hold, the
+        states of the whole load decide it (`holds_param_remainders`), as the fp32-gathered
+        formats saved int16 remainders cast to fp32 in place of main weights under
+        `store_param_remainders` before they recorded it: the model weights load before the
+        optimizer state, so the params show it. That reads the pairs before it sets them, so a
+        loader can build the states of one param at a time and hold none of them past that param.
+
+        In a load of a format that gathers the states into fp32 buffers
+        (`_MainParamLoad.fp32_param_states`) from a checkpoint without the record, a param whose
+        "param" state is the main weight this optimizer holds for it, as in a row of the loading
+        template that the checkpoint does not provide, is set as given
+        (`_params_holding_their_main_weights`): it neither hides the remainders of the other params
+        from the content check nor is joined as remainders. The formats that keep the saved dtype
+        are read into the optimizer's own states, which every param would then match."""
+        load = self._load_in_progress
+        holds_remainders = load.param_remainders
+        kept = set()
+        if holds_remainders is None and load.fp32_param_states:
+            kept = self._params_holding_their_main_weights(states)
+        if holds_remainders is None:
+            holds_remainders = holds_param_remainders(
+                (tensors["param"], self._model_param_shard(model_param))
+                for model_param, tensors in states()
+                if model_param not in kept
+                and isinstance(tensors.get("param"), torch.Tensor)
+                and self._loads_fp32_state_of_bf16_param(model_param, tensors["param"])
+            )
+            load.found = load.found or holds_remainders
+        for model_param, tensors in states():
+            load.holds_remainders = holds_remainders and model_param not in kept
+            self._set_main_param_and_optimizer_states(model_param, tensors)
+        load.holds_remainders = holds_remainders
+
+    def _params_holding_their_main_weights(self, states):
+        """The model params whose fp32 "param" state in a load from `states`
+        (`_set_states_of_params`) is bit for bit the main weight that this optimizer holds for
+        them (`_holds_current_main_weight`), read back once per device after the last param."""
+        flags = {}
+        for model_param, tensors in states():
+            loaded = tensors.get("param")
+            if isinstance(loaded, torch.Tensor) and self._loads_fp32_state_of_bf16_param(
+                model_param, loaded
+            ):
+                flag = self._holds_current_main_weight(model_param, loaded)
+                flags.setdefault(flag.device, []).append((model_param, flag))
+        kept = set()
+        for params_and_flags in flags.values():
+            held = torch.stack([flag for _, flag in params_and_flags]).tolist()
+            kept.update(
+                model_param for (model_param, _), holds in zip(params_and_flags, held) if holds
+            )
+        return kept
+
+    def _holds_current_main_weight(self, model_param, loaded):
+        """Whether `loaded`, an fp32 "param" state of the bf16 `model_param` (or of its shard) in
+        a load, is bit for bit the main weight that this optimizer holds for it, as a row of a
+        loading template that the checkpoint does not provide holds (`get_parameter_state_dp_zero`
+        with `empty_data`): a bool on the device of the param, compared a chunk at a time, so the
+        load does not wait for each param."""
+        held = self._get_main_param_and_optimizer_states(model_param)["param"]
+        shard = self._model_param_shard(model_param)
+        device = shard.device
+        same = torch.ones((), dtype=torch.bool, device=device)
+        flat_loaded, flat_held, flat_shard = loaded.reshape(-1), held.reshape(-1), shard.reshape(-1)
+        for chunk in _chunks(flat_loaded.numel()):
+            part, part_held = flat_loaded[chunk].to(device), flat_held[chunk].to(device)
+            if part_held.dtype == torch.int16:
+                part_held = join_param_remainder(flat_shard[chunk], part_held)
+            part_held = part_held.to(torch.float32)
+            same &= part.view(torch.int32).eq(part_held.view(torch.int32)).all()
+        return same
+
+    def _finish_main_param_load(self):
+        """Once a load has set every state, all-gather the params of this optimizer's buffers if
+        the load can have split main weights into params (`_fp32_main_param_to_set`), which a
+        rank writes into its own shard only: a load of a format that holds the "param" states of
+        bf16 params as fp32 main weights (`_MainParamLoad.fp32_param_states`) into an optimizer
+        that keeps remainders. The format and the configuration decide it, alike on every DP rank
+        without a collective of their own, also where the split gave back the params the model
+        weights loaded. Then warn on a rank that found remainders that the checkpoint did not
+        record."""
+        load = self._load_in_progress
+        if load.fp32_param_states and self._keeps_master_remainders() and self._has_bf16_buffers():
+            self._gather_params_split_on_load()
+        if load.found:
+            logger.warning(
+                "The optimizer state loaded on this rank held the int16 remainders of "
+                "store_param_remainders, cast to fp32, in place of the fp32 main weights of its "
+                "bf16 params, as a checkpoint saved under store_param_remainders before "
+                "checkpoints recorded how they hold the master copies does. They were joined with "
+                "the loaded model weights into the main weights. Main weights look the same only "
+                "where every one that this rank loads together is an integer in the int16 range, "
+                "as untouched norm weights or biases are, and they are loaded over other model "
+                "weights than they were saved with."
+            )
+
+    def _gather_params_split_on_load(self):
+        """All-gather the model params of this optimizer's buffers after a load that split fp32
+        main weights into params. `_fp32_main_param_to_set` writes them into this rank's shard
+        only, and every other DP rank still holds the params it loaded for that shard until the
+        next step gathers the params. The bucket groups of other
+        optimizers of a chain (dense or expert, layer-wise) are left to those optimizers. A gather
+        still in flight, which a forced sync only waits for, carries the params from before the
+        load, so it lands first and the params are gathered again."""
+        own_buckets = {id(bucket) for buffer in self.buffers for bucket in buffer.buckets}
+        for model_chunk in self.model_chunks:
+            for bucket_group in (
+                model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
+            ):
+                if any(id(bucket) in own_buckets for bucket in bucket_group.buckets):
+                    if bucket_group.param_gather_handle is not None:
+                        model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=True)
+                    model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=True)
+
     def _set_main_param_and_optimizer_states(self, model_param, tensors):
         """Set the main param and optimizer states corresponding to the input model_param.
 
@@ -1443,15 +1907,34 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if isinstance(self.optimizer, HybridDeviceOptimizer):
                     if k == "param":
                         k = "master_param"
+                        if self._joins_loaded_remainders_of(sharded_model_param, v):
+                            v = self._main_weights_from_param_state(
+                                sharded_model_param.detach(), v
+                            ).to(v.device)
                     self.optimizer.state[sharded_model_param][k] = v
                     continue
 
                 if k == "param":
+                    if self._loads_fp32_state_of_bf16_param(sharded_model_param, v):
+                        v = self._fp32_main_param_to_set(sharded_model_param, v)
                     self.optimizer.set_scaled_state(sharded_model_param, "master_param", v)
                 else:
                     self.optimizer.set_scaled_state(sharded_model_param, k, v)
         else:
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
+            loaded = tensors.get("param")
+            if isinstance(loaded, torch.Tensor) and self._joins_loaded_remainders_of(
+                model_param, loaded
+            ):
+                main_weights = self._main_weights_from_param_state(
+                    self._model_param_shard(model_param), loaded
+                )
+                # A state handed the same tensor, as a caller can for the master copy of a
+                # HybridDeviceOptimizer, takes the main weights too.
+                tensors = {
+                    key: main_weights if value is loaded else value
+                    for key, value in tensors.items()
+                }
             optim_state = self.optimizer.state[main_param]
             dst_tensors = {"param": main_param}
             for k, v in optim_state.items():
@@ -1528,9 +2011,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Args:
             use_gloo_comm (bool, optional): Whether to use Gloo communication for tensors
                 gather. Defaults to True. Has effect only for non-FSDP case.
-            empty_data (bool, optional): Whether to fill world tensors with actual data.
-                Empty world tensors are used during checkpoint loading. Defaults to False.
-                Has effect only for non-FSDP case.
+            empty_data (bool, optional): Whether the world tensors are a checkpoint loading
+                template instead of the gathered state: no data is exchanged, and each rank
+                fills only its own rows, with its current states, which a load keeps where the
+                checkpoint provides none. Defaults to False. Has effect only for non-FSDP case.
             return_on_all_ranks (bool, optional): Whether to return the state dict on all ranks.
                 If False, DP != 0 ranks will return None. Defaults to False.
                 Has effect only for non-FSDP case. Returning the whole state dict on all ranks
@@ -1572,8 +2056,11 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         for key in ("param",) + self.optimizer_state_keys
                     }
                     world_tensors["numel_unpadded"] = buffer_numel_unpadded
+                    # "param" holds the fp32 main weights, also of an optimizer that keeps int16
+                    # remainders (`_param_remainders_in_dp_zero_state`).
+                    world_tensors["param_remainders"] = False
 
-                if not empty_data:
+                if world_tensors or not empty_data:
                     offset_in_world_tensors = 0
                     for bucket_idx, gbuf_range_map in enumerate(gbuf_range_map_for_all_buckets):
 
@@ -1602,9 +2089,35 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                             gbuf_local_start = param_range_map["gbuf_local"].start
                             gbuf_local_end = param_range_map["gbuf_local"].end
                             for key in local_shards:
+                                if key == "param" and tensors[key].dtype == torch.int16:
+                                    # The fp32 main weights, joined from the params and the int16
+                                    # remainders of store_param_remainders into the buffer.
+                                    self._join_main_param(
+                                        model_param,
+                                        tensors[key],
+                                        local_shards[key][gbuf_local_start:gbuf_local_end],
+                                    )
+                                    continue
                                 local_shards[key][gbuf_local_start:gbuf_local_end].data.copy_(
                                     tensors[key].detach().cpu()
                                 )
+
+                        if empty_data:
+                            # A loading template: this rank's own rows hold its current states,
+                            # so a row the checkpoint does not provide keeps them, as the fresh
+                            # layers of a GPT checkpoint loaded into a hybrid model do
+                            # (`retarget_sharded_state_dict_to_gpt_checkpoint`).
+                            start = offset_in_world_tensors + min(
+                                data_parallel_rank * gbuf_local_numel, gbuf_world_numel_unpadded
+                            )
+                            end = offset_in_world_tensors + min(
+                                (data_parallel_rank + 1) * gbuf_local_numel,
+                                gbuf_world_numel_unpadded,
+                            )
+                            for key, local_shard in local_shards.items():
+                                world_tensors[key][start:end].copy_(local_shard[: end - start])
+                            offset_in_world_tensors += gbuf_world_numel_unpadded
+                            continue
 
                         # Gather contiguous shards on DP rank 0.
                         for key, send_tensor in local_shards.items():
@@ -1845,6 +2358,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         state_dict['param_state'] = param_state
         state_dict['param_state_sharding_type'] = sharding_type
+        # What the param state holds as the master copies of bf16 params
+        # (`_param_remainders_in_param_state`). It is kept in the common state, where a
+        # checkpoint saved without it still loads (torch DCP fails on a missing ShardedObject).
+        # A module whose common state is not saved, as in non-colocated MIMO, loads as such a
+        # checkpoint.
+        state_dict['param_state_param_remainders'] = self._records_param_remainders()
         return state_dict
 
     def _param_groups_to_param2group_meta(
@@ -2068,10 +2587,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                     tensors = {}
                     for state_key in world_tensor_keys:
-                        if state_key == 'step' or state_key == 'numel_unpadded':
+                        if state_key in ('step', 'numel_unpadded', 'param_remainders'):
                             # The optimizer state of STEP is handled
                             # specifically and is read from param_groups.
-                            # Numel unpadded is not needed.
+                            # Numel unpadded is not needed, nor what "param" holds.
                             continue
                         assert adjusted_end <= world_tensors[state_key].numel(), (
                             f"'{sharded_metadata.key}' range [{adjusted_start}, {adjusted_end})"
@@ -2354,11 +2873,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         param_idx += 1
         return state
 
-    def load_parameter_state_from_dp_reshardable(self, state_dict):
+    @_main_param_load(fp32_param_states=False)
+    def load_parameter_state_from_dp_reshardable(self, state_dict, *, param_remainders=None):
         """Loads the parameter state from an internal representation.
 
         Inverse of the `get_parameter_state_dp_reshardable` method.
+
+        `param_remainders` is what the checkpoint records its "param" states of bf16 params hold
+        (`_param_remainders_in_param_state`), None where it records nothing.
         """
+        self._load_in_progress.param_remainders = param_remainders
         data_parallel_rank = self.data_parallel_group.rank()
         data_parallel_world_size = self.data_parallel_group.size()
 
@@ -2370,6 +2894,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 f"({per_bucket_numel_unpadded_in_checkpoint})"
             )
 
+        params_and_tensors = []
         for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
             assert len(gbuf_range_maps) == 1, "single dtype supported, for now."
             for dtype, gbuf_range_map_for_all_buckets in gbuf_range_maps.items():
@@ -2399,18 +2924,26 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         bucket_state, gbuf_range_map["param_map"].items()
                     ):
                         # Main param & optimizer states.
-                        self._set_main_param_and_optimizer_states(model_param, src_tensors)
+                        params_and_tensors.append((model_param, src_tensors))
 
+        self._set_states_of_params(lambda: params_and_tensors)
         if isinstance(self.optimizer, HybridDeviceOptimizer):
             self.optimizer._sync_hdo_state_to_sub_optimizers()
 
     @torch.no_grad()
-    def load_parameter_state_from_fs_model_space(self, state_dict):
+    @_main_param_load(fp32_param_states=False)
+    def load_parameter_state_from_fs_model_space(self, state_dict, *, param_remainders=None):
         """Loads the parameter state from a "model space" representation.
 
         Inverse of the `sharded_param_state_fs_model_space` method.
+
+        `param_remainders` is what the checkpoint records its "param" states of bf16 params hold
+        (`_param_remainders_in_param_state`), None where it records nothing.
         """
+        self._load_in_progress.param_remainders = param_remainders
+
         param_idx = 0  # matching order with `sharded_param_state_fs_model_space`
+        params_and_tensors = []
         for gbuf_range_maps in self.gbuf_ranges:
             for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
                 for gbuf_range_map in gbuf_range_map_for_all_buckets:
@@ -2424,8 +2957,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                 src_tensors["param"] = v
                             else:
                                 src_tensors[k] = v
-                        self._set_main_param_and_optimizer_states(model_param, src_tensors)
+                        params_and_tensors.append((model_param, src_tensors))
                         param_idx += 1
+        self._set_states_of_params(lambda: params_and_tensors)
         if isinstance(self.optimizer, HybridDeviceOptimizer):
             self.optimizer._sync_hdo_state_to_sub_optimizers()
 
@@ -2585,12 +3119,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
           buffers. (e.g., one buffer each for main_param, exp_avg, and
           exp_avg_sq).
         """
-
         # Selectively load from a legacy checkpoint. The legacy format was used
         # prior to Feb 13, 2024.
         if update_legacy_format:
             return self.load_parameter_state_from_dp_zero_legacy(state_dict)
+        self._load_parameter_state_from_dp_zero(state_dict)
 
+    @_main_param_load(fp32_param_states=True)
+    def _load_parameter_state_from_dp_zero(self, state_dict):
+        """`load_parameter_state_from_dp_zero` from the current format, a load of main params; the
+        legacy loader copies the states itself."""
         # Data parallelism variables.
         assert self.data_parallel_group_gloo is not None
         data_parallel_world_size = self.data_parallel_group_gloo.size()
@@ -2599,12 +3137,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         data_parallel_global_ranks = torch.distributed.get_process_group_ranks(
             self.data_parallel_group_gloo
         )
+        self._load_in_progress.param_remainders = self._param_remainders_in_dp_zero_state(
+            state_dict, data_parallel_rank, data_parallel_global_ranks[0]
+        )
 
         if data_parallel_rank == 0:
             # Do nothing if "--fp8-param-gather" is not used.
             self.split_state_dict_if_needed(state_dict)
 
         # Scatter tensors to all DP ranks.
+        recv_tensors = {}
         for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
             for dtype, gbuf_range_map_for_all_buckets in gbuf_range_maps.items():
                 if data_parallel_rank == 0:
@@ -2614,7 +3156,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         f"Number of unpadded elements must be same in current run "
                         f"({buffer_numel_unpadded}) and checkpoint ({checkpoint_numel_unpadded})"
                     )
-                recv_tensors = {}
                 for key in ("param",) + self.optimizer_state_keys:
                     offset_in_world_tensors = 0
                     for bucket_idx, gbuf_range_map in enumerate(gbuf_range_map_for_all_buckets):
@@ -2675,8 +3216,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                                 gbuf_local_start:gbuf_local_end
                             ]
 
-                for model_param, tensors in recv_tensors.items():
-                    self._set_main_param_and_optimizer_states(model_param, tensors)
+        self._set_states_of_params(recv_tensors.items)
 
         # ChainedOptimizer's legacy loader calls this method directly, bypassing
         # load_state_dict. Refresh the child owners only after every shard is loaded.
@@ -2684,7 +3224,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.optimizer._sync_hdo_state_to_sub_optimizers()
 
     @torch.no_grad()
-    def load_parameter_state_from_fully_reshardable(self, state_dict: dict):
+    @_main_param_load(fp32_param_states=True)
+    def load_parameter_state_from_fully_reshardable(
+        self, state_dict: dict, *, param_remainders: Optional[bool] = None
+    ):
         """Load counterpart of sharded_param_state_fully_reshardable.
 
         Iterates over the `state_dict` tensors (in the same order as
@@ -2693,46 +3236,74 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         Args:
             state_dict (dict): loaded optimizer state dict
+            param_remainders (bool, optional): what the checkpoint records its "param" states of
+                bf16 params hold (`_param_remainders_in_param_state`), None where it records
+                nothing.
         """
-        param_idx = -1
-        for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
-            assert len(gbuf_range_maps) == 1, "single dtype supported, for now."
-            for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
-                all_buckets_param_range_map = ChainMap(
-                    *(
-                        gbuf_range_map["param_map"]
-                        for gbuf_range_map in gbuf_range_map_for_all_buckets
+        self._load_in_progress.param_remainders = param_remainders
+
+        def states():
+            param_idx = -1
+            for gbuf_idx, gbuf_range_maps in enumerate(self.gbuf_ranges):
+                assert len(gbuf_range_maps) == 1, "single dtype supported, for now."
+                for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
+                    all_buckets_param_range_map = ChainMap(
+                        *(
+                            gbuf_range_map["param_map"]
+                            for gbuf_range_map in gbuf_range_map_for_all_buckets
+                        )
                     )
-                )
-                # We only need locally tracked params, but we must match iteration order
-                # (`param_idx`) with `sharded_param_state_fully_reshardable` order
-                for model_param, (param_world_start, param_world_end, _) in self.buffers[
-                    gbuf_idx
-                ].param_index_map.items():
-                    param_idx += 1  # increment even if skip param update
-                    if model_param not in all_buckets_param_range_map:
-                        continue
-                    param_range_map = all_buckets_param_range_map[model_param]
-                    src_tensors = {}
-                    for k, v in state_dict[param_idx].items():
-                        if k == "step":
-                            # Handle torch Adam "step" state separately.
+                    # We only need locally tracked params, but we must match iteration order
+                    # (`param_idx`) with `sharded_param_state_fully_reshardable` order
+                    for model_param, (param_world_start, param_world_end, _) in self.buffers[
+                        gbuf_idx
+                    ].param_index_map.items():
+                        param_idx += 1  # increment even if skip param update
+                        if model_param not in all_buckets_param_range_map:
                             continue
-                        v_flat = v.flatten()
-                        v_flat = v_flat[
-                            param_range_map["param"].start : param_range_map["param"].end
-                        ]
-                        assert (
-                            len(v_flat)
-                            == param_range_map["param"].end - param_range_map["param"].start
-                        ), (len(v_flat), param_range_map["param"])
-                        if k == "fp32_param":
-                            src_tensors["param"] = v_flat
-                        else:
-                            src_tensors[k] = v_flat
-                    self._set_main_param_and_optimizer_states(model_param, src_tensors)
+                        param_range_map = all_buckets_param_range_map[model_param]
+                        src_tensors = {}
+                        for k, v in state_dict[param_idx].items():
+                            if k == "step":
+                                # Handle torch Adam "step" state separately.
+                                continue
+                            v_flat = v.flatten()
+                            v_flat = v_flat[
+                                param_range_map["param"].start : param_range_map["param"].end
+                            ]
+                            assert (
+                                len(v_flat)
+                                == param_range_map["param"].end - param_range_map["param"].start
+                            ), (len(v_flat), param_range_map["param"])
+                            if k == "fp32_param":
+                                src_tensors["param"] = v_flat
+                            else:
+                                src_tensors[k] = v_flat
+                        yield model_param, src_tensors
+
+        self._set_states_of_params(states)
         if isinstance(self.optimizer, HybridDeviceOptimizer):
             self.optimizer._sync_hdo_state_to_sub_optimizers()
+
+    def _param_remainders_in_dp_zero_state(self, state_dict, data_parallel_rank, source_rank):
+        """What a state that `get_parameter_state_dp_zero` gathered, which DP rank 0 alone holds,
+        records its "param" states hold (`_MainParamLoad.param_remainders`): False where it
+        records the fp32 main weights, None where it was saved before it recorded that, under
+        `store_param_remainders` with the int16 remainders cast to fp32 in their place. DP rank 0
+        tells the other DP ranks. Only bf16 params read it, and an optimizer without them, alike
+        on every DP rank, skips the broadcast."""
+        if not self._has_bf16_buffers():
+            return None
+        recorded = torch.zeros(1, dtype=torch.int32)
+        if data_parallel_rank == 0:
+            recorded[0] = all(
+                dtype_state.get("param_remainders") is False
+                for key, gbuf_state in state_dict.items()
+                if key != "buckets_coalesced"
+                for dtype_state in gbuf_state.values()
+            )
+        torch.distributed.broadcast(recorded, source_rank, group=self.data_parallel_group_gloo)
+        return False if recorded.item() else None
 
     def split_state_dict_if_needed(self, state_dict):
         """Check that a dp_zero parameter state matches this run's parameter-buffer layout.
