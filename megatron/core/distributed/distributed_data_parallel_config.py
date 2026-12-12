@@ -27,6 +27,15 @@ class DistributedDataParallelConfig:
     overlap_grad_reduce: bool = False
     """If true, overlap grad all-reduce / reduce-scatter with backward compute."""
 
+    reduce_unready_buckets_after_backward: bool = False
+    """Under overlap_grad_reduce, reduce a bucket group whose gradient hooks didn't all run in a
+    step's last microbatch as often as they first did, in finish_grad_sync after the backward
+    pass, instead of failing. Every rank then starts the bucket groups' reductions in one order,
+    the reverse order of registration of their parameters, so that their collectives pair.
+    DistributedDataParallel rejects it under virtual pipeline parallelism, and modules wrapped
+    separately on the same data-parallel groups, such as MIMO submodules, must leave it off.
+    """
+
     overlap_param_gather: bool = False
     """If true, overlap param all-gather with forward compute."""
 

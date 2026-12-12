@@ -283,6 +283,12 @@ class _ParamAndGradBucketGroup:
         # collective, so the predecessor's intermediate all-to-all buffer is freed before the new
         # one is allocated.
         self.previous_grad_reduce_bucket_group = None
+        # Set by link_grad_sync_order under reduce_unready_buckets_after_backward: the bucket
+        # groups whose reductions start just before and just after mine on every rank. NCCL pairs
+        # the collectives of a communicator by the order the ranks issue them, and whether the
+        # hooks or finish_grad_sync start a reduction then depends on the rank's own microbatch.
+        self.previous_grad_sync_bucket_group = None
+        self.next_grad_sync_bucket_group = None
 
         if self.ddp_config.num_distributed_optimizer_instances > 1:
             self.inter_distributed_optimizer_instance_group = None
@@ -318,7 +324,8 @@ class _ParamAndGradBucketGroup:
         # When overlap_grad_reduce is True, communication (all-reduce or reduce-scatter)
         # is issued when per_param_grad_ready_counts equals golden_per_param_grad_ready_counts.
         # In other words, communication is dispatched as soon as all gradients in this bucket
-        # are *ready*, as marked by the backward hook.
+        # are *ready*, as marked by the backward hook. A later step must not count more calls for
+        # a parameter than the first step did.
         # The set of keys in per_param_grad_ready_counts should be equal to `params`.
         self.golden_per_param_grad_ready_counts = {}
         self.per_param_grad_ready_counts = {}
@@ -333,6 +340,11 @@ class _ParamAndGradBucketGroup:
         # bucket group early-drain its predecessor without the end-of-step finalize loop
         # double-waiting. Reset by `reset()`.
         self.grad_reduce_finished = False
+        # Per-iteration flag: True once start_grad_sync has run this step. Reset by `reset()`.
+        self.grad_reduce_started = False
+        # True once finish_grad_sync has logged that it started this bucket group's reduction
+        # after the backward pass (reduce_unready_buckets_after_backward).
+        self.reduce_after_backward_logged = False
 
         # Each time a local shard is created from bucket.param_data or bucket.grad_data, it
         # introduces some CPU overheads. We use these two lists to cache the created local
@@ -359,14 +371,28 @@ class _ParamAndGradBucketGroup:
         """
         Reset metadata in bucket group in preparation for the next iteration of training.
         """
-        if self.is_first_batch and len(self.per_param_grad_ready_counts) > 0:
-            # Record golden per_param_grad_ready_counts.
-            assert len(self.per_param_grad_ready_counts) == len(self.params)
-            self.golden_per_param_grad_ready_counts = self.per_param_grad_ready_counts
+        if self.per_param_grad_ready_counts and len(self.golden_per_param_grad_ready_counts) < len(
+            self.params
+        ):
+            # Record golden per_param_grad_ready_counts: in the first batch, and under
+            # reduce_unready_buckets_after_backward in a later batch for a parameter whose hook
+            # ran in no earlier batch's last microbatch. The hooks start the reduction only once
+            # every parameter has a count.
+            missing = len(self.params) - len(self.per_param_grad_ready_counts)
+            if missing and not self.ddp_config.reduce_unready_buckets_after_backward:
+                raise RuntimeError(
+                    f"{missing} of the {len(self.params)} parameters of a bucket group got no "
+                    "gradient in the last microbatch of the first step, so the gradient hooks "
+                    "can't start its overlapped reduction. Set "
+                    "reduce_unready_buckets_after_backward, or overlap_grad_reduce=False."
+                )
+            for param, count in self.per_param_grad_ready_counts.items():
+                self.golden_per_param_grad_ready_counts.setdefault(param, count)
             self.is_first_batch = False
         self.per_param_grad_ready_counts = {}
         self.is_last_microbatch = True
         self.grad_reduce_finished = False
+        self.grad_reduce_started = False
 
     def _post_param_sync(self):
         """Run post-processing after param all-gather completes."""
@@ -633,6 +659,7 @@ class _ParamAndGradBucketGroup:
             # Make this start_grad_sync call a no-op if in first batch and collective has
             # already been dispatched.
             return
+        self.grad_reduce_started = True
 
         # Drain the predecessor bucket group's reduce-scatter before allocating ours. Only
         # linked under reduce_scatter_with_fp32_accumulation, which holds an intermediate
@@ -832,11 +859,40 @@ class _ParamAndGradBucketGroup:
             return
         if self.grad_reduce_finished:
             return
-        # If first batch, start asynchronous communication here. register_grad_ready() launches
-        # asynchronous communication only once self.golden_per_param_grad_ready_counts is
-        # populated at the end of this first batch.
-        if self.is_first_batch:
-            self.start_grad_sync(force_all_reduce=force_all_reduce)
+        # Start the communication here when the gradient hooks didn't: in the first batch, as
+        # register_grad_ready() launches it only once self.golden_per_param_grad_ready_counts is
+        # populated, and under reduce_unready_buckets_after_backward in any batch. The backward
+        # pass is done, so every gradient of the bucket group is complete. The predecessors not
+        # started yet start first, so that every rank starts the bucket groups in one order.
+        if self.is_first_batch or self.ddp_config.reduce_unready_buckets_after_backward:
+            unstarted = []
+            bucket_group = self
+            while bucket_group is not None and not bucket_group.grad_reduce_started:
+                unstarted.append(bucket_group)
+                bucket_group = bucket_group.previous_grad_sync_bucket_group
+            for bucket_group in reversed(unstarted):
+                bucket_group.start_grad_sync(force_all_reduce=force_all_reduce)
+                if not (bucket_group.is_first_batch or bucket_group.reduce_after_backward_logged):
+                    bucket_group.reduce_after_backward_logged = True
+                    logger.warning(
+                        "The reduction of the bucket group of buckets "
+                        f"{[bucket.bucket_id for bucket in bucket_group.buckets]} "
+                        f"({len(bucket_group.params)} parameters) started after the backward "
+                        "pass, without overlap: its gradient hooks, or those of a bucket group "
+                        "reduced before it, didn't all run in the last microbatch as often as "
+                        "they first did. This rank logs it once per bucket group."
+                    )
+        # With several DistOpt instances there is no communication handle, so a bucket whose
+        # reduction never started would otherwise go unreduced without an error.
+        if not self.grad_reduce_started:
+            raise RuntimeError(
+                "Communication call has not been issued for this bucket "
+                f"({len(self.per_param_grad_ready_counts)}/{len(self.params)} params have grad "
+                "available): the gradient hooks of its parameters ran fewer times in the last "
+                "microbatch of this step than in that of the first step. "
+                "reduce_unready_buckets_after_backward reduces such a bucket after the backward "
+                "pass."
+            )
         # When using multiple DistOpt instances, we don't need to sync here as we launch
         # communications on a separate communication stream.
         if self.ddp_config.num_distributed_optimizer_instances > 1:
@@ -896,6 +952,9 @@ class _ParamAndGradBucketGroup:
         When the number of microbatches is greater than 1, we only want to register
         grads as ready when processing the last microbatch and ddp_config.overlap_grad_reduce
         is True.
+
+        Raises RuntimeError when the hook of ``param`` runs more often in the last microbatch
+        than in that of the first step.
         """
         assert (
             self.ddp_config.overlap_grad_reduce
@@ -907,9 +966,62 @@ class _ParamAndGradBucketGroup:
             self.per_param_grad_ready_counts[param] += 1
             # If all params in bucket group have grads available, issue communication call.
             if not self.is_first_batch:
-                if self.per_param_grad_ready_counts == self.golden_per_param_grad_ready_counts:
-                    assert len(self.per_param_grad_ready_counts) == len(self.params)
+                count = self.per_param_grad_ready_counts[param]
+                # A parameter has no count yet only under reduce_unready_buckets_after_backward,
+                # and its bucket group is then reduced by finish_grad_sync.
+                expected = self.golden_per_param_grad_ready_counts.get(param, count)
+                if count > expected:
+                    # The reduction starts once every hook has run as often as in the first
+                    # step, so this gradient may reach main_grad after the reduction read it.
+                    raise RuntimeError(
+                        f"The gradient hook of a parameter of shape {tuple(param.shape)} ran "
+                        f"{count} times in the last microbatch of this step and {expected} times "
+                        "in the last microbatch of the first step, the count the overlapped "
+                        "reduction of its bucket waits for: the reduction may have started before "
+                        "its gradient was complete. A model whose parameters receive gradients "
+                        "from a varying number of backward passes or hook calls per step needs "
+                        "overlap_grad_reduce=False."
+                    )
+                previous = self.previous_grad_sync_bucket_group
+                if self._grads_ready() and (previous is None or previous.grad_reduce_started):
                     self.start_grad_sync(force_all_reduce=force_all_reduce)
+                    # Start the successors whose grads became ready while they waited for mine.
+                    successor = self.next_grad_sync_bucket_group
+                    while (
+                        successor is not None
+                        and not successor.grad_reduce_started
+                        and successor._grads_ready()
+                    ):
+                        successor.start_grad_sync(force_all_reduce=force_all_reduce)
+                        successor = successor.next_grad_sync_bucket_group
+
+    def _grads_ready(self) -> bool:
+        """Whether the gradient hook of every parameter of the bucket group ran in this batch's
+        last microbatch as often as in its golden count."""
+        return (
+            not self.is_first_batch
+            and len(self.golden_per_param_grad_ready_counts) == len(self.params)
+            and self.per_param_grad_ready_counts == self.golden_per_param_grad_ready_counts
+        )
+
+
+def link_grad_sync_order(
+    bucket_groups: List[_ParamAndGradBucketGroup], params: List[torch.nn.Parameter]
+) -> None:
+    """
+    Link the bucket groups in the one order in which every rank starts their reductions under
+    reduce_unready_buckets_after_backward: the order in which the backward pass completes their
+    grads when it reaches `params` in reverse order of registration, as the buckets assume. A
+    bucket group's grads are complete at its parameter registered first.
+    """
+    position = {param: i for i, param in enumerate(params)}
+    order = sorted(
+        bucket_groups,
+        key=lambda bucket_group: -min(position[param] for param in bucket_group.params),
+    )
+    for previous, bucket_group in zip(order, order[1:]):
+        previous.next_grad_sync_bucket_group = bucket_group
+        bucket_group.previous_grad_sync_bucket_group = previous
 
 
 def group_params_for_buffers(
