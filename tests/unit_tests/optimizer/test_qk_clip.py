@@ -82,6 +82,8 @@ def test_clip_qk_reaches_nested_mtp(monkeypatch):
 def test_clip_qk_log_only_resets_nested_mtp(monkeypatch):
     decoder_attention = _FakeAttention([80.0])
     mtp_attention = _FakeAttention([150.0])
+    decoder_logits = decoder_attention.core_attention.current_max_attn_logits
+    mtp_logits = mtp_attention.core_attention.current_max_attn_logits
     model = _FakeHybridModel(decoder_attention, mtp_attention)
     model_chunk = _ModelWrapper(model)
 
@@ -94,5 +96,11 @@ def test_clip_qk_log_only_resets_nested_mtp(monkeypatch):
     assert clip_qk([model_chunk], log_max_only=True) == 150.0
     assert decoder_attention.clip_calls == 0
     assert mtp_attention.clip_calls == 0
-    assert decoder_attention.core_attention.current_max_attn_logits is None
-    assert mtp_attention.core_attention.current_max_attn_logits is None
+    assert (
+        decoder_attention.core_attention.current_max_attn_logits is decoder_logits
+        and torch.all(decoder_logits == float("-inf")).item()
+    )
+    assert (
+        mtp_attention.core_attention.current_max_attn_logits is mtp_logits
+        and torch.all(mtp_logits == float("-inf")).item()
+    )
