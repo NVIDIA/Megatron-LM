@@ -1,7 +1,9 @@
-# Copyright (c) 2025-2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from __future__ import annotations
 
 import inspect
+import math
+import numbers
 import warnings
 from contextlib import AbstractContextManager, nullcontext
 from copy import copy, deepcopy
@@ -1144,6 +1146,56 @@ def _roll_mtp_teacher(tensor, cp_group, packed_seq_params, cp_layout):
     return shifted.movedim(-1, 0).contiguous()
 
 
+def _resolve_mtp_loss_normalization_factor(
+    factor: Optional[Union[float, Tensor]],
+) -> Optional[Union[float, Tensor]]:
+    """Validate and normalize an optional per-microbatch MTP loss factor.
+
+    Returns ``None`` for an identity factor (``None`` or host scalar ``1.0``) so the
+    default arithmetic path is bit-exact and adds no extra tensor ops, a finite
+    non-negative Python ``float`` for host scalars or CPU scalar tensors, or a detached
+    0-D device tensor for non-CPU scalar tensors (avoiding host-device synchronization
+    and keeping CUDA-graph capture compatible).
+    """
+    if factor is None:
+        return None
+    if isinstance(factor, bool):
+        raise TypeError(
+            "mtp_loss_normalization_factor must be a real number, scalar Tensor, or None, not bool."
+        )
+    if isinstance(factor, Tensor):
+        if factor.dtype == torch.bool or factor.is_complex():
+            raise TypeError(
+                "mtp_loss_normalization_factor tensor must have a real numeric dtype, "
+                f"got {factor.dtype}."
+            )
+        if factor.numel() != 1:
+            raise ValueError(
+                "mtp_loss_normalization_factor tensor must be a scalar, "
+                f"got shape {tuple(factor.shape)}."
+            )
+        scalar = factor.detach().reshape(())
+        if scalar.device.type == "cpu":
+            value = float(scalar.item())
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(
+                    f"mtp_loss_normalization_factor must be finite and non-negative, got {value}."
+                )
+            return None if value == 1.0 else value
+        return scalar
+    if isinstance(factor, numbers.Real):
+        value = float(factor)
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(
+                f"mtp_loss_normalization_factor must be finite and non-negative, got {value}."
+            )
+        return None if value == 1.0 else value
+    raise TypeError(
+        "mtp_loss_normalization_factor must be a real number, scalar Tensor, or None, "
+        f"got {type(factor).__name__}."
+    )
+
+
 def process_mtp_loss(
     hidden_states: Tensor,
     labels: Tensor,
@@ -1161,6 +1213,7 @@ def process_mtp_loss(
     mtp_input_mask: Optional[Tensor] = None,
     metric_avg_group: Optional[torch.distributed.ProcessGroup] = None,
     main_hidden_states: Optional[Tensor] = None,
+    mtp_loss_normalization_factor: Optional[Union[float, Tensor]] = 1.0,
 ) -> Tensor:
     """Process Multi-Token Prediction (MTP) loss computation.
 
@@ -1191,10 +1244,20 @@ def process_mtp_loss(
         metric_avg_group (Optional[ProcessGroup]): Group used to average MTP logging metrics.
         main_hidden_states (Optional[Tensor]): Hidden states returned to the main model.
             Defaults to the first chunk of ``hidden_states``.
+        mtp_loss_normalization_factor (Optional[Union[float, Tensor]]): Optional per-microbatch
+            multiplier applied to the attached MTP auxiliary objective before gradient
+            finalization (without mutating ``config`` or ``packed_seq_params``). Defaults to
+            ``1.0`` (``None`` is treated identically to ``1.0``). Useful when the training loop's
+            gradient-finalization divisor (e.g. routed tokens) differs from the MTP auxiliary
+            objective denominator (e.g. response tokens). Logged MTP metrics remain unscaled,
+            consistent with ``config.mtp_loss_scaling_factor``. A factor of ``0.0`` (or an
+            all-masked microbatch) produces finite zero MTP gradients while keeping DDP/FSDP
+            gradient hooks active and leaving the main LM objective unchanged.
 
     Returns:
         Tensor: Main-model hidden states with the MTP loss attached.
     """
+    norm_factor = _resolve_mtp_loss_normalization_factor(mtp_loss_normalization_factor)
     cp_group = resolve_cp_group(cp_group, packed_seq_params)
     hidden_states_list = torch.chunk(hidden_states, 1 + config.mtp_num_layers, dim=0)
     hidden_states = hidden_states_list[0] if main_hidden_states is None else main_hidden_states
@@ -1361,6 +1424,10 @@ def process_mtp_loss(
 
         early_backward = not (is_graph_capturing() or is_graph_warmup())
 
+    base_mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
+    if norm_factor is not None and not isinstance(norm_factor, Tensor):
+        base_mtp_loss_scale = base_mtp_loss_scale * norm_factor
+
     for mtp_layer_number in range(config.mtp_num_layers):
         if config.attention_cp_layout == "contiguous":
             mtp_labels, loss_mask, mtp_input_mask = roll_contiguous_fields(
@@ -1484,7 +1551,12 @@ def process_mtp_loss(
                 MTPLossLoggingHelper.save_kd_loss_to_tracker(
                     kd_sum, num_tokens, mtp_layer_number, config.mtp_num_layers, metric_avg_group
                 )
-        mtp_loss_scale = config.mtp_loss_scaling_factor / config.mtp_num_layers
+        if isinstance(norm_factor, Tensor):
+            mtp_loss_scale = (
+                norm_factor.to(device=mtp_loss.device, dtype=mtp_loss.dtype) * base_mtp_loss_scale
+            )
+        else:
+            mtp_loss_scale = base_mtp_loss_scale
         if config.calculate_per_token_loss and getattr(
             config, "mtp_normalize_loss_by_main_tokens", False
         ):
