@@ -281,3 +281,18 @@ def test_packed_indexer_attention_padding_is_sink_only(monkeypatch, deterministi
     assert (saved[3] >= 0).all()
     assert torch.equal(indices, original_indices), "Caller-owned Top-K IDs were mutated"
     assert torch.equal(indexer_ids, original_indexer_ids), "Caller-owned indexer IDs were mutated"
+
+
+@pytest.mark.single_rank
+@pytest.mark.parametrize("rows", [65536, 65537])
+def test_compact_saved_physical_indices_replay(rows):
+    """Narrow saved indices round-trip exactly at the representable boundary."""
+    indices = torch.tensor([0, 32767, 32768, 65535, rows - 1], device="cuda", dtype=torch.int32)
+
+    def run(value):
+        saved = packed_sparse_attention._save_physical_topk(value, rows, compact=True)
+        assert saved.dtype == (torch.uint16 if rows == 65536 else torch.int32)
+        return packed_sparse_attention._restore_physical_topk(saved)
+
+    torch.testing.assert_close(run(indices), indices, rtol=0, atol=0)
+    assert_replays_bit_exact(run, (indices,), backward=False, contention=True)

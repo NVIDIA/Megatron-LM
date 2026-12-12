@@ -1455,6 +1455,11 @@ class CompressedSparseAttention(MegatronModule):
         indexer = self.indexer
         indexer_loss_coeff = self.config.dsa_indexer_loss_coeff or 0.0
         training_with_grad = self.training and torch.is_grad_enabled()
+        compact_saved_indices = (
+            training_with_grad
+            and self.config.fine_grained_activation_offloading
+            and "core_attn" in self.config.offload_modules
+        )
         reconstruct_kv_for_backward = (
             torch.is_grad_enabled()
             and self.config.recompute_granularity == "selective"
@@ -1717,6 +1722,7 @@ class CompressedSparseAttention(MegatronModule):
                 out_rope,
                 # Optional flags follow the existing output-RoPE argument.
                 self.config.deterministic_mode,
+                compact_saved_indices,
             )
             DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                 loss=indexer_loss,
@@ -1739,6 +1745,7 @@ class CompressedSparseAttention(MegatronModule):
             q_padding_mask=q_padding_mask,
             out_rope=out_rope,
             deterministic=self.config.deterministic_mode,
+            compact_saved_indices=compact_saved_indices,
         )
         if training_with_grad and indexer is not None:
             # Zero loss or a pack without compressed keys still needs explicit
