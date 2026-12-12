@@ -178,12 +178,12 @@ class _GDPAdamWMuonHarness(_FP8ParamHarness):
         # These are production attributes: the test does not inject optimizer routing.
         assert getattr(in_proj, "use_muon", True) is False
         assert _is_muon_excluded(in_proj)
-        assert not is_managed_by_layer_wise_optimizer(in_proj)
+        assert not is_managed_by_layer_wise_optimizer(in_proj, optimizer_name="muon")
         assert getattr(in_proj, "is_managed_by_layer_wise_optimizer", None) is False
 
         for label, param in (("GDP out_proj", out_proj), ("MoE expert", expert_weight)):
             assert not _is_muon_excluded(param), f"{label} must remain on Muon"
-            assert is_managed_by_layer_wise_optimizer(param)
+            assert is_managed_by_layer_wise_optimizer(param, optimizer_name="muon")
             assert getattr(param, "is_managed_by_layer_wise_optimizer", None) is True
 
         assert is_gtp_param(in_proj) == gtp_enabled

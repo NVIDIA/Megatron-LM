@@ -243,7 +243,7 @@ def get_mup_config_overrides(
     def is_muon_managed_matrix_parameter(param: torch.nn.Parameter, _: str) -> bool:
         if not is_muon_optimizer:
             return False
-        return is_managed_by_layer_wise_optimizer(param)
+        return is_managed_by_layer_wise_optimizer(param, optimizer_name=optimizer_type_lower)
 
     def should_scale_lr_with_mup(param: torch.nn.Parameter, param_name: str) -> bool:
         if decoupled_lr_enabled and getattr(param, 'is_embedding_or_output_parameter', False):

@@ -360,6 +360,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
         use_layer_wise_distributed_optimizer: bool = False,
         layer_wise_param_layout: str = "padded",
         device: torch.device | str | None = None,
+        optimizer_name: str | None = None,
     ) -> list[HybridModel]:
         """Build model stages and wrap for distributed training.
 
@@ -378,6 +379,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
             layer_wise_param_layout: See
                 ``OptimizerConfig.layer_wise_param_layout``.
+            optimizer_name: Selected optimizer; required when LayerWise routing is enabled.
 
         Returns:
             List of model stages.
@@ -399,6 +401,7 @@ class HybridModelBuilder(ModelBuilder[HybridModel, HybridModelConfig]):
             model_type,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
             layer_wise_param_layout=layer_wise_param_layout,
+            optimizer_name=optimizer_name,
             device=device,
         )
 
