@@ -400,8 +400,10 @@ def test_rotary_cache_capacity_is_shared_across_instances(embedding_type):
 def test_class_cache_clear_scope_and_module_lifetime(embedding_type):
     Utils.initialize_model_parallel(1, 1)
     try:
-        first = embedding_type(32, 1.0, rotary_base=10000)
-        second = embedding_type(32, 1.0, rotary_base=100000)
+        # Use test-unique rotary_base values so live models retained by earlier tests
+        # in the same pytest process cannot keep this test's shared spec alive.
+        first = embedding_type(32, 1.0, rotary_base=12345)
+        second = embedding_type(32, 1.0, rotary_base=67890)
         other_type = YarnRotaryEmbedding if embedding_type is RotaryEmbedding else RotaryEmbedding
         other = other_type(32, 1.0)
 
@@ -446,7 +448,9 @@ def test_identical_layers_share_emb_and_cos_sin_without_cache_overflow(embedding
     Utils.initialize_model_parallel(1, 1)
     try:
         embedding_type.clear_cache()
-        kwargs = {"scaling_factor": 4.0} if embedding_type is YarnRotaryEmbedding else {}
+        kwargs = {"rotary_base": 12347}
+        if embedding_type is YarnRotaryEmbedding:
+            kwargs["scaling_factor"] = 4.0
         num_layers = embedding_type.CACHE_CAPACITY_FOR_NON_CG_EMBS * 2
         layers = [embedding_type(64, 1.0, **kwargs) for _ in range(num_layers)]
 
