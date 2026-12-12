@@ -517,8 +517,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="torch-op",
         notes="permute/unpermute (index_add_ vs scatter_add_), routing (index_put_ vs scatter), sort_chunks, aux loss, "
-        "router gating GEMM, TE fused permutation/router kernels, global-batch quantile "
-        "score/logit histogram accumulation, pooled logit ranges, and bias updates. "
+        "router gating GEMM, TE fused permutation/router kernels (sparse and dense top-k "
+        "output), global-batch quantile score/logit histogram accumulation, pooled logit ranges, "
+        "and bias updates. "
         "Real TE score/logit routing, compact outputs, and histograms replay in test_te_wrappers.py. "
         "Fused aux loss uses TE's "
         "fixed-order reduction when explicitly requested, with torch deterministic algorithms on or off; "
@@ -564,7 +565,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/moe/test_routers.py",
         ),
         kind="torch.compile",
-        notes="MoonEP compact IDs, scores and gradients replay for fused, unfused, hash and QB routing. "
+        notes="MoonEP compact IDs, scores and gradients replay for fused, unfused, hash and QB routing; "
+        "InferenceTopKRouter's sinkhorn routing replays under InferenceMode. "
         "Global-batch QB also compares histograms and the compact-output compatibility fallback. "
         "Micro/global-batch QB diagnostic bias and load observations replay byte-exactly. "
         "Fused aux_loss, seq_aux_loss and global_aux_loss replay their logged scalar, "
