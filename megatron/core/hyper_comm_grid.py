@@ -1,5 +1,7 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import itertools
+import logging as _std_logging
 import numbers
 import os
 from dataclasses import dataclass
@@ -7,6 +9,9 @@ from typing import Any, Optional, Union
 
 import numpy as np
 import torch.distributed as dist
+
+from megatron.core._local_pg_sync import advance_local_group_count, can_use_local_sync
+from megatron.core._rank_utils import log_single_rank
 
 try:
     from absl import logging
@@ -93,6 +98,10 @@ class HyperCommGrid:
         rank_offset: Starting rank when the grid doesn't span the entire communication world.
             Default 0.
         backend: Backend for creating process group. Default None and will use default backend.
+        use_local_synchronization: If True (and supported by ``dist.new_group`` with
+            ``TORCH_DIST_INIT_BARRIER != "1"``), create only the local rank's process group via
+            ``dist.new_group(..., use_local_synchronization=True)`` instead of enumerating all
+            subgroups. Default False.
     """
 
     def __init__(
@@ -101,6 +110,7 @@ class HyperCommGrid:
         dim_names: list[str],
         rank_offset: int = 0,
         backend: Optional[str] = None,
+        use_local_synchronization: bool = False,
     ) -> None:
         if len(shape) != len(dim_names):
             raise ValueError(f"len(shape) {shape} != len(dim_names) {dim_names}")
@@ -131,6 +141,7 @@ class HyperCommGrid:
         self.shape = shape[:]
         self.dim_names = dim_names[:]
         self.backend = backend
+        self.use_local_synchronization = bool(use_local_synchronization)
         self._views: dict[str, _RankViewSpec] = {
             _BASE_VIEW_NAME: _RankViewSpec(
                 _BASE_VIEW_NAME, self.shape[:], self.dim_names[:], shared_dims=[]
@@ -204,7 +215,12 @@ class HyperCommGrid:
         self._views[name] = _RankViewSpec(name, shape[:], dim_names[:], shared_dims[:])
 
     def create_pg(
-        self, dims: Union[str, list[str]], *, view: Optional[str] = None, **kwargs: Any
+        self,
+        dims: Union[str, list[str]],
+        *,
+        view: Optional[str] = None,
+        use_local_synchronization: Optional[bool] = None,
+        **kwargs: Any,
     ) -> dist.ProcessGroup | None:
         r"""Create a process group based on a list of dimension names
 
@@ -216,6 +232,8 @@ class HyperCommGrid:
         Args:
             dims: Name of leading dimensions to create process group
             view: Optional registered rank view name. Defaults to the base view.
+            use_local_synchronization: Optional per-call override for rank-local process-group
+                creation. Defaults to ``self.use_local_synchronization``.
 
         Keyword arguments are directly passed into new_subgroups_by_enumeration(). The docstring
         is copied from new_subgroups_by_enumeration().
@@ -255,23 +273,54 @@ class HyperCommGrid:
                 f"has already been created before."
             )
 
-        rank_enum = self._gen_rank_enum_for(enum_view.shape, enum_view.dim_names, enum_dims)
-        pg, _ = dist.new_subgroups_by_enumeration(rank_enum, backend=self.backend, **kwargs)
-
-        if dist.is_initialized() and dist.get_rank() == 0:
-            if self._is_base_pg_key(unique_group_key):
-                logging.info(
-                    "Generated process group for %s with enumeration %s",
-                    unique_group_key,
-                    rank_enum,
+        effective_local_sync = (
+            self.use_local_synchronization
+            if use_local_synchronization is None
+            else use_local_synchronization
+        )
+        if can_use_local_sync(effective_local_sync) and dist.is_initialized():
+            local_ranks = self._gen_local_rank_list_for(
+                enum_view.shape, enum_view.dim_names, enum_dims, dist.get_rank()
+            )
+            if local_ranks:
+                pg = dist.new_group(
+                    ranks=local_ranks,
+                    backend=self.backend,
+                    use_local_synchronization=True,
+                    **kwargs,
                 )
             else:
-                logging.info(
-                    "Generated process group for view %r %s with enumeration %s",
-                    view_spec.name,
-                    ordered_dims,
-                    rank_enum,
-                )
+                advance_local_group_count(1, backend=self.backend)
+                pg = getattr(getattr(dist, "GroupMember", None), "NON_GROUP_MEMBER", None)
+            label = (
+                unique_group_key
+                if self._is_base_pg_key(unique_group_key)
+                else f"view {view_spec.name!r} {ordered_dims}"
+            )
+            log_single_rank(
+                logging.get_absl_logger() if HAVE_ABSL else logging,
+                _std_logging.INFO,
+                f"Generated local process group for {label} with {len(local_ranks)} rank(s)",
+                rank=0,
+            )
+        else:
+            rank_enum = self._gen_rank_enum_for(enum_view.shape, enum_view.dim_names, enum_dims)
+            pg, _ = dist.new_subgroups_by_enumeration(rank_enum, backend=self.backend, **kwargs)
+
+            if dist.is_initialized() and dist.get_rank() == 0:
+                if self._is_base_pg_key(unique_group_key):
+                    logging.info(
+                        "Generated process group for %s with enumeration %s",
+                        unique_group_key,
+                        rank_enum,
+                    )
+                else:
+                    logging.info(
+                        "Generated process group for view %r %s with enumeration %s",
+                        view_spec.name,
+                        ordered_dims,
+                        rank_enum,
+                    )
         self._pgs[unique_group_key] = pg
         return pg
 
@@ -382,6 +431,32 @@ class HyperCommGrid:
 
         group_size = int(np.prod([shape_dict[d] for d in dims]))
         return rank_tensor.reshape(-1, group_size).tolist()
+
+    def _gen_local_rank_list_for(
+        self, shape: list[int], dim_names: list[str], dims: list[str], rank: int
+    ) -> list[int]:
+        """Compute the single rank list containing ``rank`` in O(group_size)."""
+        local_idx = rank - self.rank_offset
+        if local_idx < 0 or local_idx >= int(np.prod(shape)):
+            return []
+        dim_names_reverse = dim_names[::-1]
+        shape_rev = shape[::-1]
+        strides_rev = [1] * len(shape_rev)
+        for i in range(len(shape_rev) - 2, -1, -1):
+            strides_rev[i] = strides_rev[i + 1] * shape_rev[i + 1]
+        source_axes = [dim_names_reverse.index(d) for d in dims]
+        source_axis_set = set(source_axes)
+        base = self.rank_offset + sum(
+            ((local_idx // strides_rev[i]) % shape_rev[i]) * strides_rev[i]
+            for i in range(len(shape_rev))
+            if i not in source_axis_set
+        )
+        axis_ranges = [range(shape_rev[ax]) for ax in source_axes]
+        axis_strides = [strides_rev[ax] for ax in source_axes]
+        return [
+            base + sum(c * s for c, s in zip(combo, axis_strides))
+            for combo in itertools.product(*axis_ranges)
+        ]
 
     def _order_dims_for(
         self, dim_names: list[str], dims: Union[str, list[str]]

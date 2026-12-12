@@ -1,4 +1,4 @@
-# Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Model and data parallel groups.
 
@@ -35,13 +35,14 @@ import logging
 import os
 import warnings
 from datetime import timedelta
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 
+from ._local_pg_sync import advance_local_group_count, can_use_local_sync
 from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout
 from .utils import GlobalMemoryBuffer, is_torch_min_version
 
@@ -64,6 +65,10 @@ _GTP_WEIGHT_REMAT_GROUP = None
 _GTP_WEIGHT_REMAT_GLOBAL_RANKS = None
 # All dense replica rank lists, also used to construct a separate optimizer AG communicator.
 _WEIGHT_REPLICA_RANK_SETS = None
+# O(1) (RankGenerator, token) spec to reconstruct replica rank sets on demand.
+_WEIGHT_REPLICA_RANK_SPEC: Optional[Tuple["RankGenerator", str]] = None
+# Whether the active parallel state was initialized with rank-local synchronization.
+_USE_LOCAL_SYNCHRONIZATION = False
 # Inter-layer model parallel group that the current rank belongs to.
 _PIPELINE_MODEL_PARALLEL_GROUP = None
 # Model parallel group (both intra- and pipeline) that the current rank belongs to.
@@ -310,12 +315,17 @@ def create_group(
     group_desc=None,
 ):
     """Creates a ProcessGroup."""
+    local_sync = can_use_local_sync(use_local_synchronization)
+    if local_sync and ranks is not None and torch.distributed.is_initialized():
+        if torch.distributed.get_rank() not in ranks:
+            advance_local_group_count(1, backend=backend)
+            return torch.distributed.GroupMember.NON_GROUP_MEMBER
     kwargs = {
         "ranks": ranks,
         "timeout": timeout,
         "backend": backend,
         "pg_options": pg_options,
-        "use_local_synchronization": use_local_synchronization,
+        "use_local_synchronization": local_sync,
         "group_desc": group_desc,
     }
     if not is_torch_min_version("2.4.0"):
@@ -447,6 +457,44 @@ def generate_masked_orthogonal_rank_groups(
     return ranks
 
 
+def _rank_group_at_index(parallel_size: List[int], mask: List[bool], group_index: int) -> List[int]:
+    """Compute the single orthogonal rank group at ``group_index`` in O(group_size)."""
+    global_stride, unmasked_stride, masked_stride = [1], [], []
+    for s, m in zip(parallel_size, mask):
+        (masked_stride if m else unmasked_stride).append(global_stride[-1])
+        global_stride.append(global_stride[-1] * s)
+    masked_shape = [s for s, m in zip(parallel_size, mask) if m]
+    unmasked_shape = [s for s, m in zip(parallel_size, mask) if not m]
+    base, rem = 0, group_index
+    for s, gs in zip(unmasked_shape, unmasked_stride):
+        base += (rem % s) * gs
+        rem //= s
+    group_ranks = [base]
+    for s, gs in zip(masked_shape, masked_stride):
+        group_ranks = [r + k * gs for k in range(s) for r in group_ranks]
+    return group_ranks
+
+
+def _local_rank_group_index(parallel_size: List[int], mask: List[bool], local_rank: int) -> int:
+    """Return ``group_index`` in ``generate_masked_orthogonal_rank_groups`` for ``local_rank``."""
+    stride, unmasked_stride, group_index = 1, 1, 0
+    for size, is_masked in zip(parallel_size, mask):
+        if not is_masked:
+            group_index += ((local_rank // stride) % size) * unmasked_stride
+            unmasked_stride *= size
+        stride *= size
+    return group_index
+
+
+def _chunk_starts(
+    ranks: Sequence[int], rank: int, chunk_size: int, local_sync: bool
+) -> Sequence[int]:
+    """Return all chunk start offsets, or only the member chunk containing ``rank``."""
+    if not local_sync:
+        return range(0, len(ranks), chunk_size)
+    return [(list(ranks).index(rank) // chunk_size) * chunk_size] if rank in ranks else []
+
+
 def create_hierarchical_groups(
     rank,
     ranks,
@@ -455,6 +503,7 @@ def create_hierarchical_groups(
     pg_options=None,
     timeout=None,
     group_desc=None,
+    use_local_synchronization: bool = False,
 ):
     """Create hierarchical groups for a set of ranks.
     Taking a group size of 16 as example, so we have a total of 16 GPUs denoted by g0 ... g15.
@@ -474,21 +523,36 @@ def create_hierarchical_groups(
 
     hierarchical_groups = []
     hierarchical_groups_gloo = []
+    local_sync = can_use_local_sync(use_local_synchronization)
+    if local_sync and rank not in ranks:
+        advance_local_group_count(len(hierarchical_group_sizes), backend=None)
+        if create_gloo_process_groups:
+            advance_local_group_count(len(hierarchical_group_sizes), backend="gloo")
+        return hierarchical_groups, hierarchical_groups_gloo
     if not isinstance(pg_options, list):
         pg_options = [pg_options] * len(hierarchical_group_sizes)
+    rank_pos = ranks.index(rank) if local_sync else -1
     for level in range(len(hierarchical_group_sizes)):
-        rearranged_ranks = einops.rearrange(
-            np.array(ranks),
-            "(l s u) -> (l u) s",
-            u=int(np.prod(hierarchical_group_sizes[:level])),
-            s=hierarchical_group_sizes[level],
-            l=int(np.prod(hierarchical_group_sizes[level + 1 :])),
-        ).tolist()
+        u = int(np.prod(hierarchical_group_sizes[:level]))
+        s = hierarchical_group_sizes[level]
+        if local_sync:
+            block = rank_pos // (s * u)
+            rem = rank_pos % u
+            rearranged_ranks = [[ranks[(block * s + k) * u + rem] for k in range(s)]]
+        else:
+            rearranged_ranks = einops.rearrange(
+                np.array(ranks),
+                "(l s u) -> (l u) s",
+                u=u,
+                s=s,
+                l=int(np.prod(hierarchical_group_sizes[level + 1 :])),
+            ).tolist()
         for sub_ranks in rearranged_ranks:
             sub_group = create_group(
                 sub_ranks,
                 timeout=timeout,
                 pg_options=pg_options[level],
+                use_local_synchronization=local_sync,
                 group_desc=f"HIERARCHICAL_{group_desc}_L{level}",
             )
             if create_gloo_process_groups:
@@ -497,6 +561,7 @@ def create_hierarchical_groups(
                     timeout=timeout,
                     backend="gloo",
                     pg_options=pg_options[level],
+                    use_local_synchronization=local_sync,
                     group_desc=f"HIERARCHICAL_{group_desc}_GLOO_L{level}",
                 )
             else:
@@ -526,6 +591,7 @@ def create_dynamic_dp_cp_groups(
     pg_options: object,
     min_cp_size: int = 1,
     timeout: Optional[timedelta] = None,
+    use_local_synchronization: bool = False,
 ) -> Dict[int, torch.distributed.ProcessGroup]:
     """
     Creates groups required for dynamic DPxCP.
@@ -534,6 +600,7 @@ def create_dynamic_dp_cp_groups(
     Returns a dictionary indexed by group size.
     """
     dynamic_dp_cp_groups = {}
+    local_sync = can_use_local_sync(use_local_synchronization)
     valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(len(ranks))
     if min_cp_size not in valid_group_sizes:
         raise ValueError(
@@ -543,12 +610,16 @@ def create_dynamic_dp_cp_groups(
     group_sizes = [
         group_size for group_size in valid_group_sizes if min_cp_size <= group_size < len(ranks)
     ]
+    if local_sync and rank not in ranks:
+        advance_local_group_count(len(group_sizes))
+        return dynamic_dp_cp_groups
     for group_size in group_sizes:
-        for i in range(0, len(ranks), group_size):
+        for i in _chunk_starts(ranks, rank, group_size, local_sync):
             group = create_group(
                 ranks[i : i + group_size],
                 timeout=timeout,
                 pg_options=pg_options,
+                use_local_synchronization=local_sync,
                 group_desc=f"DYNAMIC_DP_CP_GROUP_{group_size}",
             )
             if rank in ranks[i : i + group_size]:
@@ -644,12 +715,33 @@ class RankGenerator(object):
                     rank_group[i] += self.rank_offset
         return ranks
 
-    def get_gtp_ranks(self, gtp_remat_size: int):
+    def get_local_ranks(self, token: str, rank: int) -> List[int]:
+        """Return the single rank group containing ``rank`` in O(group_size)."""
+        local_rank = rank - self.rank_offset
+        if local_rank < 0 or local_rank >= self.world_size:
+            return []
+        mask = self.get_mask(self.order, token)
+        group_index = _local_rank_group_index(self.ordered_size, mask, local_rank)
+        group_ranks = _rank_group_at_index(self.ordered_size, mask, group_index)
+        if self.rank_offset > 0:
+            group_ranks = [r + self.rank_offset for r in group_ranks]
+        return group_ranks
+
+    def _iter_ranks(self, token: str, local_rank: Optional[int] = None) -> List[List[int]]:
+        """Return either all rank groups or only the member group containing ``local_rank``."""
+        if local_rank is None:
+            return self.get_ranks(token)
+        ranks = self.get_local_ranks(token, local_rank)
+        return [ranks] if ranks else []
+
+    def get_gtp_ranks(
+        self, gtp_remat_size: int, local_rank: Optional[int] = None
+    ) -> List[List[int]]:
         """Get the GTP weight-sharding groups (singletons when ``gtp_remat_size == 1``)."""
         assert (
             self.gtp_remat == gtp_remat_size
         ), f"gtp_remat axis size ({self.gtp_remat}) != requested gtp_remat_size ({gtp_remat_size})"
-        return self.get_ranks('gtp_remat')
+        return self._iter_ranks('gtp_remat', local_rank=local_rank)
 
 
 def default_embedding_ranks(pp_ranks):
@@ -722,6 +814,7 @@ def initialize_model_parallel(
     gtp_remat_num_sequence_shards: int = 1,
     expert_num_distributed_optimizer_instances: Optional[int] = None,
     create_separate_param_all_gather_groups: bool = False,
+    use_local_synchronization: bool = False,
 ) -> "ProcessGroupCollection":
     """Initialize model data parallel groups.
 
@@ -878,6 +971,12 @@ def initialize_model_parallel(
             over the inner shard ranks. Include them in the returned collection.
             This creates communicators; parameter-gather overlap is configured separately.
 
+        use_local_synchronization (bool, default = False):
+            If True (and supported by ``torch.distributed.new_group`` with
+            ``TORCH_DIST_INIT_BARRIER != "1"``), each rank only constructs the
+            process groups it belongs to with ``use_local_synchronization=True``,
+            avoiding O(world_size) non-member group enumeration.
+
     Returns:
         ProcessGroupCollection containing the initialized ordinary groups and optional
         all-gather groups. The AG fields are None when create_separate_param_all_gather_groups is False;
@@ -1015,6 +1114,11 @@ def initialize_model_parallel(
     for pg_name in high_priority_stream_groups:
         overwrite_nccl_comm_cfgs(nccl_comm_cfgs, pg_name, ("is_high_priority_stream", True))
 
+    local_sync = can_use_local_sync(use_local_synchronization)
+    local_rank = rank if local_sync else None
+    global _USE_LOCAL_SYNCHRONIZATION
+    _USE_LOCAL_SYNCHRONIZATION = local_sync
+
     decoder_order = _inject_gtp_remat_axis(order, after="cp")
 
     if layout is not None:
@@ -1032,10 +1136,11 @@ def initialize_model_parallel(
             gtp_remat=gtp_remat_size,
         )
         weight_rank_generator = token_rank_generator
-    weight_replica_rank_sets = (
-        layout.weights.get_ranks("dp")
-        if layout is not None
-        else token_rank_generator.get_ranks("dp-cp")
+    weight_replica_rank_spec = (
+        (layout.weights, "dp") if layout is not None else (token_rank_generator, "dp-cp")
+    )
+    weight_replica_rank_sets = weight_replica_rank_spec[0]._iter_ranks(
+        weight_replica_rank_spec[1], local_rank=local_rank
     )
 
     # Build expert rank generator
@@ -1072,10 +1177,12 @@ def initialize_model_parallel(
         or expert_data_parallel_size == data_parallel_size
     ), "When not using pp-last rank ordering, the data parallel size of the attention and moe layers must be the same"
 
-    assert token_rank_generator.get_ranks("pp") == expert_decoder_rank_generator.get_ranks("pp"), (
+    assert token_rank_generator._iter_ranks(
+        "pp", local_rank=local_rank
+    ) == expert_decoder_rank_generator._iter_ranks("pp", local_rank=local_rank), (
         "Pipeline parallel groups must match for dense and expert layers, "
-        f"but got {token_rank_generator.get_ranks('pp')} "
-        f"and {expert_decoder_rank_generator.get_ranks('pp')}"
+        f"but got {token_rank_generator._iter_ranks('pp', local_rank=local_rank)} "
+        f"and {expert_decoder_rank_generator._iter_ranks('pp', local_rank=local_rank)}"
     )
 
     timeout = timedelta(minutes=distributed_timeout_minutes)
@@ -1103,11 +1210,12 @@ def initialize_model_parallel(
     assert (
         _GTP_WEIGHT_REMAT_GROUP is None
     ), "generalized tensor parallel group is already initialized"
-    for gtp_ranks in weight_rank_generator.get_ranks("gtp_remat"):
+    for gtp_ranks in weight_rank_generator._iter_ranks("gtp_remat", local_rank=local_rank):
         group = create_group(
             gtp_ranks,
             timeout=timeout,
             pg_options=get_nccl_options("gtp_remat", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="GTP_WEIGHT_REMAT_GROUP",
         )
         if rank in gtp_ranks:
@@ -1127,13 +1235,15 @@ def initialize_model_parallel(
     # is eligible for using the NCCL COLLNET feature.
     # Therefore, dp-cp group, which potentially requires SHARP-enablement,
     # need to be created before all the other groups
-    global _WEIGHT_REPLICA_RANK_SETS
+    global _WEIGHT_REPLICA_RANK_SETS, _WEIGHT_REPLICA_RANK_SPEC
     _WEIGHT_REPLICA_RANK_SETS = weight_replica_rank_sets
+    _WEIGHT_REPLICA_RANK_SPEC = weight_replica_rank_spec
     for ranks_with_cp in weight_replica_rank_sets:
         group_with_cp = create_group(
             ranks_with_cp,
             timeout=timeout,
             pg_options=get_nccl_options("dp_cp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="DATA_PARALLEL_GROUP_WITH_CP",
         )
         if create_gloo_process_groups:
@@ -1141,6 +1251,7 @@ def initialize_model_parallel(
                 ranks_with_cp,
                 timeout=timeout,
                 backend="gloo",
+                use_local_synchronization=local_sync,
                 group_desc="DATA_PARALLEL_GROUP_WITH_CP_GLOO",
             )
         else:
@@ -1152,16 +1263,17 @@ def initialize_model_parallel(
 
         if num_distributed_optimizer_instances > 1:
             # Create groups for intra-partial DP domain
-            for i in range(num_distributed_optimizer_instances):
+            for start in _chunk_starts(
+                ranks_with_cp, rank, intra_partial_data_parallel_size, local_sync
+            ):
                 intra_partial_dp_ranks_with_cp = ranks_with_cp[
-                    (i * intra_partial_data_parallel_size) : (
-                        (i + 1) * intra_partial_data_parallel_size
-                    )
+                    start : start + intra_partial_data_parallel_size
                 ]
                 intra_partial_dp_group_with_cp = create_group(
                     intra_partial_dp_ranks_with_cp,
                     timeout=timeout,
                     pg_options=get_nccl_options("intra_dp_cp", nccl_comm_cfgs),
+                    use_local_synchronization=local_sync,
                     group_desc="INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP",
                 )
                 if create_gloo_process_groups:
@@ -1169,6 +1281,7 @@ def initialize_model_parallel(
                         intra_partial_dp_ranks_with_cp,
                         timeout=timeout,
                         backend="gloo",
+                        use_local_synchronization=local_sync,
                         group_desc="INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_GLOO",
                     )
                 else:
@@ -1209,7 +1322,7 @@ def initialize_model_parallel(
     if dynamic_context_parallel:
         global _DYNAMIC_DP_CP_GROUPS
         global _DYNAMIC_TENSOR_DATA_CONTEXT_PARALLEL_GROUPS
-        dp_cp_rank_groups = token_rank_generator.get_ranks("dp-cp")
+        dp_cp_rank_groups = token_rank_generator._iter_ranks("dp-cp", local_rank=local_rank)
         for ranks_with_cp in dp_cp_rank_groups:
             _DYNAMIC_DP_CP_GROUPS.update(
                 create_dynamic_dp_cp_groups(
@@ -1218,6 +1331,7 @@ def initialize_model_parallel(
                     get_nccl_options("dp_cp", nccl_comm_cfgs),
                     min_cp_size=min_dynamic_context_parallel_size,
                     timeout=timeout,
+                    use_local_synchronization=local_sync,
                 )
             )
 
@@ -1235,16 +1349,29 @@ def initialize_model_parallel(
             valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(
                 data_parallel_size * context_parallel_size
             )
-            for tp_dp_cp_ranks in token_rank_generator.get_ranks('tp-dp-cp'):
+            all_dp_cp_lanes = (
+                token_rank_generator.get_ranks("dp-cp") if local_sync else dp_cp_rank_groups
+            )
+            for tp_dp_cp_ranks in token_rank_generator._iter_ranks(
+                'tp-dp-cp', local_rank=local_rank
+            ):
                 parent_ranks = set(tp_dp_cp_ranks)
-                dp_cp_lanes = [
-                    lane for lane in dp_cp_rank_groups if set(lane).issubset(parent_ranks)
-                ]
+                dp_cp_lanes = [lane for lane in all_dp_cp_lanes if set(lane).issubset(parent_ranks)]
                 assert len(dp_cp_lanes) == tensor_model_parallel_size
+                local_dp_cp_idx = (
+                    next((lane.index(rank) for lane in dp_cp_lanes if rank in lane), None)
+                    if local_sync
+                    else None
+                )
                 for group_size in valid_group_sizes:
                     if group_size < min_dynamic_context_parallel_size:
                         continue
-                    for start in range(0, len(dp_cp_lanes[0]), group_size):
+                    starts = (
+                        [(local_dp_cp_idx // group_size) * group_size]
+                        if local_sync and local_dp_cp_idx is not None
+                        else ([] if local_sync else range(0, len(dp_cp_lanes[0]), group_size))
+                    )
+                    for start in starts:
                         subgroup_ranks = [
                             lane[dp_cp_index]
                             for dp_cp_index in range(start, start + group_size)
@@ -1254,6 +1381,7 @@ def initialize_model_parallel(
                             subgroup_ranks,
                             timeout=timeout,
                             pg_options=get_nccl_options("tp_cp", nccl_comm_cfgs),
+                            use_local_synchronization=local_sync,
                             group_desc=f"DYNAMIC_TENSOR_DATA_CONTEXT_GROUP_{group_size}",
                         )
                         if rank in subgroup_ranks:
@@ -1288,16 +1416,21 @@ def initialize_model_parallel(
                 )
                 torch.cuda.synchronize()
 
-    for ranks in token_rank_generator.get_ranks("dp"):
+    for ranks in token_rank_generator._iter_ranks("dp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("dp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="DATA_PARALLEL_GROUP",
         )
         if create_gloo_process_groups:
             group_gloo = create_group(
-                ranks, timeout=timeout, backend="gloo", group_desc="DATA_PARALLEL_GROUP_GLOO"
+                ranks,
+                timeout=timeout,
+                backend="gloo",
+                use_local_synchronization=local_sync,
+                group_desc="DATA_PARALLEL_GROUP_GLOO",
             )
         else:
             group_gloo = None
@@ -1315,21 +1448,25 @@ def initialize_model_parallel(
     global _INTRA_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT
     if gtp_remat_size > 1:
         # Every rank iterates all groups so each create_group collective is entered by all ranks.
-        for dp_ranks in token_rank_generator.get_ranks("gtp_remat-dp"):
+        for dp_ranks in token_rank_generator._iter_ranks("gtp_remat-dp", local_rank=local_rank):
             group = create_group(
                 dp_ranks,
                 timeout=timeout,
                 pg_options=get_nccl_options("gtp_remat_dp", nccl_comm_cfgs),
+                use_local_synchronization=local_sync,
                 group_desc="DATA_PARALLEL_GROUP_WITH_GTP_REMAT",
             )
             if rank in dp_ranks:
                 _DATA_PARALLEL_GROUP_WITH_GTP_REMAT = group
 
-        for dp_cp_ranks in token_rank_generator.get_ranks("gtp_remat-dp-cp"):
+        for dp_cp_ranks in token_rank_generator._iter_ranks(
+            "gtp_remat-dp-cp", local_rank=local_rank
+        ):
             group = create_group(
                 dp_cp_ranks,
                 timeout=timeout,
                 pg_options=get_nccl_options("gtp_remat_dp_cp", nccl_comm_cfgs),
+                use_local_synchronization=local_sync,
                 group_desc="DATA_PARALLEL_GROUP_WITH_CP_WITH_GTP_REMAT",
             )
             if rank in dp_cp_ranks:
@@ -1352,11 +1489,12 @@ def initialize_model_parallel(
     global _CONTEXT_PARALLEL_GROUP
     global _CONTEXT_PARALLEL_GLOBAL_RANKS
     assert _CONTEXT_PARALLEL_GROUP is None, 'context parallel group is already initialized'
-    for ranks in token_rank_generator.get_ranks("cp"):
+    for ranks in token_rank_generator._iter_ranks("cp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("cp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="CONTEXT_PARALLEL_GROUP",
         )
         if rank in ranks:
@@ -1373,6 +1511,7 @@ def initialize_model_parallel(
                 pg_options=get_nccl_options("hcp", nccl_comm_cfgs),
                 timeout=timeout,
                 group_desc="CONTEXT_PARALLEL_GROUP",
+                use_local_synchronization=local_sync,
             )
             if rank in ranks:
                 _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS = hierarchical_groups
@@ -1382,11 +1521,12 @@ def initialize_model_parallel(
     global _MODEL_PARALLEL_GROUP
     global _MODEL_PARALLEL_GLOBAL_RANKS
     assert _MODEL_PARALLEL_GROUP is None, 'model parallel group is already initialized'
-    for ranks in weight_rank_generator.get_ranks("tp-gtp_remat-pp"):
+    for ranks in weight_rank_generator._iter_ranks("tp-gtp_remat-pp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("mp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="MODEL_PARALLEL_GROUP",
         )
         if rank in ranks:
@@ -1399,11 +1539,12 @@ def initialize_model_parallel(
     assert (
         _TENSOR_MODEL_PARALLEL_GROUP is None
     ), 'tensor model parallel group is already initialized'
-    for ranks in token_rank_generator.get_ranks("tp"):
+    for ranks in token_rank_generator._iter_ranks("tp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("tp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="TENSOR_MODEL_PARALLEL_GROUP",
         )
         if rank in ranks:
@@ -1475,7 +1616,7 @@ def initialize_model_parallel(
         os.environ["UCX_NET_DEVICES"] = "all"
         os.environ["UCC_CL_BASIC_TLS"] = "^sharp,nccl"
 
-    for ranks in token_rank_generator.get_ranks("pp"):
+    for ranks in token_rank_generator._iter_ranks("pp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
@@ -1485,6 +1626,7 @@ def initialize_model_parallel(
                 if pipeline_model_parallel_comm_backend == "ucc"
                 else get_nccl_options("pp", nccl_comm_cfgs)
             ),
+            use_local_synchronization=local_sync,
             group_desc="PIPELINE_MODEL_PARALLEL_GROUP",
         )
         assert (
@@ -1509,6 +1651,7 @@ def initialize_model_parallel(
             embedding_ranks,
             timeout=timeout,
             pg_options=get_nccl_options("embd", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="EMBEDDING_GROUP",
         )
         if rank in embedding_ranks:
@@ -1520,6 +1663,7 @@ def initialize_model_parallel(
             position_embedding_ranks,
             timeout=timeout,
             pg_options=get_nccl_options("pos_embd", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="POSITION_EMBEDDING_GROUP",
         )
         if rank in position_embedding_ranks:
@@ -1535,20 +1679,22 @@ def initialize_model_parallel(
     # Spans gtp_remat (like dp): gtp_remat peers are distinct-data ranks, so this group serves both
     # FP8 amax reduction and the MoE router's expert-bias / load-balancing token reduction. The
     # gtp_remat axis is a no-op when its size is 1.
-    for ranks in token_rank_generator.get_ranks("tp-gtp_remat-dp-cp"):
+    for ranks in token_rank_generator._iter_ranks("tp-gtp_remat-dp-cp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("tp_dp_cp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP",
         )
         if rank in ranks:
             _TENSOR_AND_DATA_PARALLEL_GROUP_WITH_CP = group
-    for ranks in token_rank_generator.get_ranks("tp-gtp_remat-dp"):
+    for ranks in token_rank_generator._iter_ranks("tp-gtp_remat-dp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("tp_dp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="TENSOR_AND_DATA_PARALLEL_GROUP",
         )
         if rank in ranks:
@@ -1558,11 +1704,12 @@ def initialize_model_parallel(
     assert (
         _TENSOR_AND_CONTEXT_PARALLEL_GROUP is None
     ), 'Tensor + context parallel group is already initialized'
-    for ranks in token_rank_generator.get_ranks("tp-cp"):
+    for ranks in token_rank_generator._iter_ranks("tp-cp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("tp_cp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="TENSOR_AND_CONTEXT_PARALLEL_GROUP",
         )
         if rank in ranks:
@@ -1578,11 +1725,14 @@ def initialize_model_parallel(
     ), 'Expert generalized tensor parallel group is already initialized'
     # EGTP shard groups are get_ranks('gtp_remat') on the expert generator (singletons when
     # expert_gtp_remat_size == 1). See RankGenerator.get_gtp_ranks.
-    for egtp_ranks in expert_decoder_rank_generator.get_gtp_ranks(expert_gtp_remat_size):
+    for egtp_ranks in expert_decoder_rank_generator.get_gtp_ranks(
+        expert_gtp_remat_size, local_rank=local_rank
+    ):
         group = create_group(
             egtp_ranks,
             timeout=timeout,
             pg_options=get_nccl_options("expt_gtp_remat", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="EXPERT_GTP_WEIGHT_REMAT_GROUP",
         )
         if rank in egtp_ranks:
@@ -1592,11 +1742,12 @@ def initialize_model_parallel(
     # Build the expert model parallel group
     global _EXPERT_MODEL_PARALLEL_GROUP, _EXPERT_MODEL_PARALLEL_RANKS
     assert _EXPERT_MODEL_PARALLEL_GROUP is None, 'Expert parallel group is already initialized'
-    for ranks in expert_decoder_rank_generator.get_ranks('ep'):
+    for ranks in expert_decoder_rank_generator._iter_ranks('ep', local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("ep", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="EXPERT_MODEL_PARALLEL_GROUP",
         )
         if rank in ranks:
@@ -1608,11 +1759,12 @@ def initialize_model_parallel(
     assert (
         _EXPERT_TENSOR_PARALLEL_GROUP is None
     ), 'Expert tensor model parallel group is already initialized'
-    for ranks in expert_decoder_rank_generator.get_ranks('tp'):
+    for ranks in expert_decoder_rank_generator._iter_ranks('tp', local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("ep_tp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="EXPERT_TENSOR_PARALLEL_GROUP",
         )
         if rank in ranks:
@@ -1623,11 +1775,12 @@ def initialize_model_parallel(
     assert (
         _EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP is None
     ), 'Expert tensor + model parallel group is already initialized'
-    for ranks in expert_decoder_rank_generator.get_ranks('tp-ep'):
+    for ranks in expert_decoder_rank_generator._iter_ranks('tp-ep', local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("tp_ep_mp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="EXPERT_TENSOR_AND_MODEL_PARALLEL_GROUP",
         )
         if rank in ranks:
@@ -1638,11 +1791,12 @@ def initialize_model_parallel(
     assert (
         _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP is None
     ), 'The expert_tensor_model_pipeline parallel group is already initialized'
-    for ranks in expert_decoder_rank_generator.get_ranks('tp-ep-pp'):
+    for ranks in expert_decoder_rank_generator._iter_ranks('tp-ep-pp', local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("tp_ep_pp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP",
         )
         if rank in ranks:
@@ -1654,11 +1808,14 @@ def initialize_model_parallel(
     # distinct ranks; see docs/api-guide/core/generalized_tensor_parallel.md §3.3
     # (Optimizer state) for the DCP-collision rationale.
     global _EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP_WITH_EGTP
-    for ranks in expert_decoder_rank_generator.get_ranks('tp-ep-gtp_remat-pp'):
+    for ranks in expert_decoder_rank_generator._iter_ranks(
+        'tp-ep-gtp_remat-pp', local_rank=local_rank
+    ):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("tp_ep_gtp_remat_pp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="EXPERT_TENSOR_MODEL_PIPELINE_PARALLEL_GROUP_WITH_EGTP",
         )
         if rank in ranks:
@@ -1692,16 +1849,21 @@ def initialize_model_parallel(
     # Gloo only on the non-EGTP path (EGTP + Gloo out of scope; the EGTP optimizer uses DCP).
     if expert_gtp_remat_size > 1:
         create_gloo_process_groups = False
-    for ranks in expert_decoder_rank_generator.get_ranks("dp"):
+    for ranks in expert_decoder_rank_generator._iter_ranks("dp", local_rank=local_rank):
         group = create_group(
             ranks,
             timeout=timeout,
             pg_options=get_nccl_options("ep_dp", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="EXPERT_DATA_PARALLEL_GROUP",
         )
         if create_gloo_process_groups:
             group_gloo = create_group(
-                ranks, timeout=timeout, backend="gloo", group_desc="EXPERT_DATA_PARALLEL_GROUP_GLOO"
+                ranks,
+                timeout=timeout,
+                backend="gloo",
+                use_local_synchronization=local_sync,
+                group_desc="EXPERT_DATA_PARALLEL_GROUP_GLOO",
             )
         else:
             group_gloo = None
@@ -1730,6 +1892,7 @@ def initialize_model_parallel(
                 ],
                 timeout=timeout,
                 group_desc="EXPERT_DATA_PARALLEL_GROUP",
+                use_local_synchronization=local_sync,
             )
             if rank in ranks:
                 _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = hierarchical_groups[0]
@@ -1756,11 +1919,14 @@ def initialize_model_parallel(
     global _EXPERT_DATA_PARALLEL_GROUP_WITH_GTP_REMAT
     global _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP_WITH_GTP_REMAT
     if expert_gtp_remat_size > 1:
-        for dp_ranks in expert_decoder_rank_generator.get_ranks("gtp_remat-dp"):
+        for dp_ranks in expert_decoder_rank_generator._iter_ranks(
+            "gtp_remat-dp", local_rank=local_rank
+        ):
             group = create_group(
                 dp_ranks,
                 timeout=timeout,
                 pg_options=get_nccl_options("ep_gtp_remat_dp", nccl_comm_cfgs),
+                use_local_synchronization=local_sync,
                 group_desc="EXPERT_DATA_PARALLEL_GROUP_WITH_GTP_REMAT",
             )
             if rank in dp_ranks:
@@ -1782,12 +1948,18 @@ def initialize_model_parallel(
         _INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP = _INTER_PARTIAL_EXPERT_DATA_PARALLEL_GROUP
     elif num_distributed_optimizer_instances > 1:
         for ranks_with_cp in weight_replica_rank_sets:
-            for offset in range(intra_partial_data_parallel_size):
+            offsets = (
+                [ranks_with_cp.index(rank) % intra_partial_data_parallel_size]
+                if local_sync and rank in ranks_with_cp
+                else ([] if local_sync else range(intra_partial_data_parallel_size))
+            )
+            for offset in offsets:
                 inter_ranks = ranks_with_cp[offset::intra_partial_data_parallel_size]
                 group = create_group(
                     inter_ranks,
                     timeout=timeout,
                     pg_options=get_nccl_options("inter_ep_dp", nccl_comm_cfgs),
+                    use_local_synchronization=local_sync,
                     group_desc="INTER_PARTIAL_DATA_PARALLEL_GROUP_WITH_CP",
                 )
                 if rank in inter_ranks:
@@ -1813,10 +1985,34 @@ def initialize_model_parallel(
             all_ranks,
             timeout=timeout,
             pg_options=get_nccl_options("intra_dist_opt_instance", nccl_comm_cfgs),
+            use_local_synchronization=local_sync,
             group_desc="INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP",
         )
         if rank in all_ranks:
             _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = intra_dist_opt_instance_group
+    elif local_sync:
+        gen = expert_decoder_rank_generator
+        local_r = rank - gen.rank_offset
+        if 0 <= local_r < gen.world_size:
+            mask = gen.get_mask(gen.order, "tp-ep-pp")
+            start_g = (
+                _local_rank_group_index(gen.ordered_size, mask, local_r)
+                // intra_partial_expert_data_parallel_size
+            ) * intra_partial_expert_data_parallel_size
+            intra_dist_opt_ranks = [
+                r + gen.rank_offset
+                for idx in range(start_g, start_g + intra_partial_expert_data_parallel_size)
+                for r in _rank_group_at_index(gen.ordered_size, mask, idx)
+            ]
+            _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP = create_group(
+                intra_dist_opt_ranks,
+                timeout=timeout,
+                pg_options=get_nccl_options("intra_dist_opt_instance", nccl_comm_cfgs),
+                use_local_synchronization=local_sync,
+                group_desc="INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP",
+            )
+        else:
+            advance_local_group_count(1)
     else:
         model_parallel_group_id = 0
         intra_dist_opt_ranks = []
@@ -1850,11 +2046,17 @@ def initialize_model_parallel(
             for_expert_parallelism=expert_model_parallel_size > 1,
             timeout=timeout,
             nccl_comm_cfgs=nccl_comm_cfgs,
+            use_local_synchronization=local_sync,
         )
     return pg_collection
 
 
-def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_comm_cfgs=None):
+def create_all_gather_groups(
+    for_expert_parallelism=False,
+    timeout=None,
+    nccl_comm_cfgs=None,
+    use_local_synchronization: Optional[bool] = None,
+) -> Tuple[Optional[torch.distributed.ProcessGroup], Optional[torch.distributed.ProcessGroup]]:
     """
     Helper function to create all-gather process groups for AG/RS overlap.
 
@@ -1871,6 +2073,9 @@ def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_co
         for_expert_parallelism (bool): If True, also creates AG group for expert parameters.
         timeout (timedelta): Timeout for distributed collectives.
         nccl_comm_cfgs (dict): NCCL communicator configurations.
+        use_local_synchronization (bool, optional): Whether to use rank-local
+            synchronization when creating AG groups. Defaults to the mode used by
+            ``initialize_model_parallel()``.
 
     Returns:
         tuple: (dp_cp_ag_group, expt_dp_ag_group) where expt_dp_ag_group is None
@@ -1894,24 +2099,36 @@ def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_co
         )
 
     rank = torch.distributed.get_rank()
+    local_sync = can_use_local_sync(
+        _USE_LOCAL_SYNCHRONIZATION
+        if use_local_synchronization is None
+        else use_local_synchronization
+    )
+    local_rank = rank if local_sync else None
     pp_size = get_pipeline_model_parallel_world_size()
     ep_size = get_expert_model_parallel_world_size()
     # Reuse the resolved weight layout, including rank offsets and CP overlap.
     # Reconstructing it from CP and GTP sizes would count shared ranks twice.
     dp_cp_ag_group = None
-    assert _WEIGHT_REPLICA_RANK_SETS is not None
+    if _WEIGHT_REPLICA_RANK_SPEC is not None:
+        replica_gen, replica_token = _WEIGHT_REPLICA_RANK_SPEC
+        replica_rank_sets = replica_gen._iter_ranks(replica_token, local_rank=local_rank)
+    else:
+        assert _WEIGHT_REPLICA_RANK_SETS is not None
+        replica_rank_sets = _WEIGHT_REPLICA_RANK_SETS
     inner_dp_size = get_data_parallel_group(
         with_context_parallel=True, with_gtp_remat=False, partial_data_parallel=True
     ).size()
-    for replica_ranks in _WEIGHT_REPLICA_RANK_SETS:
+    for replica_ranks in replica_rank_sets:
         # Match initialize_model_parallel's contiguous inner-DP partition. Enumerate
         # every group on every rank to preserve collective group-creation order.
-        for start in range(0, len(replica_ranks), inner_dp_size):
+        for start in _chunk_starts(replica_ranks, rank, inner_dp_size, local_sync):
             shard_ranks = replica_ranks[start : start + inner_dp_size]
             group_with_cp_ag = create_group(
                 shard_ranks,
                 timeout=timeout,
                 pg_options=get_nccl_options('dp_cp', nccl_comm_cfgs or {}),
+                use_local_synchronization=local_sync,
                 group_desc='DATA_PARALLEL_GROUP_WITH_CP_AG',
             )
             if rank in shard_ranks:
@@ -1938,13 +2155,14 @@ def create_all_gather_groups(for_expert_parallelism=False, timeout=None, nccl_co
         inner_expert_dp_size = get_expert_data_parallel_group(
             with_gtp_remat=False, partial_expert_data_parallel=True
         ).size()
-        for expert_dp_ranks in expert_rank_gen.get_ranks('dp'):
-            for start in range(0, len(expert_dp_ranks), inner_expert_dp_size):
+        for expert_dp_ranks in expert_rank_gen._iter_ranks('dp', local_rank=local_rank):
+            for start in _chunk_starts(expert_dp_ranks, rank, inner_expert_dp_size, local_sync):
                 shard_ranks = expert_dp_ranks[start : start + inner_expert_dp_size]
                 expert_dp_ag = create_group(
                     shard_ranks,
                     timeout=timeout,
                     pg_options=get_nccl_options("ep_dp", nccl_comm_cfgs or {}),
+                    use_local_synchronization=local_sync,
                     group_desc='EXPERT_DATA_PARALLEL_GROUP_AG',
                 )
                 if rank in shard_ranks:
@@ -3156,8 +3374,18 @@ def _destroy_created_process_groups():
     groups = _global_process_group_list or []
     _global_process_group_list = None
     first_error = None
+    world_pg = getattr(getattr(torch.distributed, "group", None), "WORLD", None)
+    non_member = getattr(getattr(torch.distributed, "GroupMember", None), "NON_GROUP_MEMBER", None)
+    seen_ids = set()
     for group in reversed(groups):
-        if group is not None and group in torch.distributed.distributed_c10d._world.pg_map:
+        if (
+            group is not None
+            and group is not world_pg
+            and group != non_member
+            and id(group) not in seen_ids
+            and group in torch.distributed.distributed_c10d._world.pg_map
+        ):
+            seen_ids.add(id(group))
             try:
                 torch.distributed.destroy_process_group(group)
             except Exception as error:
@@ -3243,8 +3471,11 @@ def destroy_model_parallel() -> None:
 
     global _GTP_WEIGHT_REMAT_GLOBAL_RANKS
     _GTP_WEIGHT_REMAT_GLOBAL_RANKS = None
-    global _WEIGHT_REPLICA_RANK_SETS
+    global _WEIGHT_REPLICA_RANK_SETS, _WEIGHT_REPLICA_RANK_SPEC
     _WEIGHT_REPLICA_RANK_SETS = None
+    _WEIGHT_REPLICA_RANK_SPEC = None
+    global _USE_LOCAL_SYNCHRONIZATION
+    _USE_LOCAL_SYNCHRONIZATION = False
 
     global _PIPELINE_MODEL_PARALLEL_GROUP
     _PIPELINE_MODEL_PARALLEL_GROUP = None
