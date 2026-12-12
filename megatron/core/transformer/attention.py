@@ -14,6 +14,7 @@ from torch import Tensor
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.inference.contexts import BaseInferenceContext
+from megatron.core.inference.tp_buffer_order import skip_all_gather_barrier_after_reduce_scatter
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
 from megatron.core.models.common.embeddings.rope_utils import (
@@ -2132,6 +2133,15 @@ class SelfAttention(Attention):
             if k_norm_cls is not None
             else None
         )
+
+    def declare_tp_buffer_order(self, preceding_reduce_scatter):
+        """See megatron.core.inference.tp_buffer_order.
+
+        linear_qkv's all-gather of the layer input comes first; linear_proj's reduce-scatter
+        comes last.
+        """
+        skip_all_gather_barrier_after_reduce_scatter(preceding_reduce_scatter, self.linear_qkv)
+        return self.linear_proj
 
     def _realtime_test_dp_group(self) -> torch.distributed.ProcessGroup | None:
         """Return the data-parallel group that run_realtime_tests compares over.

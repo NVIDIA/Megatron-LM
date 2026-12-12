@@ -746,7 +746,8 @@ def test_inference_scratch_covers_max_tokens_and_preserves_existing_graphs(
                     .cuda()
                     .eval()
                 )
-                projection.set_barrier_before_all_gather(True)
+                # Inference all-gathers barrier before overwriting the buffer by default.
+                assert projection.barrier_before_all_gather
                 projection.weight.data.fill_(1)
                 joined = torch.full(
                     (context.max_tokens // tp, 1, 2 * hidden),

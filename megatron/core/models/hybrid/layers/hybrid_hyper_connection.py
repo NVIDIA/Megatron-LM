@@ -5,6 +5,7 @@ from typing import Optional, Tuple
 from torch import Tensor
 
 from megatron.core.inference.contexts import BaseInferenceContext
+from megatron.core.inference.tp_buffer_order import chain_tp_buffer_order
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.layers import utils as layer_utils
 from megatron.core.models.hybrid.layers.hybrid_hyper_connection_cuda_graphs import (
@@ -50,6 +51,13 @@ class HyperConnectionHybridLayer(
             convert_module_to_dtype_except_fp32_marked(self.hyper_connection, config.params_dtype)
         if hasattr(layer, 'tp_group'):
             self.tp_group = layer.tp_group
+
+    def declare_tp_buffer_order(self, preceding_reduce_scatter):
+        """See megatron.core.inference.tp_buffer_order.
+
+        The hyper connection mixes streams locally around the wrapped layer.
+        """
+        return chain_tp_buffer_order(self.inner_layer, preceding_reduce_scatter)
 
     def create_mcore_cudagraph_manager(self, config: TransformerConfig) -> None:
         """Keep the existing local-graph ownership on the inner layer.
