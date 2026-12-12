@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from megatron.bridge.conversion import checkpoint
+from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.models.gpt import GPTModelConfig
 
@@ -124,11 +125,14 @@ def test_restore_precedes_template_and_preserves_hooks(
     assert config.pre_wrap_hooks == original_hooks
 
 
-@pytest.mark.parametrize("fail_save", [False, True])
-def test_tracker_requires_modelopt_state_save(tmp_path, monkeypatch, modelopt_plugin, fail_save):
-    config = _config()
+@pytest.mark.parametrize("converted,fail_save", [(False, False), (True, False), (True, True)])
+def test_tracker_requires_modelopt_state_save(
+    tmp_path, monkeypatch, modelopt_plugin, fail_save, converted
+):
+    config = BridgeHybridModelConfig(transformer=_config().transformer)
+    config.builder = "megatron.training.models.hybrid.HybridModelBuilder"
     model = torch.nn.Module()
-    model.converted = True
+    model.converted = converted
     # AutoBridge attaches the builder config to the outer wrapper.
     wrapper = SimpleNamespace(model_config=config)
     monkeypatch.setattr(checkpoint, "unwrap_model", lambda models: [model])
@@ -154,14 +158,16 @@ def test_tracker_requires_modelopt_state_save(tmp_path, monkeypatch, modelopt_pl
             raise RuntimeError("ModelOpt save failed")
 
     modelopt_plugin.save_sharded_modelopt_state.side_effect = save
-    if fail_save:
+    if fail_save and converted:
         with pytest.raises(RuntimeError, match="ModelOpt save failed"):
             checkpoint.save_megatron_model([wrapper], tmp_path)
         assert not tracker.exists()
     else:
         checkpoint.save_megatron_model([wrapper], tmp_path)
         assert tracker.read_text() == "0"
-    assert saved_config[0].restore_modelopt_state
+    restored_config = BridgeHybridModelConfig.from_dict(saved_config[0].as_dict())
+    assert restored_config.builder == config.builder
+    assert restored_config.restore_modelopt_state is converted
     assert not config.restore_modelopt_state
 
 

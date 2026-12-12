@@ -12,7 +12,7 @@ low-memory saves remain outside this conversion path.
 """
 
 from contextlib import contextmanager
-from dataclasses import replace
+from copy import copy
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -176,7 +176,8 @@ def save_megatron_model(
         )
     # Calibration can transform a model after it was built. Save that fact without
     # mutating the caller's configuration or requiring a manually set restore flag.
-    config = replace(config, restore_modelopt_state=has_modelopt_state)
+    config = copy(config)
+    config.restore_modelopt_state = has_modelopt_state
     if not dist.is_initialized() or not parallel_state.is_initialized():
         raise RuntimeError("Save requires the process groups used to construct the model")
     root = Path(path)
