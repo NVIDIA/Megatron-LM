@@ -59,7 +59,7 @@ from megatron.bridge.data.sources.hf import (
     prepare_hf_dataset_sources,
     resolve_blend_weights,
 )
-from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
+from megatron.bridge.utils.common import is_safe_repo
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase as MegatronTokenizer
 

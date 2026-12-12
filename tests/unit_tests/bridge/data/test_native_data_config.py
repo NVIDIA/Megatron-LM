@@ -2,6 +2,8 @@
 
 """Bridge datasets with native recipe, validation, and dataloader configuration."""
 
+import subprocess
+import sys
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -25,6 +27,40 @@ from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import GPTModelConfig
 from megatron.training.recipes.sft import _sft_common
+
+
+def test_dataset_import_does_not_load_conversion_models():
+    # Use a fresh interpreter: other tests may already have registered models.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import importlib.abc
+import sys
+
+class BlockConversionModels(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "megatron.bridge.models":
+            raise RuntimeError("conversion models requested")
+
+sys.meta_path.insert(0, BlockConversionModels())
+from megatron.training.recipes.sft import _sft_common
+from megatron.bridge.data import EnergonDatasetConfig
+
+assert "megatron.bridge.models" not in sys.modules
+try:
+    from megatron.bridge import AutoBridge
+except RuntimeError as error:
+    assert str(error) == "conversion models requested"
+else:
+    raise AssertionError("AutoBridge must still load conversion models")
+""",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_sft_recipe_edits_validate_without_mutation_and_roundtrip():

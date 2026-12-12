@@ -19,18 +19,49 @@
 # resolve_path ported from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c0d0e9aed1c15cbcf44d53eca6ba6c5d0dec2a0c/src/megatron/bridge/utils/common_utils.py
 # Source license: Apache-2.0.
 
+import logging
 import re
 from pathlib import Path
+
+import torch
+
+from megatron.bridge.utils.packed_seq import get_packed_seq_cp_partition_indices
+from megatron.core.utils import get_batch_on_this_cp_rank
 
 
 def resolve_path(path: str) -> Path:
     """Resolve a path to an absolute path."""
     return Path(path).expanduser().absolute().resolve()
 
-import torch
 
-from megatron.bridge.utils.packed_seq import get_packed_seq_cp_partition_indices
-from megatron.core.utils import get_batch_on_this_cp_rank
+# Moved from megatron.bridge.models.hf_pretrained.utils; originally from
+# https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/08035723e7a86f94fc54a7f4473bd0519f2ac941/src/megatron/bridge/models/hf_pretrained/utils.py
+# Source license: Apache-2.0.
+def is_safe_repo(hf_path: str, trust_remote_code: bool | None) -> bool:
+    """Enable Hugging Face remote code only when explicitly requested.
+
+    Args:
+        hf_path: Hugging Face model or dataset repository identifier.
+        trust_remote_code: Explicit trust setting; None disables remote code.
+
+    Returns:
+        Whether remote code execution should be enabled.
+    """
+    logger = logging.getLogger(__name__)
+    if trust_remote_code is not None:
+        if trust_remote_code is False:
+            logger.warning(
+                "`trust_remote_code=False`. Remote code may not be executed. "
+                "Set `trust_remote_code=True` only if you fully trust the Hugging Face repository."
+            )
+        return trust_remote_code
+
+    logger.warning(
+        "`trust_remote_code` was not explicitly set for %s. Remote code execution is disabled by default. "
+        "Set `trust_remote_code=True` only if you fully trust the Hugging Face repository.",
+        hf_path,
+    )
+    return False
 
 
 def extract_expert_number_from_param(param_name: str) -> int:

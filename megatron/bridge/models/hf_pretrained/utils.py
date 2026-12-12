@@ -14,43 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
+from megatron.bridge.utils.common import is_safe_repo
 
-logger = logging.getLogger(__name__)
-
-
-def is_safe_repo(hf_path: str, trust_remote_code: bool | None) -> bool:
-    """
-    Decide whether remote code execution should be enabled for a Hugging Face
-    model or dataset repository.
-
-    This function follows two rules:
-        1. If `trust_remote_code` is explicitly provided (True/False), its value
-            takes precedence.
-        2. If `trust_remote_code` is None, remote code execution is disabled.
-
-    Args:
-        hf_path (str):
-            The Hugging Face repository identifier (e.g., "org/model_name").
-        trust_remote_code (bool | None):
-            If True, always allow remote code execution.
-            If False, always disable it.
-            If None, disable remote code execution.
-
-    Returns:
-        bool: Whether remote code execution should be enabled.
-    """
-    if trust_remote_code is not None:
-        if trust_remote_code is False:
-            logger.warning(
-                "`trust_remote_code=False`. Remote code may not be executed. "
-                "Set `trust_remote_code=True` only if you fully trust the Hugging Face repository."
-            )
-        return trust_remote_code
-
-    logger.warning(
-        "`trust_remote_code` was not explicitly set for %s. Remote code execution is disabled by default. "
-        "Set `trust_remote_code=True` only if you fully trust the Hugging Face repository.",
-        hf_path,
-    )
-    return False
+__all__ = ["is_safe_repo"]

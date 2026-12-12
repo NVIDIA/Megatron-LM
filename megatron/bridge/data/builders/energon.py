@@ -29,7 +29,7 @@ from megatron.bridge.data.base import (
     DatasetConfig,
     validate_declarative_mapping,
 )
-from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
+from megatron.bridge.utils.common import is_safe_repo
 
 
 def _validate_hf_path(path: str, *, field_name: str) -> None:

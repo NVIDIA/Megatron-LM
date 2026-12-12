@@ -26,7 +26,7 @@ from transformers import AutoProcessor
 
 from megatron.bridge.data.base import DatasetBuildContext, DatasetConfig
 from megatron.bridge.data.datasets.direct_sft import DirectSFTDataset
-from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
+from megatron.bridge.utils.common import is_safe_repo
 
 _MOCK_RESPONSE_VOCABULARY = (
     "the a is was are were have has had do does did will would could should "
