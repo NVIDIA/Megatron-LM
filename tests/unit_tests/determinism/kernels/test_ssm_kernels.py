@@ -341,15 +341,20 @@ def test_batch_invariant_decode_step_replays():
     )
 
 
+# A per-channel D (D_has_hdim) only changes which D element each lane loads, so its layout is
+# replayed at a small batch.
+@pytest.mark.parametrize(
+    "batch, D_has_hdim", [(256, False), (8, True)], ids=["per_head_D", "per_channel_D"]
+)
 @pytest.mark.parametrize(
     "seq_len,state_dtype", [(1, torch.float32), (4, torch.bfloat16)], ids=["fp32-step", "bf16-spec"]
 )
 @pytest.mark.single_rank
-def test_selective_state_update_replays(seq_len, state_dtype):
+def test_selective_state_update_replays(batch, D_has_hdim, seq_len, state_dtype):
     from megatron.core.ssm.ops.mamba2.mamba_ssm import selective_state_update
 
     seeded()
-    batch, nheads, headdim, dstate, ngroups = 256, 32, 64, 128, 1
+    nheads, headdim, dstate, ngroups = 32, 64, 128, 1
     state = torch.randn(batch, nheads, headdim, dstate, device="cuda", dtype=state_dtype)
     step_shape = (batch,) if seq_len == 1 else (batch, seq_len)
     snapshots = (
@@ -370,7 +375,12 @@ def test_selective_state_update_replays(seq_len, state_dtype):
     )
     Bm = torch.randn(*step_shape, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
     Cm = torch.randn(*step_shape, ngroups, dstate, device="cuda", dtype=torch.bfloat16)
-    D = torch.randn(nheads, device="cuda").unsqueeze(-1).expand(nheads, headdim)
+    # The mixer broadcasts a per-head D over headdim, or passes one D per channel when D_has_hdim.
+    D = (
+        torch.randn(nheads, headdim, device="cuda")
+        if D_has_hdim
+        else torch.randn(nheads, device="cuda").unsqueeze(-1).expand(nheads, headdim)
+    )
     dt_bias = (torch.rand(nheads, device="cuda") - 4.0).unsqueeze(-1).expand(nheads, headdim)
 
     def fn(state, x, dt, A, Bm, Cm, D, dt_bias, snapshots):
