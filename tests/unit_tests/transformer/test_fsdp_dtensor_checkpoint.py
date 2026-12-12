@@ -64,6 +64,8 @@ from megatron.core.transformer.fsdp_dtensor_checkpoint import (
     validate_fsdp_dtensor_model_load,
 )
 
+pytestmark = pytest.mark.single_rank
+
 
 # ============================================================================
 # Test the slice/path helpers shared by the SwiGLU, GDN and MLA handlers
@@ -783,6 +785,7 @@ class _MTPLayer(torch.nn.Module):
     def __init__(self, mtp_layer_pattern=None):
         super().__init__()
         self.mtp_layer_pattern = mtp_layer_pattern
+        self.is_hybrid_mtp = mtp_layer_pattern is not None
         self.mtp_model_layer = torch.nn.Module()
 
 

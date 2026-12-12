@@ -1,11 +1,11 @@
-<!---
+{/*
    Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
    NVIDIA CORPORATION and its licensors retain all intellectual property
    and proprietary rights in and to this software, related documentation
    and any modifications thereto. Any use, reproduction, disclosure or
    distribution of this software and related documentation without an express
    license agreement from NVIDIA CORPORATION is strictly prohibited.
--->
+*/}
 
 # Migrate from GPTModel to HybridModel
 
@@ -46,7 +46,8 @@ the first `-` or `E`. Source GPT layer 1 maps to the next pair, and so on.
 The pattern can also describe execution layout. A `|` marks a pipeline segment
 boundary, and `/` introduces a repeated Multi-Token Prediction (MTP) pattern.
 For example, `*-*-|*-*-` places four GPT-equivalent blocks across two pipeline
-segments. Separators do not count as layers.
+segments. Separators do not count as layers. Square brackets mark which layers
+the EP-overlap scheduler runs together. See [Bracketed layer groups](#bracketed-layer-groups).
 
 HybridModel provides the following benefits:
 
@@ -67,6 +68,33 @@ These capabilities do not imply an automatic throughput or quality improvement.
 An architecture-preserving `*-` or `*E` migration should be validated for
 numerical equivalence, and a pattern that adds another layer family should be
 treated as a new architecture and benchmarked independently.
+
+### Bracketed layer groups
+
+With `--overlap-moe-expert-parallel-comm`, square brackets mark consecutive
+layers that share one 1F1B schedule entry. For example, `[M*E]` groups Mamba,
+attention and MoE so the scheduler can overlap one microbatch's MoE all-to-all
+with another microbatch's compute. An unbracketed layer gets its own entry.
+
+`[*E][*E]` and `*E*E` both register four physical layers under `decoder.layers`.
+They have the same eager forward path, module names and layer numbers. You can
+load a checkpoint saved with either pattern into the other and use different
+groupings on the trainer and receiver during live weight refit. FP8 layer ranges
+and hash-routed MoE thresholds refer to the physical layer numbers.
+
+Groups have the following constraints:
+
+- A group cannot be empty or nested, cannot span a `|` pipeline boundary, and
+  cannot appear in an MTP pattern.
+- An MoE layer must be the last layer of its group.
+- EP overlap requires built-in layers. It does not support MTP, mHC connections,
+  wide residual streams or MoE shortcut connections.
+
+Code that reads a pattern segment parses it with `HybridLayerPattern.parse()`.
+`layers` lists one symbol per physical layer, and `schedule_group_sizes` lists
+the number of layers in each schedule entry. `validate_segment_layers()` and
+`select_pipeline_segment()` return one layer config per physical layer, so their
+callers do not handle brackets.
 
 ## 2. How to Convert a Checkpoint
 
@@ -178,11 +206,11 @@ the loader rejects a pattern that:
 The checkpoint's `num_layers` must equal the number of `*` positions in the
 pattern; a mismatch is rejected.
 
-```{warning}
+<Warning>
 Optimizer translation covers the Adam moments and fp32 master params. Pass
 `--no-load-optim` for a weights-only load. Use `--finetune` when iteration,
 scheduler, RNG, and rerun state should restart instead of resume.
-```
+</Warning>
 
 ### Option B: Convert offline with `gpt_hybrid_conversion.py`
 
@@ -221,13 +249,13 @@ gathers full logical tensors on CPU, so the host must have enough memory for the
 unsharded source and target model state dicts. Always use a target directory
 that is different from the source directory.
 
-```{warning}
+<Warning>
 This is a weights conversion, not a resumable full training-state conversion.
 Sharded optimizer, RNG, rerun, and Transformer Engine `_extra_state` tensors are
 not converted. Some non-tensor entries can remain in `common.pt`, but they do
 not constitute a converted optimizer or RNG state. Start the converted model
 with a fresh optimizer and RNG state.
-```
+</Warning>
 
 #### Run the conversion
 
@@ -318,11 +346,11 @@ Keep the existing architecture, optimizer, precision, data, and basic
 TP/DP/EP/CP arguments unless this guide identifies a required change. Review
 pattern-driven pipeline layout and GPT-specific dataset features separately.
 
-```{warning}
+<Warning>
 `pretrain_hybrid.py` does not select `GPTFIMDataset` when `--fim-data` is set.
 A GPT training workflow that uses fill-in-the-middle data needs a custom dataset
 path or equivalent Hybrid entry-point support before migration.
-```
+</Warning>
 
 With an empty `--load` directory, `--pretrained-checkpoint` loads the pretrained
 weights with finetuning semantics: iteration starts at zero and RNG state is not
@@ -366,12 +394,24 @@ remove `--decoder-first-pipeline-num-layers` and
 `--decoder-last-pipeline-num-layers`. Express virtual-pipeline segmentation
 with additional pipe-delimited segments instead.
 
-The declarative `HybridModelBuilder` currently rejects virtual pipeline
-parallelism. Pipe-defined virtual stages are supported by the
-`pretrain_hybrid.py` CLI builder, but custom builder users must avoid VPP or use
-a path that explicitly supports it.
+For Python-defined architectures, `HybridModelBuilder` accepts
+`hybrid_layer_config_list` with `PipelineSplit` markers and a matching PP/VPP
+topology. If a CLI entry point supplies the layer list after argument validation,
+set `parser.set_defaults(is_hybrid_model=True)` in its extra argument provider so
+validation allows uneven pipeline splits. Configure VPP explicitly with
+`--num-virtual-stages-per-pipeline-rank`; do not infer it with
+`--num-layers-per-virtual-pipeline-stage`. Core validates the markers against
+the configured topology. GPT checkpoint translation still requires a pattern.
 
 ### Update custom providers and conversion mappings
+
+For mHC training, Hybrid layers and the nested layers of Hybrid MTP stacks can
+participate in Transformer Engine CUDA graphs. The wrapped layer determines the
+applicable capture scope, while the wrapper supplies the expanded residual-stream
+input and preserves mHC mixing across capture and replay. Full-iteration training
+graphs use the existing training runner. See the
+[mHC CUDA graph configuration](features/cuda_graph.md#mhc-training) for supported
+scopes, static MoE requirements, and feature restrictions.
 
 Custom providers and conversion mappings also need to account for these API and
 state-dict differences:

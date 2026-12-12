@@ -15,7 +15,8 @@
 """Distributed tensor buffers for Megatron-FSDP."""
 
 import dataclasses
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -24,9 +25,14 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 from torch.distributed.tensor.placement_types import Placement
 
+from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
-from .placement import BlockAtomic, TensorAtomic
+from .placement import BlockAtomic, ShardLayout, TensorAtomic
 from .range import Range, intersect_ranges
+from .uneven_all_gather import symmetric_all_gather
+
+if TYPE_CHECKING:
+    from .quantized_dbuffer import QuantizedDBuffer
 
 
 @dataclasses.dataclass(frozen=True)
@@ -36,7 +42,7 @@ class _OwnedRange:
     buffer_relative_offset: int
 
 
-def _validate_placements(placements: Iterable[Placement]) -> None:
+def _validate_placements(placements: Sequence[Placement]) -> None:
     """Validate DBuffer placements form a supported contiguous local layout."""
     seen_shard = False
     for placement in placements:
@@ -137,10 +143,11 @@ class DBuffer:
         device: torch.device | str,
         *,
         block_size: int = 1,
+        shard_layout: ShardLayout = ShardLayout.PADDED,
     ) -> "DBuffer":
         """Build a RowAtomic or BlockAtomic layout and allocate its local buffer.
 
-        For TensorAtomic, use ``GlobalLayout.build_for_tensor_atomic`` and pass
+        For TensorAtomic, use ``layout_builder.build_for_tensor_atomic`` and pass
         the resulting layout to the DBuffer constructor.
 
         Args:
@@ -150,9 +157,12 @@ class DBuffer:
             dtype: Dtype for the local buffer.
             device: Device for the local buffer.
             block_size: Number of consecutive rows kept together on one rank.
+            shard_layout: ``ShardLayout.PADDED`` pads to equal segments;
+                ``ShardLayout.UNPADDED`` packs without padding into
+                generally unequal segments.
         """
-        layout = GlobalLayout.build_for_row_atomic(
-            tensor_shapes, dp_size=mesh.size(), block_size=block_size
+        layout = layout_builder.build_row_atomic_layout(
+            tensor_shapes, dp_size=mesh.size(), block_size=block_size, shard_layout=shard_layout
         )
         return cls(mesh, placements, layout, dtype, device)
 
@@ -172,6 +182,15 @@ class DBuffer:
         return hasattr(symm_mem, "is_symm_mem_tensor") and symm_mem.is_symm_mem_tensor(
             self.local_buffer
         )
+
+    @property
+    def is_allocated(self) -> bool:
+        """Whether the local buffer has backing storage.
+
+        ``release_storage()`` clears this and ``reallocate_storage()`` restores it.
+        Empty local buffers are always allocated.
+        """
+        return self.local_buffer.numel() == 0 or self.local_buffer.untyped_storage().nbytes() > 0
 
     def reallocate_storage(self) -> None:
         """Restore the local buffer's backing storage to its logical size."""
@@ -194,6 +213,37 @@ class DBuffer:
 
     def _resize_storage(self, numel: int) -> None:
         self.local_buffer.untyped_storage().resize_(numel * self.local_buffer.element_size())
+
+    def _peer_chunks(
+        self, buffer: "DBuffer", placements: Iterable[Placement], mesh_axis: int
+    ) -> list[torch.Tensor]:
+        """Slice ``buffer`` into each peer's range under ``placements`` along ``mesh_axis``.
+
+        Peers are the ranks of this rank's ``mesh_axis`` process group, in group-rank order.
+        """
+        placements = tuple(placements)
+        ranges = [
+            self.layout.get_rank_range(self.mesh, placements, peer)
+            for peer in dist.get_process_group_ranks(self.mesh.get_group(mesh_axis))
+        ]
+        local_buffer = buffer.local_buffer
+        start = buffer.offset
+        end = start + local_buffer.numel()
+
+        def _is_ranges_contiguous(parts: list[Range]) -> bool:
+            """Whether ``parts``, in order, cover ``[start, end)`` back to back."""
+            offset = start
+            for part in parts:
+                if part.start != offset:
+                    return False
+                offset += part.numel
+            return offset == end
+
+        # Peer ranges tile the buffer in process-group order, so one split replaces per-peer
+        # narrow calls. Behavior-preserving; see https://github.com/NVIDIA/Megatron-LM/pull/10146.
+        if _is_ranges_contiguous(ranges):
+            return list(local_buffer.split([part.numel for part in ranges]))
+        return [local_buffer.narrow(0, part.start - start, part.numel) for part in ranges]
 
     def _get_owned_range(self, tensor_index: int) -> _OwnedRange | None:
         """Return this buffer's owned range for logical tensor ``tensor_index``."""
@@ -257,6 +307,17 @@ class DBuffer:
         buffer.local_buffer = local_buffer
         return buffer
 
+    def can_redistribute_locally(self, placements: Iterable[Placement]) -> bool:
+        """Whether a local view preserves the values required by the target placements.
+
+        Singleton axes need no communication. On larger axes, only unchanged
+        placements and Replicate-to-Shard transitions preserve values through a view.
+        """
+        return all(
+            old == new or self.mesh.size(axis) == 1 or (old.is_replicate() and new.is_shard())
+            for axis, (old, new) in enumerate(zip(self.placements, placements, strict=True))
+        )
+
     def view(self, placements: Iterable[Placement]) -> "DBuffer":
         """View a contained local range with the requested ``placements``.
 
@@ -284,6 +345,13 @@ class DBuffer:
             self.layout,
         )
 
+    def is_alias_of(self, other: "DBuffer | QuantizedDBuffer") -> bool:
+        """Whether local buffers share storage; different representations never alias."""
+        return (
+            isinstance(other, DBuffer)
+            and self.local_buffer.untyped_storage() is other.local_buffer.untyped_storage()
+        )
+
     @classmethod
     def distribute_tensors(
         cls,
@@ -301,7 +369,7 @@ class DBuffer:
             mesh: Device mesh whose dimensions correspond to ``placements``.
             placements: Per-mesh-axis DBuffer placements.
             layout: Prebuilt layout matching the input tensor shapes and order. If
-                omitted, build a RowAtomic layout. Use the GlobalLayout builders
+                omitted, build a RowAtomic layout. Use the functions in ``layout_builder``
                 to supply a TensorAtomic or BlockAtomic layout.
 
         Returns:
@@ -319,7 +387,7 @@ class DBuffer:
 
         tensor_shapes = tuple(tensor.shape for tensor in tensors)
         if layout is None:
-            layout = GlobalLayout.build_for_row_atomic(tensor_shapes, dp_size=mesh.size())
+            layout = layout_builder.build_for_row_atomic(tensor_shapes, dp_size=mesh.size())
         elif layout.tensor_shapes != tensor_shapes:
             raise ValueError("Layout tensor shapes must match the input tensors in order.")
         buffer = cls(
@@ -466,7 +534,7 @@ class DBuffer:
                 raise ValueError(f"allgather() requires a Shard placement on axis {axis}.")
             placements[axis] = Replicate()
         out = self._create_or_validate_out(out, placements=placements)
-        local_buffer = self.local_buffer
+        inp: DBuffer = self
         placements = list(self.placements)
         # DBuffer requires sharded axes to form a suffix (see _validate_placements).
         # GlobalLayout.get_local_range() partitions the global buffer from the last
@@ -485,34 +553,28 @@ class DBuffer:
         # the combined process group's lifetime and cleanup. Revisit this as a
         # potential performance optimization.
         for axis in axes:
+            input_placements = tuple(placements)
             placements[axis] = Replicate()
             view = out.view(placements)
             group = self.mesh.get_group(axis)
             if self.layout.has_equal_shard_sizes:
                 # Symmetric-memory registration is scoped to the collective's process
-                # group, so rendezvous the output on the same mesh axis as the all-gather.
+                # group, so rendezvous both buffers on the all-gather's mesh axis.
                 if out.is_symmetric_memory:
                     out.rendezvous(axis)
+                if inp.is_symmetric_memory:
+                    inp.rendezvous(axis)
                 dist.all_gather_into_tensor(
-                    output_tensor=view.local_buffer, input_tensor=local_buffer, group=group
+                    output_tensor=view.local_buffer, input_tensor=inp.local_buffer, group=group
+                )
+            elif out.is_symmetric_memory:
+                symmetric_all_gather(
+                    inp.local_buffer, out.local_buffer, inp.offset - out.offset, group
                 )
             else:
-                # Uneven all_gather uses grouped NCCL broadcasts, which cannot use
-                # symmetric-memory kernels: https://github.com/pytorch/pytorch/issues/198344.
-                if out.is_symmetric_memory:
-                    raise NotImplementedError(
-                        "Symmetric-memory allgather() requires equal shard sizes."
-                    )
-                # Unequal segments only arise with TensorAtomic on a 1-D mesh, so ``view``
-                # spans the whole global buffer and the layout's rank segments index it.
-                chunks = [
-                    view.local_buffer.narrow(
-                        0, self.layout.rank_to_offset[rank], self.layout.rank_size(rank)
-                    )
-                    for rank in range(self.layout.dp_size)
-                ]
-                dist.all_gather(chunks, local_buffer, group=group)
-            local_buffer = view.local_buffer
+                chunks = self._peer_chunks(view, input_placements, axis)
+                dist.all_gather(chunks, inp.local_buffer, group=group)
+            inp = view
         return out
 
     def allreduce(self, mesh_axis: int, *, out: "DBuffer | None" = None) -> "DBuffer":
@@ -567,14 +629,7 @@ class DBuffer:
                 output=out.local_buffer, input=self.local_buffer, op=reduce_op, group=group
             )
         else:
-            # Non-uniform segments: the Partial input spans the whole global
-            # buffer (without padding), so the layout's rank segments index it directly.
-            chunks = [
-                self.local_buffer.narrow(
-                    0, self.layout.rank_to_offset[rank], self.layout.rank_size(rank)
-                )
-                for rank in range(self.layout.dp_size)
-            ]
+            chunks = self._peer_chunks(self, placements, axis)
             dist.reduce_scatter(out.local_buffer, chunks, op=reduce_op, group=group)
 
         if self.is_symmetric_memory and partial_placement.reduce_op == "avg":

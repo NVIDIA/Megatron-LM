@@ -18,23 +18,47 @@ import dataclasses
 import functools
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 from torch import nn
 from torch.distributed import DeviceMesh
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
-from .context import FsdpContext, current_fully_shard_context
+from .context import FsdpContext
+from .mesh_utils import MeshAxis, mesh_axis_index
 from .module import FsdpModule
-from .schedule import SchedulePolicy
+from .placement import ShardLayout
+from .schedule_policy import SchedulePolicy
 
-# TODO(wujingyue): Separate fully_shard_context from FsdpContext in a follow-up PR.
-# Scope management and shared runtime state are separate responsibilities (SRP):
-# https://blog.cleancoder.com/uncle-bob/2014/05/08/SingleReponsibilityPrinciple.html
-# Keep this alias for now to avoid changing callers and limit this PR's scope.
-fully_shard_context = FsdpContext
+_FSDP_CONTEXT = ContextVar[FsdpContext | None]("mfsdp_context", default=None)
 
-MeshAxis = int | str
+
+@contextmanager
+def fully_shard_context(context: FsdpContext) -> Iterator[FsdpContext]:
+    """Activate ``context`` for FSDP construction, finalizing it on successful exit."""
+    if _FSDP_CONTEXT.get() is not None:
+        raise RuntimeError("fully_shard_context does not support nesting.")
+    if context.is_finalized:
+        raise RuntimeError("Cannot enter fully_shard_context after construction is finalized.")
+    token = _FSDP_CONTEXT.set(context)
+    try:
+        yield context
+        context.finalize()
+    finally:
+        _FSDP_CONTEXT.reset(token)
+
+
+def current_fully_shard_context() -> FsdpContext | None:
+    """Return the innermost active ``fully_shard_context``, or ``None``.
+
+    Read-only counterpart of :func:`fully_shard_context`: it never creates, joins, or
+    finalizes a context, and returns ``None`` whenever no ``fully_shard_context`` scope is
+    active. Callers that must share one context -- for example per-chunk wrappers built by
+    a single wrap call -- use it to join the caller's ambient context instead of opening a
+    second one.
+    """
+    return _FSDP_CONTEXT.get()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,9 +92,9 @@ def fully_shard(
     mesh: DeviceMesh,
     placements: Placements,
     mixed_precision_policy: MixedPrecisionPolicy | None = None,
-    grad_divisor: int = 1,
+    grad_scale: float = 1.0,
     schedule_policy: SchedulePolicy = SchedulePolicy(),
-    register_hooks: bool = True,
+    shard_layout: ShardLayout = ShardLayout.PADDED,
 ) -> None:
     """Apply FSDP to a module in place.
 
@@ -79,12 +103,13 @@ def fully_shard(
 
     Args:
         module: Module whose currently unowned parameters are managed by FSDP.
-        mesh: Parent device mesh containing the data-parallel axes.
+        mesh: Parent device mesh containing the data-parallel axes. With symmetric memory,
+            the mesh provider must initialize each data-parallel NCCL communicator before
+            construction, for example with a barrier on each mesh-axis group.
         placements: Parameter, gradient, and optimizer placements.
         mixed_precision_policy: Optional precision policy. Defaults to FP32 main weights
             and parameter-dtype main gradients.
-        grad_divisor: Additional divisor applied to the reduced gradient, on top of the
-            averaging the mesh already performs. Defaults to 1, which is correct whenever
+        grad_scale: Multiplier applied after mesh averaging. Defaults to 1, which is correct when
             each mesh rank contributes exactly one term to the gradient.
 
             Expert parallelism is the motivating case. A rank's experts process tokens
@@ -92,13 +117,18 @@ def fully_shard(
             pass routes those tokens' gradients back, so a rank's expert gradient already
             sums over ``ep_size`` ranks' data before any reduction happens. Averaging over
             the expert-data-parallel mesh alone therefore divides by too little, and
-            ``grad_divisor=ep_size`` makes up the difference. Dense parameters see only
-            their own rank's tokens and need no divisor.
-        schedule_policy: Communication scheduling policy for this FSDP module.
-        register_hooks: Whether to register the automatic forward and backward execution
-            hooks on ``module``. Disable this when an external scheduler invokes the
-            corresponding FSDP lifecycle methods explicitly. The state-dict safety hook
-            is registered independently.
+            ``grad_scale=1 / ep_size`` makes up the difference. Dense parameters see only
+            their own rank's tokens and need no additional scaling.
+
+            For per-token loss, ``grad_scale=mesh.size()`` cancels mesh averaging
+            so gradients are summed. Normalize once by the global token count after
+            accumulating all microbatches and before clipping or updating weights.
+        schedule_policy: Prefetching, execution-hook, and gradient-completion policy
+            for this FSDP module.
+        shard_layout: How RowAtomic/BlockAtomic parameter groups are split across ranks.
+            ``ShardLayout.PADDED`` (default) pads every group to equal shards;
+            ``ShardLayout.UNPADDED`` packs each group without padding and splits it at row
+            boundaries (32-row block boundaries for MXFP8) into generally unequal shards.
     """
     if isinstance(module, FsdpModule):
         raise ValueError("This module is already managed by FSDP.")
@@ -126,10 +156,10 @@ def fully_shard(
             main_grad_placements=tuple(placements.gradient),
             main_weight_placements=tuple(placements.optimizer),
             mixed_precision_policy=mixed_precision_policy,
-            grad_divisor=grad_divisor,
+            grad_scale=grad_scale,
             schedule_policy=schedule_policy,
             use_symmetric_memory=context.use_symmetric_memory,
-            register_hooks=register_hooks,
+            shard_layout=shard_layout,
         )
     except Exception:
         module.__class__ = original_cls
@@ -138,7 +168,7 @@ def fully_shard(
 
 def _validate_dp_axes(mesh: DeviceMesh, dp_axes: Sequence[MeshAxis]) -> None:
     """Validate the parent mesh's data-parallel axes."""
-    normalized_dp_axes = tuple(_axis_index(mesh, axis) for axis in dp_axes)
+    normalized_dp_axes = tuple(mesh_axis_index(mesh, axis) for axis in dp_axes)
     if len(set(normalized_dp_axes)) != len(normalized_dp_axes):
         raise ValueError(f"Data-parallel axes must be distinct, got {dp_axes!r}.")
     if normalized_dp_axes != tuple(sorted(normalized_dp_axes)):
@@ -147,43 +177,6 @@ def _validate_dp_axes(mesh: DeviceMesh, dp_axes: Sequence[MeshAxis]) -> None:
         raise NotImplementedError(
             "MFSDP currently requires dp_axes to match every mesh axis in mesh order."
         )
-
-
-def _axis_index(mesh: DeviceMesh, axis: MeshAxis) -> int:
-    if isinstance(axis, int):
-        axis_index = axis
-        if axis_index < 0:
-            axis_index += mesh.ndim
-        if axis_index < 0 or axis_index >= mesh.ndim:
-            raise ValueError(f"Mesh axis {axis} is out of bounds for mesh ndim {mesh.ndim}.")
-        return axis_index
-
-    dim_names = mesh.mesh_dim_names
-    if dim_names is None or axis not in dim_names:
-        raise ValueError(f"Mesh axis {axis!r} is not present in mesh dim names {dim_names}.")
-    return dim_names.index(axis)
-
-
-@contextmanager
-def microbatch(context: FsdpContext, is_last: bool) -> Iterator[None]:
-    """Mark an FSDP microbatch as the last accumulation microbatch.
-
-    At present, this is only needed for HSDP/HFSDP gradient accumulation, so
-    FSDP finalizes gradients only on the last backward. Plain all-``Shard(0)`` data
-    parallelism finalizes gradients on every backward and does not need it.
-
-    Args:
-        context: FSDP context whose roots should use this microbatch state.
-        is_last: Whether forwards in this scope are for the last microbatch.
-    """
-    context.ensure_finalized()
-    previous_state = context.is_last_microbatch
-    context.is_last_microbatch = is_last
-
-    try:
-        yield
-    finally:
-        context.is_last_microbatch = previous_state
 
 
 def _attach_mixin(module: nn.Module) -> None:
