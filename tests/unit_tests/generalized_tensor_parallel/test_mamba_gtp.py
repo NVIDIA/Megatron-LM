@@ -19,7 +19,10 @@ if not HAVE_GTP:
 
 from transformer_engine.pytorch import fp8_autocast, fp8_model_init
 
-from megatron.core.tensor_parallel.generalized_tensor_parallelism import GTPShardedParam
+from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+    GTPShardedParam,
+    reset_gtp_state,
+)
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _assert_loss_trajectories_match,
     _requires_mxfp8,
@@ -171,7 +174,7 @@ def _worker_mamba_gtp_correctness(rank, world_size, port):
                     p.grad.zero_()
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    reset_gtp_state()
     FP8GlobalStateManager.reset()
 
     # -------------------------------------------------------------------------
@@ -233,7 +236,7 @@ def _worker_mamba_gtp_correctness(rank, world_size, port):
                     p.grad.zero_()
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    reset_gtp_state()
     FP8GlobalStateManager.reset()
 
     # -------------------------------------------------------------------------
@@ -318,7 +321,7 @@ def _worker_mamba_gtp_correctness(rank, world_size, port):
 
     ps.destroy_model_parallel()
     ps.initialize_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    reset_gtp_state()
     FP8GlobalStateManager.reset()
 
     # -------------------------------------------------------------------------

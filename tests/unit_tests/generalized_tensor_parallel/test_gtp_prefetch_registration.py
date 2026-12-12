@@ -63,12 +63,13 @@ def test_conflicting_membership_is_atomic():
     assert not hasattr(second, "_gtp_prefetch_chain_name")
 
 
-@pytest.mark.parametrize(
-    "state", ["_gtp_chain_classified", "prefetch_initialized", "_recompute_initialized"]
-)
+@pytest.mark.parametrize("state", ["classified", "fwd", "recompute"])
 def test_registration_rejects_initialized_weights(state):
     weight = _weight()
-    setattr(weight, state, True)
+    if state == "classified":
+        weight._gtp_chain_classified = True
+    else:  # already used on its chain: it owns a position and gather buffers there
+        gtp._get_prefetch_chain(weight.chain_id).positions[(id(weight), state)] = 0
     with pytest.raises(RuntimeError, match="before classification"):
         register_prefetch_chain("late", [weight])
 
@@ -99,7 +100,7 @@ def test_separate_registrations_cannot_merge_process_groups():
     first, second = _weight(), _weight(group=object())
     register_prefetch_chain("same", [first])
     register_prefetch_chain("same", [second])
-    with pytest.raises(ValueError, match="mixes weight kinds or process groups"):
+    with pytest.raises(ValueError, match="mixes weight kinds, process groups"):
         gtp.classify_gtp_remat_chains(_model(first=first, second=second))
 
 
@@ -153,7 +154,6 @@ def test_same_logical_chain_splits_at_capture_boundary():
     assert attention.chain_id != embedding.chain_id
     assert gtp._chain_is_graphed(attention.chain_id)
     assert not gtp._chain_is_graphed(embedding.chain_id)
-    assert not embedding._need_weight_prefetch_bwd
 
 
 @pytest.mark.parametrize(
@@ -223,8 +223,8 @@ def test_registered_dense_chains_follow_execution_not_registration_order():
             output = layer(x, is_first_microbatch=True)
             torch.testing.assert_close(output, torch.nn.functional.linear(x, weight))
     for i in (0, 1):
-        assert layers[i].weight.next_w is layers[i + 2].weight
-        assert layers[i + 2].weight.prev_w is layers[i].weight
+        order = gtp._PREFETCH_CHAINS[layers[i].weight.chain_id].first_use_order["fwd"]
+        assert order == [layers[i].weight, layers[i + 2].weight]
     assert gtp.get_ag_stream(layers[0].weight.chain_id, group) is gtp.get_ag_stream(
         layers[1].weight.chain_id, group
     )
@@ -237,10 +237,16 @@ def test_registered_chain_buffers_do_not_alias():
     register_prefetch_chain("b", [second])
     gtp.classify_gtp_remat_chains(_model(first=first, second=second))
     assert gtp._stream_key(first.chain_id, None) == gtp._stream_key(second.chain_id, None)
-    for recompute in (False, True):
-        assert first._get_cache_key(
-            torch.bfloat16, True, False, recompute
-        ) != second._get_cache_key(torch.bfloat16, True, False, recompute)
+    # Each chain gathers into buffers of its own, even for identical shapes on one stream.
+    for kind in gtp._USE_KINDS:
+        first_chain = gtp._get_prefetch_chain(first.chain_id)
+        second_chain = gtp._get_prefetch_chain(second.chain_id)
+        first_chain.locate(first, kind)
+        second_chain.locate(second, kind)
+        assert (
+            first_chain.buffers[(id(first), kind)] is not second_chain.buffers[(id(second), kind)]
+        )
+    assert first._rs_cache_key(torch.float32) != second._rs_cache_key(torch.float32)
 
 
 @pytest.mark.parametrize("impl,scope", [("none", []), ("local", ["mamba"]), ("full_iteration", [])])
@@ -257,9 +263,9 @@ def test_model_initialization_registers_defaults_and_preserves_overrides(monkeyp
     calls = []
     original = gtp.register_prefetch_chain
 
-    def record(name, weights):
+    def record(name, weights, depth=1):
         calls.append(name)
-        return original(name, weights)
+        return original(name, weights, depth=depth)
 
     monkeypatch.setattr(gtp, "register_prefetch_chain", record)
     # Independently scheduled chunks need separate defaults; explicit overrides survive.
@@ -305,21 +311,6 @@ def test_model_initialization_registers_defaults_and_preserves_overrides(monkeyp
     assert gtp._chain_is_graphed(fc1[0].chain_id) == (impl == "full_iteration")
 
 
-def test_default_registration_preserves_chain_free_opt_out():
-    opted_out, peer = _weight(), _weight()
-    opted_out.prefetch_initialized = True
-    opted_out._need_weight_prefetch = False
-
-    gtp.classify_gtp_remat_chains(_model(opted_out=opted_out, peer=peer))
-
-    assert not hasattr(opted_out, "_gtp_prefetch_chain_name")
-    assert opted_out.chain_id == gtp.GTPChain.UNGRAPHED.value
-    assert opted_out.prefetch_initialized
-    assert not opted_out._need_weight_prefetch
-    assert peer._gtp_prefetch_chain_name == "default_dense"
-    assert peer.chain_id != opted_out.chain_id
-
-
 def test_default_registration_keeps_process_groups_separate():
     first, second = _weight(object()), _weight(object())
     gtp.classify_gtp_remat_chains(_model(first=first, second=second))
@@ -331,3 +322,38 @@ def test_default_registration_does_not_merge_with_user_chosen_name():
     register_prefetch_chain("default_dense", [first])
     gtp.classify_gtp_remat_chains(_model(first=first, second=second))
     assert first.chain_id != second.chain_id
+
+
+def test_default_chains_take_their_depth_from_the_config(monkeypatch):
+    monkeypatch.setattr(gtp.GTP_CONFIG, "prefetch_depth", 3)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "expert_prefetch_depth", 2)
+    expert_group = object()
+    dense = _weight()
+    fc1 = [_weight(expert_group, True) for _ in range(2)]
+    fc1[0].weight_list = fc1
+    gtp.classify_gtp_remat_chains(
+        _model(
+            **{
+                "decoder.layers.0.mixer.in_proj.weight": dense,
+                "decoder.layers.0.mlp.experts.linear_fc1.weight0": fc1[0],
+                "decoder.layers.0.mlp.experts.linear_fc1.weight1": fc1[1],
+            }
+        )
+    )
+    assert gtp._PREFETCH_CHAIN_METADATA[dense.chain_id].depth == 3
+    assert gtp._PREFETCH_CHAIN_METADATA[fc1[0].chain_id].depth == 2
+    assert gtp._get_prefetch_chain(fc1[0].chain_id).depth == 2
+
+
+@pytest.mark.parametrize("depth", [0, -1, 1.5, None])
+def test_invalid_depth(depth):
+    with pytest.raises(ValueError, match="depth"):
+        register_prefetch_chain("dense", [_weight()], depth=depth)
+
+
+def test_members_of_one_chain_share_its_depth():
+    first, second = _weight(), _weight()
+    register_prefetch_chain("deep", [first], depth=2)
+    register_prefetch_chain("deep", [second], depth=3)
+    with pytest.raises(ValueError, match="mixes"):
+        gtp.classify_gtp_remat_chains(_model(first=first, second=second))

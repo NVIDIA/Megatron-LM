@@ -25,6 +25,7 @@ from transformer_engine.pytorch import fp8_autocast
 
 from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
     GTPShardedParam,
+    reset_gtp_state,
     wait_for_gtp_grad_reduction_on_current_stream,
 )
 from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
@@ -191,7 +192,7 @@ def _worker_moe_egtp_correctness(rank, world_size, port):
                     p.grad.zero_()
 
     ps.destroy_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    reset_gtp_state()
     FP8GlobalStateManager.reset()
 
     # -------------------------------------------------------------------------
@@ -271,7 +272,7 @@ def _worker_moe_egtp_correctness(rank, world_size, port):
 
     ps.destroy_model_parallel()
     ps.initialize_model_parallel()
-    GTPShardedParam._chain_state.clear()
+    reset_gtp_state()
 
     # -------------------------------------------------------------------------
     # Compare per-step loss trajectories on rank 0
