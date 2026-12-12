@@ -408,15 +408,19 @@ class TestLogitRouterState:
         assert torch.equal(mask, torch.zeros_like(mask).scatter(1, ids, True))
 
     def test_hash_layer_checkpoint_without_bias(self):
-        """Hash layers in a logit-QB model have no learned bias to serialize."""
+        """Hash layers in a logit-QB model have no learned bias or QB state to serialize."""
         router = self.router()
         router.config.moe_num_hash_layers = 1
         router.config.hash_moe_vocab_size = 16
         router.set_layer_number(1)
         assert router.expert_bias is None
+        assert router.qb_histogram is None
+        assert router.qb_bin_bounds is None
+        assert router.qb_logit_span is None
         saved = router.state_dict()
         assert "logit_expert_bias" not in saved and "expert_bias" not in saved
-        router.load_state_dict(saved)
+        assert "logit_qb_bin_bounds" not in saved and "qb_bin_bounds" not in saved
+        router.load_state_dict(saved, strict=True)
 
     @pytest.mark.parametrize("virtual_experts", [False, True])
     def test_training_dispatch_probability_layout(self, virtual_experts):
