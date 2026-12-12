@@ -116,14 +116,15 @@ class MTPControllerMixin:
         return ep_size * etp_size > 1
 
     def _reset_mtp_step_state(self) -> None:
-        """Return the per-step speculative-decoding buffers to their idle state.
+        """Return the accepted-draft buffers to their idle state.
 
-        A completed step leaves no accepted drafts behind: every row of
-        `_accepted_tokens_per_request` is -1 and every accepted count is 0. The other MTP
-        buffers (sampled tokens, draft tokens, last-accepted indices) are rewritten for the
-        active rows before every read, so they carry no idle state. Anything that runs the
-        verify path outside a real step, such as CUDA-graph warmup on dummy requests, must
-        call this afterwards so that the next real step starts from the same state.
+        Idle means every row of `_accepted_tokens_per_request` is -1 and every accepted count is
+        0. Each verify step rewrites both buffers for its active rows (a prefill row gets -1 and
+        0), and every reader reads only those rows, so real steps need no reset. The other MTP
+        buffers (sampled tokens, draft tokens, last-accepted indices) are likewise rewritten for
+        the active rows before every read. Anything that runs the verify path outside a real
+        step, such as CUDA-graph warmup on dummy requests, must call this afterwards so that the
+        next real step starts from the idle state.
         """
         if not self.num_speculative_tokens:
             return
