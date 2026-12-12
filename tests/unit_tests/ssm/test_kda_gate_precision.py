@@ -188,6 +188,7 @@ def test_out_norm_bias_pre_hook_drops_only_that_key():
     _drop_unused_out_norm_bias(None, state_dict, prefix, {}, True, [], [], [])
 
 
+@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA KDA is not installed.")
 @pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
 def test_two_stage_out_norm_is_a_weight_only_rmsnorm(normalization):
     """Two-stage gates build out_norm as a weight-only RMSNorm whatever `normalization` says, and
@@ -221,6 +222,7 @@ def test_two_stage_out_norm_is_a_weight_only_rmsnorm(normalization):
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.skipif(not HAVE_FLA_KDA, reason="FLA KDA is not installed.")
 @pytest.mark.parametrize("nested", [False, True], ids=["layer", "in_parent"])
 def test_two_stage_loads_a_state_dict_with_the_old_out_norm_bias(nested):
     """A two-stage LayerNorm state dict saved before out_norm became weight-only carries an
