@@ -24,7 +24,7 @@ import torch
 import torch.distributed._symmetric_memory as symm_mem
 from torch import nn
 from torch.distributed import DeviceMesh
-from torch.distributed.tensor import Partial, Replicate
+from torch.distributed.tensor import DTensor, Partial, Replicate
 from torch.distributed.tensor.placement_types import Placement
 
 from ..mixed_precision import MixedPrecisionPolicy
@@ -34,7 +34,7 @@ from .dbuffer import DBuffer
 from .layout import GlobalLayout
 from .module_utils import copy_parameter_attributes, get_parameter_owner
 from .phase import Phase
-from .placement import BlockAtomic, RowAtomic, ShardLayout, TensorAtomic
+from .placement import BlockAtomic, RowAtomic, ShardLayout, TensorAtomic, to_dtensor_placements
 
 # HAVE_TE is a runtime flag, so mypy considers both branches and rejects their
 # different class definitions and function signatures. TYPE_CHECKING selects
@@ -212,6 +212,9 @@ class FsdpParameterGroup:
             use_symmetric_memory,
         )
         self.fsdp_parameters = self._build_fsdp_parameters(parameter_to_fqns)
+        self._sharded_parameter_to_index = {
+            parameter.sharded: index for index, parameter in enumerate(self.fsdp_parameters)
+        }
 
         # Building Parameter views requires live storage. Release temporary gather
         # storage afterward; replicated weights keep their persistent buffer.
@@ -435,7 +438,7 @@ class FsdpParameterGroup:
             setattr(parameter, _CONTAINING_PARAMETER_GROUP_ATTR, ref(self))
 
             sharded_parameter = nn.Parameter(
-                self.main_weight.get_dtensor(index), requires_grad=parameter.requires_grad
+                self.main_weight.get_tensor_view(index), requires_grad=parameter.requires_grad
             )
             copy_parameter_attributes(parameter, sharded_parameter)
             if main_grad_dtype:
@@ -834,7 +837,7 @@ class FsdpParameterGroup:
         """Attach the optimizer's gradient views to the sharded parameters."""
         assert self.pre_optimizer_main_grad is not None
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            fsdp_parameter.sharded.grad = self.pre_optimizer_main_grad.get_dtensor(index)
+            fsdp_parameter.sharded.grad = self.pre_optimizer_main_grad.get_tensor_view(index)
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:
@@ -845,3 +848,29 @@ def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGrou
     if parameter_group_ref is None:
         return None
     return parameter_group_ref()
+
+
+def as_dtensor(parameter: nn.Parameter, tensor: torch.Tensor | None = None) -> DTensor:
+    """Wrap the detached weight or a supplied local tensor using the parameter's layout.
+
+    ``tensor`` must be laid out like the parameter's local shard, e.g. elementwise optimizer
+    state such as Adam's ``exp_avg``. Factored state with a different shape is not supported.
+    """
+    group = get_containing_parameter_group(parameter)
+    index = group._sharded_parameter_to_index[parameter]
+    buffer = group.main_weight
+    if tensor is None:
+        tensor = parameter.detach()
+    elif tensor.shape != parameter.shape:
+        raise ValueError(
+            f"as_dtensor() expects a tensor shaped like the parameter's local shard "
+            f"{tuple(parameter.shape)}, got {tuple(tensor.shape)}."
+        )
+    return DTensor.from_local(
+        local_tensor=tensor,
+        device_mesh=buffer.mesh,
+        placements=to_dtensor_placements(buffer.placements),
+        run_check=False,
+        shape=buffer.layout.tensor_shapes[index],
+        stride=tensor.stride(),
+    )
