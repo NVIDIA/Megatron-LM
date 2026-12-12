@@ -38,7 +38,9 @@ def capture(args):
         raise ValueError('Lengths must exceed 32 and divide evenly into 2*CP chunks')
     bridge, cfg = model_config(args, sum(args.lengths))
     cfg.transformer.hidden_dropout = cfg.transformer.attention_dropout = 0.0
+    # Separate BSHD forwards and one packed forward must optimize the same token loss.
     cfg.transformer.moe_aux_loss_coeff = 0.0
+    cfg.transformer.moe_z_loss_coeff = None
     (model,) = bridge.get_model(cfg, wrap_with_ddp=False)
     model.train()
     groups = ProcessGroupCollection.use_mpu_process_groups()

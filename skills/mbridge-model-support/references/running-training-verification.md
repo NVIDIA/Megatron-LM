@@ -9,7 +9,9 @@ not download weights, create proxies, choose cluster resources, or tune toleranc
 The bundled `scripts/verify_layouts.py` isolates CP with TP=PP=EP=1. It captures
 logits, globally normalized masked loss, every trainable gradient, and one diagnostic
 AdamW update. It sums CP gradients explicitly; this does not validate native DDP or
-the production optimizer. Run native training separately.
+the production optimizer. It disables dropout, MoE load-balancing loss, and router
+Z-loss so separate BSHD forwards and one packed forward optimize the same masked
+token loss. Run native training separately with the recipe's auxiliary losses.
 
 From the repository root, set `HF_PATH` to the staged checkpoint and `RESULTS` to a
 fresh output directory on the training cluster:
@@ -72,7 +74,10 @@ preserves the recipe's initialization/resume policy and records per-rank batch
 hashes, native YAML configuration, full-precision callback metrics, scheduler progress, durable checkpoint
 events, and successful process completion. Its forward wrapper delegates model
 computation and loss to the recipe's existing forward step. Batch records cover
-`tokens`, `labels`, `loss_mask`, `position_ids`, and `cu_seqlens`. For vision-language
+`tokens`, `labels`, `loss_mask`, `position_ids`, and `cu_seqlens` during native
+training steps only; validation and test forwards do not consume training
+microbatch indices. Include an evaluation boundary in resume verification when
+the recipe enables evaluation. For vision-language
 or other additional inputs, extend model-owned recording to include media and
 external-loader state; text-field hashes alone cannot establish those identities.
 The current optimizer checks use native FusedAdam group step counters. An

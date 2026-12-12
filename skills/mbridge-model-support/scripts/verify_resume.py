@@ -53,6 +53,7 @@ def run(args):
         {**runtime_record(args), "config": config_record(yaml.safe_load(config_path.read_text()))},
     )
     counters = {}
+    recording_training = False
     stream = (args.output / f"batches-rank-{rank}.jsonl").open("x")
 
     class RecordingIterator:
@@ -89,7 +90,11 @@ def run(args):
             return sample
 
     def forward_step(data_iterator, model, *positional, **kwargs):
-        iterator = RecordingIterator(data_iterator) if data_iterator is not None else None
+        iterator = (
+            RecordingIterator(data_iterator)
+            if recording_training and data_iterator is not None
+            else data_iterator
+        )
         return original_step(iterator, model, *positional, **kwargs)
 
     events = (args.output / f"events-rank-{rank}.jsonl").open("x")
@@ -124,7 +129,13 @@ def run(args):
                 finetune=cfg.checkpoint.finetune,
             )
 
+        def on_train_step_start(self, context):
+            nonlocal recording_training
+            recording_training = True
+
         def on_train_step_end(self, context):
+            nonlocal recording_training
+            recording_training = False
             losses = {key: float(value) for key, value in context.loss_dict.items()}
             self.emit(
                 "step",
