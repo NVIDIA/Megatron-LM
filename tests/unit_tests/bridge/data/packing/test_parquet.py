@@ -23,6 +23,7 @@ and the validate_row helper.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -178,6 +179,79 @@ def test_packing_bounds_and_string_metadata(tmp_path):
     config.validate()
     builder = GPTSFTDatasetBuilder(config, _make_tokenizer_mock())
     assert builder.pack_metadata == tmp_path / "metadata.json"
+
+
+def test_automatic_chat_packing_uses_split_local_template(tmp_path, monkeypatch):
+    import torch
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from megatron.bridge.data.base import DatasetBuildContext
+    from megatron.bridge.data.builders import gpt_sft
+    from megatron.bridge.data.conversation_processing import get_processor_tokenizer
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+    from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
+
+    template = (
+        "{% for message in messages %}{% if message['role'] == 'assistant' %}"
+        "{% generation %}{{ 'original ' + message['content'] }}{% endgeneration %}"
+        "{% else %}{{ message['content'] + ' ' }}{% endif %}{% endfor %}"
+    )
+    override = template.replace("original", "override")
+    backend = Tokenizer(
+        models.WordLevel(
+            {"[UNK]": 0, "[EOS]": 1, "hello": 2, "answer": 3, "original": 4, "override": 5},
+            unk_token="[UNK]",
+        )
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    raw = PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="[UNK]",
+        eos_token="[EOS]",
+        pad_token="[EOS]",
+        chat_template=template,
+    )
+    tokenizer_path = tmp_path / "tokenizer"
+    raw.save_pretrained(tokenizer_path)
+    tokenizer = MegatronTokenizerText(
+        str(tokenizer_path), {"library": "huggingface", "chat_template": template}
+    )
+    conversation = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    for split in ("training", "validation"):
+        (tmp_path / f"{split}.jsonl").write_text(json.dumps({"messages": conversation}) + "\n")
+    # Each rank owns a separate temporary dataset and its automatic-packing artifacts.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(gpt_sft, "get_rank_safe", lambda: 0)
+    config = gpt_sft.GPTSFTDatasetConfig(
+        dataset_root=str(tmp_path),
+        seq_length=16,
+        memmap_workers=1,
+        enable_offline_packing=True,
+        offline_packing_specs=PackedSequenceSpecs(
+            packed_sequence_size=16, num_tokenizer_workers=1, pad_seq_to_mult=1
+        ),
+        dataset_kwargs={"chat": True, "chat_template": override},
+        do_test=False,
+    )
+    context = DatasetBuildContext(1, 1, 0, tokenizer=tokenizer)
+    for _ in range(2):  # First materialize both splits, then reload the existing artifacts.
+        train, valid, disabled = config.build_datasets(context)
+        assert disabled is None
+        for dataset in (train, valid):
+            row = pq.read_table(dataset._parquet_paths[0]).to_pylist()[0]
+            assert row["input_ids"] == [2, 5, 3]
+            assert row["loss_mask"][:2] == [1, 1]
+            batch = config.collate_batch(dataset, [dataset[0]])
+            assert batch["tokens"][0, :2].tolist() == [2, 5]
+            assert batch["labels"][0, :2].tolist() == [5, 3]
+        assert config.dataset_kwargs == {"chat": True, "chat_template": override}
+        assert tokenizer.chat_template == template
+        assert tokenizer._tokenizer.chat_template == template
+        assert get_processor_tokenizer(tokenizer).chat_template == template
 
 
 # ---------------------------------------------------------------------------

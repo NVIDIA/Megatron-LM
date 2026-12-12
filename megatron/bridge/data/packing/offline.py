@@ -206,22 +206,12 @@ def tokenize_dataset(
     Returns:
         np.ndarray: A NumPy array containing the tokenized data.
     """
-    if not dataset_kwargs:
-        dataset_kwargs = {}
+    dataset_kwargs = dict(dataset_kwargs or {})
 
     # Handle tool_schemas - convert to JSON string if needed
     ts = dataset_kwargs.get("tool_schemas")
     if ts and not isinstance(ts, str):
         dataset_kwargs["tool_schemas"] = json.dumps(ts)
-
-    # Handle chat_template - set it on tokenizer if provided
-    chat_template = dataset_kwargs.pop("chat_template", None)
-    if chat_template:
-        # This is called during packing preparation (rank 0 only).
-        # The chat template is only needed to create the packed .npy files.
-        # Once created, all ranks load the pre-tokenized .npy files.
-        if hasattr(tokenizer, "_tokenizer"):
-            tokenizer._tokenizer.chat_template = chat_template
 
     if pad_seq_to_mult is not None and pad_seq_to_mult <= 0:
         raise ValueError("pad_seq_to_mult must be a positive integer when provided.")

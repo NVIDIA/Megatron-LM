@@ -31,6 +31,34 @@ from megatron.training.models import GPTModelConfig
 from megatron.training.recipes.sft import _sft_common
 
 
+@pytest.mark.parametrize(
+    "module",
+    [
+        "megatron.bridge.conversion.model_bridge",
+        "megatron.bridge.conversion.auto_bridge",
+        "megatron.bridge.hf_pretrained.causal_lm",
+        "megatron.bridge.hf_pretrained.safe_config_loader",
+        "megatron.bridge.models",
+    ],
+)
+def test_conversion_registration_import_order(module):
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import importlib; "
+            f"importlib.import_module({module!r}); "
+            "from megatron.bridge import AutoBridge; "
+            "from megatron.bridge.models import AutoBridge as ModelsAutoBridge; "
+            "from megatron.bridge.conversion.model_bridge import get_model_bridge; "
+            "assert AutoBridge is ModelsAutoBridge; "
+            "assert type(get_model_bridge('LlamaForCausalLM')).__name__ == 'LlamaBridge'",
+        ],
+        check=True,
+        timeout=120,
+    )
+
+
 def test_dataset_import_does_not_load_conversion_models():
     # Use a fresh interpreter: other tests may already have registered models.
     subprocess.run(

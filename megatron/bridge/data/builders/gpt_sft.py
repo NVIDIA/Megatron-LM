@@ -23,6 +23,7 @@ import math
 import re
 import time
 import warnings
+from copy import copy
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
@@ -804,6 +805,12 @@ def build_gpt_sft_split(
 
     options = dict(dataset_kwargs or {})
     chat = options.pop("chat", False)
+    chat_template = options.pop("chat_template", None)
+    if chat and chat_template and is_not_packing:
+        # The native tokenizer wrapper owns rendering. Keep overrides local to this split;
+        # packed readers already contain rendered tokens and only consume the option.
+        tokenizer = copy(tokenizer)
+        tokenizer.chat_template = chat_template
     use_hf_tokenizer_chat_template = options.pop("use_hf_tokenizer_chat_template", True)
     chat_loss_mode = options.pop("chat_loss_mode", "assistant")
     tool_schemas = options.pop("tool_schemas", None)
