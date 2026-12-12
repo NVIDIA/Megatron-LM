@@ -81,7 +81,7 @@ bridge = [
     "pyyaml>=6.0.2",
     "rich",
     "safetensors>=0.4.5",
-    "transformers>=5.21.1,<5.24",
+    "transformers>=5.21.1,<5.25,!=5.24.0",
 ]
 
 training = [
@@ -120,8 +120,8 @@ dev = [
     "av",
     "Pillow>=13.0.0",
     "flashinfer-python>=0.7.6,<0.8.0",
-    "flash-attn-4[cu13]==4.0.0b33",
-    "nvidia-cudnn-frontend[cutedsl]==1.33.0",
+    "flash-attn-4[cu13]==4.0.0b34",
+    "nvidia-cudnn-frontend[cutedsl]==1.35.0",
     # Optional Liger backends; its Triton dependency only ships Linux wheels.
     "liger-kernel==0.8.5; sys_platform == 'linux'",
     "wget",
@@ -233,6 +233,7 @@ linting = [
     "isort==5.13.2",
     "flake8==7.1.0",
     "pylint==3.2.6",
+    "mypy==2.4.1",
 ]
 ci = ["python-gitlab", "slack-sdk", "pandas"]
 no_pypi_wheels = ["flash_mla", "emerging_optimizers"]
@@ -260,6 +261,9 @@ override-dependencies = [
     "torch; sys_platform == 'never'",
     "torchvision; sys_platform == 'never'",
     "triton; sys_platform == 'never'",
+    # LeptonAI 0.27.3 caps anyio at 4.9.0; require the CVE-2026-63374 fix (4.14.2). An override
+    # replaces every declared anyio requirement, so restate the <5 cap OpenAI and Starlette set.
+    "anyio>=4.14.2,<5",
     "filelock>=4.2.1",  # CVE-2026-112940; multi-storage-client 0.51 caps filelock below 4
     "tilelang==0.1.13",
     "apache-tvm-ffi==0.1.12",
@@ -376,6 +380,7 @@ markers = [
     "flaky: mark flaky tests for LTS environment",
     "flaky_in_dev: mark flaky tests for DEV environment",
     "launch_on_gb200: mark a unit test to be launched on GB200 hardware (4 GPUs/node)",
+    "large(ranks=1): needs several GiB of device memory (e.g. int32-limit sizes); runs only when the -m expression names it, as the unit-tests-large scope does, each case in its own process on `ranks` GPUs",
     "single_rank: the test needs one rank and no other rank's participation; full CI runs pack these tests as concurrent one-GPU shards (tests/unit_tests/run_ci_test.sh)",
 ]
 

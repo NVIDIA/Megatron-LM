@@ -23,11 +23,13 @@ from typing import Any
 import torch.nn.functional as F
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping
-from megatron.bridge.models.deepseek.attention import get_deepseek_decoder_block_spec
-from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import AutoMapping, GatedMLPMapping
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConfig
+from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
+    get_deepseek_decoder_block_spec,
+)
 from megatron.bridge.models.sarvam.sarvam_config import get_common_config
 from megatron.core.models.gpt.gpt_model import GPTModel
 

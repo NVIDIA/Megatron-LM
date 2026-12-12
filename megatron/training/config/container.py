@@ -334,6 +334,13 @@ class PretrainConfigContainer(ConfigContainerBase):
     comm_overlap: CommOverlapConfig | None = None
     """Convenience config coordinating communication overlap across model, optimizer, and DDP configs."""
 
+    forward_step: str | None = None
+    """The forward step to train with, as a ``module:function`` reference; recipes set it.
+
+    The recipe runner, ``run_recipe.py``, loads it through the config target allowlist, which
+    allows ``megatron.training.`` targets by default.
+    """
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()
@@ -1255,6 +1262,13 @@ class PretrainConfigContainer(ConfigContainerBase):
         if transformer is not None:
             transformer.fp8_param = self.ddp.fp8_param_gather
             transformer.fp4_param = self.ddp.fp4_param_gather
+            # Capture eval-mode local CUDA graphs only for runs that replay them: periodic
+            # validation, or RL logprobs computed with training graphs.
+            validation = self.validation
+            if (
+                validation.eval_interval and (validation.eval_iters or validation.full_validation)
+            ) or self.rl.rl_training_cuda_graphs:
+                transformer.cuda_graph_capture_eval = True
             if transformer.virtual_pipeline_model_parallel_size is None:
                 self.ddp.align_param_gather = False
             if self.ddp.use_megatron_fsdp:
