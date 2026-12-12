@@ -1124,6 +1124,60 @@ def test_async_sched_router_returns_empty_result_without_active_requests():
     controller._validate_async_sched_support_for_step.assert_called_once_with(True)
 
 
+@pytest.mark.parametrize("dispatch_spans_ranks", [True, False])
+@pytest.mark.parametrize(
+    "mode, run_async_overlap",
+    [
+        (AsyncScheduleMode.LEGACY, True),
+        (AsyncScheduleMode.ASYNC, True),
+        # The no-overlap path runs the admission callback, which admits nothing here.
+        (AsyncScheduleMode.ASYNC, False),
+    ],
+)
+def test_step_without_forward_joins_ep_peers_with_dummy_forward(
+    mode, run_async_overlap, dispatch_spans_ranks
+):
+    """A step that admits nothing still issues the MoE collectives its EP peers wait on."""
+    context = _make_async_sched_context(total_request_count=0)
+    context.active_token_count = 0
+    context.config.async_sched_mode = mode
+    controller = _make_async_sched_controller(context)
+    controller._async_sched_forward = AsyncScheduleForwardState()
+    controller._validate_async_sched_support_for_step = mock.Mock()
+    controller._moe_dispatch_spans_ranks = mock.Mock(return_value=dispatch_spans_ranks)
+    controller.dummy_forward = mock.Mock()
+    admit_nothing = mock.Mock()
+
+    result = asyncio.run(
+        controller.async_generate_output_tokens_dynamic_batch(
+            run_async_overlap=run_async_overlap, schedule_waiting_requests=admit_nothing
+        )
+    )
+
+    assert result.output is None and not result.primer_only
+    assert controller.dummy_forward.call_count == int(dispatch_spans_ranks)
+    if mode == AsyncScheduleMode.ASYNC and not run_async_overlap:
+        admit_nothing.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "step_result",
+    [
+        DynamicBatchControllerStepResult(decode_only=DecodeOnly(True, True), output={}),
+        DynamicBatchControllerStepResult(decode_only=DecodeOnly(None, False), primer_only=True),
+    ],
+)
+def test_step_with_forward_skips_dummy_forward(step_result):
+    """A step that ran a forward already joined its peers' collectives; a dummy would desync."""
+    controller = _make_async_sched_controller()
+    controller._run_dynamic_batch_step = mock.AsyncMock(return_value=step_result)
+    controller._moe_dispatch_spans_ranks = mock.Mock(return_value=True)
+    controller.dummy_forward = mock.Mock()
+
+    assert asyncio.run(controller.async_generate_output_tokens_dynamic_batch()) is step_result
+    controller.dummy_forward.assert_not_called()
+
+
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
 def test_run_async_sched_sample_reuses_gpu_buffer(logits_dtype):
     context = _make_async_sched_context(total_request_count=3)
