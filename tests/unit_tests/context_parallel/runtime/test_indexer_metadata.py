@@ -52,6 +52,8 @@ def test_dsa_runtime_cp_groups_are_forward_local():
             rope_type="rope",
             sequence_parallel=False,
             dsa_indexer_k_norm_fp32=False,
+            dsa_indexer_rope_fp32=False,
+            dsa_indexer_scoring_precision="bf16",
             dsa_indexer_rotate_activation=False,
         ),
         rotary_pos_emb=SimpleNamespace(get_rotary_seq_len=lambda *args: 3),
