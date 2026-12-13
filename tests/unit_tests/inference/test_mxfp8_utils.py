@@ -11,7 +11,13 @@ Tests cover:
 import pytest
 import torch
 
-from megatron.core.inference.quantization.mxfp8_quantize import mxfp8_quantize, mxfp8_quantize_into
+from megatron.core.inference.moe.activations import squared_relu_and_quantize_mxfp8
+from megatron.core.inference.moe.batch_invariant import squared_relu_with_probs_quantize_mxfp8
+from megatron.core.inference.quantization.mxfp8_quantize import (
+    mxfp8_quantize,
+    mxfp8_quantize_into,
+    mxfp8_quantize_rows,
+)
 from megatron.core.inference.quantization.mxfp8_tensor import HAVE_FLASHINFER, MXFP8Tensor
 
 # FlashInfer's MXFP8 quantization kernel requires Blackwell (SM 100+); on older GPUs its
@@ -1376,3 +1382,63 @@ def test_model_conversion_rejects_mixed_expert_precision():
 
     assert model.linear_fc1.weight0 is original_weights[0]
     assert model.linear_fc2.weight0 is original_weights[1]
+
+
+@pytest.mark.parametrize(
+    "layout", ["transpose", "row_slice", "column_slice", "offset", "broadcast"]
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_mxfp8_quantize_rows_noncontiguous_and_broadcast(layout, dtype):
+    """mxfp8_quantize_rows must honor arbitrary input strides and match mxfp8_quantize."""
+    torch.manual_seed(0)
+    if layout == "broadcast":
+        x = torch.randn(1, 160, device="cuda", dtype=dtype).expand(129, 160)
+    else:
+        x = TestMxfp8Quantize._make_layout_input(layout, dtype)
+
+    M = x.shape[0]
+    n_rows = torch.tensor([M], device="cuda", dtype=torch.int32)
+    expected_data, expected_scale = mxfp8_quantize(x.contiguous())
+    data, scale = mxfp8_quantize_rows(x, n_rows)
+
+    torch.testing.assert_close(
+        data.view(torch.uint8), expected_data.view(torch.uint8), atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        scale.view(torch.uint8), expected_scale.view(torch.uint8), atol=0, rtol=0
+    )
+
+    # Empty (0, K) inputs must short-circuit cleanly without launching a zero-sized grid.
+    empty = torch.empty((0, 64), device="cuda", dtype=dtype)
+    empty_data, empty_scale = mxfp8_quantize(empty)
+    assert empty_data.shape == (0, 64) and empty_scale.numel() == 0
+    empty_rows_data, empty_rows_scale = mxfp8_quantize_rows(
+        empty, torch.tensor([0], device="cuda", dtype=torch.int32)
+    )
+    assert empty_rows_data.shape == (0, 64) and empty_rows_scale.numel() == 0
+
+
+def test_mxfp8_nan_group_emits_e8m0_nan_scale():
+    """All-NaN 32-element groups must emit E8M0 NaN (0xFF), never wrap around to 0."""
+    x_nan = torch.full((4, 64), float("nan"), device="cuda", dtype=torch.bfloat16)
+    x_ones = torch.ones((4, 64), device="cuda", dtype=torch.bfloat16)
+    n_rows = torch.tensor([4], device="cuda", dtype=torch.int32)
+    perm_map = torch.arange(4, device="cuda", dtype=torch.int32)
+    probs_nan = torch.full((4,), float("nan"), device="cuda", dtype=torch.float32)
+
+    _, s_quant = mxfp8_quantize(x_nan)
+    _, s_rows = mxfp8_quantize_rows(x_nan, n_rows)
+    s_act = squared_relu_and_quantize_mxfp8(
+        x_ones, perm_map, n_rows, clamp_scale=float("nan")
+    ).scale
+    s_bi = squared_relu_with_probs_quantize_mxfp8(x_ones, perm_map, n_rows, probs_nan).scale
+
+    for name, scale in [
+        ("mxfp8_quantize", s_quant),
+        ("mxfp8_quantize_rows", s_rows),
+        ("squared_relu_and_quantize_mxfp8", s_act),
+        ("squared_relu_with_probs_quantize_mxfp8", s_bi),
+    ]:
+        # Row 0, col 0 & col 1 map to swizzled bytes 0 and 1.
+        got = scale.view(torch.uint8)[:2].tolist()
+        assert got == [0xFF, 0xFF], f"{name} emitted {got} instead of [255, 255]"

@@ -46,6 +46,8 @@ def _mxfp8_quant_swizzle_row(
     out_ptr,
     scale_ptr,
     src_ptr,
+    src_stride_m,
+    src_stride_k,
     K,
     n_col_blocks,
     REAL_GROUPS: tl.constexpr,
@@ -53,14 +55,14 @@ def _mxfp8_quant_swizzle_row(
     BLOCK_GROUPS: tl.constexpr,
 ):
     """Quantize one row (int64 index) to FP8 e4m3 and store its swizzled scales."""
-    src_row = src_ptr + row * K
+    src_row = src_ptr + row * src_stride_m
     out_row = out_ptr + row * K
 
     offs = tl.arange(0, BLOCK_K)
     mask = offs < K
 
-    # Load full row
-    x = tl.load(src_row + offs, mask=mask, other=0.0).to(tl.float32)
+    # Load full row honoring explicit input strides
+    x = tl.load(src_row + offs.to(tl.int64) * src_stride_k, mask=mask, other=0.0).to(tl.float32)
 
     # Per-group-of-32 max
     x_grouped = tl.reshape(x, [BLOCK_GROUPS, 32])
@@ -73,8 +75,12 @@ def _mxfp8_quant_swizzle_row(
     # Round up to next power of 2 via integer bit manipulation:
     # Adding 0x007FFFFF (mantissa mask) before masking with 0x7F800000
     # (exponent-only mask) bumps the exponent if any mantissa bits are set.
-    # Result: 2^ceil(log2(max/448)) as a uint32-encoded float.
-    dequant_exp = (dequant_scale.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+    # Guard non-finite exponents (Inf / NaN >= 0x7F800000) so NaN mantissa bits
+    # cannot carry into bit 31 and wrap scale_exp around to 0 instead of 0xFF.
+    dequant_bits = dequant_scale.to(tl.uint32, bitcast=True)
+    dequant_exp = tl.where(
+        dequant_bits >= 0x7F800000, 0x7F800000, (dequant_bits + 0x007FFFFF) & 0x7F800000
+    )
     # Reinterpret uint32 back as float32 — now a power-of-2 dequantization scale.
     dequant_rounded = dequant_exp.to(tl.float32, bitcast=True)
     # Quantization scale is the reciprocal; guard against div-by-zero for all-zero groups.
@@ -129,6 +135,8 @@ def _mxfp8_quant_swizzle_kernel(
     out_ptr,  # [M, K] output buffer for float8_e4m3fn quantized data
     scale_ptr,  # 1D output buffer for swizzled uint8 scales (e8m0 exponents)
     src_ptr,  # [M, K] input tensor in bf16/fp16/fp32
+    src_stride_m,  # element stride along rows of src_ptr
+    src_stride_k,  # element stride along columns of src_ptr
     K,  # number of columns in the input (must be divisible by 32)
     n_col_blocks,  # ceil(K/32 / 4) — number of macro-tile columns in the swizzle layout
     REAL_GROUPS: tl.constexpr,  # actual number of scale groups per row (K // 32)
@@ -194,7 +202,17 @@ def _mxfp8_quant_swizzle_kernel(
     row = tl.program_id(0).to(tl.int64)
     if row < M:
         _mxfp8_quant_swizzle_row(
-            row, out_ptr, scale_ptr, src_ptr, K, n_col_blocks, REAL_GROUPS, BLOCK_K, BLOCK_GROUPS
+            row,
+            out_ptr,
+            scale_ptr,
+            src_ptr,
+            src_stride_m,
+            src_stride_k,
+            K,
+            n_col_blocks,
+            REAL_GROUPS,
+            BLOCK_K,
+            BLOCK_GROUPS,
         )
         _mxfp8_zero_scale_cols(row, scale_ptr, n_col_blocks, REAL_GROUPS, n_col_blocks * 4, ZBLOCK)
     else:
@@ -227,8 +245,8 @@ def mxfp8_quantize_into(x: torch.Tensor, out_data: torch.Tensor, out_scale: torc
     total_scale_bytes = n_row_blocks * n_col_blocks * MXFP8_SCALE_ROW_BLOCK * MXFP8_SCALE_COL_BLOCK
     assert out_scale.numel() == total_scale_bytes
 
-    # The kernel reads rows as contiguous storage.
-    x = x.contiguous()
+    if M == 0:
+        return
 
     # Reused storage must match freshly quantized output, so the padded scale rows and
     # columns are zeroed in the same launch: one program per padded row, programs past the
@@ -242,6 +260,8 @@ def mxfp8_quantize_into(x: torch.Tensor, out_data: torch.Tensor, out_scale: torc
         out_data,
         out_scale_bytes,
         x,
+        x.stride(0),
+        x.stride(1),
         K,
         n_col_blocks,
         REAL_GROUPS=scale_cols,
@@ -258,7 +278,10 @@ def _mxfp8_quant_swizzle_rows_kernel(
     out_ptr,
     scale_ptr,
     src_ptr,
+    src_stride_m,
+    src_stride_k,
     n_rows_ptr,  # scalar int32/int64 CUDA tensor: rows [0, n_rows) are quantized
+    M,
     K,
     n_col_blocks,
     REAL_GROUPS: tl.constexpr,
@@ -276,13 +299,15 @@ def _mxfp8_quant_swizzle_rows_kernel(
     if USE_PDL:
         gdc_wait()
     pid = tl.program_id(0)
-    n_rows = tl.load(n_rows_ptr).to(tl.int64)
+    n_rows = tl.minimum(tl.load(n_rows_ptr).to(tl.int64), M)
     for row in tl.range(pid, n_rows, NUM_PROGRAMS):
         _mxfp8_quant_swizzle_row(
             row.to(tl.int64),
             out_ptr,
             scale_ptr,
             src_ptr,
+            src_stride_m,
+            src_stride_k,
             K,
             n_col_blocks,
             REAL_GROUPS,
@@ -312,13 +337,18 @@ def mxfp8_quantize_rows(
     total_scale_bytes = n_row_blocks * n_col_blocks * MXFP8_SCALE_ROW_BLOCK * MXFP8_SCALE_COL_BLOCK
     out_data = torch.empty(M, K, dtype=torch.float8_e4m3fn, device=x.device)
     out_scale = torch.zeros(total_scale_bytes, dtype=torch.uint8, device=x.device)
+    if M == 0:
+        return out_data, out_scale.view(torch.float8_e8m0fnu)
     BLOCK_K = triton.next_power_of_2(K)
     num_programs = max(1, min(M, max_programs))
     _mxfp8_quant_swizzle_rows_kernel[(num_programs,)](
         out_data,
         out_scale,
         x,
+        x.stride(0),
+        x.stride(1),
         n_rows,
+        M,
         K,
         n_col_blocks,
         REAL_GROUPS=scale_cols,

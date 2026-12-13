@@ -317,7 +317,10 @@ def _squared_relu_quantize_kernel(
                 max_vals = tl.max(abs_grouped, axis=1)
 
                 dequant_scale = max_vals / 448.0
-                dequant_exp = (dequant_scale.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+                dequant_bits = dequant_scale.to(tl.uint32, bitcast=True)
+                dequant_exp = tl.where(
+                    dequant_bits >= 0x7F800000, 0x7F800000, (dequant_bits + 0x007FFFFF) & 0x7F800000
+                )
                 dequant_rounded = dequant_exp.to(tl.float32, bitcast=True)
                 quant_scale = tl.where(dequant_rounded == 0, 0.0, 1.0 / dequant_rounded)
 
