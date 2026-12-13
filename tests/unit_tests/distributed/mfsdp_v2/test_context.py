@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Unit tests for experimental Megatron-FSDP runtime contexts.
 
@@ -529,3 +529,114 @@ def test_delayed_wgrad_requires_explicit_grad_wait(distributed_setup):
 
     with pytest.raises(RuntimeError, match="Delayed weight gradients require"):
         model(torch.ones(2, 16, device=device, requires_grad=True)).sum().backward()
+
+
+def test_evaluation_before_first_training_step_does_not_corrupt_recorded_order(distributed_setup):
+    """Eval forwards before step 1 must not pollute PrefetchOrder.RECORDED recording."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = MultiChildModel(dim=16, num_children=2).to(device)
+    with fully_shard_context(
+        FsdpContext(
+            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+        )
+    ) as context:
+        for layer in model.layers:
+            fully_shard(layer, mesh, _default_placements())
+        fully_shard(model, mesh, _default_placements())
+
+    inputs = torch.ones(2, 16, device=device)
+
+    # Initial validation before the first training step (with and without no_grad).
+    model.eval()
+    with torch.no_grad():
+        eval_out_nograd = model(inputs)
+    eval_out_grad = model(inputs)
+    torch.testing.assert_close(eval_out_nograd, eval_out_grad)
+
+    assert context.is_recording_execution_order
+    assert list(context.execution_order) == []
+
+    # First training step records the clean training trace; second step replays it.
+    model.train()
+    model(inputs).sum().backward()
+    assert not context.is_recording_execution_order
+    assert context.execution_order.position == 0
+
+    model.zero_grad(set_to_none=True)
+    model(inputs).sum().backward()
+    assert context.execution_order.position == 0
+    assert all(parameter.grad is not None for parameter in model.parameters())
+
+
+@pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])
+@pytest.mark.parametrize("grad_guard", [torch.no_grad, torch.inference_mode])
+def test_train_mode_grad_disabled_forwards_preserve_order_and_storage(
+    distributed_setup, prefetch_order, grad_guard
+):
+    """Train-mode no_grad / inference_mode forwards must not advance order or leak weights."""
+
+    class RootAndChildModel(nn.Module):
+        """Toy root+child FSDP model for verifying grad-disabled forwards."""
+
+        def __init__(self, dim: int):
+            super().__init__()
+            self.layers = nn.ModuleList(
+                [nn.Linear(dim, dim, bias=False), nn.Linear(dim, dim, bias=False)]
+            )
+            self.head = nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            """Run sequential layers followed by the root head."""
+            for layer in self.layers:
+                x = layer(x)
+            return self.head(x)
+
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    torch.manual_seed(1234)
+    model = RootAndChildModel(dim=16).to(device)
+    unsharded_weights = [model.head.weight, *(layer.weight for layer in model.layers)]
+
+    with fully_shard_context(
+        FsdpContext(device=device, runtime_policy=RuntimePolicy(prefetch_order=prefetch_order))
+    ) as context:
+        for layer in model.layers:
+            fully_shard(layer, mesh, _default_placements())
+        fully_shard(model, mesh, _default_placements())
+
+    inputs = torch.randn(2, 16, device=device)
+
+    # 1. Grad-disabled forward in train() mode BEFORE the first training step.
+    assert model.training
+    with grad_guard():
+        out_before = model(inputs)
+    torch.cuda.synchronize(device)
+    assert context.execution_order.position == 0
+    if prefetch_order is PrefetchOrder.RECORDED:
+        assert context.is_recording_execution_order
+        assert list(context.execution_order) == []
+    if distributed_setup.world_size > 1:
+        assert all(w.untyped_storage().nbytes() == 0 for w in unsharded_weights)
+
+    # 2. First training step succeeds and finishes at cursor position 0.
+    out_step1 = model(inputs)
+    torch.testing.assert_close(out_before, out_step1.detach())
+    out_step1.sum().backward()
+    assert context.execution_order.position == 0
+    assert all(parameter.grad is not None for parameter in model.parameters())
+
+    # 3. Repeated grad-disabled forwards in train() mode BETWEEN training steps.
+    model.zero_grad(set_to_none=True)
+    with grad_guard():
+        _ = model(inputs)
+        _ = model(inputs)
+    torch.cuda.synchronize(device)
+    assert context.execution_order.position == 0
+    if distributed_setup.world_size > 1:
+        assert all(w.untyped_storage().nbytes() == 0 for w in unsharded_weights)
+
+    # 4. Subsequent training step replays cleanly without divergence.
+    model(inputs).sum().backward()
+    assert context.execution_order.position == 0
+    assert all(parameter.grad is not None for parameter in model.parameters())

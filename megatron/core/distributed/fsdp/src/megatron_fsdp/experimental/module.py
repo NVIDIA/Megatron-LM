@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -289,16 +289,14 @@ class FsdpModule:
         event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD)
         order = context.execution_order
         recording = context.is_recording_execution_order
+        # Forward-only calls (eval mode or grad-disabled inference/rollout passes) will
+        # not execute backward hooks. They must neither append to a training execution
+        # trace being recorded nor advance/prefetch against the training trace.
+        is_forward_only = (not cast(nn.Module, self).training) or (not torch.is_grad_enabled())
 
         def should_prefetch() -> bool:
             """Whether this forward hook can use the training trace for prefetch."""
-            if recording:
-                return False
-            # Evaluation usually runs forward only, so it needs a different execution
-            # order from the training trace, which includes backward events.
-            # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
-            # TODO: Use a separate forward-only execution order to restore that overlap.
-            if not cast(nn.Module, self).training:
+            if recording or is_forward_only:
                 return False
             if context.prefetch_order is PrefetchOrder.RECORDED:
                 return True
@@ -306,9 +304,9 @@ class FsdpModule:
             return not is_recomputing
 
         prefetch = should_prefetch()
-        if recording:
-            # The first iteration is training. Include recomputation so replay
-            # prefetches its forward weight planes.
+        if recording and not is_forward_only:
+            # The first training iteration records the trace. Include recomputation so
+            # replay prefetches its forward weight planes, but skip forward-only calls.
             order.append(event)
         elif prefetch:
             order.expect(event)
