@@ -38,8 +38,17 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
     params = list(model.parameters())
     leader = params[0]
     assert all((param.pad_length > 0) == padded for param in params)
+    hook_streams = []
+    hook_reads = []
+
+    def grad_ready_hook(param):
+        # DDP reads main_grad and allocates on the stream that fires grad-ready.
+        hook_streams.append(torch.cuda.current_stream())
+        hook_reads.append(param.main_grad.clone())
+
     for param in params:
         param.main_grad = torch.zeros_like(param)
+        param.register_grad_accum_hook(None, lambda param=param: grad_ready_hook(param))
     ag_stream = gtp.get_ag_stream(leader.chain_id, group)
     rs_stream = gtp.get_rs_stream(leader.chain_id, group)
     assert ag_stream.priority == rs_stream.priority == torch.cuda.Stream.priority_range()[1]
@@ -133,8 +142,15 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
                 not capturing and asynchronous for capturing, asynchronous in calls
             )
             calls.clear()
+        # Grad-ready fires on the caller stream, after the rs_stream adds it waits for.
+        assert len(hook_streams) == 3 * 3 * len(params)
+        assert all(hook_stream == stream for hook_stream in hook_streams)
+        hook_streams.clear()
+        hook_reads.clear()
         with torch.cuda.graph(graph, stream=stream):
             results = step()
+        assert len(hook_streams) == 3 * len(params)
+        assert all(hook_stream == stream for hook_stream in hook_streams)
         for calls in (observations, rs_observations):
             assert len(calls) == 3
             assert all(
@@ -155,8 +171,17 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
                         ]
                     )
                     assert torch.equal(actual, expected)
-            for index, actual in enumerate(results[3 * len(params) :]):
-                expected = 3 * ((group.size() - 1) / 2 + 8 * index + value) + 3
+            # The final main_grad, then each grad-ready read after use `use` finalized it.
+            checks = [(2, index, actual) for index, actual in enumerate(results[3 * len(params) :])]
+            checks += [
+                (use, index, hook_reads[use * len(params) + index])
+                for use in range(3)
+                for index in range(len(params))
+            ]
+            for use, index, actual in checks:
+                expected = (use + 1) * ((group.size() - 1) / 2 + 8 * index + value) + sum(
+                    range(use + 1)
+                )
                 expected_grad = torch.full_like(actual, expected)
                 # Padding contributes zero, including the tail of the last rank's shard.
                 valid_rows = max(0, min(actual.shape[0], shape[0] - group.rank() * actual.shape[0]))
