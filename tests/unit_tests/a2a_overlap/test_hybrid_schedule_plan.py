@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from megatron.core.context_parallel.layout import ContextParallelLayoutManager
+from megatron.core.context_parallel.layout import convert_cp_layout
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module import FsdpModule
 from megatron.core.models.common.combined_1f1b_mfsdp_scheduler import (
     register_fsdp_ep_overlap_schedule_hooks,
@@ -21,7 +21,7 @@ from megatron.core.models.hybrid.fine_grained_callables import validate_overlap_
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_allocation import validate_segment_layers
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.pipeline_parallel.schedules import deallocate_output_tensor
 from megatron.core.pipeline_parallel.utils import set_streams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -50,22 +50,12 @@ def _overlap_model_stub(
         config=config,
         layer_config_list=[],
         boundary_layout="contiguous",
-        layer_cp_layouts=layer_cp_layouts,
-        _cp_layout_manager=None,
+        required_cp_layouts=frozenset(("contiguous", *layer_cp_layouts)),
         _has_linear_layer_with_chunkwise_cp=False,
         cp_group=SimpleNamespace(size=lambda: static_cp_size),
         tp_group=None,
         tp_cp_group=None,
     )
-    if static_cp_size > 1:
-        decoder._cp_layout_manager = ContextParallelLayoutManager(
-            layer_layouts=decoder.layer_cp_layouts,
-            boundary_layout=decoder.boundary_layout,
-            sequence_parallel=config.sequence_parallel,
-            cp_group=decoder.cp_group,
-            tp_group=decoder.tp_group,
-            tp_cp_group=decoder.tp_cp_group,
-        )
     return SimpleNamespace(config=config, _has_custom_layers=False, decoder=decoder)
 
 
@@ -112,9 +102,15 @@ def test_hybrid_ep_overlap_accepts_uniform_headwise_cp(static_cp_size, runtime_c
         packed = PackedSeqParams(
             local_cp_size=runtime_cp_size, cp_group=SimpleNamespace(size=lambda: runtime_cp_size)
         )
-    group, manager = HybridStack._resolve_runtime_cp_layout(model.decoder, packed)
+    group = resolve_cp_group(model.decoder.cp_group, packed)
     assert group.size() == (runtime_cp_size or static_cp_size)
-    assert manager is None or not manager.requires_conversion
+    assert group is (model.decoder.cp_group if packed is None else packed.cp_group)
+    hidden_states = torch.randn(4, 1, 8)
+    for layout in model.decoder.required_cp_layouts:
+        assert (
+            convert_cp_layout(hidden_states, model.decoder.boundary_layout, layout, group)
+            is hidden_states
+        )
 
 
 @pytest.mark.parametrize(
