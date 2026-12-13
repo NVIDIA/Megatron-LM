@@ -41,9 +41,13 @@ def get_parameter_owner(root_module: nn.Module, parameter_fqn: str) -> tuple[nn.
 #   receive gradients from backward_dw(), so FsdpModule must register wgrad hooks rather
 #   than AccumulateGrad hooks. Losing it during meta materialization makes the gradient
 #   countdown complete before backward_dw() runs.
+# - shared marks duplicated tied parameters across pipeline stages (e.g. the output-layer
+#   copy of a shared word embedding on PP last stage) so global gradient statistics count
+#   them once instead of twice.
 _PARAMETER_ATTRIBUTES_TO_PRESERVE = (
     "is_embedding_or_output_parameter",
     "is_embedding_parameter",
+    "shared",
     "use_muon",
     "is_wide_residual_retention_parameter",
     "skip_backward_post_hook",

@@ -155,3 +155,91 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
                     torch.testing.assert_close(
                         parameter.grad, torch.full_like(parameter.grad, 4), rtol=0, atol=0
                     )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
+def test_tied_embedding_shared_attribute_and_grad_stats(
+    distributed_setup, process_group_collection
+):
+    """MFSDP v2 must preserve .shared on PP>=2 tied embeddings and count grad stats once."""
+    from megatron.core import parallel_state
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+    from megatron.core.models.gpt.gpt_model import GPTModel
+    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+    from megatron.core.optimizer.fully_sharded_optimizer import count_replication
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+
+    device = distributed_setup.device
+    model_parallel_cuda_manual_seed(42)
+    pp_rank = parallel_state.get_pipeline_model_parallel_rank()
+    pre_process = pp_rank == 0
+    post_process = pp_rank == 1
+
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=64,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=2,
+        bf16=False,
+        params_dtype=torch.float32,
+        pipeline_dtype=torch.float32,
+    )
+    model = GPTModel(
+        config=config,
+        transformer_layer_spec=get_gpt_layer_local_spec(),
+        vocab_size=128,
+        max_sequence_length=16,
+        pre_process=pre_process,
+        post_process=post_process,
+        share_embeddings_and_output_weights=True,
+        pg_collection=process_group_collection,
+    ).to(device)
+
+    fsdp_model = FullyShardedDataParallel(
+        config=config,
+        ddp_config=_mfsdp_v2_ddp_config(),
+        module=model,
+        pg_collection=process_group_collection,
+    )
+    if post_process:
+        assert getattr(fsdp_model.module.output_layer.weight, "shared", False) is True
+
+    opt_cfg = OptimizerConfig(
+        optimizer="adam", lr=1e-3, bf16=False, use_distributed_optimizer=False, clip_grad=1.0
+    )
+    optimizer = get_megatron_optimizer(opt_cfg, [fsdp_model])
+
+    torch.manual_seed(100 + torch.distributed.get_rank())
+    input_ids = torch.randint(0, 64, (2, 8), device=device)
+    pos_ids = torch.arange(8, device=device).unsqueeze(0).expand(2, 8)
+    if pre_process:
+        hidden = fsdp_model(input_ids=input_ids, position_ids=pos_ids, attention_mask=None)
+        hidden.float().pow(2).mean().backward()
+    else:
+        hidden_in = torch.randn(8, 2, 64, device=device, dtype=torch.float32, requires_grad=True)
+        fsdp_model.module.set_input_tensor(hidden_in)
+        logits = fsdp_model(input_ids=input_ids, position_ids=pos_ids, attention_mask=None)
+        # Keep the top half of vocab rows at exact zero grad to verify count_zeros too.
+        logits[:, :, :64].float().pow(2).mean().backward()
+
+    finalize_model_grads([fsdp_model], pg_collection=process_group_collection)
+
+    expected_norm_sq = torch.zeros((), dtype=torch.float32, device=device)
+    expected_zeros = torch.zeros((), dtype=torch.float32, device=device)
+    out_weight = fsdp_model.module.output_layer.weight if post_process else None
+    for param in optimizer.get_parameters():
+        if param.grad is None or (post_process and param is out_weight):
+            continue
+        rep = count_replication(param.grad)
+        local_grad = param.grad.to_local()
+        if local_grad.numel() > 0:
+            expected_norm_sq += local_grad.float().pow(2).sum() / rep
+            expected_zeros += (local_grad.numel() - torch.count_nonzero(local_grad)).float() / rep
+
+    torch.distributed.all_reduce(expected_norm_sq, op=torch.distributed.ReduceOp.SUM)
+    torch.distributed.all_reduce(expected_zeros, op=torch.distributed.ReduceOp.SUM)
+
+    torch.testing.assert_close(
+        optimizer.get_grad_norm(), expected_norm_sq.sqrt(), rtol=1e-5, atol=1e-6
+    )
+    assert optimizer.count_zeros() == pytest.approx(expected_zeros.item(), abs=1e-3)
