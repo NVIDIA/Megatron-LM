@@ -678,7 +678,8 @@ class FsdpParameterGroup:
         # runs backward again before then, TE can keep using the existing views.
         if hasattr(self.fsdp_parameters[0].unsharded, "main_grad"):
             return
-        if buffer is self.main_grad:
+        # Compare the attributes, not buffer: mypy would narrow buffer to main_grad's Optional type.
+        if self.partial_grad is self.main_grad:
             if self._main_grad_is_stale():
                 # The first backward must clear the accumulator before TE adds to it.
                 buffer.local_buffer.zero_()
