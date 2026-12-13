@@ -157,3 +157,100 @@ class TestIntegrity:
 
             with pytest.raises(CheckpointingException, match="simulated hashing failure"):
                 verify_integrity_manifest(ckpt_dir)
+
+    def test_subgroup_verify_integrity_and_sharding_validation(
+        self, init_model_parallel, tmp_path_dist_ckpt
+    ):
+        """Subgroup load(process_group=...) must enforce integrity and sharding validation."""
+        world_size = torch.distributed.get_world_size()
+        if world_size < 2:
+            pytest.skip("Subgroup validation test requires at least 2 ranks.")
+
+        rank = torch.distributed.get_rank()
+        mid = world_size // 2
+        pg0 = torch.distributed.new_group(list(range(0, mid)))
+        pg1 = torch.distributed.new_group(list(range(mid, world_size)))
+        my_pg = pg0 if rank < mid else pg1
+        my_sub_rank = torch.distributed.get_rank(my_pg)
+        my_sub_size = torch.distributed.get_world_size(my_pg)
+
+        try:
+            with (
+                TempNamedDir(tmp_path_dist_ckpt / "subgroup_good", sync=True) as good_dir,
+                TempNamedDir(tmp_path_dist_ckpt / "subgroup_bad", sync=True) as bad_dir,
+            ):
+                save_sd = {
+                    "w": ShardedTensor.from_rank_offsets(
+                        "w", torch.full((4, 4), float(rank)), (0, rank, world_size), replica_id=0
+                    )
+                }
+                save(save_sd, good_dir, verify_integrity=True)
+                save(save_sd, bad_dir, verify_integrity=True)
+                torch.distributed.barrier()
+
+                # Remove integrity.json from bad_dir so pg1's verification must fail
+                # independently of pg0's valid checkpoint.
+                if rank == 0:
+                    (Path(bad_dir) / "integrity.json").unlink()
+                torch.distributed.barrier()
+
+                target_dir = good_dir if rank < mid else bad_dir
+                load_sd = {
+                    "w": ShardedTensor.from_rank_offsets(
+                        "w",
+                        torch.empty((4 * world_size // my_sub_size, 4)),
+                        (0, my_sub_rank, my_sub_size),
+                        replica_id=0,
+                    )
+                }
+                if rank < mid:
+                    load(
+                        load_sd,
+                        target_dir,
+                        validate_access_integrity=True,
+                        verify_integrity=True,
+                        process_group=my_pg,
+                    )
+                else:
+                    with pytest.raises(CheckpointingException):
+                        load(
+                            load_sd,
+                            target_dir,
+                            validate_access_integrity=False,
+                            verify_integrity=True,
+                            process_group=my_pg,
+                        )
+                torch.distributed.barrier()
+
+                # Overlapping or incomplete shards on pg1 (which does not include global rank 0)
+                # must be caught by validate_sharding_integrity on pg1's local rank 0.
+                if rank >= mid:
+                    bad_sharding_sd = {
+                        "w": ShardedTensor.from_rank_offsets(
+                            "w",
+                            torch.empty((4 * world_size // max(2, my_sub_size), 4)),
+                            (0, 0, max(2, my_sub_size)),
+                            replica_id=0,
+                        )
+                    }
+                    if my_sub_rank == 0:
+                        with pytest.raises(CheckpointingException):
+                            load(
+                                bad_sharding_sd,
+                                good_dir,
+                                validate_access_integrity=True,
+                                verify_integrity=False,
+                                process_group=my_pg,
+                            )
+                    else:
+                        load(
+                            bad_sharding_sd,
+                            good_dir,
+                            validate_access_integrity=True,
+                            verify_integrity=False,
+                            process_group=my_pg,
+                        )
+                torch.distributed.barrier()
+        finally:
+            torch.distributed.destroy_process_group(pg0)
+            torch.distributed.destroy_process_group(pg1)
