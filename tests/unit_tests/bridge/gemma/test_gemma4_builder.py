@@ -236,6 +236,7 @@ class _FakeGPTModel(nn.Module):
         super().__init__()
         self.config = config
         self.vocab_size = vocab_size
+        self.cp_group = "model-cp-group"
         self.embedding = nn.Identity()
         self.output_layer = _IdentityOutputLayer(config)
         self.setup_embeddings_and_output_layer = MagicMock()
@@ -293,7 +294,7 @@ class TestGemma4DenseModelBuilder:
         assert gpt_kwargs["pre_process"] is True and gpt_kwargs["post_process"] is True
         assert gpt_kwargs["pg_collection"] == "pgs"
         mocks.layer_spec.assert_called_once_with(transformer, use_transformer_engine=HAVE_TE)
-        mocks.rope.assert_called_once_with(transformer)
+        mocks.rope.assert_called_once_with(transformer, cp_group="model-cp-group")
         assert model.rotary_pos_emb == "dual-rope"
         mocks.attach_ple.assert_called_once_with(model, transformer, transformer)
         mocks.wire_kv.assert_called_once_with(model)
@@ -340,6 +341,8 @@ class TestGemma4DenseModelBuilder:
         )
         # TE causal attention ignores attention_mask, so the forward refuses masks that need it.
         assert mocks.ple_forward.call_args.kwargs == {"reject_document_masks": True}
+        # RoPE splits positions over the model's CP group, which may not be the global grid's.
+        assert mocks.rope.call_args.kwargs == {"cp_group": "model-cp-group"}
 
     def test_rejects_virtual_pipeline_stage(self, model_config):
         with pytest.raises(NotImplementedError, match="PP=1"):

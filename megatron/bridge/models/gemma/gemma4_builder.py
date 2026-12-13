@@ -147,7 +147,8 @@ class Gemma4DenseModelBuilder(GPTModelBuilder):
             for name, value in dual_rope.items():
                 setattr(config, name, value)
 
-        model.rotary_pos_emb = Gemma4DenseRotaryEmbedding(config)
+        # Take the model's CP group, as GPTModel's RoPE does, instead of the global grid's.
+        model.rotary_pos_emb = Gemma4DenseRotaryEmbedding(config, cp_group=model.cp_group)
         if pre_process:
             _attach_ple_modules(model, config, config)
         wire_gemma4_kv_sharing(model)
