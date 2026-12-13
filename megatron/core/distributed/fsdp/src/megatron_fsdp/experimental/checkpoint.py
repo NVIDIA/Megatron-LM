@@ -29,7 +29,6 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import (
     get_optimizer_state_dict,
-    set_model_state_dict,
     set_optimizer_state_dict,
 )
 from torch.distributed.tensor import DTensor
@@ -110,8 +109,9 @@ def load_checkpoint(
     The model and optimizer must already be sharded with the same layout used at save time (the same
     module structure and mesh); DCP reshards the on-disk data to this rank's shards.
     The optimizer state is initialized and wrapped in DTensor views for DCP to load into in place.
-    The ``set_*`` helpers reinstall local tensors, then compute weights are refreshed from the
-    loaded main weights.
+    ``load_state_dict`` and ``set_optimizer_state_dict`` then install the loaded state that DCP
+    could not write in place, such as module extra state and param-group hyperparameters, and
+    compute weights are refreshed from the loaded main weights.
 
     Args:
         model: A module tree sharded with :func:`fully_shard`, whose weights receive the load.
@@ -126,6 +126,6 @@ def load_checkpoint(
     dcp.load(
         {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
     )
-    set_model_state_dict(model, unwrap_checkpoint_state(model_state_dict))
+    model.load_state_dict(unwrap_checkpoint_state(model_state_dict))
     set_optimizer_state_dict(model, optimizer, unwrap_checkpoint_state(optimizer_state_dict))
     sync_model_weights_from_main_weights(model.parameters())
