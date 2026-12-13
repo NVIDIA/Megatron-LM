@@ -400,21 +400,49 @@ def _difference(name: str, tensor: torch.Tensor, expected: torch.Tensor) -> str 
     return f"{name}: {int(differs.sum())} of {tensor.numel()} elements differ"
 
 
-_EXPERT_PROJECTION = re.compile(r"(\.experts)\.(?:gate|up|down)_proj$")
+_EXPERT_PROJECTION = re.compile(r"^(.*\.experts)\.(gate|up|down)_proj$")
+_EXPERT_WEIGHT = re.compile(r"^(.*\.experts)\.(?:\d+\.)?(gate_up|gate|up|down)_proj\.weight$")
 
 
-def _normalized(quantization_config: dict) -> dict:
+def _expert_projections(weights: dict[str, torch.Tensor]) -> dict[str, set[str]]:
+    """The projections each experts module of a checkpoint holds weights for."""
+    projections = {}
+    for name in weights:
+        if match := _EXPERT_WEIGHT.match(name):
+            module, projection = match.groups()
+            kinds = ("gate", "up") if projection == "gate_up" else (projection,)
+            projections.setdefault(module, set()).update(kinds)
+    return projections
+
+
+def _by_experts_module(names: list[str], projections: dict[str, set[str]]) -> dict[str, str]:
+    """Each name, or its experts module if the names cover all of the module's projections."""
+    named = {}
+    for name in names:
+        if match := _EXPERT_PROJECTION.match(name):
+            named.setdefault(match.group(1), set()).add(match.group(2))
+    complete = {module for module, kinds in named.items() if kinds == projections.get(module)}
+    return {
+        name: (
+            match.group(1)
+            if (match := _EXPERT_PROJECTION.match(name)) and match.group(1) in complete
+            else name
+        )
+        for name in names
+    }
+
+
+def _normalized(quantization_config: dict, projections: dict[str, set[str]]) -> dict:
     config = deepcopy(quantization_config)
     # The order of the ignored modules is not significant. ModelOpt's HF exporter orders them by
     # module name before renaming them to checkpoint names (e.g. Nemotron-H's model -> backbone).
     config["ignore"] = sorted(config.get("ignore", []))
     # A mixed-precision config names routed experts by their fused HF module (``mlp.experts``) in
     # ModelOpt's HF export, and by the projections under it (``mlp.experts.gate_proj``) in
-    # Megatron's; both cover the same per-expert weights, so compare them by the module.
+    # Megatron's; both cover the same per-expert weights, so compare them by the module. Only
+    # projections covering all of a module's weights collapse, so a missing one still differs.
     for group in config.get("config_groups", {}).values():
-        group["targets"] = sorted(
-            {_EXPERT_PROJECTION.sub(r"\1", name) for name in group["targets"]}
-        )
+        group["targets"] = sorted(set(_by_experts_module(group["targets"], projections).values()))
     # Nor are the names of the config groups, which the exporters number in different orders.
     if "config_groups" in config:
         config["config_groups"] = sorted(
@@ -422,8 +450,9 @@ def _normalized(quantization_config: dict) -> dict:
         )
     if "quantized_layers" in config:
         layers = {}
+        modules = _by_experts_module(list(config["quantized_layers"]), projections)
         for name, layer in config["quantized_layers"].items():
-            name = _EXPERT_PROJECTION.sub(r"\1", name)
+            name = modules[name]
             # Projections of one experts module must share a format to collapse into it.
             layers.setdefault(name, []).append(layer)
         config["quantized_layers"] = {
@@ -431,6 +460,33 @@ def _normalized(quantization_config: dict) -> dict:
             for name, entries in layers.items()
         }
     return config
+
+
+def test_normalization_keeps_experts_missing_a_projection():
+    """Routed experts compare by their module only if every projection is in the config."""
+    layer = {"quant_algo": "NVFP4", "group_size": 16}
+    module = "model.layers.1.mlp.experts"
+
+    def config(names: list[str]) -> dict:
+        return {
+            "quant_algo": "MIXED_PRECISION",
+            "config_groups": {"group_0": {"targets": names}},
+            "quantized_layers": dict.fromkeys(names, layer),
+        }
+
+    weights = dict.fromkeys(
+        f"{module}.{expert}.{projection}_proj.weight"
+        for expert in range(2)
+        for projection in ("gate", "up", "down")
+    )
+    held = _expert_projections(weights)
+    assert held == {module: {"gate", "up", "down"}}
+    hf_side = _normalized(config([module]), held)
+    projections = [f"{module}.{projection}_proj" for projection in ("gate", "up", "down")]
+    assert _normalized(config(projections), held) == hf_side
+    for missing in projections:
+        partial = config([name for name in projections if name != missing])
+        assert _normalized(partial, held) != hf_side, missing
 
 
 class Parallelism(NamedTuple):
@@ -500,8 +556,9 @@ def _compare(export: Path, baseline: Path, excluded: str | None) -> list[str]:
     """Differences of ``export`` from ``baseline``, apart from the ``excluded`` tensors."""
     weights, config = _load(export)
     expected, expected_config = _load(baseline)
-    quantization, expected_quantization = (
-        _normalized(c["quantization_config"]) for c in (config, expected_config)
+    quantization = _normalized(config["quantization_config"], _expert_projections(weights))
+    expected_quantization = _normalized(
+        expected_config["quantization_config"], _expert_projections(expected)
     )
     if quantization != expected_quantization:
         return list(_config_differences(quantization, expected_quantization))
