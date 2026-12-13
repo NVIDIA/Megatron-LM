@@ -633,3 +633,29 @@ def test_sequence_parallel_training(monkeypatch, tp_size, num_householder, block
     finally:
         disable_batch_invariant_mode()
         Utils.destroy_model_parallel()
+
+
+def test_qk_l2_norm_is_row_count_invariant_and_matches_fla_formula():
+    from megatron.core.ssm.ops.gdp.batch_invariant_mixer import _l2_norm
+
+    torch.manual_seed(0)
+    d = 128
+    # More rows than FLA's 65,536-row autotune bucket, so a row-count-keyed config would change.
+    big = torch.randn(70_000, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    small = big.detach()[:3].clone().requires_grad_()
+    dy = torch.randn(70_000, d, device="cuda", dtype=torch.bfloat16)
+    y_big, y_small = _l2_norm(big), _l2_norm(small)
+    exact(y_big[:3], y_small)
+    (dx_big,) = torch.autograd.grad(y_big, big, dy)
+    (dx_small,) = torch.autograd.grad(y_small, small, dy[:3])
+    exact(dx_big[:3], dx_small)
+    # Repeated calls are bitwise identical (no timing-selected configuration).
+    exact(_l2_norm(big.detach()), _l2_norm(big.detach()))
+    # FLA's formula: y = x / sqrt(sum x^2 + eps) in FP32, gradient from the rounded output.
+    x = big.detach().float()
+    ref = (x / torch.sqrt((x * x).sum(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+    torch.testing.assert_close(y_big, ref, rtol=0, atol=2 ** -8)
+    y = y_big.detach().float()
+    rstd = 1.0 / torch.sqrt((x * x).sum(-1, keepdim=True) + 1e-6)
+    ref_dx = (dy.float() * rstd - (dy.float() * y).sum(-1, keepdim=True) * y * rstd).to(torch.bfloat16)
+    torch.testing.assert_close(dx_big, ref_dx, rtol=2e-2, atol=2e-2)

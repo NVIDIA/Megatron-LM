@@ -24,6 +24,7 @@ from megatron.core.ssm.ops.gdp.batch_invariant import (
     train,
 )
 from megatron.core.ssm.packed_seq_helpers import get_cu_seqlens
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import mean_dim
 
 # Largest input whose element offsets fit the pinned causal_conv1d kernel's uint32 math.
 _CONV_MAX_ELEMENTS = 2**32
@@ -127,6 +128,43 @@ def _causal_conv(
     return output.unsqueeze(0)
 
 
+class _BatchInvariantL2Norm(torch.autograd.Function):
+    """FLA's L2 normalization with a fixed reduction order.
+
+    FLA's ``l2_norm`` autotunes its warp count and row block, keyed on a row-count
+    bucket. The per-row sum is then rounded according to a timing-selected config:
+    it can differ between the trainer and the generator, and between a short decode
+    and a large packed prefill. The row sums here use ``mean_dim``, one program per
+    row with a fixed block, so each row's result depends only on that row. The
+    formulas, eps placement, FP32 compute and saved rounded output match FLA.
+    """
+
+    @staticmethod
+    def forward(ctx, x, eps):
+        """Normalize in FP32; save the output rounded to the input dtype, as FLA does."""
+        x_float = x.float()
+        d = x.shape[-1]
+        rstd = 1.0 / torch.sqrt(mean_dim(x_float * x_float, dim=-1, keepdim=True) * d + eps)
+        y = (x_float * rstd).to(x.dtype)
+        ctx.save_for_backward(y, rstd)
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        """FLA's saved-output gradient, with the same fixed-order row sums."""
+        y, rstd = ctx.saved_tensors
+        y_float, dy_float = y.float(), dy.float()
+        d = y.shape[-1]
+        row_dot = mean_dim(dy_float * y_float, dim=-1, keepdim=True) * d
+        dx = dy_float * rstd - row_dot * y_float * rstd
+        return dx.to(y.dtype), None
+
+
+def _l2_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Row-wise L2 normalization over the last dimension, invariant to the row count."""
+    return _BatchInvariantL2Norm.apply(x, eps)
+
+
 def _prepare(
     mixer,
     zvkqba,
@@ -139,8 +177,6 @@ def _prepare(
     prefill_metadata=None,
     conv_snapshots=None,
 ):
-    from fla.modules.l2norm import l2_norm
-
     z, x, ba = mixer._preprocess(zvkqba, runtime_cp=runtime_cp)
     if conv_snapshots is not None:
         # Engine extraction offsets align to the SSM chunk quantum (>=64),
@@ -173,8 +209,8 @@ def _prepare(
         mixer.headdim,
     )
     value, key, query = torch.split(x, [r * h * w, r * groups * d, groups * d], dim=-1)
-    q = l2_norm(query.reshape(b, t, groups, d).contiguous())
-    k = l2_norm(key.reshape(b, t, r, groups, d).contiguous())
+    q = _l2_norm(query.reshape(b, t, groups, d).contiguous())
+    k = _l2_norm(key.reshape(b, t, r, groups, d).contiguous())
     if h != groups:
         q = q.repeat_interleave(h // groups, dim=-2)
         k = k.repeat_interleave(h // groups, dim=-2)
