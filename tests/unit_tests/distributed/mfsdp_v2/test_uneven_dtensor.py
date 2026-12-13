@@ -1,10 +1,13 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Gathering Megatron-FSDP v2 sharded parameters into full tensors.
+"""Gathering Megatron-FSDP v2 sharded parameters and gradients into full tensors.
 
-``uneven_dtensor_to_full_tensor`` must recover each parameter exactly, whatever packing, padding,
-and mesh shape its group uses, including on ranks that hold none of it.
+``parameter_to_full_tensor`` must recover each parameter exactly, whatever packing, padding, and
+mesh shape its group uses, including on ranks that hold none of it. ``gradient_to_full_tensor`` and
+``copy_full_tensor_to_gradient`` must do the same for finalized gradients.
 """
+
+import copy
 
 import pytest
 import torch
@@ -14,11 +17,14 @@ from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
+    GradientFinalizationMode,
     Placements,
     ShardLayout,
+    copy_full_tensor_to_gradient,
     fully_shard,
     fully_shard_context,
-    uneven_dtensor_to_full_tensor,
+    gradient_to_full_tensor,
+    parameter_to_full_tensor,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.placement import TensorAtomic
 
@@ -39,7 +45,7 @@ def _assert_full_parameters_equal(model: nn.Module, expected: dict[str, torch.Te
     """Assert every sharded parameter of ``model`` gathers to exactly ``expected[name]``."""
     for name, parameter in model.named_parameters():
         assert isinstance(parameter, DTensor), name
-        full = uneven_dtensor_to_full_tensor(parameter)
+        full = parameter_to_full_tensor(parameter)
         torch.testing.assert_close(full, expected[name], rtol=0, atol=0, msg=name)
 
 
@@ -204,9 +210,54 @@ def test_rejects_tensors_not_sharded_by_megatron_fsdp(distributed_setup):
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
 
-    with pytest.raises(TypeError, match="must be a DTensor"):
-        uneven_dtensor_to_full_tensor(torch.ones(2, device=device))
-
     plain = DTensor.from_local(torch.ones(2, device=device), mesh, [Replicate()])
-    with pytest.raises(TypeError, match="owned by Megatron-FSDP"):
-        uneven_dtensor_to_full_tensor(plain)
+    for tensor in (torch.ones(2, device=device), plain):
+        with pytest.raises(TypeError, match="owned by Megatron-FSDP"):
+            parameter_to_full_tensor(tensor)
+        with pytest.raises(TypeError, match="owned by Megatron-FSDP"):
+            gradient_to_full_tensor(tensor)
+        with pytest.raises(TypeError, match="owned by Megatron-FSDP"):
+            copy_full_tensor_to_gradient(tensor, torch.ones(2, device=device))
+
+
+@pytest.mark.parametrize("hsdp", [False, True], ids=["zero3", "hsdp"])
+def test_gradient_round_trip(distributed_setup, hsdp):
+    """Finalized gradients gather to the dense gradient, and a full gradient copies back."""
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if hsdp:
+        if world_size < 4 or world_size % 2 != 0:
+            pytest.skip("This test requires an even number of at least 4 ranks for a 2-D DP mesh.")
+        mesh = init_device_mesh(device.type, (2, world_size // 2))
+        # The outer reduction makes the optimizer-layout gradient a buffer of its own.
+        placements = Placements(
+            dp_axes=[0, 1],
+            parameter=[Replicate(), Shard(0)],
+            gradient=[Partial("avg"), Shard(0)],
+            optimizer=[Replicate(), Shard(0)],
+        )
+    else:
+        mesh = init_device_mesh(device.type, (world_size,))
+        placements = Placements(
+            dp_axes=[0], parameter=[Shard(0)], gradient=[Shard(0)], optimizer=[Shard(0)]
+        )
+    torch.manual_seed(1234)
+    model = nn.Sequential(nn.Linear(6, 10), nn.Linear(10, 3)).to(device)
+    reference = copy.deepcopy(model)
+    # Every rank draws the same inputs, so the averaged gradient equals the dense one.
+    inputs = torch.randn(4, 6, device=device)
+    reference(inputs).square().mean().backward()
+
+    with fully_shard_context(FsdpContext(device=device)) as context:
+        fully_shard(model, mesh=mesh, placements=placements)
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
+        model(inputs).square().mean().backward()
+    context.finish_grad_sync()
+
+    for (name, parameter), expected in zip(model.named_parameters(), reference.parameters()):
+        full = gradient_to_full_tensor(parameter)
+        torch.testing.assert_close(full, expected.grad, msg=name)
+        # Doubling changes every row, so a row copied to the wrong place would show.
+        doubled = full * 2
+        copy_full_tensor_to_gradient(parameter, doubled)
+        torch.testing.assert_close(gradient_to_full_tensor(parameter), doubled, msg=name)
