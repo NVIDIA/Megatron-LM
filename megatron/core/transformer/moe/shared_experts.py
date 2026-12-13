@@ -1,7 +1,8 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import inspect
 import warnings
+from contextlib import nullcontext
 from copy import deepcopy
 from enum import Enum
 from functools import wraps
@@ -42,11 +43,15 @@ from megatron.core.utils import (
 if HAVE_TE:
     import transformer_engine as te
 
-    from megatron.core.extensions.transformer_engine import TELinear, set_save_original_input
+    from megatron.core.extensions.transformer_engine import (
+        TELinear,
+        set_save_original_input,
+        te_explicit_tp_comm_context,
+    )
     from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 else:
     te = None
-    TELinear, set_save_original_input = None, None
+    TELinear, set_save_original_input, te_explicit_tp_comm_context = None, None, None
     get_cuda_rng_tracker = None
 
 
@@ -133,13 +138,18 @@ class SharedExpertMLP(MLP):
         "please set '--disable-bias-linear' instead."
 
         config.ffn_hidden_size = config.moe_shared_expert_intermediate_size
-        super().__init__(
-            config=config,
-            submodules=submodules,
-            tp_group=pg_collection.tp,
-            name=name,
-            pg_collection=pg_collection,
-        )
+        with (
+            te_explicit_tp_comm_context()
+            if HAVE_TE and config.moe_shared_expert_overlap
+            else nullcontext()
+        ):
+            super().__init__(
+                config=config,
+                submodules=submodules,
+                tp_group=pg_collection.tp,
+                name=name,
+                pg_collection=pg_collection,
+            )
 
         self.use_shared_expert_gate = gate
         if self.use_shared_expert_gate:
@@ -172,12 +182,42 @@ class SharedExpertMLP(MLP):
             # disable TP related AG/RS communications in the linear module
             for linear in [self.linear_fc1, self.linear_fc2]:
                 if hasattr(linear, 'parallel_mode'):
-                    # TELinear
+                    # TELinear / custom TE linear wrappers
+                    prev_parallel_mode = linear.parallel_mode
                     linear.parallel_mode = None
+                    if hasattr(linear, 'sequence_parallel'):
+                        linear.sequence_parallel = False
                     linear.ub_overlap_rs_fprop = False
                     linear.ub_overlap_ag_dgrad = False
                     linear.ub_overlap_ag_fprop = False
                     linear.ub_overlap_rs_dgrad = False
+                    if hasattr(linear, 'ub_bulk_dgrad'):
+                        linear.ub_bulk_dgrad = False
+                    if hasattr(linear, 'ub_bulk_wgrad'):
+                        linear.ub_bulk_wgrad = False
+                    # Defensive fallback for custom TE linear modules not built through
+                    # TELinear under te_explicit_tp_comm_context: clear TP/SP-coupled
+                    # quantizer flags initialized while parallel_mode was column/row.
+                    quantizers = getattr(linear, 'quantizers', None)
+                    if isinstance(quantizers, dict):
+                        target_keys = (
+                            ('scaling_fwd',)
+                            if prev_parallel_mode == 'column'
+                            else (
+                                ('scaling_bwd',)
+                                if prev_parallel_mode == 'row'
+                                else ('scaling_fwd', 'scaling_bwd')
+                            )
+                        )
+                        for key in target_keys:
+                            q_list = quantizers.get(key)
+                            if q_list:
+                                q = q_list[0]
+                                if getattr(q, 'all_gather_usage', False):
+                                    q.all_gather_usage = False
+                                if getattr(q, 'with_amax_reduction', False):
+                                    q.with_amax_reduction = False
+                                    q.amax_reduction_group = None
                     # Batch-invariant mode: post_forward_comm reduces fc2's partials with
                     # the ordered reduction, so TELinear must not reduce them as well.
                     linear.bi_tp_reduce_by_caller = True
