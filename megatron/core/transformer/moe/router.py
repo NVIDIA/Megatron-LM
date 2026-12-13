@@ -17,7 +17,7 @@ from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP_DENSE_ROUTING
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.moe_utils import (
@@ -263,16 +263,20 @@ class TopKRouter(Router):
         if self.get_aux_loss_coeff("global_aux_loss") > 0:
             self.register_buffer(
                 'global_tokens_per_expert',
-                torch.zeros(
-                    self.config.num_moe_experts,
-                    dtype=torch.float32,
-                    device=torch.cuda.current_device(),
+                mark_keep_in_fp32(
+                    torch.zeros(
+                        self.config.num_moe_experts,
+                        dtype=torch.float32,
+                        device=torch.cuda.current_device(),
+                    )
                 ),
                 persistent=False,
             )
             self.register_buffer(
                 'ga_steps',
-                torch.tensor(0, dtype=torch.float32, device=torch.cuda.current_device()),
+                mark_keep_in_fp32(
+                    torch.tensor(0, dtype=torch.float32, device=torch.cuda.current_device())
+                ),
                 persistent=False,
             )
         else:
@@ -421,6 +425,16 @@ class TopKRouter(Router):
         if getattr(self, "qb_logit_span", None) is not None:
             if self.qb_logit_span.dtype != torch.float32:
                 self.qb_logit_span.data = self.qb_logit_span.data.to(torch.float32)
+        # Keep global aux loss counters in fp32 so BF16/FP16 casts do not stall ga_steps
+        # at 256 or overflow global_tokens_per_expert to inf.
+        if getattr(self, 'global_tokens_per_expert', None) is not None:
+            if self.global_tokens_per_expert.dtype != torch.float32:
+                self.global_tokens_per_expert.data = self.global_tokens_per_expert.data.to(
+                    torch.float32
+                )
+        if getattr(self, 'ga_steps', None) is not None:
+            if self.ga_steps.dtype != torch.float32:
+                self.ga_steps.data = self.ga_steps.data.to(torch.float32)
 
     def sinkhorn_load_balancing(self, logits: torch.Tensor):
         """Apply sinkhorn routing to the logits tensor.

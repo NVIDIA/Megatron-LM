@@ -1170,3 +1170,70 @@ class TestPaddingMaskAuxLoss:
         finally:
             # Always cleanup model parallel
             Utils.destroy_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_global_aux_loss_buffers_stay_fp32_under_float16_module(self):
+        """global_tokens_per_expert and ga_steps must remain fp32 under Float16Module."""
+        from megatron.core.transformer.module import Float16Module
+
+        self.setup_model_parallel(tp_size=1, ep_size=1, cp_size=1)
+        try:
+            clear_aux_losses_tracker()
+            # BF16: 260 microbatches must not stall ga_steps at 256 or truncate token counts.
+            bf16_router = self.new_router(
+                moe_router_load_balancing_type="global_aux_loss",
+                moe_aux_loss_coeff=0.01,
+                bf16=True,
+                fp16=False,
+                params_dtype=torch.bfloat16,
+            ).cuda()
+            wrapped_bf16 = Float16Module(bf16_router.config, bf16_router)
+            r_bf16 = wrapped_bf16.module
+            assert r_bf16.global_tokens_per_expert.dtype == torch.float32
+            assert r_bf16.ga_steps.dtype == torch.float32
+
+            x_small = torch.randn(
+                4, 1, r_bf16.config.hidden_size, device="cuda", dtype=torch.bfloat16
+            )
+            for _ in range(260):
+                r_bf16(x_small)
+            assert r_bf16.ga_steps.item() == 260.0
+            expected_tokens = 260 * 4 * r_bf16.tp_dp_cp_group.size() * r_bf16.topk
+            assert r_bf16.global_tokens_per_expert.sum().item() == float(expected_tokens)
+
+            # Direct .bfloat16() cast must also recover fp32 buffers on forward.
+            r_bf16.bfloat16()
+            r_bf16.reset_global_aux_loss_tracker()
+            r_bf16(x_small)
+            assert r_bf16.global_tokens_per_expert.dtype == torch.float32
+            assert r_bf16.ga_steps.dtype == torch.float32
+            clear_aux_losses_tracker()
+
+            # FP16: >65504 tokens per expert must not overflow to inf or produce NaN grads.
+            fp16_router = self.new_router(
+                moe_router_load_balancing_type="global_aux_loss",
+                moe_aux_loss_coeff=0.01,
+                bf16=False,
+                fp16=True,
+                params_dtype=torch.float16,
+            ).cuda()
+            wrapped_fp16 = Float16Module(fp16_router.config, fp16_router)
+            r_fp16 = wrapped_fp16.module
+            assert r_fp16.global_tokens_per_expert.dtype == torch.float32
+            assert r_fp16.ga_steps.dtype == torch.float32
+
+            with torch.no_grad():
+                r_fp16.weight.zero_()
+            x_big = torch.ones(
+                16384, 1, r_fp16.config.hidden_size, device="cuda", dtype=torch.float16
+            )
+            for _ in range(5):
+                probs, _ = r_fp16(x_big)
+            probs.sum().backward()
+            assert torch.isfinite(r_fp16.global_tokens_per_expert).all()
+            assert r_fp16.weight.grad is not None
+            assert torch.isfinite(r_fp16.weight.grad).all()
+            clear_aux_losses_tracker()
+        finally:
+            Utils.destroy_model_parallel()
