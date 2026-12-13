@@ -496,6 +496,16 @@ class RerunStateMachine:
         """Release the snapshots and callbacks owned by a graph that is being reset."""
         self._deferred_validations.pop(key, None)
 
+    def deferred_validations(self, key: str) -> list[dict]:
+        """The validations captured under ``key``: ``validate_result``'s arguments, ``result``
+        being the snapshot that each replay writes. Graph persistence saves them with the graph."""
+        return list(self._deferred_validations.get(key, []))
+
+    def set_deferred_validations(self, key: str, validations: list[dict]) -> None:
+        """Install validations for a graph this process did not capture (a graph persistence
+        LOAD rebuilds them over the graph's memory), replacing any under ``key``."""
+        self._deferred_validations[key] = list(validations)
+
     def validate_result(
         self,
         result: Any,

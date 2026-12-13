@@ -3292,7 +3292,13 @@ def train_step(
         if mxfp8_overlap_optimizers:
             # Check if forward_pre_hook is enabled by checking if hooks are registered.
             forward_pre_hook_enabled = len(model[0].remove_forward_pre_hook_handles) > 0
-            full_cg_captured = FullCudaGraphWrapper.cuda_graph.get("training") is not None
+            # A persisted graph (cuda_graph_persist_mode=load) is restored here rather than at
+            # the first wrapper call: its first replay is in this step and needs staged params.
+            full_cg_captured = FullCudaGraphWrapper.cuda_graph.get(
+                "training"
+            ) is not None or FullCudaGraphWrapper.restore_persisted_graph(
+                "training", model=model, optimizer=optimizer
+            )
             if forward_pre_hook_enabled or full_cg_captured:
                 for optim_instance in mxfp8_overlap_optimizers:
                     optim_instance._copy_main_params_to_param_buffer()
@@ -4412,6 +4418,11 @@ def save_checkpoint_and_time(
             compute_throughputs_and_append_to_progress_log(
                 iteration, num_floating_point_operations_so_far
             )
+        if getattr(args, 'cuda_graph_persist_mode', 'none') != 'none' and not non_persistent_ckpt:
+            from megatron.core.full_cuda_graph_persist import note_checkpoint
+
+            # the next step: the first-step check's reference
+            note_checkpoint(iteration, cfg.checkpoint.save)
 
         # Recover timing
         energy_monitor.resume()
@@ -5245,6 +5256,10 @@ def train(
                     tensor_metric_observer=tensor_metric_observer,
                 )
                 ft_integration.on_training_step_end()
+                if getattr(args, 'cuda_graph_persist_mode', 'none') != 'none':
+                    from megatron.core.full_cuda_graph_persist import note_step
+
+                    note_step(iteration + 1, loss_dict, grad_norm)  # the first-step check
                 if _maybe_raise_workload_exception is not None and iteration != start_iteration:
                     _maybe_raise_workload_exception()
                 # Fault delay timing can start at the end of iteration N. Self-firing faults
@@ -5534,6 +5549,31 @@ def train(
             callback_manager=callback_manager,
         )
         if should_exit:
+            if (
+                getattr(args, 'cuda_graph_persist_mode', 'none') != 'none'
+                and iteration < (cfg.train.train_iters or 0)
+            ):
+                from megatron.core.full_cuda_graph_persist import note_step, reference_pending
+
+                if reference_pending(iteration):
+                    # Stopping right after a checkpoint: once the checkpoint is complete (a time
+                    # limit may kill this step), one more step, neither logged nor saved, writes
+                    # the first-step check's reference for it.
+                    maybe_finalize_async_save(blocking=True)
+                    loss_dict, _, _, _, _, grad_norm, *_ = train_step(
+                        forward_step_func,
+                        train_data_iterator,
+                        model,
+                        optimizer,
+                        opt_param_scheduler,
+                        config,
+                        forward_backward_func,
+                        iteration=iteration,
+                        pg_collection=pg_collection,
+                        p2p_communicator=p2p_communicator,
+                        tensor_metric_observer=tensor_metric_observer,
+                    )
+                    note_step(iteration + 1, loss_dict, grad_norm)
             break
 
     # Early-exit paths (exit-duration / exit-interval / signal handler) sys.exit()
@@ -5546,6 +5586,12 @@ def train(
     # Destroy CUDA Graphs.
     if cfg.model.transformer.cuda_graph_impl == "transformer_engine" and cuda_graph_helper.graphs_created():
         cuda_graph_helper.delete_cuda_graphs()
+    elif cfg.model.transformer.cuda_graph_impl == "full_iteration":
+        # A graph that captured NCCL work holds communicator resources: destroyed only at
+        # interpreter exit, after the process groups, it hangs the process (pytorch#115388). The
+        # class holds the graphs, also when a runner (the paged stash) wraps the wrapper. With
+        # graph persistence, the reset also ends SAVE's audit, which publishes the archive.
+        FullCudaGraphWrapper.reset_cuda_graph()
 
     # Call OptimizerCudaGraph destructor to destroy optimizer CUDA graph
     if cfg.optimizer.optimizer_cuda_graph:

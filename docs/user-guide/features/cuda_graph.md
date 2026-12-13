@@ -210,6 +210,9 @@ precision-aware optimizer path that already aliases model gradients.
 This implementation does not create inference CUDA graphs. For inference, use
 `--cuda-graph-impl local --inference-cuda-graph-scope layer|block`.
 
+A job can save its full-iteration graph so that later jobs of the same configuration skip the
+warmup and the capture: see [Persisted Full-Iteration CUDA Graphs](cuda_graph_persistence.md).
+
 ### Requirements
 
 - Loss and gradient checks remain enabled. Values passed to the rerun state machine during

@@ -343,3 +343,12 @@ products:
       - environment: [dev]
         scope: [mr-github]
         platforms: [dgx_gb200]
+  #######################################################################
+  # Persisted full-iteration CUDA graphs (cgreuse), 4 runs per repeat   #
+  #######################################################################
+  - test_case: [gpt3_mcore_te_tp2_cuda_graph_persist_1node]
+    products:
+      - environment: [dev]
+        scope: [mr-github]
+        platforms: [dgx_gb200]
+        n_repeat: [1]

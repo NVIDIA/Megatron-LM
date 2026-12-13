@@ -1458,6 +1458,22 @@ class TransformerConfig(ModelParallelConfig):
     cuda_graph_modules has no effect when cuda_graph_impl="none" and must be empty when
     cuda_graph_impl="full_iteration"."""
 
+    cuda_graph_persist_mode: Literal['none', 'save', 'load', 'auto'] = "none"
+    """Persistence of the full-iteration CUDA graph (cuda_graph_impl="full_iteration" only), on
+    the cgreuse runtime: every rank must be launched with its hook preloaded
+    (LD_PRELOAD=<cgreuse>/libcgreuse_hook.so). "save": warm up and capture as usual, then archive
+    the graph into cuda_graph_archive_dir. "load": rebuild the archived graph instead of warming up
+    and capturing (when the archive does not match, warm up and capture as usual, unless
+    cuda_graph_persist_strict is set). "auto": load when the archive matches, else warm up,
+    capture and save it for the next job."""
+
+    cuda_graph_archive_dir: Optional[str] = None
+    """Directory of the persisted CUDA graph archives, one per stage. It must belong to the job's
+    user, without write permission for group or others."""
+
+    cuda_graph_persist_strict: bool = False
+    """Raise an error when a LOAD is refused or given up, instead of warming up and capturing."""
+
     cuda_graph_thd_max_packed_sequences: Optional[int] = None
     """THD metadata capacity, including the dummy padding document.
 
@@ -4683,6 +4699,13 @@ class TransformerConfig(ModelParallelConfig):
         assert not (
             self.cuda_graph_impl == "full_iteration" and self.cuda_graph_modules
         ), 'cuda_graph_modules must be empty when cuda_graph_impl="full_iteration".'
+        if self.cuda_graph_persist_mode != "none":
+            assert (
+                self.cuda_graph_impl == "full_iteration"
+            ), 'cuda_graph_persist_mode requires cuda_graph_impl="full_iteration".'
+            assert (
+                self.cuda_graph_archive_dir
+            ), "cuda_graph_archive_dir must be set when cuda_graph_persist_mode != none."
 
         if self.moe_megakernel_backend == "te" and self.cuda_graph_impl != "none":
             if {CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess} & set(

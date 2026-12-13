@@ -1,0 +1,92 @@
+# Persisted full-iteration CUDA graphs with the cgreuse runtime (cgreuse/README.md), on a small GPT
+# in deterministic mode. Run 1 trains natively. Run 2 trains the same way and SAVEs its graph. Run 3
+# LOADs it (no warmup, no capture), and run 4 LOADs it with what LOAD maps without contents filled
+# with 0xff (NaN in bf16 and fp32: a step that read any of it before writing it would show). Each
+# run must match run 1 bit for bit. The LOADs are strict: a LOAD that is refused, or given up after
+# mapping, fails its run instead of capturing natively.
+ENV_VARS:
+  CUDA_DEVICE_MAX_CONNECTIONS: 1
+  NVTE_ALLOW_NONDETERMINISTIC_ALGO: 0
+  NCCL_ALGO: Ring
+  NCCL_GRAPH_REGISTER: 0
+  CUBLAS_WORKSPACE_CONFIG: :4096:8
+MODEL_ARGS: &native
+  --num-layers: 4
+  --hidden-size: 1024
+  --ffn-hidden-size: 2816
+  --num-attention-heads: 16
+  --group-query-attention: true
+  --num-query-groups: 4
+  --kv-channels: 64
+  --qk-layernorm: true
+  --normalization: RMSNorm
+  --swiglu: true
+  --disable-bias-linear: true
+  --untie-embeddings-and-output-weights: true
+  --position-embedding-type: rope
+  --seq-length: 1024
+  --max-position-embeddings: 1024
+  --attention-dropout: 0.0
+  --hidden-dropout: 0.0
+  --init-method-std: 0.02
+  --tensor-model-parallel-size: 2
+  --sequence-parallel: true
+  --micro-batch-size: 2
+  --global-batch-size: 16
+  --use-distributed-optimizer: true
+  --overlap-grad-reduce: true
+  --overlap-param-gather: true
+  --bf16: true
+  --transformer-impl: transformer_engine
+  --cuda-graph-impl: full_iteration
+  --cuda-graph-warmup-steps: 3
+  --no-check-for-nan-in-loss-and-grad: true
+  --te-rng-tracker: true
+  --deterministic-mode: true
+  --train-iters: 10
+  --lr: 3.0e-4
+  --min-lr: 3.0e-5
+  --lr-decay-style: cosine
+  --lr-warmup-iters: 2
+  --weight-decay: 0.1
+  --clip-grad: 1.0
+  --adam-beta1: 0.9
+  --adam-beta2: 0.95
+  --seed: 1234
+  --mock-data: true
+  --tokenizer-type: NullTokenizer
+  --vocab-size: 8192
+  --split: 1,0,0
+  --eval-iters: 0
+  --eval-interval: 1000
+  --log-interval: 1
+  --tensorboard-dir: ${TENSORBOARD_PATH}
+  --distributed-backend: nccl
+MODEL_ARGS_2:
+  <<: *native
+  --cuda-graph-persist-mode: save
+  --cuda-graph-archive-dir: ${CHECKPOINT_SAVE_PATH}/cuda_graphs
+ENV_VARS_2:
+  PRELOAD_CGREUSE_HOOK: 1
+  CGREUSE_AUDIT: 1
+MODEL_ARGS_3: &load
+  <<: *native
+  --cuda-graph-persist-mode: load
+  --cuda-graph-archive-dir: ${CHECKPOINT_SAVE_PATH}/cuda_graphs
+  --cuda-graph-persist-strict: true
+ENV_VARS_3:
+  PRELOAD_CGREUSE_HOOK: 1
+MODEL_ARGS_4: *load
+ENV_VARS_4:
+  PRELOAD_CGREUSE_HOOK: 1
+  CGREUSE_POISON: "0xff"
+BEFORE_SCRIPT: |
+  # Runs 2-4 (persistence) preload the hook of the installed cgreuse package; the test builds and
+  # installs it from ./cgreuse first unless it is installed.
+  if [[ "${PRELOAD_CGREUSE_HOOK:-}" == 1 ]]; then
+    python -c "import cgreuse.hook" 2>/dev/null || python -m pip install --no-build-isolation --no-deps ./cgreuse
+    export LD_PRELOAD=$(python -c "import cgreuse, os; print(os.path.dirname(cgreuse.__file__))")/libcgreuse_hook.so
+  fi
+METRICS:
+  - "lm loss"
+TEST_TYPE: matching-runs

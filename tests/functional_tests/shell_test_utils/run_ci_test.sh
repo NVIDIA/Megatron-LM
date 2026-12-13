@@ -67,7 +67,8 @@ TEST_EVALUATION=$(cat $TRAINING_PARAMS_PATH |
 CONFIG_LIGHTWEIGHT_MODE=$(cat $TRAINING_PARAMS_PATH |
     /usr/local/bin/yq '.ENV_VARS.ENABLE_LIGHTWEIGHT_MODE // "false"')
 ENV_LIGHTWEIGHT_MODE="${ENABLE_LIGHTWEIGHT_MODE:-false}"
-if [[ "$ENV_LIGHTWEIGHT_MODE" == "true" || "$CONFIG_LIGHTWEIGHT_MODE" == "true" ]]; then
+# (A matching-runs test compares its runs with each other: lightweight mode would only cut them short.)
+if [[ "$TEST_TYPE" != "matching-runs" && ("$ENV_LIGHTWEIGHT_MODE" == "true" || "$CONFIG_LIGHTWEIGHT_MODE" == "true") ]]; then
     export ENABLE_LIGHTWEIGHT_MODE=true
 else
     export ENABLE_LIGHTWEIGHT_MODE=false
@@ -78,7 +79,7 @@ MODE=$(cat $TRAINING_PARAMS_PATH |
     /usr/local/bin/yq '.MODE // "pretraining"')
 
 MODES=("pretraining" "inference")
-TEST_TYPES=("regular" "ckpt-resume" "frozen-resume" "frozen-start" "checkpoint-consistency" "release")
+TEST_TYPES=("regular" "ckpt-resume" "frozen-resume" "frozen-start" "checkpoint-consistency" "release" "matching-runs")
 TEST_EVALUATION_TYPES=("pass" "xpass")
 
 if [[ "$TEST_TYPE" == "release" ]]; then
@@ -313,11 +314,24 @@ for i in $(seq 1 $N_REPEAT); do
         done
     else
         # The standard single-run test that otherwise runs
-        if [[ "$TEST_TYPE" == "ckpt-resume" || "$TEST_TYPE" == "frozen-resume" ]]; then
+        if [[ "$TEST_TYPE" == "ckpt-resume" || "$TEST_TYPE" == "frozen-resume" || "$TEST_TYPE" == "matching-runs" ]]; then
             export TENSORBOARD_PATH="$_REPEAT_TENSORBOARD_PATH/run_${RUN_NUMBER}"
             mkdir -p "$TENSORBOARD_PATH"
         fi
         run_training_phase "repeat_${REPEAT}_run_${RUN_NUMBER}"
+    fi
+
+    # Matching-runs tests: after run 1, the runs of MODEL_ARGS_2, MODEL_ARGS_3, ... (each with its
+    # ENV_VARS_<N>, if any) in turn; each must match run 1 (compared below)
+    if [[ "$TEST_TYPE" == "matching-runs" ]]; then
+        mapfile -t MATCHING_RUNS < <(/usr/local/bin/yq 'keys | .[] | select(test("^MODEL_ARGS_[0-9]+$")) | sub("MODEL_ARGS_"; "")' "$TRAINING_PARAMS_PATH" | sort -n)
+        for RUN_NUMBER in "${MATCHING_RUNS[@]}"; do
+            [[ "$TRAINING_EXIT_CODE" -eq 0 ]] || break
+            export RUN_NUMBER
+            export TENSORBOARD_PATH="$_REPEAT_TENSORBOARD_PATH/run_${RUN_NUMBER}"
+            mkdir -p "$TENSORBOARD_PATH"
+            run_training_phase "repeat_${REPEAT}_run_${RUN_NUMBER}"
+        done
     fi
 
     if [[ "$TEST_TYPE" = "frozen-resume" && -z "$(ls -A "$_CHECKPOINT_LOAD_PATH" 2>/dev/null)" ]]; then
@@ -405,7 +419,7 @@ for i in $(seq 1 $N_REPEAT); do
         # Read test values from Tensorboard for non-inference tests.
         # Inference tests will load from JSON instead.
         if [[ "$MODE" == "pretraining" ]]; then
-            if [[ "$TEST_TYPE" == "ckpt-resume" || "$TEST_TYPE" == "frozen-resume" ]]; then
+            if [[ "$TEST_TYPE" == "ckpt-resume" || "$TEST_TYPE" == "frozen-resume" || "$TEST_TYPE" == "matching-runs" ]]; then
                 FIRST_RUN_TENSORBOARD_PATH="$_REPEAT_TENSORBOARD_PATH/run_1"
             else
                 FIRST_RUN_TENSORBOARD_PATH="$TENSORBOARD_PATH"
@@ -453,6 +467,25 @@ for i in $(seq 1 $N_REPEAT); do
             if [[ "$TEST_TYPE" == "checkpoint-consistency" ]]; then
                 echo "Running checkpoint consistency check"
                 uv run --no-sync python $ROOT_DIR/tests/functional_tests/python_test_utils/test_optimizer_grads_match.py "${ITER_CHECKPOINT_DIRS[@]}"
+            elif [[ "$TEST_TYPE" == "matching-runs" ]]; then
+                # Run 1 is the reference (no golden values): every later run must match its
+                # metrics, exactly in deterministic mode
+                for RUN_NUMBER in "${MATCHING_RUNS[@]}"; do
+                    RUN_VALUES_PATH="${OUTPUT_PATH}/$(basename $GOLDEN_VALUES_PATH .json)_run_${RUN_NUMBER}.json"
+                    uv run --no-sync python $ROOT_DIR/tests/functional_tests/python_test_utils/get_test_results_from_tensorboard_logs.py \
+                        --logs-dir "$_REPEAT_TENSORBOARD_PATH/run_${RUN_NUMBER}" \
+                        --train-iters $TRAIN_ITERS \
+                        --output-path "$RUN_VALUES_PATH" \
+                        "${EXTRACT_ARGS[@]}"
+
+                    echo "Running pytest run 1 vs run ${RUN_NUMBER} comparison"
+                    uv run --no-sync pytest -s -o log_cli=true --log-cli-level=info $ROOT_DIR/tests/functional_tests/python_test_utils/test_pretraining_regular_pipeline.py \
+                        --golden-values-path ${OUTPUT_PATH}/$(basename $GOLDEN_VALUES_PATH) \
+                        --actual-values-path "$RUN_VALUES_PATH" \
+                        --train-iters $TRAIN_ITERS \
+                        --model-config-path ${TRAINING_PARAMS_PATH} \
+                        $ALLOW_NONDETERMINISTIC_ALGO_ARG
+                done
             else
                 uv run --no-sync pytest -s -o log_cli=true --log-cli-level=info $ROOT_DIR/tests/functional_tests/python_test_utils/test_pretraining_regular_pipeline.py \
                     --golden-values-path $GOLDEN_VALUES_PATH \
