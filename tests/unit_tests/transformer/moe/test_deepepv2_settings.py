@@ -266,10 +266,7 @@ class TestGetElasticBuffer:
         assert second is first
         assert len(calls_of("check")) == 1 and len(calls_of("init")) == 1
 
-    @pytest.mark.parametrize(
-        "setting",
-        [dict(allow_hybrid_mode=False), dict(num_allocated_qps=2), dict(deterministic=False)],
-    )
+    @pytest.mark.parametrize("setting", [dict(allow_hybrid_mode=False), dict(num_allocated_qps=2)])
     def test_rebuilds_when_a_setting_changes(self, setting):
         first = fused_a2a.get_elastic_buffer(self.group, 8, 16, 2)
         second = fused_a2a.get_elastic_buffer(self.group, 8, 16, 2, **setting)
@@ -282,6 +279,17 @@ class TestGetElasticBuffer:
         assert [hint["allow_hybrid_mode"] for hint in calls_of("hint")] == [True, hybrid, hybrid]
         # The group did not change, so the bound is not checked again.
         assert len(calls_of("check")) == 1
+
+    def test_another_determinism_for_the_same_group_raises(self):
+        first = fused_a2a.get_elastic_buffer(self.group, 8, 16, 2)
+        with pytest.raises(ValueError, match="built with deterministic=True"):
+            fused_a2a.get_elastic_buffer(self.group, 8, 16, 2, deterministic=False)
+
+        assert len(calls_of("init")) == 1
+        assert fused_a2a.get_elastic_buffer(self.group, 8, 16, 2) is first
+        # Another group builds its own buffer, with its own determinism.
+        other = fused_a2a.get_elastic_buffer(object(), 8, 16, 2, deterministic=False)
+        assert other.init_kwargs["deterministic"] is False
 
     def test_rebuilds_only_when_the_bound_grows(self):
         first = fused_a2a.get_elastic_buffer(self.group, 8, 16, 2)
