@@ -1593,8 +1593,9 @@ def _gpt_oss_expert_tasks(projection, factory):
     return module, tasks
 
 
+@pytest.mark.parametrize("etp", [1, 2])
 @pytest.mark.parametrize("projection", _GPT_OSS_PROJECTIONS)
-def test_gpt_oss_experts_export_openai_mxfp4_blocks(projection):
+def test_gpt_oss_experts_export_openai_mxfp4_blocks(projection, etp):
     from modelopt.torch.quantization.qtensor import MXFP4QTensor
 
     module, tasks = _gpt_oss_expert_tasks(projection, _mxfp4_weight_only_linear)
@@ -1616,6 +1617,10 @@ def test_gpt_oss_experts_export_openai_mxfp4_blocks(projection):
             for task in export_tasks[:-1]
         ]
     )
+    if etp > 1:
+        # Expert TP gathers each expert's other shards: down_proj's input, gate_up_proj's output.
+        dim = -2 if projection == "down_proj" else -1
+        merged = torch.cat([merged, *(torch.randn_like(merged) for _ in range(etp - 1))], dim)
     exported = dict(export_tasks[-2].export_hook(hf_name, merged))
 
     assert plan.quantization_config == {

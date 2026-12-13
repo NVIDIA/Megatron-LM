@@ -924,12 +924,14 @@ def _make_oai_mxfp4_export_hook(task: WeightConversionTask) -> HFExportHook:
         weight = tensor.transpose(-1, -2)
         num_experts, rows, cols = weight.shape
         shard_rows, shard_cols = source.weight_shape
-        if cols != shard_cols or (num_experts * rows) % shard_rows:
+        if cols % shard_cols or (num_experts * rows) % shard_rows:
             raise ValueError(
                 f"{hf_name} of shape {tuple(tensor.shape)} does not match its experts' weights"
             )
+        # Expert TP splits down_proj's input dimension: widen the local state to the full input.
+        state = merge_quantized_weight_export_states([source.state] * (cols // shard_cols), 1)
         state = merge_quantized_weight_export_states(
-            [source.state] * (num_experts * rows // shard_rows), 0
+            [state] * (num_experts * rows // shard_rows), 0
         )
         packed = export_quantized_weight_tensors(weight.reshape(-1, cols), state, tensor.dtype)
         scales = packed["weight_scale"].reshape(num_experts, rows, -1)
