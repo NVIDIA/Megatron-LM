@@ -349,6 +349,12 @@ class MoEModelTestContainer:
         )
         assert manager.config.moe_deepepv2_model_sets_num_max_tokens_per_rank == (mode == "model")
         group_ranks = torch.distributed.get_process_group_ranks(manager.group)
+        if mode == "bound":
+            # A fixed bound builds the buffer with the dispatcher, before any dispatch.
+            built = manager.buffer
+            assert built is not None and built.num_max_tokens_per_rank == seq_length
+        else:
+            assert manager.buffer is None
         if mode == "default":
             with pytest.raises(ValueError, match="same num_max_tokens_per_rank on every rank"):
                 self.thd_round_trip(64 + 16 * rank)
@@ -372,10 +378,12 @@ class MoEModelTestContainer:
         expected = seq_length if mode == "bound" else 64 + 16 * max(group_ranks)
         assert manager.buffer.num_max_tokens_per_rank == expected
         # The bound grows, so with "pad" and "model" every rank of the group rebuilds the buffer
-        # together.
+        # together; with "bound" the buffer built with the dispatcher is still the one in use.
         round_trip(seq_length - 8 * rank)
         expected = seq_length if mode == "bound" else seq_length - 8 * min(group_ranks)
         assert manager.buffer.num_max_tokens_per_rank == expected
+        if mode == "bound":
+            assert manager.buffer is built
         if mode == "bound":
             # Every rank is over the bound, so every rank raises before communicating.
             with pytest.raises(ValueError, match="moe_deepepv2_num_max_tokens_per_rank"):

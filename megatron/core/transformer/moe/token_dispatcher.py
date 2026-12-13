@@ -1757,6 +1757,21 @@ class _DeepepV2Manager(_DeepepManager):
                 "first; replacing it with DeepEP v2 can make the hybridep backend unavailable."
             )
 
+        if config.moe_deepepv2_num_max_tokens_per_rank is not None:
+            # The buffer is NCCL symmetric memory, outside PyTorch's allocator. Built here, it
+            # exists before the first pass sizes anything from the free GPU memory, and with a
+            # fixed bound no dispatch grows it. Every rank of the group builds the dispatcher
+            # together, so the collective of the first build is safe.
+            self.buffer = get_elastic_buffer(
+                self.group,
+                num_max_tokens_per_rank=config.moe_deepepv2_num_max_tokens_per_rank,
+                hidden=config.moe_latent_size or config.hidden_size,
+                num_topk=router_topk,
+                allow_hybrid_mode=config.moe_deepepv2_allow_hybrid_mode,
+                num_allocated_qps=config.moe_deepepv2_num_allocated_qps,
+                deterministic=config.moe_deepepv2_deterministic,
+            )
+
     def set_num_max_tokens_per_rank(self, num_max_tokens_per_rank: int) -> None:
         """Set the token bound of the dispatches that follow, until it is set again.
 
