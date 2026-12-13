@@ -140,16 +140,15 @@ def validate_overlap_schedule(model):
 def _validate_stack_cp_layouts(stack, may_use_multi_rank_cp, owner):
     """Reject CP handling that HybridStack.forward does and the schedule does not.
 
-    The schedule calls physical layers directly. HybridStack.forward owns CP layout
-    conversions and the packed metadata for chunkwise linear layers.
+    The schedule calls physical layers directly, so each must keep the stack's boundary
+    layout. HybridStack.forward supplies the packed metadata for chunkwise linear layers.
     """
     if not may_use_multi_rank_cp:
         return
-    if any(layout != stack.boundary_layout for layout in stack.layer_cp_layouts):
+    if any(layout != stack.boundary_layout for layout in stack.required_cp_layouts):
         raise ValueError(
             f"overlap_moe_expert_parallel_comm with {owner} does not support mixed "
-            "context-parallel layouts (linear_cp_layout != attention_cp_layout with "
-            "context_parallel_size > 1)."
+            "context-parallel layouts (a compute layout differs from the boundary layout)."
         )
     if stack._has_linear_layer_with_chunkwise_cp:
         raise ValueError(
