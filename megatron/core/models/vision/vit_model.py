@@ -501,6 +501,12 @@ class QwenPatchMerger(nn.Module):
         # m*m consecutive tokens belongs to the same 2×2 spatial block.
         return x.reshape(B, h_out * w_out, m * m * H)  # (B, N_out, merged_hidden)
 
+    def packed_encoder_tokens(self, x: torch.Tensor) -> torch.Tensor:
+        """Merge concatenated block-first grids that end on complete spatial blocks."""
+        batch, tokens, hidden = x.shape
+        merge_area = self.spatial_merge_size**2
+        return self.patch_norm(x).reshape(batch, tokens // merge_area, merge_area * hidden)
+
     def forward(self, x: torch.Tensor, h_patches: int, w_patches: int) -> torch.Tensor:
         """Return Qwen's source-model visual merger output."""
         x = self.encoder_tokens(x, h_patches, w_patches)
@@ -730,14 +736,9 @@ class QwenVLViTModel(MegatronModule):
         # 6. Patch merger boundary. For ablations, expose the projector-independent
         #    tensor before Qwen's source-model merger MLP.
         if dynamic_resolution:
-            chunks = torch.split(x, seq_lens.tolist(), dim=1)
-            x = torch.cat(
-                [
-                    self.merger.encoder_tokens(chunk, int(h), int(w))
-                    for chunk, (h, w) in zip(chunks, patch_hw.tolist())
-                ],
-                dim=1,
-            )
+            # Each grid was already arranged into complete spatial blocks above,
+            # and LayerNorm operates independently on each token.
+            x = self.merger.packed_encoder_tokens(x)
         else:
             h_p, w_p = patch_hw[0].tolist()
             x = self.merger.encoder_tokens(x, int(h_p), int(w_p))
