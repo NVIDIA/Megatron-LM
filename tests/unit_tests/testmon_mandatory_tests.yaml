@@ -11,9 +11,32 @@
 # bucket's selection. Naming a whole bucket runs that bucket exhaustively.
 mappings:
   - source_dirs:
+      - megatron/core/models/hybrid
+      - megatron/core/transformer/module.py
+      - megatron/training/models
+      - megatron/training/training.py
+      - megatron/training/state.py
+      - megatron/training/one_logger_utils.py
+      - megatron/bridge/models
+    test_buckets:
+      dgx_h100:
+        - tests/unit_tests/training/test_bridge_hybrid_runtime.py
+        - tests/unit_tests/training/test_unavailable_flops.py
+        - tests/unit_tests/training/test_hybrid_flops_distributed.py
+  - source_dirs:
       - megatron/core/distributed/fsdp/src/megatron_fsdp/experimental
     test_buckets:
       dgx_h100:
         - tests/unit_tests/distributed/mfsdp_v2/**/*.py
       dgx_gb200:
         - tests/unit_tests/distributed/mfsdp_v2/**/*.py
+  - source_dirs:
+      - megatron/bridge/models
+      - megatron/core/models/hybrid
+      - megatron/core/transformer
+      - megatron/core/ssm/gated_delta_net
+    test_buckets:
+      dgx_h100:
+        - tests/unit_tests/bridge/test_layer_flops.py
+      dgx_gb200:
+        - tests/unit_tests/bridge/test_layer_flops.py

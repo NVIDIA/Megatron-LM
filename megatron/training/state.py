@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from dataclasses import dataclass
 
@@ -20,13 +20,19 @@ class TrainState(Stateful):
     consumed_train_samples: int = 0
     skipped_train_samples: int = 0
     consumed_valid_samples: int = 0
-    num_floating_point_operations_so_far: int = 0
+    # NaN records that some training steps have no FLOP estimate. Preserve it on
+    # resume rather than presenting a partial total as the full run's compute.
+    num_floating_point_operations_so_far: float = 0.0
     # FLOPs at the start of this run; derived on resume, not checkpointed.
-    resume_num_floating_point_operations: int = 0
+    resume_num_floating_point_operations: float = 0.0
     do_train: bool = False
     do_valid: bool = False
     do_test: bool = False
     release: bool = False
+    # Whether this run's primary checkpoint load applied finetune semantics (a fresh iteration
+    # and schedule): --finetune, the pretrained-checkpoint fallback or --freeze-all-layers.
+    # Written by load_checkpoint(record_finetune=True); not checkpointed.
+    effective_finetune: bool = False
 
     def state_dict(self) -> dict[str, torch.Tensor]:
         """Serializes the training state into a dictionary of tensors.
@@ -52,9 +58,6 @@ class TrainState(Stateful):
             "floating_point_operations_so_far": torch.tensor(
                 self.num_floating_point_operations_so_far, dtype=torch.float64
             ),
-            "do_train": torch.tensor(self.do_train, dtype=torch.bool),
-            "do_valid": torch.tensor(self.do_valid, dtype=torch.bool),
-            "do_test": torch.tensor(self.do_test, dtype=torch.bool),
             "release": torch.tensor(self.release, dtype=torch.bool),
         }
 
@@ -68,10 +71,7 @@ class TrainState(Stateful):
         self.consumed_train_samples = state_dict["consumed_train_samples"].item()
         self.skipped_train_samples = state_dict["skipped_train_samples"].item()
         self.consumed_valid_samples = state_dict["consumed_valid_samples"].item()
-        self.num_floating_point_operations_so_far = int(
+        self.num_floating_point_operations_so_far = float(
             state_dict["floating_point_operations_so_far"].item()
         )
-        self.do_train = state_dict["do_train"].item()
-        self.do_valid = state_dict["do_valid"].item()
-        self.do_test = state_dict["do_test"].item()
         self.release = state_dict.get("release", torch.tensor(False, dtype=torch.bool)).item()
