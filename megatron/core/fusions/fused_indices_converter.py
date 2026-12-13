@@ -1,6 +1,5 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
-import math
 from unittest.mock import MagicMock
 
 import torch
@@ -35,6 +34,10 @@ def _indices_to_multihot_kernel(
     multihot_indices_ptr,  # bool
     probs_in_multihot_ptr,
     position_map_ptr,
+    indices_stride_row,
+    indices_stride_col,
+    probs_stride_row,
+    probs_stride_col,
     num_of_local_experts: tl.constexpr,
     num_of_local_experts_next_power_of_2: tl.constexpr,
     topk: tl.constexpr,
@@ -75,23 +78,30 @@ def _indices_to_multihot_kernel(
     '''
     # Prepare the [0, topk) row
     topk_row = tl.arange(0, topk_next_power_of_2)
-    topk_row = tl.where(topk_row < topk, topk_row, -1)
-    topk_row_mask = topk_row != -1
+    topk_row_mask = topk_row < topk
+    topk_row_i64 = topk_row.to(tl.int64)
     # Prepare the [0, num_of_local_experts) row
     num_exp_row = tl.arange(0, num_of_local_experts_next_power_of_2)
-    num_exp_row = tl.where(num_exp_row < num_of_local_experts, num_exp_row, -1)
-    num_exp_row_mask = num_exp_row != -1
+    num_exp_row_mask = num_exp_row < num_of_local_experts
 
-    # Load a [1, topk] row from the indices buffer
-    row_idx = tl.program_id(0)
-    indices_row = tl.load(indices_ptr + row_idx * topk + topk_row, mask=topk_row_mask)
-    indices_row = tl.where(topk_row_mask, indices_row, -1)
-    probs_row = tl.load(probs_in_indices_ptr + row_idx * topk + topk_row, mask=topk_row_mask)
+    # Load a [1, topk] row from the indices and probs buffers respecting input strides
+    row_idx = tl.program_id(0).to(tl.int64)
+    indices_row = tl.load(
+        indices_ptr + row_idx * indices_stride_row + topk_row_i64 * indices_stride_col,
+        mask=topk_row_mask,
+        other=-1,
+    )
+    probs_row = tl.load(
+        probs_in_indices_ptr + row_idx * probs_stride_row + topk_row_i64 * probs_stride_col,
+        mask=topk_row_mask,
+        other=0.0,
+    )
 
-    # Get the position of the each index in the indices_row, which is saved for backwards
-    position_row = tl.where(indices_row != -1, topk_row, -1)
-    # Mask of the valid indices
-    mask = (indices_row != -1) & (indices_row < num_of_local_experts)
+    # Mask of the valid indices in [0, num_of_local_experts)
+    mask = topk_row_mask & (indices_row >= 0) & (indices_row < num_of_local_experts)
+    # Get the position of each valid index in indices_row, saved for backward
+    position_row = tl.where(mask, topk_row, -1)
+    safe_indices = tl.where(mask, indices_row, 0).to(tl.int64)
 
     row_idx_offset = row_idx * num_of_local_experts
     # Store to initialize
@@ -101,10 +111,10 @@ def _indices_to_multihot_kernel(
     # Use barrier to make sure the initialization is done
     tl.debug_barrier()
     # Store the indices and probs_in_indices
-    tl.store(multihot_indices_ptr + row_idx_offset + indices_row, 1, mask)
-    tl.store(probs_in_multihot_ptr + row_idx_offset + indices_row, probs_row, mask)
+    tl.store(multihot_indices_ptr + row_idx_offset + safe_indices, 1, mask=mask)
+    tl.store(probs_in_multihot_ptr + row_idx_offset + safe_indices, probs_row, mask=mask)
     # Store the position of the position_row for backwards
-    tl.store(position_map_ptr + row_idx_offset + indices_row, position_row, mask)
+    tl.store(position_map_ptr + row_idx_offset + safe_indices, position_row, mask=mask)
 
 
 # Assign a block to a row([1,topk]), generate a probs_indices([1,topk])
@@ -113,6 +123,8 @@ def _multihot_to_indices_kernel(
     probs_in_multihot_ptr,
     position_map_ptr,
     probs_indices_ptr,
+    probs_in_multihot_stride_row,
+    probs_in_multihot_stride_col,
     num_of_local_experts: tl.constexpr,
     num_of_local_experts_next_power_of_2: tl.constexpr,
     topk: tl.constexpr,
@@ -148,29 +160,35 @@ def _multihot_to_indices_kernel(
     '''
     # Prepare the [0, topk) row
     topk_row = tl.arange(0, topk_next_power_of_2)
-    topk_row = tl.where(topk_row < topk, topk_row, -1)
-    topk_row_mask = topk_row != -1
+    topk_row_mask = topk_row < topk
     # Prepare the [0, num_of_local_experts) row
     num_exp_row = tl.arange(0, num_of_local_experts_next_power_of_2)
-    num_exp_row = tl.where(num_exp_row < num_of_local_experts, num_exp_row, -1)
-    num_exp_row_mask = num_exp_row != -1
+    num_exp_row_mask = num_exp_row < num_of_local_experts
+    num_exp_row_i64 = num_exp_row.to(tl.int64)
 
-    # Load a [1, num_of_local_experts] row from the local routing map
-    row_idx = tl.program_id(0)
-    ptr_offset = row_idx * num_of_local_experts + num_exp_row
-    probs_in_multihot_row = tl.load(probs_in_multihot_ptr + ptr_offset, mask=num_exp_row_mask)
+    # Load a [1, num_of_local_experts] row from the local routing map respecting strides
+    row_idx = tl.program_id(0).to(tl.int64)
+    probs_in_multihot_row = tl.load(
+        probs_in_multihot_ptr
+        + row_idx * probs_in_multihot_stride_row
+        + num_exp_row_i64 * probs_in_multihot_stride_col,
+        mask=num_exp_row_mask,
+        other=0.0,
+    )
 
-    # Get the original position of the valid value in the the indices
-    position_map_row = tl.load(position_map_ptr + ptr_offset, mask=num_exp_row_mask)
-    position_map_row = tl.where(num_exp_row_mask, position_map_row, -1)
-    mask = position_map_row != -1
+    # Get the original position of the valid value in the indices
+    ptr_offset = row_idx * num_of_local_experts + num_exp_row_i64
+    position_map_row = tl.load(position_map_ptr + ptr_offset, mask=num_exp_row_mask, other=-1)
+    mask = num_exp_row_mask & (position_map_row >= 0) & (position_map_row < topk)
+    safe_pos = tl.where(mask, position_map_row, 0).to(tl.int64)
 
+    out_row_offset = row_idx * topk
     # Store to initialize
-    tl.store(probs_indices_ptr + row_idx * topk + topk_row, 0, mask=topk_row_mask)
+    tl.store(probs_indices_ptr + out_row_offset + topk_row, 0, mask=topk_row_mask)
     # Use barrier to make sure the initialization is done
     tl.debug_barrier()
     # Restore the indices and probs_indices
-    tl.store(probs_indices_ptr + row_idx * topk + position_map_row, probs_in_multihot_row, mask)
+    tl.store(probs_indices_ptr + out_row_offset + safe_pos, probs_in_multihot_row, mask=mask)
 
 
 class IndicesToMultihot(torch.autograd.Function):
@@ -197,42 +215,57 @@ class IndicesToMultihot(torch.autograd.Function):
             multihot_indices: [num_of_tokens, num_of_local_experts]
             probs_in_multihot: [num_of_tokens, num_of_local_experts]
         '''
-        num_of_tokens = indices.shape[0]
+        assert (
+            indices.ndim == 2 and probs_indices.ndim == 2
+        ), "indices and probs_indices must be 2D tensors"
         assert (
             indices.shape == probs_indices.shape
         ), "indices and probs_indices must have the same shape"
-        topk = indices.shape[1]
+        assert num_of_local_experts >= 0, "num_of_local_experts must be non-negative"
+        num_of_tokens, topk = indices.shape
+        device = indices.device
         multihot_indices = torch.empty(
-            (num_of_tokens, num_of_local_experts), dtype=torch.bool, device="cuda"
+            (num_of_tokens, num_of_local_experts), dtype=torch.bool, device=device
         )
         probs_in_multihot = torch.empty(
-            (num_of_tokens, num_of_local_experts), dtype=probs_indices.dtype, device="cuda"
+            (num_of_tokens, num_of_local_experts), dtype=probs_indices.dtype, device=device
         )
         position_map = torch.empty(
-            (num_of_tokens, num_of_local_experts), dtype=torch.int32, device="cuda"
+            (num_of_tokens, num_of_local_experts), dtype=torch.int32, device=device
         )
-        # Compute the next power of 2 for the topk and num_of_local_experts
-        topk_next_power_of_2 = 2 ** int(math.ceil(math.log2(topk)))
-        num_of_local_experts_next_power_of_2 = 2 ** int(math.ceil(math.log2(num_of_local_experts)))
-        grid = (num_of_tokens,)
-        _indices_to_multihot_kernel[grid](
-            indices,
-            probs_indices,
-            multihot_indices,
-            probs_in_multihot,
-            position_map,
-            num_of_local_experts,
-            num_of_local_experts_next_power_of_2,
-            topk,
-            topk_next_power_of_2,
-            BLOCK_SIZE=32,  # use only 1 warp per block
-            num_warps=1,
-        )
+        if num_of_tokens > 0 and num_of_local_experts > 0:
+            if topk == 0:
+                multihot_indices.zero_()
+                probs_in_multihot.zero_()
+                position_map.fill_(-1)
+            else:
+                topk_next_power_of_2 = triton.next_power_of_2(topk)
+                num_of_local_experts_next_power_of_2 = triton.next_power_of_2(num_of_local_experts)
+                grid = (num_of_tokens,)
+                with torch.cuda.device(device):
+                    _indices_to_multihot_kernel[grid](
+                        indices,
+                        probs_indices,
+                        multihot_indices,
+                        probs_in_multihot,
+                        position_map,
+                        indices.stride(0),
+                        indices.stride(1),
+                        probs_indices.stride(0),
+                        probs_indices.stride(1),
+                        num_of_local_experts,
+                        num_of_local_experts_next_power_of_2,
+                        topk,
+                        topk_next_power_of_2,
+                        BLOCK_SIZE=32,  # use only 1 warp per block
+                        num_warps=1,
+                    )
 
         ctx.save_for_backward(position_map)
         ctx.num_of_tokens = num_of_tokens
         ctx.num_of_local_experts = num_of_local_experts
         ctx.topk = topk
+        ctx.mark_non_differentiable(multihot_indices)
         return multihot_indices, probs_in_multihot
 
     @staticmethod
@@ -249,34 +282,42 @@ class IndicesToMultihot(torch.autograd.Function):
         Returns:
             grad_probs_indices: [num_of_tokens, topk]
         '''
+        if grad_probs_in_multihot is None:
+            return None, None, None
+
         position_map = ctx.saved_tensors[0]
         num_of_tokens = ctx.num_of_tokens
         num_of_local_experts = ctx.num_of_local_experts
         topk = ctx.topk
+        device = grad_probs_in_multihot.device
 
         # Initialize the gradient of the indices and probs_indices
         grad_probs_indices = torch.empty(
-            (num_of_tokens, topk), dtype=grad_probs_in_multihot.dtype, device="cuda"
+            (num_of_tokens, topk), dtype=grad_probs_in_multihot.dtype, device=device
         )
-        # Compute the next power of 2 for the topk and num_of_local_experts
-        topk_next_power_of_2 = 2 ** int(math.ceil(math.log2(topk)))
-        num_of_local_experts_next_power_of_2 = 2 ** int(math.ceil(math.log2(num_of_local_experts)))
+        if num_of_tokens > 0 and topk > 0:
+            if num_of_local_experts == 0:
+                grad_probs_indices.zero_()
+            else:
+                topk_next_power_of_2 = triton.next_power_of_2(topk)
+                num_of_local_experts_next_power_of_2 = triton.next_power_of_2(num_of_local_experts)
 
-        grid = (num_of_tokens,)
-        _multihot_to_indices_kernel[grid](
-            # if the grad_probs_in_multihot is all-one/all-zero,
-            # overlapping stride will cause error without contiguous()
-            grad_probs_in_multihot.contiguous(),
-            position_map,
-            grad_probs_indices,
-            num_of_local_experts,
-            num_of_local_experts_next_power_of_2,
-            topk,
-            topk_next_power_of_2,
-            BLOCK_SIZE=32,  # use only 1 warp per block
-            num_warps=1,
-        )
-        return None, grad_probs_indices, None, None
+                grid = (num_of_tokens,)
+                with torch.cuda.device(device):
+                    _multihot_to_indices_kernel[grid](
+                        grad_probs_in_multihot,
+                        position_map,
+                        grad_probs_indices,
+                        grad_probs_in_multihot.stride(0),
+                        grad_probs_in_multihot.stride(1),
+                        num_of_local_experts,
+                        num_of_local_experts_next_power_of_2,
+                        topk,
+                        topk_next_power_of_2,
+                        BLOCK_SIZE=32,  # use only 1 warp per block
+                        num_warps=1,
+                    )
+        return None, grad_probs_indices, None
 
 
 def fused_indices_to_multihot(indices, probs_indices, num_of_local_experts):
