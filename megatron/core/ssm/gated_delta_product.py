@@ -188,6 +188,26 @@ class _GDPRuntimeCP:
     ngroups: int
 
 
+def gated_delta_product_flops(
+    config: TransformerConfig, total_real_tokens_in_batch: float
+) -> float:
+    """Estimate FLOPs with the existing recurrent GDP lower bound."""
+    tokens = total_real_tokens_in_batch
+    hidden = config.hidden_size
+    heads = config.mamba_num_heads
+    inner = 2 * hidden if heads is None else heads * config.mamba_head_dim
+    heads = inner // config.mamba_head_dim if heads is None else heads
+    householder = config.gdp_num_householder
+    grouped_state = config.mamba_num_groups * config.mamba_state_dim
+    in_projection = (inner + grouped_state + heads) * (1 + householder)
+    convolution = inner * householder + grouped_state * (1 + householder)
+    # The existing estimate uses the mixer's default convolution width of four.
+    projections = 2 * tokens * (hidden * in_projection + 4 * convolution + inner * hidden)
+    # FLA chunk kernels may additionally perform score/solve/WY work.
+    recurrence = (4 * householder + 3) * tokens * inner * config.mamba_state_dim
+    return projections + recurrence
+
+
 class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer):
     """Gated Delta Product (GDP) sequence mixer for hybrid models.
 
@@ -230,29 +250,16 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         name: Module instance name passed top-down from its parent module.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward FLOPs with the existing recurrent GDP lower bound."""
-        tokens = total_real_tokens_in_batch
-        hidden = config.hidden_size
-        heads = config.mamba_num_heads
-        inner = 2 * hidden if heads is None else heads * config.mamba_head_dim
-        heads = inner // config.mamba_head_dim if heads is None else heads
-        householder = config.gdp_num_householder
-        grouped_state = config.mamba_num_groups * config.mamba_state_dim
-        in_projection = (inner + grouped_state + heads) * (1 + householder)
-        convolution = inner * householder + grouped_state * (1 + householder)
-        # The existing estimate uses the mixer's default convolution width of four.
-        projections = 2 * tokens * (hidden * in_projection + 4 * convolution + inner * hidden)
-        # FLA chunk kernels may additionally perform score/solve/WY work.
-        recurrence = (4 * householder + 3) * tokens * inner * config.mamba_state_dim
-        return projections + recurrence
+        """Estimate FLOPs with the existing recurrent GDP lower bound."""
+        forward = gated_delta_product_flops(self.config, total_real_tokens_in_batch)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -312,6 +319,8 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         )
         self.chunkwise_cp_backend = None
         if may_use_chunkwise_context_parallel:
+            if config.linear_attention_cp_layout != "contiguous":
+                raise ValueError("GDP chunkwise CP backends require contiguous compute layout")
             if self.gdp_backend == "cudnn":
                 if not HAVE_CUDNN_GDP_CP:
                     raise ImportError(
@@ -565,7 +574,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
             A_log_cp1=self.A_log,
             D_cp1=self.D,
             D_has_hdim=self.D_has_hdim,
-            sequence_is_contiguous=self.config.linear_cp_layout == "contiguous",
+            sequence_is_contiguous=self.config.linear_attention_cp_layout == "contiguous",
         )
 
     def _resolve_runtime_cp(self, packed_seq_params: PackedSeqParams | None) -> _GDPRuntimeCP:

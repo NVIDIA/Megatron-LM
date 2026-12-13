@@ -1,7 +1,11 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import importlib
 import json
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -249,13 +253,16 @@ def test_dynamic_image_rows(break_id, end_id, expanded, mask):
         _conv_merging=True,
         _drop_vision_class_token=True,
     )
+    wrapper._cache_model_attributes()
     image_config = SimpleNamespace(image_break_token_id=break_id, image_end_token_id=end_id)
     wrapper.inference_context = SimpleNamespace(
         config=SimpleNamespace(image_preprocessing_config=image_config)
     )
     # 56x84 pixels -> 4x6 patches -> 2 rows of 3 merged tokens.
+    imgs_sizes = torch.tensor([[56, 84]])
+    media_item_embedding_counts = wrapper.get_embedding_tokens_per_media_item(imgs_sizes=imgs_sizes)
     assert wrapper.expand_image_tokens(
-        [[5, 18, 7]], imgs_sizes=torch.tensor([[56, 84]]), image_token_id=18
+        [[5, 18, 7]], media_item_embedding_counts, imgs_sizes=imgs_sizes, image_token_id=18
     ) == ([expanded], [mask])
 
 
@@ -278,3 +285,162 @@ def test_every_rank_resolves_the_checkpoint_dir(monkeypatch, checkpoint_keys):
 
     assert resolved == [args]
     assert read == []  # Only rank 0 reads the checkpoint metadata.
+
+
+@pytest.fixture
+def llava_provider(monkeypatch):
+    """examples/multimodal/model.py, imported as the ``model`` module that get_model loads."""
+    names = ("model", "config", "layer_specs")
+    saved = {name: sys.modules.pop(name) for name in names if name in sys.modules}
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "examples/multimodal"))
+    try:
+        yield importlib.import_module("model")
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
+        sys.modules.update(saved)
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+    reason="MXFP8 parameter storage requires Blackwell",
+)
+@pytest.mark.parametrize("fp8_recipe", [None, "mxfp8"], ids=["bf16", "mxfp8"])
+@pytest.mark.parametrize("language_spec", ["te", "inference"])
+def test_vlm_model_load_converts_only_inference_layers_to_mcore_mxfp8(
+    monkeypatch, llava_provider, language_spec, fp8_recipe
+):
+    """Load a LLaVA model through the dense provider, then run a language-layer forward.
+
+    With --use-te and no --spec the provider builds TE language layers, which keep their TE
+    MXFP8 weights. An inference-optimized --spec gets MCore MXFP8 weights.
+    """
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor as TEMXFP8Tensor
+
+    from megatron.core.extensions.transformer_engine import (
+        TELayerNormColumnParallelLinear,
+        TERowParallelLinear,
+    )
+    from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_inference_spec
+    from megatron.core.tensor_parallel.inference_layers import (
+        InferenceLayerNormColumnParallelLinear,
+        InferenceRowParallelLinear,
+    )
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.transformer_block import TransformerBlock
+    from megatron.training.models import LLaVAModelConfig
+    from tests.unit_tests.test_utilities import Utils
+
+    spec = None
+    if language_spec == "inference":
+        spec = (__name__, "_INFERENCE_LAYER_SPEC")
+        monkeypatch.setattr(
+            sys.modules[__name__],
+            "_INFERENCE_LAYER_SPEC",
+            get_gpt_layer_with_inference_spec(),
+            raising=False,
+        )
+    args = SimpleNamespace(
+        use_te=True,
+        spec=spec,
+        language_model_type="llama3.2_1b",
+        vision_model_type="clip",
+        enable_fusions=False,
+        recompute_vision=False,
+        recompute_vision_projection=False,
+        vision_projection_type="mlp",
+        allow_missing_vision_projection_checkpoint=False,
+        allow_llm_only_checkpoint=False,
+        pixel_shuffle=False,
+        max_num_tiles=1,
+        use_tile_tags=False,
+        use_loss_scaling=False,
+        freeze_vision_projection=False,
+        unfreeze_router=False,
+        mimo_checkpoint_prefix_map=None,
+        inference_ckpt_non_strict=False,
+        transformer_impl="inference_optimized",
+        fp8_recipe=fp8_recipe,
+        inference_grouped_gemm_backend="vllm",
+    )
+    transformer = TransformerConfig(
+        num_layers=1,
+        hidden_size=256,
+        num_attention_heads=4,
+        normalization="RMSNorm",
+        add_bias_linear=False,
+        transformer_impl="inference_optimized",
+        fp8="e4m3" if fp8_recipe else None,
+        fp8_recipe=fp8_recipe or "delayed",
+        fp8_param=fp8_recipe is not None,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+    )
+    cfg_model = Mock()
+    cfg_model.__class__ = LLaVAModelConfig
+    cfg_model.transformer = transformer
+    run_config = SimpleNamespace(
+        model=cfg_model,
+        checkpoint=SimpleNamespace(load="checkpoint"),
+        tokenizer=SimpleNamespace(tokenizer_prompt_format=None),
+    )
+
+    class LanguageOnlyLLaVA(torch.nn.Module):
+        """Builds the language decoder the provider configured; the encoders are not needed."""
+
+        def __init__(self, *, language_transformer_config, language_transformer_layer_spec, **_):
+            super().__init__()
+            self.language_model = TransformerBlock(
+                language_transformer_config, language_transformer_layer_spec
+            )
+
+        def freeze(self, **_):
+            pass
+
+    for module in (vlm, llava_provider):
+        monkeypatch.setattr(module, "get_args", lambda: args)
+        monkeypatch.setattr(module, "get_run_config", lambda: run_config)
+    monkeypatch.setattr(llava_provider, "LLaVAModel", LanguageOnlyLLaVA)
+    monkeypatch.setattr(
+        llava_provider, "get_tokenizer", lambda: SimpleNamespace(image_token_index=0)
+    )
+    monkeypatch.setattr(llava_provider, "model_vocab_size", lambda *args, **kwargs: 256)
+    monkeypatch.setattr(vlm, "_get_model", lambda provider, **kwargs: [provider()])
+    monkeypatch.setattr(vlm, "load_checkpoint", lambda **kwargs: None)
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        model = vlm.get_model(is_vlm=True)
+
+        layer = model.language_model.layers[0]
+        linears = [layer.self_attention.linear_qkv, layer.self_attention.linear_proj]
+        linears += [layer.mlp.linear_fc1, layer.mlp.linear_fc2]
+        inference_types = (InferenceLayerNormColumnParallelLinear, InferenceRowParallelLinear)
+        if language_spec == "inference":
+            assert all(isinstance(linear, inference_types) for linear in linears)
+        else:
+            te_types = (TELayerNormColumnParallelLinear, TERowParallelLinear)
+            assert all(isinstance(linear, te_types) for linear in linears)
+            assert not any(isinstance(linear, inference_types) for linear in linears)
+        for linear in linears:
+            weight = linear.weight
+            if fp8_recipe is None:
+                assert weight.dtype == torch.bfloat16
+                assert not isinstance(weight, (MXFP8Tensor, TEMXFP8Tensor))
+            elif language_spec == "inference":
+                assert isinstance(weight, MXFP8Tensor)
+            else:
+                assert isinstance(weight, TEMXFP8Tensor)
+        # BF16 weights, such as the fused layer norms, keep their storage.
+        assert layer.self_attention.linear_qkv.layer_norm_weight.dtype == torch.bfloat16
+
+        hidden = torch.randn(32, 1, 256, dtype=torch.bfloat16, device="cuda")
+        with torch.no_grad():
+            out = model.language_model(hidden_states=hidden, attention_mask=None)
+        assert out.shape == hidden.shape
+        assert torch.isfinite(out).all()
+    finally:
+        Utils.destroy_model_parallel()
