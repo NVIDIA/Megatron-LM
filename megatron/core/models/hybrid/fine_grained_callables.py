@@ -128,18 +128,17 @@ def validate_overlap_schedule(model):
             "overlap_moe_expert_parallel_comm with HybridModel does not support "
             "recompute_granularity='full' yet."
         )
-    # The schedule calls physical layers directly. HybridStack.forward owns CP
-    # layout conversions and the packed metadata for chunkwise linear layers.
+    # This schedule supports physical layers that keep the global CP layout.
+    # HybridStack.forward supplies the packed metadata for chunkwise linear layers.
     decoder = model.decoder
     # A dynamic microbatch can use multiple CP ranks even when the static group has size 1.
     may_use_multi_rank_cp = config.dynamic_context_parallel or decoder.cp_group.size() > 1
     if may_use_multi_rank_cp and any(
-        layout != decoder.boundary_layout for layout in decoder.layer_cp_layouts
+        layout != decoder.boundary_layout for layout in decoder.required_cp_layouts
     ):
         raise ValueError(
             "overlap_moe_expert_parallel_comm with HybridModel does not support mixed "
-            "context-parallel layouts (linear_cp_layout != attention_cp_layout with "
-            "context_parallel_size > 1)."
+            "context-parallel layouts (a compute layout differs from global_cp_layout)."
         )
     if may_use_multi_rank_cp and decoder._has_linear_layer_with_chunkwise_cp:
         raise ValueError(

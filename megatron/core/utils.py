@@ -2943,16 +2943,15 @@ def get_batch_on_this_cp_rank(
     dynamic_cp_group_func: Optional[Callable[[int], torch.distributed.ProcessGroup]] = None,
     use_per_sequence_balancing: bool = False,
     use_contiguous_cp: bool = False,
+    cp_partition_mode: Optional[str] = None,
 ):
     """Dispatch batch partitioning across context-parallel ranks.
 
     Routes to the appropriate CP partitioning strategy based on the batch
     contents and parallelism mode:
-      - **Per-sequence zigzag**: When ``cu_seqlens`` is None, or when
-        ``use_per_sequence_balancing`` is True, delegates to
+      - **Dense zigzag**: When ``cu_seqlens`` is None, delegates to
         ``_get_batch_on_this_cp_rank_per_sequence_balancing``.
-      - **Per-document zigzag**: When ``cu_seqlens`` is present and
-        ``dynamic_cp`` is False, delegates to
+      - **Packed zigzag**: When ``cu_seqlens`` is present, delegates to
         ``_get_batch_on_this_cp_rank_per_document_balancing``.
       - **Dynamic CP**: Resolves the runtime CP group before selecting either
         sharding strategy. The singleton group is retained as batch metadata.
@@ -2967,25 +2966,43 @@ def get_batch_on_this_cp_rank(
         dynamic_cp_group_func (Optional[Callable[[int], torch.distributed.ProcessGroup]]):
             Factory function that returns a dynamic CP process group for a given
             ``group_size``. Required when ``dynamic_cp`` is True.
-        use_per_sequence_balancing (bool): When True, use per-sequence zigzag
-            even when ``cu_seqlens`` is present (e.g., for inter-document
-            masking where document lengths are not divisible by
-            ``2 * cp_size``).
+        use_per_sequence_balancing (bool): Legacy dense hint. Packed callers using
+            this old override must migrate to ``get_batches_on_this_cp_rank`` so
+            padded tensors and consumer metadata are prepared together.
         use_contiguous_cp (bool): Use contiguous sequence shards for the linear CP layout.
+        cp_partition_mode (Optional[str]): Concrete layout spelling for adapters. When given,
+            selects the same sharder as use_contiguous_cp; conflicting arguments are rejected.
 
     Returns:
         Dict[str, Any]: The batch with sequence-dimension tensors partitioned
         to this CP rank.
     """
 
+    if cp_partition_mode is not None:
+        if cp_partition_mode not in ("zigzag", "contiguous"):
+            raise ValueError(f"Expected a concrete CP partition mode, got {cp_partition_mode!r}")
+        if use_contiguous_cp and cp_partition_mode != "contiguous":
+            raise ValueError("use_contiguous_cp=True conflicts with cp_partition_mode='zigzag'")
+        use_contiguous_cp = cp_partition_mode == "contiguous"
+
     if dynamic_cp:
         cp_group = _resolve_dynamic_cp_group_for_batch(batch, dynamic_cp_group_func)
 
+    if (
+        use_per_sequence_balancing
+        and not use_contiguous_cp
+        and batch.get("cu_seqlens") is not None
+        and torch.distributed.get_world_size(cp_group) > 1
+    ):
+        raise ValueError(
+            "Packed CP requires get_batches_on_this_cp_rank and its matching metadata; "
+            "the legacy whole-pack zigzag override is no longer supported."
+        )
     if use_contiguous_cp:
         from megatron.core.context_parallel.utils import _get_batch_on_this_cp_rank_contiguous
 
         batch = _get_batch_on_this_cp_rank_contiguous(batch, cp_group=cp_group)
-    elif dynamic_cp or use_per_sequence_balancing or batch.get("cu_seqlens") is None:
+    elif batch.get("cu_seqlens") is None:
         batch = _get_batch_on_this_cp_rank_per_sequence_balancing(batch, cp_group=cp_group)
     else:
         batch = _get_batch_on_this_cp_rank_per_document_balancing(batch, cp_group=cp_group)
