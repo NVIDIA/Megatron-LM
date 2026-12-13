@@ -22,13 +22,15 @@ batch 1, takes ``cu_seqlens_q_padded`` (else ``cu_seqlens_q``), and is rejected 
 ``gdn_kernel_backend`` chooses the GDN recurrence: flash-linear-attention (``fla``), the
 Torch reference (``torch``) or Transformer Engine (``transformer_engine``). GDN2 accepts
 ``fla`` and ``torch``; KDA always uses flash-linear-attention. ``deterministic_mode``
-requires ``torch`` for GDN and GDN2 and switches every module's convolution to ``F.conv1d``.
-The references reject packed ``cu_seqlens``.
+requires ``torch`` or ``transformer_engine`` for GDN and ``torch`` for GDN2, and switches
+every module's convolution to ``F.conv1d``. The references reject packed ``cu_seqlens``.
 
 Heads are split across TP. Context parallelism is head-partitioned: ``tensor_a2a_cp2hp``
 maps ``[s/cp, b, h]`` to ``[s, b, h/cp]`` over ``pg_collection.cp`` and ``tensor_a2a_hp2cp``
-inverts it. KDA can instead run chunkwise (``linear_cp_mode="chunkwise"``), keeping every
-head. ``sharded_state_dict`` saves the fused ``in_proj`` and ``conv1d`` as named sections.
+inverts it. GDN and KDA can instead run chunkwise (``linear_cp_mode="chunkwise"``), keeping
+every head, through flash-linear-attention's ``build_cp_context``; GDN needs the ``fla``
+backend without ``gdn_pre_gated_delta_rule_fusion``. GDN2 is head-partitioned only.
+``sharded_state_dict`` saves the fused ``in_proj`` and ``conv1d`` as named sections.
 
 Only GDN runs dynamic-batching inference: through ``SSMDynamicInferenceMixin`` and the
 in-tree decode and prefill kernels of ``gdp.kernels`` and ``common.kernels``, on a conv
