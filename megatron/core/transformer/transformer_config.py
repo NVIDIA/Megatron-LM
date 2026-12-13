@@ -1228,8 +1228,9 @@ class TransformerConfig(ModelParallelConfig):
     default) passes each rank's local token count; the first buffer build raises a ValueError if
     the ranks' counts differ, but counts that diverge after it are not detected and can hang.
     Whenever local counts can differ, for example with packed THD inputs, set a bound that covers
-    every rank's token count, or set moe_deepepv2_pad_uneven_dispatch_inputs; sequence packing
-    requires one of them. A dispatch with more tokens than the bound raises a ValueError on
+    every rank's token count, set moe_deepepv2_pad_uneven_dispatch_inputs, or let the model set the
+    bound with moe_deepepv2_model_sets_num_max_tokens_per_rank; sequence packing requires one of
+    them. A dispatch with more tokens than the bound raises a ValueError on
     that rank before the collective; if only some ranks exceed the bound, the others wait in the
     collective until a timeout or the launcher stops the job. Only valid with the deepepv2
     backend.
@@ -1243,6 +1244,18 @@ class TransformerConfig(ModelParallelConfig):
     local token counts can differ across ranks and no fixed
     moe_deepepv2_num_max_tokens_per_rank fits. Only valid with the deepepv2 backend, and not
     together with moe_deepepv2_num_max_tokens_per_rank.
+    """
+
+    moe_deepepv2_model_sets_num_max_tokens_per_rank: bool = False
+    """Take the deepepv2 token bound from the model, which sets it on each flex dispatcher with
+    MoEFlexTokenDispatcher.set_deepepv2_num_max_tokens_per_rank before the dispatches it covers,
+    for example once per forward pass from the packed lengths it already knows. The model must
+    set the same bound on every rank of the dispatcher group: one all-reduce of its own per pass,
+    in place of the one per dispatch of moe_deepepv2_pad_uneven_dispatch_inputs. A dispatch
+    before a bound is set, or with more tokens than it, raises a ValueError on that rank before
+    the collective. Megatron's own training loop does not set the bound; enable this only from
+    model code that calls the setter. Only valid with the deepepv2 backend, and not together with
+    moe_deepepv2_num_max_tokens_per_rank or moe_deepepv2_pad_uneven_dispatch_inputs.
     """
 
     moe_deepepv2_num_allocated_qps: int = 0
@@ -3165,26 +3178,25 @@ class TransformerConfig(ModelParallelConfig):
                 "moe_deepepv2_num_allocated_qps must be 0 (automatic) or a positive integer, got "
                 f"{self.moe_deepepv2_num_allocated_qps}."
             )
-        if (
-            self.moe_deepepv2_pad_uneven_dispatch_inputs
-            and self.moe_deepepv2_num_max_tokens_per_rank is not None
-        ):
+        bound_sources = [
+            self.moe_deepepv2_num_max_tokens_per_rank is not None,
+            self.moe_deepepv2_pad_uneven_dispatch_inputs,
+            self.moe_deepepv2_model_sets_num_max_tokens_per_rank,
+        ]
+        if sum(bound_sources) > 1:
             raise ValueError(
-                "Set either moe_deepepv2_num_max_tokens_per_rank (a fixed bound) or "
-                "moe_deepepv2_pad_uneven_dispatch_inputs (the group maximum per dispatch), "
-                "not both."
+                "Set at most one of moe_deepepv2_num_max_tokens_per_rank (a fixed bound), "
+                "moe_deepepv2_pad_uneven_dispatch_inputs (the group maximum per dispatch) and "
+                "moe_deepepv2_model_sets_num_max_tokens_per_rank (a bound the model sets)."
             )
-        if (
-            self.moe_deepepv2_num_max_tokens_per_rank is not None
-            or self.moe_deepepv2_pad_uneven_dispatch_inputs
-        ) and (
+        if any(bound_sources) and (
             self.moe_token_dispatcher_type != "flex"
             or self.moe_flex_dispatcher_backend != "deepepv2"
         ):
             raise ValueError(
-                "moe_deepepv2_num_max_tokens_per_rank and moe_deepepv2_pad_uneven_dispatch_inputs "
-                "require moe_token_dispatcher_type='flex' and "
-                "moe_flex_dispatcher_backend='deepepv2'."
+                "moe_deepepv2_num_max_tokens_per_rank, moe_deepepv2_pad_uneven_dispatch_inputs "
+                "and moe_deepepv2_model_sets_num_max_tokens_per_rank require "
+                "moe_token_dispatcher_type='flex' and moe_flex_dispatcher_backend='deepepv2'."
             )
         if self.deterministic_mode and not self.moe_deepepv2_deterministic:
             raise ValueError(
@@ -5926,12 +5938,14 @@ class TransformerConfig(ModelParallelConfig):
                     and self.moe_flex_dispatcher_backend == "deepepv2"
                     and not self.moe_deepepv2_pad_uneven_dispatch_inputs
                     and self.moe_deepepv2_num_max_tokens_per_rank is None
+                    and not self.moe_deepepv2_model_sets_num_max_tokens_per_rank
                 ):
                     raise ValueError(
                         "sequence_packing with deepepv2 requires "
-                        "moe_deepepv2_pad_uneven_dispatch_inputs=True or "
-                        "moe_deepepv2_num_max_tokens_per_rank because packed token counts can "
-                        "differ across dispatcher ranks"
+                        "moe_deepepv2_pad_uneven_dispatch_inputs=True, "
+                        "moe_deepepv2_num_max_tokens_per_rank or "
+                        "moe_deepepv2_model_sets_num_max_tokens_per_rank=True because packed "
+                        "token counts can differ across dispatcher ranks"
                     )
 
 

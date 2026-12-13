@@ -212,6 +212,9 @@ class MoEModelTestContainer:
             moe_deepepv2_pad_uneven_dispatch_inputs=kwargs.get(
                 "moe_deepepv2_pad_uneven_dispatch_inputs", False
             ),
+            moe_deepepv2_model_sets_num_max_tokens_per_rank=kwargs.get(
+                "moe_deepepv2_model_sets_num_max_tokens_per_rank", False
+            ),
             moe_dispatch_fwd_dtype=kwargs.get("moe_dispatch_fwd_dtype", 'bf16'),
             moe_combine_bwd_dtype=kwargs.get("moe_combine_bwd_dtype", 'bf16'),
             use_transformer_engine_op_fuser=kwargs.get("use_transformer_engine_op_fuser", False),
@@ -334,24 +337,43 @@ class MoEModelTestContainer:
     def deepepv2_thd_uneven_tokens_test(self, seq_length, mode):
         """Packed (THD) input on deepepv2: per-rank token counts differ and change between
         dispatches, but DeepEP v2 needs the same num_max_tokens_per_rank on every rank. With a
-        fixed bound ("bound") or the group maximum ("pad") every count round-trips; by default
-        ("default") the first buffer build raises on every rank instead of hanging."""
+        fixed bound ("bound"), the group maximum ("pad") or a bound the model sets before each
+        pass from the group maximum ("model") every count round-trips; by default ("default")
+        the first buffer build raises on every rank instead of hanging."""
         rank = torch.distributed.get_rank()
-        manager = self.moe_layer.token_dispatcher._comm_manager
+        dispatcher = self.moe_layer.token_dispatcher
+        manager = dispatcher._comm_manager
         assert manager.config.moe_deepepv2_pad_uneven_dispatch_inputs == (mode == "pad")
         assert manager.config.moe_deepepv2_num_max_tokens_per_rank == (
             seq_length if mode == "bound" else None
         )
+        assert manager.config.moe_deepepv2_model_sets_num_max_tokens_per_rank == (mode == "model")
         group_ranks = torch.distributed.get_process_group_ranks(manager.group)
         if mode == "default":
             with pytest.raises(ValueError, match="same num_max_tokens_per_rank on every rank"):
                 self.thd_round_trip(64 + 16 * rank)
             return
-        self.thd_round_trip(64 + 16 * rank)
+
+        def round_trip(num_tokens):
+            if mode == "model":
+                # What a model does once per pass: agree on the largest count of the group.
+                bound = torch.tensor([num_tokens], device="cuda")
+                torch.distributed.all_reduce(
+                    bound, op=torch.distributed.ReduceOp.MAX, group=manager.group
+                )
+                dispatcher.set_deepepv2_num_max_tokens_per_rank(int(bound.item()))
+            self.thd_round_trip(num_tokens)
+
+        if mode == "model":
+            # Every rank raises before communicating while no bound is set.
+            with pytest.raises(ValueError, match="no bound was set"):
+                self.thd_round_trip(64 + 16 * rank)
+        round_trip(64 + 16 * rank)
         expected = seq_length if mode == "bound" else 64 + 16 * max(group_ranks)
         assert manager.buffer.num_max_tokens_per_rank == expected
-        # The bound grows, so with "pad" every rank of the group rebuilds the buffer together.
-        self.thd_round_trip(seq_length - 8 * rank)
+        # The bound grows, so with "pad" and "model" every rank of the group rebuilds the buffer
+        # together.
+        round_trip(seq_length - 8 * rank)
         expected = seq_length if mode == "bound" else seq_length - 8 * min(group_ranks)
         assert manager.buffer.num_max_tokens_per_rank == expected
         if mode == "bound":
@@ -1517,7 +1539,7 @@ class TestFlexDispatcher:
     @pytest.mark.internal
     @pytest.mark.timeout(120)
     @pytest.mark.parametrize("tp_size,ep_size", [(1, 8)])
-    @pytest.mark.parametrize("mode", ["pad", "bound", "default"])
+    @pytest.mark.parametrize("mode", ["pad", "bound", "model", "default"])
     def test_deepepv2_thd_uneven_tokens(self, monkeypatch, tp_size, ep_size, mode):
         if not is_deep_ep_v2_available():
             pytest.skip("Deep EP v2 is not available")
@@ -1537,6 +1559,7 @@ class TestFlexDispatcher:
             test_dtype=torch.bfloat16,
             moe_deepepv2_num_max_tokens_per_rank=seq_length if mode == "bound" else None,
             moe_deepepv2_pad_uneven_dispatch_inputs=mode == "pad",
+            moe_deepepv2_model_sets_num_max_tokens_per_rank=mode == "model",
         )
         container.deepepv2_thd_uneven_tokens_test(seq_length, mode)
 

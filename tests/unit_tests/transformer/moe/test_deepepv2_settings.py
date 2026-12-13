@@ -119,6 +119,7 @@ class TestDeepEPV2ConfigFields:
         config = make_config()
         assert config.moe_deepepv2_num_max_tokens_per_rank is None
         assert config.moe_deepepv2_pad_uneven_dispatch_inputs is False
+        assert config.moe_deepepv2_model_sets_num_max_tokens_per_rank is False
         assert config.moe_deepepv2_num_allocated_qps == 0
         assert config.moe_deepepv2_allow_hybrid_mode is True
         assert config.moe_deepepv2_deterministic is True
@@ -128,6 +129,7 @@ class TestDeepEPV2ConfigFields:
         [
             dict(moe_deepepv2_num_max_tokens_per_rank=4096),
             dict(moe_deepepv2_pad_uneven_dispatch_inputs=True),
+            dict(moe_deepepv2_model_sets_num_max_tokens_per_rank=True),
             dict(moe_deepepv2_num_allocated_qps=2),
             dict(moe_deepepv2_allow_hybrid_mode=False),
             dict(moe_deepepv2_deterministic=False),
@@ -149,7 +151,28 @@ class TestDeepEPV2ConfigFields:
                     moe_deepepv2_num_max_tokens_per_rank=4096,
                     moe_deepepv2_pad_uneven_dispatch_inputs=True,
                 ),
-                "not both",
+                "Set at most one of",
+            ),
+            (
+                dict(
+                    moe_deepepv2_num_max_tokens_per_rank=8,
+                    moe_deepepv2_model_sets_num_max_tokens_per_rank=True,
+                ),
+                "Set at most one of",
+            ),
+            (
+                dict(
+                    moe_deepepv2_pad_uneven_dispatch_inputs=True,
+                    moe_deepepv2_model_sets_num_max_tokens_per_rank=True,
+                ),
+                "Set at most one of",
+            ),
+            (
+                dict(
+                    moe_flex_dispatcher_backend="deepep",
+                    moe_deepepv2_model_sets_num_max_tokens_per_rank=True,
+                ),
+                "moe_flex_dispatcher_backend='deepepv2'",
             ),
             (
                 dict(moe_flex_dispatcher_backend="deepep", moe_deepepv2_num_max_tokens_per_rank=8),
@@ -178,6 +201,7 @@ class TestDeepEPV2ConfigFields:
             (dict(), True),
             (dict(moe_deepepv2_num_max_tokens_per_rank=4096), False),
             (dict(moe_deepepv2_pad_uneven_dispatch_inputs=True), False),
+            (dict(moe_deepepv2_model_sets_num_max_tokens_per_rank=True), False),
         ],
     )
     def test_sequence_packing_needs_a_bound_or_padding(self, monkeypatch, overrides, raises):
@@ -415,6 +439,60 @@ class TestDeepepV2ManagerBound:
         assert first.num_max_tokens_per_rank == 40 and second.num_max_tokens_per_rank == 50
         assert first.dispatch_kwargs[0]["num_max_tokens_per_rank"] == 40
         assert second.dispatch_kwargs[0]["num_max_tokens_per_rank"] == 50
+
+    def test_model_set_bound_reaches_the_buffer_and_every_dispatch(self, monkeypatch):
+        self.no_manager_all_reduce(monkeypatch)
+        manager = self.make_manager(
+            monkeypatch, moe_deepepv2_model_sets_num_max_tokens_per_rank=True
+        )
+        manager.set_num_max_tokens_per_rank(32)
+        buffer = self.dispatch(manager, 6)
+        assert self.dispatch(manager, 20) is buffer
+        manager.set_num_max_tokens_per_rank(24)
+        assert self.dispatch(manager, 24) is buffer
+
+        assert calls_of("check") == [dict(group=self.group, bound=32)]
+        assert buffer.num_max_tokens_per_rank == 32
+        assert [kw["num_max_tokens_per_rank"] for kw in buffer.dispatch_kwargs] == [32, 32, 24]
+
+    def test_model_set_bound_rejects_a_dispatch_before_it_is_set(self, monkeypatch):
+        self.no_manager_all_reduce(monkeypatch)
+        manager = self.make_manager(
+            monkeypatch, moe_deepepv2_model_sets_num_max_tokens_per_rank=True
+        )
+
+        with pytest.raises(ValueError, match="no bound was set"):
+            self.dispatch(manager, 6)
+        manager.set_num_max_tokens_per_rank(4)
+        with pytest.raises(ValueError, match="got 6 tokens on this rank, more than the bound"):
+            self.dispatch(manager, 6)
+        assert RecordingBuffer.calls == []
+
+    def test_setting_a_bound_needs_the_config_field(self, monkeypatch):
+        manager = self.make_manager(monkeypatch)
+        with pytest.raises(ValueError, match="requires moe_deepepv2_model_sets"):
+            manager.set_num_max_tokens_per_rank(32)
+        manager = self.make_manager(
+            monkeypatch, moe_deepepv2_model_sets_num_max_tokens_per_rank=True
+        )
+        with pytest.raises(ValueError, match="must be positive"):
+            manager.set_num_max_tokens_per_rank(0)
+
+    def test_flex_dispatcher_forwards_the_bound_to_its_deepepv2_manager(self, monkeypatch):
+        self.no_manager_all_reduce(monkeypatch)
+        manager = self.make_manager(
+            monkeypatch, moe_deepepv2_model_sets_num_max_tokens_per_rank=True
+        )
+        # Building a real flex dispatcher needs TPxEP > 1; only its manager matters here.
+        dispatcher = object.__new__(token_dispatcher.MoEFlexTokenDispatcher)
+        dispatcher._comm_manager = manager
+        dispatcher.set_deepepv2_num_max_tokens_per_rank(32)
+        buffer = self.dispatch(manager, 6)
+
+        assert buffer.dispatch_kwargs[0]["num_max_tokens_per_rank"] == 32
+        dispatcher._comm_manager = SimpleNamespace()
+        with pytest.raises(ValueError, match="requires moe_flex_dispatcher_backend='deepepv2'"):
+            dispatcher.set_deepepv2_num_max_tokens_per_rank(32)
 
     def test_config_settings_reach_the_hint_and_the_buffer(self, monkeypatch):
         manager = self.make_manager(

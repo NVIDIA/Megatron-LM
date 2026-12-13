@@ -469,6 +469,7 @@ backend's existing behaviour.
 |----------|---------|--------|
 | `--moe-deepepv2-num-max-tokens-per-rank N` | unset | One token bound for every rank, passed to the buffer and to every dispatch. A rank with more than `N` tokens raises an error before it enters the dispatch; if only some ranks exceed `N`, the other ranks wait in the collective until a timeout or the launcher stops the job. |
 | `--moe-deepepv2-pad-uneven-dispatch-inputs` | off | Uses the largest token count in the dispatcher group as the bound: one MAX all-reduce and a host sync per dispatch. Not together with a fixed bound. |
+| `--moe-deepepv2-model-sets-num-max-tokens-per-rank` | off | The model sets the bound with `MoEFlexTokenDispatcher.set_deepepv2_num_max_tokens_per_rank` before the dispatches it covers, the same on every rank. A dispatch before a bound is set, or with more tokens than it, raises an error. Megatron's own training loop does not set the bound, so this is for model code that calls the setter. Not together with the two options above. |
 | `--moe-deepepv2-num-allocated-qps N` | `0` | RDMA queue pairs for the buffer. `0` lets DeepEP choose. |
 | `--no-moe-deepepv2-allow-hybrid-mode` | hybrid mode allowed | Requests DeepEP's direct mode. |
 | `--no-moe-deepepv2-deterministic` | deterministic | Lets DeepEP use its non-deterministic algorithms. |
@@ -479,7 +480,9 @@ the counts differ, but counts that diverge later are not detected and can hang. 
 differ across ranks, for example with packed THD inputs, either set a fixed bound that covers every
 rank (no per-step cost, but the buffer is sized for `N` tokens) or turn on padding (one sync per
 dispatch; the buffer grows to the largest count seen, and each growth rebuilds it on every rank).
-Sequence packing requires one of the two.
+A model that knows its token counts before the forward pass, as a packed batch does, can instead
+agree on their maximum once per pass and set it on every flex dispatcher: one all-reduce per pass
+instead of one per dispatch. Sequence packing requires one of the three.
 
 On AWS EFA:
 

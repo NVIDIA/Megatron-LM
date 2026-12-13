@@ -1744,6 +1744,9 @@ class _DeepepV2Manager(_DeepepManager):
         self.token_probs: Optional[torch.Tensor] = None
         self.handle = None
         self.buffer = None
+        # Set by the model with moe_deepepv2_model_sets_num_max_tokens_per_rank, the same on
+        # every rank of the group; see set_num_max_tokens_per_rank.
+        self.num_max_tokens_per_rank: Optional[int] = None
 
         if deepepv2_dispatch is None:
             raise ImportError(
@@ -1754,17 +1757,46 @@ class _DeepepV2Manager(_DeepepManager):
                 "first; replacing it with DeepEP v2 can make the hybridep backend unavailable."
             )
 
+    def set_num_max_tokens_per_rank(self, num_max_tokens_per_rank: int) -> None:
+        """Set the token bound of the dispatches that follow, until it is set again.
+
+        Only with moe_deepepv2_model_sets_num_max_tokens_per_rank. Every rank of the group must
+        set the same value, at least the most tokens any of them dispatches until the next call;
+        a larger value than the buffer was built for rebuilds it at the next dispatch, on every
+        rank together.
+        """
+        if not self.config.moe_deepepv2_model_sets_num_max_tokens_per_rank:
+            raise ValueError(
+                "set_num_max_tokens_per_rank requires "
+                "moe_deepepv2_model_sets_num_max_tokens_per_rank=True."
+            )
+        if num_max_tokens_per_rank <= 0:
+            raise ValueError(
+                f"num_max_tokens_per_rank must be positive, got {num_max_tokens_per_rank}."
+            )
+        self.num_max_tokens_per_rank = num_max_tokens_per_rank
+
     def _get_num_max_tokens_per_rank(self, hidden_states: torch.Tensor) -> int:
         """Return the token bound for this dispatch, which DeepEP v2 needs on every rank."""
         num_tokens = hidden_states.shape[0]
-        bound = self.config.moe_deepepv2_num_max_tokens_per_rank
+        if self.config.moe_deepepv2_model_sets_num_max_tokens_per_rank:
+            bound, name = self.num_max_tokens_per_rank, "the bound the model set"
+            if bound is None:
+                raise ValueError(
+                    "moe_deepepv2_model_sets_num_max_tokens_per_rank=True, but no bound was set "
+                    "before this DeepEP v2 dispatch. Call "
+                    "MoEFlexTokenDispatcher.set_deepepv2_num_max_tokens_per_rank first."
+                )
+        else:
+            bound = self.config.moe_deepepv2_num_max_tokens_per_rank
+            name = "moe_deepepv2_num_max_tokens_per_rank"
         if bound is not None:
             # Checked on the host from the shape, so there is no GPU sync.
             if num_tokens > bound:
                 raise ValueError(
                     f"DeepEP v2 dispatch got {num_tokens} tokens on this rank, more than "
-                    f"moe_deepepv2_num_max_tokens_per_rank={bound}. Raise the bound so that it "
-                    "covers every rank's token count."
+                    f"{name} ({bound}). Raise the bound so that it covers every rank's token "
+                    "count."
                 )
             return bound
         if self.config.moe_deepepv2_pad_uneven_dispatch_inputs:
@@ -2349,6 +2381,20 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
                 f"Invalid backend: {self.config.moe_flex_dispatcher_backend}"
                 "Please set --moe-flex-dispatcher-backend to deepep, deepepv2, hybridep, or ncclep"
             )
+
+    def set_deepepv2_num_max_tokens_per_rank(self, num_max_tokens_per_rank: int) -> None:
+        """Set the DeepEP v2 token bound of the dispatches that follow.
+
+        Only with moe_deepepv2_model_sets_num_max_tokens_per_rank. Every rank of the dispatcher
+        group must set the same value, at least the most tokens any of them dispatches until it
+        is set again, for example the all-reduced maximum of the coming forward pass.
+        """
+        if not isinstance(self._comm_manager, _DeepepV2Manager):
+            raise ValueError(
+                "set_deepepv2_num_max_tokens_per_rank requires "
+                "moe_flex_dispatcher_backend='deepepv2'."
+            )
+        self._comm_manager.set_num_max_tokens_per_rank(num_max_tokens_per_rank)
 
     def wrap_layer_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Attach virtual-expert backward work to the MoE layer input when enabled."""
