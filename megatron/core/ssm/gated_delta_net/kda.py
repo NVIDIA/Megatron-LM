@@ -27,6 +27,7 @@ from megatron.core.ssm.gated_delta_net.common import (
     a2a_hp_to_cp,
     build_cp_context,
     causal_conv1d,
+    conv_and_recurrence_macs_per_token,
     get_parameter_local_cp,
 )
 from megatron.core.ssm.kda_layer_config import KDALayerConfig
@@ -36,6 +37,7 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.utils import use_te_checkpoint
 from megatron.core.utils import deprecate_inference_params, nvtx_range_pop, nvtx_range_push
 
 try:
@@ -81,6 +83,32 @@ class KimiDeltaAttention(_GDNBase):
     checkpoint compatibility. Training supports equal query/key and value head layouts;
     recurrent inference remains unsupported.
     """
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Estimate KDA projections, QKV convolution, and the channel-wise delta rule."""
+        config = self.config
+        heads = config.linear_num_key_heads
+        head_dim = config.linear_key_head_dim
+        channels = heads * head_dim  # KDA uses the same head geometry for Q, K, and V.
+        hidden = config.hidden_size
+
+        # QKV input, per-head beta, and output projections.
+        projection_macs = hidden * (3 * channels + heads) + channels * hidden
+        if config.kda_two_stage_gates:
+            gate_macs = 2 * head_dim * (hidden + channels)
+        else:
+            gate_macs = 2 * hidden * channels
+        delta_macs = conv_and_recurrence_macs_per_token(
+            config.linear_conv_kernel_dim, 3 * channels, head_dim, channels
+        )
+        forward = 2 * total_real_tokens_in_batch * (projection_macs + gate_macs + delta_macs)
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -652,7 +680,7 @@ class KimiDeltaAttention(_GDNBase):
 
             # Quantized recompute must restore TE's FP8/FP4 state, matching the
             # selective MLP and MoE recompute paths.
-            if self.config.fp8 or self.config.fp4:
+            if use_te_checkpoint(self.config):
                 # Import here to avoid a circular dependency.
                 from megatron.core.extensions.transformer_engine import te_checkpoint
 

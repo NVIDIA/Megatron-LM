@@ -32,9 +32,9 @@ class RNGConfig:
         transformer = getattr(model_config, "transformer", model_config)
         if not isinstance(transformer, TransformerConfig):
             return
-        if transformer.cuda_graph_impl != "none" and "transformer_engine" in (
-            transformer.transformer_impl,
-            transformer.cuda_graph_impl,
+        if transformer.cuda_graph_impl != "none" and (
+            "transformer_engine" in (transformer.transformer_impl, transformer.cuda_graph_impl)
+            or transformer.cuda_graph_impl == "chunk_wise"
         ):
             self.te_rng_tracker = True
         # Core retains these fields for standalone use; within a run they are derived.
@@ -109,6 +109,12 @@ class ProfilingConfig:
 class DistributedInitConfig:
     """Configuration settings for distributed training initialization."""
 
+    external_gpu_device_mapping: bool = False
+    """Use device zero when an external launcher exposes exactly one GPU per process."""
+
+    bind_to_gpu_numa_node: bool = True
+    """Bind each rank to the CPUs of its GPU's NUMA node, so that its host memory lands there."""
+
     distributed_backend: Literal["nccl", "gloo"] = "nccl"
     """Which backend to use for distributed training."""
 
@@ -145,6 +151,12 @@ class DistributedInitConfig:
         default=True, metadata={"argparse_meta": {"arg_names": ["--disable-gloo-process-groups"]}}
     )
     """If enabled, create Gloo process groups for communications."""
+
+    create_separate_param_all_gather_groups: bool = False
+    """Create separate parameter all-gather communicators over dense and, when EP > 1,
+    expert weight-replica ranks. Initialization includes these groups in its returned
+    ProcessGroupCollection. Parameter-gather overlap is configured separately.
+    """
 
     use_sharp: bool = False
     """Set the use of SHARP for the collective communications of data-parallel process groups.

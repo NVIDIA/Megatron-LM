@@ -5,10 +5,12 @@
 import gc
 import logging
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import contextmanager
 from typing import Optional
 
 import torch
 
+from megatron.core.parallel_state import TeardownStage, register_model_parallel_teardown
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.tensor_parallel.gtp_symmetric_memory import symmetric_wgrad_pool
 from megatron.core.tensor_parallel.random import (
@@ -16,7 +18,11 @@ from megatron.core.tensor_parallel.random import (
     get_all_rng_states,
     prime_cuda_rng_states_for_graph_capture,
 )
-from megatron.core.transformer.cuda_graphs import capture_constants
+from megatron.core.transformer.cuda_graphs import (
+    capture_constants,
+    no_gc_during_capture,
+    release_capture_constants,
+)
 from megatron.core.transformer.experimental_attention_variant import dsa_logging
 
 logger = logging.getLogger(__name__)
@@ -39,6 +45,27 @@ def get_shared_capture_stream():
     return _shared_capture_stream
 
 
+@contextmanager
+def capture_te_graphs_on_shared_stream():
+    """Run Transformer Engine's graph captures inside this context on the shared capture stream.
+
+    ``torch.cuda.graph`` (and therefore TE's ``make_graphed_callables``, which does not take a
+    stream) captures on its class-level ``default_capture_stream``. The caching allocator keys a
+    pool's free blocks by the stream that allocated them, so for the chunk-wise graphs to share
+    one pool with the optimizer-step graph (``get_shared_graph_pool``) both captures have to run
+    on the same stream. The context points torch's default capture stream at the shared stream
+    and puts the previous one back on exit, so captures of other graphs in the process (and the
+    full-iteration path, which passes the stream explicitly) are unaffected.
+    """
+    graph_cls = torch.cuda.graphs.graph
+    previous_stream = graph_cls.default_capture_stream
+    graph_cls.default_capture_stream = get_shared_capture_stream()
+    try:
+        yield
+    finally:
+        graph_cls.default_capture_stream = previous_stream
+
+
 def get_shared_graph_pool():
     """Return a process-wide handle so all call sites share one graph memory pool.
 
@@ -49,6 +76,26 @@ def get_shared_graph_pool():
     if _shared_graph_pool is None:
         _shared_graph_pool = torch.cuda.graph_pool_handle()
     return _shared_graph_pool
+
+
+def release_shared_graph_pool():
+    """Forget the shared pool handle once the graphs captured into it are destroyed.
+
+    A destroyed graph releases its pool on both the device allocator and the pinned-host
+    allocator (``CUDAGraph::reset``), but PyTorch keeps a pool whose ``use_count`` dropped to
+    zero registered under its id until an ``empty_cache`` of that allocator finds every block
+    of the pool free; a new capture into the same id then fails the allocator's
+    ``use_count > 0`` assert (``CachingHostAllocator.h`` for the host side). The pinned-host
+    pool is not reclaimable in practice: the fine-grained offload capture allocates its host
+    buffers inside the graphs (``_block_capture_host_buffers``), their blocks stay registered
+    even after the manager is reset and ``torch._C._host_emptyCache()`` ran, and nothing in
+    training empties the host cache anyway. So a capture round that follows a deletion gets a
+    fresh handle, as ``delete_cuda_graphs`` does for ``CudaGraphManager.global_mempool``.
+    Graphs still alive in the old pool (e.g. an optimizer-step graph) keep it by their own
+    count.
+    """
+    global _shared_graph_pool
+    _shared_graph_pool = None
 
 
 def get_graph_pool(use_single_mempool):
@@ -138,8 +185,11 @@ class FullIterationGradCopy:
         ]
         if self.graph is None:
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(
-                graph, pool=fb_graph.pool(), stream=stream, capture_error_mode="thread_local"
+            with (
+                no_gc_during_capture(),
+                torch.cuda.graph(
+                    graph, pool=fb_graph.pool(), stream=stream, capture_error_mode="thread_local"
+                ),
             ):
                 copy_fn()
             self.outputs = [(main_param, main_param.grad) for _, main_param in pairs]
@@ -352,6 +402,7 @@ class FullCudaGraphWrapper:
             symmetric_wgrad_pool.reset_completed_reuse_events()
             rerun_state_machine = get_rerun_state_machine()
             with (
+                no_gc_during_capture(),
                 capture_constants(FullCudaGraphWrapper.cuda_graph[training_str]),
                 torch.cuda.graph(
                     FullCudaGraphWrapper.cuda_graph[training_str],
@@ -395,25 +446,42 @@ class FullCudaGraphWrapper:
         """Increment current training/validation iteration."""
         FullCudaGraphWrapper.curr_iteration[stage] += 1
 
-    def reset_cuda_graph(self, stage=None):
+    @classmethod
+    def reset_cuda_graph(cls, stage=None):
         """Reset CUDA graph."""
-        captured = any(graph is not None for graph in FullCudaGraphWrapper.cuda_graph.values())
+        captured = any(graph is not None for graph in cls.cuda_graph.values())
         if captured:
             torch.cuda.synchronize()
-        if stage is None or stage == 'training':
-            if FullCudaGraphWrapper.cuda_graph['training'] is not None:
-                del FullCudaGraphWrapper.cuda_graph['training']
-                FullCudaGraphWrapper.cuda_graph['training'] = None
-            FullCudaGraphWrapper.result['training'] = None
-            FullCudaGraphWrapper.curr_iteration['training'] = 0
-            get_rerun_state_machine().clear_deferred_validations("training")
-        if stage is None or stage == 'validation':
-            if FullCudaGraphWrapper.cuda_graph['validation'] is not None:
-                del FullCudaGraphWrapper.cuda_graph['validation']
-                FullCudaGraphWrapper.cuda_graph['validation'] = None
-            FullCudaGraphWrapper.result['validation'] = None
-            FullCudaGraphWrapper.curr_iteration['validation'] = 0
-            get_rerun_state_machine().clear_deferred_validations("validation")
+        for graph_stage, graph in cls.cuda_graph.items():
+            if stage is not None and graph_stage != stage:
+                continue
+            if graph is not None:
+                # FullIterationGradCopy can still hold the training graph after reset.
+                graph.reset()
+                release_capture_constants(graph)
+                cls.cuda_graph[graph_stage] = None
+            cls.result[graph_stage] = None
+            cls.curr_iteration[graph_stage] = 0
+            get_rerun_state_machine().clear_deferred_validations(graph_stage)
         if captured:
             symmetric_wgrad_pool.reset_completed_reuse_events()
-        gc.collect()
+            gc.collect()
+
+
+def _release_full_cuda_graphs() -> None:
+    """Release the full-iteration graphs, which keep their captured communicators alive.
+
+    The next model-parallel lifetime warms up and captures again. Deferred validations
+    are recorded only while a graph is captured, so without a graph this resets the
+    iteration state directly: reset_cuda_graph() would initialize the rerun state machine
+    implicitly, and a later explicit initialization would then fail.
+    """
+    if any(graph is not None for graph in FullCudaGraphWrapper.cuda_graph.values()):
+        FullCudaGraphWrapper.reset_cuda_graph()
+        return
+    for stage in FullCudaGraphWrapper.cuda_graph:
+        FullCudaGraphWrapper.result[stage] = None
+        FullCudaGraphWrapper.curr_iteration[stage] = 0
+
+
+register_model_parallel_teardown(TeardownStage.RELEASE_CUDA_GRAPHS, _release_full_cuda_graphs)

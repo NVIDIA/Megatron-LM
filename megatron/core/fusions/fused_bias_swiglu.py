@@ -10,8 +10,24 @@ import torch
 import torch.nn.functional as F
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 
+from megatron.core.fusions.fused_bias_grad import bias_with_main_grad
 from megatron.core.jit import jit_fuser
 from megatron.core.utils import nvtx_decorator
+
+try:
+    import triton  # noqa: F401  # pylint: disable=unused-import
+
+    HAVE_TRITON = True
+except ImportError:
+    HAVE_TRITON = False
+
+
+def _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale) -> bool:
+    """Whether the bias-free SwiGLU runs through the Triton kernels in fused_swiglu_triton.
+
+    SiTU-GLU (gate/linear tanh clamp) keeps the torch.compile path.
+    """
+    return HAVE_TRITON and input.is_cuda and gate_clamp_scale is None and linear_clamp_scale is None
 
 
 @cache
@@ -468,6 +484,8 @@ def bias_swiglu_impl(
     clamp_value=None,
     gate_clamp_scale: Optional[float] = None,
     linear_clamp_scale: Optional[float] = None,
+    *,
+    gradient_accumulation_fusion: bool = False,
 ):
     """Implementation of biased SwiGLU that handles different input shapes.
 
@@ -489,6 +507,7 @@ def bias_swiglu_impl(
             becomes ``s_g * tanh(x / s_g) * sigmoid(x)``, bounded by ``s_g``.
         linear_clamp_scale (Optional[float]): If set, also soft-clamp the linear half, bounding
             the output by ``gate_clamp_scale * linear_clamp_scale``. Requires ``gate_clamp_scale``.
+        gradient_accumulation_fusion: Allow direct FP32 accumulation of the bias gradient.
 
     Returns:
         torch.Tensor: Result of biased SwiGLU activation.
@@ -502,6 +521,8 @@ def bias_swiglu_impl(
     assert gate_clamp_scale is None or clamp_value is None
     input = input.view(-1, ori_shape[-1])
     if bias is not None:
+        if gradient_accumulation_fusion:
+            bias = bias_with_main_grad(bias, input.shape)
         output = BiasSwiGLUFunction.apply(
             input,
             bias,
@@ -511,6 +532,10 @@ def bias_swiglu_impl(
             gate_clamp_scale,
             linear_clamp_scale,
         )
+    elif _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale):
+        from megatron.core.fusions.fused_swiglu_triton import TritonSwiGLUFunction
+
+        output = TritonSwiGLUFunction.apply(input, fp8_input_store, cpu_offload_input, clamp_value)
     else:
         output = SwiGLUFunction.apply(
             input,
@@ -555,6 +580,10 @@ def weighted_bias_swiglu_impl(
     input = propagate_te_grouped_tensor_marker(input, input.view(-1, ori_shape[-1]))
     if bias is not None:
         raise NotImplementedError("Bias is not supported for weighted swiglu fusion")
+    elif _use_triton_swiglu(input, gate_clamp_scale, linear_clamp_scale):
+        from megatron.core.fusions.fused_swiglu_triton import TritonWeightedSwiGLUFunction
+
+        output = TritonWeightedSwiGLUFunction.apply(input, weights, fp8_input_store, clamp_value)
     else:
         output = WeightedSwiGLUFunction.apply(
             input, weights, fp8_input_store, clamp_value, gate_clamp_scale, linear_clamp_scale

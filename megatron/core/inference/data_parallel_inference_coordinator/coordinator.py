@@ -208,7 +208,6 @@ class DataParallelInferenceCoordinator:
 
         # Send the address to the parent process.
         self.pipe_connection.send(self.addr)
-        self.pipe_connection.close()
 
         logging.info("Inference Coordinator: waiting for connections from data parallel ranks...")
         # First wait for all data parallel ranks to establish connections.
@@ -703,6 +702,8 @@ class DataParallelInferenceCoordinator:
         while True:
             now = time.monotonic()
             if now >= next_handoff_sweep:
+                if self.pipe_connection.poll(0):
+                    break
                 for request_id, engine in self.handoff_ownership.expired_unclaimed():
                     if self._send_to_engine(
                         engine,
@@ -719,6 +720,8 @@ class DataParallelInferenceCoordinator:
             try:
                 sender_identity, *frames = self.router_socket.recv_multipart()
             except zmq.Again:
+                if self.pipe_connection.poll(0):
+                    break
                 continue
 
             # An empty payload is a data parallel rank (re-)registering itself.

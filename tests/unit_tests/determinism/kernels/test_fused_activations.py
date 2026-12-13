@@ -18,9 +18,11 @@ import torch.nn.functional as F
 
 import megatron.core.extensions.transformer_engine as te_ext
 from megatron.core import activations, parallel_state
+from megatron.core.fusions import fused_swiglu_triton
 from megatron.core.fusions.fused_bias_dropout import (
     bias_dropout_add_fused_inference,
     bias_dropout_add_fused_train,
+    get_bias_dropout_add,
 )
 from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl, weighted_bias_quick_geglu_impl
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
@@ -30,6 +32,7 @@ from megatron.core.ops.loss.cross_entropy import vocab_parallel_cross_entropy
 from megatron.core.ops.loss.fused_cross_entropy import fused_vocab_parallel_cross_entropy
 from megatron.core.ops.norm.torch_norm import L2Norm, WrappedTorchNorm
 from megatron.core.transformer.attention import Attention
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import set_batch_invariant_mode
 from megatron.core.transformer.utils import erf_gelu, gelu_impl
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
@@ -44,6 +47,8 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a G
 
 TOKENS = CONTENTION_TOKENS
 FFN = 8192
+# MoE expert width: short rows take the multi-row Triton SwiGLU kernels.
+FFN_SHORT = 768
 DTYPE = torch.bfloat16
 
 
@@ -82,6 +87,19 @@ GATED_CASES = {
         ),
         (_act((TOKENS, 2 * FFN)), None, _weights(TOKENS)),
     ),
+    "swiglu_no_bias_short_rows": lambda: (bias_swiglu_impl, (_act((TOKENS, 2 * FFN_SHORT)), None)),
+    "clamped_swiglu_short_rows": lambda: (
+        lambda x: bias_swiglu_impl(x, None, clamp_value=7.0),
+        (_act((TOKENS, 2 * FFN_SHORT)),),
+    ),
+    "weighted_swiglu_short_rows": lambda: (
+        weighted_bias_swiglu_impl,
+        (_act((TOKENS, 2 * FFN_SHORT)), None, _weights(TOKENS)),
+    ),
+    "weighted_clamped_swiglu_short_rows": lambda: (
+        lambda x, b, w: weighted_bias_swiglu_impl(x, b, w, clamp_value=7.0),
+        (_act((TOKENS, 2 * FFN_SHORT)), None, _weights(TOKENS)),
+    ),
     "bias_geglu": lambda: (bias_geglu_impl, (_act((TOKENS, 2 * FFN)), _act((2 * FFN,)))),
     "geglu_no_bias": lambda: (bias_geglu_impl, (_act((TOKENS, 2 * FFN)), None)),
     "weighted_quick_geglu": lambda: (
@@ -91,6 +109,11 @@ GATED_CASES = {
     "weighted_clamped_quick_geglu": lambda: (
         lambda x, b, w: weighted_bias_quick_geglu_impl(x, b, w, clamp_value=10.0),
         (_act((TOKENS, 2 * FFN)), None, _weights(TOKENS)),
+    ),
+    # Bias is added before the clamps, so this exercises the add + clamp + kernel backward chain.
+    "weighted_clamped_quick_geglu_bias": lambda: (
+        lambda x, b, w: weighted_bias_quick_geglu_impl(x, b, w, clamp_value=10.0),
+        (_act((TOKENS, 2 * FFN)), _act((2 * FFN,)), _weights(TOKENS)),
     ),
     "bias_gelu": lambda: (bias_gelu_impl, (_act((TOKENS, FFN)), _act((FFN,)))),
     "weighted_squared_relu": lambda: (
@@ -114,6 +137,67 @@ def test_mlp_activation_fusions_replay_bit_exactly(case):
     seeded()
     fn, inputs = GATED_CASES[case]()
     assert_replays_bit_exact(fn, inputs, replays=3, what=case)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["bda", "bda_fp32_residual", "bias_gelu", "bias_swiglu", "bias_geglu", "weighted_quick_geglu"],
+)
+def test_fused_bias_fp32_main_grad_replays(case: str) -> None:
+    """Replay the FP32 buffer itself, because the fused bias leaf gradient is zero."""
+    seeded()
+    x = _act((2048, 256), grad=False)
+    bias = torch.nn.Parameter(_act((256,), grad=False))
+    bias.grad_added_to_main_grad = False
+    bda = get_bias_dropout_add(training=True, fused=True, gradient_accumulation_fusion=True)
+    residual_dtype = torch.float32 if case == "bda_fp32_residual" else DTYPE
+    residual = _act(x.shape, dtype=residual_dtype, grad=False)
+    weights = _weights(x.shape[0]).detach()
+    output_width = x.shape[-1] if case in {"bda", "bda_fp32_residual", "bias_gelu"} else 128
+    dy = _act((x.shape[0], output_width), grad=False)
+
+    def run() -> torch.Tensor:
+        bias.grad = None
+        bias.main_grad = torch.zeros_like(bias, dtype=torch.float32)
+        if case.startswith("bda"):
+            out = bda((x, bias), residual, 0.1)
+        elif case == "weighted_quick_geglu":
+            out = weighted_bias_quick_geglu_impl(
+                x, bias, weights, gradient_accumulation_fusion=True
+            )
+        else:
+            activation = {
+                "bias_gelu": bias_gelu_impl,
+                "bias_swiglu": bias_swiglu_impl,
+                "bias_geglu": bias_geglu_impl,
+            }[case]
+            out = activation(x, bias, gradient_accumulation_fusion=True)
+        out.backward(dy.to(out.dtype))
+        assert bias.grad is not None and torch.count_nonzero(bias.grad) == 0
+        assert torch.count_nonzero(bias.main_grad) > 0
+        return bias.main_grad
+
+    assert_replays_bit_exact(
+        run,
+        (),
+        backward=False,
+        contention=True,
+        restore_rng=case.startswith("bda"),
+        what=f"{case} FP32 main_grad",
+    )
+
+
+@pytest.mark.parametrize(
+    "n_cols,multi_row",
+    [(FFN_SHORT, True), (fused_swiglu_triton.MR_DISPATCH_MAX_COLS, True), (FFN, False)],
+)
+def test_triton_swiglu_dispatch_by_row_length(n_cols, multi_row):
+    """The SwiGLU cases above cover both Triton kernel layouts; short rows use the multi-row ones."""
+    fwd, bwd = fused_swiglu_triton._kernels(n_cols)
+    if multi_row:
+        assert (fwd, bwd) == (fused_swiglu_triton.swiglu_fwd_mr, fused_swiglu_triton.swiglu_bwd_mr)
+    else:
+        assert (fwd, bwd) == (fused_swiglu_triton.swiglu_fwd, fused_swiglu_triton.swiglu_bwd)
 
 
 @pytest.mark.skipif(
@@ -338,6 +422,20 @@ class TestFusedCrossEntropy:
             what="fused_vocab_parallel_cross_entropy",
         )
         assert grads["in[0]"].dtype == dtype
+
+    def test_fused_vocab_parallel_cross_entropy_batch_invariant_replays(self):
+        """Batch-invariant mode: fixed-order vocab-shard sum and the ordered TP fold."""
+        seeded()
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        logits = _act((TOKENS, 32768), dtype=torch.float32)
+        target = torch.randint(0, 32768 * tp_group.size(), (TOKENS,), device="cuda")
+        with set_batch_invariant_mode(True):
+            assert_replays_bit_exact(
+                lambda l, t: fused_vocab_parallel_cross_entropy(l, t, tp_group),
+                (logits, target),
+                replays=3,
+                what="fused_vocab_parallel_cross_entropy (batch-invariant)",
+            )
 
     @staticmethod
     def _peak_bytes(fn, logits, target):

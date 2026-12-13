@@ -245,7 +245,8 @@ def test_builder_seeds_per_role_meta_builds_and_sets_contract(mocker):
         ddp_config=ddp_config,
         data_parallel_random_init=True,
         use_layer_wise_distributed_optimizer=True,
-        use_layer_wise_param_layout=False,
+        layer_wise_param_layout="compact",
+        checkpoint=mocker.Mock(),
     ) == [model]
 
     torch_device.assert_called_once_with("meta")
@@ -257,7 +258,7 @@ def test_builder_seeds_per_role_meta_builds_and_sets_contract(mocker):
         ddp_config=ddp_config,
         data_parallel_random_init=True,
         use_layer_wise_distributed_optimizer=True,
-        use_layer_wise_param_layout=False,
+        layer_wise_param_layout="compact",
     )
     grad_sync.assert_called_once_with(args, model, topology)
     # Load-bearing contract for Increments 2/4: own module PGC and role prefix on the model.
@@ -313,10 +314,19 @@ def test_builder_rejects_padded_layer_wise_param_layout_request(mocker):
             mocker.Mock(),
             ddp_config=DistributedDataParallelConfig(),
             use_layer_wise_distributed_optimizer=True,
-            use_layer_wise_param_layout=True,
+            layer_wise_param_layout="padded",
         )
 
     wrap.assert_not_called()
+
+
+def test_builder_rejects_explicit_device_placement(mocker):
+    from examples.mimo.training.builder import MimoModelBuilder
+
+    builder = MimoModelBuilder(_mimo_build_config(_topology=mocker.Mock()))
+
+    with pytest.raises(NotImplementedError, match="device placement"):
+        builder.build_distributed_models(mocker.Mock(), device="cpu")
 
 
 def test_resolve_role_rejects_colocated_or_zero_active_roles(mocker):

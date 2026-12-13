@@ -1,11 +1,11 @@
-<!---
+{/*
    Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
    NVIDIA CORPORATION and its licensors retain all intellectual property
    and proprietary rights in and to this software, related documentation
    and any modifications thereto. Any use, reproduction, disclosure or
    distribution of this software and related documentation without an express
    license agreement from NVIDIA CORPORATION is strictly prohibited.
--->
+*/}
 
 # MoE Paged Stash
 
@@ -43,9 +43,12 @@ over, so no capture is spent on a budget that has just overflowed.
 Each recovery costs the rerun, the eager steps and one graph capture.
 `--moe-capacity-overflow-max-recoveries` (default 8) bounds how many a run may take; the next
 overflow after that ends the job as described above. 0 removes the limit, for a long run whose
-factor is held at the ceiling and that is expected to exceed it now and then. Use the option when the load can exceed the
-budget now and then, for example while the router is still settling. A budget that is too small
-for the steady load is better fixed by raising the factor.
+factor is held at the ceiling and that is expected to exceed it now and then. Use the option when
+the load can exceed the budget now and then, for example while the router is still settling. A
+budget that is too small for the steady load is better fixed by raising the factor.
+
+The option applies to `--cuda-graph-impl transformer_engine`. With `chunk_wise` an overflow after
+capture still ends the job.
 
 Transformer Engine warmup and graph capture both replay the previously recorded paged-stash
 layer templates, preserving the training layer, microbatch, and virtual-pipeline coordinates. The

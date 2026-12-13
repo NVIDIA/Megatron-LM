@@ -31,6 +31,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     OffloadTensorPool,
     PipelineOffloadManager,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import (
     CheckpointWithoutOutput,
     is_checkpoint_without_output_tensor,
@@ -1151,6 +1152,7 @@ def _build_gpt_model(
         mtp_block_spec=mtp_block_spec,
         vocab_size=vocab_size,
         max_sequence_length=seq_length,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     ).bfloat16()
     return gpt_model
 
@@ -2066,6 +2068,7 @@ def test_fine_grained_activation_offload_with_ep_a2a_overlap_compatibility(
                 ),
                 vocab_size=vocab_size,
                 max_sequence_length=seq_length,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
             .bfloat16()
             .cuda()
@@ -2222,13 +2225,19 @@ def _build_gpt_model_with_cuda_graph(
     activation_offload_fraction: float = 1.0,
     enable_hyper_connections: bool = False,
     num_residual_streams: int = 4,
+    position_embedding_type: str = "learned_absolute",
+    config_attrs: Optional[Dict[str, object]] = None,
+    **config_overrides,
 ) -> GPTModel:
-    """Build a GPTModel with CUDA Graph support and fine-grained activation offloading."""
+    """Build a GPTModel with CUDA Graph support and fine-grained activation offloading.
+
+    ``config_overrides`` are applied last on top of the defaults below; ``config_attrs`` are set
+    on the built config (yarn's parameters are attributes, not TransformerConfig fields)."""
     model_parallel_cuda_manual_seed(seed)
     torch.manual_seed(seed)
     ConfigClass = MLATransformerConfig if is_mla else TransformerConfig
     recompute_modules = ["layernorm", "moe_act"] if num_experts is not None else ["layernorm"]
-    transformer_config = ConfigClass(
+    config_kwargs = dict(
         num_layers=num_layers,
         hidden_size=hidden_size,
         num_attention_heads=num_attention_heads,
@@ -2258,6 +2267,10 @@ def _build_gpt_model_with_cuda_graph(
         enable_hyper_connections=enable_hyper_connections,
         num_residual_streams=num_residual_streams,
     )
+    config_kwargs.update(config_overrides)
+    transformer_config = ConfigClass(**config_kwargs)
+    for name, value in (config_attrs or {}).items():
+        setattr(transformer_config, name, value)
     gpt_model = GPTModel(
         config=transformer_config,
         transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(
@@ -2269,6 +2282,8 @@ def _build_gpt_model_with_cuda_graph(
         ),
         vocab_size=vocab_size,
         max_sequence_length=seq_length,
+        position_embedding_type=position_embedding_type,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     ).bfloat16()
     return gpt_model
 
@@ -2383,16 +2398,17 @@ def _run_iters_with_cuda_graph(
 
 
 def _build_partial_cg_pipeline_model(
-    *, seed: int, num_layers: int, moe_layer_freq, offload_modules: List[str]
+    *, seed: int, num_layers: int, moe_layer_freq, offload_modules: List[str], **config_overrides
 ) -> GPTModel:
-    """Build one PP=2 model chunk with graph-scoped attention and eager experts."""
+    """Build one PP=2 model chunk with graph-scoped attention and eager experts
+    (``config_overrides``: another graph scope or MoE recipe)."""
     from megatron.core import parallel_state
     from megatron.core.enums import ModelType
     from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 
     model_parallel_cuda_manual_seed(seed)
     torch.manual_seed(seed)
-    config = TransformerConfig(
+    config_kwargs = dict(
         num_layers=num_layers,
         hidden_size=256,
         num_attention_heads=8,
@@ -2418,18 +2434,26 @@ def _build_partial_cg_pipeline_model(
         cuda_graph_warmup_steps=3,
         use_te_rng_tracker=True,
     )
+    config_kwargs.update(config_overrides)
+    is_mla = config_kwargs.get("multi_latent_attention", False)
+    config = (MLATransformerConfig if is_mla else TransformerConfig)(**config_kwargs)
+    block_spec = get_gpt_decoder_block_spec(config=config, use_transformer_engine=True)
+    mtp_block_spec = None
+    if config.mtp_num_layers:
+        mtp_block_spec = get_gpt_mtp_block_spec(
+            config, block_spec.layer_specs[-1], use_transformer_engine=True
+        )
     model = (
         GPTModel(
             config=config,
-            transformer_layer_spec=get_gpt_decoder_block_spec(
-                config=config, use_transformer_engine=True
-            ),
+            transformer_layer_spec=block_spec,
             vocab_size=128,
             max_sequence_length=128,
             pre_process=parallel_state.is_pipeline_first_stage(),
             post_process=parallel_state.is_pipeline_last_stage(),
             position_embedding_type="rope",
             share_embeddings_and_output_weights=False,
+            mtp_block_spec=mtp_block_spec,
         )
         .bfloat16()
         .cuda()
@@ -2440,7 +2464,9 @@ def _build_partial_cg_pipeline_model(
     return model
 
 
-def _run_partial_cg_pipeline_iteration(model: GPTModel) -> List[Dict[str, torch.Tensor]]:
+def _run_partial_cg_pipeline_iteration(
+    model: GPTModel, forward_step=None
+) -> List[Dict[str, torch.Tensor]]:
     """Run one PP=2 pipeline iteration with four live CUDA-graph microbatch slots."""
     from megatron.core.pipeline_parallel import get_forward_backward_func
 
@@ -2465,7 +2491,7 @@ def _run_partial_cg_pipeline_iteration(model: GPTModel) -> List[Dict[str, torch.
         return output, loss_func
 
     return get_forward_backward_func()(
-        forward_step_func=forward_step_func,
+        forward_step_func=forward_step or forward_step_func,
         data_iterator=[iter(range(num_microbatches))],
         model=[model],
         num_microbatches=num_microbatches,
@@ -2475,10 +2501,53 @@ def _run_partial_cg_pipeline_iteration(model: GPTModel) -> List[Dict[str, torch.
     )
 
 
+def _packed_forward_step(data_iterator, model):
+    """A packed-sequence (THD) microbatch of the PP=2 iteration: another packing per microbatch,
+    padded to the static capacity of 128 tokens and 4 sequences."""
+    from tests.unit_tests.transformer.test_thd_cuda_graph import _thd_batch
+
+    microbatch_id = next(data_iterator)
+    seqlens = ([120], [60, 60], [32, 88], [16, 40, 60])[microbatch_id]
+    batch = _thd_batch(seqlens, 128, microbatch_id, 128, 4)
+    output = model(
+        batch["input_ids"],
+        batch["position_ids"],
+        None,
+        labels=batch["labels"],
+        loss_mask=batch["loss_mask"],
+        padding_mask=batch["padding_mask"],
+        packed_seq_params=batch["packed_seq_params"],
+    )
+
+    def loss_func(output_tensor):
+        loss = (output_tensor.float() * batch["loss_mask"]).sum() / batch["loss_mask"].sum()
+        return loss, {"lm loss": loss.detach()}
+
+    return output, loss_func
+
+
+def _assert_moe_within_static_budgets(model: GPTModel, when: str) -> None:
+    """A dispatcher that received more tokens than its rank capacity holds has dropped tokens,
+    and a paged stash that overflowed has lost activations. The training loop stops or reruns
+    such a step; a test that goes on compares two results of another computation."""
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.moe.paged_stash import check_paged_stash_overflow
+
+    for name, module in model.named_modules():
+        if isinstance(module, MoELayer) and hasattr(module.token_dispatcher, "check_over_budget"):
+            over_budget = module.token_dispatcher.check_over_budget()
+            assert (
+                over_budget is None or not over_budget.any().item()
+            ), f"{when}: {name} received more tokens than its rank capacity holds"
+    if model.config.moe_paged_stash:
+        assert not check_paged_stash_overflow().any().item(), f"{when}: the paged stash overflowed"
+
+
 def _run_partial_cg_offload_case(
-    *, num_layers: int, moe_layer_freq, offload_modules: List[str]
+    *, num_layers: int, moe_layer_freq, offload_modules: List[str], **config_overrides
 ) -> None:
-    """Validate one real PP=2 partial-CG/offload configuration."""
+    """Validate one real PP=2 partial-CG/offload configuration (``config_overrides``: one
+    with another graph scope; with a packing scheduler the microbatches are packed)."""
     from megatron.core import parallel_state
     from megatron.core.num_microbatches_calculator import (
         destroy_num_microbatches_calculator,
@@ -2491,6 +2560,7 @@ def _run_partial_cg_offload_case(
     from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
     from megatron.core.transformer.enums import CudaGraphModule
     from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.moe.paged_stash import PagedStashManager
 
     os.environ.pop("NVTE_FUSED_ATTN", None)
     os.environ.pop("NVTE_FLASH_ATTN", None)
@@ -2513,6 +2583,9 @@ def _run_partial_cg_offload_case(
     te_side_stream = torch.cuda.Stream()
     te_side_stream.wait_stream(original_cuda_stream)
     torch.cuda.set_stream(te_side_stream)
+    forward_step = (
+        _packed_forward_step if "sequence_packing_scheduler" in config_overrides else None
+    )
 
     try:
         model = _build_partial_cg_pipeline_model(
@@ -2520,6 +2593,7 @@ def _run_partial_cg_offload_case(
             num_layers=num_layers,
             moe_layer_freq=moe_layer_freq,
             offload_modules=offload_modules,
+            **config_overrides,
         )
         local_num_layers = num_layers // 2
         assert len(model.decoder.layers) == local_num_layers
@@ -2539,13 +2613,17 @@ def _run_partial_cg_offload_case(
         ]
         assert actual_local_moe_pattern == expected_local_moe_pattern
 
-        assert model.config.cuda_graph_modules == [CudaGraphModule.attn, CudaGraphModule.moe_router]
-        attention_offload_modules = {"qkv_linear", "core_attn", "attn_proj"}
-        expected_offload_in_graph = bool(attention_offload_modules & set(offload_modules))
-        assert all(
-            layer.offload_module_in_cuda_graph == expected_offload_in_graph
-            for layer in model.decoder.layers
-        )
+        if not config_overrides:
+            assert model.config.cuda_graph_modules == [
+                CudaGraphModule.attn,
+                CudaGraphModule.moe_router,
+            ]
+            attention_offload_modules = {"qkv_linear", "core_attn", "attn_proj"}
+            expected_offload_in_graph = bool(attention_offload_modules & set(offload_modules))
+            assert all(
+                layer.offload_module_in_cuda_graph == expected_offload_in_graph
+                for layer in model.decoder.layers
+            )
         cuda_graph_helper = TECudaGraphHelper(
             model=[model], config=model.config, seq_length=128, micro_batch_size=1, optimizers=[]
         )
@@ -2555,7 +2633,7 @@ def _run_partial_cg_offload_case(
             for param in model.parameters():
                 if param.grad is not None:
                     param.grad.zero_()
-            eager_losses = _run_partial_cg_pipeline_iteration(model)
+            eager_losses = _run_partial_cg_pipeline_iteration(model, forward_step)
 
         eager_grads = {
             name: param.grad.detach().float().cpu().clone()
@@ -2563,6 +2641,9 @@ def _run_partial_cg_offload_case(
             if param.grad is not None
         }
         eager_loss_values = [item["lm loss"].float().cpu() for item in eager_losses]
+        _assert_moe_within_static_budgets(model, "eager iterations")
+        nonfinite = [name for name, grad in eager_grads.items() if not torch.isfinite(grad).all()]
+        assert not nonfinite, f"the eager reference is not finite: {nonfinite[:3]}"
         offload_summary = PipelineOffloadManager.get_instance().offload_summary_bytes
         for offload_module in _offload_summary_groups(offload_modules):
             global_offload_bytes = torch.tensor(
@@ -2578,8 +2659,9 @@ def _run_partial_cg_offload_case(
         for param in model.parameters():
             if param.grad is not None:
                 param.grad.zero_()
-        losses = _run_partial_cg_pipeline_iteration(model)
+        losses = _run_partial_cg_pipeline_iteration(model, forward_step)
         torch.cuda.synchronize()
+        _assert_moe_within_static_budgets(model, "replayed iteration")
 
         graph_grads = {
             name: param.grad.detach().float().cpu()
@@ -2603,7 +2685,142 @@ def _run_partial_cg_offload_case(
         torch.cuda.set_stream(original_cuda_stream)
         destroy_num_microbatches_calculator()
         off_interface.reset_instance()
+        reset_hybrid_ep_buffer()
+        PagedStashManager.STASH_MGR = None  # its state machine never returns to 'begin'
         Utils.destroy_model_parallel()
+
+
+# Whole-block graphs need static MoE token shapes: drop-and-pad experts (top-2 of 4 experts at a
+# capacity factor of 2 never drop a token), or the HybridEP rank capacity of the MXFP8
+# grouped-tensor recipe whose expert activations go through the paged stash.
+_CHUNK_WISE_DROP_PADDING_MOE = dict(
+    moe_router_topk=2,
+    moe_token_dispatcher_type="alltoall",
+    moe_expert_capacity_factor=2.0,
+    moe_pad_expert_input_to_capacity=True,
+)
+# Packed sequences (THD) padded to a static capacity; the last stage captures its post-process
+# (LM head and loss) as a second callable.
+_CHUNK_WISE_PACKED = dict(
+    # Transformer Engine's unfused attention takes no packed sequences.
+    attention_backend=AttnBackend.auto,
+    max_seqlen_per_dp_cp_rank=128,
+    thd_max_packed_sequences=4,
+    cuda_graph_dynamic_microbatches=True,
+    sequence_packing_scheduler="dp_balanced",
+    pad_packed_seq_alignment="max",
+)
+_CHUNK_WISE_PAGED_STASH_MOE = dict(
+    moe_router_topk=2,
+    moe_router_dtype="fp32",
+    moe_token_dispatcher_type="flex",
+    moe_flex_dispatcher_backend="hybridep",
+    moe_permute_fusion=True,
+    moe_use_grouped_tensor=True,
+    use_transformer_engine_op_fuser=False,
+    # Grouped-tensor experts pad every expert's rows to a multiple of 256
+    # (TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT). A microbatch of the pipeline iteration has 128
+    # tokens, so none of the 4 experts gets more than 128 and each takes 256 rows: the rank
+    # capacity has to hold 4 x 256 = 128 tokens x top-2 x 4.0 rows. With less, HybridEP drops
+    # the tokens of the experts that no longer fit.
+    moe_expert_rank_capacity_factor=4.0,
+    moe_paged_stash=True,
+    # Negative: sized from the rows that were really stashed (that padding makes them four times
+    # the pre-padding estimate a positive factor starts from), times two: an MXFP8 scale tensor
+    # is a few rows and takes a whole page. No host pages.
+    moe_paged_stash_buffer_size_factor_cuda=-2.0,
+    moe_paged_stash_buffer_size_factor_cpu=0.0,
+    moe_router_padding_for_quantization=True,
+    gated_linear_unit=True,
+    activation_func=torch.nn.functional.silu,
+    bias_activation_fusion=True,
+    add_bias_linear=False,
+    recompute_modules=["layernorm"],
+    fp8="e4m3",
+    fp8_recipe="mxfp8",
+    fp8_wgrad=True,
+)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+@pytest.mark.skipif(
+    not is_te_min_version("2.14.0"), reason="CUDA Graph with TE RNG tracker requires TE >= 2.14.0"
+)
+@pytest.mark.parametrize(
+    "moe, offload_modules",
+    [
+        pytest.param(
+            # Fixed-length batches: the last stage's post-process (with the MTP layer) runs
+            # eagerly after every replay and gets no offload handler.
+            dict(**_CHUNK_WISE_DROP_PADDING_MOE, mtp_num_layers=1),
+            ["qkv_linear", "core_attn", "attn_proj"],
+            id="fixed_length_mtp",
+        ),
+        pytest.param(
+            dict(**_CHUNK_WISE_DROP_PADDING_MOE, **_CHUNK_WISE_PACKED, mtp_num_layers=1),
+            ["qkv_linear", "core_attn", "attn_proj"],
+            id="packed_mtp",
+        ),
+        pytest.param(
+            # Full recompute of the first layer of every stage, recorded into the backward
+            # graphs: the recompute re-runs the layer forward with the offload hooks as no-ops.
+            dict(
+                **_CHUNK_WISE_DROP_PADDING_MOE,
+                recompute_granularity="full",
+                recompute_method="block",
+                recompute_num_layers=1,
+            ),
+            ["core_attn"],
+            id="full_recompute",
+        ),
+        pytest.param(
+            # MLA layers have a standalone input norm: the attn_norm commit force-releases the
+            # layer input. For the first layer of a stage that is the graph's static input, which
+            # the capture keeps intact; the middle layer's input is copied out, released and
+            # reloaded inside the graphs (three layers per stage).
+            dict(
+                **_CHUNK_WISE_DROP_PADDING_MOE,
+                multi_latent_attention=True,
+                recompute_granularity=None,
+            ),
+            ["attn_norm"],
+            id="mla_attn_norm",
+        ),
+        pytest.param(
+            _CHUNK_WISE_PAGED_STASH_MOE,
+            ["core_attn"],
+            id="paged_stash",
+            marks=[
+                pytest.mark.launch_on_gb200,
+                pytest.mark.skipif(
+                    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10,
+                    reason="MXFP8 needs Blackwell",
+                ),
+                pytest.mark.skipif(
+                    not is_te_min_version("2.19.0"),
+                    reason="chunk-wise paged stash requires TE >= 2.19",
+                ),
+            ],
+        ),
+    ],
+)
+def test_chunk_wise_cuda_graph_pipeline_with_offloading(moe, offload_modules):
+    """Whole-block (``chunk_wise``) graphs through the real PP=2 schedule: four microbatches in
+    flight, one graph slot each; fine-grained offloading of attention groups recorded into the
+    block graphs; MoE with static token shapes, drop-and-pad or (GB200) the MXFP8 recipe with
+    paged stash. One row each for fixed-length batches and packed sequences (another packing
+    per microbatch) with an MTP layer, full recompute, and MLA with ``attn_norm`` offloading.
+    Replayed losses and gradients match the eager iteration before the capture."""
+    _run_partial_cg_offload_case(
+        num_layers=6 if offload_modules == ["attn_norm"] else 4,
+        moe_layer_freq=1,
+        offload_modules=offload_modules,
+        cuda_graph_impl="chunk_wise",
+        cuda_graph_modules=[],
+        # The schedule's batches carry no attention mask (causal).
+        create_attention_mask_in_dataloader=False,
+        **moe,
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
@@ -3144,3 +3361,179 @@ def test_mhc_recompute_with_non_conflicting_offload_modules():
 
     finally:
         Utils.destroy_model_parallel()
+
+
+def _run_eager_iters(
+    model: GPTModel,
+    *,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    num_iters: int,
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """Eager forward+backward iterations; logits and grads of the last one (CPU float32)."""
+    for i in range(num_iters):
+        logits = model(
+            input_ids=input_ids, position_ids=position_ids, attention_mask=attention_mask
+        )
+        logits.float().sum().backward()
+        if i < num_iters - 1:
+            for p in model.parameters():
+                if p.grad is not None:
+                    p.grad.zero_()
+    torch.cuda.synchronize()
+    grads = {
+        name: (p.grad.detach().float().cpu() if p.grad is not None else None)
+        for name, p in model.named_parameters()
+    }
+    return logits.detach().float().cpu(), grads
+
+
+def _assert_chunk_graph_matches_eager(graph_logits, graph_grads, base_logits, base_grads):
+    assert torch.isfinite(graph_logits).all()
+    assert torch.allclose(
+        graph_logits, base_logits, rtol=1e-2, atol=1e-2
+    ), f"Logits mismatch: max_diff={torch.max(torch.abs(graph_logits - base_logits))}"
+    assert set(graph_grads.keys()) == set(base_grads.keys())
+    for name, gb in base_grads.items():
+        go = graph_grads[name]
+        if gb is None or go is None:
+            assert gb is None and go is None, f"Grad None mismatch for {name}"
+            continue
+        assert torch.isfinite(go).all(), f"non-finite grad for {name}"
+        assert torch.allclose(
+            go, gb, rtol=1e-2, atol=1e-2
+        ), f"Grad mismatch for {name}: max_diff={torch.max(torch.abs(go - gb))}"
+
+
+@pytest.fixture
+def chunk_graph_process_state(monkeypatch):
+    """Model-parallel state for a chunk-graph GPU test, plus the teardown of everything such a
+    test changes process-wide, also when it fails.
+
+    ``_run_iters_with_cuda_graph`` moves the thread to a side stream, initializes the
+    num-microbatches calculator and captures graphs into the shared graph pool; it destroys the
+    calculator and the graphs only when it returns normally. The graphs go first: their
+    deletion still reads the process groups.
+    """
+    from megatron.core.full_cuda_graph import release_shared_graph_pool
+    from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+    from megatron.core.tensor_parallel.random import initialize_rng_tracker
+    from megatron.core.transformer import cuda_graphs
+
+    helpers = []
+    create_cudagraphs = cuda_graphs.TECudaGraphHelper.create_cudagraphs
+
+    def tracked_create_cudagraphs(helper):
+        helpers.append(helper)
+        return create_cudagraphs(helper)
+
+    monkeypatch.setattr(
+        cuda_graphs.TECudaGraphHelper, "create_cudagraphs", tracked_create_cudagraphs
+    )
+    initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    # Read after the rank selected its device: setting a stream makes its device the current
+    # one, so a stream saved before that would move the rank back to device 0.
+    original_stream = torch.cuda.current_stream()
+    off_interface.reset_instance()
+    yield
+    try:
+        torch.cuda.synchronize()
+        torch.cuda.set_stream(original_stream)
+        for helper in helpers:
+            if helper.graphs_created():
+                helper.delete_cuda_graphs()
+    finally:
+        cuda_graphs._set_capture_end()
+        release_shared_graph_pool()
+        destroy_num_microbatches_calculator()
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.skipif(
+    not is_te_min_version("2.14.0"), reason="CUDA Graph with TE RNG tracker requires TE >= 2.14.0"
+)
+@pytest.mark.parametrize("position_embedding_type", ["yarn", "mrope"])
+def test_chunk_wise_cuda_graph_replays_yarn_and_mrope_rotary_tables(
+    position_embedding_type, chunk_graph_process_state
+):
+    """Chunk-wise TE CUDA graphs with yarn / fixed-length mRoPE, against eager.
+
+    The block's sample inputs carry a rotary table of the runtime shape (``get_rotary_pos_emb``
+    materializes it for block callables), which the runtime table overwrites at every replay;
+    a capture without the table would replay attention without RoPE and diverge from eager."""
+    seq_length, micro_batch_size = 128, 2
+    device = torch.device("cuda")
+    input_ids, position_ids, attention_mask = _make_gpt_inputs(
+        seq_length=seq_length, micro_batch_size=micro_batch_size, device=device
+    )
+    common = dict(
+        seed=123,
+        num_layers=2,
+        hidden_size=256,
+        num_attention_heads=4,
+        vocab_size=128,
+        seq_length=seq_length,
+        num_experts=None,
+        is_mla=False,
+        fine_grained_activation_offloading=False,
+        offload_modules=None,
+        min_offloaded_tensor_size=1,
+        cuda_graph_modules=[],
+        cuda_graph_warmup_steps=1,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+        recompute_granularity=None,
+        position_embedding_type=position_embedding_type,
+    )
+    if position_embedding_type == "yarn":
+        common.update(
+            config_attrs=dict(
+                yarn_rotary_scaling_factor=2.0,
+                yarn_original_max_position_embeddings=seq_length // 2,
+                yarn_beta_fast=32.0,
+                yarn_beta_slow=1.0,
+                yarn_mscale=1.0,
+                yarn_mscale_all_dim=0.0,
+                yarn_correction_range_round_to_int=True,
+            )
+        )
+    else:
+        # kv_channels = 64 -> rotary dim 64 -> the T/H/W sections span dim/2 = 32 frequencies.
+        common.update(mrope_section=[16, 8, 8])
+        # Runtime mRoPE position ids are [3, batch, seq]; give the three axes distinct values.
+        position_ids = torch.stack(
+            [position_ids, position_ids // 4, position_ids // 8]
+        ).contiguous()
+
+    _reset_cuda_memory()
+    base_model = _build_gpt_model_with_cuda_graph(cuda_graph_impl="none", **common).cuda()
+    base_model.train()
+    base_logits, base_grads = _run_eager_iters(
+        base_model,
+        input_ids=input_ids,
+        position_ids=position_ids,
+        attention_mask=attention_mask,
+        num_iters=3,
+    )
+    del base_model
+    _reset_cuda_memory()
+
+    graph_model = _build_gpt_model_with_cuda_graph(cuda_graph_impl="chunk_wise", **common).cuda()
+    graph_model.train()
+    graph_logits, graph_grads, _ = _run_iters_with_cuda_graph(
+        graph_model,
+        input_ids=input_ids,
+        position_ids=position_ids,
+        attention_mask=attention_mask,
+        num_warmup_iters=1,
+        num_measure_iters=2,
+        enable_offload_reset=False,
+    )
+    del graph_model
+    _reset_cuda_memory()
+
+    _assert_chunk_graph_matches_eager(graph_logits, graph_grads, base_logits, base_grads)

@@ -230,7 +230,12 @@ def test_dense_required_manager_accepts_dense_indices(monkeypatch, manager_cls):
     if isinstance(manager, _DeepepManager):
         manager.capacity_factor = None
     dense_indices = torch.tensor([[0, 2], [3, 1]], dtype=torch.int16)
-    probs = torch.tensor([[0.6, 0.0, 0.4, 0.0], [0.0, 0.3, 0.0, 0.7]])
+    if manager_cls is _DeepepV2Manager:
+        # 'deepepv2' keeps the router's full-width [num_tokens, num_experts] probs.
+        probs = torch.tensor([[0.6, 0.0, 0.4, 0.0], [0.0, 0.3, 0.0, 0.7]])
+    else:
+        # 'deepep' / 'ncclep' get compact [num_tokens, topk] probs aligned with the indices.
+        probs = torch.tensor([[0.6, 0.4], [0.7, 0.3]])
 
     monkeypatch.setattr(
         torch, "topk", lambda *args, **kwargs: pytest.fail("dense routing must not call torch.topk")
@@ -246,9 +251,12 @@ def test_dense_required_manager_accepts_dense_indices(monkeypatch, manager_cls):
 def test_hybridep_dispatch_supports_inferred_and_explicit_dense_apis(
     monkeypatch, explicit_dense_routing
 ):
+    group = object()
+
     class FakeHybridEPBuffer:
         def __init__(self):
             self.kwargs = None
+            self.group = group
 
         def dispatch_with_permute(self, **kwargs):
             self.kwargs = kwargs
@@ -269,7 +277,7 @@ def test_hybridep_dispatch_supports_inferred_and_explicit_dense_apis(
     topk_idx = torch.tensor([[0, 1], [2, 3]], dtype=torch.int16)
 
     fused_a2a.HybridEPDispatch.forward(
-        SimpleNamespace(), hidden, None, probs, object(), 2, topk_idx=topk_idx, num_of_experts=4
+        SimpleNamespace(), hidden, None, probs, group, 2, topk_idx=topk_idx, num_of_experts=4
     )
 
     assert fake_buffer.kwargs["topk_idx"] is topk_idx
@@ -962,14 +970,20 @@ def test_ncclep_padding_mask_marks_routes_invalid(routing_mode):
     if routing_mode == "bool":
         routing_map = torch.zeros(num_tokens, manager.num_experts, dtype=torch.bool)
         routing_map[:, :2] = True
+        route_probs = probs
     else:
+        # Dense indices come with compact per-route probs.
         routing_map = torch.tensor([[0, 1]] * num_tokens, dtype=torch.int32)
+        route_probs = probs[:, :2]
     padding_mask = torch.zeros(batch, seq_len, dtype=torch.bool)  # batch-first [b, s]
     padding_mask[1, 2] = True  # (s=2, b=1) -> flattened row 2 * batch + 1
     padded_row = 2 * batch + 1
 
     manager.setup_metadata(
-        routing_map, probs, padding_mask=padding_mask, packed_seq_params=PackedSeqParams("thd")
+        routing_map,
+        route_probs,
+        padding_mask=padding_mask,
+        packed_seq_params=PackedSeqParams("thd"),
     )
 
     assert manager.num_local_tokens == num_tokens
@@ -1076,7 +1090,7 @@ def test_ncclep_fixed_length_packed_input_uses_the_measured_bound():
     size): their per-rank count is fixed like BSHD, so the config bound is not required."""
     manager = _ncclep_manager_stub()
     routing_map = torch.tensor([[0, 1]] * 4, dtype=torch.int32)
-    probs = torch.full((4, manager.num_experts), 0.25)
+    probs = torch.full((4, manager.router_topk), 0.5)
     manager.setup_metadata(
         routing_map, probs, packed_seq_params=PackedSeqParams(qkv_format="thd", tokens_per_sample=2)
     )
@@ -1355,49 +1369,52 @@ def test_flex_dense_metadata_preserves_invalid_routes():
 
 
 @pytest.mark.parametrize("backend", ["deepep", "ncclep"])
-def test_flex_dense_metadata_keeps_full_width_probs(backend):
-    """deepep/ncclep: dense indices arrive with the router's full-width probs, which are expanded
-    like a bool map; the backend manager selects the per-route weights afterwards."""
+def test_flex_dense_metadata_expands_compact_probs(backend):
+    """deepep/ncclep: dense indices arrive with compact [num_tokens, topk] probs, which are
+    expanded like the indices, one copy per expert-TP rank."""
     dispatcher = object.__new__(MoEFlexTokenDispatcher)
     dispatcher.tp_size = 2
     dispatcher.ep_size = 2
     dispatcher.num_local_experts = 2
     dispatcher.config = SimpleNamespace(moe_flex_dispatcher_backend=backend)
     routing_map = torch.tensor([[0, 3], [3, 1]], dtype=torch.int64)
-    probs = torch.tensor([[0.6, 0.0, 0.0, 0.4], [0.0, 0.3, 0.0, 0.7]])
+    probs = torch.tensor([[0.6, 0.4], [0.7, 0.3]])
 
     expanded_routes, expanded_probs = dispatcher._initialize_metadata(routing_map, probs)
 
     assert torch.equal(expanded_routes, torch.tensor([[0, 2, 5, 7], [5, 7, 1, 3]]))
-    # [num_tokens, world_size, num_local_experts], one copy per expert-TP rank.
-    assert expanded_probs.shape == (2, 4, 2)
-    torch.testing.assert_close(expanded_probs[:, 0, :], torch.tensor([[0.6, 0.0], [0.0, 0.3]]))
-    torch.testing.assert_close(expanded_probs[:, 2, :], torch.tensor([[0.0, 0.4], [0.0, 0.7]]))
+    assert torch.equal(expanded_probs, torch.tensor([[0.6, 0.6, 0.4, 0.4], [0.7, 0.7, 0.3, 0.3]]))
 
 
 @pytest.mark.parametrize("manager_cls", [_DeepepManager, _NCCLEPManager])
-def test_dense_required_manager_selects_weights_at_dense_indices(manager_cls):
-    """The manager, not the router, gathers the per-route weights from the full-width probs;
-    -1 routes get zero weight."""
+def test_dense_required_manager_takes_compact_probs(manager_cls):
+    """The manager takes the router's compact per-route probs as they are, with the dense
+    indices as int64, and rejects full-width probs next to dense indices."""
     manager = object.__new__(manager_cls)
     manager.num_experts = 4
     manager.router_topk = 2
     manager.capacity_factor = None
     manager.config = SimpleNamespace(moe_expert_capacity_factor=None)
-    routing_map = torch.tensor([[0, 3], [2, -1]], dtype=torch.int64)
-    probs = torch.tensor([[0.6, 0.1, 0.1, 0.4], [0.2, 0.2, 0.7, 0.9]])
+    routing_map = torch.tensor([[0, 3], [2, -1]], dtype=torch.int32)
+    probs = torch.tensor([[0.6, 0.4], [0.7, 0.0]])
 
     manager.setup_metadata(routing_map, probs)
 
     assert manager.token_indices.dtype == torch.int64
-    assert torch.equal(manager.token_indices, routing_map)
-    torch.testing.assert_close(manager.token_probs, torch.tensor([[0.6, 0.4], [0.7, 0.0]]))
+    assert torch.equal(manager.token_indices, routing_map.long())
+    assert manager.token_probs is probs
+
+    with pytest.raises(AssertionError, match="compact"):
+        manager.setup_metadata(routing_map, torch.rand(2, 4))
 
 
 def test_hybridep_dispatch_passes_dense_routing_metadata(monkeypatch):
+    group = object()
+
     class FakeHybridEPBuffer:
         def __init__(self):
             self.kwargs = None
+            self.group = group
 
         def dispatch_with_permute(self, **kwargs):
             self.kwargs = kwargs
@@ -1417,7 +1434,7 @@ def test_hybridep_dispatch_passes_dense_routing_metadata(monkeypatch):
     topk_idx = torch.tensor([[0, 1], [2, 3]], dtype=torch.int16)
 
     fused_a2a.HybridEPDispatch.forward(
-        SimpleNamespace(), hidden, None, probs, object(), 2, topk_idx=topk_idx, num_of_experts=4
+        SimpleNamespace(), hidden, None, probs, group, 2, topk_idx=topk_idx, num_of_experts=4
     )
 
     assert fake_buffer.kwargs["topk_idx"] is topk_idx
@@ -1471,7 +1488,14 @@ class TestFlexDispatcher:
             hidden_size=1024,
             test_dtype=torch.bfloat16,
         )
-        container.dispatcher_dropless_test()
+        manager = container.moe_layer.token_dispatcher._comm_manager
+        assert isinstance(manager, _HybridEPManager)
+        for _ in range(2):
+            container.dispatcher_dropless_test()
+            assert manager.routing_map is None
+            assert manager.topk_idx is None
+            assert manager.token_probs is None
+            assert manager.dispatched_probs is None
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.internal

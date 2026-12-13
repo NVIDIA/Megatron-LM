@@ -12,17 +12,22 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from megatron.core import InferenceParams, parallel_state, tensor_parallel
+from megatron.core import parallel_state, tensor_parallel
 from megatron.core.context_parallel import ContextParallelBatch, convert_cp_layout
-from megatron.core.context_parallel.sequence_roll import roll_contiguous, roll_contiguous_fields
+from megatron.core.context_parallel.sequence_roll import (
+    exchange_neighbor_tokens,
+    roll_contiguous,
+    roll_contiguous_fields,
+)
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping, replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fp4_utils import get_fp4_context
-from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.fp8_utils import get_fp8_context, get_fp8_disabled_context
 from megatron.core.fusions.fused_mtp_prefix import mtp_e2e_prefix_objective
 from megatron.core.fusions.fused_mtp_tv import vocab_parallel_tv_distance
 from megatron.core.inference.utils import InferenceMode
+from megatron.core.inference_params import InferenceParams
 from megatron.core.models.backends import BackendSpecProvider, get_backend
 from megatron.core.ops.mtp_kl_loss import vocab_parallel_kl_div, vocab_parallel_log_normalizer
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
@@ -45,7 +50,7 @@ from megatron.core.tensor_parallel.inference_layers import (
 from megatron.core.transformer.attention_residual import AttentionResidual
 from megatron.core.transformer.enums import AttnMaskType, LayerType
 from megatron.core.transformer.hyper_connection import learned_output_contract
-from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
+from megatron.core.transformer.module import MegatronModule, estimate_layer_flops, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -254,8 +259,9 @@ class ContiguousPackedSeqRollPlan:
             fallback when no prefetched halo is supplied. None on the last CP rank.
         send_rank: Global rank of the previous contiguous CP shard, used by the P2P
             fallback. None on the first CP rank.
-        has_sequences: Whether de-duplicated cumulative sequence lengths describe at
-            least one physical packed sequence.
+        has_sequences: Whether the cumulative sequence lengths describe at least one
+            interval, possibly of zero length. It follows from the metadata shape alone,
+            so it is the same for every pack a CUDA graph replays.
         right_halo_valid_count: Number of successor rows after the local final row
             that remain in the same physical packed sequence. This device scalar
             sanitizes an arbitrary small halo width without rebuilding packed
@@ -397,13 +403,12 @@ def _build_contiguous_packed_seq_roll_plan(
     global_ranks = torch.distributed.get_process_group_ranks(group=cp_group)
 
     cu = cu_seqlens.to(device=tensor.device, dtype=torch.long)
-    if cu.numel() > 1:
-        # Static packed metadata can repeat its final boundary to pad the number
-        # of cu_seqlens entries. Remove duplicates before assigning positions to
-        # packed intervals so every retained interval has a nonzero length.
-        nonduplicate_boundaries = torch.ones(cu.numel(), device=cu.device, dtype=torch.bool)
-        nonduplicate_boundaries[1:] = cu[1:] != cu[:-1]
-        cu = cu[nonduplicate_boundaries]
+    # Static packed metadata can repeat its final boundary to pad the number of cu_seqlens
+    # entries (zero-length intervals). They are harmless below: ``bucketize(right=True)``
+    # returns the first boundary strictly greater than a position, so a repeated boundary never
+    # becomes the end of a live position, and ``cu[-1]`` is unchanged. They are deliberately not
+    # compacted with a boolean mask: that indexing is data-dependent (host synchronization) and
+    # cannot be captured when the post-process runs inside a CUDA graph.
 
     has_sequences = cu.numel() > 1
     if local_seq_len == 0 or not has_sequences:
@@ -556,10 +561,10 @@ def _mix_hidden_state_history(
     owner_start = sequence_owner_rank * sequence_length
     indices = all_indices[:, owner_start : owner_start + sequence_length]
 
-    # roll_tensor zeroes positions without a local continuation; use the newest state there.
+    # Rolls zero positions without a valid continuation; use the newest state there.
     selected_is_newest = indices.eq(num_older_states)
     older_indices = indices.clamp_max(num_older_states - 1)
-    invalid_locations = older_hidden_states.eq(0).all(dim=-1, keepdim=True)
+    invalid_locations = ~older_hidden_states.any(dim=-1, keepdim=True)
     selected_is_invalid = torch.gather(invalid_locations, dim=0, index=older_indices)
     use_newest = selected_is_newest | selected_is_invalid
     selected_older = torch.gather(
@@ -642,46 +647,13 @@ def tie_output_layer_state_dict(
 
 def _exchange_cp_roll_boundaries(first_boundary, second_boundary, cp_group):
     """Exchange both roll boundaries with the adjacent context-parallel ranks."""
-    first_boundary = first_boundary.contiguous()
-    second_boundary = second_boundary.contiguous()
-    global_ranks = torch.distributed.get_process_group_ranks(group=cp_group)
-    local_rank = torch.distributed.get_rank(group=cp_group)
-    first_received = (
-        torch.empty_like(first_boundary) if local_rank != len(global_ranks) - 1 else second_boundary
+    first_received, second_received = exchange_neighbor_tokens(
+        (first_boundary, second_boundary), cp_group, (-1, 1)
     )
-    second_received = (
-        torch.empty_like(second_boundary) if local_rank != 0 else torch.zeros_like(second_boundary)
-    )
-
-    # Keep boundary exchanges on the CP communicator so independent DP lanes
-    # can issue different packed P2P sequences without coupling through WORLD.
-    ops = []
-    if local_rank != 0:
-        previous_rank = global_ranks[local_rank - 1]
-        ops.append(
-            torch.distributed.P2POp(
-                torch.distributed.isend, first_boundary, previous_rank, group=cp_group
-            )
-        )
-        ops.append(
-            torch.distributed.P2POp(
-                torch.distributed.irecv, second_received, previous_rank, group=cp_group
-            )
-        )
-    if local_rank != len(global_ranks) - 1:
-        next_rank = global_ranks[local_rank + 1]
-        ops.append(
-            torch.distributed.P2POp(
-                torch.distributed.irecv, first_received, next_rank, group=cp_group
-            )
-        )
-        ops.append(
-            torch.distributed.P2POp(
-                torch.distributed.isend, second_boundary, next_rank, group=cp_group
-            )
-        )
-    for request in torch.distributed.batch_isend_irecv(ops):
-        request.wait()
+    if first_received is None:
+        first_received = second_boundary
+    if second_received is None:
+        second_received = torch.zeros_like(second_boundary)
     return first_received, second_received
 
 
@@ -705,7 +677,8 @@ def roll_tensor(
 
     Tensor callers retain the main API, including None and optional reductions.
     Grouped callers retain shared metadata, per-field fills and prefetched halos.
-    Packed first-axis tensors are moved into the grouped dispatcher's sequence frame.
+    Packed tensors whose sequence axis is not last are moved into the grouped dispatcher's
+    sequence frame and moved back after the roll.
 
     Packed rolls respect document boundaries. With zigzag CP > 1, each physical document
     length must be divisible by twice the CP size so every rank receives two equal chunks.
@@ -767,8 +740,7 @@ def roll_tensor(
     sequence_dim = dims if dims >= 0 else fields[0].dim() + dims
     moved = packed_seq_params is not None and sequence_dim != fields[0].dim() - 1
     if moved:
-        assert sequence_dim == 0, "Packed sequence roll supports the first or last dimension."
-        fields = [field.movedim(dims, -1) for field in fields]
+        fields = [field.movedim(sequence_dim, -1) for field in fields]
     rolled = _roll_tensor_fields(
         fields,
         shifts=shifts,
@@ -781,7 +753,7 @@ def roll_tensor(
         roll_depth=roll_depth,
     )
     if moved:
-        rolled = [field.movedim(-1, dims) for field in rolled]
+        rolled = [field.movedim(-1, sequence_dim) for field in rolled]
     if single:
         return rolled[0], rolled[0].sum() if return_sum else None
     return rolled
@@ -1031,6 +1003,10 @@ def _roll_tensor_packed_seq_zigzag_cp(tensor, shifts, dims, cu_seqlens, cp_group
     Each physical document length must be divisible by ``2 * cp_size`` so every rank owns
     two equal chunks. All documents share one batched boundary exchange. Slots after the
     final physical boundary roll as a separate segment whose last slot takes fill_value.
+
+    The exchange carries one row per ``cu_seqlens`` interval, empty intervals included, and
+    the indices are computed on the device, so no shape depends on the boundary values: a CUDA
+    graph that captured the roll replays it for other packs with the same number of entries.
     """
     cp_size = cp_group.size()
     sequence_dim = dims if dims >= 0 else tensor.dim() + dims
@@ -1042,22 +1018,32 @@ def _roll_tensor_packed_seq_zigzag_cp(tensor, shifts, dims, cu_seqlens, cp_group
     aligned = (torch.diff(physical_cu_seqlens) % (2 * cp_size) == 0).all()
     local_boundaries = torch.div(physical_cu_seqlens, cp_size, rounding_mode='floor').long()
     local_lengths = torch.diff(local_boundaries)
-    # Exchange one boundary vector per neighbour for all nonempty documents.
+    # Exchange one boundary vector per neighbour for all documents.
     # RL packing may repeat the final boundary in fixed-size metadata.
-    nonempty = torch.nonzero(local_lengths > 0).flatten()
-    # nonzero already waits for CUDA, so validate on the host before indexing or communication.
-    if not bool(aligned):
+    nonempty = local_lengths > 0
+    # Validate on the host before indexing or communication. A CUDA graph capture cannot wait
+    # for the device (is_available() first: a CUDA-less torch build raises from the capture
+    # query), so the recorded pass checks on the device instead: every replay then validates
+    # the boundaries it was handed.
+    capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    if capturing:
+        torch._assert_async(  # pylint: disable=protected-access
+            aligned, "Packed document lengths must be divisible by twice the CP size"
+        )
+    elif not bool(aligned):
         raise ValueError("Packed document lengths must be divisible by twice the CP size")
     if nonempty.numel() == 0:
         return rolled_tensor
-    local_starts = local_boundaries[:-1].index_select(0, nonempty)
-    local_ends = local_boundaries[1:].index_select(0, nonempty)
-    chunk_lengths = local_lengths.index_select(0, nonempty) // 2
+    last_slot = tensor.size(sequence_dim) - 1
+    local_starts = local_boundaries[:-1]
+    local_ends = local_boundaries[1:]
+    chunk_lengths = local_lengths // 2
     second_starts = local_starts + chunk_lengths
     first_ends = second_starts - 1
     second_ends = local_ends - 1
-    first_boundary = tensor.index_select(sequence_dim, local_starts)
-    second_boundary = tensor.index_select(sequence_dim, second_starts)
+    # An empty document may start one past the last slot; the row it sends is a placeholder.
+    first_boundary = tensor.index_select(sequence_dim, local_starts.clamp(max=last_slot))
+    second_boundary = tensor.index_select(sequence_dim, second_starts.clamp(max=last_slot))
     first_received, second_received = _exchange_cp_roll_boundaries(
         first_boundary, second_boundary, cp_group
     )
@@ -1065,8 +1051,21 @@ def _roll_tensor_packed_seq_zigzag_cp(tensor, shifts, dims, cu_seqlens, cp_group
         # Rank 0 holds every document's global end; the shared exchange zero-fills it.
         second_received.fill_(fill_value)
 
-    rolled_tensor.index_copy_(sequence_dim, first_ends, first_received)
-    rolled_tensor.index_copy_(sequence_dim, second_ends, second_received)
+    # Empty documents write their placeholder rows to the last slot, which then takes its own
+    # value: the end of the document that reaches it, or fill_value when none does.
+    rolled_tensor.index_copy_(
+        sequence_dim, torch.where(nonempty, first_ends, last_slot), first_received
+    )
+    rolled_tensor.index_copy_(
+        sequence_dim, torch.where(nonempty, second_ends, last_slot), second_received
+    )
+    reaches_last_slot = nonempty & (second_ends == last_slot)
+    last_value = second_received.index_select(
+        sequence_dim, reaches_last_slot.to(torch.uint8).argmax().reshape(1)
+    )
+    rolled_tensor.narrow(sequence_dim, last_slot, 1).copy_(
+        torch.where(reaches_last_slot.any(), last_value, torch.full_like(last_value, fill_value))
+    )
     return rolled_tensor
 
 
@@ -1317,36 +1316,37 @@ def _roll_tensors_packed_seq_contiguous_cp(
 
 
 def roll_tensor_precomputed_embeddings(
-    tensor, shifts=-1, dims=0, sp_group=None, cp_group=None, packed_seq_params=None, return_sum=True
-):
+    tensor,
+    shifts=-1,
+    dims=0,
+    sp_group=None,
+    cp_group=None,
+    packed_seq_params=None,
+    cp_layout="zigzag",
+) -> Tensor:
     """Roll precomputed embeddings while preserving SP and packed-sequence boundaries."""
+    assert shifts == -1, "MTP roll only supports a single-token left shift."
+    if cp_layout == "contiguous" or get_pg_size(cp_group) == 1:
+        return roll_contiguous(tensor, dims, cp_group, packed_seq_params, sp_group=sp_group)
     sp_size = get_pg_size(sp_group)
-    if sp_size == 1:
-        return roll_tensor(
-            tensor,
-            shifts=shifts,
-            dims=dims,
-            cp_group=cp_group,
-            packed_seq_params=packed_seq_params,
-            return_sum=return_sum,
-        )
-
-    sp_rank = get_pg_rank(sp_group)
-    gathered_shape = list(tensor.shape)
-    gathered_shape[dims] *= sp_size
-    full_tensor = torch.empty(gathered_shape, dtype=tensor.dtype, device=tensor.device)
-    dist_all_gather_func(full_tensor, tensor.contiguous(), group=sp_group)
-
-    rolled_full, rolled_sum = roll_tensor(
-        full_tensor,
+    if sp_size > 1:
+        gathered_shape = list(tensor.shape)
+        gathered_shape[dims] *= sp_size
+        full_tensor = torch.empty(gathered_shape, dtype=tensor.dtype, device=tensor.device)
+        dist_all_gather_func(full_tensor, tensor.contiguous(), group=sp_group)
+        tensor = full_tensor
+    rolled, _ = roll_tensor(
+        tensor,
         shifts=shifts,
         dims=dims,
         cp_group=cp_group,
         packed_seq_params=packed_seq_params,
-        return_sum=return_sum,
+        return_sum=False,
+        cp_layout=cp_layout,
     )
-    local_tensor = rolled_full.chunk(sp_size, dim=dims)[sp_rank].contiguous()
-    return local_tensor, rolled_sum
+    if sp_size > 1:
+        rolled = rolled.chunk(sp_size, dim=dims)[get_pg_rank(sp_group)].contiguous()
+    return rolled
 
 
 def _packed_seq_params_for_local_hsm_roll(
@@ -1355,19 +1355,12 @@ def _packed_seq_params_for_local_hsm_roll(
     cp_group: Optional[torch.distributed.ProcessGroup],
     tp_group: Optional[torch.distributed.ProcessGroup],
 ) -> Optional[PackedSeqParams]:
-    """Re-express packed document boundaries in this HSM roll's local frame.
+    """Re-express zigzag packed document boundaries in this HSM roll's local frame.
 
-    ``cu_seqlens`` is global, while a sequence-parallel rank holds a 1/tp slice of the
-    context-parallel-local sequence. ``_roll_tensor_packed_seq`` maps global to local by
-    dividing by ``cp_size`` alone -- a scale with no offset, so it is correct only for
-    the rank whose slice starts at zero. Dividing and then subtracting where this slice
-    starts fixes that: documents keep their order and stay contiguous in CP-local space,
-    so their intersections with a contiguous slice tile it exactly. Documents outside
-    the slice collapse to zero length, which the roll already skips.
-
-    The padded boundaries define physical CP ownership, while the unpadded boundaries
-    identify valid-token ends. Both become local roll boundaries; the padded variants
-    and ``total_tokens`` are then cleared because their global coordinates no longer match.
+    Map each document's owned chunks into local order, adding boundaries at gaps,
+    then intersect with this sequence-parallel rank's window.
+    Documents outside the slice collapse to repeated boundaries.
+    Global ``total_tokens`` and ``seq_idx`` are cleared.
 
     Returns:
         Translated params, or None when the boundaries cannot be translated, in which
@@ -1384,7 +1377,10 @@ def _packed_seq_params_for_local_hsm_roll(
             get_pg_rank(cp_group) * cp_local_length + get_pg_rank(tp_group) * local_seq_length
         )
         valid_ends = physical[:-1] + (cu_seqlens[1:] - cu_seqlens[:-1])
-        boundaries = torch.cat([physical, valid_ends]).sort().values.unique_consecutive()
+        # Repeated boundaries are kept: they delimit empty intervals, which the local roll
+        # skips, and the entry count then follows from the metadata shape alone, so a CUDA
+        # graph can replay the translation with other boundary values.
+        boundaries = torch.cat([physical, valid_ends]).sort().values
         shard_local = boundaries.clamp(window_start, window_start + local_seq_length) - window_start
         return replace(
             packed_seq_params,
@@ -1460,6 +1456,46 @@ def _packed_seq_params_for_local_hsm_roll(
         total_tokens=None,
         seq_idx=None,
     )
+
+
+def _roll_hidden_state_history(stacked, packed_seq_params, *, cp_layout, cp_group, sp_group):
+    """Align stacked HSM candidates with their next target across CP and SP shards."""
+    if cp_layout == "contiguous" or get_pg_size(cp_group) == 1:
+        return roll_contiguous(
+            stacked,
+            dims=1,
+            cp_group=cp_group,
+            packed_seq_params=packed_seq_params,
+            sp_group=sp_group,
+        )
+
+    # Zigzag's CP-only exchange cannot fetch continuations from another SP rank.
+    use_local_roll = get_pg_size(sp_group) > 1
+    if packed_seq_params is not None:
+        padded = packed_seq_params.cu_seqlens_q_padded
+        # Zigzag CP rolls physical ends; local logical boundaries avoid pulling in padding.
+        use_local_roll = use_local_roll or (
+            padded is not None and padded is not packed_seq_params.cu_seqlens_q
+        )
+        if use_local_roll:
+            shard_params = _packed_seq_params_for_local_hsm_roll(
+                packed_seq_params,
+                local_seq_length=stacked.size(1),
+                cp_group=cp_group,
+                tp_group=sp_group,
+            )
+            if shard_params is not None:
+                packed_seq_params = shard_params
+    # Dev's packed roll dispatcher takes the sequence on the first or last dimension, so
+    # roll the stacked [entries, seq, batch, hidden] history with the sequence moved last.
+    rolled, _ = roll_tensor(
+        stacked.movedim(1, -1),
+        dims=-1,
+        cp_group=None if use_local_roll else cp_group,
+        packed_seq_params=packed_seq_params,
+        return_sum=False,
+    )
+    return rolled.movedim(-1, 1).contiguous()
 
 
 class MTPLossLoggingHelper:
@@ -2202,6 +2238,16 @@ class MTPLossAutoScaler(torch.autograd.Function):
         """
         (mtp_loss,) = ctx.saved_tensors
         mtp_loss_backward_scale = MTPLossAutoScaler.main_loss_backward_scale
+        if (
+            torch.is_tensor(mtp_loss_backward_scale)
+            and mtp_loss_backward_scale.device != mtp_loss.device
+        ):
+            # A scale on another device (the CPU default) is read on the host, so a CUDA graph
+            # recording this backward would keep its value as a constant. Move it to the loss
+            # device on first use, which is the eager warm-up pass that precedes a capture: the
+            # graph then reads the tensor that set_loss_scale updates in place.
+            mtp_loss_backward_scale = mtp_loss_backward_scale.to(mtp_loss.device)
+            MTPLossAutoScaler.main_loss_backward_scale = mtp_loss_backward_scale
         scaled_mtp_loss_grad = torch.ones_like(mtp_loss) * mtp_loss_backward_scale
         return grad_output, scaled_mtp_loss_grad
 
@@ -2213,7 +2259,20 @@ class MTPLossAutoScaler(torch.autograd.Function):
             scale (torch.Tensor): The scale value to set. Please ensure that the scale passed in
                                   matches the scale of the main_loss.
         """
-        MTPLossAutoScaler.main_loss_backward_scale = scale
+        # Keep one persistent device tensor and update it in place: a CUDA graph that captured
+        # the MTP loss backward holds this tensor's address, so binding a new tensor would leave
+        # the replayed backward reading the old one. A one-element scale of another shape or
+        # dtype (0-dim vs. [1]) is the same value and is written into the existing tensor too.
+        current = MTPLossAutoScaler.main_loss_backward_scale
+        if (
+            torch.is_tensor(current)
+            and current.device == scale.device
+            and current.numel() == 1
+            and scale.numel() == 1
+        ):
+            current.copy_(scale.detach().reshape(current.shape))
+        else:
+            MTPLossAutoScaler.main_loss_backward_scale = scale.detach().clone()
 
 
 def _process_mtp_e2e_tv_loss(
@@ -2847,6 +2906,9 @@ class MultiTokenPredictionLayer(MegatronModule):
     # with ``__new__`` and a minimal config namespace) take the plain MTP forward path;
     # ``__init__`` overrides it from ``config.enable_attention_residuals``.
     attn_res_enabled: bool = False
+    # The model's config when ``keep_mtp_in_bf16`` holds this layer out of its FP8 / FP4
+    # quantization, else None; see ``_get_bf16_context``.
+    quantized_model_config: Optional[TransformerConfig] = None
 
     def __init__(
         self,
@@ -2869,11 +2931,14 @@ class MultiTokenPredictionLayer(MegatronModule):
                 to select hash-routed MoE layers in the nested HybridStack.
             name (str | None): module instance name passed top-down from its paranet module
         """
+        model_config = config
         if config.keep_mtp_in_bf16:
             config = deepcopy(config)
             config.fp4 = None
             config.fp8 = None
         super().__init__(config=config)
+        if config.keep_mtp_in_bf16 and (model_config.fp8 or model_config.fp4):
+            self.quantized_model_config = model_config
         if mamba_submodules is not None:
             if hybrid_submodules is not None:
                 raise ValueError(
@@ -3116,6 +3181,46 @@ class MultiTokenPredictionLayer(MegatronModule):
 
         self.offload_context = nullcontext()
 
+    def _get_bf16_context(self) -> AbstractContextManager:
+        """Context of a layer that runs without FP8 / FP4 quantization.
+
+        The layer opens no quantization context of its own, so it runs in whatever state
+        encloses it. A chunk-wise CUDA graph records the post-process block under the model's
+        FP8 / FP4 autocast when the block holds a quantized module (the MXFP8 output
+        projection), so a layer that ``keep_mtp_in_bf16`` holds out of a quantized model
+        disables quantization explicitly there. Everywhere else nothing encloses the layer and
+        this is ``nullcontext``.
+        """
+        model_config = self.quantized_model_config
+        if model_config is None or getattr(model_config, "cuda_graph_impl", "none") != "chunk_wise":
+            return nullcontext()
+        return get_fp8_disabled_context(model_config)
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+    ) -> float:
+        """Count the inner layer and this depth's norms and embedding projection."""
+        hidden_size = self.config.hidden_size
+        streams = self.config.mhc_num_residual_streams if self.config.enable_mhc_connections else 1
+        # Embed and normalize the token once, process each hidden stream, then normalize
+        # the contracted output once before the vocabulary head.
+        norm_width = (2 + streams) * hidden_size
+        projection_width = (1 + streams) * hidden_size**2
+        return estimate_layer_flops(
+            self.mtp_model_layer,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+            include_backward=include_backward,
+            forward_grad_enabled=forward_grad_enabled,
+        ) + (6 if include_backward else 2) * total_real_tokens_in_batch * (
+            norm_width + projection_width
+        )
+
     def get_inner_quantization_context(self) -> AbstractContextManager:
         """Return the quantization context for fine-grained MTP execution."""
         if self.config.fp8 and self.config.fp8_recipe != Fp8Recipe.delayed:
@@ -3353,8 +3458,8 @@ class MultiTokenPredictionLayer(MegatronModule):
             quantization_context = get_fp4_context(self.config)
             transformer_layer_quantization_context = get_fp4_context(self.config)
         else:
-            quantization_context = nullcontext()
-            transformer_layer_quantization_context = nullcontext()
+            quantization_context = self._get_bf16_context()
+            transformer_layer_quantization_context = self._get_bf16_context()
 
         with rng_context:
             with quantization_context:
@@ -3526,7 +3631,8 @@ class MultiTokenPredictionLayer(MegatronModule):
 
         * Non-tensor objects are captured by the ``custom_forward`` closure; only tensor / ``None``
           arguments flow positionally through the underlying checkpoint primitive.
-        * Quantized recipes (fp8, fp4) route through ``te_checkpoint``;
+        * Quantized recipes (fp8, fp4) and every precision with
+          ``cuda_graph_impl="chunk_wise"`` route through ``te_checkpoint``;
           everything else uses ``tensor_parallel.checkpoint``.
         * Only ``fp8 + delayed scaling`` needs an outer quantization
           context entered before ``te_checkpoint``; see the
@@ -4026,6 +4132,17 @@ class MultiTokenPredictionBlock(MegatronModule):
             for param in self.parameters():
                 param.grad_norm_group = 'mtp'
 
+    def estimate_flops(self, *, forward_grad_enabled: bool | None = None, **kwargs) -> float:
+        """Count each prediction depth, including repeated uses of a shared layer."""
+        return sum(
+            estimate_layer_flops(
+                self.layers[0 if self.mtp_use_repeated_layer else depth],
+                forward_grad_enabled=forward_grad_enabled,
+                **kwargs,
+            )
+            for depth in range(self.config.mtp_num_layers)
+        )
+
     def prepare_cp_layout(
         self,
         input_ids: Tensor,
@@ -4330,18 +4447,19 @@ class MultiTokenPredictionBlock(MegatronModule):
         if hidden_state_mixing_enabled:
             hidden_state_history = [hidden_states]
 
+        sp_group = self.tp_group if self.sequence_parallel else None
         for iteration in range(self.config.mtp_num_layers):
             layer_idx = 0 if self.mtp_use_repeated_layer else iteration
 
             if decoder_input is not None:
-                decoder_input, _ = roll_tensor_precomputed_embeddings(
+                decoder_input = roll_tensor_precomputed_embeddings(
                     decoder_input,
                     shifts=-1,
                     dims=0,
-                    sp_group=self.tp_group if self.sequence_parallel else None,
+                    sp_group=sp_group,
                     cp_group=cp_group,
                     packed_seq_params=packed_seq_params,
-                    return_sum=False,
+                    cp_layout=self.config.attention_cp_layout,
                 )
                 if padding_mask is not None:
                     # Precomputed embeddings bypass the layer's _get_embeddings,
@@ -4353,72 +4471,29 @@ class MultiTokenPredictionBlock(MegatronModule):
                         valid_mask = scatter_to_sequence_parallel_region(
                             valid_mask, group=self.tp_group
                         )
-                    valid_mask, _ = roll_tensor_precomputed_embeddings(
+                    valid_mask = roll_tensor_precomputed_embeddings(
                         valid_mask,
                         shifts=-1,
                         dims=0,
-                        sp_group=self.tp_group if self.sequence_parallel else None,
+                        sp_group=sp_group,
                         cp_group=cp_group,
                         packed_seq_params=packed_seq_params,
-                        return_sum=False,
+                        cp_layout=self.config.attention_cp_layout,
                     )
                     padding_mask = ~valid_mask.transpose(0, 1).contiguous()
 
             # Older HSM entries predict earlier targets than the newest entry. Roll
             # them once per depth so all candidates correspond to the same target.
             if hidden_state_mixing_enabled and len(hidden_state_history) > 1:
-                entries_to_roll = hidden_state_history[:-1]
                 newest_entry = hidden_state_history[-1]
-                num_entries = len(entries_to_roll)
-                sequence_length, batch_size, hidden_size = entries_to_roll[0].shape
-                stacked = torch.stack(entries_to_roll, dim=0)
-                flattened = stacked.permute(0, 2, 3, 1).reshape(
-                    num_entries * batch_size, hidden_size, sequence_length
-                )
-                # Under sequence parallelism this rank holds a 1/tp slice of its CP
-                # chunks, not the chunk pair roll_tensor's CP branch assumes, so that
-                # branch's neighbour exchange fills the boundary slots with tokens from
-                # unrelated positions -- and a plausible-looking hidden state is one
-                # the mixing step cannot recognise as invalid. Withholding cp_group takes the
-                # contiguous path, which zeroes the slot that has no local continuation
-                # so the mix falls back to the newest entry there instead.
-                sequence_parallel_size = get_pg_size(self.tp_group) if self.sequence_parallel else 1
-                # Document boundaries are global too, so they need the same treatment:
-                # translated into this shard's frame, the withheld cp_group leaves the
-                # roll on its cp_size == 1 path, which then rolls each document's local
-                # piece within its own bounds and zeroes the seam.
-                roll_packed_seq_params = packed_seq_params
-                use_local_packed_roll = sequence_parallel_size > 1
-                if packed_seq_params is not None:
-                    padded_cu_seqlens = packed_seq_params.cu_seqlens_q_padded
-                    genuinely_padded = (
-                        padded_cu_seqlens is not None
-                        and padded_cu_seqlens is not packed_seq_params.cu_seqlens_q
-                    )
-                    use_local_packed_roll = use_local_packed_roll or (
-                        genuinely_padded and self.config.attention_cp_layout != "contiguous"
-                    )
-                if use_local_packed_roll and packed_seq_params is not None:
-                    shard_params = _packed_seq_params_for_local_hsm_roll(
-                        packed_seq_params,
-                        local_seq_length=sequence_length,
-                        cp_group=cp_group,
-                        tp_group=self.tp_group if self.sequence_parallel else None,
-                    )
-                    if shard_params is not None:
-                        roll_packed_seq_params = shard_params
-                rolled, _ = roll_tensor(
-                    flattened,
-                    shifts=-1,
-                    dims=-1,
-                    cp_group=None if use_local_packed_roll else cp_group,
-                    packed_seq_params=roll_packed_seq_params,
-                    return_sum=False,
+                stacked = torch.stack(hidden_state_history[:-1], dim=0)
+                rolled_older_hidden_states = _roll_hidden_state_history(
+                    stacked,
+                    packed_seq_params,
                     cp_layout=self.config.attention_cp_layout,
+                    cp_group=cp_group,
+                    sp_group=sp_group,
                 )
-                rolled_older_hidden_states = rolled.reshape(
-                    num_entries, batch_size, hidden_size, sequence_length
-                ).permute(0, 3, 1, 2)
                 hidden_states_input = _mix_hidden_state_history(
                     rolled_older_hidden_states,
                     newest_entry,

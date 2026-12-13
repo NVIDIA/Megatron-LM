@@ -40,6 +40,8 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.inference.paged_attention_test_utils import reference_paged_attention
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 # Small, fixed geometry: block_size_tokens=8 keeps block-boundary crossings reachable with
 # two-digit positions, and max_sequence_length=64 gives max_kv_block_count=8 block columns.
 BLOCK_SIZE_TOKENS = 8
@@ -969,9 +971,10 @@ class TestMtpChunkBoundaryCarry:
     def test_take_raises_on_a_position_mismatch(self):
         """A carry-holding continuation chunk takes no prefix skip, so its seam lands here.
 
-        `_compute_prefix_match` gives up that chunk's ENTIRE match to guarantee it. A mismatch
-        therefore means the back-off stopped holding, not that the carry is merely stale, and
-        declining would leave a committed position unwritten.
+        `_compute_prefix_match` guarantees it: the chunk takes no prefix skip, and may inherit
+        only matched blocks contiguous with its inherited run (a match after a gap is declined).
+        A mismatch therefore means the back-off stopped holding, not that the carry is merely
+        stale, and declining would leave a committed position unwritten.
         """
         meta = self._meta()
         meta.carry_chunk_boundary(hidden=self._hidden(meta, 1.0), req_id=42, position=3)

@@ -3,6 +3,7 @@
 """Apply a complete PR diff to a trusted Testmon baseline for unit-test CI."""
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -13,6 +14,11 @@ import tempfile
 from pathlib import Path
 
 REPOSITORY = "NVIDIA/Megatron-LM"
+PRODUCER = ".github/workflows/populate-build-cache.yml"
+# Producer events whose Testmon generations each PR target may pin. Main records on
+# its schedule or a dispatch; dev has no schedule and records at most one push a day
+# (or a dispatch) as artifacts.
+PRODUCER_EVENTS = {"main": {"schedule", "workflow_dispatch"}, "dev": {"push", "workflow_dispatch"}}
 
 
 def run(
@@ -44,28 +50,107 @@ def sha(value: object) -> str:
     return value
 
 
-def latest_baseline() -> tuple[str, str]:
-    """Find a completed trusted main producer with a common cache generation."""
-    response = json.loads(
-        run(
+def published_dev_baseline(candidate: dict, tip: str) -> bool:
+    """Require a dev producer run from dev's history that published Testmon artifacts."""
+    if candidate["head_branch"] != "dev" or candidate["path"] != PRODUCER:
+        return False
+    # A tag or other ref can share the branch name; the commit must be in dev.
+    compare = f'repos/{REPOSITORY}/compare/{sha(candidate["head_sha"])}...{tip}?per_page=1'
+    if run("gh", "api", compare, "--jq", ".status").decode().strip() not in {"ahead", "identical"}:
+        return False
+    names = run(
+        "gh",
+        "api",
+        "--paginate",
+        f'repos/{REPOSITORY}/actions/runs/{candidate["id"]}/artifacts?per_page=100',
+        "--jq",
+        ".artifacts[] | select(.expired == false) | .name",
+    ).decode()
+    # Pushes recorded while selective unit tests were disabled publish no baselines.
+    generation = re.compile(rf'unit-testmon-v[0-9]+-dev-.+-{candidate["id"]}-1')
+    return any(generation.fullmatch(name) for name in names.split())
+
+
+def latest_producer(target_branch: str = "main") -> dict:
+    """Find the newest trusted producer eligible for the target branch."""
+    if target_branch not in PRODUCER_EVENTS:
+        raise ValueError(f"No trusted Testmon baseline producer for {target_branch}")
+    runs = f"repos/{REPOSITORY}/actions/workflows/populate-build-cache.yml/runs"
+    if target_branch == "main":
+        # A failed main producer can still publish valid per-bucket caches.
+        response = run(
             "gh",
             "api",
-            f"repos/{REPOSITORY}/actions/workflows/populate-build-cache.yml/"
-            "runs?branch=main&status=completed&per_page=100",
+            f"{runs}?branch=main&status=completed&per_page=100",
             "--jq",
             '{workflow_runs: [.workflow_runs[] | select(.conclusion == "success" or '
             '.conclusion == "failure")]}',
         )
-    )
-    for candidate in response["workflow_runs"]:
+    else:
+        response = run("gh", "api", f"{runs}?branch=dev&status=success&per_page=100")
+    tip = ""
+    for candidate in json.loads(response)["workflow_runs"]:
         # Retried runs can publish different generations for different buckets.
         if (
-            candidate["event"] in {"schedule", "workflow_dispatch"}
+            candidate["event"] in PRODUCER_EVENTS[target_branch]
             and candidate["head_repository"]["full_name"] == REPOSITORY
             and candidate["run_attempt"] == 1
         ):
-            return sha(candidate["head_sha"]), f'{candidate["id"]}-1'
-    raise ValueError("No successful first-attempt main Testmon baseline found")
+            if target_branch != "main":
+                tip = tip or sha(
+                    run(
+                        "gh",
+                        "api",
+                        f"repos/{REPOSITORY}/git/ref/heads/{target_branch}",
+                        "--jq",
+                        ".object.sha",
+                    )
+                    .decode()
+                    .strip()
+                )
+                if not published_dev_baseline(candidate, tip):
+                    continue
+            return candidate
+    raise ValueError(f"No successful first-attempt {target_branch} Testmon baseline found")
+
+
+def latest_baseline(target_branch: str = "main") -> tuple[str, str]:
+    """Find a trusted producer of the PR target with a common cache generation."""
+    candidate = latest_producer(target_branch)
+    return sha(candidate["head_sha"]), f'{candidate["id"]}-1'
+
+
+def recording_due(
+    target_branch: str, interval: datetime.timedelta, now: datetime.datetime
+) -> tuple[bool, str]:
+    """Record unless the newest trusted baseline was produced within the interval."""
+    try:
+        candidate = latest_producer(target_branch)
+        created = datetime.datetime.fromisoformat(candidate["created_at"].replace("Z", "+00:00"))
+    except (OSError, subprocess.CalledProcessError, ValueError, KeyError, TypeError) as error:
+        # Without a usable lookup, refresh: a stale baseline is never extended silently.
+        return True, f"no recent trusted baseline ({error})"
+    age = now - created
+    hours = f"{age.total_seconds() / 3600:.1f}h"
+    if age < interval:
+        return False, f'baseline {candidate["id"]}-1 started {hours} ago'
+    return True, f'newest baseline {candidate["id"]}-1 started {hours} ago'
+
+
+def due(args: argparse.Namespace) -> None:
+    """Tell the producer whether this run records the target's Testmon baselines."""
+    record, reason = recording_due(
+        args.target_branch,
+        datetime.timedelta(hours=args.max_age_hours),
+        datetime.datetime.now(datetime.timezone.utc),
+    )
+    action = "Recording" if record else "Skipping"
+    sys.stdout.write(f"::notice::{action} Testmon baselines: {reason}\n")
+    result = f"record={str(record).lower()}\n"
+    if os.environ.get("GITHUB_OUTPUT"):
+        with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+            stream.write(result)
+    sys.stdout.write(result)
 
 
 def outputs(manifest: dict[str, str]) -> None:
@@ -97,7 +182,7 @@ def prepare(args: argparse.Namespace) -> None:
         metadata = json.loads(original_metadata)
         if metadata["tested_sha"] != original:
             raise ValueError("PR files metadata does not match the original tested commit")
-        source, generation = latest_baseline()
+        source, generation = latest_baseline(args.target_branch)
         git("fetch", "--no-tags", "origin", source)
         merge_base = git("merge-base", base, head)
         patch = run("git", "diff", "--binary", "--full-index", "--no-ext-diff", merge_base, head)
@@ -181,17 +266,21 @@ def restore(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    """Dispatch preparation or restoration from the workflow CLI."""
+    """Dispatch preparation, restoration or the recording decision from the workflow CLI."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     prepare_parser = commands.add_parser("prepare")
     for option in ("pr-head", "pr-base", "tested-sha", "pr-files-dir", "output-dir"):
         prepare_parser.add_argument(f"--{option}", required=True)
+    prepare_parser.add_argument("--target-branch", default="main")
     restore_parser = commands.add_parser("restore")
     restore_parser.add_argument("--directory", required=True)
     restore_parser.add_argument("--expected-sha", required=True)
+    due_parser = commands.add_parser("due")
+    due_parser.add_argument("--target-branch", required=True)
+    due_parser.add_argument("--max-age-hours", type=float, default=24)
     args = parser.parse_args()
-    (prepare if args.command == "prepare" else restore)(args)
+    {"prepare": prepare, "restore": restore, "due": due}[args.command](args)
 
 
 if __name__ == "__main__":

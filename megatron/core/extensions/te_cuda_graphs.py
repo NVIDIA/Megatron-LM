@@ -158,6 +158,8 @@ class TECudaGraphMixin:
     module is redirected: while graphs are being captured it records a graph, and once
     te_cuda_graphs is populated it replays the graph for the current microbatch.
     Eval-mode calls, and calls with any other cuda_graph_impl, run forward() normally.
+    (A subclass that is the callable of another implementation names it in
+    _te_cuda_graph_impl: the whole-block mixin of chunk-wise graphs.)
 
     How to use:
         List this mixin before the module's base class, so its __call__ runs first:
@@ -187,6 +189,12 @@ class TECudaGraphMixin:
             cuda_graph_modules scopes this module covers and which submodules
             are inside the graph.
 
+    Replay and deletion hooks (no-ops by default):
+        _before_te_cuda_graph_replay: eager work that runs after the manual parameter
+            (all-gather) hooks and right before the graph replays, on the same stream.
+        _after_te_cuda_graphs_deleted: releases state that the graphs pinned; called by
+            TECudaGraphHelper.delete_cuda_graphs after it dropped this module's graphs.
+
     Rules for subclasses:
         Graph inputs must be tensors or None; drop anything else (e.g.
         packed_seq_params, inference_context) before replay.
@@ -195,15 +203,22 @@ class TECudaGraphMixin:
         call's state cannot leak into another.
     """
 
+    # The cuda_graph_impl under which this module is a Transformer Engine graph callable.
+    # Per-layer modules are callables of "transformer_engine"; a whole decoder block
+    # (ChunkCudaGraphBlockMixin) is one of "chunk_wise".
+    _te_cuda_graph_impl = "transformer_engine"
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        if self.config.cuda_graph_impl == "transformer_engine":
+        if self.config.cuda_graph_impl == self._te_cuda_graph_impl:
             self.register_te_cuda_graph()
 
     def register_te_cuda_graph(self):
         """Initialize TE graph state without changing this module's parameters."""
-        if self.config.cuda_graph_impl != "transformer_engine":
-            raise ValueError("TE graph registration requires cuda_graph_impl='transformer_engine'")
+        if self.config.cuda_graph_impl != self._te_cuda_graph_impl:
+            raise ValueError(
+                f"TE graph registration requires cuda_graph_impl='{self._te_cuda_graph_impl}'"
+            )
 
         # List to store CUDA graphs. A list of `N` CUDA graphs for this layer where N is
         # the number of microbatches. Multiple CUDA graphs per layer is required to support
@@ -519,7 +534,16 @@ class TECudaGraphMixin:
 
         for hook, hook_args in self.te_cuda_graph_manual_hooks:
             hook(*hook_args)
+        self._before_te_cuda_graph_replay()
         return self.te_cuda_graphs[cg_index](*cudagraph_args, **cudagraph_kwargs)
+
+    def _before_te_cuda_graph_replay(self):
+        """Run eager work that must follow the manual (parameter all-gather) hooks and precede the
+        graph replay on the current stream. No-op by default."""
+
+    def _after_te_cuda_graphs_deleted(self):
+        """Release state that this module's TE CUDA graphs pinned, after the graphs were deleted.
+        No-op by default."""
 
     def _get_te_cuda_graph_replay_args(self, hidden_states: torch.Tensor, *args, **kwargs):
         """Validate the module's tensor inputs and add TE execution metadata."""
@@ -551,7 +575,7 @@ class TECudaGraphMixin:
         """
         Check if we should call the TE cudagraph path.
         """
-        if self.config.cuda_graph_impl != "transformer_engine":
+        if self.config.cuda_graph_impl != self._te_cuda_graph_impl:
             return False
         from megatron.core.transformer.cuda_graphs import is_graph_capturing
 
@@ -585,8 +609,12 @@ def set_te_cuda_graph_current_microbatch(model, microbatch_id):
         for layer in model_with_decoder.decoder.layers:
             if layer.config.cuda_graph_impl == "transformer_engine":
                 layer.te_cuda_graph_current_microbatch = microbatch_id
-        if hasattr(model_with_decoder, 'mtp'):
-            for layer in model_with_decoder.mtp.layers:
+        model_with_mtp = model_with_decoder
+        if not hasattr(model_with_mtp, 'mtp'):
+            # A VLM keeps the MTP block in its language model, where TECudaGraphHelper finds it.
+            model_with_mtp = getattr(model_with_mtp, 'language_model', None)
+        if hasattr(model_with_mtp, 'mtp'):
+            for layer in model_with_mtp.mtp.layers:
                 assert hasattr(
                     layer, 'mtp_model_layer'
                 ), f"MTP layer {layer} must have 'mtp_model_layer' attribute"

@@ -4,7 +4,7 @@ import logging
 import warnings
 from collections import defaultdict
 from dataclasses import astuple
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 from torch.optim import SGD as CPUSGD
@@ -59,12 +59,14 @@ from megatron.core.transformer.fsdp_dtensor_checkpoint import get_global_unique_
 from ..distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV2
 from ..distributed.param_and_grad_buffer import _ParamAndGradBuffer
 from ..transformer.module import MegatronModule
+from ..transformer.qkv_layout import QKVLayout, set_mla_qkv_layouts
 from ..utils import get_model_config, get_pg_rank, get_pg_size, is_te_min_version, log_single_rank
 from .distrib_optimizer import DistributedOptimizer
 from .emerging_optimizers import (
     _EMERGING_OPTIMIZERS,
     HAVE_EMERGING_OPTIMIZERS,
     _create_emerging_optimizer,
+    _create_fsdp_emerging_optimizer,
     _get_qkv_split_shapes,
     _localize_qkv_split_shapes,
     _qkv_split_groups_are_complete,
@@ -88,6 +90,7 @@ from .optimizer_config import (
     ParamPredicate,
     ParamWithNamePredicate,
     SGDOptimizerConfig,
+    resolve_layer_wise_distributed_optimizer,
 )
 
 logger = logging.getLogger(__name__)
@@ -544,8 +547,7 @@ def _get_megatron_optimizer_based_on_param_groups(
     intra_dist_opt_group: Optional[torch.distributed.ProcessGroup] = None,
     distributed_optimizer_instance_id: Optional[int] = 0,
     pg_collection: Optional[ProcessGroupCollection] = None,
-    skip_megatron_wrapping: bool = False,
-) -> Union[MegatronOptimizer, Tuple[Optional[torch.optim.Optimizer], Optional[Callable]]]:
+) -> MegatronOptimizer:
     """Get Megatron optimizer based on parameter groups.
 
     Args:
@@ -561,24 +563,12 @@ def _get_megatron_optimizer_based_on_param_groups(
             optimizer. Defaults to None.
         distributed_optimizer_instance_id (int, optional): Distributed optimizer instance. Defaults
             0.
-        skip_megatron_wrapping (bool): if True, return a
-            ``(optimizer, init_state_fn)`` tuple of the raw PyTorch optimizer
-            without any Megatron wrapping. Useful when the caller
-            (e.g. LayerWiseDistributedOptimizer) performs its own wrapping.
 
     Returns:
-        Instance of MegatronOptimizer, or ``(optimizer, init_state_fn)`` when
-        *skip_megatron_wrapping=True*.
+        Instance of MegatronOptimizer.
     """
     # All param_groups passed here must belong to the same optimizer type (adam / sgd).
     # Callers are responsible for splitting by optimizer type before calling this function.
-
-    if skip_megatron_wrapping and config.use_precision_aware_optimizer:
-        raise ValueError(
-            "skip_megatron_wrapping=True is incompatible with use_precision_aware_optimizer."
-        )
-    if skip_megatron_wrapping and config.optimizer_cpu_offload:
-        raise ValueError("skip_megatron_wrapping=True is incompatible with optimizer_cpu_offload.")
 
     has_word_embedding = any(
         getattr(param, "is_word_embedding_parameter", False)
@@ -724,9 +714,6 @@ def _get_megatron_optimizer_based_on_param_groups(
         optimizer = None
         init_state_fn = None
 
-    if skip_megatron_wrapping:
-        return optimizer, init_state_fn
-
     # Only the Megatron wrapper reads the collection, so require it before building any wrapper:
     # a DistributedOptimizer would otherwise be constructed over the model's buffers first.
     if pg_collection is None:
@@ -826,6 +813,21 @@ def check_config_overrides_consistency(
     return True
 
 
+def _get_default_param_overrides(config: OptimizerConfig, eopt_name: str) -> Dict[ParamKey, Any]:
+    """Return the default param overrides of an emerging optimizer.
+
+    For Muon-family optimizers, the scalar optimizer that handles non-linear/embedding
+    params is configurable via ``config.muon_scalar_optimizer`` (e.g., 'adam' or 'lion');
+    deep-copy the registry defaults before rewriting so we never mutate shared state.
+    """
+    default_param_overrides = copy.deepcopy(_EMERGING_OPTIMIZERS[eopt_name].default_param_overrides)
+    if eopt_name in ('muon', 'adaptive_muon'):
+        for override in default_param_overrides.values():
+            if override.get('optimizer') in ('adam', 'lion'):
+                override['optimizer'] = config.muon_scalar_optimizer
+    return default_param_overrides
+
+
 def _get_megatron_emerging_optimizer(
     config: OptimizerConfig,
     model_chunks: List[MegatronModule],
@@ -841,26 +843,30 @@ def _get_megatron_emerging_optimizer(
     Adam/SGD groups are delegated to _get_megatron_optimizer_based_on_param_groups so they
     go through the exact same code path as the standard optimizer factory.
 
-    When ``config.use_layer_wise_distributed_optimizer`` is True, the underlying optimizers
-    are wrapped with :class:`LayerWiseDistributedOptimizer`.
+    When the config resolves to the layer-wise distributed optimizer (see
+    :func:`resolve_layer_wise_distributed_optimizer`; e.g. Muon with
+    ``use_distributed_optimizer=True``), the underlying optimizers are wrapped with
+    :class:`LayerWiseDistributedOptimizer`.
     """
-    eopt_name = config.optimizer
-    use_layer_wise = config.use_layer_wise_distributed_optimizer
-
-    # Handle legacy "dist_*" optimizer names (e.g. "dist_muon" → "muon" + layer-wise).
-    if eopt_name.startswith('dist_'):
-        bare_name = eopt_name[len('dist_') :]
+    eopt_name, use_layer_wise = resolve_layer_wise_distributed_optimizer(
+        config.optimizer,
+        config.use_distributed_optimizer,
+        config.use_layer_wise_distributed_optimizer,
+    )
+    if config.optimizer.startswith('dist_'):
         warnings.warn(
-            f"optimizer='{eopt_name}' is deprecated. "
-            f"Use optimizer='{bare_name}' with use_layer_wise_distributed_optimizer=True.",
+            f"optimizer='{config.optimizer}' is deprecated. "
+            f"Use optimizer='{eopt_name}' with use_distributed_optimizer=True.",
             DeprecationWarning,
             stacklevel=3,
         )
-        eopt_name = bare_name
-        use_layer_wise = True
 
-    if isinstance(model_chunks[0], FullyShardedDataParallelV2):
-        raise NotImplementedError("MFSDP v2 with emerging optimizers is not currently validated.")
+    if any(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
+        if not all(isinstance(chunk, FullyShardedDataParallelV2) for chunk in model_chunks):
+            raise ValueError("MFSDP v2 requires every model chunk to be wrapped with MFSDP v2.")
+        return _get_megatron_fsdp_emerging_optimizer(
+            config, model_chunks, config_overrides, pg_collection, param_group_process_group
+        )
 
     if not HAVE_EMERGING_OPTIMIZERS:
         raise ImportError(
@@ -877,140 +883,159 @@ def _get_megatron_emerging_optimizer(
         raise ValueError(f"Unsupported emerging optimizer: {eopt_name}")
     if config.fp16:
         raise ValueError('emerging optimizer with fp16 is not supported.')
-    if config.muon_split_qkv_per_head and not config.muon_split_qkv:
-        raise ValueError("muon_split_qkv_per_head requires muon_split_qkv=True")
-    if config.muon_split_mla_qkv and not config.muon_split_qkv:
-        raise ValueError("muon_split_mla_qkv requires muon_split_qkv=True")
 
     if pg_collection is None:
         raise ValueError("pg_collection must be resolved by get_megatron_optimizer")
 
     log_single_rank(logger, logging.INFO, f'Setting up emerging optimizer with config {config}')
 
-    # Tag parameters with optimizer-specific attributes (expert_tp, is_qkv).
+    # Tag parameters with optimizer-specific attributes (expert_tp, is_qkv). A packed attention
+    # weight may declare its logical layout (``weight.qkv_layout``, a QKVLayout); a fused QKV
+    # weight without one uses the layout of its model config. MLA up-projections are split only
+    # with muon_split_mla_qkv, which attaches their layouts, and every split weight splits per
+    # head with muon_split_qkv_per_head.
+    if config.muon_split_qkv and config.muon_split_mla_qkv:
+        set_mla_qkv_layouts(model_chunks)
+    num_mla_split = 0
     for model_chunk in model_chunks:
+        config_qkv_layout = None
         for name, param in model_chunk.named_parameters():
             if not param.requires_grad:
                 continue
             if 'experts' in name and 'shared' not in name:
                 param.expert_tp = True
-            qkv_layout = getattr(param, 'qkv_layout', None)
-            if qkv_layout is not None and qkv_layout.is_mla and not config.muon_split_mla_qkv:
-                # MLA up-projections are opt-in; keep whole-matrix orthogonalization by default.
+            if len(param.shape) != 2:
                 continue
-            if (qkv_layout is not None or 'linear_qkv.weight' in name) and len(param.shape) == 2:
-                if qkv_layout is not None:
-                    qkv_split_shapes = _get_qkv_split_shapes(
-                        qkv_layout, split_qkv_per_head=config.muon_split_qkv_per_head
-                    )
-                    logical_split_shapes = (
-                        qkv_split_shapes
-                        if config.muon_split_qkv_per_head
-                        else qkv_split_shapes * qkv_layout.num_groups
-                    )
-                else:
-                    # Backward compatibility for custom QKV modules that do not annotate
-                    # their weight with the owning attention layer's logical layout.
-                    qkv_split_shapes = _get_qkv_split_shapes(
-                        model_chunk.config, split_qkv_per_head=config.muon_split_qkv_per_head
-                    )
-                    logical_split_shapes = (
-                        qkv_split_shapes
-                        if config.muon_split_qkv_per_head
-                        else qkv_split_shapes * model_chunk.config.num_query_groups
-                    )
-
-                tp_group = (
-                    pg_collection.expt_tp
-                    if getattr(param, 'expert_tp', False)
-                    else pg_collection.tp
-                )
-                tp_size = get_pg_size(tp_group)
-                tp_rank = get_pg_rank(tp_group)
-                # GTP_remat shards dim 0 of the TP-local weight (padded for alignment) without
-                # regard for q/k/v or head boundaries. Muon rebuilds the TP-local rows before
-                # splitting, so check the layout against them rather than this rank's shard.
-                tp_local_rows = (
-                    param._unsharded_shape[0]
-                    if getattr(param, 'is_gtp_weight_remat', False)
-                    else param.shape[0]
-                )
-
-                expected_logical_rows = tp_local_rows * tp_size
-                if expected_logical_rows != sum(logical_split_shapes):
-                    log_single_rank(
-                        logger,
-                        logging.DEBUG,
-                        f"Emerging optimizer QKV split skipped for {name}: "
-                        f"logical_rows={sum(logical_split_shapes)}, "
-                        f"local_rows={tp_local_rows}, tp_size={tp_size}",
-                    )
-                    param.is_qkv = False
-                    param.qkv_split_shapes = None
-                    param.qkv_split_shapes_global = None
-                    param.qkv_split_groups_are_complete = False
-                    param.qkv_split_heads_are_complete = False
+            qkv_layout = getattr(param, 'qkv_layout', None)
+            if qkv_layout is None and 'linear_qkv.weight' in name:
+                # Scalar head gates append rows outside the interleaved QKV groups.
+                if getattr(model_chunk.config, 'head_wise_attn_gate', False):
                     continue
-
+                if config_qkv_layout is None:
+                    config_qkv_layout = QKVLayout.from_transformer_config(model_chunk.config)
+                qkv_layout = config_qkv_layout
+            if qkv_layout is None or (qkv_layout.is_mla and not config.muon_split_mla_qkv):
+                continue
+            qkv_split_shapes = list(
+                qkv_layout.per_head_split_shapes
+                if config.muon_split_qkv_per_head
+                else qkv_layout.projection_split_shapes
+            )
+            # MUST be pre-GTP-sharding rows, not param.shape[0] (this rank's shard):
+            # a shard-local test flips as the GTP degree changes, giving the SAME
+            # weight two different Muon update rules depending on parallel layout.
+            rows_before_gtp_sharding = (
+                param._unsharded_shape[0]
+                if getattr(param, 'is_gtp_weight_remat', False)
+                else param.shape[0]
+            )
+            if rows_before_gtp_sharding % sum(qkv_split_shapes) == 0:
                 param.is_qkv = True
-                param.qkv_split_shapes_global = logical_split_shapes
-                local_start = tp_rank * tp_local_rows
+                param.qkv_split_shapes = qkv_split_shapes
+                # Global (pre-TP-sharding) split shapes consumed by the GTP-remat Muon path.
+                # The per-group layout describes ONE group; the fused weight holds
+                # ``qkv_layout.num_groups`` groups, so the global layout is the per-group
+                # split replicated across every group and sums to the full pre-TP rows.
+                group_split_shapes = (
+                    qkv_layout.per_head_split_shapes
+                    if config.muon_split_qkv_per_head
+                    else qkv_layout.projection_split_shapes
+                )
+                param.qkv_split_shapes_global = list(group_split_shapes) * qkv_layout.num_groups
+                # Rank-local completeness of the TP shard along dim 0, so the orthogonalize
+                # path can tell whole-group/whole-head local layouts from a layout that must
+                # be reconstructed globally before splitting.
+                tp_size = (
+                    get_pg_size(pg_collection.tp)
+                    if pg_collection is not None and getattr(pg_collection, 'tp', None) is not None
+                    else 1
+                )
+                tp_rank = (
+                    get_pg_rank(pg_collection.tp)
+                    if pg_collection is not None and getattr(pg_collection, 'tp', None) is not None
+                    else 0
+                )
+                local_rows = rows_before_gtp_sharding
+                local_start = tp_rank * local_rows
+                param.qkv_split_groups_are_complete = _qkv_split_groups_are_complete(
+                    list(qkv_layout.projection_split_shapes), local_start, local_rows
+                )
                 if config.muon_split_qkv_per_head:
-                    param.qkv_split_shapes, param.qkv_split_heads_are_complete = (
-                        _localize_qkv_split_shapes(
-                            qkv_split_shapes, local_start=local_start, local_rows=tp_local_rows
-                        )
+                    # The per-group head layout repeats across every query group, so the
+                    # full rank-local per-head shapes and their completeness come from the
+                    # expanded global layout and sum to this rank's local rows.
+                    global_per_head = list(qkv_layout.per_head_split_shapes) * qkv_layout.num_groups
+                    local_head_shapes, heads_complete = _localize_qkv_split_shapes(
+                        global_per_head, local_start, local_rows
                     )
-                else:
-                    param.qkv_split_shapes = qkv_split_shapes
-                    param.qkv_split_groups_are_complete = _qkv_split_groups_are_complete(
-                        qkv_split_shapes, local_start=local_start, local_rows=tp_local_rows
-                    )
+                    param.qkv_split_shapes = local_head_shapes
+                    param.qkv_split_heads_are_complete = heads_complete
+                num_mla_split += int(qkv_layout.is_mla)
+            else:
+                log_single_rank(
+                    logger,
+                    logging.DEBUG,
+                    f"Emerging optimizer QKV split skipped for {name}: "
+                    f"shape={tuple(param.shape)}, split_shapes={qkv_split_shapes}",
+                )
+
+    if config.muon_split_mla_qkv and config.muon_split_qkv and num_mla_split == 0:
+        log_single_rank(
+            logger,
+            logging.WARNING,
+            "muon_split_mla_qkv is set, but no MLA up-projection weight was found to split.",
+        )
 
     # Apply optimizer-specific default param overrides (e.g. muon: non-linear -> adam).
-    # For Muon-family optimizers, the scalar optimizer that handles non-linear/embedding
-    # params is configurable via ``config.muon_scalar_optimizer`` (e.g., 'adam' or 'lion');
-    # deep-copy the registry defaults before rewriting so we never mutate shared state.
-    default_param_overrides = copy.deepcopy(_EMERGING_OPTIMIZERS[eopt_name].default_param_overrides)
-    if eopt_name in ('muon', 'adaptive_muon'):
-        for override in default_param_overrides.values():
-            if override.get('optimizer') in ('adam', 'lion'):
-                override['optimizer'] = config.muon_scalar_optimizer
-    config_overrides.update(default_param_overrides)
+    config_overrides.update(_get_default_param_overrides(config, eopt_name))
 
-    # Build param groups and bucket by (optimizer_name, is_expert_parallel).
-    # Layer-wise distributed optimizer handles expert params internally so we skip that split.
+    # In layer-wise mode a sibling DistributedOptimizer manages the non-Muon groups, so set up
+    # its process groups and filtered buffers once. The DistOpt-vs-LayerWise buffer split
+    # comes from wrapping DDP with a LayerWise layout (padded or compact), which turns on
+    # ``use_distributed_optimizer``.
+    distopt_process_groups = None
+    distopt_per_model_buffers = None
+    if use_layer_wise:
+        ddp_config = getattr(model_chunks[0], 'ddp_config', None)
+        if ddp_config is None or not ddp_config.use_distributed_optimizer:
+            raise ValueError(
+                f"optimizer={config.optimizer!r} resolves to the layer-wise distributed "
+                "optimizer, which needs model chunks wrapped for it. Wrap them with "
+                "use_layer_wise_distributed_optimizer=True "
+                "(see configure_ddp_for_layer_wise_optimizer)."
+            )
+        trainable_params = [
+            param
+            for model_chunk in model_chunks
+            for param in model_chunk.parameters()
+            if param.requires_grad
+        ]
+        # A pipeline stage whose params are all frozen has nothing to route; it still builds an
+        # (empty) optimizer so the cross-rank param-group alignment below sees every rank.
+        if trainable_params and not any(
+            hasattr(param, 'is_managed_by_layer_wise_optimizer') for param in trainable_params
+        ):
+            raise ValueError(
+                f"optimizer={config.optimizer!r} resolves to the layer-wise distributed "
+                "optimizer, but the model was wrapped for the standard DistributedOptimizer. "
+                "Wrap it with use_layer_wise_distributed_optimizer=True (see "
+                "configure_ddp_for_layer_wise_optimizer)."
+            )
+
+    # Build param groups and bucket by (optimizer_name, is_expert_parallel). The layer-wise
+    # optimizer handles the dense and expert params it owns internally, so their groups are not
+    # split. Sibling DistributedOptimizers shard dense and expert params over different
+    # data-parallel groups and buffers, so their groups are.
     all_param_groups = _get_param_groups(
         model_chunks, config, config_overrides, param_group_process_group
     )
     grouped_param_groups = defaultdict(list)
     for group in all_param_groups:
         opt_name = group.get('optimizer', eopt_name)
-        is_expert = group['is_expert_parallel'] and not use_layer_wise
+        owned_by_layer_wise = use_layer_wise and opt_name == eopt_name
+        is_expert = group['is_expert_parallel'] and not owned_by_layer_wise
         grouped_param_groups[(opt_name, is_expert)].append(group)
-
-    # Set up DistOpt process groups + filtered buffers once, only if we'll
-    # construct a DistributedOptimizer for non-Muon groups in layer-wise mode.
-    # The DistOpt-vs-LayerWise buffer split only happens when DDP was wrapped
-    # with ``use_distributed_optimizer=True`` (i.e. the layout-based path); in
-    # legacy ping-pong mode all params share one unpadded DDP buffer that
-    # DistOpt cannot manage, so we keep non-Muon params inside LayerWise.
-    ddp_uses_distributed_optimizer = (
-        bool(getattr(model_chunks[0], 'ddp_config', None))
-        and model_chunks[0].ddp_config.use_distributed_optimizer
-    )
-    distopt_process_groups = None
-    distopt_per_model_buffers = None
-    use_separate_distributed_optimizer = ddp_uses_distributed_optimizer and use_layer_wise
-    if use_separate_distributed_optimizer:
-        ddp_config = model_chunks[0].ddp_config
-        assert ddp_config.num_distributed_optimizer_instances == 1, (
-            "Layer-wise + DistributedOptimizer split path does not yet support "
-            "num_distributed_optimizer_instances > 1: distributed_optimizer_instance_id "
-            "is hardcoded to 0 in this path. Disable use_layer_wise_param_layout to "
-            "fall back to the legacy LayerWise ping-pong path."
-        )
-    if use_separate_distributed_optimizer and any(
+    if use_layer_wise and any(
         # A separate DistributedOptimizer with byte-level sharding handles any group
         # whose optimizer is not the primary emerging optimizer (stored in ``eopt_name``,
         # e.g., Muon). This includes scalar optimizers like Adam or Lion.
@@ -1023,19 +1048,19 @@ def _get_megatron_emerging_optimizer(
         )
         # DistOpt should only manage non-LayerWise buffers (those holding
         # embeddings, biases, layernorm, etc.). Filter out the LayerWise
-        # shard-aligned buffers that the LayerWiseDistributedOptimizer owns.
-        distopt_per_model_buffers = {}
-        for model_chunk_idx, model_chunk in enumerate(model_chunks):
-            if not hasattr(model_chunk, 'buffers'):
-                continue
-            non_layer_wise_buffers = [
-                buffer
-                for buffer in model_chunk.buffers
-                if buffer.params
-                and not getattr(buffer.params[0], 'is_managed_by_layer_wise_optimizer', False)
-            ]
-            if non_layer_wise_buffers:
-                distopt_per_model_buffers[model_chunk_idx] = non_layer_wise_buffers
+        # buffers that the LayerWiseDistributedOptimizer owns. Dense and expert
+        # params live in different buffers, keyed here by is_expert.
+        distopt_per_model_buffers = {False: {}, True: {}}
+        for is_expert, buffer_name in ((False, 'buffers'), (True, 'expert_parallel_buffers')):
+            for model_chunk_idx, model_chunk in enumerate(model_chunks):
+                non_layer_wise_buffers = [
+                    buffer
+                    for buffer in getattr(model_chunk, buffer_name, [])
+                    if buffer.params
+                    and not getattr(buffer.params[0], 'is_managed_by_layer_wise_optimizer', False)
+                ]
+                if non_layer_wise_buffers:
+                    distopt_per_model_buffers[is_expert][model_chunk_idx] = non_layer_wise_buffers
 
     # Expert parameters reduce gradient statistics over the expert analog of ``mp``: tp_ep_pp
     # merged across EGTP_remat peers, which hold distinct shards of each expert weight.
@@ -1085,32 +1110,42 @@ def _get_megatron_emerging_optimizer(
         else:
             fallback_config = copy.copy(config)
             fallback_config.optimizer = opt_name
-            if use_separate_distributed_optimizer:
+            if use_layer_wise:
                 # Route non-emerging params (adam/lion) through a real DistributedOptimizer
-                # (byte-level sharding) instead of stuffing them inside LayerWise.
-                for group in groups:
-                    assert not group['is_expert_parallel'], (
-                        "Non-emerging expert-parallel param groups are not yet "
-                        "supported on the layer-wise + DistributedOptimizer "
-                        "path: they need a separate DistOpt instance with the "
-                        "expert-DP process group, which is not wired up yet. "
-                        "Disable use_layer_wise_param_layout to fall back to "
-                        "the legacy LayerWise ping-pong path for MoE models."
+                # (byte-level sharding) instead of stuffing them inside LayerWise. Expert
+                # params shard over the expert data-parallel group, as in the standard
+                # (non-layer-wise) optimizer path, including its Gloo checkpoint groups.
+                mp_group_name, dp_group_name = (
+                    ('expt_tp_pp_with_egtp_remat_group', 'intra_expt_dp_group')
+                    if is_expert
+                    else ('mp_group', 'intra_dp_cp_group')
+                )
+                assert distopt_process_groups is not None
+                distopt_model_parallel_group = distopt_process_groups[mp_group_name]
+                distopt_data_parallel_group_gloo = distopt_process_groups[f'{dp_group_name}_gloo']
+                if (
+                    is_expert
+                    and use_gloo_process_groups
+                    and distopt_data_parallel_group_gloo is None
+                    and not ProcessGroupCollection.is_gtp_remat_active(distopt_process_groups)
+                ):
+                    raise ValueError(
+                        "use_gloo_process_groups=True requires pg_collection.intra_expt_dp_gloo "
+                        "for the expert parameters. Build the job with Gloo process groups or "
+                        "pass use_gloo_process_groups=False."
                     )
                 fallback_config.use_distributed_optimizer = True
                 result = _get_megatron_optimizer_based_on_param_groups(
                     config=fallback_config,
                     model_chunks=model_chunks,
                     param_groups=groups,
-                    per_model_buffers=distopt_per_model_buffers,
-                    model_parallel_group=distopt_process_groups['mp_group'],
-                    data_parallel_group=distopt_process_groups['intra_dp_cp_group'],
-                    data_parallel_group_gloo=distopt_process_groups['intra_dp_cp_group_gloo'],
-                    data_parallel_group_idx=get_pg_rank(distopt_process_groups['mp_group']),
+                    per_model_buffers=distopt_per_model_buffers[is_expert],
+                    model_parallel_group=distopt_model_parallel_group,
+                    data_parallel_group=distopt_process_groups[dp_group_name],
+                    data_parallel_group_gloo=distopt_data_parallel_group_gloo,
+                    data_parallel_group_idx=get_pg_rank(distopt_model_parallel_group),
                     intra_dist_opt_group=distopt_process_groups['intra_dist_opt_group'],
-                    distributed_optimizer_instance_id=0,
                     pg_collection=pg_collection,
-                    skip_megatron_wrapping=False,
                 )
                 # TODO(deyuf): ChainedOptimizer currently asserts all sub-optimizers
                 # share the same config. Reset to the top-level config so the
@@ -1119,11 +1154,8 @@ def _get_megatron_emerging_optimizer(
                     result.config = config
                 results.append(result)
             else:
-                # Legacy ping-pong layer-wise path (use_layer_wise=True) or the
-                # non-layer-wise standard chain: keep ``use_distributed_optimizer``
-                # off; in layer-wise mode the raw torch optimizer (returned as a
-                # ``(optimizer, init_state_fn)`` tuple via ``skip_megatron_wrapping``)
-                # feeds into ``LayerWiseDistributedOptimizer``.
+                # Without the layer-wise optimizer the scalar groups join the standard chain
+                # with ``use_distributed_optimizer`` off.
                 fallback_config.use_distributed_optimizer = False
                 result = _get_megatron_optimizer_based_on_param_groups(
                     config=fallback_config,
@@ -1131,14 +1163,10 @@ def _get_megatron_emerging_optimizer(
                     param_groups=groups,
                     model_parallel_group=model_parallel_group,
                     pg_collection=pg_collection,
-                    skip_megatron_wrapping=use_layer_wise,
                 )
-                if use_layer_wise:
-                    layer_wise_base_results.append(result)
-                else:
-                    if hasattr(result, 'config'):
-                        result.config = config
-                    results.append(result)
+                if hasattr(result, 'config'):
+                    result.config = config
+                results.append(result)
 
     if use_layer_wise:
         log_single_rank(
@@ -1161,6 +1189,107 @@ def _get_megatron_emerging_optimizer(
         return layer_wise_optimizer
 
     return ChainedOptimizer(results)
+
+
+def _omit_empty_local_shards(param_groups: List[Dict]) -> List[Dict]:
+    """Drop empty local shards from MFSDP v2 param groups."""
+    for param_group in param_groups:
+        param_group['params'] = [
+            parameter for parameter in param_group['params'] if parameter.to_local().numel() > 0
+        ]
+    return [param_group for param_group in param_groups if param_group['params']]
+
+
+def _get_megatron_fsdp_emerging_optimizer(
+    config: OptimizerConfig,
+    model_chunks: List[MegatronModule],
+    config_overrides: Dict[ParamKey, Any],
+    pg_collection: Optional[ProcessGroupCollection],
+    param_group_process_group: Optional[torch.distributed.ProcessGroup],
+) -> MegatronOptimizer:
+    """Build Muon and Adam optimizers for MFSDP v2 model chunks.
+
+    FsdpMuon updates the Muon matrices, and the standard factory path builds the optimizer for
+    the remaining parameters. Each is wrapped in a FullyShardedOptimizer, which supplies the
+    DTensor-aware gradient statistics and checkpoint interfaces, and a ChainedOptimizer combines
+    them. MFSDP v2 plans Muon's owners jointly across meshes, so dense and expert parameters
+    share one FsdpMuon.
+    """
+    if config.optimizer != 'muon':
+        raise NotImplementedError(
+            "MFSDP v2 currently supports only Muon among emerging optimizers."
+        )
+    if config.muon_split_qkv:
+        raise NotImplementedError("MFSDP v2 Muon requires muon_split_qkv=False.")
+    if config.muon_scalar_optimizer != 'adam':
+        raise NotImplementedError("MFSDP v2 Muon supports only Adam for non-matrix parameters.")
+    # FsdpMuon updates only 2D shards. A trainable Muon matrix stored as a higher-rank tensor
+    # (marked with ``muon_matrix_shape``, e.g. DSv4's TE BatchedLinear output projection) would be
+    # skipped by FsdpMuon or routed to Adam, silently changing its optimizer. Frozen parameters
+    # never enter the optimizer, so they do not block Muon.
+    grouped_matrix_names = [
+        name
+        for model_chunk in model_chunks
+        for name, param in model_chunk.named_parameters()
+        if param.requires_grad
+        and getattr(param, 'muon_matrix_shape', None) is not None
+        and getattr(param, 'use_muon', True)
+    ]
+    if grouped_matrix_names:
+        raise NotImplementedError(
+            "MFSDP v2 Muon does not support parameters with muon_matrix_shape "
+            f"({len(grouped_matrix_names)} found, e.g. {grouped_matrix_names[0]})."
+        )
+    if not HAVE_EMERGING_OPTIMIZERS:
+        raise ImportError(
+            "emerging-optimizers package is required for optimizer='muon'. "
+            "Install it with: pip install emerging-optimizers"
+        )
+    if pg_collection is None:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+    # FsdpMuon would treat TP-local expert shards as whole matrices; dense TP is rejected earlier.
+    expert_tp = getattr(pg_collection, 'expt_tp', None)
+    assert expert_tp is None or expert_tp.size() == 1, "MFSDP v2 Muon: expert TP is unsupported."
+
+    log_single_rank(logger, logging.INFO, f'Setting up emerging optimizer with config {config}')
+    config_overrides.update(_get_default_param_overrides(config, 'muon'))
+    groups_by_optimizer = defaultdict(list)
+    for group in _get_param_groups(
+        model_chunks, config, config_overrides, param_group_process_group
+    ):
+        groups_by_optimizer[group.get('optimizer', 'muon')].append(group)
+
+    optimizers = []
+    for opt_name, groups in groups_by_optimizer.items():
+        if opt_name == 'muon':
+            optimizer = _create_fsdp_emerging_optimizer(config, groups)
+            optimizer = FullyShardedOptimizer(
+                optimizer, config, None, None, model_chunks=model_chunks
+            )
+            # WORLD is correct: get_grad_norm divides each gradient by its replication factor.
+            optimizer.grad_stats_parallel_group = torch.distributed.group.WORLD
+            tp_group = pg_collection.tp
+            optimizer.tp_group = tp_group
+            optimizer.expert_tp_group = getattr(pg_collection, 'expt_tp', tp_group)
+            optimizer.gtp_group = getattr(pg_collection, 'gtp_remat', None)
+            optimizer.expert_gtp_group = getattr(pg_collection, 'expt_gtp_remat', None)
+        else:
+            fallback_config = copy.copy(config)
+            fallback_config.optimizer = opt_name
+            adam_groups = groups
+            if not is_te_min_version("2.18.0"):
+                # Same TE < 2.18 workaround as for Adam in get_megatron_optimizer.
+                adam_groups = _omit_empty_local_shards(groups)
+            optimizer = _get_megatron_optimizer_based_on_param_groups(
+                config=fallback_config,
+                model_chunks=model_chunks,
+                param_groups=adam_groups,
+                pg_collection=pg_collection,
+            )
+            # ChainedOptimizer asserts that all sub-optimizers share the top-level config.
+            optimizer.config = config
+        optimizers.append(optimizer)
+    return ChainedOptimizer(optimizers)
 
 
 def _clear_high_precision_initializers(model_chunks: List[MegatronModule]) -> None:
@@ -1319,15 +1448,7 @@ def get_megatron_optimizer(
                     # TE FusedAdam can skip pending updates when a group ends in an empty tensor:
                     # https://github.com/NVIDIA/TransformerEngine/issues/3207.
                     # Empty local shards have no optimizer state or data to update, so omit them.
-                    for param_group in param_groups:
-                        param_group['params'] = [
-                            parameter
-                            for parameter in param_group['params']
-                            if parameter.to_local().numel() > 0
-                        ]
-                    param_groups = [
-                        param_group for param_group in param_groups if param_group['params']
-                    ]
+                    param_groups = _omit_empty_local_shards(param_groups)
                 # MFSDP v2 owns its sharded parameter and gradient storage, so
                 # FullyShardedOptimizer does not need DDP param-and-grad buffers.
                 buffers = None

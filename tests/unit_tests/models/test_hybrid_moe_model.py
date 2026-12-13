@@ -13,6 +13,7 @@ import torch
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import AttnBackend
@@ -64,6 +65,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "batch_invariant_backend": "te_native",
     "batch_invariant_collective": "ordered",
     "batch_invariant_mode": False,
+    "batch_invariant_peer_tp_size": None,
     "batch_p2p_comm": True,
     "batch_p2p_sync": True,
     "bf16": True,
@@ -84,11 +86,13 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "cross_entropy_fusion_impl": "native",
     "cross_entropy_loss_fusion": True,
     "create_attention_mask_in_dataloader": True,
+    "cross_entropy_mxfp8_grad": False,
     "csa_compress_ratios": None,
     "csa_compress_rotary_base": 40000.0,
     "csa_dense_mode": False,
     "csa_window_size": 128,
     "cuda_graph_impl": "none",
+    "cuda_graph_pair_hybrid_layers": False,
     "cuda_graph_retain_backward_graph": False,
     "cuda_graph_modules": [],
     "cuda_graph_use_single_mempool": True,
@@ -138,6 +142,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "enable_hyper_connections": False,
     "enable_mhc_connections": False,
     "ep_overlap_early_attn_memory_release": False,
+    "ep_overlap_unpaired_layer_post_process": False,
     "ep_overlap_use_scheduled_tensor_release": False,
     "experimental_attention_variant": None,
     "experimental_attention_variant_loss_scale_func": None,
@@ -177,9 +182,9 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "gated_attention_proj_granularity": "elementwise",
     "gated_linear_unit": False,
     "gdn_kernel_backend": "fla",
-    "gdp_cutedsl_kernel": False,
+    "gdp_backend": "cudnn",
+    "gdp_checkpoint_every_n_tokens": 192,
     "gdp_g_clamp_value": None,
-    "gdp_num_chunk_states_to_recompute": 2,
     "gdp_num_householder": 3,
     "gtp_remat_opt_in_modules": [],
     "gtp_weight_remat_size": 1,
@@ -226,6 +231,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "log_max_attention_logit": False,
     "log_moe_overload_factor": False,
     "mamba_head_dim": 64,
+    "mamba_kernel_backend": "triton",
     "mamba_num_groups": 8,
     "mamba_num_heads": 64,
     "mamba_state_dim": 128,
@@ -285,6 +291,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_permute_fusion": False,
     "moe_permute_fusion_into_hybridep": False,
     "moe_router_aux_loss_fusion": False,
+    "moe_router_fused_aux_scores": False,
     "moe_router_bias_update_rate": 0.001,
     "moe_router_dtype": "fp64",
     "moe_router_enable_expert_bias": True,
@@ -418,6 +425,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "use_inference_optimized_layers": False,
     "use_kitchen": False,
     "use_kitchen_attention": False,
+    "rmsnorm_impl": "te",
     "use_mamba_mem_eff_path": True,
     "use_mup": False,
     "use_ring_exchange_p2p": False,
@@ -432,6 +440,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "window_attn_skip_freq": None,
     "window_size": None,
     "fine_grained_activation_offloading": False,
+    "fine_grained_offloading_graph_keep_last_group": False,
     "min_offloaded_tensor_size": 1024 * 1024,
     "offload_modules": [],
     "delay_offload_until_cuda_graph": False,
@@ -696,6 +705,7 @@ class TestHybridMoEModel:
             position_embedding_type=args.position_embedding_type,
             rotary_base=args.rotary_base,
             rotary_percent=args.rotary_percent,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method):
