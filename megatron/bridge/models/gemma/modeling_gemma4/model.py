@@ -206,10 +206,11 @@ def gemma4_dense_te_attention_unavailable_reason(
     """Say why the dense layer spec cannot use Transformer Engine attention.
 
     Context parallelism needs TE attention: the local DotProductAttention does not implement it.
+    As in Megatron Core's GPT builder, the local attention is kept when ``transformer_impl`` is not
+    ``transformer_engine`` or when ``attention_backend`` is ``local``, which turns TE attention off.
     Vision-language configs stay on the local ``Gemma4DotProductAttention``, which applies the
     attention masks their model passes (image blocks, padding, document boundaries). TE causal
-    attention would ignore those masks. ``attention_backend=local`` also keeps the local attention,
-    as Megatron Core's GPT builder does, since it turns every TE backend off.
+    attention would ignore those masks.
 
     Args:
         config: The dense transformer config, or None for the default spec.
@@ -220,6 +221,9 @@ def gemma4_dense_te_attention_unavailable_reason(
     """
     if not use_transformer_engine:
         return "Transformer Engine is not available"
+    transformer_impl = getattr(config, "transformer_impl", "transformer_engine")
+    if transformer_impl != "transformer_engine":
+        return f"transformer_impl is {transformer_impl}"
     if getattr(config, "attention_backend", None) in (AttnBackend.local, "local"):
         return "attention_backend is local"
     if hasattr(config, "text_config"):

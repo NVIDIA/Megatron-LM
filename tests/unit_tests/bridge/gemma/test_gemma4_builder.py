@@ -331,13 +331,19 @@ class TestGemma4DenseModelBuilder:
             with pytest.raises(NotImplementedError, match="Transformer Engine is not available"):
                 Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
 
-    def test_rejects_context_parallelism_with_local_attention_backend(self, model_config):
-        """attention_backend=local keeps the local attention, even with TE installed."""
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("transformer_impl", "local"), ("attention_backend", AttnBackend.local)],
+    )
+    def test_rejects_context_parallelism_when_config_asks_for_local(
+        self, model_config, field, value
+    ):
+        """A config that asks for the local implementation keeps the local attention, even with TE."""
         model_config.transformer.context_parallel_size = 2
-        model_config.transformer.attention_backend = AttnBackend.local
+        setattr(model_config.transformer, field, value)
 
         with patch(f"{_BUILDER}.HAVE_TE", True):
-            with pytest.raises(NotImplementedError, match="attention_backend is local"):
+            with pytest.raises(NotImplementedError, match=f"{field} is local"):
                 Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
 
     def test_builds_context_parallel_model_with_te_attention(self, model_config):

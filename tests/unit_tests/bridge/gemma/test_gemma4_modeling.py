@@ -217,6 +217,7 @@ class TestGemma4LayerSpec:
         [
             (False, {}, "Transformer Engine is not available"),
             (True, {}, None),
+            (True, {"transformer_impl": "local"}, "transformer_impl is local"),
             (True, {"attention_backend": AttnBackend.local}, "attention_backend is local"),
             (True, {"text_config": None}, "vision-language"),
             (
