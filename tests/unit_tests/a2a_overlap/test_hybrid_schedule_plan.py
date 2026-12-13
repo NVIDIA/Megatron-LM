@@ -759,3 +759,42 @@ def test_hybrid_repeated_mtp_overlap_matches_eager_outputs_and_gradients(num_dep
         _assert_mtp_overlap_matches_eager(model, num_depths)
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("repeated", [False, True], ids=["per-depth", "repeated"])
+def test_hybrid_mtp_overlap_detach_heads_trains_only_mtp_layers(repeated):
+    """The schedule bypasses MultiTokenPredictionBlock.forward, so it detaches the heads itself."""
+    if Utils.world_size < 2:
+        pytest.skip("Expert-parallel overlap requires at least two ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        model = HybridModel(
+            config=_mtp_overlap_config(2, mtp_detach_heads=True, mtp_use_repeated_layer=repeated),
+            vocab_size=128,
+            max_sequence_length=16,
+            hybrid_layer_pattern="[*E]/*E/*E",
+            share_embeddings_and_output_weights=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+        _assert_mtp_overlap_matches_eager(model, num_depths=2)
+
+        # A zero output gradient leaves only the MTP loss, which MTPLossAutoScaler adds in
+        # backward. With the heads detached it must reach the MTP layers and nothing else.
+        model.zero_grad(set_to_none=True)
+        plan = model.build_schedule_plan(**_mtp_batches(num_batches=1)[0])
+        output = TransformerModelChunkSchedulePlan.run(plan, None)
+        TransformerModelChunkSchedulePlan.run(None, plan, b_grad=torch.zeros_like(output))
+        torch.cuda.synchronize()
+        mtp_grads, leaked = [], []
+        for name, param in model.named_parameters():
+            if param.grad is None:
+                continue
+            if name.startswith("mtp."):
+                mtp_grads.append(param.grad.abs().sum().item())
+            elif param.grad.count_nonzero().item():
+                leaked.append(name)
+        assert not leaked, f"MTP loss reached non-MTP parameters: {leaked}"
+        assert mtp_grads and any(total > 0 for total in mtp_grads)
+    finally:
+        Utils.destroy_model_parallel()
