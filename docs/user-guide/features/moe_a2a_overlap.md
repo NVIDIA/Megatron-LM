@@ -503,7 +503,7 @@ separate from v1's. See [Megatron-FSDP](megatron_fsdp.md) for the broader setup.
 | --- | --- |
 | Fine-grained activation offloading | Supported without full recomputation. For TE 2.10+, set `NVTE_CPU_OFFLOAD_V1=1`. With `ncclep`, offloading `expert_fc1` is rejected by configuration validation. |
 | Shared experts | Supported, but `--moe-shared-expert-overlap` must be disabled. Combined scheduling changes the order in which router/shared-expert gradients are added, so small numerical differences are expected. |
-| MTP | Multiple MoE depths are supported, but with more than one depth disable `mtp_use_repeated_layer`, `mtp_hsm`, mHC, and full recomputation. The schedule callable also rejects sequence packing and cross-attention. |
+| MTP | Multiple depths are supported, including one layer shared by every depth (`mtp_use_repeated_layer`). With more than one depth, disable `mtp_hsm`, mHC, and full recomputation. A shared layer also rejects `delay_wgrad_compute`, fine-grained activation offloading, `moe_paged_stash`, and per-layer CUDA graphs. With `HybridModel`, each depth must end with its MoE or MLP layer, and `mtp_hsm`, `freeze_base_model_for_mtp`, and `mtp_loss_early_backward` are rejected. The schedule callable also rejects sequence packing and cross-attention. |
 | mHC | PP>1 with Combined 1F1B is rejected; multiple MTP depths also reject mHC. |
 | Wide residual | `wide_residual` is rejected with Combined 1F1B. |
 | FP8 / FP4 | Supported on top of BF16/FP16, subject to the full-recompute delayed-scaling restriction. |
