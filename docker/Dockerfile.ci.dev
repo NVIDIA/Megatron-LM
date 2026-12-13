@@ -65,6 +65,28 @@ RUN --mount=type=bind,source=docker/common/install_mok.sh,target=/opt/install_mo
     fi
 EOF
 
+# NGC PyTorch links HPC-X UCX (libtorch_cuda.so needs libucp.so.0), so the PyPI NIXL wheel's
+# bundled UCX shares one process with it, and NIXL's UCX plugin binds to the HPC-X symbols and
+# crashes. Build NIXL against /opt/hpcx/ucx so its engine processes load a single UCX.
+FROM base AS nixl-wheel
+# Must match the nixl version in uv.lock; main checks this after installing the wheel.
+ARG NIXL_VERSION=1.5.2
+RUN bash -ex <<"EOF"
+    export PATH="/usr/local/cuda/bin:${PATH}"
+    git clone --depth 1 --branch "v${NIXL_VERSION}" https://github.com/ai-dynamo/nixl.git /tmp/nixl
+    uv venv --system-site-packages /tmp/nixl-build
+    uv pip install --python /tmp/nixl-build/bin/python meson ninja pybind11 meson-python patchelf tomlkit
+    # The source tree is named nixl-cu12; the CUDA 13 build replaces the locked nixl-cu13 wheel.
+    /tmp/nixl-build/bin/python /tmp/nixl/contrib/tomlutil.py --wheel-name nixl-cu13 /tmp/nixl/pyproject.toml
+    uv build --wheel --no-build-isolation --python /tmp/nixl-build/bin/python -o /opt/nixl-wheels /tmp/nixl \
+        -Csetup-args=-Ducx_path=/opt/hpcx/ucx \
+        -Csetup-args=-Dcudapath_inc=/usr/local/cuda/include \
+        -Csetup-args=-Dcudapath_lib=/usr/local/cuda/lib64 \
+        -Csetup-args=-Dbuild_tests=false \
+        -Csetup-args=-Dbuild_examples=false
+    rm -rf /tmp/nixl /tmp/nixl-build
+EOF
+
 FROM base AS main
 ARG REINSTALL_NCCL=False
 ARG NCCL_VERSION
@@ -154,7 +176,7 @@ RUN --mount=type=cache,id=uv-${TARGETARCH}-${NVTE_CUDA_ARCHS}-cudnn-fe-1.35,targ
     fi
     # Prevent overlapping CUTLASS base and CUDA wheel payloads from interleaving.
     UV_CONCURRENT_INSTALLS=1 uv sync -v \
-        --extra ${IMAGE_TYPE} --extra inference --extra mlm --extra ssm --extra te ${FLASH_MLA_GROUP} --link-mode copy --locked \
+        --extra ${IMAGE_TYPE} --extra inference --extra inference-disagg --extra mlm --extra ssm --extra te ${FLASH_MLA_GROUP} --link-mode copy --locked \
         --no-install-project \
         --no-install-package torch \
         --no-install-package torchvision \
@@ -256,6 +278,17 @@ RUN --mount=type=bind,from=mok-wheel,source=/opt/mok-wheels,target=/opt/mok-whee
     else
         echo "[MoK] skipping install for TARGETARCH=${TARGETARCH}"
     fi
+EOF
+
+# Replace the locked nixl-cu13 wheel with the build against HPC-X UCX (see nixl-wheel).
+RUN --mount=type=bind,from=nixl-wheel,source=/opt/nixl-wheels,target=/opt/nixl-wheels \
+    bash -ex <<"EOF"
+    uv pip install --python "${UV_PROJECT_ENVIRONMENT}/bin/python" --no-deps --reinstall --no-cache /opt/nixl-wheels/*.whl
+    python - <<'PY'
+import importlib.metadata as md
+
+assert md.version("nixl-cu13") == md.version("nixl"), (md.version("nixl-cu13"), md.version("nixl"))
+PY
 EOF
 
 ENV NCCL_EXTENSIONS_VERSION=${NCCL_EXTENSIONS_VERSION}
