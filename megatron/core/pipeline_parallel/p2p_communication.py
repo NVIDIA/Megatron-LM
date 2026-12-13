@@ -145,6 +145,23 @@ def is_single_shape(x) -> bool:
     return False
 
 
+_GLOO_PP_GROUPS: dict[tuple[int, ...], dist.ProcessGroup] = {}
+
+
+def _get_or_create_gloo_pp_group(pp_group: dist.ProcessGroup) -> dist.ProcessGroup:
+    """Create or reuse a CPU Gloo twin group for ``pp_group`` without touching global MPU state."""
+    ranks = tuple(dist.get_process_group_ranks(pp_group))
+    cached = _GLOO_PP_GROUPS.get(ranks)
+    if cached is not None:
+        return cached
+    gathered: list[tuple[int, ...] | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, ranks)
+    for group_ranks in sorted({r for r in gathered if r is not None}):
+        if group_ranks not in _GLOO_PP_GROUPS:
+            _GLOO_PP_GROUPS[group_ranks] = dist.new_group(ranks=list(group_ranks), backend="gloo")
+    return _GLOO_PP_GROUPS[ranks]
+
+
 class P2PCommunicator:
     """P2P (Point-to-Point) Communicator for pipeline parallelism.
 
@@ -170,6 +187,11 @@ class P2PCommunicator:
             if config.virtual_pipeline_model_parallel_size is not None
             else None
         )
+        self.gloo_pp_group: dist.ProcessGroup | None = (
+            _get_or_create_gloo_pp_group(self.pp_group)
+            if getattr(config, "use_gloo_p2p_shapes", False) and world_size > 1
+            else None
+        )
 
     @property
     def is_pp_first_stage(self) -> bool:
@@ -191,6 +213,51 @@ class P2PCommunicator:
         """Return current pipeline stage index (0-indexed)."""
         return self.pp_group.rank()
 
+    def _communicate_shapes_gloo(self, tensor_send_next, tensor_send_prev, recv_prev, recv_next):
+        """Exchange 3-int tensor shapes over the CPU Gloo twin of ``self.pp_group``."""
+        assert self.gloo_pp_group is not None
+        recv_prev_t = torch.empty((3,), dtype=torch.int64, device="cpu") if recv_prev else None
+        recv_next_t = torch.empty((3,), dtype=torch.int64, device="cpu") if recv_next else None
+        send_prev_t = (
+            torch.tensor(tensor_send_prev.size(), dtype=torch.int64, device="cpu")
+            if tensor_send_prev is not None
+            else None
+        )
+        send_next_t = (
+            torch.tensor(tensor_send_next.size(), dtype=torch.int64, device="cpu")
+            if tensor_send_next is not None
+            else None
+        )
+
+        # Post in rank-parity order so PP=2 (where prev_rank == next_rank) matches
+        # forward and backward messages identically on both peers.
+        if self.gloo_pp_group.rank() % 2 == 0:
+            ops = (
+                (dist.isend, send_next_t, self.next_rank),
+                (dist.irecv, recv_prev_t, self.prev_rank),
+                (dist.isend, send_prev_t, self.prev_rank),
+                (dist.irecv, recv_next_t, self.next_rank),
+            )
+        else:
+            ops = (
+                (dist.irecv, recv_prev_t, self.prev_rank),
+                (dist.isend, send_next_t, self.next_rank),
+                (dist.irecv, recv_next_t, self.next_rank),
+                (dist.isend, send_prev_t, self.prev_rank),
+            )
+
+        reqs = [
+            fn(tensor, peer, group=self.gloo_pp_group)
+            for fn, tensor, peer in ops
+            if tensor is not None
+        ]
+        for req in reqs:
+            req.wait()
+
+        recv_prev_shape = recv_prev_t.tolist() if recv_prev_t is not None else [0, 0, 0]
+        recv_next_shape = recv_next_t.tolist() if recv_next_t is not None else [0, 0, 0]
+        return recv_prev_shape, recv_next_shape
+
     def _communicate_shapes(self, tensor_send_next, tensor_send_prev, recv_prev, recv_next):
         """Communicate tensor shapes between stages. Used to communicate
         tensor shapes before the actual tensor communication happens.
@@ -210,6 +277,10 @@ class P2PCommunicator:
             (recv_prev_shape, recv_next_shape)
         """
         config = self.config
+        if self.gloo_pp_group is not None:
+            return self._communicate_shapes_gloo(
+                tensor_send_next, tensor_send_prev, recv_prev, recv_next
+            )
         recv_prev_shape_tensor = None
         recv_next_shape_tensor = None
         send_prev_shape_tensor = None
