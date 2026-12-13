@@ -36,10 +36,12 @@ except ImportError:
 
 @triton.jit
 def _mask_routing_padding_kernel(
-    routing_map_ptr,  # int64* [total_rows, topk]
+    routing_map_ptr,  # int* [total_rows, topk]
     real_token_count_ptr,  # int32* [1]
-    total_rows: tl.int32,
-    tp_rank: tl.int32,  # SP/TP rank — local row r maps to global row r + tp_rank*total_rows
+    total_rows: tl.int64,
+    tp_rank: tl.int64,  # SP/TP rank — local row r maps to global row r + tp_rank*total_rows
+    stride_row: tl.int64,
+    stride_col: tl.int64,
     TOPK: tl.constexpr,  # actual topk
     BLOCK_M: tl.constexpr,  # rows per program
     BLOCK_TOPK: tl.constexpr,  # next_power_of_2(TOPK), column block
@@ -49,21 +51,21 @@ def _mask_routing_padding_kernel(
     if USE_PDL:
         gdc_wait()
     pid = tl.program_id(0)
-    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    rows = pid.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M).to(tl.int64)
 
-    real_count = tl.load(real_token_count_ptr).to(tl.int32)
+    real_count = tl.load(real_token_count_ptr).to(tl.int64)
 
     # real_count is in the global (pre-SP-shard) frame; rows is local to this SP rank.
     global_rows = rows + tp_rank * total_rows
     row_mask = (global_rows >= real_count) & (rows < total_rows)
 
-    cols = tl.arange(0, BLOCK_TOPK)
+    cols = tl.arange(0, BLOCK_TOPK).to(tl.int64)
     col_mask = cols < TOPK
 
-    offs = rows[:, None].to(tl.int64) * TOPK + cols[None, :].to(tl.int64)
+    offs = rows[:, None] * stride_row + cols[None, :] * stride_col
     mask = row_mask[:, None] & col_mask[None, :]
 
-    neg_one = tl.full((BLOCK_M, BLOCK_TOPK), -1, dtype=tl.int64)
+    neg_one = tl.full((BLOCK_M, BLOCK_TOPK), -1, dtype=routing_map_ptr.dtype.element_ty)
     tl.store(routing_map_ptr + offs, neg_one, mask=mask)
 
 
@@ -73,7 +75,7 @@ def mask_routing_padding(
     """In-place fill -1 into ``routing_map[real_token_count:, :]``.
 
     Args:
-        routing_map: ``[N, topk]`` int64 local routing map. ``N`` is the
+        routing_map: ``[N, topk]`` integer local routing map. ``N`` is the
             (possibly CUDA-graph-padded) local token count.
         real_token_count_tensor: ``[1]`` int32 GPU tensor holding the real
             (unpadded) token count for this step, in the global (pre-SP-shard)
@@ -88,7 +90,7 @@ def mask_routing_padding(
     assert routing_map.dtype.is_floating_point is False, "routing_map must be integer"
 
     total_rows, topk = routing_map.shape
-    if total_rows == 0:
+    if total_rows == 0 or topk == 0:
         return
 
     BLOCK_M = 8 if total_rows < 64 else 128
@@ -100,6 +102,8 @@ def mask_routing_padding(
         real_token_count_tensor,
         total_rows=total_rows,
         tp_rank=tp_rank,
+        stride_row=routing_map.stride(0),
+        stride_col=routing_map.stride(1),
         TOPK=topk,
         BLOCK_M=BLOCK_M,
         BLOCK_TOPK=BLOCK_TOPK,

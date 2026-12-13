@@ -771,3 +771,155 @@ class TestPermuteUnpermuteRoundtrip:
             ref[t] = hidden[t].float() * local_prob_sum
 
         torch.testing.assert_close(result, ref, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.internal
+class TestPermuteNonContiguousStrides:
+    """Regression tests ensuring permute.py kernels honor arbitrary 2D/1D strides (#10533)."""
+
+    @pytest.mark.parametrize("persistent", [False, True])
+    def test_compute_local_tokens_noncontiguous_routing_map(self, persistent):
+        from megatron.core.inference.moe.permute import compute_local_tokens_per_expert
+
+        torch.manual_seed(101)
+        base_rm = torch.randint(0, 8, (32, 8), dtype=torch.int32, device="cuda")
+        col_slice = base_rm[:, :4]
+        row_slice = base_rm[::2, :4]
+        transposed = base_rm[:4, :16].T
+
+        for view in (col_slice, row_slice, transposed):
+            expected = _ref_tokens_per_expert(view, 2, 4)
+            actual = compute_local_tokens_per_expert(
+                view, 2, 4, _vt(view.shape[0]), persistent=persistent
+            )
+            assert torch.equal(actual, expected)
+
+    def test_permute_and_unpermute_noncontiguous_views(self):
+        from megatron.core.inference.moe.permute import permute_tokens, unpermute_tokens
+        from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
+            set_batch_invariant_mode,
+        )
+
+        torch.manual_seed(202)
+        num_tokens, hidden_dim, topk, num_experts = 24, 96, 4, 8
+        valid = 18
+
+        hidden_base = torch.randn(
+            num_tokens * 2, hidden_dim * 2, device="cuda", dtype=torch.bfloat16
+        )
+        probs_base = torch.rand(num_tokens * 2, topk * 2, device="cuda", dtype=torch.float32)
+        rm_base = torch.randint(
+            0, num_experts, (num_tokens * 2, topk * 2), device="cuda", dtype=torch.int32
+        )
+
+        hidden_nc = hidden_base[::2, :hidden_dim]
+        probs_nc = probs_base[::2, :topk]
+        rm_nc = rm_base[::2, :topk]
+
+        assert not hidden_nc.is_contiguous()
+        assert not probs_nc.is_contiguous()
+        assert not rm_nc.is_contiguous()
+
+        ph_ref, pp_ref, _, offs_ref, sm_ref = permute_tokens(
+            hidden_nc.contiguous(),
+            probs_nc.contiguous(),
+            rm_nc.contiguous(),
+            0,
+            num_experts,
+            _vt(valid),
+            alignment=16,
+            return_slot_map=True,
+        )
+        ph_nc, pp_nc, _, offs_nc, sm_nc = permute_tokens(
+            hidden_nc,
+            probs_nc,
+            rm_nc,
+            0,
+            num_experts,
+            _vt(valid),
+            alignment=16,
+            return_slot_map=True,
+        )
+        assert torch.equal(offs_nc, offs_ref)
+
+        # Also test non-contiguous expert_output, permuted_probs, slot_map, and pre-allocated out.
+        exp_parent = torch.zeros(
+            ph_nc.shape[0] * 2, hidden_dim * 2, dtype=ph_nc.dtype, device="cuda"
+        )
+        exp_parent[::2, :hidden_dim].copy_(ph_nc)
+        exp_nc = exp_parent[::2, :hidden_dim]
+
+        pp_parent = torch.zeros(pp_nc.shape[0] * 2, dtype=pp_nc.dtype, device="cuda")
+        pp_parent[::2].copy_(pp_nc)
+        pp_strided = pp_parent[::2]
+
+        sm_parent = torch.full((num_tokens, topk * 2), -99, dtype=torch.int32, device="cuda")
+        sm_parent[:, :topk].copy_(sm_nc)
+        sm_strided = sm_parent[:, :topk]
+
+        out_parent = torch.full(
+            (num_tokens, hidden_dim * 2), 7.5, dtype=torch.float32, device="cuda"
+        )
+        out_nc = out_parent[:, :hidden_dim]
+        expected_siblings = out_parent[:, hidden_dim:].clone()
+
+        out_ref = unpermute_tokens(ph_ref, pp_ref, sm_ref, _vt(valid))
+        unpermute_tokens(exp_nc, pp_strided, sm_strided, _vt(valid), out=out_nc)
+
+        assert torch.equal(out_nc[:valid], out_ref[:valid])
+        assert torch.equal(out_parent[:, hidden_dim:], expected_siblings)
+
+        # Also verify batch_invariant=True path with non-contiguous expert_output, slot_map, out.
+        with set_batch_invariant_mode(True):
+            out_bi_ref = unpermute_tokens(ph_ref, None, sm_ref, _vt(valid))
+            out_bi_parent = torch.full(
+                (num_tokens, hidden_dim * 2), 3.25, dtype=torch.float32, device="cuda"
+            )
+            out_bi_nc = out_bi_parent[:, :hidden_dim]
+            expected_bi_siblings = out_bi_parent[:, hidden_dim:].clone()
+            unpermute_tokens(exp_nc, None, sm_strided, _vt(valid), out=out_bi_nc)
+            assert torch.equal(out_bi_nc[:valid], out_bi_ref[:valid])
+            assert torch.equal(out_bi_parent[:, hidden_dim:], expected_bi_siblings)
+
+    def test_permute_and_quantize_mxfp8_noncontiguous_views(self):
+        from megatron.core.inference.moe.permute import permute_and_quantize_mxfp8, unpermute_tokens
+
+        torch.manual_seed(303)
+        num_tokens, K, topk, num_experts = 16, 128, 2, 4
+        valid = 12
+
+        hidden_base = torch.randn(num_tokens, K * 2, device="cuda", dtype=torch.bfloat16)
+        probs_base = torch.rand(num_tokens, topk * 2, device="cuda", dtype=torch.float32)
+        rm_base = torch.randint(
+            0, num_experts, (num_tokens, topk * 2), device="cuda", dtype=torch.int32
+        )
+
+        hidden_nc = hidden_base[:, :K]
+        probs_nc = probs_base[:, :topk]
+        rm_nc = rm_base[:, :topk]
+
+        mxfp8_ref, pp_ref, _, offs_ref, sm_ref = permute_and_quantize_mxfp8(
+            hidden_nc.contiguous(),
+            probs_nc.contiguous(),
+            rm_nc.contiguous(),
+            0,
+            num_experts,
+            _vt(valid),
+            alignment=128,
+            return_slot_map=True,
+        )
+        mxfp8_nc, pp_nc, _, offs_nc, sm_nc = permute_and_quantize_mxfp8(
+            hidden_nc,
+            probs_nc,
+            rm_nc,
+            0,
+            num_experts,
+            _vt(valid),
+            alignment=128,
+            return_slot_map=True,
+        )
+        assert torch.equal(offs_nc, offs_ref)
+        # Gather through slot_map so atomic row ordering differences cancel out.
+        out_ref = unpermute_tokens(mxfp8_ref.data.to(torch.bfloat16), pp_ref, sm_ref, _vt(valid))
+        out_nc = unpermute_tokens(mxfp8_nc.data.to(torch.bfloat16), pp_nc, sm_nc, _vt(valid))
+        assert torch.equal(out_nc[:valid], out_ref[:valid])

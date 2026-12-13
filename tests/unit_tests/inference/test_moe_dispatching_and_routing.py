@@ -1808,3 +1808,44 @@ class TestMaskRoutingPadding:
         mask_routing_padding(routing_map, self._real_token_count(8), tp_rank=1)
 
         assert torch.all(routing_map == -1)
+
+    @pytest.mark.single_rank
+    @pytest.mark.parametrize("dtype", [torch.int64, torch.int32, torch.int16])
+    def test_noncontiguous_views_and_dtypes(self, dtype):
+        """Non-contiguous column/row slices and transposed views must respect tensor strides."""
+        # Column slice from wider buffer: sibling columns must remain untouched.
+        base = torch.arange(16 * 12, dtype=dtype, device="cuda").view(16, 12) + 1
+        col_slice = base[:, : self.TOPK]
+        expected_siblings = base[:, self.TOPK :].clone()
+        expected_live = col_slice[:10].clone()
+
+        mask_routing_padding(col_slice, self._real_token_count(10), tp_rank=0)
+
+        assert torch.equal(col_slice[:10], expected_live)
+        assert torch.all(col_slice[10:] == -1)
+        assert torch.equal(base[:, self.TOPK :], expected_siblings)
+
+        # Row-strided view (stride_0 > topk)
+        row_base = torch.arange(32 * self.TOPK, dtype=dtype, device="cuda").view(32, self.TOPK) + 1
+        row_slice = row_base[::2, :]
+        expected_odd_rows = row_base[1::2, :].clone()
+        expected_even_live = row_slice[:5].clone()
+
+        mask_routing_padding(row_slice, self._real_token_count(5), tp_rank=0)
+
+        assert torch.equal(row_slice[:5], expected_even_live)
+        assert torch.all(row_slice[5:] == -1)
+        assert torch.equal(row_base[1::2, :], expected_odd_rows)
+
+        # Transposed view (stride_1 > 1)
+        transposed = (
+            torch.arange(self.TOPK * 12, dtype=dtype, device="cuda").view(self.TOPK, 12).T + 1
+        )
+        expected_t_live = transposed[:7].clone()
+        mask_routing_padding(transposed, self._real_token_count(7), tp_rank=0)
+        assert torch.equal(transposed[:7], expected_t_live)
+        assert torch.all(transposed[7:] == -1)
+
+        # Empty topk=0 guard
+        empty_cols = torch.empty((8, 0), dtype=dtype, device="cuda")
+        mask_routing_padding(empty_cols, self._real_token_count(4), tp_rank=0)

@@ -52,11 +52,13 @@ def _ceil_div(a, b):
 
 @triton.jit
 def _count_local_tokens_kernel(
-    routing_map_ptr,  # [max_tokens, topk] flattened expert assignments
+    routing_map_ptr,  # [max_tokens, topk] expert assignments
     tokens_per_expert_ptr,  # [num_local_experts] output counters (zeroed by caller)
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     max_tokens,  # routing-map height
     topk,  # number of expert choices per token
+    routing_stride_tok,  # stride along token dim of routing_map
+    routing_stride_k,  # stride along topk dim of routing_map
     local_expert_start,  # first global expert index owned by this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
     BLOCK_SIZE: tl.constexpr,  # number of pairs processed per program
@@ -72,10 +74,13 @@ def _count_local_tokens_kernel(
     """
     pid = tl.program_id(0)
     valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
-    valid_pairs = valid_tokens * topk
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    valid_pairs = valid_tokens.to(tl.int64) * topk
+    offsets = pid.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < valid_pairs
-    expert_ids = tl.load(routing_map_ptr + offsets, mask=mask, other=-1)
+    tok = offsets // topk
+    k = offsets % topk
+    routing_offsets = tok * routing_stride_tok + k * routing_stride_k
+    expert_ids = tl.load(routing_map_ptr + routing_offsets, mask=mask, other=-1)
     local_ids = expert_ids - local_expert_start
     is_local = (local_ids >= 0) & (local_ids < num_local_experts) & mask
     tl.atomic_add(tokens_per_expert_ptr + local_ids, 1, mask=is_local)
@@ -83,11 +88,13 @@ def _count_local_tokens_kernel(
 
 @triton.jit
 def _count_local_tokens_kernel_persistent(
-    routing_map_ptr,  # [max_tokens, topk] flattened expert assignments
+    routing_map_ptr,  # [max_tokens, topk] expert assignments
     tokens_per_expert_ptr,  # [num_local_experts] output counters (zeroed by caller)
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     max_tokens,  # routing-map height
     topk,  # number of expert choices per token
+    routing_stride_tok,  # stride along token dim of routing_map
+    routing_stride_k,  # stride along topk dim of routing_map
     local_expert_start,  # first global expert index owned by this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
     num_sms,  # number of SMs (grid size for persistent kernel)
@@ -100,7 +107,7 @@ def _count_local_tokens_kernel_persistent(
     """
     pid = tl.program_id(0)
     valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
-    valid_pairs = valid_tokens * topk
+    valid_pairs = valid_tokens.to(tl.int64) * topk
 
     total_blocks = tl.cdiv(valid_pairs, BLOCK_SIZE)
     blocks_per_cta = tl.cdiv(total_blocks, num_sms)
@@ -110,9 +117,12 @@ def _count_local_tokens_kernel_persistent(
         block_end = tl.minimum(block_start + blocks_per_cta, total_blocks)
 
         for block_id in tl.range(block_start, block_end):
-            offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            offsets = block_id.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
             mask = offsets < valid_pairs
-            expert_ids = tl.load(routing_map_ptr + offsets, mask=mask, other=-1)
+            tok = offsets // topk
+            k = offsets % topk
+            routing_offsets = tok * routing_stride_tok + k * routing_stride_k
+            expert_ids = tl.load(routing_map_ptr + routing_offsets, mask=mask, other=-1)
             local_ids = expert_ids - local_expert_start
             is_local = (local_ids >= 0) & (local_ids < num_local_experts) & mask
             tl.atomic_add(tokens_per_expert_ptr + local_ids, 1, mask=is_local)
@@ -152,6 +162,9 @@ def compute_local_tokens_per_expert(
         )
         assert pre_initialized_output_buffer.is_contiguous()
         tokens_per_expert = pre_initialized_output_buffer
+    if max_tokens == 0 or topk == 0:
+        return tokens_per_expert
+    routing_stride_tok, routing_stride_k = routing_map.stride()
     BLOCK = 1024
     if persistent:
         num_sms = _get_num_sms(routing_map.device)
@@ -161,6 +174,8 @@ def compute_local_tokens_per_expert(
             valid_tokens,
             max_tokens,
             topk,
+            routing_stride_tok,
+            routing_stride_k,
             local_expert_start,
             num_local_experts,
             num_sms,
@@ -173,6 +188,8 @@ def compute_local_tokens_per_expert(
             valid_tokens,
             max_tokens,
             topk,
+            routing_stride_tok,
+            routing_stride_k,
             local_expert_start,
             num_local_experts,
             BLOCK_SIZE=BLOCK,
@@ -288,6 +305,12 @@ def _permute_tokens_kernel(
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     hidden_dim,  # hidden dimension
     max_tokens,  # input buffer height (fixed for CG)
+    hidden_stride_tok,  # stride along token dim of hidden_states
+    hidden_stride_h,  # stride along hidden dim of hidden_states
+    probs_stride_tok,  # stride along token dim of probs
+    probs_stride_k,  # stride along topk dim of probs
+    routing_stride_tok,  # stride along token dim of routing_map
+    routing_stride_k,  # stride along topk dim of routing_map
     topk: tl.constexpr,  # number of expert choices per token
     local_expert_start,  # first global expert index on this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
@@ -306,14 +329,14 @@ def _permute_tokens_kernel(
     """
     pid = tl.program_id(0)
     valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
-    valid_pairs = valid_tokens * topk
+    valid_pairs = valid_tokens.to(tl.int64) * topk
     if pid >= valid_pairs:
         return
-    for pair in tl.range(pid, valid_pairs, NUM_BLOCKS):
+    for pair in tl.range(pid.to(tl.int64), valid_pairs, NUM_BLOCKS):
         tok = pair // topk
         if tok < valid_tokens:
             k = pair % topk
-            eid = tl.load(routing_map_ptr + tok * topk + k)
+            eid = tl.load(routing_map_ptr + tok * routing_stride_tok + k * routing_stride_k)
             lid = eid - local_expert_start
             # Skip tokens routed to non-local experts
             if lid >= 0 and lid < num_local_experts:
@@ -321,16 +344,19 @@ def _permute_tokens_kernel(
                 pos = tl.atomic_add(counters_ptr + lid, 1)
                 # Copy hidden state row
                 for h in tl.range(0, hidden_dim, BLOCK_H):
-                    o = h + tl.arange(0, BLOCK_H)
+                    o = h + tl.arange(0, BLOCK_H).to(tl.int64)
                     m = o < hidden_dim
                     tl.store(
                         out_hidden_ptr + pos.to(tl.int64) * hidden_dim + o,
-                        tl.load(hidden_ptr + tok.to(tl.int64) * hidden_dim + o, mask=m),
+                        tl.load(hidden_ptr + tok * hidden_stride_tok + o * hidden_stride_h, mask=m),
                         mask=m,
                     )
-                tl.store(out_probs_ptr + pos, tl.load(probs_ptr + tok * topk + k))
+                tl.store(
+                    out_probs_ptr + pos,
+                    tl.load(probs_ptr + tok * probs_stride_tok + k * probs_stride_k),
+                )
                 # Record source token index for unpermute
-                tl.store(out_src_idx_ptr + pos, tok)
+                tl.store(out_src_idx_ptr + pos, tok.to(tl.int32))
                 if HAS_INVERSE:
                     tl.store(inverse_map_ptr + tok * num_local_experts + lid, pos)
                 if HAS_SLOT_MAP:
@@ -466,27 +492,34 @@ def permute_tokens(
         batch_invariant_inverse_map if batch_invariant_inverse_map is not None else permutation_map
     )
     slot_map_ptr = slot_map if slot_map is not None else permutation_map
-    _permute_tokens_kernel[(NUM_BLOCKS,)](
-        hidden_states,
-        probs,
-        routing_map,
-        permuted_hidden,
-        permuted_probs,
-        permutation_map,
-        inverse_map_ptr,
-        slot_map_ptr,
-        exclusive_expert_offsets,
-        valid_tokens,
-        hidden_dim,
-        max_tokens,
-        topk,
-        local_expert_start,
-        num_local_experts,
-        BLOCK_H=BLOCK_H,
-        NUM_BLOCKS=NUM_BLOCKS,
-        HAS_INVERSE=batch_invariant_inverse_map is not None,
-        HAS_SLOT_MAP=slot_map is not None,
-    )
+    if NUM_BLOCKS > 0:
+        _permute_tokens_kernel[(NUM_BLOCKS,)](
+            hidden_states,
+            probs,
+            routing_map,
+            permuted_hidden,
+            permuted_probs,
+            permutation_map,
+            inverse_map_ptr,
+            slot_map_ptr,
+            exclusive_expert_offsets,
+            valid_tokens,
+            hidden_dim,
+            max_tokens,
+            hidden_states.stride(0),
+            hidden_states.stride(1),
+            probs.stride(0),
+            probs.stride(1),
+            routing_map.stride(0),
+            routing_map.stride(1),
+            topk,
+            local_expert_start,
+            num_local_experts,
+            BLOCK_H=BLOCK_H,
+            NUM_BLOCKS=NUM_BLOCKS,
+            HAS_INVERSE=batch_invariant_inverse_map is not None,
+            HAS_SLOT_MAP=slot_map is not None,
+        )
     if zero_padding:
         zero_blocks = min(output_size, 512)
         _zero_permutation_padding_kernel[(zero_blocks,)](
@@ -516,6 +549,13 @@ def _unpermute_tokens_kernel(
     hidden_dim,  # hidden dimension
     num_tokens,  # slot-map height and output capacity
     n_col_tiles,  # cdiv(hidden_dim, BLOCK_H)
+    expert_stride_row,  # stride along row dim of expert_output
+    expert_stride_h,  # stride along hidden dim of expert_output
+    probs_stride,  # stride of 1-D permuted_probs
+    slot_stride_tok,  # stride along token dim of slot_map
+    slot_stride_k,  # stride along topk dim of slot_map
+    out_stride_tok,  # stride along token dim of output
+    out_stride_h,  # stride along hidden dim of output
     topk: tl.constexpr,
     TOPK_POW2: tl.constexpr,  # next power of two >= topk
     BLOCK_T: tl.constexpr,  # tokens per tile
@@ -546,10 +586,14 @@ def _unpermute_tokens_kernel(
         cols = (tile % n_col_tiles) * BLOCK_H + tl.arange(0, BLOCK_H)
         tok_mask = toks < valid_tokens
         col_mask = cols < hidden_dim
+        toks_i64 = toks.to(tl.int64)
+        cols_i64 = cols.to(tl.int64)
         if BATCH_INVARIANT:
             slots = tl.arange(0, TOPK_POW2)
             rows = tl.load(
-                slot_map_ptr + toks[:, None] * topk + slots[None, :],
+                slot_map_ptr
+                + toks_i64[:, None] * slot_stride_tok
+                + slots.to(tl.int64)[None, :] * slot_stride_k,
                 mask=tok_mask[:, None] & (slots[None, :] < topk),
                 other=-1,
             )
@@ -560,7 +604,9 @@ def _unpermute_tokens_kernel(
                 # The token's next row above the previous one; INT32_MAX once it has no more.
                 pos = tl.min(tl.where(rows > pos[:, None], rows, 2147483647), axis=1)
                 v = tl.load(
-                    expert_out_ptr + pos.to(tl.int64)[:, None] * hidden_dim + cols[None, :],
+                    expert_out_ptr
+                    + pos.to(tl.int64)[:, None] * expert_stride_row
+                    + cols_i64[None, :] * expert_stride_h,
                     mask=(pos != 2147483647)[:, None] & col_mask[None, :],
                     other=0.0,
                 )
@@ -569,17 +615,23 @@ def _unpermute_tokens_kernel(
         else:
             acc = tl.zeros([BLOCK_T, BLOCK_H], dtype=tl.float32)
             for k in tl.static_range(topk):
-                pos = tl.load(slot_map_ptr + toks * topk + k, mask=tok_mask, other=-1)
+                pos = tl.load(
+                    slot_map_ptr + toks_i64 * slot_stride_tok + k * slot_stride_k,
+                    mask=tok_mask,
+                    other=-1,
+                )
                 live = tok_mask & (pos >= 0)
-                prob = tl.load(probs_ptr + pos, mask=live, other=0.0)
+                prob = tl.load(probs_ptr + pos.to(tl.int64) * probs_stride, mask=live, other=0.0)
                 v = tl.load(
-                    expert_out_ptr + pos.to(tl.int64)[:, None] * hidden_dim + cols[None, :],
+                    expert_out_ptr
+                    + pos.to(tl.int64)[:, None] * expert_stride_row
+                    + cols_i64[None, :] * expert_stride_h,
                     mask=live[:, None] & col_mask[None, :],
                     other=0.0,
                 )
                 acc += v.to(tl.float32) * prob[:, None]
         tl.store(
-            output_ptr + toks.to(tl.int64)[:, None] * hidden_dim + cols[None, :],
+            output_ptr + toks_i64[:, None] * out_stride_tok + cols_i64[None, :] * out_stride_h,
             acc,
             mask=tok_mask[:, None] & col_mask[None, :],
         )
@@ -621,16 +673,19 @@ def unpermute_tokens(
         assert (
             permuted_probs is not None and permuted_probs.dtype == torch.float32
         ), "permuted_probs must be fp32"
-    assert slot_map.is_contiguous() and slot_map.dtype == torch.int32
+    assert slot_map.dtype == torch.int32
     num_tokens, topk = slot_map.shape
     if out is None:
         out = torch.empty(num_tokens, hidden_dim, dtype=torch.float32, device=expert_output.device)
+    if num_tokens == 0 or hidden_dim == 0:
+        return out
     token_tile = _BI_TOKEN_TILE if batch_invariant_mode else _TOKEN_TILE
     BLOCK_H = min(triton.next_power_of_2(hidden_dim), _COL_TILE)
     n_col_tiles = _ceil_div(hidden_dim, BLOCK_H)
     num_programs = _persistent_grid(
         _ceil_div(num_tokens, token_tile) * n_col_tiles, out.device, _UNPERMUTE_PROGRAMS_PER_SM
     )
+    probs_stride = 1 if batch_invariant_mode else permuted_probs.stride(0)
     _unpermute_tokens_kernel[(num_programs,)](
         expert_output,
         slot_map if batch_invariant_mode else permuted_probs,  # probs unused if batch-invariant
@@ -640,6 +695,13 @@ def unpermute_tokens(
         hidden_dim,
         num_tokens,
         n_col_tiles,
+        expert_output.stride(0),
+        expert_output.stride(1),
+        probs_stride,
+        slot_map.stride(0),
+        slot_map.stride(1),
+        out.stride(0),
+        out.stride(1),
         topk=topk,
         TOPK_POW2=triton.next_power_of_2(topk),
         BLOCK_T=token_tile,
@@ -666,6 +728,12 @@ def _permute_quantize_mxfp8_kernel(
     K,
     n_col_blocks,
     max_tokens,  # input buffer height (fixed for CG)
+    hidden_stride_tok,  # stride along token dim of hidden_states
+    hidden_stride_k,  # stride along hidden dim of hidden_states
+    probs_stride_tok,  # stride along token dim of probs
+    probs_stride_k,  # stride along topk dim of probs
+    routing_stride_tok,  # stride along token dim of routing_map
+    routing_stride_k,  # stride along topk dim of routing_map
     topk: tl.constexpr,
     local_expert_start,
     num_local_experts: tl.constexpr,
@@ -685,25 +753,27 @@ def _permute_quantize_mxfp8_kernel(
     """
     pid = tl.program_id(0)
     valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
-    valid_pairs = valid_tokens * topk
+    valid_pairs = valid_tokens.to(tl.int64) * topk
     if pid >= valid_pairs:
         return
 
-    for pair in tl.range(pid, valid_pairs, NUM_BLOCKS):
+    for pair in tl.range(pid.to(tl.int64), valid_pairs, NUM_BLOCKS):
         tok = pair // topk
         if tok < valid_tokens:
             k = pair % topk
-            eid = tl.load(routing_map_ptr + tok * topk + k)
+            eid = tl.load(routing_map_ptr + tok * routing_stride_tok + k * routing_stride_k)
             lid = eid - local_expert_start
             if lid >= 0 and lid < num_local_experts:
                 pos = tl.atomic_add(counters_ptr + lid, 1)
 
                 # Load full row from source token
-                offs = tl.arange(0, BLOCK_K)
+                offs = tl.arange(0, BLOCK_K).to(tl.int64)
                 mask = offs < K
-                x = tl.load(hidden_ptr + tok.to(tl.int64) * K + offs, mask=mask, other=0.0).to(
-                    tl.float32
-                )
+                x = tl.load(
+                    hidden_ptr + tok * hidden_stride_tok + offs * hidden_stride_k,
+                    mask=mask,
+                    other=0.0,
+                ).to(tl.float32)
 
                 # Per-group-of-32 quantization
                 x_grouped = tl.reshape(x, [BLOCK_GROUPS, 32])
@@ -739,8 +809,11 @@ def _permute_quantize_mxfp8_kernel(
                 tl.store(out_scale_ptr + swizzled_offs, scale_exp, mask=col_mask)
 
                 # Store prob and source index
-                tl.store(out_probs_ptr + pos, tl.load(probs_ptr + tok * topk + k))
-                tl.store(out_src_idx_ptr + pos, tok)
+                tl.store(
+                    out_probs_ptr + pos,
+                    tl.load(probs_ptr + tok * probs_stride_tok + k * probs_stride_k),
+                )
+                tl.store(out_src_idx_ptr + pos, tok.to(tl.int32))
                 if HAS_INVERSE:
                     tl.store(inverse_map_ptr + tok * num_local_experts + lid, pos)
                 if HAS_SLOT_MAP:
@@ -851,31 +924,38 @@ def permute_and_quantize_mxfp8(
         batch_invariant_inverse_map if batch_invariant_inverse_map is not None else permutation_map
     )
     slot_map_ptr = slot_map if slot_map is not None else permutation_map
-    _permute_quantize_mxfp8_kernel[(NUM_BLOCKS,)](
-        hidden_states,
-        probs,
-        routing_map,
-        out_fp8,
-        out_scale,
-        permuted_probs,
-        permutation_map,
-        inverse_map_ptr,
-        slot_map_ptr,
-        exclusive_expert_offsets,
-        valid_tokens,
-        K,
-        n_col_blocks,
-        max_tokens,
-        topk,
-        local_expert_start,
-        num_local_experts,
-        REAL_GROUPS=scale_cols,
-        BLOCK_K=BLOCK_K,
-        BLOCK_GROUPS=BLOCK_GROUPS,
-        NUM_BLOCKS=NUM_BLOCKS,
-        HAS_INVERSE=batch_invariant_inverse_map is not None,
-        HAS_SLOT_MAP=slot_map is not None,
-    )
+    if NUM_BLOCKS > 0:
+        _permute_quantize_mxfp8_kernel[(NUM_BLOCKS,)](
+            hidden_states,
+            probs,
+            routing_map,
+            out_fp8,
+            out_scale,
+            permuted_probs,
+            permutation_map,
+            inverse_map_ptr,
+            slot_map_ptr,
+            exclusive_expert_offsets,
+            valid_tokens,
+            K,
+            n_col_blocks,
+            max_tokens,
+            hidden_states.stride(0),
+            hidden_states.stride(1),
+            probs.stride(0),
+            probs.stride(1),
+            routing_map.stride(0),
+            routing_map.stride(1),
+            topk,
+            local_expert_start,
+            num_local_experts,
+            REAL_GROUPS=scale_cols,
+            BLOCK_K=BLOCK_K,
+            BLOCK_GROUPS=BLOCK_GROUPS,
+            NUM_BLOCKS=NUM_BLOCKS,
+            HAS_INVERSE=batch_invariant_inverse_map is not None,
+            HAS_SLOT_MAP=slot_map is not None,
+        )
     if zero_padding:
         # MXFP8 zero is the all-zero byte; padding rows keep their zero scales.
         zero_blocks = min(output_size, 512)
