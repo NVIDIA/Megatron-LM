@@ -65,9 +65,13 @@ def test_final_projection_initializes_after_meta_materialization():
 
     output, _ = head(torch.tensor([[2.0, 6.0]]))
     torch.testing.assert_close(output, torch.tensor([[2.0]]))
+    with torch.no_grad():
+        head.weight.fill_(0.75)
+        head.bias.fill_(-0.5)
     head.perform_initialization = False
     head.reset_parameters()
-    torch.testing.assert_close(head.weight, torch.full((1, 2), 0.25))
+    torch.testing.assert_close(head.weight, torch.full((1, 2), 0.75), rtol=0, atol=0)
+    torch.testing.assert_close(head.bias, torch.full((1,), -0.5), rtol=0, atol=0)
 
 
 def test_final_projection_sequence_gather_uses_explicit_group(monkeypatch):
