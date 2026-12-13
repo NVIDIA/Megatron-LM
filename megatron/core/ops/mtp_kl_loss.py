@@ -26,7 +26,10 @@ def _local_kl(
     log_p = teacher.float() * scale - teacher_norm
     log_q = student.float() * scale - student_norm
     p = log_p.exp()
-    return (p * log_p).sum(-1) - (p * log_q).sum(-1)
+    # Guard p == 0 (e.g. masked/padded -inf vocab logits or FP32 underflow) so
+    # 0 * (-inf) does not produce NaN, while preserving NaN propagation (NaN == 0 is False).
+    # Computing p * (log_p - log_q) directly also avoids subtracting two large negative sums.
+    return torch.where(p == 0, 0.0, p * (log_p - log_q)).sum(-1)
 
 
 @_compile_kernel

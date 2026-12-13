@@ -663,3 +663,77 @@ def test_kd_accepts_inferred_hybrid_depth(architecture, mtp_num_layers):
     assert config.mtp_num_layers == 2
     assert model.mtp_process
     assert len(model.mtp.layers) == 2
+
+
+@pytest.mark.parametrize("temperature", [0.5, 1.0, 2.0])
+def test_kl_div_masked_neg_inf_and_underflow_zero_prob(temperature):
+    torch.manual_seed(321)
+    student = torch.randn(4, 2, 32, device="cuda", dtype=torch.float32)
+    teacher = torch.randn(4, 2, 32, device="cuda", dtype=torch.float32)
+    # Mask tail padded vocabulary entries to -inf in both student and teacher.
+    student[..., 20:] = float("-inf")
+    teacher[..., 20:] = float("-inf")
+    # Also exercise FP32 probability underflow where exp(log_p) flushes to 0.0.
+    teacher[..., 18:20] = -1000.0
+    student[..., 18:20] = float("-inf")
+
+    student.requires_grad_(True)
+    actual = vocab_parallel_kl_div(student, teacher, temperature)
+    assert torch.isfinite(actual).all()
+
+    ref_student = student[..., :18].detach().clone().requires_grad_(True)
+    expected = reference_kl(ref_student, teacher[..., :18], temperature)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+    actual.sum().backward()
+    expected.sum().backward()
+    assert torch.isfinite(student.grad).all()
+    torch.testing.assert_close(student.grad[..., :18], ref_student.grad, rtol=1e-5, atol=1e-6)
+    assert torch.count_nonzero(student.grad[..., 18:]) == 0
+
+    # Zero KL when student and teacher match, including masked -inf entries.
+    same = vocab_parallel_kl_div(teacher.detach().clone(), teacher, temperature)
+    torch.testing.assert_close(same, torch.zeros_like(same), rtol=0, atol=1e-6)
+
+    # NaN inputs must still propagate NaN, and p > 0 with student == -inf must give +inf.
+    nan_teacher = teacher.clone()
+    nan_teacher[0, 0, 0] = float("nan")
+    assert torch.isnan(vocab_parallel_kl_div(student.detach(), nan_teacher, temperature)[0, 0])
+
+    inf_student = student.detach().clone()
+    inf_student[0, 0, 0] = float("-inf")
+    assert torch.isinf(vocab_parallel_kl_div(inf_student, teacher, temperature)[0, 0])
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_vocab_shards_masked_neg_inf_match_full_vocabulary(tp):
+    if torch.distributed.get_world_size() < tp:
+        pytest.skip(f"Requires {tp} ranks")
+    Utils.destroy_model_parallel()
+    Utils.initialize_model_parallel(tensor_model_parallel_size=tp)
+    group = parallel_state.get_tensor_model_parallel_group()
+    torch.manual_seed(456)
+    full_student = torch.randn(4, 2, 32, device="cuda", dtype=torch.float32)
+    full_teacher = torch.randn(4, 2, 32, device="cuda", dtype=torch.float32)
+    # Mask padded vocabulary tail that falls on the last TP rank.
+    full_student[..., 26:] = float("-inf")
+    full_teacher[..., 26:] = float("-inf")
+
+    local_student = (
+        full_student.detach().chunk(tp, dim=-1)[group.rank()].contiguous().requires_grad_()
+    )
+    local_teacher = full_teacher.chunk(tp, dim=-1)[group.rank()].contiguous()
+    actual = vocab_parallel_kl_div(local_student, local_teacher, 1.5, group)
+
+    ref_student = full_student[..., :26].detach().clone().requires_grad_()
+    expected = reference_kl(ref_student, full_teacher[..., :26], 1.5)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+
+    actual.sum().backward()
+    expected.sum().backward()
+    full_expected_grad = torch.zeros_like(full_student)
+    full_expected_grad[..., :26] = ref_student.grad
+    torch.testing.assert_close(
+        local_student.grad, full_expected_grad.chunk(tp, dim=-1)[group.rank()], atol=2e-6, rtol=2e-5
+    )
