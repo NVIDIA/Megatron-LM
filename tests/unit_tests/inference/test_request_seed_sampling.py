@@ -251,3 +251,54 @@ def test_triton_only_required_for_seeded_sampling(monkeypatch, seed):
     else:
         with pytest.raises(ImportError, match="requires Triton"):
             TorchSampling.sample_from_logits(logits, 1.0, 0, 0.0, **kwargs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("layout", ["sliced", "transposed"])
+def test_fill_request_seed_noise_respects_non_contiguous_strides(layout):
+    pytest.importorskip("triton")
+    from megatron.core.inference.sampling.request_seed_noise import fill_request_seed_noise
+
+    seeds = [42, None, 99]
+    positions = [7, 8, 13]
+    vocab = 128
+
+    ref = torch.full((len(seeds), vocab), -1.0, device="cuda", dtype=torch.float32)
+    fill_request_seed_noise(ref, seeds, positions)
+
+    if layout == "sliced":
+        backing = torch.full((len(seeds) + 2, vocab * 2), -1.0, device="cuda", dtype=torch.float32)
+        view = backing[: len(seeds), :vocab]
+        assert not view.is_contiguous()
+        fill_request_seed_noise(view, seeds, positions)
+        torch.testing.assert_close(view, ref, rtol=0, atol=0)
+        # Region outside the sliced view must remain completely untouched.
+        assert torch.equal(backing[:, vocab:], torch.full_like(backing[:, vocab:], -1.0))
+        assert torch.equal(
+            backing[len(seeds) :, :], torch.full_like(backing[len(seeds) :, :], -1.0)
+        )
+    else:
+        backing = torch.full((vocab, len(seeds)), -1.0, device="cuda", dtype=torch.float32)
+        view = backing.t()
+        assert not view.is_contiguous()
+        fill_request_seed_noise(view, seeds, positions)
+        torch.testing.assert_close(view, ref, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fill_request_seed_noise_validation_and_empty():
+    pytest.importorskip("triton")
+    from megatron.core.inference.sampling.request_seed_noise import fill_request_seed_noise
+
+    with pytest.raises(ValueError, match="2D"):
+        fill_request_seed_noise(torch.zeros(8, device="cuda"), [1])
+    with pytest.raises(ValueError, match="seeds length"):
+        fill_request_seed_noise(torch.zeros((3, 16), device="cuda"), [1, 2])
+    with pytest.raises(ValueError, match="positions length"):
+        fill_request_seed_noise(torch.zeros((2, 16), device="cuda"), [1, 2], [0])
+
+    # Empty batch or vocab tensors should return cleanly without launching an empty grid.
+    empty_batch = torch.empty((0, 16), device="cuda", dtype=torch.float32)
+    fill_request_seed_noise(empty_batch, [], [])
+    empty_vocab = torch.empty((2, 0), device="cuda", dtype=torch.float32)
+    fill_request_seed_noise(empty_vocab, [1, 2], [0, 1])
