@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from functools import partial
 from typing import Callable, Dict, List, Optional, Union
@@ -439,7 +439,11 @@ def _update_router_qb_beta(
     qb_beta_count_list = []
     for model_chunk in model:
         for module in get_attr_wrapped_model(model_chunk, 'modules')():
-            if getattr(module, 'qb_beta_accum', None) is not None and module.training:
+            if (
+                getattr(module, 'qb_beta_accum', None) is not None
+                and module.training
+                and not getattr(module, 'frozen_expert_bias', False)
+            ):
                 qb_beta_list.append(module.qb_beta)
                 qb_beta_accum_list.append(module.qb_beta_accum)
                 qb_beta_count_list.append(module.qb_beta_count)
@@ -448,19 +452,31 @@ def _update_router_qb_beta(
         return
 
     stacked_beta = torch.stack(qb_beta_list, dim=0)
-    local_avg_list = [
-        accum / count.clamp(min=1).to(accum.dtype)
-        for accum, count in zip(qb_beta_accum_list, qb_beta_count_list)
-    ]
-    stacked_local_avg = torch.stack(local_avg_list, dim=0)
+    stacked_accum = torch.stack(qb_beta_accum_list, dim=0)
+    stacked_count = torch.stack(qb_beta_count_list, dim=0).reshape(len(qb_beta_list))
 
-    torch.distributed.all_reduce(
-        stacked_local_avg, op=torch.distributed.ReduceOp.AVG, group=dp_cp_group
+    should_reduce = (
+        dp_cp_group.size() > 1
+        if dp_cp_group is not None
+        else (torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1)
     )
+    if should_reduce:
+        torch.distributed.all_reduce(
+            stacked_accum, op=torch.distributed.ReduceOp.SUM, group=dp_cp_group
+        )
+        torch.distributed.all_reduce(
+            stacked_count, op=torch.distributed.ReduceOp.SUM, group=dp_cp_group
+        )
+
+    has_observations = stacked_count > 0
+    stacked_global_avg = stacked_accum / stacked_count.clamp(min=1).to(
+        stacked_accum.dtype
+    ).unsqueeze(-1)
 
     ema = config.moe_router_quantile_balancing_ema
-    stacked_new_beta = ema * stacked_beta + (1.0 - ema) * stacked_local_avg
+    stacked_new_beta = ema * stacked_beta + (1.0 - ema) * stacked_global_avg
     stacked_new_beta = stacked_new_beta - stacked_new_beta.mean(dim=-1, keepdim=True)
+    stacked_new_beta = torch.where(has_observations.unsqueeze(-1), stacked_new_beta, stacked_beta)
 
     for qb_beta, new_beta in zip(qb_beta_list, stacked_new_beta):
         qb_beta.copy_(new_beta)
