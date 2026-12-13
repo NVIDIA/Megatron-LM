@@ -2976,6 +2976,7 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         self.kept_packed_seq_params.discard("cp_partition_route")
         self.kept_packed_seq_params.discard("cp_scatter_cache")
         self.kept_packed_seq_params.discard("cp_singleton_group")
+        self.kept_packed_seq_params.discard("memt_layout")
         # Runtime groups belong to MCore layout conversion and CP binding, not TE's forward API.
         self.kept_packed_seq_params.difference_update({"cp_group", "local_cp_size", "tp_cp_group"})
 
