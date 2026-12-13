@@ -129,26 +129,33 @@ def validate_overlap_schedule(model):
             "overlap_moe_expert_parallel_comm with HybridModel does not support "
             "recompute_granularity='full' yet."
         )
-    # The schedule calls physical layers directly. HybridStack.forward owns CP
-    # layout conversions and the packed metadata for chunkwise linear layers.
     decoder = model.decoder
     # A dynamic microbatch can use multiple CP ranks even when the static group has size 1.
     may_use_multi_rank_cp = config.dynamic_context_parallel or decoder.cp_group.size() > 1
-    if may_use_multi_rank_cp and any(
-        layout != decoder.boundary_layout for layout in decoder.layer_cp_layouts
-    ):
+    _validate_stack_cp_layouts(decoder, may_use_multi_rank_cp, "HybridModel")
+    if getattr(model, "mtp_process", False):
+        _validate_mtp_overlap_schedule(model, may_use_multi_rank_cp)
+
+
+def _validate_stack_cp_layouts(stack, may_use_multi_rank_cp, owner):
+    """Reject CP handling that HybridStack.forward does and the schedule does not.
+
+    The schedule calls physical layers directly. HybridStack.forward owns CP layout
+    conversions and the packed metadata for chunkwise linear layers.
+    """
+    if not may_use_multi_rank_cp:
+        return
+    if any(layout != stack.boundary_layout for layout in stack.layer_cp_layouts):
         raise ValueError(
-            "overlap_moe_expert_parallel_comm with HybridModel does not support mixed "
+            f"overlap_moe_expert_parallel_comm with {owner} does not support mixed "
             "context-parallel layouts (linear_cp_layout != attention_cp_layout with "
             "context_parallel_size > 1)."
         )
-    if may_use_multi_rank_cp and decoder._has_linear_layer_with_chunkwise_cp:
+    if stack._has_linear_layer_with_chunkwise_cp:
         raise ValueError(
-            "overlap_moe_expert_parallel_comm with HybridModel does not support "
+            f"overlap_moe_expert_parallel_comm with {owner} does not support "
             "linear_cp_mode='chunkwise' with context_parallel_size > 1."
         )
-    if getattr(model, "mtp_process", False):
-        _validate_mtp_overlap_schedule(model, may_use_multi_rank_cp)
 
 
 def _validate_mtp_overlap_schedule(model, may_use_multi_rank_cp):
@@ -158,6 +165,12 @@ def _validate_mtp_overlap_schedule(model, may_use_multi_rank_cp):
         raise ValueError(
             "overlap_moe_expert_parallel_comm with HybridModel MTP does not support "
             "freeze_base_model_for_mtp or mtp_loss_early_backward."
+        )
+    # Hidden-state mixing runs in MultiTokenPredictionBlock.forward. Core rejects it only
+    # for an explicit mtp_num_layers > 1, and HybridModel can infer the depths later.
+    if config.mtp_hsm:
+        raise ValueError(
+            "overlap_moe_expert_parallel_comm with HybridModel MTP does not support mtp_hsm."
         )
     # The schedule shares one rotary embedding between the decoder and MTP.
     if model.hybrid_layer_config_list is not None and model._decoder_uses_mla != (
@@ -176,6 +189,7 @@ def _validate_mtp_overlap_schedule(model, may_use_multi_rank_cp):
         )
     for mtp_layer in model.mtp.layers:
         stack = mtp_layer.mtp_model_layer
+        _validate_stack_cp_layouts(stack, may_use_multi_rank_cp, "HybridModel MTP")
         try:
             _split_hybrid_layers_for_overlap(stack.layers, stack.layer_config_list)
         except ValueError as error:

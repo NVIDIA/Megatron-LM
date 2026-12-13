@@ -509,6 +509,7 @@ def _mtp_overlap_model_stub(**config_overrides):
     config = dict(
         freeze_base_model_for_mtp=False,
         mtp_loss_early_backward=False,
+        mtp_hsm=False,
         attention_cp_layout="contiguous",
     )
     config.update(config_overrides)
@@ -523,7 +524,9 @@ def test_hybrid_mtp_overlap_accepts_scheduled_depths():
     validate_overlap_schedule(_mtp_overlap_model_stub())
 
 
-@pytest.mark.parametrize("flag", ["freeze_base_model_for_mtp", "mtp_loss_early_backward"])
+@pytest.mark.parametrize(
+    "flag", ["freeze_base_model_for_mtp", "mtp_loss_early_backward", "mtp_hsm"]
+)
 def test_hybrid_mtp_overlap_rejects_unscheduled_features(flag):
     """These features act outside the per-depth callables that the schedule runs."""
     with pytest.raises(ValueError, match=flag):
@@ -534,6 +537,32 @@ def test_hybrid_mtp_overlap_rejects_cp_layout_conversion():
     """MultiTokenPredictionBlock.prepare_cp_layout converts layouts outside the schedule."""
     model = _mtp_overlap_model_stub(static_cp_size=2, attention_cp_layout="zigzag")
     with pytest.raises(ValueError, match="attention_cp_layout"):
+        validate_overlap_schedule(model)
+
+
+@pytest.mark.parametrize("static_cp_size", [1, 2], ids=["cp1", "cp2"])
+@pytest.mark.parametrize(
+    "layer_cp_layouts, chunkwise, message",
+    [
+        (("zigzag",), False, "MTP does not support mixed context-parallel layouts"),
+        (("contiguous",), True, "MTP does not support linear_cp_mode='chunkwise'"),
+    ],
+    ids=["mixed_layout", "chunkwise"],
+)
+def test_hybrid_mtp_overlap_checks_mtp_stack_cp_layouts(
+    static_cp_size, layer_cp_layouts, chunkwise, message
+):
+    """MTP layer configs can differ from the decoder's, and the schedule skips their conversion."""
+    model = _mtp_overlap_model_stub(static_cp_size=static_cp_size)
+    stack = SimpleNamespace(
+        layers=[],
+        layer_config_list=[],
+        boundary_layout="contiguous",
+        layer_cp_layouts=layer_cp_layouts,
+        _has_linear_layer_with_chunkwise_cp=chunkwise,
+    )
+    model.mtp.layers = [SimpleNamespace(mtp_model_layer=stack)]
+    with pytest.raises(ValueError, match=message) if static_cp_size > 1 else nullcontext():
         validate_overlap_schedule(model)
 
 
@@ -573,6 +602,26 @@ def test_hybrid_mtp_overlap_rejects_depth_without_terminal_mlp():
             HybridModel(
                 config=_mtp_overlap_config(1),
                 hybrid_layer_pattern="[*E]/E*",
+                vocab_size=128,
+                max_sequence_length=16,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_hybrid_mtp_overlap_rejects_hidden_state_mixing_with_inferred_depths():
+    """The pattern sets two depths after TransformerConfig's mtp_num_layers > 1 check."""
+    if Utils.world_size < 2:
+        pytest.skip("Expert-parallel overlap requires at least two ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        config = _mtp_overlap_config(None, mtp_hsm=True)
+        with pytest.raises(ValueError, match="HybridModel MTP does not support mtp_hsm"):
+            HybridModel(
+                config=config,
+                hybrid_layer_pattern="[*E]/*E/*E",
                 vocab_size=128,
                 max_sequence_length=16,
                 pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
