@@ -73,6 +73,11 @@ def unwrap_checkpoint_state(state_dict: dict[str, Any]) -> dict[str, Any]:
     result = tree_map(
         lambda value: value.to_local() if isinstance(value, DTensor) else value, state_dict
     )
+    # nn.Module.state_dict() records each submodule's _version in the dict's _metadata
+    # attribute, and load_state_dict() hands it to _load_from_state_dict() for format
+    # upgrades. tree_map() builds a new dict without it, so copy it over, as
+    # nn.Module.load_state_dict() does when it copies the dict. We copy rather than
+    # unwrap in place so callers' state dicts keep their DTensors.
     if hasattr(state_dict, "_metadata"):
         result._metadata = state_dict._metadata
     return result
