@@ -59,7 +59,7 @@ from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
 from megatron.core.transformer.dot_product_attention import DotProductAttention
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.moe.moe_layer import MoELayer
@@ -208,7 +208,8 @@ def gemma4_dense_te_attention_unavailable_reason(
     Context parallelism needs TE attention: the local DotProductAttention does not implement it.
     Vision-language configs stay on the local ``Gemma4DotProductAttention``, which applies the
     attention masks their model passes (image blocks, padding, document boundaries). TE causal
-    attention would ignore those masks.
+    attention would ignore those masks. ``attention_backend=local`` also keeps the local attention,
+    as Megatron Core's GPT builder does, since it turns every TE backend off.
 
     Args:
         config: The dense transformer config, or None for the default spec.
@@ -219,6 +220,8 @@ def gemma4_dense_te_attention_unavailable_reason(
     """
     if not use_transformer_engine:
         return "Transformer Engine is not available"
+    if getattr(config, "attention_backend", None) in (AttnBackend.local, "local"):
+        return "attention_backend is local"
     if hasattr(config, "text_config"):
         return "vision-language models need the local attention for their attention masks"
     return None
@@ -246,7 +249,8 @@ def reject_gemma4_dense_document_masks(
 
     Raises:
         ValueError: If the mask hides the first token from a later one and the batch is not
-            packed in THD format.
+            packed in THD format. During CUDA graph capture, which cannot read the result on the
+            host, the check is a device-side assert instead.
     """
     thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
     if attention_mask is None or thd or attention_mask.dim() < 3:
@@ -257,12 +261,16 @@ def reject_gemma4_dense_document_masks(
         torch.distributed.all_reduce(
             hides_first_token, op=torch.distributed.ReduceOp.MAX, group=cp_group
         )
-    if hides_first_token:
-        raise ValueError(
-            "Gemma 4 dense models on Transformer Engine attention ignore attention_mask, so this "
-            "mask, which hides earlier tokens as reset_attention_mask or left padding does, would "
-            "have no effect. Set reset_attention_mask=False."
-        )
+    message = (
+        "Gemma 4 dense models on Transformer Engine attention ignore attention_mask, so this "
+        "mask, which hides earlier tokens as reset_attention_mask or left padding does, would "
+        "have no effect. Set reset_attention_mask=False."
+    )
+    if attention_mask.is_cuda and torch.cuda.is_current_stream_capturing():
+        # A CUDA graph cannot read the flag on the host, so check it on the device.
+        torch._assert_async(hides_first_token == 0, message)
+    elif hides_first_token:
+        raise ValueError(message)
 
 
 # ---------------------------------------------------------------------------

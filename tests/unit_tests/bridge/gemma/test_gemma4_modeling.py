@@ -68,7 +68,7 @@ from megatron.core.models.common.embeddings.rotary_pos_embedding import apply_ro
 from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import get_batch_on_this_cp_rank
 from megatron.training.config.instantiate_utils import instantiate
@@ -213,10 +213,11 @@ class TestGemma4LayerSpec:
         assert attention.submodules.core_attention is Gemma4DotProductAttention
 
     @pytest.mark.parametrize(
-        ("use_transformer_engine", "vision_language", "reason"),
+        ("use_transformer_engine", "fields", "reason"),
         [
             (False, {}, "Transformer Engine is not available"),
             (True, {}, None),
+            (True, {"attention_backend": AttnBackend.local}, "attention_backend is local"),
             (True, {"text_config": None}, "vision-language"),
             (
                 True,
@@ -231,10 +232,10 @@ class TestGemma4LayerSpec:
         ],
     )
     def test_gemma4_dense_te_attention_unavailable_reason(
-        self, use_transformer_engine, vision_language, reason
+        self, use_transformer_engine, fields, reason
     ):
         got = gemma4_dense_te_attention_unavailable_reason(
-            _config(**vision_language), use_transformer_engine
+            _config(**fields), use_transformer_engine
         )
 
         if reason is None:
@@ -268,6 +269,25 @@ class TestGemma4LayerSpec:
                 reject_gemma4_dense_document_masks(mask[None], packed_seq_params)
         else:
             reject_gemma4_dense_document_masks(mask[None], packed_seq_params)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+    def test_reject_gemma4_dense_document_masks_under_cuda_graph_capture(self):
+        """A causal mask passes inside CUDA graph capture, which cannot read a flag on the host."""
+        tokens = torch.tensor([10, 0, 20, 21], device="cuda")
+        mask, _, _ = _get_ltor_masks_and_position_ids(
+            tokens,
+            eod_token=0,
+            reset_position_ids=False,
+            reset_attention_mask=False,
+            eod_mask_loss=False,
+            create_attention_mask=True,
+        )
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            reject_gemma4_dense_document_masks(mask[None], None)
+        graph.replay()
+        torch.cuda.synchronize()
 
     def test_double_wide_mlp_only_applies_to_shared_kv_layers(self, monkeypatch):
         mlp_builders = []

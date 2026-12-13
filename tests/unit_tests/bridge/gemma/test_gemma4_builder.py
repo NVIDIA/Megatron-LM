@@ -42,6 +42,7 @@ from megatron.bridge.models.gemma.gemma4_config import (
 from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.gemma.modeling_gemma4.model import Gemma4OutputLayer
 from megatron.core.activations import fast_gelu
+from megatron.core.transformer.enums import AttnBackend
 from megatron.training.models.gpt import GPTModelBuilder
 
 pytestmark = pytest.mark.unit
@@ -328,6 +329,15 @@ class TestGemma4DenseModelBuilder:
 
         with patch(f"{_BUILDER}.HAVE_TE", False):
             with pytest.raises(NotImplementedError, match="Transformer Engine is not available"):
+                Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
+
+    def test_rejects_context_parallelism_with_local_attention_backend(self, model_config):
+        """attention_backend=local keeps the local attention, even with TE installed."""
+        model_config.transformer.context_parallel_size = 2
+        model_config.transformer.attention_backend = AttnBackend.local
+
+        with patch(f"{_BUILDER}.HAVE_TE", True):
+            with pytest.raises(NotImplementedError, match="attention_backend is local"):
                 Gemma4DenseModelBuilder(model_config).build_model(pg_collection="pgs")
 
     def test_builds_context_parallel_model_with_te_attention(self, model_config):
