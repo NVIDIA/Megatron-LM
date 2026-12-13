@@ -23,6 +23,7 @@ assumes canonical ``Shard(0)`` offsets and silently corrupts the checkpoint.
 """
 
 import os
+from typing import Any
 
 import torch
 import torch.distributed.checkpoint as dcp
@@ -46,7 +47,7 @@ __all__ = ["save_checkpoint", "load_checkpoint"]
 
 
 def wrap_checkpoint_state(
-    model_state_dict: dict, optimizer_state_dict: dict | None = None
+    model_state_dict: dict[str, Any], optimizer_state_dict: dict[str, Any] | None = None
 ) -> None:
     """Prepare detached DTensor views for DCP from state collected with ``keep_vars=True``."""
     for key, parameter in model_state_dict.items():
@@ -67,7 +68,7 @@ def wrap_checkpoint_state(
             )
 
 
-def unwrap_checkpoint_state(state_dict: dict) -> dict:
+def unwrap_checkpoint_state(state_dict: dict[str, Any]) -> dict[str, Any]:
     """Return local state while preserving module version metadata."""
     result = tree_map(
         lambda value: value.to_local() if isinstance(value, DTensor) else value, state_dict
