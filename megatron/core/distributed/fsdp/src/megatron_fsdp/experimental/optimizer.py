@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -14,6 +14,7 @@
 
 """Optimizer adapter for the minimal Megatron-FSDP path."""
 
+from functools import wraps
 from itertools import chain
 from typing import Any, NamedTuple
 
@@ -32,26 +33,58 @@ def init_optimizer_state(optimizer: torch.optim.Optimizer) -> None:
     optimizer state via torch's ``_init_optim_state``, but that assigns a parameter-dtype gradient.
     A Megatron-FSDP sharded parameter advertises the FSDP gradient dtype through ``grad_dtype``,
     which differs from the (main-weight) parameter dtype under mixed precision, and rejects a
-    mismatched gradient. So initialize the state here with a ``grad_dtype``-matched zero gradient;
-    the subsequent load overwrites it. This is a no-op once the state exists (for example after a
-    training step).
+    mismatched gradient. So initialize any missing state entries here with a ``grad_dtype``-matched
+    zero gradient under zeroed ``lr`` and ``weight_decay`` so model weights, existing optimizer
+    state, and pre-existing gradients remain untouched. This is a no-op once every parameter
+    already has non-empty optimizer state.
 
     TODO: this function becomes unnecessary once torch's ``_init_optim_state`` honors a parameter's
     ``grad_dtype`` when it allocates the placeholder gradient (``torch.zeros_like(param)`` in
     ``torch/distributed/checkpoint/state_dict.py``); an upstream issue is being filed.
 
     Args:
-        optimizer: Optimizer whose (possibly empty) state should be materialized.
+        optimizer: Optimizer whose (possibly empty or partially initialized) state should be
+            materialized.
     """
-    if optimizer.state:
+    missing_params = [
+        param
+        for group in optimizer.param_groups
+        for param in group["params"]
+        if not optimizer.state.get(param)
+    ]
+    if not missing_params:
         return
-    for group in optimizer.param_groups:
-        for param in group["params"]:
-            if param.grad is None:
-                grad_dtype = getattr(param, "grad_dtype", None) or param.dtype
-                param.grad = torch.zeros_like(param, dtype=grad_dtype)
-    optimizer.step()
-    optimizer.zero_grad()
+
+    saved_group_hyperparams: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    saved_grads: list[tuple[torch.nn.Parameter, torch.Tensor | None]] = []
+    missing_set = set(missing_params)
+
+    try:
+        for group in optimizer.param_groups:
+            saved: dict[str, Any] = {}
+            for key in ("lr", "weight_decay"):
+                if key in group:
+                    value = group[key]
+                    saved[key] = value
+                    group[key] = torch.zeros_like(value) if isinstance(value, torch.Tensor) else 0.0
+            saved_group_hyperparams.append((group, saved))
+
+        for group in optimizer.param_groups:
+            for param in group["params"]:
+                saved_grads.append((param, param.grad))
+                if param in missing_set:
+                    grad_dtype = getattr(param, "grad_dtype", None) or param.dtype
+                    param.grad = torch.zeros_like(param, dtype=grad_dtype)
+                else:
+                    # Hide existing grads so already-initialized parameters are not stepped again.
+                    param.grad = None
+
+        optimizer.step()
+    finally:
+        for group, saved in saved_group_hyperparams:
+            group.update(saved)
+        for param, original_grad in saved_grads:
+            param.grad = original_grad
 
 
 def fully_shard_optimizer(
@@ -102,9 +135,16 @@ def fully_shard_optimizer(
 
     casted_grads: list[CastedGrad] = []
 
+    def restore_casted_grads() -> None:
+        """Restore every temporarily cast gradient and its advertised ``grad_dtype``."""
+        while casted_grads:
+            parameter, original_grad = casted_grads.pop()
+            set_grad(parameter, original_grad)
+
     def step_pre_hook(
         hooked_optimizer: torch.optim.Optimizer, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> None:
+        """Cast mismatched FSDP sharded gradients to parameter dtype before ``step()``."""
         closure = kwargs.get("closure")
         if closure is None and len(args) > 1:
             closure = args[1]
@@ -116,30 +156,33 @@ def fully_shard_optimizer(
                 "fully_shard_optimizer does not support optimizer.step closures."
             )
         assert not casted_grads
-        for group in hooked_optimizer.param_groups:
-            for parameter in group["params"]:
-                if not isinstance(parameter, nn.Parameter):
-                    raise TypeError(
-                        "fully_shard_optimizer expected optimizer param groups to contain "
-                        f"nn.Parameter values, got {type(parameter)!r}."
-                    )
-                if precision_aware or get_containing_parameter_group(parameter) is None:
-                    continue
-                if parameter.grad is None:
-                    continue
-                if parameter.grad.dtype == parameter.dtype:
-                    continue
+        try:
+            for group in hooked_optimizer.param_groups:
+                for parameter in group["params"]:
+                    if not isinstance(parameter, nn.Parameter):
+                        raise TypeError(
+                            "fully_shard_optimizer expected optimizer param groups to contain "
+                            f"nn.Parameter values, got {type(parameter)!r}."
+                        )
+                    if precision_aware or get_containing_parameter_group(parameter) is None:
+                        continue
+                    if parameter.grad is None:
+                        continue
+                    if parameter.grad.dtype == parameter.dtype:
+                        continue
 
-                casted_grads.append(CastedGrad(parameter, parameter.grad))
-                set_grad(parameter, parameter.grad.to(dtype=parameter.dtype))
+                    casted_grads.append(CastedGrad(parameter, parameter.grad))
+                    set_grad(parameter, parameter.grad.to(dtype=parameter.dtype))
+        except BaseException:
+            restore_casted_grads()
+            raise
 
     def step_post_hook(
         hooked_optimizer: torch.optim.Optimizer, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> None:
+        """Restore original gradients and refresh compute weights after ``step()``."""
         del args, kwargs
-        for parameter, original_grad in casted_grads:
-            set_grad(parameter, original_grad)
-        casted_grads.clear()
+        restore_casted_grads()
 
         sync_model_weights_from_main_weights(
             chain.from_iterable(group["params"] for group in hooked_optimizer.param_groups)
@@ -147,3 +190,16 @@ def fully_shard_optimizer(
 
     optimizer.register_step_pre_hook(step_pre_hook)
     optimizer.register_step_post_hook(step_post_hook)
+
+    orig_step = optimizer.step
+
+    @wraps(orig_step)
+    def step_with_grad_restore(*args: Any, **kwargs: Any) -> Any:
+        """Ensure temporarily cast grads are restored even if ``step()`` raises."""
+        try:
+            return orig_step(*args, **kwargs)
+        except BaseException:
+            restore_casted_grads()
+            raise
+
+    optimizer.step = step_with_grad_restore
