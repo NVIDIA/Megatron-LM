@@ -1075,6 +1075,7 @@ class PagedStashRunner:
         # each layer.
         seen_cfg_ids = set()
         self._configs_to_sync_moe_paged_stash = []
+        self._saved_router_state: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         def _track_cfg(c):
             if c is None or not hasattr(c, 'moe_paged_stash'):
@@ -1120,13 +1121,8 @@ class PagedStashRunner:
             if qb_logit_span is not None:
                 qb_logit_span.zero_()
 
-    def _reset_moe_router_state(self) -> None:
-        """Discard all per-step MoE router accumulators and metrics from a failed attempt.
-
-        Every tensor buffer is zeroed in place so CUDA graph captures keep valid addresses.
-        """
-        self._reset_qb_histograms()
-
+    def _iter_moe_router_candidates(self) -> list:
+        """Return deduplicated router and model modules that may hold MoE router state."""
         seen_ids: set[int] = set()
         candidates = []
         for mlp in self.moe_layers + self.megakernel_moe_layers:
@@ -1144,8 +1140,35 @@ class PagedStashRunner:
                     if id(module) not in seen_ids:
                         seen_ids.add(id(module))
                         candidates.append(module)
+        return candidates
 
-        for module in candidates:
+    def _snapshot_moe_router_state(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Snapshot persistent MoE router buffers mutated by finalize_model_grads."""
+        saved: list[tuple[torch.Tensor, torch.Tensor]] = []
+        seen_tensor_ids: set[int] = set()
+        with torch.no_grad():
+            for module in self._iter_moe_router_candidates():
+                for attr in ('expert_bias', 'qb_beta', 'qb_bin_bounds'):
+                    tensor = getattr(module, attr, None)
+                    if isinstance(tensor, torch.Tensor) and id(tensor) not in seen_tensor_ids:
+                        seen_tensor_ids.add(id(tensor))
+                        saved.append((tensor, tensor.detach().clone()))
+        return saved
+
+    def _reset_moe_router_state(self) -> None:
+        """Restore persistent router state and discard per-step accumulators/metrics on rerun.
+
+        Every tensor buffer is updated in place so CUDA graph captures keep valid addresses.
+        """
+        saved_router_state = getattr(self, '_saved_router_state', None)
+        if saved_router_state:
+            with torch.no_grad():
+                for tensor, snapshot in saved_router_state:
+                    tensor.copy_(snapshot)
+
+        self._reset_qb_histograms()
+
+        for module in self._iter_moe_router_candidates():
             local_tokens = getattr(module, 'local_tokens_per_expert', None)
             if local_tokens is not None:
                 local_tokens.zero_()
@@ -1382,6 +1405,7 @@ class PagedStashRunner:
             if hasattr(mlp, 'token_dispatcher')
             and hasattr(mlp.token_dispatcher._comm_manager, 'moe_expert_rank_capacity_factor')
         ]
+        self._saved_router_state = self._snapshot_moe_router_state() if training else []
         num_tries = 0
         try:
             while True:
@@ -1450,6 +1474,7 @@ class PagedStashRunner:
                 ), f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
                 self.prepare_for_rerun(is_training=training)
         finally:
+            self._saved_router_state = []
             # Always restore capacity factors and moe_paged_stash so the next step starts
             # with the original static dispatch budget even if a retry raises an exception.
             for comm_manager, capacity_factor in saved_capacity_factors:
