@@ -21,15 +21,9 @@ def _config(**kwargs):
 
 
 @pytest.fixture
-def modelopt_plugin(monkeypatch):
-    """Replace only the optional plugin boundary for lifecycle tests."""
-    names = [
-        "modelopt",
-        "modelopt.torch",
-        "modelopt.torch.opt",
-        "modelopt.torch.opt.plugins",
-        "modelopt.torch.opt.plugins.mcore_dist_checkpointing",
-    ]
+def modelopt_checkpointing(monkeypatch):
+    """Replace optional ModelOpt detection and the Core checkpoint API boundary."""
+    names = ["modelopt", "modelopt.torch", "modelopt.torch.opt"]
     modules = {name: ModuleType(name) for name in names}
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -39,10 +33,12 @@ def modelopt_plugin(monkeypatch):
     modules["modelopt.torch.opt"].ModeloptStateManager = SimpleNamespace(
         is_converted=lambda model: getattr(model, "converted", False)
     )
-    plugin = modules[names[-1]]
-    plugin.save_sharded_modelopt_state = Mock()
-    plugin.restore_sharded_modelopt_state = Mock()
-    return plugin
+    core = ModuleType("megatron.core.post_training.modelopt.checkpointing")
+    monkeypatch.setitem(sys.modules, core.__name__, core)
+    core.save_sharded_modelopt_state = Mock()
+    core.restore_sharded_modelopt_state = Mock()
+    core.forget_modelopt_checkpoint_layout = Mock()
+    return core
 
 
 @pytest.mark.parametrize("modes,expected", [([("quantize", {})], True), ([("kd_loss", {})], False)])
@@ -70,9 +66,9 @@ def test_missing_required_modelopt_state_fails_early(tmp_path, monkeypatch):
         checkpoint.load_model_config(tmp_path)
 
 
-@pytest.mark.parametrize("fail_restore", [False, True])
+@pytest.mark.parametrize("failure", [None, "restore", "template", "load", "apply"])
 def test_restore_precedes_template_and_preserves_hooks(
-    tmp_path, monkeypatch, modelopt_plugin, fail_restore
+    tmp_path, monkeypatch, modelopt_checkpointing, failure
 ):
     config = _config(restore_modelopt_state=True)
     events = []
@@ -85,49 +81,75 @@ def test_restore_precedes_template_and_preserves_hooks(
     monkeypatch.setattr(
         checkpoint.dist_checkpointing, "load_content_metadata", lambda **kwargs: metadata
     )
-    group = object()
-    monkeypatch.setattr(
-        checkpoint.parallel_state, "get_data_parallel_group", lambda **kwargs: group
-    )
+    model = torch.nn.Module()
 
-    def restore(models, path, *, metadata):
+    def restore(models, path):
         assert path == tmp_path
-        assert metadata == {"singleton_local_shards": True, "dp_cp_group": group}
+        assert models == [model]
         events.append("restore")
-        if fail_restore:
+        if failure == "restore":
             raise RuntimeError("restore failed")
-        models[0].register_buffer("quantizer_range", torch.tensor(3.0))
+        model.register_buffer("quantizer_range", torch.tensor(3.0))
+        model.checkpoint_layout = "saved layout"
 
-    modelopt_plugin.restore_sharded_modelopt_state.side_effect = restore
+    def forget(models):
+        assert models == [model]
+        events.append("forget")
+        del model.checkpoint_layout
+
+    modelopt_checkpointing.forget_modelopt_checkpoint_layout.side_effect = forget
+    modelopt_checkpointing.restore_sharded_modelopt_state.side_effect = restore
 
     class Builder:
         def get_model(self, config, **kwargs):
-            models = [torch.nn.Module()]
+            models = [model]
             for hook in config.pre_wrap_hooks:
                 models = hook(models)
             events.append("wrap")
             return models
 
-    def template(models, metadata):
+    def template(models, content_metadata):
+        assert content_metadata == metadata
         assert models[0].quantizer_range.item() == 3.0
+        assert model.checkpoint_layout == "saved layout"
         events.append("template")
+        if failure == "template":
+            raise RuntimeError("template failed")
         return {"model": models[0].state_dict()}
 
+    def load(template, path):
+        assert model.checkpoint_layout == "saved layout"
+        events.append("load")
+        if failure == "load":
+            raise RuntimeError("load failed")
+        # A mismatched state exercises strict application failure after DCP returns.
+        if failure == "apply":
+            return {"model": {}}
+        return {"model": {"quantizer_range": torch.tensor(7.0)}}
+
     monkeypatch.setattr(checkpoint, "_model_state_dict", template)
-    monkeypatch.setattr(checkpoint.dist_checkpointing, "load", lambda template, path: template)
-    if fail_restore:
-        with pytest.raises(RuntimeError, match="restore failed"):
+    monkeypatch.setattr(checkpoint.dist_checkpointing, "load", load)
+    if failure:
+        match = "Missing key" if failure == "apply" else f"{failure} failed"
+        with pytest.raises(RuntimeError, match=match):
             checkpoint.load_megatron_model(Builder(), tmp_path)
-        assert events == ["restore"]
     else:
         checkpoint.load_megatron_model(Builder(), tmp_path)
-        assert events == ["restore", "user_hook", "wrap", "template"]
+        assert model.quantizer_range.item() == 7.0
+    if failure == "restore":
+        assert events == ["restore"]
+        modelopt_checkpointing.forget_modelopt_checkpoint_layout.assert_not_called()
+    else:
+        assert events[:4] == ["restore", "user_hook", "wrap", "template"]
+        assert events[-1] == "forget"
+        assert not hasattr(model, "checkpoint_layout")
+        modelopt_checkpointing.forget_modelopt_checkpoint_layout.assert_called_once_with([model])
     assert config.pre_wrap_hooks == original_hooks
 
 
 @pytest.mark.parametrize("converted,fail_save", [(False, False), (True, False), (True, True)])
 def test_tracker_requires_modelopt_state_save(
-    tmp_path, monkeypatch, modelopt_plugin, fail_save, converted
+    tmp_path, monkeypatch, modelopt_checkpointing, fail_save, converted
 ):
     config = BridgeHybridModelConfig(transformer=_config().transformer)
     config.builder = "megatron.training.models.hybrid.HybridModelBuilder"
@@ -157,7 +179,7 @@ def test_tracker_requires_modelopt_state_save(
         if fail_save:
             raise RuntimeError("ModelOpt save failed")
 
-    modelopt_plugin.save_sharded_modelopt_state.side_effect = save
+    modelopt_checkpointing.save_sharded_modelopt_state.side_effect = save
     if fail_save and converted:
         with pytest.raises(RuntimeError, match="ModelOpt save failed"):
             checkpoint.save_megatron_model([wrapper], tmp_path)
@@ -171,7 +193,7 @@ def test_tracker_requires_modelopt_state_save(
     assert not config.restore_modelopt_state
 
 
-def test_modelopt_virtual_chunks_rejected_before_save(tmp_path, modelopt_plugin):
+def test_modelopt_virtual_chunks_rejected_before_save(tmp_path, modelopt_checkpointing):
     model = torch.nn.Module()
     model.model_config = _config()
     model.converted = True

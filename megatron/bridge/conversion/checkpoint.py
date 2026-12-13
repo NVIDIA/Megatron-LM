@@ -214,7 +214,7 @@ def save_megatron_model(
     state.update(checkpoint_version=3.1, iteration=0)
     dist_checkpointing.save(state, str(iteration_dir))
     if has_modelopt_state:
-        from modelopt.torch.opt.plugins.mcore_dist_checkpointing import save_sharded_modelopt_state
+        from megatron.core.post_training.modelopt.checkpointing import save_sharded_modelopt_state
 
         save_sharded_modelopt_state(model, iteration_dir)
     _rank_zero_action(lambda: Path(get_checkpoint_tracker_filename(str(root))).write_text("0"))
@@ -270,18 +270,15 @@ def load_megatron_model(
     metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
     original_hooks = list(config.pre_wrap_hooks)
     if config.restore_modelopt_state:
-        from modelopt.torch.opt.plugins.mcore_dist_checkpointing import (
+        from megatron.core.post_training.modelopt.checkpointing import (
+            forget_modelopt_checkpoint_layout,
             restore_sharded_modelopt_state,
         )
 
         def restore_modelopt(chunks):
-            # The plugin restores both global modes and per-module extra state.
+            # Restore both global modes and per-module extra state.
             # Quantizers must exist before full tensor loading and DDP wrapping.
-            restore_metadata = dict(metadata or {})
-            restore_metadata["dp_cp_group"] = parallel_state.get_data_parallel_group(
-                with_context_parallel=True
-            )
-            restore_sharded_modelopt_state(chunks, checkpoint, metadata=restore_metadata)
+            restore_sharded_modelopt_state(chunks, checkpoint)
             return chunks
 
         config.pre_wrap_hooks = [restore_modelopt, *original_hooks]
@@ -289,8 +286,12 @@ def load_megatron_model(
         models = bridge.get_model(config, load_weights=False, **kwargs)
     finally:
         config.pre_wrap_hooks = original_hooks
-    template = _model_state_dict(models, metadata)
-    loaded = dist_checkpointing.load(template, str(checkpoint))
-    for i, model in enumerate(unwrap_model(models)):
-        model.load_state_dict(loaded["model" if len(models) == 1 else f"model{i}"], strict=True)
+    try:
+        template = _model_state_dict(models, metadata)
+        loaded = dist_checkpointing.load(template, str(checkpoint))
+        for i, model in enumerate(unwrap_model(models)):
+            model.load_state_dict(loaded["model" if len(models) == 1 else f"model{i}"], strict=True)
+    finally:
+        if config.restore_modelopt_state:
+            forget_modelopt_checkpoint_layout(unwrap_model(models))
     return models

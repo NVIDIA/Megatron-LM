@@ -16,6 +16,7 @@ from megatron.bridge.conversion.checkpoint import (
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.utils import unwrap_model
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
@@ -55,6 +56,7 @@ def test_modelopt_quantized_weights_and_ranges_round_trip(tmp_path_dist_ckpt):
 
     Utils.initialize_model_parallel(1, 1)
     try:
+        model_parallel_cuda_manual_seed(123)
         bridge = AutoBridge.from_hf_config(
             LlamaConfig(
                 architectures=["LlamaForCausalLM"],
