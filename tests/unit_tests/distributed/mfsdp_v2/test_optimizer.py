@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Partial, Replicate, Shard
+from torch.distributed.tensor import DTensor, Partial, Replicate, Shard, distribute_tensor
 from transformer_engine.pytorch.optimizers import FusedAdam
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -17,6 +17,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard_optimizer,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.mixed_precision import MixedPrecisionPolicy
+from megatron.core.optimizer.fully_sharded_optimizer import clip_sharded_parameter_grads
 
 
 class TinyModel(nn.Module):
@@ -203,3 +204,52 @@ def test_optimizer_post_step_syncs_once_per_parameter_group(distributed_setup, m
         assert all(sync_count == step for sync_count in sync_counts.values())
         optimizer.step()
         assert all(sync_count == step + 1 for sync_count in sync_counts.values())
+
+
+def test_clip_sharded_grads_scales_owned_shards_and_skips_empty(distributed_setup):
+    """Clipping scales each local shard and leaves zero-element shards untouched."""
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size < 2:
+        pytest.skip("An empty ZeRO-3 shard needs at least two ranks.")
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    owned = nn.Parameter(torch.empty(world_size, device=device))
+    owned_values = torch.arange(1, world_size + 1, device=device, dtype=torch.float32)
+    owned.grad = distribute_tensor(owned_values, mesh, [Shard(0)])
+    # One element sharded across the whole mesh: only rank 0 owns it.
+    empty_owner = nn.Parameter(torch.empty(1, device=device))
+    empty_owner.grad = distribute_tensor(
+        torch.tensor([4.0], device=device), mesh, [Shard(0)]
+    )
+    total_norm = torch.tensor(10.0, device=device)
+
+    clip_sharded_parameter_grads([owned, empty_owner], 1.0, total_norm)
+
+    coefficient = 1.0 / (10.0 + 1.0e-6)
+    local_owned = owned.grad.to_local()
+    assert local_owned.numel() == 1
+    torch.testing.assert_close(
+        local_owned, torch.tensor([distributed_setup.rank + 1], device=device) * coefficient
+    )
+    local_empty = empty_owner.grad.to_local()
+    if distributed_setup.rank == 0:
+        torch.testing.assert_close(local_empty, torch.tensor([4.0], device=device) * coefficient)
+    else:
+        assert local_empty.numel() == 0
+
+    # A coefficient of one is a no-op, including for the rank that owns the single element.
+    before = owned.grad.to_local().clone()
+    clip_sharded_parameter_grads([owned, empty_owner], 1.0e9, total_norm)
+    torch.testing.assert_close(owned.grad.to_local(), before)
+
+
+def test_clip_sharded_grads_rejects_partial_gradients(distributed_setup):
+    """A Partial gradient is unreduced, so clipping it would scale the wrong value."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    parameter = nn.Parameter(torch.zeros(2, device=device))
+    parameter.grad = DTensor.from_local(torch.ones(2, device=device), mesh, [Partial()])
+
+    with pytest.raises(RuntimeError, match="Partial"):
+        clip_sharded_parameter_grads([parameter], 0.1, torch.tensor(10.0, device=device))
