@@ -416,9 +416,30 @@ class TestDeepepV2ManagerBound:
     def test_fixed_bound_rejects_more_tokens_before_communicating(self, monkeypatch):
         self.no_manager_all_reduce(monkeypatch)
         manager = self.make_manager(monkeypatch, moe_deepepv2_num_max_tokens_per_rank=4)
+        built = list(RecordingBuffer.calls)
 
         with pytest.raises(ValueError, match="got 6 tokens on this rank, more than"):
             self.dispatch(manager, 6)
+        assert RecordingBuffer.calls == built
+
+    @pytest.mark.parametrize("latent_size,hidden", [(None, 16), (8, 8)])
+    def test_fixed_bound_builds_the_buffer_with_the_dispatcher(
+        self, monkeypatch, latent_size, hidden
+    ):
+        manager = self.make_manager(
+            monkeypatch, moe_deepepv2_num_max_tokens_per_rank=32, moe_latent_size=latent_size
+        )
+
+        assert [name for name, _ in RecordingBuffer.calls] == ["check", "hint", "init"]
+        assert manager.buffer.init_kwargs["num_max_tokens_per_rank"] == 32
+        assert manager.buffer.init_kwargs["hidden"] == hidden
+        assert manager.buffer.init_kwargs["num_topk"] == 2
+
+    def test_without_a_fixed_bound_the_buffer_waits_for_the_first_dispatch(self, monkeypatch):
+        self.make_manager(monkeypatch)
+        self.make_manager(monkeypatch, moe_deepepv2_pad_uneven_dispatch_inputs=True)
+        self.make_manager(monkeypatch, moe_deepepv2_model_sets_num_max_tokens_per_rank=True)
+
         assert RecordingBuffer.calls == []
 
     def test_pad_uses_the_group_maximum(self, monkeypatch):
