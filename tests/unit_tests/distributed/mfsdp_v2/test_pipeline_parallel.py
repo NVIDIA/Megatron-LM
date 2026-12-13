@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Pipeline-parallel context-sharing test for MFSDP v2.
+"""Pipeline-parallel tests for MFSDP v2.
 
 ``virtual_pipeline_model_parallel_size > 1`` manifests as multiple model chunks
 on a rank, and ``wrap_model_chunks_with_ddp`` wraps each chunk in its own
@@ -8,8 +8,13 @@ on a rank, and ``wrap_model_chunks_with_ddp`` wraps each chunk in its own
 ``fully_shard_context`` around the whole per-chunk loop; each chunk's adapter
 joins it through ``current_fully_shard_context()`` instead of opening a second
 context, and the helper finalizes the shared context exactly once after the
-loop. This test drives the helper directly and asserts that all wrapped chunks
-share the same ``FsdpContext``.
+loop. ``test_shared_context_across_virtual_pipeline_chunks`` drives the helper
+directly and asserts that all wrapped chunks share the same ``FsdpContext``.
+
+The first and last stages each hold a copy of a tied embedding/output weight, and
+``finalize_model_grads`` all-reduces its gradient across them.
+``test_tied_embedding_gradients_sum_across_stages`` checks that sum when the two
+stages pack the weight differently.
 """
 
 from contextlib import nullcontext
@@ -24,6 +29,7 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataPa
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     GradientFinalizationMode,
     PrefetchOrder,
+    gradient_to_full_tensor,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.execution_order import (
     ExecutionEvent,
@@ -150,3 +156,75 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
                     torch.testing.assert_close(
                         parameter.grad, torch.full_like(parameter.grad, 4), rtol=0, atol=0
                     )
+
+
+_VOCAB_SIZE = 10
+_HIDDEN_SIZE = 8
+_BATCH_SIZE = 4
+
+
+class _TiedEmbeddingStage(nn.Module):
+    """A pipeline stage holding the tied embedding/output weight after a stage-specific layer.
+
+    The first and last stages give that layer different row counts, so the tied weight lands at a
+    different offset of each stage's parameter group, and each rank holds different rows of it.
+    """
+
+    def __init__(self, config: TransformerConfig, first_stage: bool) -> None:
+        super().__init__()
+        self.config = config
+        self.pre_process = first_stage
+        self.share_embeddings_and_output_weights = True
+        self.neighbor = nn.Linear(_HIDDEN_SIZE, 3 if first_stage else 5, bias=False)
+        self.weight = nn.Parameter(torch.randn(_VOCAB_SIZE, _HIDDEN_SIZE))
+
+    def shared_embedding_or_output_weight(self) -> nn.Parameter:
+        return self.weight
+
+    def forward(self, inputs: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:
+        # Weighting the logits gives every row of the tied weight a different gradient.
+        logits = inputs @ self.weight.t()
+        return (logits * coefficients).sum() + self.neighbor(inputs).sum()
+
+
+def _tied_stage_inputs(first_stage: bool, device: torch.device) -> tuple[torch.Tensor, ...]:
+    """Inputs for one stage, the same on every data-parallel rank."""
+    generator = torch.Generator().manual_seed(0 if first_stage else 1)
+    inputs = torch.randn(_BATCH_SIZE, _HIDDEN_SIZE, generator=generator)
+    coefficients = torch.randn(_BATCH_SIZE, _VOCAB_SIZE, generator=generator)
+    return inputs.to(device), coefficients.to(device)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="Requires at least 4 CUDA devices.")
+def test_tied_embedding_gradients_sum_across_stages(distributed_setup, process_group_collection):
+    """Both pipeline stages end up with the sum of the tied weight's per-stage gradients."""
+    device = distributed_setup.device
+    first_stage = process_group_collection.pp.rank() == 0
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=_HIDDEN_SIZE,
+        num_attention_heads=1,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.float32,
+    )
+    torch.manual_seed(0)
+    model = FullyShardedDataParallel(
+        config,
+        _mfsdp_v2_ddp_config(),
+        _TiedEmbeddingStage(config, first_stage).to(device),
+        fsdp_unit_modules=[_TiedEmbeddingStage],
+        pg_collection=process_group_collection,
+    )
+
+    with model.module.context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
+        model(*_tied_stage_inputs(first_stage, device)).backward()
+    finalize_model_grads([model], pg_collection=process_group_collection)
+
+    # d/dW sum((x @ W.T) * c) = c.T @ x. Every data-parallel rank sees the same inputs, so
+    # averaging over them leaves each stage's dense gradient, and the stages' gradients sum.
+    expected = torch.zeros(_VOCAB_SIZE, _HIDDEN_SIZE, device=device)
+    for stage_is_first in (True, False):
+        inputs, coefficients = _tied_stage_inputs(stage_is_first, device)
+        expected += coefficients.t() @ inputs
+    weight = model.module.shared_embedding_or_output_weight()
+    torch.testing.assert_close(gradient_to_full_tensor(weight), expected)

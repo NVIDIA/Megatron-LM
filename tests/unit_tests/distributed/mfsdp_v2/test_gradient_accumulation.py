@@ -15,7 +15,7 @@ import torch.distributed as dist
 import transformer_engine.pytorch as te
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Partial, Replicate, Shard
+from torch.distributed.tensor import Partial, Replicate, Shard
 from transformer_engine.common.recipe import MXFP8BlockScaling
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
@@ -27,6 +27,8 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
+    gradient_to_full_tensor,
+    parameter_to_full_tensor,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     FsdpParameterGroup,
@@ -430,18 +432,6 @@ def _forward_backward(model, inputs, node, *, sharded: bool) -> torch.Tensor:
     return loss.detach()
 
 
-def _full_tensor(tensor: DTensor) -> torch.Tensor:
-    # DTensor.full_tensor() assumes the standard Shard(0) sizes.
-    local = tensor.to_local().detach()
-    group = tensor.device_mesh.get_group()
-    local_rows = local.new_tensor([local.shape[0]], dtype=torch.int64)
-    rows_per_rank = local.new_empty((group.size(),), dtype=torch.int64)
-    dist.all_gather_into_tensor(rows_per_rank, local_rows, group=group)
-    shards = [local.new_empty((rows, *local.shape[1:])) for rows in rows_per_rank.tolist()]
-    dist.all_gather(shards, local, group=group)
-    return torch.cat(shards, dim=0)
-
-
 def test_multiple_backward_calls_match_baseline(distributed_setup):
     """Match dense losses, gradients, and updates with multiple backward calls per microbatch."""
     setup = distributed_setup
@@ -480,13 +470,13 @@ def test_multiple_backward_calls_match_baseline(distributed_setup):
                 context.finish_grad_sync()
             for parameter in module.parameters():
                 if sharded:
-                    gradients.append(_full_tensor(parameter.grad))
+                    gradients.append(gradient_to_full_tensor(parameter))
                 else:
                     dist.all_reduce(parameter.grad, op=dist.ReduceOp.AVG)
                     gradients.append(parameter.grad.detach().clone())
             optimizer.step()
             weights.extend(
-                _full_tensor(parameter) if sharded else parameter.detach().clone()
+                parameter_to_full_tensor(parameter) if sharded else parameter.detach().clone()
                 for parameter in module.parameters()
             )
         return losses, gradients, weights

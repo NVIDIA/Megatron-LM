@@ -28,8 +28,9 @@ local tensor. This module derives each shard's true position from the
 global element offset, and the buffer records this rank's owned element range -- and attaches those
 hooks. The derivation is pure rank-local arithmetic, so it needs no collective.
 
-The same packing means a sharded parameter cannot be gathered with ``DTensor.full_tensor()``.
-:func:`uneven_dtensor_to_full_tensor` gathers it through the buffer that backs it instead.
+The same packing means a sharded parameter or its gradient cannot be gathered with
+``DTensor.full_tensor()``. :func:`parameter_to_full_tensor` and :func:`gradient_to_full_tensor`
+gather them through the buffers that back them instead.
 """
 
 from typing import Any
@@ -47,12 +48,14 @@ from torch.distributed.tensor import DTensor, Replicate
 from .dbuffer import DBuffer
 from .layout import non_leading_numel
 from .module import FsdpModule
-from .parameter_group import get_containing_parameter_group
+from .parameter_group import FsdpParameterGroup, get_containing_parameter_group
 
 __all__ = [
     "attach_uneven_dtensor_metadata",
     "chunk_metadata_by_fqn",
-    "uneven_dtensor_to_full_tensor",
+    "copy_full_tensor_to_gradient",
+    "gradient_to_full_tensor",
+    "parameter_to_full_tensor",
 ]
 
 # Key of the per-parameter optimizer state in a torch DCP optimizer state dict.
@@ -145,20 +148,18 @@ def attach_uneven_dtensor_metadata(
     _attach_by_fqn(optimizer_state_dict[_OPTIMIZER_STATE_KEY], metadata_by_fqn)
 
 
-def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
+def parameter_to_full_tensor(parameter: nn.Parameter) -> torch.Tensor:
     """Gather a Megatron-FSDP sharded parameter into a full tensor.
 
-    Drop-in counterpart of the Megatron-FSDP v1 function of the same name, for parameters
-    sharded by :func:`~.fully_shard.fully_shard`. Each sharded parameter is a view of its
-    group's ``main_weight`` buffer, so this all-gathers that buffer and copies the parameter
-    out of it. The copy releases the gathered buffer, which holds the whole parameter group,
-    as soon as this function returns.
+    Each sharded parameter is a view of its group's ``main_weight`` buffer, so this all-gathers
+    that buffer and copies the parameter out of it. The copy releases the gathered buffer, which
+    holds the whole parameter group, as soon as this function returns.
 
-    This is a collective: every rank of the parameter's device mesh must call it, and every
-    rank receives the full tensor.
+    This is a collective: every rank of the parameter's device mesh must call it, and every rank
+    receives the full tensor.
 
     Args:
-        dtensor: A sharded parameter of a module sharded with ``fully_shard``, as bound on the
+        parameter: A sharded parameter of a module sharded with ``fully_shard``, as bound on the
             module between steps.
 
     Returns:
@@ -166,34 +167,73 @@ def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
         which may differ from the compute dtype.
 
     Raises:
-        TypeError: If ``dtensor`` is not a sharded parameter owned by Megatron-FSDP.
+        TypeError: If ``parameter`` is not a sharded parameter owned by Megatron-FSDP.
     """
-    if not isinstance(dtensor, DTensor):
-        raise TypeError(f"Input must be a DTensor, got {type(dtensor).__name__}.")
-    parameter_group = get_containing_parameter_group(dtensor)
-    if parameter_group is None:
-        raise TypeError(
-            "[Megatron-FSDP] uneven_dtensor_to_full_tensor() expects a sharded parameter owned "
-            "by Megatron-FSDP."
-        )
-    index = next(
-        (
-            index
-            for index, fsdp_parameter in enumerate(parameter_group.fsdp_parameters)
-            if fsdp_parameter.sharded is dtensor
-        ),
-        None,
-    )
-    if index is None:
-        raise TypeError(
-            "[Megatron-FSDP] uneven_dtensor_to_full_tensor() expects the sharded parameter, "
-            "not another tensor of its parameter group."
-        )
+    parameter_group, index = _locate_in_containing_parameter_group(parameter)
+    return _gather(parameter_group.main_weight, index)
 
-    main_weight = parameter_group.main_weight
-    # TODO: All-gather only this parameter, not the whole buffer, to avoid redundant communication
-    # when gathering every parameter of a group.
-    replicated = main_weight.redistribute((Replicate(),) * main_weight.mesh.ndim)
+
+def gradient_to_full_tensor(parameter: nn.Parameter) -> torch.Tensor:
+    """Gather the finalized gradient of a Megatron-FSDP sharded parameter into a full tensor.
+
+    Once gradients are finalized, the parameter's ``.grad`` is a view of its group's
+    ``pre_optimizer_main_grad`` buffer, so this all-gathers that buffer and copies the gradient
+    out of it. Call it after the gradients are finalized; before that, the buffer may hold a
+    partial or stale gradient.
+
+    This is a collective: every rank of the parameter's device mesh must call it, and every rank
+    receives the full tensor.
+
+    Args:
+        parameter: A sharded parameter of a module sharded with ``fully_shard``.
+
+    Returns:
+        The full gradient, with the dtype of the group's gradient buffer.
+
+    Raises:
+        TypeError: If ``parameter`` is not a sharded parameter owned by Megatron-FSDP.
+    """
+    parameter_group, index = _locate_in_containing_parameter_group(parameter)
+    assert parameter_group.pre_optimizer_main_grad is not None
+    return _gather(parameter_group.pre_optimizer_main_grad, index)
+
+
+def copy_full_tensor_to_gradient(parameter: nn.Parameter, full_tensor: torch.Tensor) -> None:
+    """Copy this rank's rows of a full gradient into a Megatron-FSDP sharded parameter's gradient.
+
+    The inverse of :func:`gradient_to_full_tensor`: it writes into the group's
+    ``pre_optimizer_main_grad`` buffer, which the finalized ``.grad`` views. It is rank-local and
+    needs no collective.
+
+    Args:
+        parameter: A sharded parameter of a module sharded with ``fully_shard``.
+        full_tensor: The full gradient, with the parameter's global shape.
+
+    Raises:
+        TypeError: If ``parameter`` is not a sharded parameter owned by Megatron-FSDP.
+    """
+    parameter_group, index = _locate_in_containing_parameter_group(parameter)
+    assert parameter_group.pre_optimizer_main_grad is not None
+    parameter_group.pre_optimizer_main_grad.copy_from(index, full_tensor)
+
+
+def _locate_in_containing_parameter_group(
+    parameter: nn.Parameter,
+) -> tuple[FsdpParameterGroup, int]:
+    """Return the parameter group that owns sharded ``parameter`` and its index there."""
+    parameter_group = get_containing_parameter_group(parameter)
+    if parameter_group is not None:
+        for index, fsdp_parameter in enumerate(parameter_group.fsdp_parameters):
+            if fsdp_parameter.sharded is parameter:
+                return parameter_group, index
+    raise TypeError("[Megatron-FSDP] Expected a sharded parameter owned by Megatron-FSDP.")
+
+
+def _gather(buffer: DBuffer, index: int) -> torch.Tensor:
+    """All-gather logical tensor ``index`` of ``buffer`` into a full tensor."""
+    # TODO: All-gather only this tensor, not the whole buffer, to avoid redundant communication
+    # when gathering every tensor of a group.
+    replicated = buffer.redistribute((Replicate(),) * buffer.mesh.ndim)
     return replicated.get_tensor_view(index).clone()
 
 
