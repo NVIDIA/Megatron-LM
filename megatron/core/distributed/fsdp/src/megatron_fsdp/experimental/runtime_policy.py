@@ -47,8 +47,9 @@ class RuntimePolicy:
 
     Schedules call post_backward() once after all microbatch backwards. Subsequent
     schedules must repeat the trace consistently across data-parallel ranks.
-    The first iteration must be a training forward/backward pass.
-    Evaluation mode is treated as forward-only and does not replay the training trace.
+    The FSDP root's training mode applies to its whole forward for prefetching.
+    An evaluation forward neither records nor replays the training trace, even
+    before the first training step. Child modules retain their own computation mode.
     Discard the context if recording fails.
     """
 

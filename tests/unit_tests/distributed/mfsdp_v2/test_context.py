@@ -11,7 +11,6 @@ from weakref import ref
 
 import pytest
 import torch
-import transformer_engine.pytorch as te
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Partial, Replicate, Shard
@@ -157,7 +156,10 @@ def test_recorded_execution_order(distributed_setup):
 
 
 @pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])
-def test_repeated_evaluation_between_training_steps(distributed_setup, prefetch_order):
+@pytest.mark.parametrize("train_child", [False, True], ids=["eval", "train_child"])
+def test_repeated_evaluation_between_training_steps(
+    distributed_setup, prefetch_order: PrefetchOrder, train_child: bool
+) -> None:
     """Repeated evaluation must leave the training execution order ready for backward."""
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
@@ -170,9 +172,16 @@ def test_repeated_evaluation_between_training_steps(distributed_setup, prefetch_
         fully_shard(model, mesh, _default_placements())
 
     inputs = torch.ones(2, 16, device=device)
+    # Validation before the first training step must not become part of the recording.
+    model.eval()
+    with torch.no_grad():
+        model(inputs)
+    model.train()
     model(inputs).sum().backward()
 
     model.eval()
+    if train_child:
+        model.layers[0].train()
     # Evaluation must leave the trace untouched with or without autograd enabled.
     with torch.no_grad():
         model(inputs)
@@ -182,6 +191,32 @@ def test_repeated_evaluation_between_training_steps(distributed_setup, prefetch_
     model.zero_grad(set_to_none=True)
     model(inputs).sum().backward()
     assert all(parameter.grad is not None for parameter in model.parameters())
+
+
+@pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])
+def test_training_with_eval_child(distributed_setup, prefetch_order: PrefetchOrder) -> None:
+    """An eval-mode layer still participates in its parent's forward and backward."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = MultiChildModel(dim=16, num_children=2).to(device)
+    for layer in model.layers:
+        nn.init.eye_(layer.weight)
+    with fully_shard_context(
+        FsdpContext(device=device, runtime_policy=RuntimePolicy(prefetch_order=prefetch_order))
+    ):
+        for layer in model.layers:
+            fully_shard(layer, mesh, _default_placements())
+        fully_shard(model, mesh, _default_placements())
+
+    inputs = torch.full((2, 16), float(distributed_setup.rank), device=device)
+    model(inputs).sum().backward()
+    model.zero_grad(set_to_none=True)
+    model.layers[0].eval()
+    model(inputs).sum().backward()
+
+    # Each row is rank + 1 after the bias. Average 2 * (rank + 1) across ranks.
+    grad = model.layers[0].weight.grad.full_tensor()
+    torch.testing.assert_close(grad, torch.full_like(grad, distributed_setup.world_size + 1))
 
 
 def test_registration_order_rejects_reordered_execution(distributed_setup):
@@ -521,6 +556,8 @@ def test_communication_stream_assignment(
 
 def test_delayed_wgrad_requires_explicit_grad_wait(distributed_setup):
     """Delayed weight gradients require explicit gradient synchronization."""
+    import transformer_engine.pytorch as te
+
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = te.Linear(16, 16, device=device, delay_wgrad_compute=True)

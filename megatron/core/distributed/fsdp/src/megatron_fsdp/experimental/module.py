@@ -285,33 +285,25 @@ class FsdpModule:
 
         if self.is_root():
             context.allgather_stream.wait_stream(context.current_stream())
+            # A child can be in eval mode during fine-tuning, or in train mode
+            # during evaluation. All hooks in this forward share one cursor.
+            context.in_eval_forward = not cast(nn.Module, self).training
 
-        event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD)
+        # Evaluation gathers on demand, even before the first training step.
+        # TODO: Use a separate forward-only order to overlap evaluation gathers.
+        # Only a recorded order includes activation recomputation.
+        use_order = not context.in_eval_forward and (
+            context.prefetch_order is PrefetchOrder.RECORDED or not is_recomputing
+        )
         order = context.execution_order
         recording = context.is_recording_execution_order
-
-        def should_prefetch() -> bool:
-            """Whether this forward hook can use the training trace for prefetch."""
+        prefetch = use_order and not recording
+        if use_order:
+            event = ExecutionEvent(cast(nn.Module, self), ExecutionEvent.Kind.PRE_FORWARD)
             if recording:
-                return False
-            # Evaluation usually runs forward only, so it needs a different execution
-            # order from the training trace, which includes backward events.
-            # Disabling prefetch may slow evaluation by losing all-gather/compute overlap.
-            # TODO: Use a separate forward-only execution order to restore that overlap.
-            if not cast(nn.Module, self).training:
-                return False
-            if context.prefetch_order is PrefetchOrder.RECORDED:
-                return True
-            # A REGISTRATION order has no recomputation events.
-            return not is_recomputing
-
-        prefetch = should_prefetch()
-        if recording:
-            # The first iteration is training. Include recomputation so replay
-            # prefetches its forward weight planes.
-            order.append(event)
-        elif prefetch:
-            order.expect(event)
+                order.append(event)
+            else:
+                order.expect(event)
 
         self.unshard(Phase.FORWARD, wait=True)
         if prefetch:
@@ -410,6 +402,8 @@ class FsdpModule:
             self.reshard()
         if self.phase is Phase.FORWARD:
             self.phase = Phase.RESTING
+        if self.context.in_eval_forward and self.is_root():
+            self.context.in_eval_forward = False
         torch.cuda.nvtx.range_pop()
 
     def reshard(self) -> None:

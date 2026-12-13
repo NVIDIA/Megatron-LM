@@ -108,6 +108,8 @@ class FsdpContext:
         self.autograd_completes_execution = runtime_policy.autograd_completes_execution
         self.use_symmetric_memory = runtime_policy.use_symmetric_memory
         self.execution_order = ExecutionOrder()
+        # The outermost FSDP module selects the trace for its entire forward.
+        self.in_eval_forward = False
         self.prefetch_order = runtime_policy.prefetch_order
         self._recording_execution_order = runtime_policy.prefetch_order is PrefetchOrder.RECORDED
         self._post_autograd_hook_registered = False
