@@ -134,6 +134,7 @@ def get_elastic_buffer(
     ``num_max_tokens_per_rank``, as DeepEP v2 requires. ``allow_hybrid_mode`` goes to both the
     size hint and the buffer. The cached buffer is rebuilt when the group or a setting changes,
     or when it is too small; a rebuild is collective, so every rank must request it together.
+    A call for the same group with another ``deterministic`` than the buffer's raises instead.
     """
     global _elastic_buffer, _elastic_buffer_settings, _elastic_buffer_log_num_sms
 
@@ -148,6 +149,19 @@ def get_elastic_buffer(
         num_topk=num_topk,
         allow_hybrid_mode=allow_hybrid_mode,
     )
+
+    if (
+        _elastic_buffer is not None
+        and _elastic_buffer.group == group
+        and _elastic_buffer_settings[2] != deterministic
+    ):
+        # Every dispatcher of a model reads deterministic from one config, so a mismatch is a
+        # configuration error; rebuilding would switch the algorithm of the other dispatchers.
+        raise ValueError(
+            f"The DeepEP v2 buffer of this group was built with deterministic="
+            f"{_elastic_buffer_settings[2]}, and a call asks for deterministic={deterministic}. "
+            "Set moe_deepepv2_deterministic to one value for every dispatcher of the group."
+        )
 
     settings = (allow_hybrid_mode, num_allocated_qps, deterministic)
     if (
