@@ -233,20 +233,23 @@ def reject_gemma4_dense_document_masks(
 
     Dense models on TE attention never read ``attention_mask``. That loses nothing for a causal
     mask or for padding at the end, but a mask that hides the first token from a later one, as
-    ``reset_attention_mask`` and left padding produce, would have no effect. Packed sequences keep
-    documents apart through ``packed_seq_params`` instead. Context-parallel ranks hold different
-    query rows, so they agree on the verdict over ``cp_group``.
+    ``reset_attention_mask`` and left padding produce, would have no effect. Packed sequences in
+    THD format keep documents apart through their ``cu_seqlens`` instead; other formats do not.
+    Context-parallel ranks hold different query rows, so they agree on the verdict over
+    ``cp_group``.
 
     Args:
         attention_mask: Megatron Core mask. In its query-by-key form, ``[b, 1, s_q, s_k]``, True
             hides a key; a ``[b, s]`` padding mask is not checked.
-        packed_seq_params: Document boundaries of a packed batch, or None.
+        packed_seq_params: Sequence metadata of the batch, or None.
         cp_group: Context-parallel group, whose ranks hold different query rows.
 
     Raises:
-        ValueError: If an unpacked batch's mask hides the first token from a later one.
+        ValueError: If the mask hides the first token from a later one and the batch is not
+            packed in THD format.
     """
-    if attention_mask is None or packed_seq_params is not None or attention_mask.dim() < 3:
+    thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+    if attention_mask is None or thd or attention_mask.dim() < 3:
         return
     hides_first_token = attention_mask[..., 0].any()
     if cp_group is not None and cp_group.size() > 1:

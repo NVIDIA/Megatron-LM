@@ -57,6 +57,7 @@ from megatron.bridge.models.gemma.modeling_gemma4.model import (
     gemma4_block_spec,
     gemma4_dense_te_attention_unavailable_reason,
     get_gemma4_layer_spec,
+    reject_gemma4_dense_document_masks,
     stack_gemma4_layer_masks,
     wire_gemma4_kv_sharing,
 )
@@ -65,6 +66,7 @@ from megatron.core.datasets.gpt_dataset import _get_ltor_masks_and_position_ids
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.common.embeddings.rotary_pos_embedding import apply_rotary_pos_emb
 from megatron.core.ops.norm.torch_norm import WrappedTorchNorm
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -239,6 +241,33 @@ class TestGemma4LayerSpec:
             assert got is None
         else:
             assert reason in got
+
+    @pytest.mark.parametrize(
+        ("packed_seq_params", "raises"),
+        [
+            (None, True),
+            (PackedSeqParams(qkv_format="sbhd", max_seqlen_q=4, max_seqlen_kv=4), True),
+            (PackedSeqParams(qkv_format="thd"), False),
+        ],
+        ids=["unpacked", "sbhd", "thd"],
+    )
+    def test_reject_gemma4_dense_document_masks(self, packed_seq_params, raises):
+        """Only THD packed sequences keep documents apart, so only they skip the mask check."""
+        tokens = torch.tensor([10, 0, 20, 21])  # 0 ends the first document
+        mask, _, _ = _get_ltor_masks_and_position_ids(
+            tokens,
+            eod_token=0,
+            reset_position_ids=False,
+            reset_attention_mask=True,
+            eod_mask_loss=False,
+            create_attention_mask=True,
+        )
+
+        if raises:
+            with pytest.raises(ValueError, match="reset_attention_mask"):
+                reject_gemma4_dense_document_masks(mask[None], packed_seq_params)
+        else:
+            reject_gemma4_dense_document_masks(mask[None], packed_seq_params)
 
     def test_double_wide_mlp_only_applies_to_shared_kv_layers(self, monkeypatch):
         mlp_builders = []
