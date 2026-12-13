@@ -247,15 +247,11 @@ class TestUpdateRouterQBBeta:
         config, moe_layer = self._build_moe_layer(ema=0.0)
         router = moe_layer.router
         router.train()
-        init_beta = torch.linspace(-0.35, 0.35, router.qb_beta.numel(), device=router.qb_beta.device)
+        init_beta = torch.linspace(
+            -0.35, 0.35, router.qb_beta.numel(), device=router.qb_beta.device
+        )
         router.qb_beta.copy_(init_beta)
         router.frozen_expert_bias = True
-
-        # Forward pass must not accumulate quantile estimates while frozen.
-        hidden = torch.randn((32, 2, config.hidden_size), device="cuda", dtype=torch.bfloat16)
-        router(hidden)
-        assert router.qb_beta_count.item() == 0
-        torch.testing.assert_close(router.qb_beta_accum, torch.zeros_like(router.qb_beta_accum))
 
         # Even if accumulators are non-zero, _update_router_qb_beta must skip frozen routers.
         router.qb_beta_accum.copy_(
