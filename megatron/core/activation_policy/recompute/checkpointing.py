@@ -152,7 +152,6 @@ def is_checkpointing():
     return IS_CHECKPOINTING
 
 
-_RECORDING_WITHOUT_OUTPUT = ContextVar("recording_without_output", default=False)
 _ACTIVATION_RECOMPUTE = ContextVar("activation_recompute", default=False)
 
 
@@ -199,6 +198,7 @@ class CheckpointFunction(torch.autograd.Function):
 
     # pylint: disable=missing-function-docstring
     @staticmethod
+    @_checkpointing_scope()
     def forward(
         ctx: Any,
         run_function: Callable[[Unpack[_Ts]], _R],
@@ -219,25 +219,22 @@ class CheckpointFunction(torch.autograd.Function):
         # Copy the rng states.
         ctx.rng_states = _tp_random()._get_all_rng_states()
 
-        with _checkpointing_scope(), torch.no_grad():
+        with torch.no_grad():
             outputs = run_function(*args)
 
         # Divide hidden states across model parallel group and only keep
         # the chunk corresponding to the current rank.
-        saved_inputs: tuple[Any, ...] = args
         if distribute_saved_activations:
-            first_input = saved_inputs[0]
-            ctx.input_0_shape = first_input.shape
-            shard = _tp_utils().split_tensor_into_1d_equal_chunks(
-                first_input.data, new_buffer=True, tp_group=tp_group
+            ctx.input_0_shape = args[0].data.shape
+            safely_set_viewless_tensor_data(
+                args[0],
+                _tp_utils().split_tensor_into_1d_equal_chunks(
+                    args[0].data, new_buffer=True, tp_group=tp_group
+                ),
             )
-            if is_checkpointing() or is_activation_recomputing():
-                # The enclosing checkpoint can still use the full input after this call.
-                saved_inputs = (shard.requires_grad_(first_input.requires_grad), *saved_inputs[1:])
-            else:
-                safely_set_viewless_tensor_data(first_input, shard)
 
-        ctx.save_for_backward(*saved_inputs)
+        # Store everything.
+        ctx.save_for_backward(*args)
 
         return outputs
 
@@ -328,11 +325,6 @@ def checkpoint(
     if is_graph_warmup() or is_graph_capturing():
         return function(*args)
     if not torch.is_grad_enabled():
-        # An inner checkpoint in an output-discarding region will be replayed with
-        # grads enabled. Its forward must see the same checkpoint flag on both passes.
-        if _RECORDING_WITHOUT_OUTPUT.get() or is_activation_recomputing():
-            with _checkpointing_scope():
-                return function(*args)
         return function(*args)
     return CheckpointFunction.apply(function, distribute_saved_activations, tp_group, *args)
 
@@ -487,12 +479,8 @@ class _RecomputeRegion:
 
     def run_without_graph(self, tensors: tuple):
         """Body of the forward pass, called from `_RegionFunction.forward`."""
-        token = _RECORDING_WITHOUT_OUTPUT.set(True)
-        try:
-            with torch.no_grad(), self._te_context.first_pass():
-                return self._function(*self._layout.rebuild(tensors))
-        finally:
-            _RECORDING_WITHOUT_OUTPUT.reset(token)
+        with torch.no_grad(), self._te_context.first_pass():
+            return self._function(*self._layout.rebuild(tensors))
 
     def release(self, outputs: tuple) -> None:
         """Free the output storages; tensors and views over them stay valid handles."""
