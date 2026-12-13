@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Megatron grad scaler."""
 
@@ -14,6 +14,7 @@ class MegatronGradScaler(ABC):
     Args:
         initial_scale (float): The initial value for the loss scale.
     """
+
     def __init__(self, initial_scale: float):
         """Initialize scale value with the input initial scale."""
         assert initial_scale > 0.0
@@ -61,23 +62,23 @@ class ConstantGradScaler(MegatronGradScaler):
 class DynamicGradScaler(MegatronGradScaler):
     """Gradient scaler with a dynamic scale factor adjusted during training.
 
-    This class implements a loss scaling strategy to prevent numerical underflow 
-    during mixed-precision training. It reduces the loss scale by a 
-    `backoff_factor` if a `hysteresis` number of NaNs/Infs are detected in 
-    consecutive iterations. Conversely, it increases the loss scale by a 
-    `growth_factor` if no non-finite gradients are seen for a specified 
+    This class implements a loss scaling strategy to prevent numerical underflow
+    during mixed-precision training. It reduces the loss scale by a
+    `backoff_factor` if a `hysteresis` number of NaNs/Infs are detected in
+    consecutive iterations. Conversely, it increases the loss scale by a
+    `growth_factor` if no non-finite gradients are seen for a specified
     `growth_interval` of iterations.
 
     Args:
         initial_scale (float): The starting value for the loss scale.
         min_scale (float): The lower bound for the loss scale.
-        growth_factor (float): The multiplier used to increase the scale when 
+        growth_factor (float): The multiplier used to increase the scale when
             gradients are stable. Must be greater than 1.0.
-        backoff_factor (float): The multiplier used to decrease the scale when 
+        backoff_factor (float): The multiplier used to decrease the scale when
             non-finite gradients are detected. Must be between 0.0 and 1.0.
-        growth_interval (int): The number of consecutive stable iterations 
+        growth_interval (int): The number of consecutive stable iterations
             required before increasing the scale.
-        hysteresis (int): The number of consecutive non-finite iterations 
+        hysteresis (int): The number of consecutive non-finite iterations
             required before decreasing the scale.
     """
 
@@ -149,8 +150,9 @@ class DynamicGradScaler(MegatronGradScaler):
                 # Reset the tracker and hysteresis trackers,
                 self._growth_tracker = 0
                 self._hysteresis_tracker = self.hysteresis
-                # and scale up the loss scale.
-                self._scale = self._scale * self.growth_factor
+                # and scale up the loss scale without overflowing FP32 to inf.
+                new_scale = self._scale * self.growth_factor
+                self._scale = torch.where(torch.isfinite(new_scale), new_scale, self._scale)
 
     def state_dict(self):
         state_dict = {}
