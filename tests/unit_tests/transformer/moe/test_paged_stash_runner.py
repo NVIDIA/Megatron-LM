@@ -300,3 +300,146 @@ def test_retry_stages_only_overlapped_reused_mxfp8_buffers(monkeypatch):
     overlapped._copy_main_params_to_param_buffer.assert_called_once_with()
     nonoverlapped._copy_main_params_to_param_buffer.assert_not_called()
     dedicated_buffer._copy_main_params_to_param_buffer.assert_not_called()
+
+
+def test_prepare_for_rerun_resets_all_router_accumulators_and_metrics_in_place(monkeypatch):
+    """Overflow retry discards all per-step router accumulators and MoE metrics in place."""
+    from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
+
+    class _FakeRouter(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("qb_histogram", torch.ones((4, 8), dtype=torch.int32))
+            self.register_buffer("qb_logit_span", torch.tensor(3.5))
+            self.register_buffer("qb_beta_accum", torch.ones(4))
+            self.register_buffer("qb_beta_count", torch.tensor(2, dtype=torch.long))
+            self.register_buffer("local_tokens_per_expert", torch.tensor([3, 4, 5, 6]))
+            self.register_buffer("global_tokens_per_expert", torch.tensor([3.0, 4.0, 5.0, 6.0]))
+            self.register_buffer("ga_steps", torch.tensor(2.0))
+
+        def reset_global_aux_loss_tracker(self):
+            self.global_tokens_per_expert.zero_()
+            self.ga_steps.zero_()
+
+    class _PlainMoELayer(torch.nn.Module):
+        """MoE layer whose dispatcher does not expose check_over_budget (e.g. alltoall)."""
+
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+            self.router = _FakeRouter()
+            self.token_dispatcher = SimpleNamespace()
+
+    cfg = _config(True)
+    decoder_moe = _FakeMoELayer(cfg)
+    decoder_moe.router = _FakeRouter()
+    plain_moe = _PlainMoELayer(cfg)
+    model = _FakeModelChunk(cfg, decoder_moe, plain_moe, nested_mtp=False)
+
+    fake_stash_manager = SimpleNamespace(
+        overflow=None, host_spill=None, release_stash_buffers=Mock()
+    )
+    monkeypatch.setattr(PagedStashManager, "STASH_MGR", fake_stash_manager)
+    monkeypatch.setattr(
+        "megatron.core.transformer.moe.paged_stash.nccl_ep_release_context", lambda: None
+    )
+
+    runner = PagedStashRunner(
+        config=cfg,
+        copy_main_params=False,
+        model=[model],
+        optimizer=None,
+        forward_backward_func=object(),
+    )
+
+    routers = [decoder_moe.router, plain_moe.router]
+    ptrs_before = [
+        (
+            r.qb_histogram.data_ptr(),
+            r.qb_logit_span.data_ptr(),
+            r.qb_beta_accum.data_ptr(),
+            r.qb_beta_count.data_ptr(),
+            r.local_tokens_per_expert.data_ptr(),
+            r.global_tokens_per_expert.data_ptr(),
+            r.ga_steps.data_ptr(),
+        )
+        for r in routers
+    ]
+
+    tracker = get_moe_metrics_tracker()
+    monkeypatch.setattr(tracker, "_metrics", {})
+    tracker.record("global_load_balancing_loss", torch.tensor(2.5), layer_number=1, num_layers=2)
+    tracker.record("load_balancing_loss", torch.tensor(1.25), layer_number=1, num_layers=2)
+
+    # Eval rerun (is_training=False) must not touch training accumulators or metrics.
+    runner.prepare_for_rerun(is_training=False)
+    assert decoder_moe.router.ga_steps.item() == 2.0
+    assert plain_moe.router.local_tokens_per_expert.sum().item() == 18
+    assert tracker.metrics["global_load_balancing_loss"].values[0].item() == pytest.approx(2.5)
+
+    # Training rerun resets every router accumulator in place and clears MoE metrics.
+    runner.prepare_for_rerun(is_training=True)
+    for r, old_ptrs in zip(routers, ptrs_before):
+        assert r.qb_histogram.sum().item() == 0
+        assert r.qb_logit_span.item() == 0.0
+        assert r.qb_beta_accum.sum().item() == 0.0
+        assert r.qb_beta_count.item() == 0
+        assert r.local_tokens_per_expert.sum().item() == 0
+        assert r.global_tokens_per_expert.sum().item() == 0.0
+        assert r.ga_steps.item() == 0.0
+        assert (
+            r.qb_histogram.data_ptr(),
+            r.qb_logit_span.data_ptr(),
+            r.qb_beta_accum.data_ptr(),
+            r.qb_beta_count.data_ptr(),
+            r.local_tokens_per_expert.data_ptr(),
+            r.global_tokens_per_expert.data_ptr(),
+            r.ga_steps.data_ptr(),
+        ) == old_ptrs
+    assert tracker.metrics["global_load_balancing_loss"].values.sum().item() == 0.0
+    assert tracker.metrics["load_balancing_loss"].values.sum().item() == 0.0
+
+
+def test_runner_restores_configs_when_retry_raises(monkeypatch):
+    """PagedStashRunner restores moe_paged_stash and capacity factor even if retry raises."""
+    training_config = _config(True)
+    model_config = _config(True)
+    decoder_moe = _FakeMoELayer(model_config)
+    mtp_moe = _FakeMoELayer(model_config)
+    model = _FakeModelChunk(model_config, decoder_moe, mtp_moe, nested_mtp=False)
+
+    fake_stash_manager = SimpleNamespace(
+        overflow=None, host_spill=None, release_stash_buffers=lambda: None
+    )
+    monkeypatch.setattr(PagedStashManager, "STASH_MGR", fake_stash_manager)
+    monkeypatch.setattr(
+        "megatron.core.transformer.moe.paged_stash.nccl_ep_release_context", lambda: None
+    )
+
+    attempts = 0
+
+    def failing_retry(**_):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            raise RuntimeError("simulated retry failure")
+        return None
+
+    runner = PagedStashRunner(
+        config=training_config,
+        copy_main_params=False,
+        model=[model],
+        optimizer=None,
+        forward_backward_func=failing_retry,
+    )
+    runner.check_moe_overflow = lambda: (1, 0, 0)
+
+    with pytest.raises(RuntimeError, match="simulated retry failure"):
+        runner(
+            model=[model], data_iterator=None, num_microbatches=1, seq_length=1, forward_only=False
+        )
+
+    assert training_config.moe_paged_stash is True
+    assert model_config.moe_paged_stash is True
+    assert decoder_moe.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor == 1.5
+    assert mtp_moe.token_dispatcher._comm_manager.moe_expert_rank_capacity_factor == 1.5
