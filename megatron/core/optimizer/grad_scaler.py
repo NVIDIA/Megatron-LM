@@ -149,8 +149,9 @@ class DynamicGradScaler(MegatronGradScaler):
                 # Reset the tracker and hysteresis trackers,
                 self._growth_tracker = 0
                 self._hysteresis_tracker = self.hysteresis
-                # and scale up the loss scale.
-                self._scale = self._scale * self.growth_factor
+                # and scale up the loss scale while guarding against FP32 overflow.
+                new_scale = self._scale * self.growth_factor
+                self._scale = torch.where(torch.isfinite(new_scale), new_scale, self._scale)
 
     def state_dict(self):
         state_dict = {}
