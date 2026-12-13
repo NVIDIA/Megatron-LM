@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -1930,6 +1930,18 @@ class Gemma4SelfAttention(SelfAttention):
         )
 
 
+def _resolve_gemma4_cp_size(
+    config: TransformerConfig, pg_collection: Optional[object] = None
+) -> int:
+    """Return the effective context-parallel group size for Gemma 4 attention validation."""
+    cp_size = getattr(config, "context_parallel_size", 1) or 1
+    if pg_collection is not None:
+        cp_group = getattr(pg_collection, "cp", None)
+        if cp_group is not None:
+            cp_size = max(cp_size, cp_group.size())
+    return cp_size
+
+
 class Gemma4TEDotProductAttention(TEDotProductAttention):
     """Gemma 4 MoE core attention — switches between sliding and global window.
 
@@ -1959,6 +1971,15 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
         self._image_bidirectional_attention = uses_vision_bidirectional and (
             is_local or getattr(config, "global_image_bidirectional_attention", False)
         )
+        cp_size = _resolve_gemma4_cp_size(config, kwargs.get("pg_collection"))
+        if self._image_bidirectional_attention and cp_size > 1:
+            raise ValueError(
+                "Gemma 4 bidirectional vision attention (use_bidirectional_attention='vision') "
+                f"is not supported with context_parallel_size={cp_size} > 1: sliding-window "
+                "image attention requires an explicit arbitrary mask, which Transformer Engine "
+                "does not support under context parallelism. Set context_parallel_size=1 or "
+                "disable bidirectional vision attention."
+            )
         # Image bidirectionality also applies to DiffusionGemma's global layers,
         # but only local layers have a finite left window. Keeping a window on a
         # global layer silently drops distant prompt context once S > window.
@@ -2000,6 +2021,17 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
             attention_mask, self._image_bidirectional_attention
         )
         if self._image_bidirectional_attention or caller_restricted:
+            if (
+                attention_mask is not None
+                and attention_mask.dim() == 4
+                and attention_mask.size(-1) != key.size(0)
+            ):
+                raise ValueError(
+                    "Gemma4TEDotProductAttention received an explicit 4D attention mask with key "
+                    f"length {attention_mask.size(-1)} that does not match local key length "
+                    f"{key.size(0)} (for example when context_parallel_size > 1). Explicit "
+                    "arbitrary attention masks are not supported under context parallelism."
+                )
             # TE ignores explicit masks in causal mode. Global Gemma 4 attention
             # remains causal, including image tokens, as in the HF implementation.
             query_positions = (
