@@ -238,10 +238,6 @@ def test_full_cuda_graph_warmup_with_retained_none_grad_leaf(mocker):
 
 
 @pytest.mark.single_rank
-@pytest.mark.skipif(
-    not is_torch_min_version("2.14.0a0"),
-    reason="Generator capture state is created lazily only on PyTorch >= 2.14",
-)
 def test_clone_tensors_in_struct_gives_none_slots_their_own_buffers():
     """A None slot gets its own buffer; later copies reuse every buffer in place."""
     tokens, first = torch.zeros(2, device="cuda"), torch.zeros(2, device="cuda")
@@ -276,6 +272,11 @@ def test_clone_tensors_in_struct_gives_none_slots_their_own_buffers():
     assert torch.equal(batches[0]["extra"][1], torch.ones(1, device="cuda"))
 
 
+@pytest.mark.single_rank
+@pytest.mark.skipif(
+    not is_torch_min_version("2.14.0a0"),
+    reason="Generator capture state is created lazily only on PyTorch >= 2.14",
+)
 def test_prime_cuda_rng_states_for_graph_capture():
     """The first RNG use in a capture must not poll an event on a newly captured stream."""
     side_stream = torch.cuda.Stream()
