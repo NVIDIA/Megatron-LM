@@ -139,7 +139,11 @@ class LanguageModelEmbedding(MegatronModule):
             embeddings = embeddings * self.config.mup_embedding_mult
 
         # If the input flag for fp32 residual connection is set, convert for float.
+        # After the reduce-scatter (which already ran in `word_embeddings`), a conversion
+        # returns a new tensor of just this rank's rows, which needs no clone below.
+        fresh = False
         if self.config.fp32_residual_connection:
+            fresh = self.reduce_scatter_embeddings and embeddings.dtype != torch.float32
             embeddings = embeddings.float()
 
         # Dropout.
@@ -149,9 +153,14 @@ class LanguageModelEmbedding(MegatronModule):
                     embeddings, group=self.tp_group
                 )
             # `scatter_to_sequence_parallel_region` returns a view, which prevents
-            # the original tensor from being garbage collected. Clone to facilitate GC.
-            # Has a small runtime cost (~0.5%).
-            if self.config.clone_scatter_output_in_embedding and self.scatter_to_sequence_parallel:
+            # the original tensor from being garbage collected (and the inference reduce-scatter
+            # a view of its symmetric buffer). Clone to facilitate GC. Has a small runtime cost
+            # (~0.5%).
+            if (
+                self.config.clone_scatter_output_in_embedding
+                and self.scatter_to_sequence_parallel
+                and not fresh
+            ):
                 embeddings = embeddings.clone()
             with tensor_parallel.get_cuda_rng_tracker().fork():
                 embeddings = self.embedding_dropout(embeddings)

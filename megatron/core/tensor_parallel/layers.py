@@ -47,6 +47,8 @@ from .mappings import (
 )
 from .random import get_cuda_rng_tracker, get_expert_parallel_rng_tracker_name
 from .utils import VocabUtility
+from .vocab_parallel_lookup import HAVE_TRITON as HAVE_VOCAB_PARALLEL_LOOKUP
+from .vocab_parallel_lookup import vocab_parallel_lookup
 
 _grad_accum_fusion_available = True
 try:
@@ -474,32 +476,45 @@ class VocabParallelEmbedding(torch.nn.Module):
         Args:
             input_ (torch.Tensor): Input tensor.
         """
-        if self.tp_group.size() > 1:
-            # Build the mask.
-            input_mask = (input_ < self.vocab_start_index) | (input_ >= self.vocab_end_index)
-            # Mask the input.
-            masked_input = input_.clone() - self.vocab_start_index
-            masked_input[input_mask] = 0
+        if (
+            self.tp_group.size() > 1
+            and HAVE_VOCAB_PARALLEL_LOOKUP
+            and InferenceMode.is_active()
+            and not torch.is_grad_enabled()
+            and self.gtp_remat_size == 1
+            and self.weight.is_cuda
+        ):
+            # The masking, lookup and output masking below, in one launch: the same rows.
+            output_parallel = vocab_parallel_lookup(
+                input_, self.weight, self.vocab_start_index, self.vocab_end_index
+            )
         else:
-            masked_input = input_
+            if self.tp_group.size() > 1:
+                # Build the mask.
+                input_mask = (input_ < self.vocab_start_index) | (input_ >= self.vocab_end_index)
+                # Mask the input.
+                masked_input = input_.clone() - self.vocab_start_index
+                masked_input[input_mask] = 0
+            else:
+                masked_input = input_
 
-        weight = self.weight
-        if self.gtp_remat_size > 1:
-            from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingWeight
+            weight = self.weight
+            if self.gtp_remat_size > 1:
+                from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingWeight
 
-            weight = GTPEmbeddingWeight.apply(self.weight)
+                weight = GTPEmbeddingWeight.apply(self.weight)
 
-        # Get the embeddings.
-        if self.deterministic_mode:
-            output_parallel = weight[masked_input]
-        elif self._fuse_wgrad_accumulation(weight):
-            output_parallel = EmbeddingWithGradAccumulationFusion.apply(masked_input, weight)
-        else:
-            # F.embedding currently has a non-deterministic backward function
-            output_parallel = F.embedding(masked_input, weight)
-        # Mask the output embedding.
-        if self.tp_group.size() > 1:
-            output_parallel[input_mask, :] = 0.0
+            # Get the embeddings.
+            if self.deterministic_mode:
+                output_parallel = weight[masked_input]
+            elif self._fuse_wgrad_accumulation(weight):
+                output_parallel = EmbeddingWithGradAccumulationFusion.apply(masked_input, weight)
+            else:
+                # F.embedding currently has a non-deterministic backward function
+                output_parallel = F.embedding(masked_input, weight)
+            # Mask the output embedding.
+            if self.tp_group.size() > 1:
+                output_parallel[input_mask, :] = 0.0
 
         if self.reduce_scatter_embeddings:
             # Data format change to avoid explicit tranposes : [b s h] --> [s b h].
