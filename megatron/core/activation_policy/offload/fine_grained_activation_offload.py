@@ -1395,9 +1395,13 @@ class ChunkOffloadHandler:
             return
         cur = torch.cuda.current_stream()
         q = self._offload_pending_by_name[group_name]
+        capturing = is_graph_capturing() or torch.cuda.is_current_stream_capturing()
         while len(q) > self._max_inflight_offloads:
             old_evt = q.popleft()
-            cur.wait_event(old_evt)
+            if capturing:
+                cur.wait_event(old_evt)
+            else:
+                old_evt.synchronize()
 
     def on_group_commit_forward(self, name, forced_released_tensors):
         """Called at the end of a layer group's forward pass to trigger offloading."""
