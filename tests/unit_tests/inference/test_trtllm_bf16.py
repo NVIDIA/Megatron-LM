@@ -81,6 +81,88 @@ class TestTrtllmBf16RoutedMoe:
         # Rows past the valid prefix are never written.
         assert torch.all(out[valid:] == 7.0)
 
+    def test_bf16_rollout_refit_replays(self):
+        from flashinfer.fused_moe.core import ActivationType
+
+        from megatron.core.resharding import execute_reshard_plan
+        from megatron.core.resharding.utils import ReshardPlan, TransferOp
+        from tests.unit_tests.resharding.test_execution import MockCopyService
+
+        device = "cuda"
+        experts, hidden, inter = 8, 512, 320
+        src, dst = torch.nn.Module(), torch.nn.Module()
+        for name, shape in (("fc1", (inter, hidden)), ("fc2", (hidden, inter))):
+            for model in (src, dst):
+                params = torch.nn.ParameterList(
+                    torch.nn.Parameter(torch.empty(shape, device=device, dtype=torch.bfloat16))
+                    for _ in range(experts)
+                )
+                setattr(model, name, params)
+        weights = trtllm_bf16.Bf16RolloutWeights(dst.fc1, dst.fc2, gated=False)
+        for params, packed in ((dst.fc1, weights.w1), (dst.fc2, weights.w2)):
+            assert all(p.data_ptr() == slot.data_ptr() for p, slot in zip(params, packed))
+
+        def ops(send):
+            return [
+                TransferOp(
+                    param_name=name,
+                    is_send=send,
+                    peer_rank=0,
+                    task_id=i,
+                    my_slice=(slice(None),) * 2,
+                    peer_slice=(slice(None),) * 2,
+                )
+                for i, (name, _) in enumerate(src.named_parameters())
+            ]
+
+        plan = ReshardPlan(ops(True), ops(False))
+        x = torch.randn(8, hidden, device=device, dtype=torch.bfloat16)
+        routes = torch.arange(experts, device=device)[:, None]
+        probs = torch.ones_like(routes, dtype=torch.float32)
+        packed_routes = trtllm_bf16.pack_routing(routes, probs, None)
+        clamp = torch.ones(experts, device=device)
+
+        def forward():
+            return trtllm_bf16.trtllm_routed_moe_forward(
+                x,
+                packed_routes,
+                weights.w1,
+                weights.w2,
+                num_experts=experts,
+                local_expert_offset=0,
+                intermediate_size=weights.padded,
+                activation_type=ActivationType.ClampedRelu2.value,
+                clamp_limit=clamp,
+                rows=len(x),
+            )
+
+        graph = None
+        with torch.no_grad():
+            for seed in (1, 2, 1):
+                torch.manual_seed(seed)
+                for param in src.parameters():
+                    param.normal_(std=0.03)
+                execute_reshard_plan(plan, src, dst, MockCopyService())
+                weights.set_packed(True)
+                if graph is None:
+                    forward()
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph):
+                        out = forward()
+                graph.replay()
+                ref = _reference(
+                    x,
+                    routes,
+                    probs,
+                    torch.stack(list(src.fc1)),
+                    torch.stack(list(src.fc2)),
+                    0,
+                    clamp=1.0,
+                )
+                assert (out.float() - ref).norm() / ref.norm() < 2e-2
+                weights.set_packed(False)
+                for got, expected in zip(dst.parameters(), src.parameters()):
+                    assert torch.equal(got, expected)
 
     @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float32])
     @pytest.mark.parametrize("valid,rows", [(1, 8), (37, 64), (64, 64)])
@@ -142,7 +224,6 @@ class TestTrtllmBf16RoutedMoe:
         # MXFP8 weights and activations against the BF16-weight fp32 reference.
         assert (got - ref).norm() / scale < 1e-1
         assert torch.all(out[valid:] == 7.0)
-
 
 
 @pytest.mark.internal

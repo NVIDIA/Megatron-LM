@@ -102,11 +102,6 @@ except ImportError:
 
 from megatron.core.inference.moe import ActivationType as McoreActivationType
 from megatron.core.inference.moe import InferenceGroupedGemmBackend, mcore_fused_moe, vllm_fused_moe
-from megatron.core.inference.moe.trtllm_bf16 import (
-    build_trtllm_weights,
-    pack_routing,
-    trtllm_routed_moe_forward,
-)
 from megatron.core.inference.moe.flashinfer_mxfp8 import (
     FlashInferCutlassMXFP8Weight,
     FlashInferRoutedMXFP8Weight,
@@ -122,6 +117,12 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import (
     flashinfer_routed_nvfp4_moe,
     prepare_routed_nvfp4_weights,
     require_flashinfer_routed_nvfp4,
+)
+from megatron.core.inference.moe.trtllm_bf16 import (
+    Bf16RolloutWeights,
+    build_trtllm_weights,
+    pack_routing,
+    trtllm_routed_moe_forward,
 )
 
 logger = logging.getLogger(__name__)
@@ -1507,6 +1508,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
         self._trtllm_intermediate_size: Optional[int] = None
         # True once the canonical expert weights are freed after the TRT-LLM conversion.
         self._canonical_expert_weights_consumed = False
+        self._rollout_weights = None
 
     @torch.inference_mode(False)
     def _build_flashinfer_clamp_limit(self, device: torch.device) -> None:
@@ -1813,10 +1815,41 @@ class InferenceGroupedMLP(TEGroupedMLP):
         self.register_buffer('_fc2_weight', _fc2_weight, persistent=False)
         self._uses_mxfp8_weights = False
 
+    def prepare_bf16_rollout_refit(self):
+        """Bind the separate rollout model's refit parameters before transport registration."""
+        if (
+            self.inference_grouped_gemm_backend != InferenceGroupedGemmBackend.TRTLLM_BF16_ROUTED
+            or not self.config.bf16
+            or self.config.fp8
+            or self.config.fp4
+            or self.config.quant_recipe
+            or self._rollout_weights is not None
+            or self._expert_weights_use_mxfp8()
+        ):
+            return
+        if self._concatenated_weights_built:
+            raise RuntimeError("Prepare BF16 rollout refit before the first inference forward")
+        params = [
+            [getattr(linear, f"weight{i}") for i in range(self.num_local_experts)]
+            for linear in (self.linear_fc1, self.linear_fc2)
+        ]
+        self._rollout_weights = Bf16RolloutWeights(*params, self.config.gated_linear_unit)
+        self._trtllm_fc1_weight = self._rollout_weights.w1
+        self._trtllm_fc2_weight = self._rollout_weights.w2
+        self._trtllm_intermediate_size = self._rollout_weights.padded
+
     def build_inference_weights(self) -> None:
         """Build expert stacks once, preserving source storage until copies finish."""
         if not InferenceMode.is_active():
             raise RuntimeError("Expert weight preparation requires InferenceMode")
+        if getattr(self, "_rollout_weights", None) is not None:
+            if not self._rollout_weights.packed:
+                raise RuntimeError("Pack the BF16 rollout weights before inference")
+            if not self._concatenated_weights_built:
+                self._build_flashinfer_clamp_limit(self.linear_fc1.weight0.device)
+                self._uses_mxfp8_weights = False
+                self._concatenated_weights_built = True
+            return
         if self._concatenated_weights_built:
             return
         # Packing happens on the first expert forward, normally during warmup before
@@ -2065,6 +2098,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
         """
 
         if not InferenceMode.is_active():
+            if self._rollout_weights is not None and self._rollout_weights.packed is not False:
+                raise RuntimeError("Suspend BF16 rollouts before reading canonical expert weights")
             assert not self._canonical_expert_weights_consumed, (
                 "The trtllm_bf16_routed backend freed the canonical expert weights after "
                 "converting them to TRT-LLM's layout; this module can no longer run training "

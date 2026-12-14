@@ -1669,7 +1669,7 @@ class TransformerConfig(ModelParallelConfig):
     Options:
     - 'auto': In standalone serving, prefer FlashInfer TRT-LLM for supported Blackwell BF16
       squared-ReLU experts, including tanh-clamped experts. Other configurations use vLLM.
-      Select 'vllm' explicitly when serving with weight refit.
+      Separate BF16 rollout models support in-place policy refit between generation phases.
     - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and tanh-clamped
       squared-ReLU MXFP8, and TRT-LLM routed block-scale MoE for unclamped MXFP8.
       The MXFP8 paths retain canonical expert weights
@@ -1683,7 +1683,7 @@ class TransformerConfig(ModelParallelConfig):
     - 'trtllm_bf16_routed': FlashInfer's TRT-LLM routed MoE kernels, BF16 or (with
       fp8_recipe='mxfp8', non-gated squared-ReLU experts) MXFP8 experts. Converts the expert
       weights to TRT-LLM's layout (BF16: BlockMajorK; MXFP8: Major-K with interleaved block
-      scales) and frees the canonical copy, so the layer cannot train or refit. The kernel's
+      scales). Separate BF16 rollout models share storage between refit and inference. The kernel's
       cost follows the rows it is handed, so under the 'nvls' dispatcher the dynamic context
       gives it a host-known bound on the gathered rows each step. Requires
       expert_tensor_parallel_size == 1.

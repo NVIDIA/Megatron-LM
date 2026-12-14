@@ -119,6 +119,82 @@ def build_trtllm_weights(fc1, fc2, gated: bool):
     return _build_bf16_weights(fc1, fc2, gated)
 
 
+class Bf16RolloutWeights:
+    """One allocation per linear, shared by the refit and BlockMajorK views."""
+
+    @torch.no_grad()
+    def __init__(self, fc1, fc2, gated):
+        require_flashinfer_trtllm_bf16()
+        hidden, intermediate = fc2[0].shape
+        self.padded = (intermediate + _TILE - 1) // _TILE * _TILE
+        self.gated = gated
+        self.packed = False
+        self.fc1, self.fc2 = fc1, fc2
+        for weight in fc1:
+            if weight.dtype != torch.bfloat16 or weight.shape != (
+                intermediate * (1 + gated),
+                hidden,
+            ):
+                raise ValueError("Unexpected BF16 FC1 expert shape or dtype")
+        for weight in fc2:
+            if weight.dtype != torch.bfloat16 or weight.shape != (hidden, intermediate):
+                raise ValueError("Unexpected BF16 FC2 expert shape or dtype")
+        if hidden % _TILE or len(fc1) != len(fc2):
+            raise ValueError("Invalid dimensions for BlockMajorK expert weights")
+
+        def allocate(weights, rows, cols):
+            # FlashInfer tiles 128 bytes along K, or 64 BF16 elements.
+            slot_width = _TILE // 2
+            slots = weights[0].new_empty((len(weights), cols // slot_width, rows, slot_width))
+            for param, slot in zip(weights, slots):
+                canonical = slot.view(-1)[: param.numel()].view_as(param)
+                canonical.copy_(param)
+                param.data = canonical
+            return slots
+
+        self.w1 = allocate(fc1, self.padded * (1 + gated), hidden)
+        self.w2 = allocate(fc2, hidden, self.padded)
+
+    @torch.no_grad()
+    def set_packed(self, packed):
+        """Switch layout while the engine is idle. Both views keep their addresses."""
+        if self.packed is None:
+            raise RuntimeError("A BF16 layout conversion failed; reload the rollout model")
+        if self.packed == packed:
+            return
+        self.packed = None
+        self._convert_linear(self.fc1, self.w1, first=True, pack=packed)
+        self._convert_linear(self.fc2, self.w2, first=False, pack=packed)
+        self.packed = packed
+
+    def _convert_linear(self, params, slots, *, first, pack):
+        # One padded expert matrix of scratch across all experts in this linear.
+        _, blocks, rows, width = slots.shape
+        scratch = slots.new_zeros((rows, blocks * width))
+        byte_view = scratch.view(torch.uint8)
+        indices = (
+            _maybe_get_cached_w3_w1_permute_indices(
+                {}, byte_view, _TILE, is_gated_act_gemm=self.gated
+            )
+            if first
+            else get_w2_permute_indices_with_cache({}, byte_view, _TILE)
+        )
+        groups = 2 if first and self.gated else 1
+        param_rows, param_cols = params[0].shape
+        logical = scratch.view(groups, rows // groups, -1)[:, : param_rows // groups, :param_cols]
+        tiles = scratch.view(rows, blocks, width)
+        for param, slot in zip(params, slots):
+            canonical = param.view(groups, param_rows // groups, param_cols)
+            # Transposing the slot expresses BlockMajorK as [row, K block, element].
+            shuffled = slot.transpose(0, 1)
+            if pack:
+                logical.copy_(canonical)
+                torch.index_select(tiles, 0, indices, out=shuffled)
+            else:
+                tiles.index_copy_(0, indices, shuffled)
+                canonical.copy_(logical)
+
+
 def _build_bf16_weights(fc1: torch.Tensor, fc2: torch.Tensor, gated: bool):
     """BlockMajorK copies of BF16 expert weights, converted expert by expert into a preallocated
     output, so the peak is one extra copy of the layer's experts (not two, as with stacking)."""

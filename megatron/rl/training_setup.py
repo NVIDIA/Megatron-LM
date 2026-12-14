@@ -218,6 +218,14 @@ class RLSetupCallback(Callback):
             self._model_provider,
             self._model_type,
         )
+        if self.inference_model is not None:
+            # Bind stable parameter addresses before the first refit registers them.
+            with inference_model_alloc_context():
+                for chunk in self.inference_model:
+                    for module in chunk.modules():
+                        prepare = getattr(module, "prepare_bf16_rollout_refit", None)
+                        if prepare is not None:
+                            prepare()
         if not cfg.validation.skip_train:
             # GRPO loop state; eval-only runs (--skip-train) evaluate the loaded weights directly.
             # Only the reference log-prob pass reads the reference weights.

@@ -3367,6 +3367,17 @@ def megatron_rl_inference_mode(
                 with nvtx_range("rl/offload/optimizer-state", time=True):
                     optimizer.offload_to_cpu()
 
+        rollout_weights = [
+            module._rollout_weights
+            for chunk in model
+            for module in chunk.modules()
+            if getattr(module, "_rollout_weights", None) is not None
+        ]
+        for weights in rollout_weights:
+            weights.set_packed(True)
+        if rollout_weights:
+            torch.cuda.synchronize()
+
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:
             toggle_cuda_graphs(lang_module, cuda_graph_impl)
 
@@ -3377,10 +3388,16 @@ def megatron_rl_inference_mode(
         loop.run_until_complete(inference_interface.resume())
 
         logger.debug(f"[{dist.get_rank()}] Entered inference mode")
-        yield inference_interface
-
-        with nvtx_range("rl/suspend-engine", time=dist.get_rank() == 0):
-            loop.run_until_complete(inference_interface.suspend())
+        try:
+            yield inference_interface
+        finally:
+            with nvtx_range("rl/suspend-engine", time=dist.get_rank() == 0):
+                loop.run_until_complete(inference_interface.suspend())
+            if rollout_weights:
+                torch.cuda.synchronize()
+                for weights in rollout_weights:
+                    weights.set_packed(False)
+                torch.cuda.synchronize()
 
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:
             toggle_cuda_graphs(lang_module, 'none')
