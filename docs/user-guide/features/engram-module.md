@@ -54,7 +54,7 @@ Engram with the same weights.
 torchrun --standalone --nproc-per-node=2 -m tests.functional_tests.test_cases.common.engram_ep
 ```
 
-The Qwen PLE variant hashes raw token IDs, resets its history at EOS and uses
+The Qwen PLE variant hashes raw token IDs, resets its hash windows at EOS and uses
 Qwen's projection and normalization conventions. See [Use the Qwen PLE module](qwen-ple.md).
 
 The DeepSeek V4.1 variant uses the same tokenizer map and a gated projection.

@@ -52,6 +52,7 @@ eight 160-wide heads, so `memory_dim` is **1280 per order**. Use table bases
 248320 and **hash seed 1234**. The hash seed determines which trained rows a token window
 reads. Pass these values explicitly when reusing weights. [Model configuration](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/de4b8e4d43b917e7706784d8bb445c9af86a3540/config.json)
 
+EOS resets the hash windows. The short convolution still reads across document boundaries.
 The example covers full-sequence training on unpadded token streams. HF's left-padding
 convolution mask would also have to be implemented by an integration that consumes
 left-padded sequences. BF16 embedding gradients on repeatedly accessed rows can differ
@@ -72,13 +73,16 @@ The converter reads the checkpoint index and the model's PLE layer order. The re
 and must be assembled in numerical order. Allow about 95.4 GiB of host memory for the BF16
 output tables of this layer, plus the current input shard and dense weights.
 
-After constructing the matching production-width module, load the bundle before training.
+Load the file before creating the optimizer. Each rank memory-maps the same file and
+copies its own rows. Conversion reads `text_config` or the top-level HF configuration.
+If fields are absent, supply `--unigram-vocab-size` and `--eos-token-id`. The HF seed
+defaults to 1234. Use `--hash-seed` for a different missing seed. Set the training flag
+`--engram-hash-seed` to match. Reconvert unversioned bundles from their source checkpoint.
 
 ```python
 from tools.engram.convert_qwen_ple import load_bundle_into_engram
 
-bundle = torch.load(bundle_dir / "ple_layer_0_hf1.pt", map_location="cpu", weights_only=True)
-load_bundle_into_engram(ple, bundle)
+load_bundle_into_engram(ple, bundle_dir / "ple_layer_0_hf1.pt")
 ```
 
 The bundle covers the selected PLE layer. The host's checkpoint workflow owns the rest of
