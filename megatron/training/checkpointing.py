@@ -3538,7 +3538,8 @@ def load_checkpoint(
             sharded_state_dict['rng_state'] = _dcp_rng_state_load_template(
                 get_rng_state(
                     load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
-                )
+                ),
+                dcp_state_dict_metadata,
             )
         if restore_training_state:
             sharded_state_dict['optimizer'] = optimizer.state_dict(is_loading=True)
