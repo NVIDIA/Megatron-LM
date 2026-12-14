@@ -150,7 +150,7 @@ Steady-state bwd (MXFP8 / BF16):
                           (columnwise view of the same FP8 shard; no quant)
 ```
 
-For the native-FP8 (MXFP8), native-NVFP4, and BF16 paths the forward all-gather is a **single** NCCL op per weight on the GTP_remat ncclStream, with no per-microbatch quantize or GTP_remat-group amax on the critical path (the standard DP-group FP8 amax allreduce in `reduce_and_update_fp8_tensors` is unchanged by GTP_remat). Only the `dist.all_gather` issue is wrapped in `with torch.cuda.stream(ag_stream)`; the NCCL kernel runs on c10d's private ncclStream and overlaps with the next GEMM until it reaches its wait.
+For the native-FP8 (MXFP8), native-NVFP4, and BF16 paths the forward all-gather is a **single** NCCL op per weight dispatched directly on GTP's dedicated high-priority `ag_stream` (`async_op=False` inside `with torch.cuda.stream(ag_stream)`), with no per-microbatch quantize or GTP_remat-group amax on the critical path (the standard DP-group FP8 amax allreduce in `reduce_and_update_fp8_tensors` is unchanged by GTP_remat). Because the NCCL kernel executes directly on `ag_stream` (overlapping with compute-stream GEMMs) and records a per-weight completion event immediately after issue, consumers order via a single `compute_stream.wait_event(ag_event)` with no c10d `ncclStream` bounce or second wait-time synchronization across eager, partial-CG, and full-iteration CUDA graphs.
 
 #### Communication volume breakdown
 
