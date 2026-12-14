@@ -70,7 +70,8 @@ class TestIntegrity:
                 with open(metadata_file, "w") as f:
                     data = {"test_metadata": 1}
                     json.dump(data, f)
-                save_integrity_manifest(ckpt_dir)
+            torch.distributed.barrier()
+            save_integrity_manifest(ckpt_dir)  # collective: call on all ranks
             torch.distributed.barrier()
             integrity_file = Path(ckpt_dir / "integrity.json")
             assert integrity_file.is_file(), "integrity.json doesn't exist."
@@ -94,7 +95,8 @@ class TestIntegrity:
                 with open(metadata_file, "w") as f:
                     data = {"test_metadata": 1}
                     json.dump(data, f)
-                save_integrity_manifest(ckpt_dir)
+            torch.distributed.barrier()
+            save_integrity_manifest(ckpt_dir)  # collective: call on all ranks
             torch.distributed.barrier()
 
             if torch.distributed.get_rank() == 0:
@@ -179,7 +181,8 @@ class TestIntegrity:
             if torch.distributed.get_rank() == 0:
                 with open(Path(ckpt_dir / "metadata.json"), "w") as f:
                     json.dump({"test_metadata": 1}, f)
-                save_integrity_manifest(ckpt_dir)
+            torch.distributed.barrier()
+            save_integrity_manifest(ckpt_dir)  # collective: call on all ranks
             torch.distributed.barrier()
 
             def _raise_runtime_error(file_path):
