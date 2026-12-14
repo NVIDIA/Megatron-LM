@@ -980,6 +980,10 @@ class IndexedDatasetBuilder(object):
                 Defaults to None.
         """
         np_array = numpy.array(tensor, dtype=self.dtype)
+        if any(length < 0 for length in lengths) or sum(lengths) != np_array.size:
+            raise ValueError("Document lengths must be nonnegative and sum to the item count")
+        if self.multimodal and modes is not None and len(modes) != len(lengths):
+            raise ValueError("Expected one mode per document item")
         self.data_file.write(np_array.tobytes(order="C"))
         self.sequence_lengths.extend(lengths)
         self.document_indices.append(len(self.sequence_lengths))
@@ -1017,6 +1021,8 @@ class IndexedDatasetBuilder(object):
             )
 
         n_docs = len(documents)
+        if self.multimodal and modes is not None and len(modes) != n_docs:
+            raise ValueError("Expected one mode per document")
         for start in range(0, n_docs, chunk_size):
             chunk = documents[start : start + chunk_size]  # cheap view, no copy
 
