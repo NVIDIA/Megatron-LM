@@ -37,7 +37,7 @@ class ModelConfig:
     Builder-backed subclasses define:
         - ``builder``: a ``ClassVar[str]`` with the full import path to the
           associated ``ModelBuilder`` (e.g.
-          ``'megatron.bridge.models.hybrid.HybridModelBuilder'``).
+          ``'megatron.bridge.models.common.hybrid.HybridModelBuilder'``).
 
     Subclasses may also embed nested configs (e.g. ``TransformerConfig``) and
     proxy attribute access to them via ``__getattr__``/``__setattr__`` overrides.

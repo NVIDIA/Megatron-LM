@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
-from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+from megatron.bridge.conversion.model_bridge import WeightConversionTask
 from megatron.bridge.models.gpt_oss.gpt_oss_bridge import GPTOSSBridge
 
 

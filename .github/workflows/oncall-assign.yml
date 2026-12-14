@@ -16,6 +16,11 @@ name: Oncall Assign
 
 on:
   workflow_call:
+    inputs:
+      ready_event_id:
+        type: string
+        description: Ready-for-review event accepted by the draft gate
+        default: ''
     secrets:
       PAT:
         required: true
@@ -25,12 +30,19 @@ permissions:
   contents: read
 
 jobs:
-  assign-reviewer:
+  assign-oncall:
     runs-on: ubuntu-latest
-    if: ${{ !github.event.pull_request.draft }}
+    if: >-
+      github.repository == 'NVIDIA/Megatron-LM' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.base.ref == 'main' &&
+      ((github.event.action == 'ready_for_review' && inputs.ready_event_id != '') ||
+       (github.event.action == 'labeled' && github.event.label.name == 'community-request'))
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -40,8 +52,19 @@ jobs:
       - name: Install dependencies
         run: pip install requests slack-sdk
 
-      - name: Assign Reviewer
+      - name: Verify ready transition and assign oncall
         env:
-          GH_TOKEN: ${{ secrets.PAT }}
+          GH_TOKEN: ${{ github.token }}
+          ASSIGNMENT_TOKEN: ${{ github.token }}
+          ONCALL_TOKEN: ${{ secrets.PAT }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_ACTION: ${{ github.event.action }}
+          EXPECTED_READY_EVENT_ID: ${{ inputs.ready_event_id }}
         run: |
-          python .github/scripts/oncall_manager.py assign --pr ${{ github.event.pull_request.number }}
+          ready_event_id=$(bash .github/scripts/pr_ready_marker.sh verify "$EXPECTED_READY_EVENT_ID")
+          if [[ -z "$ready_event_id" ]]; then
+            echo "Skipping oncall assignment for PR #$PR_NUMBER without a current accepted ready transition."
+            exit 0
+          fi
+          READY_EVENT_ID="$ready_event_id" GH_TOKEN="$ONCALL_TOKEN" \
+            python .github/scripts/oncall_manager.py assign --pr "$PR_NUMBER" --action "$PR_ACTION"

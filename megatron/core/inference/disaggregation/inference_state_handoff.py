@@ -31,6 +31,7 @@ from megatron.core.inference.disaggregation.pending_handoff_imports import (
     HandoffRequestMetadata,
     PendingKvImport,
     PendingSSMImport,
+    publishable_block_count,
 )
 from megatron.core.inference.disaggregation.ssm_reshard import SSMShardLayout, SSMStateDims
 from megatron.core.inference.disaggregation.transfer_backends.base import (
@@ -39,10 +40,12 @@ from megatron.core.inference.disaggregation.transfer_backends.base import (
 )
 from megatron.core.inference.disaggregation.utils import (
     drop_transfer_prefix_blocks,
+    dsa_index_key_transfer_view,
+    dsa_transfer_meta,
     transfer_block_count,
+    transfer_peer_records,
 )
 from megatron.core.inference.inference_request import (
-    DynamicInferenceEvent,
     DynamicInferenceEventType,
     Status,
     compute_block_hashes_batched,
@@ -124,6 +127,8 @@ class InferenceStateHandoffMixin:
         self._pinned_handoff_blocks: Dict[int, list] = {}  # Request ID -> pinned KV block IDs.
         self._pinned_handoff_ssm_slots: Dict[int, int] = {}  # Request ID -> detached live slot.
         self._kv_transfer_agent = None
+        self._dsa_transfer_agent = None  # DSA indexer-key cache, paged like the KV cache.
+        self._dsa_local_meta = None
         self._kv_peer_metas = None  # KV descriptors for this PP stage's TP ranks.
         self._pp_kv_peer_metas = None  # Each PP stage's set of TP KV descriptors.
         self._ssm_transfer_agents = {}
@@ -322,10 +327,10 @@ class InferenceStateHandoffMixin:
         """
         if role not in ("prefill", "decode"):
             raise ValueError(f"KV transfer role must be 'prefill' or 'decode', got {role!r}")
-        if self.context.cache_dsa_indexer_keys:
+        if self.context.cache_dsa_indexer_keys and self.context.num_speculative_tokens:
             raise ValueError(
-                "Disaggregated KV transfer does not support DSA models yet; "
-                "handoffs do not transfer the prompt's indexer keys"
+                "Disaggregated KV transfer does not support DSA models with MTP speculative "
+                "decoding; DSA inference decodes one token per request"
             )
         if self.context.is_hybrid_model:
             if role == "decode" and self.context.mamba_slot_allocator is not None:
@@ -415,6 +420,28 @@ class InferenceStateHandoffMixin:
             layer_end=layer_end,
         )
 
+        # DSA index keys share the KV block IDs. They are one TP-replicated head, so the
+        # KV reshard planner reads each decode rank's keys from one prefill replica.
+        if self.context.cache_dsa_indexer_keys:
+            dsa_view = dsa_index_key_transfer_view(self.context.dsa_memory_buffer)
+            self._dsa_transfer_agent = self._kv_transfer_agent.new_registered_buffer(
+                agent_name=f"{agent_name}-dsa",
+                memory_buffer=dsa_view,
+                expected_num_blocks=self.context.kv_block_allocator.pool_size,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
+                num_kv_heads_global=1,
+                heads_per_partition=1,
+                head_dim=int(dsa_view.shape[-1]),
+                tokens_per_block=int(dsa_view.shape[3]),
+                global_rank=rank,
+                pp_size=pp_size,
+                pp_rank=pp_rank,
+                num_layers_global=num_layers_global,
+                layer_start=layer_start,
+                layer_end=layer_end,
+            )
+
         # Both roles transfer directly between live recurrent-state slots. Prefill
         # detaches its source slot until decode acknowledges transfer completion.
         if self.context.is_hybrid_model:
@@ -494,9 +521,20 @@ class InferenceStateHandoffMixin:
         else:
             ssm_peer_metas = {}
 
+        # The state buffers share one NIXL agent, and each descriptor carries a snapshot of
+        # that agent's registrations. A peer loads the agent once, from whichever descriptor
+        # it reads first, so export the KV and DSA descriptors after the last registration.
+        kv_meta = self._kv_transfer_agent.export_meta()
+        if self.context.cache_dsa_indexer_keys:
+            self._dsa_local_meta = self._dsa_transfer_agent.export_meta()
+            self._dsa_local_meta["index_key_dtype"] = getattr(
+                self.context, "dsa_indexer_key_dtype", "bf16"
+            )
+            kv_meta["dsa"] = self._dsa_local_meta
+
         # Transport descriptors do not change between requests. Collect each
         # stage's TP descriptors once and reuse them for every handoff.
-        local_peer_metas = {"kv": self._kv_transfer_agent.export_meta(), "ssm": ssm_peer_metas}
+        local_peer_metas = {"kv": kv_meta, "ssm": ssm_peer_metas}
         if torch.distributed.is_initialized() and tp_size > 1:
             gathered_tp_metas: list = [None] * tp_size
             torch.distributed.all_gather_object(
@@ -570,6 +608,14 @@ class InferenceStateHandoffMixin:
         plans = [
             self._kv_transfer_agent.prepare_push_blocks(kv_peer, block_ids[cached_prefix_blocks:])
         ]
+        if self._dsa_transfer_agent is not None:
+            # Same blocks and order as the decode's receives.
+            plans.append(
+                self._dsa_transfer_agent.prepare_push_blocks(
+                    dsa_transfer_meta(kv_peer, self._dsa_local_meta),
+                    block_ids[cached_prefix_blocks:],
+                )
+            )
         # The source live slot remains detached until RELEASE_KV, so request
         # cleanup cannot reuse it while these sends are active.
         for agent, peer_metas, slots in ssm_pushes:
@@ -892,6 +938,22 @@ class InferenceStateHandoffMixin:
             raise RuntimeError("Transformer decode received SSM metadata from a hybrid prefill")
         if self._kv_transfer_agent is None:
             raise RuntimeError("KV handoff received without a transfer backend")
+        # DSA index keys move in the same transfer as the KV blocks. Reject a mismatch here,
+        # before KV_TRANSFER_READY: the prefill would fail its push after this decode posted
+        # its receives, leaving the decode engine blocked in the NCCL rendezvous.
+        peer_has_dsa = ["dsa" in peer for peer, _ in transfer_peer_records(kv_meta, src_block_ids)]
+        if self._dsa_transfer_agent is None:
+            if any(peer_has_dsa):
+                raise RuntimeError(
+                    "Non-DSA decode received DSA index-key metadata from a DSA prefill"
+                )
+        else:
+            if not all(peer_has_dsa):
+                raise RuntimeError(
+                    "DSA decode received a handoff without DSA index-key metadata; "
+                    "prefill and decode must use the same DSA model"
+                )
+            dsa_transfer_meta(kv_meta, self._dsa_local_meta)  # Index-key cache geometry.
 
         block_hash_salt = _unpack_block_hash_salt(kv_meta.get("block_hash_salt"))
         if block_hash_salt is not None:
@@ -992,9 +1054,13 @@ class InferenceStateHandoffMixin:
         if self.context.num_prefill_requests or self.context.chunked_prefill_request_id != -1:
             return False
         allocator = self.context.kv_block_allocator
-        cached_blocks = self._find_cached_handoff_prefix(handoff.hashes, handoff.num_blocks)
+        cached_blocks, shared_block_count = self._find_cached_handoff_prefix(
+            handoff.hashes, handoff.num_blocks, handoff.prompt
+        )
 
-        hashes_to_import = handoff.hashes[len(cached_blocks) : handoff.num_blocks]
+        hashes_to_import = handoff.hashes[
+            len(cached_blocks) : publishable_block_count(handoff.num_blocks, shared_block_count)
+        ]
         num_blocks_to_import = handoff.num_blocks - len(cached_blocks)
         resume_tokens = handoff.resume_tokens
         resume_log_probs = handoff.resume_log_probs
@@ -1045,6 +1111,7 @@ class InferenceStateHandoffMixin:
         )
 
         handle = None
+        dsa_handle = None
         start_error = None
         ssm_import = None
         if ssm_meta:
@@ -1060,12 +1127,21 @@ class InferenceStateHandoffMixin:
                 transfer_meta, transfer_src_blocks = drop_transfer_prefix_blocks(
                     handoff.kv_meta, handoff.src_block_ids, len(cached_blocks)
                 )
+                dsa_meta = None
+                if imported_blocks and self._dsa_transfer_agent is not None:
+                    dsa_meta = dsa_transfer_meta(transfer_meta, self._dsa_local_meta)
                 if self._kv_transfer_agent.is_push:
                     plans = []
                     if imported_blocks:
                         plans.append(
                             self._kv_transfer_agent.prepare_pull_blocks(
                                 transfer_meta, transfer_src_blocks, imported_blocks
+                            )
+                        )
+                    if dsa_meta is not None:
+                        plans.append(
+                            self._dsa_transfer_agent.prepare_pull_blocks(
+                                dsa_meta, transfer_src_blocks, imported_blocks
                             )
                         )
                     if ssm_import is not None:
@@ -1085,6 +1161,10 @@ class InferenceStateHandoffMixin:
                         handle = self._kv_transfer_agent.begin_pull_blocks(
                             transfer_meta, transfer_src_blocks, imported_blocks
                         )
+                    if dsa_meta is not None:
+                        dsa_handle = self._dsa_transfer_agent.begin_pull_blocks(
+                            dsa_meta, transfer_src_blocks, imported_blocks
+                        )
                     if ssm_import is not None:
                         self._start_ssm_handoff_import(handoff.request_id, ssm_meta, ssm_import)
             except Exception as exc:
@@ -1100,7 +1180,9 @@ class InferenceStateHandoffMixin:
             block_hash_salt=handoff.kv_meta.get("block_hash_salt"),
             request_metadata=handoff.request_metadata,
             cached_prefix_block_count=len(cached_blocks),
+            shared_block_count=shared_block_count,
             handle=handle,
+            dsa_handle=dsa_handle,
             future=handoff.future,
             ssm=ssm_import,
             resume_tokens=resume_tokens,
@@ -1144,19 +1226,41 @@ class InferenceStateHandoffMixin:
             if self._pending_handoff_hash_owners.get(block_hash) == request_id:
                 self._pending_handoff_hash_owners.pop(block_hash)
 
-    def _find_cached_handoff_prefix(self, hashes: list[int], num_blocks: int) -> list[int]:
+    def _find_cached_handoff_prefix(
+        self, hashes: list[int], num_blocks: int, prompt: list[int]
+    ) -> tuple[list[int], int | None]:
         """Find the contiguous handoff prefix already cached on decode.
 
+        With the MTP KV cache, a block's final draft slot pairs its last token with the token
+        after the block, which the block hash does not cover. As in the local prefix match
+        (`_mtp_trim_prefix_match`), a cached block is reused only while that token matches this
+        prompt's; the imported copy of a declined block, and every block after it, stay private.
+
         Side: decode engine; pull and push transport paths.
+
+        Returns:
+            (tuple): the cached block ids to reuse, and how many leading prompt blocks this
+            import may publish in the prefix cache (None: no limit, nothing was declined).
         """
 
+        mtp_next_token = None
+        if getattr(self.context, "enable_mtp_kv_cache", False):
+            mtp_next_token = self.context.kv_block_allocator.pc_state.block_mtp_next_token
+        block_size = self.context.block_size_tokens
         cached_blocks = []
-        for block_hash in hashes[:num_blocks]:
+        for index, block_hash in enumerate(hashes[:num_blocks]):
             block_id = self.context.prefix_cache_registry.kv_hash_to_block_id.get(block_hash)
             if block_id is None:
                 break
+            if mtp_next_token is not None:
+                next_index = (index + 1) * block_size
+                our_next = int(prompt[next_index]) if next_index < len(prompt) else -1
+                producer_next = int(mtp_next_token[block_id])
+                if producer_next < 0 or producer_next != our_next:
+                    # Another request owns this hash with a different draft slot.
+                    return cached_blocks, len(cached_blocks)
             cached_blocks.append(int(block_id))
-        return cached_blocks
+        return cached_blocks, None
 
     def _handoff_capacity_available(self, num_blocks: int, cached_blocks: list[int]) -> bool:
         """Check capacity in the rank-local mirror of model-parallel allocator state.
@@ -1229,7 +1333,7 @@ class InferenceStateHandoffMixin:
         Side: decode engine; pull and push transport paths.
         """
 
-        handles = [pending.handle]
+        handles = [pending.handle, pending.dsa_handle]
         if pending.ssm is not None:
             handles.extend(pending.ssm.handles)
         if isinstance(pending.local_error, TransferStartError):
@@ -1284,7 +1388,8 @@ class InferenceStateHandoffMixin:
         allocator = self.context.kv_block_allocator
         local_blocks = pending.local_blocks
         cached_prefix_block_count = pending.cached_prefix_block_count
-        registration_end = min(len(local_blocks), len(pending.hashes))
+        hashed_block_count = min(len(local_blocks), len(pending.hashes))
+        registration_end = publishable_block_count(hashed_block_count, pending.shared_block_count)
         num_hashes_to_register = registration_end - cached_prefix_block_count
 
         if num_hashes_to_register > 0:
@@ -1294,11 +1399,24 @@ class InferenceStateHandoffMixin:
                 pending.hashes[block_idx - 1] if block_idx > 0 else 0
                 for block_idx in range(cached_prefix_block_count, registration_end)
             ]
-            allocator.register_kv_block_hashes(
+            registered = allocator.register_kv_block_hashes(
                 local_blocks[cached_prefix_block_count:registration_end],
                 pending.hashes[cached_prefix_block_count:registration_end],
                 parent_hashes=parent_hashes,
             )
+            if getattr(self.context, "enable_mtp_kv_cache", False):
+                # The token each imported block's final draft slot is paired with, as the local
+                # prefill records it: the prompt's next token, or -1 at the end of the prompt.
+                block_size = self.context.block_size_tokens
+                newly_registered = set(registered)
+                for block_idx in range(cached_prefix_block_count, registration_end):
+                    block_id = local_blocks[block_idx]
+                    if block_id not in newly_registered:
+                        continue
+                    next_index = (block_idx + 1) * block_size
+                    allocator.pc_state.block_mtp_next_token[block_id] = (
+                        int(pending.prompt[next_index]) if next_index < len(pending.prompt) else -1
+                    )
         self._release_handoff_hash_reservations(
             pending.request_id, pending.hashes[cached_prefix_block_count:registration_end]
         )
@@ -1320,11 +1438,14 @@ class InferenceStateHandoffMixin:
             pending.sampling_params,
             offload_params=pending.offload_params,
             precomputed_block_hashes=(
-                pending.hashes[:registration_end] if registration_end > 0 else None
+                pending.hashes[:hashed_block_count] if hashed_block_count > 0 else None
             ),
         )
 
         request = self.get_request(pending.request_id)
+        if registration_end < hashed_block_count:
+            # Keep the unpublished suffix private for any later registration (e.g. recompute).
+            request.mtp_private_suffix_start = registration_end
         # The precomputed hashes already use this salt. Retain it for extending
         # the chain after eviction, without hashing the same prompt twice.
         request.block_hash_salt = pending.block_hash_salt
@@ -1341,45 +1462,17 @@ class InferenceStateHandoffMixin:
             self.waiting_request_ids.pop()
             self._validate_decode_ready_handoff(pending)
             first_token = pending.resume_tokens[0]
-            if request.sampling_params.num_tokens_to_generate > 0:
-                request.generated_tokens.append(first_token)
-                if pending.resume_log_probs:
-                    request.generated_log_probs = list(pending.resume_log_probs)
-                if self.track_generated_token_events:
-                    first_token_event = request.add_event_generated_token(first_token)
-                else:
-                    first_token_event = DynamicInferenceEvent(
-                        type=DynamicInferenceEventType.GENERATED_TOKEN,
-                        payload={"token_id": first_token},
-                    )
-                request.ttft = first_token_event.timestamp - request.event_add_engine.timestamp
-
-                stop_word_hit = False
-                if request.stop_word_ids:
-                    stop_word_hit, _, _ = self._check_stop_words_for_request_post_append(request)
-                # Match on every model-declared EOS, not just the request's single
-                # termination_id, so an imported prefill that already produced e.g.
-                # `<|im_end|>` stops here instead of resuming decode past it.
-                if first_token in self._terminating_token_ids(request) or stop_word_hit:
-                    # Preserve the cause even when the matched string was stripped.
-                    request.finish_reason = "stop"
-                if self.context.num_speculative_tokens > 0 and request.generated_tokens:
-                    # The prefill engine's step emitted this token; record it as a collocated
-                    # engine would, after stop-word trimming, so acceptance_step_lengths sums
-                    # to the generated length.
-                    request.acceptance_step_lengths.append(1)
-
+            if request.sampling_params.num_tokens_to_generate > 0 and pending.resume_log_probs:
+                request.generated_log_probs = list(pending.resume_log_probs)
+            finished = self._accept_prefilled_token(request, first_token)
             request.num_cached_tokens = len(pending.prompt)
-            finished = request.finish_reason == "stop" or (
-                len(request.generated_tokens) >= request.sampling_params.num_tokens_to_generate
-            )
             if pending.request_metadata is not None:
                 pending.request_metadata.restore(
                     request, None if finished else self._generation_epoch
                 )
             if finished:
                 self._release_pending_kv_import(pending)
-                self._complete_handoff_request_without_forward(pending.request_id)
+                self._complete_without_forward(pending.request_id)
             else:
                 admit_prefilled_decode(
                     self.context,
@@ -1411,26 +1504,15 @@ class InferenceStateHandoffMixin:
 
         request_future.add_done_callback(_relay_result)
 
-    def _complete_handoff_request_without_forward(self, request_id: int) -> None:
-        """Complete an imported request whose transferred token already satisfies it."""
-
-        request_entry = self.requests.pop(request_id)
-        request = request_entry.record[-1]
-        self._set_finish_reason(request)
-        request.generated_length = len(request.generated_tokens)
-        request.status = Status.COMPLETED
-        self._complete_request(request_entry, reply_now=True)
-
-        if self.use_coordinator and self.is_mp_coordinator:
-            self._partial_emit_lengths.pop(request_id, None)
-
     def _release_pending_kv_import(self, pending: PendingKvImport) -> None:
         """Release storage owned by an unadmitted decode import.
 
         Side: decode engine; pull and push transport paths.
         """
 
-        registration_end = min(len(pending.local_blocks), len(pending.hashes))
+        registration_end = publishable_block_count(
+            min(len(pending.local_blocks), len(pending.hashes)), pending.shared_block_count
+        )
         owned_blocks = pending.local_blocks + pending.continuation_blocks
         if owned_blocks:
             block_tensor = torch.tensor(owned_blocks, dtype=torch.int32, device="cpu")

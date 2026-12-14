@@ -27,26 +27,32 @@ from safetensors.torch import save_file
 from torch import nn
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion import checkpoint as checkpoint_module
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import (
+from megatron.bridge.conversion import checkpoint as checkpoint_module
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import (
     HFSourcedWeightTuple,
     HFWeightTuple,
     MegatronModelBridge,
     get_model_bridge,
 )
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
-from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
-from megatron.bridge.models.nemotron_omni import nemotron_omni_bridge as bridge_module
-from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import (
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_bridge import (
+    Nemotron35SuperVLBridge,
+)
+from megatron.bridge.models.nemotron.nemotron_omni import nemotron_omni_bridge as bridge_module
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import (
     NemotronOmniBridge,
     NemotronSuperOmniBridge,
     _LegacyNemotronOmniBridge,
 )
-from megatron.bridge.models.nemotron_omni.nemotron_omni_builder import NemotronOmniModelBuilder
-from megatron.bridge.models.nemotron_omni.nemotron_omni_config import NemotronOmniModelConfig
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_builder import (
+    NemotronOmniModelBuilder,
+)
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config import (
+    NemotronOmniModelConfig,
+)
 from megatron.core.activations import squared_relu
 
 
@@ -615,7 +621,7 @@ def test_nemotron_omni_stage_local_export_does_not_replace_remote_video(tmp_path
         patch.object(
             MegatronModelBridge, "_stream_weight_events_megatron_to_hf", return_value=iter(())
         ),
-        patch("megatron.bridge.models.conversion.model_bridge._get_pp_rank", return_value=0),
+        patch("megatron.bridge.conversion.model_bridge._get_pp_rank", return_value=0),
     ):
         assert (
             list(bridge.stream_weights_megatron_to_hf([], config, current_pp_stage_only=True)) == []
@@ -645,7 +651,7 @@ def test_nemotron_omni_recovered_video_respects_device_and_dtype(tmp_path):
 def test_omni_grouped_modelopt_export_preserves_boundaries_and_media(
     tmp_path, monkeypatch, mapped_video
 ):
-    from megatron.bridge.models.conversion.modelopt_utils import ModelOptExportPlan
+    from megatron.bridge.conversion.modelopt_utils import ModelOptExportPlan
 
     bridge = NemotronOmniBridge()
     video = bridge._HF_VIDEO_EMBEDDER_KEY
@@ -771,7 +777,7 @@ def test_run_config_restores_the_nemotron_omni_config_and_builder(tmp_path):
     run_config = checkpoint_module.get_checkpoint_run_config_filename(str(tmp_path))
     # Megatron Bridge writes this target for builder-backed Nemotron Omni checkpoints too.
     assert (
-        "_target_: megatron.bridge.models.nemotron_omni.nemotron_omni_config.NemotronOmniModelConfig"
+        "_target_: megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config.NemotronOmniModelConfig"
         in open(run_config).read()
     )
 

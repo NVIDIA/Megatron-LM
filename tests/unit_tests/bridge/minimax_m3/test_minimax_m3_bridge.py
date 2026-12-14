@@ -27,23 +27,21 @@ import pytest
 import torch
 from transformers import GenerationConfig
 
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.model_builder import _apply_mixed_precision_wrapper
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, ReplicatedMapping
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
-from megatron.bridge.models.minimax_m3.minimax_m3_config import (
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.model_builder import _apply_mixed_precision_wrapper
+from megatron.bridge.conversion.param_mapping import AutoMapping, ReplicatedMapping
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.models.minimax.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
+from megatron.bridge.models.minimax.minimax_m3.minimax_m3_config import (
     MiniMaxM3ModelConfig,
     MiniMaxM3VLModelConfig,
 )
-from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.layer_spec import (
+from megatron.bridge.models.minimax.minimax_m3.modeling.layer_spec import (
     MiniMaxM3TopKRouter,
     _promote_router_weights_to_float32,
     minimax_m3_block_spec,
 )
-from megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.model import (
-    MiniMaxM3LightningIndexerState,
-)
+from megatron.bridge.models.minimax.minimax_m3.modeling.model import MiniMaxM3LightningIndexerState
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
 from megatron.core.fusions.fused_bias_geglu import quick_gelu
 from megatron.core.transformer.dot_product_attention import DotProductAttention
@@ -51,7 +49,7 @@ from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.training.config.instantiate_utils import instantiate
 
-_LAYER_SPEC_MODULE = "megatron.bridge.models.minimax_m3.modeling_minimax_m3_vl.layer_spec"
+_LAYER_SPEC_MODULE = "megatron.bridge.models.minimax.minimax_m3.modeling.layer_spec"
 
 
 # Toy text-backbone config (mirrors the shape of MiniMaxAI/MiniMax-M3 text_config)
@@ -545,7 +543,7 @@ class TestMiniMaxM3Bridge:
         layer_spec = instantiate(
             {
                 "_target_": (
-                    "megatron.bridge.models.minimax_m3.minimax_m3_bridge.minimax_m3_block_spec"
+                    "megatron.bridge.models.minimax.minimax_m3.minimax_m3_bridge.minimax_m3_block_spec"
                 ),
                 "_partial_": True,
                 "use_transformer_engine": True,
@@ -559,7 +557,7 @@ class TestMiniMaxM3Bridge:
         "target",
         [
             # Megatron Bridge's builder-backed run configs name the bridge module.
-            "megatron.bridge.models.minimax_m3.minimax_m3_bridge.minimax_m3_block_spec",
+            "megatron.bridge.models.minimax.minimax_m3.minimax_m3_bridge.minimax_m3_block_spec",
             f"{_LAYER_SPEC_MODULE}.minimax_m3_block_spec",
         ],
     )
