@@ -13,6 +13,7 @@ from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.optimizer import (
     OptimizerConfig,
+    ParamKey,
     _bucket_emerging_param_groups,
     _get_param_groups,
 )
@@ -771,6 +772,29 @@ def test_hybrid_expert_bucket_tolerates_split_qkv(split_qkv_per_head):
     expert_opt = _create_bucket(cfg, is_expert_bucket=True)
     assert isinstance(expert_opt, LayerShardedMuon)
     assert expert_opt.split_qkv is False
+
+
+@pytest.mark.parametrize(
+    "layer_wise,attr,expert_first",
+    [
+        (True, "is_engram_embedding", False),
+        (True, "custom_table", True),
+        (False, "is_engram_embedding", True),
+    ],
+)
+def test_scalar_bucket_checkpoint_order(layer_wise, attr, expert_first):
+    """Only LayerWise Engram must move an EP table behind dense Adam."""
+    dense = _hybrid_group(False, optimizer='adam')
+    expert = _hybrid_group(True, optimizer='adam')
+    groups = [expert, _hybrid_group(False), dense]
+    buckets = _bucket_emerging_param_groups(
+        groups,
+        'muon',
+        use_layer_wise=layer_wise,
+        use_hybrid_muon_modes=False,
+        config_overrides={ParamKey(attr=attr): {"end_wd": 0.0}},
+    )
+    assert [key[1] for key in buckets if key[0] == 'adam'] == [expert_first, not expert_first]
 
 
 def test_bucketing_splits_on_the_two_expert_notions():
