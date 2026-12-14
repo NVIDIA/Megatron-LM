@@ -35,6 +35,7 @@ from megatron.core.transformer.wide_residual import (
     WriteReadNorm,
 )
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
+from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
 from tests.unit_tests.determinism.kernels.harness import bytes_equal
 from tests.unit_tests.fusions import test_wide_residual_shortcut as seam
 from tests.unit_tests.test_utilities import Utils
@@ -980,7 +981,12 @@ def _unfused_names(model):
             getattr(module, "submodules_config", None), "sharded_state_dict_keys_map", {}
         )
         renames.update({f"{prefix}.{src}": f"{prefix}.{dst}" for src, dst in keys_map.items()})
-    return {name: renames.get(name, name) for name in model.state_dict()}
+    return {
+        name: next(
+            (dst + name[len(src) :] for src, dst in renames.items() if name.startswith(src)), name
+        )
+        for name in model.state_dict()
+    }
 
 
 def _unfused_twin(model, pattern, mixer="mamba", hidden=3072, optimized=False, **overrides):
@@ -1210,9 +1216,8 @@ def test_fused_seams_training_matches_unfused(
     model_parallel, monkeypatch, pattern, mixer, fp32_residual, interval, shortcut
 ):
     """Training forward/backward through every fused seam matches the unfused model: outputs and
-    parameter gradients within BF16 noise. The kernels apply each norm's epsilon and run its
-    forward pre-hooks (DDP's overlapped parameter all-gather waits there), and checkpoint replay
-    every ``interval`` layers reproduces outputs and gradients bit for bit."""
+    parameter gradients within BF16 noise. Fused reads use the configured epsilon and wait
+    for bypassed norm weights. Replay reproduces outputs and gradients bit for bit."""
     options = dict(
         fp32_residual_connection=fp32_residual, layernorm_epsilon=1e-6, gdp_backend="fla"
     )
@@ -1231,9 +1236,12 @@ def test_fused_seams_training_matches_unfused(
         for n, m in model.decoder.named_modules()
         if isinstance(m, (te.pytorch.RMSNorm, WriteReadNorm))
     }
-    hooked = set()
+    moved = {read.norm for read in norms.values() if isinstance(read, WriteReadNorm)}
+    hooked, ready = set(), set()
     for name, norm in norms.items():
         norm.register_forward_pre_hook(lambda m, args, name=name: hooked.add(name))
+        if norm in moved:
+            setattr(norm.weight, PARAM_READY_CALLBACK_ATTR, lambda name=name: ready.add(name))
     ids = torch.randint(0, 128, (1, 1024), device="cuda")
 
     def step(model):
@@ -1247,7 +1255,8 @@ def test_fused_seams_training_matches_unfused(
 
     fused = step(model)
     # BF16 training keeps the predecessor directly when residual recompute is disabled.
-    assert epsilons == {1e-6} and hooked == set(norms) and not replays
+    assert ready == {name for name, norm in norms.items() if norm in moved}
+    assert epsilons == {1e-6} and hooked == set(norms) - ready and not replays
     replays.clear()
     replay_model = _hybrid_model(pattern, mixer, **_residual_replay(interval), **options).train()
     replay_model.load_state_dict(model.state_dict())
@@ -1644,9 +1653,9 @@ def test_fusion_spec_keeps_sharded_checkpoint_keys(model_parallel):
     def keys(fused):
         model = _hybrid_model("M-G*EMEM-", hidden=256, moe_shortcut_wide_residual_norm_fusion=fused)
         return {
-            value.key: tuple(value.local_shape)
+            value.key: getattr(value, "local_shape", None)
             for value in model.sharded_state_dict().values()
-            if hasattr(value, "local_shape")
+            if hasattr(value, "key")
         }
 
     assert keys(True) == keys(False)
@@ -1846,8 +1855,6 @@ def test_fusion_spec_links_every_seam(model_parallel, monkeypatch):
 @pytest.mark.parametrize("training", [False, True])
 def test_deferred_writes_are_consumed_within_one_forward(model_parallel, training):
     """Each forward consumes every deferred write exactly once and leaves all reads empty."""
-    from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
-
     model = _hybrid_model("M-*E-ME", hidden=256).train(training)
     compute_read = next(
         residual_endpoints(block.compute_layer)[0][0]

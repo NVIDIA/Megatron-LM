@@ -42,6 +42,7 @@ from megatron.core.transformer.residual_recompute import (
     ResidualStreamRecomputeContext,
     build_recompute_block_end_plan,
 )
+from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.streamwise_residual_ops import (
     streamwise_sigmoid_read,
     streamwise_sigmoid_writeback,
@@ -407,19 +408,15 @@ def load_residual_state(
     module, state_dict, prefix, local_metadata, strict, missing, unexpected, errors
 ):
     """Accept existing residual model keys with strict loading."""
-    # Plain PyTorch checkpoints use the original norm name when saved without fusion.
+    # Mirror the sharded key mapping for plain checkpoints. A standalone norm moves
+    # as a whole, while a projection keeps everything except its norm weight.
     spec = getattr(module, "submodules_config", module)
+    mappings = list(_RESIDUAL_STATE_PREFIXES)
     for fused, original in getattr(spec, "sharded_state_dict_keys_map", {}).items():
-        owner, _, parameter = fused.rpartition(".")
-        if parameter == "weight" and isinstance(getattr(module, owner, None), WriteReadNorm):
-            if prefix + original in state_dict and prefix + fused not in state_dict:
-                state_dict[prefix + fused] = state_dict.pop(prefix + original)
-                # A standalone TE norm was replaced by IdentityOp. A projection stays live
-                # and owns its own _extra_state when only its layer_norm_weight moved.
-                if original.endswith(".weight"):
-                    state_dict.pop(prefix + original.removesuffix("weight") + "_extra_state", None)
+        if isinstance(getattr(module, fused.partition(".")[0], None), WriteReadNorm):
+            mappings.append((fused, original))
     for key in list(state_dict):
-        for current, legacy in _RESIDUAL_STATE_PREFIXES:
+        for current, legacy in mappings:
             if key.startswith(prefix + legacy):
                 state_dict[prefix + current + key[len(prefix + legacy) :]] = state_dict.pop(key)
                 break
@@ -541,16 +538,25 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         operation: ResidualConnectionOperation = "read",
         *,
         handoff: ResidualStreamHandoff | None = None,
+        norm_spec=None,
     ) -> None:
         if operation != "read":
             raise ValueError(f"WriteReadNorm is a read connection, got operation={operation!r}")
         super().__init__(config, layer_number, branch_name, operation=operation)
-        device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
-        self.weight = nn.Parameter(
-            torch.ones(config.hidden_size, dtype=config.params_dtype, device=device)
-        )
-        setattr(self.weight, "sequence_parallel", config.sequence_parallel)
-        self.weight.is_rmsnorm_weight = True
+        self.norm = None
+        if norm_spec is not None:
+            # The original norm owns its weight and checkpoint state. Only its math is fused.
+            self.norm = norm_spec(
+                config=config, hidden_size=config.hidden_size, eps=config.layernorm_epsilon
+            )
+        else:
+            # A norm split from a projection contributes just its weight.
+            device = "cpu" if config.use_cpu_initialization else torch.cuda.current_device()
+            self.weight = nn.Parameter(
+                torch.ones(config.hidden_size, dtype=config.params_dtype, device=device)
+            )
+            setattr(self.weight, "sequence_parallel", config.sequence_parallel)
+            self.weight.is_rmsnorm_weight = True
         self.fp32_residual_connection = config.fp32_residual_connection
         self.eps = config.layernorm_epsilon
         self.fuse_wgrad_accumulation = config.gradient_accumulation_fusion
@@ -728,13 +734,16 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
             replay_interval, previous_replay_interval = self.replay_intervals
             if not replay_interval.checkpoint_residuals and all(fmt == "bf16" for fmt in outputs):
                 replay_interval = None
-            if shortcut is not None:
-                # The shortcut reads this weight before the compute read's DDP pre-hook.
-                ensure_params_ready((self.weight,))
+            gammas = tuple(
+                read.norm.weight if read.norm is not None else read.weight for read in reads
+            )
+            if shortcut is not None or self.norm is not None:
+                # We bypass the norm's forward and may run before the compute read's DDP pre-hook.
+                ensure_params_ready(gammas)
             return fused_seam(
                 pending,
                 tuple(read.read_map(return_logits=True) for read in reads),
-                tuple(read.weight for read in reads),
+                gammas,
                 outputs=outputs,
                 fp32_residual_connection=fp32_residual_connection,
                 return_two_outputs=reads[-1].return_two_outputs,
@@ -787,7 +796,7 @@ class ShortcutAddWideResidualWriteReadNorm(WriteReadNorm):
         return shortcut_input
 
 
-def build_shortcut_residual_read(compute_layer, moe_layer, fused):
+def build_shortcut_residual_read(compute_layer, moe_layer, fused, norm_spec):
     """Build the routed read for a shortcut pair, using the incoming seam when present."""
     args = (moe_layer.config, moe_layer.layer_number, "shortcut_routed")
     if fused:
@@ -797,7 +806,9 @@ def build_shortcut_residual_read(compute_layer, moe_layer, fused):
                 raise ValueError(
                     "Fusing the shortcut RMSNorm requires matching sequence_parallel settings"
                 )
-            return ShortcutAddWideResidualWriteReadNorm(*args, compute_read=compute_read)
+            return ShortcutAddWideResidualWriteReadNorm(
+                *args, compute_read=compute_read, norm_spec=norm_spec
+            )
     return StreamwiseSigmoidWideResidualRead(*args)
 
 
@@ -860,7 +871,8 @@ class WideResidualFusionSubmoduleMixin:
 
         try:
             ((read, write),) = self.residual_endpoint_fields()
-            branches = (((read, WriteReadNorm), (write, DeferredWrite)),)
+            read_spec = ModuleSpec(WriteReadNorm)
+            branches = (((read, read_spec), (write, DeferredWrite)),)
             if not has_incoming:
                 return self, branches
             location = self.get_input_layernorm_module()
@@ -868,10 +880,12 @@ class WideResidualFusionSubmoduleMixin:
             raise ValueError(
                 f"cannot fuse layer {layer_number} ({type(self).__name__}): {exc}"
             ) from exc
+        key_map = self.sharded_state_dict_keys_map.copy()
         if len(location) == 1:
             (norm,) = location
+            read_spec.params["norm_spec"] = getattr(self, norm)
             overrides = {norm: IdentityOp}
-            norm_key = f"{norm}.weight"
+            key_map[f"{read}.norm."] = f"{norm}."
         else:
             branch_name, projection = location
             branch = getattr(self, branch_name)
@@ -890,18 +904,11 @@ class WideResidualFusionSubmoduleMixin:
                 )
             modules = replace(modules, **{projection: linear})
             overrides = {branch_name: rebuild(branch, submodules=modules)}
-            norm_key = f"{branch_name}.{projection}.layer_norm_weight"
+            key_map[f"{read}.weight"] = f"{branch_name}.{projection}.layer_norm_weight"
 
         if not has_outgoing:
             overrides[write] = FinalWideResidualWrite
-        submodules = replace(
-            self,
-            **overrides,
-            sharded_state_dict_keys_map={
-                **self.sharded_state_dict_keys_map,
-                f"{read}.weight": norm_key,
-            },
-        )
+        submodules = replace(self, **overrides, sharded_state_dict_keys_map=key_map)
         return submodules, branches
 
 

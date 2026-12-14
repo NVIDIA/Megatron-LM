@@ -201,6 +201,7 @@ class ShortcutMoEBlock(MegatronModule):
         self.fuses_residual_seams = False
         self.fused_shortcut_read = False
         self.shortcut_residual_read = None
+        shortcut_norm_spec = TENorm
         if moe_layer.config.wide_residual is not None and not self.is_mtp_layer:
             outer_read = moe_layer._get_residual_connection_for_mlp(operation="read")
             if outer_read is None:
@@ -209,12 +210,12 @@ class ShortcutMoEBlock(MegatronModule):
                 )
             self.fuses_residual_seams = isinstance(outer_read, WriteReadNorm)
             self.shortcut_residual_read = build_shortcut_residual_read(
-                compute_layer, moe_layer, self.fuses_residual_seams
+                compute_layer, moe_layer, self.fuses_residual_seams, shortcut_norm_spec
             )
             self.fused_shortcut_read = isinstance(self.shortcut_residual_read, WriteReadNorm)
             if self.fused_shortcut_read:
                 self.sharded_state_dict_keys_map = {
-                    "shortcut_residual_read.weight": "shortcut_pre_mlp_layernorm.weight"
+                    "shortcut_residual_read.norm.": "shortcut_pre_mlp_layernorm."
                 }
                 self.register_load_state_dict_pre_hook(load_residual_state)
             if (
@@ -232,7 +233,6 @@ class ShortcutMoEBlock(MegatronModule):
                     "residual-stream width."
                 )
 
-        shortcut_norm_spec = TENorm
         self.shortcut_pre_mlp_layernorm = build_module(
             IdentityOp if self.fused_shortcut_read else shortcut_norm_spec,
             config=self.config,

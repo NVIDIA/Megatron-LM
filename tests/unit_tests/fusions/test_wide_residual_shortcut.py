@@ -1668,7 +1668,7 @@ def test_direct_mxfp8_consumer_selection(monkeypatch, eligible):
 
     seen = []
     monkeypatch.setattr(wide_residual, "fused_seam", lambda *a, **k: seen.append(k))
-    only.num_streams, only.eps, only.weight = 3, 1e-5, None
+    only.num_streams, only.eps, only.weight, only.norm = 3, 1e-5, None, None
     only.read_map = lambda return_logits: None
     only.fp32_residual_connection = True
     only.replay_intervals = (ReplayInterval(checkpoint_residuals=False), None)
