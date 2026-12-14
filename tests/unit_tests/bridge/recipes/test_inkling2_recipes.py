@@ -273,7 +273,6 @@ EXPECTED_SFT = {
     "data.dataset.hf_rewrite": False,
     "data.dataset.do_validation": False,
     "data.dataset.do_test": False,
-    "data.dataset.max_train_samples": 10000,
     "data.dataset.seed": 1234,
     "data.dataset.preprocessing.loss_mode": "assistant",
     "data.dataset.enable_offline_packing": True,
@@ -433,8 +432,13 @@ EXPECTED_SFT_BY_RECIPE = {
     },
 }
 # _sft_common()'s native cyclic loader shuffles each epoch with seed = epoch; Bridge's batch loader
-# shuffles with 5678 + epoch, so both take the same samples per epoch in different orders.
-SFT_DIFFERENCES_FROM_BRIDGE = {"data.dataloader.dataloader_type": "cyclic"}
+# shuffles with 5678 + epoch, so both take the same samples per epoch in different orders. Bridge's
+# max_train_samples (10,000) sizes its training split by repeating the packs; the cyclic loader reads
+# each pack once per epoch and ignores it, so the recipes leave it unset.
+SFT_DIFFERENCES_FROM_BRIDGE = {
+    "data.dataloader.dataloader_type": "cyclic",
+    "data.dataset.max_train_samples": None,
+}
 
 
 @pytest.mark.parametrize("name", SFT_RECIPES)

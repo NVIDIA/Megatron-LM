@@ -191,7 +191,6 @@ def inkling2_small_sft_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
     dataset.hf_output_root = "work/data/inkling2/tulu3-10k-8k"
     dataset.hf_validation_proportion = None
     dataset.do_validation = False
-    dataset.max_train_samples = 10000
     dataset.seed = 1234
     dataset.preprocessing = ChatSFTPreprocessingConfig()
     dataset.offline_packing_specs.packed_sequence_size = 8192
@@ -269,7 +268,6 @@ def inkling2_small_sft_96gpu_gb200_bf16_config() -> PretrainConfigContainer:
     dataset.hf_output_root = "work/data/inkling2/tulu3-10k-8k"
     dataset.hf_validation_proportion = None
     dataset.do_validation = False
-    dataset.max_train_samples = 10000
     dataset.seed = 1234
     dataset.preprocessing = ChatSFTPreprocessingConfig()
     dataset.offline_packing_specs.packed_sequence_size = 8192
@@ -351,7 +349,6 @@ def inkling2_small_sft_128gpu_gb200_bf16_long_context_config() -> PretrainConfig
     dataset.hf_output_root = "work/data/inkling2/tulu3-10k-32k-pad16"
     dataset.hf_validation_proportion = None
     dataset.do_validation = False
-    dataset.max_train_samples = 10000
     dataset.seed = 1234
     dataset.preprocessing = ChatSFTPreprocessingConfig()
     dataset.offline_packing_specs.packed_sequence_size = 32768
