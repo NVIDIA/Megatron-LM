@@ -2230,11 +2230,23 @@ class TextGenerationController(MTPControllerMixin):
             else None
         )
 
-        compacted_logits = self._all_logits_cuda[:, survivor_token_idxs_cuda, :].contiguous()
-        if self._enable_cuda_graph:
-            self._all_logits_cuda[:, : survivor_token_idxs.numel(), :].copy_(compacted_logits)
-        else:
-            self._all_logits_cuda = compacted_logits
+        # Survivors keep their rows except the few moved into finished rows' slots: copy just
+        # those. index_select reads every source before index_copy_ writes.
+        moved_token_idxs = torch.nonzero(
+            survivor_token_idxs
+            != torch.arange(survivor_token_idxs.numel(), device=survivor_token_idxs.device),
+            as_tuple=True,
+        )[0]
+        logits_device = self._all_logits_cuda.device
+        self._all_logits_cuda.index_copy_(
+            1,
+            moved_token_idxs.to(logits_device),
+            self._all_logits_cuda.index_select(
+                1, survivor_token_idxs[moved_token_idxs].to(logits_device)
+            ),
+        )
+        if not self._enable_cuda_graph:
+            self._all_logits_cuda = self._all_logits_cuda[:, : survivor_token_idxs.numel(), :]
 
         context = self.inference_wrapped_model.inference_context
         gpu_view = context.gpu_view
