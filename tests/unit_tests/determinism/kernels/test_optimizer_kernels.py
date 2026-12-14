@@ -11,16 +11,20 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Shard
 
 from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
     _get_param_groups,
+    fully_sharded_optimizer,
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+from megatron.core.optimizer.fully_sharded_optimizer import FullyShardedOptimizer
 from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
@@ -78,6 +82,34 @@ class TestGradNormAndClip:
 
         assert_replays_bit_exact(
             fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
+        )
+
+    def test_fully_sharded_grad_norm_replays(self):
+        """Replay fused FP32, BF16, and FP16 gradient norms under side-stream contention."""
+        if fully_sharded_optimizer._te_l2_norm is None:
+            pytest.skip("Requires Transformer Engine multi-tensor L2")
+        seeded()
+        group = torch.distributed.group.WORLD
+        mesh = DeviceMesh.from_group(group, "cuda")
+        dtypes = (torch.float32, torch.bfloat16, torch.float16)
+        params = []
+        for index, local_grad in enumerate(_grads(num=16)):
+            local_grad = local_grad.to(dtypes[index % len(dtypes)])
+            grad = DTensor.from_local(local_grad, mesh, [Shard(0)])
+            param = torch.nn.Parameter(torch.zeros_like(grad))
+            param.grad = grad
+            params.append(param)
+        optimizer = FullyShardedOptimizer.__new__(FullyShardedOptimizer)
+        optimizer.optimizer = SimpleNamespace(param_groups=[{"params": params}])
+        optimizer.grad_stats_parallel_group = group
+
+        assert_replays_bit_exact(
+            optimizer.get_grad_norm,
+            (),
+            replays=8,
+            backward=False,
+            contention=True,
+            what="FullyShardedOptimizer.get_grad_norm",
         )
 
     def test_clip_grad_by_total_norm_replays(self):
@@ -205,9 +237,10 @@ def test_fused_adam_step_replays(monkeypatch, rmsnorm_weight_decay_mult):
 
 
 @pytest.mark.parametrize("gradient_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("rounding_mode", ["nearest", "stochastic"])
 @pytest.mark.single_rank
-def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
-    """Replay both owners, mixed dtypes and a skipped update with transfer overlap."""
+def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype, rounding_mode: str) -> None:
+    """Replay mixed-dtype Adam steps and BF16 writeback with transfer overlap."""
     seeded()
     initial = [
         torch.randn(65536, device="cuda", dtype=dtype)
@@ -215,7 +248,7 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
     ]
     gradients = [torch.randn_like(value, dtype=gradient_dtype) for value in initial]
 
-    def run_steps():
+    def run_steps(seed: int = 1234):
         params = [torch.nn.Parameter(value.clone()) for value in initial]
         optimizer = HybridDeviceOptimizer(
             params,
@@ -224,6 +257,8 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
             gpu_optimizer_cls=Adam,
             param_update_in_fp32=True,
             overlap_cpu_optimizer_d2h_h2d=True,
+            main_params_rounding=rounding_mode,
+            main_params_rounding_seed=seed,
             lr=0.01,
         )
         assert len(optimizer.gpu_params_map_cpu_copy) == 2
@@ -250,6 +285,15 @@ def test_hybrid_adam_step_replays(gradient_dtype: torch.dtype) -> None:
             assert bytes_equal(
                 left, right
             ), f"Hybrid Adam tensor {index} differs on replay {replay}"
+
+    if rounding_mode == "stochastic":
+        # A different seed must affect BF16 writeback on both owners.
+        different_seed = run_steps(seed=1235)
+        for index, value in enumerate(initial):
+            if value.dtype == torch.bfloat16:
+                assert not bytes_equal(
+                    reference[index], different_seed[index]
+                ), f"BF16 parameter {index} did not change with the rounding seed"
 
 
 @pytest.mark.parametrize("non_owner_has_main_param", [False, True])
