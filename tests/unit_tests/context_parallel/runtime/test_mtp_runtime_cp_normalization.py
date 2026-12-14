@@ -149,7 +149,14 @@ def _masks(case, device):
 
 
 def _backward(
-    cp_group, static_group, mask, input_mask, num_layers, derive_labels, runtime_metadata=True
+    cp_group,
+    static_group,
+    mask,
+    input_mask,
+    num_layers,
+    derive_labels,
+    runtime_metadata=True,
+    factor=1.0,
 ):
     """Use real packed rolling, cross entropy, and trainable hidden/output parameters."""
     device = mask.device
@@ -191,6 +198,7 @@ def _backward(
         # Exercise both a CP1-built runtime group override and the static CP path.
         cp_group=static_group if runtime_metadata else cp_group,
         packed_seq_params=params,
+        mtp_loss_normalization_factor=factor,
     )
     (result.sum() * 0).backward()
 
@@ -237,3 +245,15 @@ def test_cp2_cp4_parameter_gradients_match_cp1(
         for expected_grad, actual_grad in zip(reference, actual):
             assert torch.isfinite(actual_grad).all()
             torch.testing.assert_close(actual_grad, expected_grad, atol=2e-7, rtol=2e-5)
+
+
+def test_cp4_scales_mtp_gradients_with_microbatch_factor(cp_groups):
+    """A non-unit factor should scale both the head and hidden-state gradients."""
+    device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+    mask, input_mask = _masks("uneven", device)
+    args = (cp_groups[4], cp_groups[1], mask, input_mask)
+    unit = _backward(*args, num_layers=1, derive_labels=False)
+    scaled = _backward(*args, num_layers=1, derive_labels=False, factor=3.0)
+    for actual, expected in zip(scaled, unit):
+        assert torch.count_nonzero(expected) > 0
+        torch.testing.assert_close(actual, expected * 3.0, atol=2e-7, rtol=2e-5)
