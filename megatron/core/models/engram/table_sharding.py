@@ -18,10 +18,8 @@ every EP group is a contiguous block of it. ``P = size(dp_cp)`` then gives every
 owner, and ``P = size(EP)`` reproduces the EP layout's row ranges, initialization seeds and
 checkpoint shards.
 
-The EP layout looks rows up with NCCL all-to-alls over the row group. The sharded layout uses
-the symmetric device transport by default when ``parallel_size`` is above 1
-(``EngramConfig.communication_backend``, see ``symmetric_lookup``), or the same NCCL
-all-to-alls as a numerical reference.
+Both layouts use NCCL all-to-alls by default. Sharded tables can opt into the symmetric
+device transport through ``EngramConfig.communication_backend``.
 :func:`initialize_engram_parallel_state` runs on every rank before any Engram layer is built;
 the Engram module then takes its groups from :func:`resolve_engram_groups`.
 """

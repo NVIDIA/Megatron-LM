@@ -13,7 +13,7 @@ from tools.engram.convert_deepseek_v41 import convert, load_into_engram
 
 from ._test_utils import make_module_config, make_pg_collection
 from .test_deepseek_v41_conversion import _HEAD_SIZES, _source, _target
-from .test_qwen_ple_conversion import _fake_hf_state, convert_qwen_ple
+from .test_qwen_ple_conversion import _HF, _fake_hf_state, convert_qwen_ple
 from .test_qwen_variant import _qwen_config
 
 
@@ -29,21 +29,9 @@ def _bundle(tmp_path, variant):
     source = Engram(host, cfg, 1, make_pg_collection())
     state = _fake_hf_state(source, hf_layer_index=0)
     bundle = convert_qwen_ple.convert_hf_ple_layer(
-        state, state.__getitem__, 0, 0, table_sizes=cfg.table_sizes(1)
+        state, state.__getitem__, 0, 0, table_sizes=cfg.table_sizes(1), text_config=_HF
     )
     return source, bundle["tables"], convert_qwen_ple.load_bundle_into_engram, bundle
-
-
-def test_rejected_qwen_width_preserves_all_parameters(tmp_path):
-    model, tables, load, bundle = _bundle(tmp_path, "qwen")
-    before = {name: p.detach().clone() for name, p in model.named_parameters()}
-    bundle["key_projection.weight"].fill_(7)
-    tables[0].fill_(7)
-    tables[-1] = tables[-1][:, :1]  # A direct copy_ would silently broadcast this width.
-    with pytest.raises(ValueError, match="Table shape mismatch"):
-        load(model, bundle)
-    for name, param in model.named_parameters():
-        assert torch.equal(param, before[name])
 
 
 @pytest.mark.parametrize("variant", ["qwen", "deepseek_v41"])

@@ -99,10 +99,7 @@ def model_parallel(request):
 
 
 def _engram_config(parallel_size=None, communication_backend="nccl"):
-    """A small configuration; the qwen variant needs no tokenizer artifact.
-
-    The NCCL lookup unless a case names the symmetric backend, the sharded layout's default.
-    """
+    """Small tables using raw token IDs, without a tokenizer artifact."""
     return EngramConfig(
         global_vocab_sizes=(11, 11),
         layer_ids=(1,),

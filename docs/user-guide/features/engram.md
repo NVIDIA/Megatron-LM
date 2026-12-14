@@ -31,9 +31,8 @@ always sharded by rows, and you choose the layout:
   replicated over expert-data-parallel. Lookups use NCCL all-to-alls.
 - **DP x CP layout** (`--engram-parallel-size P`). Rows are sharded over `P` consecutive ranks
   of each pipeline stage's data-parallel times context-parallel group, which contains the EP
-  group. Each shard is replicated over the remaining ranks. Lookups use a symmetric device
-  transport: direct NVLink loads inside an NVLink domain, and GPU-initiated networking (GIN)
-  across domains. NCCL all-to-alls remain available as a reference backend.
+  group. Each shard is replicated over the remaining ranks. Lookups use NCCL all-to-alls
+  by default. Set `--engram-communication-backend symmetric` to enable device-side transfers.
 
 ## Quick start
 
@@ -49,7 +48,7 @@ python pretrain_hybrid.py ... \
 DP x CP layout with every row owned by one rank of a 128-rank data-parallel group:
 
 ```bash
-PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python pretrain_hybrid.py ... \
+python pretrain_hybrid.py ... \
     --use-distributed-optimizer \
     --engram-vocab-sizes 129280 129280 --engram-layer-ids 2 10 \
     --engram-variant qwen --engram-eos-token-id 151643 --engram-unigram-vocab-size 151936 \
@@ -81,9 +80,9 @@ parameters it adds the memory to the hidden states in FP32 and rounds once. Its 
 per hash head, whereas the DeepSeek-V4.1 module stores one fused table per layer.
 
 The positions of a packed row that hold no token are those after the last document boundary
-and, when the row says how many tokens each document holds, the padding of every document. Only
-a context-parallel row in the contiguous layout says so: its `cu_seqlens_q` counts the tokens
-and its `cu_seqlens_q_padded` holds the positions. The `--sft` path counts the padding at the
+and, when the row says how many tokens each document holds, the padding of every document. For
+contiguous and padded zigzag CP rows, `cu_seqlens_q` counts the tokens and
+`cu_seqlens_q_padded` holds the positions. The `--sft` path counts the padding at the
 end of a row as part of the last document, so its rows have no such position and their padding
 is gated like every position.
 
@@ -99,8 +98,8 @@ It reads whole tables or row shards, including Qwen3.8-Flash-Next's 128
 `ngram_embedding.shard_N.weight` tensors, in numerical shard order. Only the tail rows
 used for divisibility padding are dropped. Conversion holds the output for one layer in
 host memory (about 95.4 GiB of BF16 table weights for Qwen3.8-Flash-Next) and reads
-one source shard at a time. Load a bundle into an initialized module with
-`load_bundle_into_engram`.
+one source shard at a time. Pass the bundle path to `load_bundle_into_engram` before
+building the optimizer. It checks the hash settings and reads this rank's rows via mmap.
 
 ## Configuration
 
@@ -120,7 +119,7 @@ Engram is enabled by `--engram-vocab-sizes`.
 | `--engram-freeze-embedding` | off | Keep the tables fixed; the dense part still trains |
 | `--engram-parallel-size` | – | Use the DP x CP layout with row groups of this many ranks |
 | `--engram-max-parallel-size` | – | Use the DP x CP layout with row groups of at most this many ranks (see [Choosing the number of row shards](#choosing-the-number-of-row-shards)) |
-| `--engram-communication-backend` | see below | `symmetric` or `nccl` |
+| `--engram-communication-backend` | `nccl` | `symmetric` or `nccl` |
 | `--engram-table-storage` | `model` | Table storage dtype, either `model` or `mxfp8` |
 | `--engram-symmetric-workspace-mb` | 64 | Workspace of the symmetric transport, per rank |
 
@@ -221,8 +220,7 @@ across a change of `--engram-parallel-size`.
 
 ## Lookup backends
 
-`--engram-communication-backend` defaults to `symmetric` when `--engram-parallel-size` is above
-1, and to `nccl` otherwise. The EP layout supports `nccl` only.
+NCCL is the default for both layouts. The EP layout supports only NCCL.
 
 ### `nccl`
 
@@ -262,9 +260,6 @@ Every rank of a row group issues the same calls in the same order, including ran
 rows. A rank that fails aborts its transports and exits, and the launcher (torchrun, or
 `srun --kill-on-bad-exit`) then stops the peers. A silent peer death needs a hang detector, such
 as the NVIDIA Resiliency Extension's, or the job's time limit.
-
-Use `--engram-communication-backend nccl` with the DP x CP layout for a numerical reference, or
-on systems without the symmetric dependencies.
 
 ## Memory
 
@@ -351,7 +346,8 @@ The tables' optimizer state follows the checkpoint format:
   positions. The short convolution takes its left context from the neighboring ranks, so the
   rows of a memory layer must be long enough to hold that context: in one zigzag chunk of an
   unpacked row for a zigzag layer, and in one contiguous slice for a contiguous layer.
-- Packed sequences (THD) are supported through the `--sft` path. Under context parallelism a
+- Packed sequences (THD) on the `--sft` path reset n-gram windows at document boundaries. The paper and Qwen
+  variants convolve across these boundaries. Under context parallelism a
   packed row is split per document in the zigzag layout and like an unpacked row in the
   contiguous one, where documents straddle ranks. The memory and the residual share the
   boundary token IDs and document boundaries even when `--attention-cp-layout` and
