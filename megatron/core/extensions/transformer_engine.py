@@ -703,9 +703,9 @@ def _run_te_mlp_sequential(mlp, sequence, *inputs, fc1_index: int = 0, op_kwargs
         kwargs["op_kwargs"] = overrides
 
     output = sequence(*inputs, **kwargs)
-    if first_fc1 is not None:
+    if first_fc1 is True:
         mlp.linear_fc1.is_first_microbatch = False
-    if first_fc2 is not None:
+    if first_fc2 is True:
         mlp.linear_fc2.is_first_microbatch = False
     return output
 
