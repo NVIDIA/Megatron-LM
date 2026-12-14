@@ -9,12 +9,11 @@ from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.finalize_model_grads import finalize_model_grads
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import gradient_to_full_tensor
-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
-from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import get_attr_wrapped_model
 from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
     run_forward_backward_on_microbatches,
@@ -36,13 +35,13 @@ def test_tied_embedding_gradients_sum_across_stages(process_group_collection):
     """Both pipeline stages end up with the sum of the tied embedding's per-stage gradients.
 
     The first stage's root parameter group starts with the word embedding, but the last stage's
-    starts with the final layernorm and only then the output layer. The tied weight therefore lands
+    starts with the final norm and only then the output layer. The tied weight therefore lands
     at different offsets, so a data-parallel rank holds different rows of it on each stage.
     """
     first_stage = process_group_collection.pp.rank() == 0
     sequence_length, batch_size = 16, 2
     config = TransformerConfig(
-        num_layers=2,
+        num_layers=4,
         hidden_size=64,
         num_attention_heads=4,
         pipeline_model_parallel_size=2,
@@ -51,12 +50,14 @@ def test_tied_embedding_gradients_sum_across_stages(process_group_collection):
         hidden_dropout=0.0,
     )
 
-    def build_stage() -> GPTModel:
-        return GPTModel(
+    def build_stage() -> HybridModel:
+        return HybridModel(
             config=config,
-            transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+            hybrid_stack_spec=hybrid_stack_spec,
             vocab_size=128,
             max_sequence_length=sequence_length,
+            # An attention and an MLP layer on each of the two stages.
+            hybrid_layer_pattern="*-|*-",
             pre_process=first_stage,
             post_process=not first_stage,
             share_embeddings_and_output_weights=True,
@@ -75,7 +76,6 @@ def test_tied_embedding_gradients_sum_across_stages(process_group_collection):
             data_parallel_sharding_strategy="optim_grads_params",
         ),
         module=stage,
-        fsdp_unit_modules=[TransformerLayer],
         pg_collection=process_group_collection,
     )
 
