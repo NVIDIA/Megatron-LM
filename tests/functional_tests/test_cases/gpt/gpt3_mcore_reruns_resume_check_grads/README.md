@@ -11,9 +11,8 @@ determining which layers are row parallel linear. Those layers are sharded
 differently and need a different reshaping function to compare between the
 non-model-parallel base case and the model parallel case. The script is located
 currently in `tests/functional_tests/python_test_utils/test_optimizer_grads_match.py`.
-* The test script currently relies on the older optimizer 
-checkpoint format. For now make sure to add 
-`--dist-ckpt-save-pre-mcore-014: true` to your test runs.
+* The pre-v0.14 checkpoint writer has been removed. The legacy
+`--dist-ckpt-save-pre-mcore-014` flag no longer changes the optimizer checkpoint format.
 * You should disable randomization such as dropout which would have different
 patterns with a single global batch and/or model/data parallel shards of the 
 features.
