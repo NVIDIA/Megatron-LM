@@ -9,12 +9,15 @@ import sys
 from functools import partial
 from typing import Any, Dict, Iterator
 
-from megatron.training.argument_utils import pretrain_cfg_container_from_args
-from megatron.training.argument_utils import resolve_tokenizer_vocab_size
+from megatron.training.argument_utils import (
+    model_config_from_args,
+    pretrain_cfg_container_from_args,
+)
 from megatron.training.arguments import parse_and_validate_args
 import torch
 from megatron.training import get_args, pretrain, print_rank_0
-from megatron.training.global_vars import initialize_runtime_services, set_run_config
+from megatron.training.global_vars import get_run_config, set_run_config
+from megatron.training.models import MimoBuildConfig
 
 from megatron.core.parallel_state import (
     get_tensor_model_parallel_group,
@@ -228,10 +231,9 @@ def train_valid_test_datasets_provider(*provider_args, **provider_kwargs):
     try:
         dataset_provider = _DATASET_PROVIDERS[runtime_args.dataset_provider]
         if runtime_args.dataset_provider != "mock":
-            # Calculate max_seq_length from total_seq_length
-            max_seq_length = runtime_args.total_seq_length
+            max_seq_length = get_run_config().model.transformer.max_seq_length_per_sample
             print_rank_0(f"MIMO Training: Using max_seq_length = {max_seq_length} "
-                f"(total_seq_length: {runtime_args.total_seq_length})")
+                f"(total_seq_length: {max_seq_length})")
 
             # Add configs to provider_kwargs
             provider_kwargs['max_seq_length'] = max_seq_length
@@ -303,10 +305,15 @@ if __name__ == "__main__":
     
     train_valid_test_datasets_provider.is_distributed = True
     args = parse_and_validate_args(args_defaults={}, extra_args_provider=add_mimo_args)
-    full_config = pretrain_cfg_container_from_args(args)
+    _DATASET_PROVIDERS["mock"] = partial(
+        mock_train_valid_test_datasets_provider, image_sequence_length=args.image_seq_length
+    )
+
+    model_cfg = model_config_from_args(args, model_config_cls=MimoBuildConfig)
+    if args.max_seq_length_per_sample is None:
+        model_cfg.transformer.max_seq_length_per_sample = args.total_seq_length
+    full_config = pretrain_cfg_container_from_args(args, model_cfg)
     set_run_config(full_config)
-    initialize_runtime_services(args, training=True)
-    resolve_tokenizer_vocab_size(full_config, args.padded_vocab_size)
     pretrain(
         full_config,
         train_valid_test_datasets_provider,
