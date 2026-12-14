@@ -60,7 +60,7 @@ Keep the input and table storage addresses fixed and copy new tokens into the in
 replay. Optimizers can update tables in place. If table storage moves, reinitialize the
 transport and recapture the graph. See [Full-iteration CUDA graphs](engram.md#full-iteration-cuda-graphs).
 
-The Qwen PLE variant hashes raw token IDs, resets its history at EOS and uses
+The Qwen PLE variant hashes raw token IDs, resets its hash windows at EOS and uses
 Qwen's projection and normalization conventions. See [Use the Qwen PLE module](qwen-ple.md).
 
 The DeepSeek V4.1 variant uses the same tokenizer map and a gated projection.
