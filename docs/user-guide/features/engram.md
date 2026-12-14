@@ -172,9 +172,33 @@ The tables' optimizer state follows the checkpoint format:
   `--dataloader-inter-document-masking` with context parallelism requires `--sft`.
 - Activation recomputation replays the memory from the token IDs, on every rank of the EP group
   together.
-- CUDA graphs: only Transformer Engine per-layer capture restricted to the MoE scopes
-  (`--cuda-graph-modules moe`, `moe_router` or `moe_preprocess`) is supported, and the memory
-  must then sit on a non-MoE layer. The lookup has data-dependent shapes and always runs eagerly.
+- Transformer Engine per-layer graphs can capture MoE scopes (`--cuda-graph-modules moe`,
+  `moe_router` or `moe_preprocess`) when Engram sits on a non-MoE layer. The lookup runs eagerly.
+
+### Full-iteration CUDA graphs
+
+Add the following options to a `pretrain_hybrid.py` Engram run to capture the forward and
+backward passes, including the lookup. Use fixed-size, unpacked microbatches.
+The table row group may span multiple data-parallel ranks with either the NCCL or symmetric
+backend. At least one warmup step initializes the lookup before capture.
+
+```sh
+--cuda-graph-impl full_iteration --cuda-graph-warmup-steps 2 \
+--no-check-for-nan-in-loss-and-grad
+```
+
+The training loop copies fresh token IDs into static buffers before each replay. Each rank
+warms up with its own capture shape. Shapes may differ across ranks and must stay fixed on
+each rank. Use the same microbatch shape for training and evaluation. The token values,
+row owners and numbers of unique rows may change on every replay.
+The optimizer updates the table storage in place after replay with the usual training settings.
+Moving table storage requires reinitializing the transport and recapturing the graph.
+
+For a given requester and owner, the maximum requests for one table is the smaller of
+the requester's token count for that table and the number of table rows on that owner.
+The NCCL all-to-all uses the sum of these bounds across tables as its capacity for the pair
+and transfers padding to fill the unused slots. The symmetric transport also reserves GPU
+buffer space ahead of capture and transfers only the valid deduplicated rows for each pair.
 
 ## Limitations
 

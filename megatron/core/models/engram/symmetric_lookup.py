@@ -238,7 +238,7 @@ def _module_call(embedding: EPShardedMultiTableEmbedding) -> Callable[[Tensor], 
 
 
 def select_engram_lookup(
-    engram_config, row_group
+    engram_config, row_group, *, full_iteration=False
 ) -> Callable[[EPShardedMultiTableEmbedding], Callable[[Tensor], Tensor]]:
     """Choose the table lookup once, before the Engram tables are allocated.
 
@@ -248,11 +248,24 @@ def select_engram_lookup(
     fails before any parameter exists. A single-rank row group owns every row and needs no
     communication, so it keeps the module's local lookup with either backend.
     """
+    graph = full_iteration or getattr(engram_config, "cuda_graph_lookup", False)
+    if graph and get_pg_size(row_group) == 1:
+        from .graph_lookup import local_graph_lookup
+
+        return local_graph_lookup
     if _communication_backend(engram_config) == "nccl":
+        if graph:
+            from .nccl_graph_lookup import NcclGraphEngramLookup
+
+            return NcclGraphEngramLookup
         return _module_call
     require_symmetric_transport()
     if get_pg_size(row_group) == 1:
         return _module_call
+    if graph:
+        from .graph_lookup import GraphEngramLookup
+
+        return GraphEngramLookup
     return SymmetricEngramLookup
 
 
