@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 from __future__ import annotations
 
+import contextvars
 import copy
 import dataclasses
 import enum
@@ -1412,6 +1413,29 @@ class TENorm:
         return cast(LayerNormInterface, instance)
 
 
+_TE_EXPLICIT_TP_COMM: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "te_explicit_tp_comm", default=False
+)
+
+
+@contextmanager
+def te_explicit_tp_comm_context(enabled: bool = True):
+    """Build TELinear layers with TE-managed TP communication disabled from init.
+
+    Callers that drive tensor-parallel communication externally (such as
+    ``SharedExpertMLP`` when ``moe_shared_expert_overlap=True``) should construct
+    their TE linear submodules inside this context so TE never configures
+    TP/SP-coupled FP8/FP4 quantizers (e.g. ``all_gather_usage`` in blockwise FP8
+    or TP ``amax_reduction_group`` in current scaling) or UserBuffers overlap
+    during ``Linear.__init__``.
+    """
+    token = _TE_EXPLICIT_TP_COMM.set(enabled)
+    try:
+        yield
+    finally:
+        _TE_EXPLICIT_TP_COMM.reset(token)
+
+
 class _BITPForward(enum.Enum):
     """How a row-parallel TELinear does its forward TP reduction (see TELinear.__init__)."""
 
@@ -1616,6 +1640,38 @@ class TELinear(te.pytorch.Linear):
                 if key in extra_kwargs:
                     extra_kwargs[key] = False
 
+        # Caller-driven TP communication (e.g. SharedExpertMLP with moe_shared_expert_overlap):
+        # build TE Linear with parallel_mode=None / tp_size=1 so TE initializes FP8/FP4 quantizers
+        # and UserBuffers flags without TP/SP collectives from the start.
+        explicit_tp_comm = (
+            _TE_EXPLICIT_TP_COMM.get() and not is_expert and parallel_mode in ("column", "row")
+        )
+        self._explicit_tp_parallel_mode = parallel_mode if explicit_tp_comm else None
+        if explicit_tp_comm:
+            self.bi_tp_reduce_by_caller = True
+            if te_parallel_mode is not None:
+                if parallel_mode == "column":
+                    output_size = divide(output_size, tp_size)
+                elif parallel_mode == "row":
+                    input_size = divide(input_size, tp_size)
+                te_parallel_mode = None
+                tp_size = 1
+                tp_group_for_te = None
+            extra_kwargs.pop("symmetric_ar_type", None)
+            for key in (
+                "ub_overlap_rs",
+                "ub_overlap_ag",
+                "ub_overlap_rs_dgrad",
+                "ub_bulk_dgrad",
+                "ub_bulk_wgrad",
+                "ub_split_ag",
+                "ub_atomic_gemm_ag",
+                "ub_split_rs",
+                "ub_atomic_gemm_rs",
+            ):
+                if key in extra_kwargs:
+                    extra_kwargs[key] = False
+
         self.te_quant_params: Optional[TEQuantizationParams] = None
         quant_config = get_quant_config_or_none(name, config.quant_recipe)
         self.finish_init(quant_config)
@@ -1685,7 +1741,9 @@ class TELinear(te.pytorch.Linear):
     def reset_parameters(self, defer_init=False):
         """Reset parameters (keeping the row-parallel metadata, see above)."""
         super().reset_parameters(defer_init=defer_init)
-        if self._bi_tp_forward is not _BITPForward.TE and not defer_init:
+        if (
+            self._bi_tp_forward is not _BITPForward.TE or self._explicit_tp_parallel_mode == "row"
+        ) and not defer_init:
             self._set_bi_row_parallel_attributes()
 
     def _bi_tp_can_direct(self) -> bool:
