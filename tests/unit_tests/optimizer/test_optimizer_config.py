@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 import pytest
 import torch
 
@@ -9,6 +9,39 @@ from megatron.core.optimizer.optimizer_config import (
     ParamPredicate,
     muon_modes_are_hybrid,
 )
+
+
+@pytest.mark.parametrize('optimizer', ['muon', 'dist_muon'])
+@pytest.mark.parametrize('capture_optimizer', [False, True])
+def test_precision_aware_muon_keeps_matrix_precision(optimizer, capture_optimizer):
+    config = OptimizerConfig(
+        optimizer=optimizer,
+        bf16=True,
+        use_distributed_optimizer=True,
+        use_precision_aware_optimizer=True,
+        exp_avg_dtype=torch.bfloat16,
+        exp_avg_sq_dtype=torch.bfloat16,
+        optimizer_cuda_graph=capture_optimizer,
+    )
+    config.validate()
+    matrices = config.without_precision_aware_optimizer()
+    assert not matrices.use_precision_aware_optimizer
+    assert matrices.main_params_dtype == matrices.main_grads_dtype == torch.float32
+    assert matrices.exp_avg_dtype == matrices.exp_avg_sq_dtype == torch.float32
+    assert config.exp_avg_dtype == config.exp_avg_sq_dtype == torch.bfloat16
+    assert config.store_param_remainders == (not capture_optimizer)
+
+
+@pytest.mark.parametrize('distributed,scalar', [(False, 'adam'), (True, 'lion')])
+def test_precision_aware_muon_requires_distributed_scalar_adam(distributed, scalar):
+    config = OptimizerConfig(
+        optimizer='muon',
+        use_distributed_optimizer=distributed,
+        muon_scalar_optimizer=scalar,
+        use_precision_aware_optimizer=True,
+    )
+    with pytest.raises(ValueError, match='separate distributed Adam'):
+        config.validate()
 
 
 def test_layer_sharded_muon_tp_mode_requirements():
