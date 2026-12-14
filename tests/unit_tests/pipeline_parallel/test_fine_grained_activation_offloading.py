@@ -4,6 +4,7 @@ import gc
 import logging
 import math
 import os
+from collections import defaultdict, deque
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
@@ -366,6 +367,55 @@ def test_offload_summary_uses_explicit_process_group(monkeypatch):
 
     assert len(warning_messages) == 1
     assert "same tensor storage" in warning_messages[0]
+
+
+@pytest.mark.parametrize(
+    ("graph_capturing", "stream_capturing"), [(False, False), (True, False), (False, True)]
+)
+def test_drain_offload_pending_syncs_host_only_outside_graph_capture(
+    monkeypatch, graph_capturing, stream_capturing
+):
+    from megatron.core.activation_policy.offload import (
+        fine_grained_activation_offload as off_module,
+    )
+
+    synced = []
+    waited = []
+
+    class _FakeEvent:
+        def __init__(self, idx):
+            self.idx = idx
+
+        def synchronize(self):
+            synced.append(self.idx)
+
+    class _FakeStream:
+        def wait_event(self, event):
+            waited.append(event.idx)
+
+    monkeypatch.setattr(off_module, "is_graph_capturing", lambda: graph_capturing)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: stream_capturing)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: _FakeStream())
+
+    handler = ChunkOffloadHandler.__new__(ChunkOffloadHandler)
+    handler._max_inflight_offloads = 1
+    events = [_FakeEvent(0), _FakeEvent(1), _FakeEvent(2)]
+    handler._offload_pending_by_name = defaultdict(deque, {"fused_group_mlp": deque(events)})
+
+    handler._drain_offload_pending("fused_group_mlp")
+
+    assert [e.idx for e in handler._offload_pending_by_name["fused_group_mlp"]] == [2]
+    if graph_capturing or stream_capturing:
+        assert waited == [0, 1]
+        assert synced == []
+    else:
+        assert synced == [0, 1]
+        assert waited == []
+
+    handler._max_inflight_offloads = None
+    handler._offload_pending_by_name["fused_group_mlp"].append(_FakeEvent(3))
+    handler._drain_offload_pending("fused_group_mlp")
+    assert [e.idx for e in handler._offload_pending_by_name["fused_group_mlp"]] == [2, 3]
 
 
 def test_chunk_offload_handler_skips_non_offloadable_tensor_types():
