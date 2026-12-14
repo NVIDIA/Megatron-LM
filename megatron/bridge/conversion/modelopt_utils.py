@@ -999,7 +999,7 @@ def build_modelopt_export_plan(
             unmapped = [
                 task.global_param_name
                 for task in concrete_tasks
-                if derive_kv_bmm_amax_map([task.mapping])
+                if derive_kv_bmm_amax_map([task.mapping], mla=True)
                 and (
                     task.global_param_name not in kv_hooks
                     or kv_hooks[task.global_param_name].spec is None

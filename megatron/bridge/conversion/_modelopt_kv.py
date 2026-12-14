@@ -195,7 +195,7 @@ def _local_kv_hooks(
     if not attention_with_quantizers:
         return hooks
     for task in tasks:
-        mappings = derive_kv_bmm_amax_map([task.mapping])
+        mappings = derive_kv_bmm_amax_map([task.mapping], mla=True)
         if not mappings or task.megatron_module is None:
             continue
         # The owning projection (linear_qkv or MLA's key/value up-projection) sits beside

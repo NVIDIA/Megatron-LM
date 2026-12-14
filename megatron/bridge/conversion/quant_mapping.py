@@ -352,8 +352,15 @@ def _derive_qkv_hf_parent(hf_params: dict[str, str]) -> str | None:
     return parents[0]
 
 
-def derive_kv_bmm_amax_map(mappings: list[MegatronParamMapping]) -> list[MegatronParamMapping]:
-    """Derive K/V BMM quantizer amax mappings from fused-QKV and MLA key/value up-projections."""
+def derive_kv_bmm_amax_map(
+    mappings: list[MegatronParamMapping], *, mla: bool = False
+) -> list[MegatronParamMapping]:
+    """Derive K/V BMM quantizer amax mappings from fused-QKV projections.
+
+    With ``mla``, also from MLA's key/value up-projections, for the K/V-cache scales of a quantized
+    checkpoint only: vLLM fake-quantizes MLA's latent cache with its own quantizers (``kv_c`` /
+    ``k_pe``), which no Megatron quantizer corresponds to.
+    """
     derived_mappings = []
 
     for mapping in mappings:
@@ -364,7 +371,7 @@ def derive_kv_bmm_amax_map(mappings: list[MegatronParamMapping]) -> list[Megatro
             hf_paths = list(mapping.hf_param.values())
             megatron_parent = _derive_qkv_megatron_parent(mapping.megatron_param)
             hf_parent = _derive_qkv_hf_parent(mapping.hf_param)
-        elif is_mla_kv_up_mapping(mapping):
+        elif mla and is_mla_kv_up_mapping(mapping):
             hf_paths = [mapping.hf_param]
             megatron_parent = mapping.megatron_param.rsplit(".", 2)[0] + ".core_attention"
             hf_parent = mapping.hf_param.removesuffix(_MLA_KV_UP_HF)
