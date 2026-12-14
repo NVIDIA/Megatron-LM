@@ -2920,6 +2920,14 @@ class TransformerConfig(ModelParallelConfig):
 
         if self.moe_token_dedup and self.moe_token_dispatcher_type != "alltoall":
             raise ValueError("moe_token_dedup only works with alltoall token dispatcher.")
+        if self.moe_token_dedup and (self.fp16 or self.params_dtype == torch.float16):
+            # The routing probabilities travel inside the activation payload, so under fp16
+            # their gradients come back in fp16 and overflow to inf where the stock
+            # dispatcher's fp32 probabilities stay finite.
+            raise ValueError(
+                "moe_token_dedup does not support fp16; use bf16 or the stock alltoall "
+                "dispatcher."
+            )
         if self.moe_token_dedup and self.moe_megakernel_backend is not None:
             raise ValueError(
                 "moe_token_dedup is incompatible with moe_megakernel_backend, which replaces "
