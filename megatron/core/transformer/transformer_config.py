@@ -1990,6 +1990,24 @@ class TransformerConfig(ModelParallelConfig):
             return None
         return math.lcm(self.tensor_model_parallel_size, self.batch_invariant_peer_tp_size)
 
+    def _supports_bf16_routed_moe(self) -> bool:
+        """Whether standalone serving should default to FlashInfer's BF16 routed MoE."""
+        return (
+            self.bf16
+            and not (self.fp8 or self.fp4 or self.quant_recipe or self.inference_moe_nvfp4_recipe)
+            and self.fp8_recipe != Fp8Recipe.mxfp8
+            and self.expert_tensor_parallel_size == 1
+            and not self.batch_invariant_mode
+            and not self.add_bias_linear
+            and (self.moe_latent_size or self.hidden_size) % 128 == 0
+            and 1 <= self.moe_router_topk <= min(32, self.num_moe_experts)
+            and not self.gated_linear_unit
+            and self.activation_func == squared_relu
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
+            and is_flashinfer_min_version("0.7.7")
+        )
+
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
@@ -2471,32 +2489,17 @@ class TransformerConfig(ModelParallelConfig):
                 "and an MoE model (num_moe_experts set)."
             )
 
+        inference_moe = (
+            self.transformer_impl == "inference_optimized" and self.num_moe_experts is not None
+        )
         if self.inference_grouped_gemm_backend == "auto":
-            self.inference_grouped_gemm_backend = "vllm"
-            if (
-                self.transformer_impl == "inference_optimized"
-                and self.num_moe_experts
-                and self.bf16
-                and not (
-                    self.fp8 or self.fp4 or self.quant_recipe or self.inference_moe_nvfp4_recipe
-                )
-                and self.fp8_recipe != Fp8Recipe.mxfp8
-                and self.expert_tensor_parallel_size == 1
-                and not self.batch_invariant_mode
-                and not self.add_bias_linear
-                and (self.moe_latent_size or self.hidden_size) % 128 == 0
-                and self.num_moe_experts % 4 == 0
-                and self.moe_router_topk < self.num_moe_experts
-                and self.moe_router_topk <= 32
-                and not self.gated_linear_unit
-                and self.activation_func == squared_relu
-                and torch.cuda.is_available()
-                and torch.cuda.get_device_capability() in ((10, 0), (10, 3))
-                and is_flashinfer_min_version("0.7.7")
-            ):
-                self.inference_grouped_gemm_backend = "trtllm_bf16_routed"
+            self.inference_grouped_gemm_backend = (
+                "trtllm_bf16_routed"
+                if inference_moe and self._supports_bf16_routed_moe()
+                else "vllm"
+            )
 
-        if self.transformer_impl == "inference_optimized" and self.num_moe_experts is not None:
+        if inference_moe:
             self.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.from_config(
                 self.inference_grouped_gemm_backend
             )

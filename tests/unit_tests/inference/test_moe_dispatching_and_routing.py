@@ -108,7 +108,10 @@ def test_serving_bf16_backend(monkeypatch):
         cfg = _make_base_config(inference_grouped_gemm_backend=choice, **kwargs)
         return cfg.inference_grouped_gemm_backend.value
 
-    assert backend(activation_func_tanh_clamp_scale=2.0) == "trtllm_bf16_routed"
+    assert (
+        backend(num_moe_experts=6, moe_router_topk=6, activation_func_tanh_clamp_scale=2.0)
+        == "trtllm_bf16_routed"
+    )
     assert backend("vllm") == "vllm"
     assert backend(fp8="hybrid", fp8_recipe="mxfp8", fp8_param=True) == "vllm"
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))

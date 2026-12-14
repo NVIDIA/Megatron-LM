@@ -40,6 +40,8 @@ class TestTrtllmBf16RoutedMoe:
 
         torch.manual_seed(valid)
         num_experts, local, offset, topk, buffer_rows = 64, 8, 16, 6, 256
+        if inter == 320 and valid == rows:
+            num_experts, local, offset, topk = 7, 7, 0, 7
         fc1 = (torch.randn(local, inter, hidden, device="cuda") * hidden**-0.5).bfloat16()
         fc2 = (torch.randn(local, hidden, inter, device="cuda") * inter**-0.5).bfloat16()
         w1, w2, padded = trtllm_bf16.build_trtllm_weights(fc1, fc2, gated=False)
