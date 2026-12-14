@@ -112,19 +112,6 @@ def shift_right_within_segments(
     return torch.where(valid, shifted, token_ids.new_full((), fill_token_id))
 
 
-def shift_right_reset_at_eos(token_ids: Tensor, shift: int, eos_token_id: int) -> Tensor:
-    """Shift tokens right by ``shift`` without crossing an EOS document boundary.
-
-    Named after and bit-exact with the official Qwen ``_shift_right_ignore_eos``; kept as the
-    single place that spells out that convention, and checked against the published source by
-    the env-gated reference test.
-    """
-    if shift == 0:
-        return token_ids
-    segment_starts = segment_starts_from_eos(token_ids, eos_token_id)
-    return shift_right_within_segments(token_ids, shift, eos_token_id, segment_starts)
-
-
 def build_ngram_hashes(
     input_ids: Tensor,
     tokenizer_remap: Tensor | None,
@@ -141,7 +128,7 @@ def build_ngram_hashes(
     Args:
         input_ids: Raw token IDs with shape ``[batch, sequence]``.
         tokenizer_remap: Raw-to-compressed token map with shape ``[vocab]``, or None to hash
-            raw token IDs directly (qwen variant).
+            raw token IDs directly.
         multipliers: Odd int64 multiplier per suffix position.
         table_sizes: Prime modulus for each order/head in order-major layout.
         max_ngram_order: Largest suffix order to hash.
@@ -189,15 +176,13 @@ def build_ngram_hashes(
                 F.pad(compressed, (shift, 0), value=boundary_token_id)[:, :sequence_length]
             )
 
+    # Each order extends the same prefix. Apply the head-specific modulus only at output.
+    mixed = suffixes[0] * multipliers[0]
     hashes = []
-    table_index = 0
-    for order in range(2, max_ngram_order + 1):
-        mixed = suffixes[0] * multipliers[0]
-        for suffix_index in range(1, order):
-            mixed = torch.bitwise_xor(mixed, suffixes[suffix_index] * multipliers[suffix_index])
+    for index in range(1, max_ngram_order):
+        mixed = torch.bitwise_xor(mixed, suffixes[index] * multipliers[index])
         for _ in range(num_hash_heads):
-            hashes.append(torch.remainder(mixed, table_sizes[table_index]))
-            table_index += 1
+            hashes.append(torch.remainder(mixed, table_sizes[len(hashes)]))
     return torch.stack(hashes, dim=-1)
 
 

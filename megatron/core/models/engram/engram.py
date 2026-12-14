@@ -395,7 +395,7 @@ class _ContextParallelConvHalo(torch.autograd.Function):
 
 
 class Engram(MegatronModule):
-    """DeepSeek Engram injection for one selected global transformer layer."""
+    """N-gram memory and residual fusion for one global layer."""
 
     tokenizer_remap: Tensor | None
     hash_multipliers: Tensor
@@ -428,7 +428,7 @@ class Engram(MegatronModule):
                 "tokenizer_remap", engram_config.tokenizer_remap.to(device=device), persistent=False
             )
         else:
-            # The qwen variant hashes raw token IDs directly.
+            # This addressing policy hashes raw token IDs.
             self.tokenizer_remap = None
         self.register_buffer(
             "hash_multipliers",
@@ -455,13 +455,33 @@ class Engram(MegatronModule):
             for table in self.embedding.tables:
                 table.weight.requires_grad_(False)
         factory_kwargs: _FactoryKwargs = {"device": device, "dtype": config.params_dtype}
-        self._gated_fusion = engram_config.variant_spec.fusion == GATED_FUSION
-        if self._gated_fusion:
+        # Bind fusion once. Keep its parameters on Engram for checkpoint compatibility.
+        if engram_config.variant_spec.fusion == GATED_FUSION:
             self._build_gated_fusion(factory_kwargs)
+            self._fuse = self._fuse_gated
+            self._mask_padding = True
         else:
             self._build_gated_conv_fusion(factory_kwargs)
-        self._initialize_dense_parameters()
+            self._fuse = self._fuse_gated_conv
+            self._mask_padding = False
+
+        if self.config.sequence_parallel:
+            # Under SP every TP rank sees a distinct sequence slice, so all Engram gradients
+            # need a TP sum. Sparse tables are already marked in EPShardedEmbeddingTable and are
+            # reduced on a dedicated unflattened path; mark only the dense parameters here.
+            for parameter in self.parameters():
+                if not getattr(parameter, "is_engram_embedding", False):
+                    setattr(parameter, "sequence_parallel", True)
         self._log_allocation()
+
+    def _init_projection(self, projection: nn.Linear) -> None:
+        if self.config.perform_initialization:
+            init_method = self.config.init_method
+            if init_method is None:
+                raise ValueError("Engram projection initialization requires an init_method.")
+            init_method(projection.weight)
+        if projection.bias is not None:
+            nn.init.zeros_(projection.bias)
 
     def _build_gated_conv_fusion(self, factory_kwargs: _FactoryKwargs) -> None:
         """Build the projections, group norms and short convolution of Engram and PLE."""
@@ -499,6 +519,10 @@ class Engram(MegatronModule):
             **factory_kwargs,
         )
 
+        self._init_projection(self.value_projection)
+        self._init_projection(self.key_projection)
+        nn.init.zeros_(self.short_conv.weight)
+
     def _build_gated_fusion(self, factory_kwargs: _FactoryKwargs) -> None:
         """Build the DeepSeek-V4.1 fusion: one projection and two per-channel gate weights.
 
@@ -515,6 +539,7 @@ class Engram(MegatronModule):
         )
         self.q_weight = nn.Parameter(torch.ones(stream_width, **factory_kwargs))
         self.k_weight = nn.Parameter(torch.ones(stream_width, **factory_kwargs))
+        self._init_projection(self.wkv)
 
     @property
     def local_sparse_parameter_count(self) -> int:
@@ -525,32 +550,6 @@ class Engram(MegatronModule):
     def global_sparse_parameter_count(self) -> int:
         """Global logical sparse-table parameter count."""
         return self.embedding.global_parameter_count
-
-    def _initialize_dense_parameters(self) -> None:
-        if self.config.perform_initialization:
-            init_method = self.config.init_method
-            if init_method is None:
-                raise ValueError("Engram projection initialization requires an init_method.")
-            if self._gated_fusion:
-                init_method(self.wkv.weight)
-            else:
-                init_method(self.value_projection.weight)
-                init_method(self.key_projection.weight)
-        if not self._gated_fusion:
-            with torch.no_grad():
-                if self.value_projection.bias is not None:
-                    self.value_projection.bias.zero_()
-                if self.key_projection.bias is not None:
-                    self.key_projection.bias.zero_()
-                self.short_conv.weight.zero_()
-
-        if self.config.sequence_parallel:
-            # Under SP every TP rank sees a distinct sequence slice, so all Engram gradients
-            # need a TP sum. Sparse tables are already marked in EPShardedEmbeddingTable and are
-            # reduced on a dedicated unflattened path; mark only the dense parameters here.
-            for parameter in self.parameters():
-                if not getattr(parameter, "is_engram_embedding", False):
-                    setattr(parameter, "sequence_parallel", True)
 
     def _log_allocation(self) -> None:
         """Emit one machine-readable ownership record per instantiated module and rank."""
@@ -771,7 +770,7 @@ class Engram(MegatronModule):
             )
             hash_ids = self._select_local_positions(hash_ids, row_cu_seqlens, local_sequence_length)
             valid = None
-            if self._gated_fusion and row_cu_seqlens is not None:
+            if self._mask_padding and row_cu_seqlens is not None:
                 # A position after the last document boundary belongs to no document, and a
                 # position in the padding of a document holds no token.
                 valid = self._select_local_positions(
@@ -840,22 +839,32 @@ class Engram(MegatronModule):
             lookup = self.lookup(
                 input_ids, packed_seq_params, local_sequence_length=hidden_states.shape[0]
             )
-        memory, valid, row_cu_seqlens = lookup
-        if memory.shape[:2] != hidden_states.shape[:2]:
+        if lookup.memory.shape[:2] != hidden_states.shape[:2]:
             raise ValueError(
                 "Engram lookup result does not match the hidden states: looked up "
-                f"[S,B]={tuple(memory.shape[:2])}, hidden states {tuple(hidden_states.shape[:2])}."
+                f"[S,B]={tuple(lookup.memory.shape[:2])}, "
+                f"hidden states {tuple(hidden_states.shape[:2])}."
             )
-        if self._gated_fusion:
-            message = "engram.gate-projection"
-            nvtx_range_push(message)
-            try:
-                streams, residual = self._gated_fusion_residual(memory, hidden_states, valid)
-                output = streams + residual if add_to_hidden_states else residual
-                return output.flatten(start_dim=-2).to(hidden_states.dtype)
-            finally:
-                nvtx_range_pop(message)
+        return self._fuse(hidden_states, lookup, add_to_hidden_states)
 
+    def _fuse_gated(
+        self, hidden_states: Tensor, lookup: EngramLookupResult, add_to_hidden_states: bool
+    ) -> Tensor:
+        message = "engram.gate-projection"
+        nvtx_range_push(message)
+        try:
+            streams, residual = self._gated_fusion_residual(
+                lookup.memory, hidden_states, lookup.valid
+            )
+            output = streams + residual if add_to_hidden_states else residual
+            return output.flatten(start_dim=-2).to(hidden_states.dtype)
+        finally:
+            nvtx_range_pop(message)
+
+    def _fuse_gated_conv(
+        self, hidden_states: Tensor, lookup: EngramLookupResult, add_to_hidden_states: bool
+    ) -> Tensor:
+        memory = lookup.memory
         streams = hidden_states.view(
             hidden_states.shape[0], hidden_states.shape[1], self.num_streams, self.hidden_size
         )
@@ -884,7 +893,7 @@ class Engram(MegatronModule):
         message = "engram.short-conv"
         nvtx_range_push(message)
         try:
-            output = value + self._short_convolution(value, row_cu_seqlens)
+            output = value + self._short_convolution(value, lookup.cu_seqlens)
         finally:
             nvtx_range_pop(message)
         output = output.reshape(hidden_states.shape)

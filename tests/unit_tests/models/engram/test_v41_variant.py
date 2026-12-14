@@ -8,6 +8,7 @@ at commit 1bb21c69c. It is kept apart from the production code so that it can ca
 transcription mistakes in it.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +24,7 @@ from megatron.core.models.engram.variants import (
     ENGRAM_VARIANTS,
     GATED_CONV_FUSION,
     GATED_FUSION,
+    EngramVariant,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
 
@@ -122,6 +124,41 @@ def test_variant_descriptors_name_their_fusion():
     for name in (DEEPSEEK_VARIANT_NAME, "qwen"):
         assert ENGRAM_VARIANTS[name].fusion == GATED_CONV_FUSION
         assert ENGRAM_VARIANTS[name].has_short_convolution
+
+
+def test_descriptor_preserves_checkpoint_identity(tmp_path):
+    spec = ENGRAM_VARIANTS[DEEPSEEK_V41_VARIANT_NAME]
+    assert _engram_config(tmp_path, replace(spec)).variant == spec.name
+    with pytest.raises(ValueError, match="conflicts with registered name"):
+        _engram_config(tmp_path, replace(spec, resets_windows_at_boundary_token=True))
+
+
+def _raw_multipliers(vocab_size, order, ordinal, seed):
+    return (13, 17, 19)[:order]
+
+
+def test_raw_id_policy_matches_identity_map_forward_and_gradients(tmp_path):
+    """Raw IDs can use independent order budgets and gated fusion without EOS resets."""
+    variant = EngramVariant("raw", GATED_FUSION, build_multipliers=_raw_multipliers)
+    mapped = _module(tmp_path)
+    raw = Engram(
+        mapped.config,
+        replace(
+            mapped.engram_config, variant=variant, tokenizer_map_path="", unigram_vocab_size=32
+        ),
+        mapped.layer_number,
+        make_pg_collection(),
+    )
+    raw.load_state_dict(mapped.state_dict(), strict=True)
+    tokens = torch.tensor([[1, 3, 0, 2, 3, 9]])
+    inputs = torch.randn(6, 1, _HIDDEN_SIZE, requires_grad=True)
+
+    def evaluate(module):
+        result = module(inputs, tokens, add_to_hidden_states=True)
+        gradients = torch.autograd.grad(result.sum(), (inputs, *module.parameters()))
+        return result, gradients
+
+    torch.testing.assert_close(evaluate(raw), evaluate(mapped), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("num_streams", [1, 4])
