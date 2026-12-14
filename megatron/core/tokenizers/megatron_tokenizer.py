@@ -83,6 +83,11 @@ class MegatronTokenizer:
             ), "Image tag type (`image_tag_type`) must be specified."
 
         # Initialize tokenizer object
+        check_if_safe_class(
+            tokenizer_class=metadata.get('class_name'),
+            tokenizer_class_path=metadata.get('class_path'),
+            trust_remote_class=kwargs.get('trust_remote_class', False),
+        )
         tokenizer_cls = _get_tokenizer_model_class(tokenizer_library, metadata)
 
         metadata['metadata_path'] = metadata_path
@@ -174,18 +179,13 @@ def _get_metadata_path(tokenizer_path: str) -> str:
     return metadata_path
 
 
-def _get_tokenizer_model_class(
-    library: str,
-    metadata: dict,
-    trust_remote_class: bool = False
-) -> MegatronTokenizerBase:
+def _get_tokenizer_model_class(library: str, metadata: dict) -> MegatronTokenizerBase:
     """
     Returns a class which corresponds to choosen tokenizer model type.
 
     Args:
         library (str): tokenizer library.
         metadata (dict): tokenizer metadata.
-        trust_remote_class (bool): whether or not to allow MegatronTokenizer to execute remote class code.
 
     Returns:
         MegatronTokenizerBase: class for choosen tokenizer model type.

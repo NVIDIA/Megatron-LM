@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 import logging
+from typing import Optional
 
 from megatron.core.tokenizers.text import MegatronTokenizerText
 from megatron.core.tokenizers.vision import MegatronTokenizerVision
@@ -34,13 +35,36 @@ def init_gigatoken_from_hf(tokenizer: "AutoTokenizer", tokenizer_path: str) -> "
         )
 
 
-def check_if_safe_class(tokenizer_class: MegatronTokenizerBase, trust_remote_class: bool = False):
+def check_if_safe_class(
+    tokenizer_class: "MegatronTokenizerBase" | str,
+    trust_remote_class: bool = False,
+    tokenizer_class_path: Optional[str] = None,
+) -> None:
     """Check if tokenizer class is safe to use."""
-    if tokenizer_class not in SAFE_CLASSES:
-        if not trust_remote_class:
-            raise ValueError(
-                f"Tokenizer class {tokenizer_class.__name__} is not safe to use. "
-                "Please, set `trust_remote_class=True` to allow using remote class code. "
-                "Or use one of the following classes: "
-                f"{', '.join([cls.__name__ for cls in SAFE_CLASSES])} "
-            )
+    error_message = _get_error_message(tokenizer_class)
+
+    if not isinstance(tokenizer_class, str):
+        if tokenizer_class not in SAFE_CLASSES:
+            if not trust_remote_class:
+                raise ValueError(error_message)
+    else:
+        assert tokenizer_class_path is not None
+        if not any(
+            tokenizer_class == cls.__name__ and tokenizer_class_path == cls.__module__
+            for cls in SAFE_CLASSES
+        ):
+            if not trust_remote_class:
+                raise ValueError(error_message)
+
+
+def _get_error_message(tokenizer_class: "MegatronTokenizerBase" | str) -> str:
+    """Get error message for unsafe tokenizer class."""
+    if not isinstance(tokenizer_class, str):
+        tokenizer_class = tokenizer_class.__name__
+
+    return (
+        f"Tokenizer class {tokenizer_class} is not safe to use. "
+        "Please, set `trust_remote_class=True` to allow using remote class code. "
+        "Or use one of the following classes: "
+        f"{', '.join([cls.__name__ for cls in SAFE_CLASSES])} "
+    )
