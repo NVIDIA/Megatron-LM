@@ -22,7 +22,7 @@ from typing import Any
 
 import torch
 
-from .variants import DEEPSEEK_VARIANT_NAME, EngramVariant, resolve_variant
+from .variants import DEEPSEEK_VARIANT_NAME, ENGRAM_VARIANTS, EngramVariant, resolve_variant
 
 TOKENIZER_MAP_FORMAT = "megatron-engram-token-map"
 TOKENIZER_MAP_VERSION = 1
@@ -60,17 +60,20 @@ def allocate_table_sizes(
     global_vocab_sizes: tuple[int, ...], layer_ids: tuple[int, ...], num_hash_heads: int
 ) -> dict[int, tuple[int, ...]]:
     """Allocate the official distinct prime table sizes for every layer and head."""
+    # Resume each budget at its last prime, including shared budgets.
+    cursors: dict[int, int] = {}
     seen_primes: set[int] = set()
     result: dict[int, tuple[int, ...]] = {}
     for layer_id in layer_ids:
         layer_sizes = []
         for vocab_size in global_vocab_sizes:
-            search_start = vocab_size - 1
+            search_start = cursors.get(vocab_size, vocab_size - 1)
             for _ in range(num_hash_heads):
                 prime = find_next_prime(search_start, seen_primes)
                 seen_primes.add(prime)
                 layer_sizes.append(prime)
                 search_start = prime
+            cursors[vocab_size] = search_start
         result[layer_id] = tuple(layer_sizes)
     return result
 
@@ -83,14 +86,15 @@ _DYNAMIC_CONTEXT_PARALLEL_UNSUPPORTED = (
 
 @dataclass
 class EngramConfig:
-    """Configuration for Engram n-gram memory.
+    """Configuration for Engram / PLE n-gram memory.
 
     The per-variant conventions live in :mod:`megatron.core.models.engram.variants`; this
     class holds the shared shape/schedule configuration and the resolved hash constants.
     """
 
     global_vocab_sizes: tuple[int, ...]
-    """Table row budget for each n-gram order from two through max_ngram_order."""
+    """Table row budget for each n-gram order 2..max_ngram_order. Variants that allocate
+    per-head primes from a single base require every entry to be equal."""
 
     layer_ids: tuple[int, ...]
     """1-based global layer numbers that carry an Engram memory."""
@@ -105,20 +109,27 @@ class EngramConfig:
     """Retrieved-memory width per n-gram order, split evenly over its hash heads."""
 
     kernel_size: int
-    """Kernel size of the depthwise causal short convolution, dilated by max_ngram_order."""
+    """Kernel size of the depthwise causal short convolution, dilated by max_ngram_order.
+    Unused by a variant without the convolution."""
 
     hash_seed: int
-    """Seed used to generate the hash multipliers in the tokenizer artifact."""
+    """Seed of the hash multipliers: checked against the tokenizer-map artifact by
+    artifact-based variants, used to generate them by the others."""
 
     boundary_token_id: int
-    """Token used to fill the n-gram history at the start of a document."""
+    """Token that fills the n-gram window before the start of a document. Variants that reset
+    windows at boundaries also restart the window at every occurrence of this token, so it is
+    the EOS ID for those."""
 
     tokenizer_map_path: str = ""
     """Versioned offline tokenizer-map artifact, required by artifact-based variants."""
 
-    variant: str = DEEPSEEK_VARIANT_NAME
-    """Hashing and layout convention, one of the names in
-    :data:`megatron.core.models.engram.variants.ENGRAM_VARIANTS`."""
+    variant: str | EngramVariant = DEEPSEEK_VARIANT_NAME
+    """A registered name or an explicit descriptor supplied by a custom host."""
+
+    unigram_vocab_size: int | None = None
+    """Vocabulary size that bounds the generated hash multipliers, required by variants that
+    generate their constants in process."""
 
     embedding_lr_multiplier: float = 5.0
     """Multiplier on the base learning rate (and minimum learning rate) for the hash-embedding
@@ -132,11 +143,8 @@ class EngramConfig:
     so they get no gradient buffer or optimizer state and the lookup's backward exchange is
     skipped. The dense half (projections, norms, short convolution) still trains."""
 
-    variant_spec: EngramVariant = field(init=False, repr=False)
-    """Conventions of the selected variant, resolved from variant."""
-
-    tokenizer_remap: torch.Tensor = field(init=False, repr=False)
-    """Raw-to-compressed token ID map from the tokenizer artifact."""
+    tokenizer_remap: torch.Tensor | None = field(init=False, repr=False, default=None)
+    """Raw-to-compressed token ID map from the artifact; None for variants that hash raw IDs."""
 
     hash_boundary_token_id: int = field(init=False)
     """boundary_token_id in the ID space the hashes use (compressed for artifact variants)."""
@@ -151,8 +159,41 @@ class EngramConfig:
         self.global_vocab_sizes = tuple(self.global_vocab_sizes)
         self.layer_ids = tuple(self.layer_ids)
         self.variant_spec = resolve_variant(self.variant)
+        # The importers identify published checkpoint layouts by their canonical names.
+        if self.variant_spec.name in ENGRAM_VARIANTS:
+            self.variant = self.variant_spec.name
         self._validate_values()
-        self._load_tokenizer_map()
+        build = self.variant_spec.build_multipliers
+        if build is None:
+            if not self.tokenizer_map_path:
+                raise ValueError(
+                    f"engram_tokenizer_map is required for the {self.variant_spec.name} variant."
+                )
+            vocab_size = self._load_tokenizer_map()
+        else:
+            if self.unigram_vocab_size is None or self.unigram_vocab_size <= 0:
+                raise ValueError("Hashing raw IDs requires a positive engram_unigram_vocab_size.")
+            vocab_size = self.unigram_vocab_size
+            if self.boundary_token_id >= vocab_size:
+                raise ValueError(
+                    f"{self.variant_spec.boundary_token_flag} must be below "
+                    f"engram_unigram_vocab_size ({vocab_size})."
+                )
+            self.hash_boundary_token_id = self.boundary_token_id
+            self.layer_multipliers = {
+                layer: build(vocab_size, self.max_ngram_order, index, self.hash_seed)
+                for index, layer in enumerate(self.layer_ids)
+            }
+        # Both generated and loaded constants must keep the token products in int64.
+        for layer, values in self.layer_multipliers.items():
+            if len(values) != self.max_ngram_order:
+                raise ValueError(
+                    f"Expected {self.max_ngram_order} layer_multipliers for layer {layer}."
+                )
+            if any(type(value) is not int or value <= 0 or value % 2 == 0 for value in values):
+                raise ValueError("Engram hash multipliers must be positive odd integers.")
+            if max(values) > _INT64_MAX // max(vocab_size - 1, 1):
+                raise ValueError(f"Engram hash multipliers for layer {layer} overflow int64.")
         self.table_sizes_by_layer = allocate_table_sizes(
             self.global_vocab_sizes, self.layer_ids, self.num_hash_heads
         )
@@ -213,18 +254,21 @@ class EngramConfig:
                 "engram_memory_dim must be divisible by engram_num_hash_heads; "
                 f"got {self.memory_dim} and {self.num_hash_heads}."
             )
-        if self.kernel_size <= 0:
+        if self.variant_spec.has_short_convolution and self.kernel_size <= 0:
             raise ValueError("engram_kernel_size must be positive.")
         if self.boundary_token_id < 0:
-            raise ValueError("boundary_token_id must be nonnegative.")
+            raise ValueError(f"{self.variant_spec.boundary_token_flag} must be nonnegative.")
         if self.embedding_lr_multiplier <= 0:
             raise ValueError("engram_embedding_lr_multiplier must be positive.")
         if self.embedding_weight_decay < 0:
             raise ValueError("engram_embedding_weight_decay must be nonnegative.")
-        if not self.tokenizer_map_path:
-            raise ValueError(f"engram_tokenizer_map is required for the {self.variant} variant.")
+        if self.variant_spec.shared_vocab_base and len(set(self.global_vocab_sizes)) != 1:
+            raise ValueError(
+                f"{self.variant_spec.name} uses one shared ngram_vocab_size_base; every "
+                f"engram_vocab_sizes value must be equal, got {self.global_vocab_sizes}."
+            )
 
-    def _load_tokenizer_map(self) -> None:
+    def _load_tokenizer_map(self) -> int:
         path = Path(self.tokenizer_map_path)
         if not path.is_file():
             raise ValueError(f"Engram tokenizer-map artifact does not exist: {path}")
@@ -282,43 +326,46 @@ class EngramConfig:
                 "Engram tokenizer-map compressed_pad_token_id does not match remap[pad_token_id]."
             )
 
-        raw_multipliers = artifact.get("layer_multipliers", {})
-        layer_multipliers: dict[int, tuple[int, ...]] = {}
-        for layer_id in self.layer_ids:
-            values = raw_multipliers.get(str(layer_id))
-            if not isinstance(values, list) or len(values) != self.max_ngram_order:
-                raise ValueError(
-                    "Engram tokenizer-map layer_multipliers must contain "
-                    f"{self.max_ngram_order} values for layer {layer_id}."
-                )
-            multipliers = tuple(int(value) for value in values)
-            if any(value <= 0 or value % 2 == 0 for value in multipliers):
-                raise ValueError("Engram hash multipliers must be positive odd integers.")
-            if max(multipliers) > _INT64_MAX // max(compressed_vocab_size - 1, 1):
-                # build_ngram_hashes multiplies compressed IDs by these in int64; wrapping
-                # would silently change the hash instead of failing.
-                raise ValueError(
-                    f"Engram hash multipliers for layer {layer_id} overflow int64 for a "
-                    f"compressed vocabulary of {compressed_vocab_size}."
-                )
-            layer_multipliers[layer_id] = multipliers
-
         self.tokenizer_remap = torch.tensor(remap, dtype=torch.int64)
         self.hash_boundary_token_id = hash_boundary_token_id
-        self.layer_multipliers = layer_multipliers
+        raw = artifact.get("layer_multipliers", {})
+        self.layer_multipliers = {}
+        for layer in self.layer_ids:
+            values = raw.get(str(layer))
+            if not isinstance(values, list):
+                raise ValueError(f"Missing tokenizer-map layer_multipliers for layer {layer}.")
+            self.layer_multipliers[layer] = tuple(values)
+        return compressed_vocab_size
 
     def validate_vocabulary(self, expected_tokenizer_vocab_size: int) -> None:
         """Check the padded vocabulary against the hash-constant bounds."""
-        if self.tokenizer_remap.numel() != expected_tokenizer_vocab_size:
+        if self.tokenizer_remap is not None:
+            if self.tokenizer_remap.numel() != expected_tokenizer_vocab_size:
+                raise ValueError(
+                    "Engram tokenizer-map vocabulary mismatch: artifact has "
+                    f"{self.tokenizer_remap.numel()} raw tokens but the model expects "
+                    f"{expected_tokenizer_vocab_size}."
+                )
+        elif (
+            self.unigram_vocab_size is not None
+            and expected_tokenizer_vocab_size > self.unigram_vocab_size
+        ):
+            # The multiplier bound guarantees token_id * multiplier <= int64_max only for token
+            # IDs below unigram_vocab_size; padded vocabulary IDs would overflow the hash.
             raise ValueError(
-                "Engram tokenizer-map vocabulary mismatch: artifact has "
-                f"{self.tokenizer_remap.numel()} raw tokens but the model expects "
-                f"{expected_tokenizer_vocab_size}."
+                f"The {self.variant_spec.name} variant requires the padded vocabulary "
+                f"({expected_tokenizer_vocab_size}) to be at most engram_unigram_vocab_size "
+                f"({self.unigram_vocab_size}); adjust make_vocab_size_divisible_by."
             )
 
     @property
     def conv_history_length(self) -> int:
-        """Positions of causal left context the short convolution needs."""
+        """Positions of causal left context the short convolution needs.
+
+        Zero for a variant without the convolution, whose fusion reads no other position.
+        """
+        if not self.variant_spec.has_short_convolution:
+            return 0
         return (self.kernel_size - 1) * self.max_ngram_order
 
     def validate_parallelism(

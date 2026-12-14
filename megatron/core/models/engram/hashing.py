@@ -29,6 +29,22 @@ def compress_token_ids(input_ids: Tensor, tokenizer_remap: Tensor) -> Tensor:
     return torch.where(input_ids >= 0, compressed, input_ids)
 
 
+def segment_starts_from_eos(token_ids: Tensor, eos_token_id: int) -> Tensor:
+    """Return the first position of the document containing each position, split at EOS.
+
+    Faithful to the official Qwen ``_shift_right_ignore_eos``: an EOS terminates the segment it
+    ends, so the next segment starts at the position right after it.
+    """
+    batch_size, sequence_length = token_ids.shape
+    positions = torch.arange(sequence_length, device=token_ids.device, dtype=torch.int64)
+    eos_positions = torch.where(token_ids == eos_token_id, positions, -1)
+    previous_eos_inclusive = torch.cummax(eos_positions, dim=1).values
+    previous_eos = torch.cat(
+        [eos_positions.new_full((batch_size, 1), -1), previous_eos_inclusive[:, :-1]], dim=1
+    )
+    return previous_eos + 1
+
+
 def segment_starts_from_cu_seqlens(
     cu_seqlens: Tensor, batch_size: int, sequence_length: int
 ) -> Tensor:
@@ -80,6 +96,7 @@ def build_ngram_hashes(
     max_ngram_order: int,
     num_hash_heads: int,
     boundary_token_id: int,
+    reset_at_boundary: bool = False,
     cu_seqlens: Tensor | None = None,
 ) -> Tensor:
     """Compute official multiplicative-XOR multi-head hashes.
@@ -87,14 +104,18 @@ def build_ngram_hashes(
     Args:
         input_ids: Raw token IDs with shape ``[batch, sequence]``.
         tokenizer_remap: Raw-to-compressed token map with shape ``[vocab]``, or None to hash
-            already-compressed token IDs directly.
+            raw token IDs directly.
         multipliers: Odd int64 multiplier per suffix position.
         table_sizes: Prime modulus for each order/head in order-major layout.
         max_ngram_order: Largest suffix order to hash.
         num_hash_heads: Number of distinct prime tables per order.
         boundary_token_id: Value filling the n-gram window before the start of a document.
-        cu_seqlens: Cumulative document lengths for a packed row. Each document's
-            n-gram history starts with its own left padding.
+        reset_at_boundary: When True, suffix windows reset at every ``boundary_token_id``
+            occurrence so n-grams never cross packed document boundaries.
+        cu_seqlens: Cumulative document lengths of a packed (THD) row, or None. When given,
+            suffix windows also reset at each packed document boundary. This is what lets a
+            variant whose windows do not reset on a token value still hash packed rows
+            correctly, and it composes with ``reset_at_boundary`` for variants that do.
 
     Returns:
         Hash IDs with shape ``[batch, sequence, (max_ngram_order - 1) * heads]``.
@@ -106,8 +127,20 @@ def build_ngram_hashes(
     tokens = input_ids.to(torch.int64)
     compressed = tokens if tokenizer_remap is None else compress_token_ids(tokens, tokenizer_remap)
     batch_size, sequence_length = compressed.shape
+    segment_starts = None
+    if reset_at_boundary:
+        segment_starts = segment_starts_from_eos(compressed, boundary_token_id)
     if cu_seqlens is not None:
-        segment_starts = segment_starts_from_cu_seqlens(cu_seqlens, batch_size, sequence_length)
+        packed_starts = segment_starts_from_cu_seqlens(cu_seqlens, batch_size, sequence_length)
+        # Both sources are document starts, so the later one wins: a row may be packed *and*
+        # carry EOS boundaries, and either alone must not let a window reach back past it.
+        segment_starts = (
+            packed_starts
+            if segment_starts is None
+            else torch.maximum(segment_starts, packed_starts)
+        )
+
+    if segment_starts is not None:
         suffixes = [
             shift_right_within_segments(compressed, shift, boundary_token_id, segment_starts)
             for shift in range(max_ngram_order)
@@ -119,15 +152,13 @@ def build_ngram_hashes(
                 F.pad(compressed, (shift, 0), value=boundary_token_id)[:, :sequence_length]
             )
 
+    # Each order extends the same prefix. Apply the head-specific modulus only at output.
+    mixed = suffixes[0] * multipliers[0]
     hashes = []
-    table_index = 0
-    for order in range(2, max_ngram_order + 1):
-        mixed = suffixes[0] * multipliers[0]
-        for suffix_index in range(1, order):
-            mixed = torch.bitwise_xor(mixed, suffixes[suffix_index] * multipliers[suffix_index])
+    for index in range(1, max_ngram_order):
+        mixed = torch.bitwise_xor(mixed, suffixes[index] * multipliers[index])
         for _ in range(num_hash_heads):
-            hashes.append(torch.remainder(mixed, table_sizes[table_index]))
-            table_index += 1
+            hashes.append(torch.remainder(mixed, table_sizes[len(hashes)]))
     return torch.stack(hashes, dim=-1)
 
 
