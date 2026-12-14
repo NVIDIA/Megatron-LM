@@ -379,8 +379,7 @@ class RotaryEmbedding(nn.Module):
 
         self.seq_len_interpolation_factor = seq_len_interpolation_factor
         device = 'cpu' if use_cpu_initialization else torch.cuda.current_device()
-        # Create tracked frequencies outside inference mode so version tracking works
-        # when models are constructed under torch.inference_mode().
+        # We use tensor._version to track whether inv_freq has been modified since construction
         with torch.inference_mode(False):
             self.inv_freq = 1.0 / (
                 rotary_base ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / dim)
@@ -493,6 +492,7 @@ class RotaryEmbedding(nn.Module):
         if cp_group is None:
             cp_group = self.cp_group
 
+        self._move_tracked_tensor_to_cuda()
         device, emb_dtype = self._cache_device_and_dtype()
         key = RotaryCacheKey.from_params(
             self._get_cache_owner(),
@@ -563,17 +563,28 @@ class RotaryEmbedding(nn.Module):
 
         return freqs
 
-    def _move_tracked_tensor_to_cuda(self, attr: str) -> None:
-        tensor = getattr(self, attr, None)
-        if not isinstance(tensor, Tensor) or tensor.device.type != 'cpu':
-            return
-        owner = self._ensure_cache_owner()
-        was_unmodified = owner is not None and owner.is_attr_unmodified(self, attr)
-        with torch.inference_mode(False):
-            moved = tensor.to(device=torch.cuda.current_device())
-        setattr(self, attr, moved)
-        if was_unmodified:
-            owner.refresh_attr(attr, moved)
+    def _move_tracked_tensor_to_cuda(self, attr: str | None = None) -> None:
+        attrs = (
+            (attr,) if attr is not None else getattr(self, "_cache_tracked_attrs", ("inv_freq",))
+        )
+        owner = None
+        for name in attrs:
+            tensor = getattr(self, name, None)
+            if isinstance(tensor, Tensor) and tensor.device.type == 'cpu':
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        f"{type(self).__name__}.{name} is still on CPU during CUDA graph capture; "
+                        "run at least one eager warmup step before capture or disable "
+                        "use_cpu_initialization."
+                    )
+                if owner is None:
+                    owner = self._ensure_cache_owner()
+                was_unmodified = owner is not None and owner.is_attr_unmodified(self, name)
+                with torch.inference_mode(False):
+                    moved = tensor.to(device=torch.cuda.current_device())
+                setattr(self, name, moved)
+                if was_unmodified:
+                    owner.refresh_attr(name, moved)
 
     def get_cos_sin(self, max_seq_len: int, offset: int = 0) -> tuple[Tensor, Tensor]:
         """Cosine and sine values for RoPE are precomputed for all positions up to the maximum
@@ -596,7 +607,6 @@ class RotaryEmbedding(nn.Module):
         Returns:
             Tensor: Embeddings after applying RoPE.
         """
-        # move `inv_freq` to GPU once at the first micro-batch forward pass
         self._move_tracked_tensor_to_cuda("inv_freq")
 
         freqs = self.get_freqs_non_repeated(max_seq_len, offset)
@@ -662,6 +672,7 @@ class RotaryEmbedding(nn.Module):
         if cp_group is None:
             cp_group = self.cp_group
 
+        self._move_tracked_tensor_to_cuda()
         device, emb_dtype = self._cache_device_and_dtype()
         owner = self._get_cache_owner()
         cp_sharded = cp_group is not None and cp_group.size() > 1 and not packed_seq
