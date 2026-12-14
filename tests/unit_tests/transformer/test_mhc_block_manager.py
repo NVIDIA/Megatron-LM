@@ -569,6 +569,41 @@ class TestTransformerBlockMHCRecompute:
         for grad, ref_grad in zip(grads, ref_grads):
             torch.testing.assert_close(grad, ref_grad, rtol=0, atol=0)
 
+    def test_legacy_mhc_manager_disables_norm_offload(self):
+        """Legacy mhc_recompute_manager disables norm offload and marks norm outputs resident."""
+        from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+        from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
+        from megatron.core.transformer.transformer_layer import TransformerLayer
+
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=32,
+            num_attention_heads=4,
+            use_cpu_initialization=True,
+            enable_mhc_connections=True,
+            recompute_granularity='selective',
+            recompute_modules=['mhc'],
+            fine_grained_activation_offloading=True,
+            offload_modules=["attn_norm", "mlp_norm"],
+            min_offloaded_tensor_size=0,
+        )
+        layer = TransformerLayer(config, get_gpt_layer_local_spec().submodules).cuda()
+        assert layer.offload_attn_norm and layer.offload_mlp_norm
+
+        manager = CheckpointWithoutOutputManager()
+        hidden_states = torch.randn(4, 2, config.hidden_size, device="cuda", requires_grad=True)
+        attn_norm_out, _, _ = layer._run_input_layernorm(
+            hidden_states, mhc_recompute_manager=manager
+        )
+        assert not layer.attn_norm_manager.offload
+        assert getattr(attn_norm_out, "_do_not_offload", False)
+
+        mlp_norm_out = layer._forward_pre_mlp_layernorm(
+            hidden_states, mhc_recompute_manager=manager
+        )
+        assert not layer.mlp_norm_manager.offload
+        assert getattr(mlp_norm_out, "_do_not_offload", False)
+
     def test_block_forward_input_expand_output_contract(self):
         """Forward exercises ``input_expand`` (pre) and ``output_contract`` (post)."""
         block, config = self._make_mhc_block(num_layers=2, mhc_recompute_layer_num=2)
