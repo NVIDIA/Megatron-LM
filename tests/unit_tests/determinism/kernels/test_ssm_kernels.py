@@ -1123,13 +1123,15 @@ def test_fused_recurrent_gated_delta_rule_update_padding_replays():
 
 @pytest.mark.parametrize("S", [1, 4])
 @pytest.mark.parametrize("M", [1, 2, 3])
+# 10 heads leave masked lanes in the kernel's power-of-two head block.
+@pytest.mark.parametrize("H,G", [(16, 4), (10, 10)])
 @pytest.mark.single_rank
-def test_gdp_decode_prepare_replays(S, M):
+def test_gdp_decode_prepare_replays(S, M, H, G):
     """Replay all copy-index paths in plain and speculative decode."""
     from megatron.core.ssm.ops.gdp.prepare import gdp_decode_prepare
 
     seeded()
-    n, H, G, P, N = 256, 16, 4, 128, 128
+    n, P, N = 256, 128, 128
     x = torch.randn(n, S, M * H * P + M * G * N + G * N, device="cuda", dtype=torch.bfloat16)
     # `ba` reaches the kernel as a slice of the input projection, so only its last
     # dimension is contiguous and the token stride comes from the view, not the width.
@@ -1141,7 +1143,7 @@ def test_gdp_decode_prepare_replays(S, M):
         (x, ba, A_log, dt_bias),
         replays=4,
         backward=False,
-        what=f"gdp_decode_prepare (S={S}, M={M})",
+        what=f"gdp_decode_prepare (S={S}, M={M}, H={H}, G={G})",
     )
 
 
