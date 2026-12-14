@@ -403,7 +403,7 @@ def test_local_accumulation_scaling_matches_reference(distributed_setup, grad_co
         context.finish_grad_sync()
         expected = expected + x.float() * scale
 
-    actual = model.weight.grad.to_local().reshape(8, 4096)
+    actual = model.weight.grad.reshape(8, 4096)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
@@ -510,13 +510,12 @@ def test_grad_keeps_optimizer_layout_through_outer_reduction(distributed_setup, 
 
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(torch.ones(1, 4, device=setup.device)).sum().backward()
-    # The accumulator is (Partial("avg"), Shard(0)). Under HFSDP its local shard is also
+    # The accumulator is (Partial("avg"), Shard(0)). Under HFSDP its local shard is
     # world_size times larger than the parameter's.
     weight = model.weight
     grad = weight.grad
-    assert grad.placements == weight.placements
-    assert grad.to_local().shape == weight.to_local().shape
-    # The placements no longer show it, but the gradient still awaits its outer reduction.
+    assert grad.shape == weight.shape
+    # The shape no longer shows it, but the gradient still awaits its outer reduction.
     (parameter_group,) = model.parameter_groups
     assert not parameter_group.has_finalized_gradients()
 
@@ -553,7 +552,7 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(x.fill_(99840)).sum().backward()
     model(x.fill_(64)).sum().backward()
-    actual = model.weight.grad.to_local()
+    actual = model.weight.grad
     torch.testing.assert_close(actual, torch.full_like(actual, 49952), rtol=0, atol=0)
 
 

@@ -50,6 +50,9 @@ try:
         fully_shard,
         fully_shard_context,
     )
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpointable import (
+        require_checkpointable_tensor,
+    )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
         current_fully_shard_context,
     )
@@ -326,10 +329,18 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         if config.overlap_moe_expert_parallel_comm:
             register_fsdp_module_hooks(self.module)
 
+    def state_dict_for_save_checkpoint(self, prefix="", keep_vars=False):
+        """Return the parameters themselves, which carry their checkpoint coordinates.
+
+        Detached copies would drop the coordinates, so ``keep_vars`` is ignored.
+        """
+        require_checkpointable_tensor()
+        return super().state_dict_for_save_checkpoint(prefix=prefix, keep_vars=True)
+
     def load_state_dict(self, state_dict, strict=True):
         """Load main weights and refresh the buffers used for forward compute."""
         super().load_state_dict(state_dict, strict=strict)
-        # DCP writes into FP32 main-weight DTensors. BF16 and quantized compute
+        # DCP writes into the FP32 main weights. BF16 and quantized compute
         # buffers have separate storage and must be refreshed before the first
         # resumed forward, just as they are after every optimizer step.
         sync_model_weights_from_main_weights(self.module.parameters())
@@ -554,7 +565,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 assert (
                     parameter_group.has_finalized_gradients()
                 ), "MFSDP v2 gradient scaling requires finalized gradients."
-                grads.append(parameter.grad.to_local())
+                grads.append(parameter.grad)
         if grads:
             torch._foreach_mul_(grads, scaling_factor)
 

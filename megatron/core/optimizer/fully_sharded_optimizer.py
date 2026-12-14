@@ -6,12 +6,14 @@ from functools import partial
 from typing import Any, Callable, List, Optional, override
 
 import torch
-from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor, Shard
 
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..dist_checkpointing.mapping import ShardedStateDict
 from ..distributed.fsdp.src.megatron_fsdp.experimental import init_optimizer_state
+from ..distributed.fsdp.src.megatron_fsdp.experimental.checkpointable import (
+    copy_checkpoint_coordinates,
+    require_checkpointable_tensor,
+)
 from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     get_containing_parameter_group,
     sync_model_weights_from_main_weights,
@@ -178,46 +180,6 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             for param in group["params"]
         }
 
-    def _add_empty_shard_state(self, state_by_fqn: dict[str, Any]) -> None:
-        """Add checkpoint placeholders for empty shards omitted by TE < 2.18.
-
-        Uneven-DTensor preprocessing needs matching state keys on every rank of
-        a parameter's mesh. Gather the keys within each dense or expert-DP mesh.
-        """
-        local_keys = {
-            fqn: sorted(key for key, value in state.items() if isinstance(value, DTensor))
-            for fqn, state in state_by_fqn.items()
-        }
-        parameters_by_mesh: dict[DeviceMesh, list[DTensor]] = {}
-        for param in self._param_to_fqn:
-            if isinstance(param, DTensor):
-                parameters_by_mesh.setdefault(param.device_mesh, []).append(param)
-
-        # Keep collectives on overlapping dense and expert-DP meshes in a common order.
-        for mesh in sorted(
-            parameters_by_mesh, key=lambda mesh: (tuple(mesh.mesh.flatten().tolist()), mesh.shape)
-        ):
-            parameters = parameters_by_mesh[mesh]
-            fqns = {self._param_to_fqn[param] for param in parameters}
-            mesh_keys = {fqn: local_keys[fqn] for fqn in fqns if fqn in local_keys}
-            sharded_dims = sorted(
-                {
-                    axis
-                    for param in parameters
-                    for axis, placement in enumerate(param.placements)
-                    if isinstance(placement, Shard) and mesh.size(axis) > 1
-                }
-            )
-            for axis in sharded_dims:
-                group = mesh.get_group(axis)
-                gathered: list[Any] = [None] * torch.distributed.get_world_size(group)
-                torch.distributed.all_gather_object(gathered, mesh_keys, group=group)
-                mesh_keys = {fqn: keys for rank in gathered for fqn, keys in rank.items()}
-            for param in parameters:
-                fqn = self._param_to_fqn[param]
-                if fqn not in state_by_fqn and fqn in mesh_keys:
-                    state_by_fqn[fqn] = {key: torch.zeros_like(param) for key in mesh_keys[fqn]}
-
     def _param_groups_from_group_meta(
         self, param_to_group_meta: dict[str, Any]
     ) -> list[dict[str, Any]]:
@@ -260,8 +222,8 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         """Load optimizer state produced by :meth:`sharded_state_dict`.
 
         By the time this runs DCP has already written the checkpoint's tensors into the
-        resting optimizer-state DTensors in place, since ``sharded_state_dict(is_loading=True)``
-        exposed them as the load destinations. What is left is to restore the param-group
+        local optimizer state, since ``sharded_state_dict(is_loading=True)`` exposed them as the
+        load destinations. What is left is to restore the param-group
         hyperparameters (including the group-level ``step``) and re-bind the FQN-keyed state
         to the current parameters, mirroring the Megatron-FSDP branch of
         :meth:`DistributedOptimizer.load_state_dict`.
@@ -287,7 +249,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         The layout mirrors :meth:`DistributedOptimizer.sharded_param_state_fsdp_dtensor`, so
         v1 and v2 write the same on-disk format::
 
-            {"state": {fqn: {"exp_avg": DTensor, "exp_avg_sq": DTensor}},
+            {"state": {fqn: {"exp_avg": Tensor, "exp_avg_sq": Tensor}},
              "param_to_group_meta": {fqn: {...group hyperparameters...}}}
 
         That is also why the FQNs come from ``get_global_unique_param_name`` instead of
@@ -299,22 +261,27 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             model_sharded_state_dict: Accepted for interface parity; the optimizer state is
                 read from the wrapped optimizer directly.
             is_loading: Whether the state dict will be filled by a load. If so, the optimizer
-                state is materialized first so the load has DTensors to write into.
+                state is materialized first so the load has tensors to write into.
             metadata: Accepted for interface parity; the ``fsdp_dtensor`` format takes no
                 sharding options.
 
         Returns:
             The optimizer state dict, in the ``fsdp_dtensor`` format described above.
         """
+        require_checkpointable_tensor()
         if is_loading:
             init_optimizer_state(self.optimizer)
 
+        # Elementwise state is laid out like its parameter's shard, so it takes the parameter's
+        # checkpoint coordinates and DCP saves and loads it in place.
+        for param, param_state in self.optimizer.state.items():
+            for value in param_state.values():
+                if isinstance(value, torch.Tensor) and value.ndim > 0:
+                    copy_checkpoint_coordinates(param, value)
         state_by_fqn = {
-            self._param_to_fqn[param]: param_state
+            self._param_to_fqn[param]: dict(param_state)
             for param, param_state in self.optimizer.state.items()
         }
-        if not is_te_min_version("2.18.0"):
-            self._add_empty_shard_state(state_by_fqn)
         return {"state": state_by_fqn, "param_to_group_meta": self._param_to_group_meta()}
 
     @override
@@ -333,10 +300,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         over the grad-stats group is then exact, because every shard is held by exactly
         one rank in that group.
 
-        ``get_grad_norm_fp32`` cannot do this: ``get_main_grads_for_grad_norm``
-        replaces each DTensor with ``grad._local_tensor`` before it runs, so
-        ``get_data_parallel_group_if_dtensor`` always sees plain tensors, returns None,
-        and the layout is gone by the time the norm is taken.
+        ``get_grad_norm_fp32`` cannot recover these layouts from plain local tensors.
         """
         return self._get_grad_norm(self.get_parameters())
 
@@ -373,7 +337,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             if grad is None:
                 continue
             replication = count_replication(parameter)
-            local_grad = grad.to_local()
+            local_grad = grad
             numel = local_grad.numel()
             if not numel:
                 continue
@@ -426,7 +390,7 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             if grad is None:
                 continue
             replication = count_replication(parameter)
-            local_grad = grad.to_local()
+            local_grad = grad
             if local_grad.numel() > 0:
                 zeros = local_grad.numel() - torch.count_nonzero(local_grad)
                 total_zeros += zeros.float() / replication
