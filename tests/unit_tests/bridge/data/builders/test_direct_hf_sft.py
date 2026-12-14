@@ -23,7 +23,15 @@ from megatron.training.datasets.providers import build_gpt_datasets
 
 
 @pytest.mark.parametrize(
-    "template_kind", ["metadata", "metadata_override", "named", "processor", "processor_named"]
+    "template_kind",
+    [
+        "metadata",
+        "metadata_override",
+        "named",
+        "processor",
+        "processor_named",
+        "processor_override",
+    ],
 )
 def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_kind):
     from tokenizers import Tokenizer, models, pre_tokenizers
@@ -45,7 +53,11 @@ def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_k
     selected = (
         {"default": template, "tool_use": tool_template}
         if template_kind == "named"
-        else ("{{ 'wrong template' }}" if template_kind == "metadata_override" else None)
+        else (
+            "{{ 'wrong template' }}"
+            if template_kind in {"metadata_override", "processor_override"}
+            else None
+        )
     )
     backend = Tokenizer(
         models.WordLevel({"[UNK]": 0, "hello": 1, "answer": 2, "tool": 3}, unk_token="[UNK]")

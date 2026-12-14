@@ -439,15 +439,14 @@ def get_processor_tokenizer(processor: Any) -> Any:
 
 
 def _chat_template_owners(processor: Any, tokenizer: Any) -> tuple[Any, Any]:
-    """Honor wrapper metadata and processor-owned templates absent from the tokenizer."""
+    """Honor the supplied processor or wrapper's template before its tokenizer's template."""
     template = _get_explicit_attribute(processor, "chat_template")
     if isinstance(processor, MegatronTokenizerBase) and isinstance(template, str) and template:
         return processor, processor
-    tokenizer_template = _get_explicit_attribute(tokenizer, "chat_template")
     if (
-        isinstance(template, (str, Mapping))
+        not isinstance(processor, MegatronTokenizerBase)
+        and isinstance(template, (str, Mapping))
         and template
-        and not tokenizer_template
         and callable(_get_explicit_attribute(processor, "apply_chat_template"))
     ):
         return processor, tokenizer

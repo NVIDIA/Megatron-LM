@@ -140,17 +140,17 @@ class GPTSFTPackedDataset(GPTSFTDataset):
                     for i in range(len(seq_boundaries) - 1)
                 ]
             )
-        return np.concatenate(
-            [
-                [
-                    0 if x == self.tokenizer.eos_id else 1.0
-                    for x in processed_example["input_ids"][
-                        seq_boundaries[i] : seq_boundaries[i + 1] - 1
-                    ]
-                ]
-                for i in range(len(seq_boundaries) - 1)
-            ]
-        )
+        masks = []
+        for start, end in zip(seq_boundaries[:-1], seq_boundaries[1:]):
+            tokens = np.asarray(processed_example["input_ids"][start : end - 1])
+            stored_mask = np.asarray(processed_example["loss_mask"][start : end - 1])
+            # EOS can also be BOS or occur inside text. Only trailing alignment
+            # positions are padding; full loss still supervises prompt targets.
+            length = self._logical_sequence_length(tokens, stored_mask)
+            mask = np.ones(len(tokens), dtype=np.float32)
+            mask[length:] = 0
+            masks.append(mask)
+        return np.concatenate(masks)
 
     def _maybe_cast_to_list(self, x):
         return [item.tolist() if isinstance(item, np.ndarray) else item for item in x]

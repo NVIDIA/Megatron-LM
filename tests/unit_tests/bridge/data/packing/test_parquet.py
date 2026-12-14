@@ -121,6 +121,57 @@ def test_single_packed_sample_with_optional_alignment(tmp_path, extension):
 
 
 @pytest.mark.parametrize("alignment", [1, 8])
+@pytest.mark.parametrize("extension", ["npy", "idx.parquet"])
+@pytest.mark.parametrize("answer_only", [False, True])
+def test_offline_packing_preserves_loss_with_shared_bos_eos(
+    tmp_path, alignment, extension, answer_only
+):
+    from megatron.bridge.data.builders.gpt_sft import build_gpt_sft_split
+    from megatron.bridge.data.packing.offline import prepare_gpt_sft_packed_data
+
+    tokenizer = SimpleNamespace(
+        bos_id=0,
+        eos_id=0,
+        eod=0,
+        pad_id=0,
+        tokenize=lambda text: [
+            {"hello": 10, "eos": 0, "answer": 20}[word] for word in text.split()
+        ],
+    )
+    source = tmp_path / "source.jsonl"
+    source.write_text(json.dumps({"input": "hello eos", "output": "answer"}) + "\n")
+    options = {"add_bos": True, "answer_only_loss": answer_only, "pad_to_max_length": True}
+    build_kwargs = dict(
+        tokenizer=tokenizer, seq_length=16, memmap_workers=1, seed=123, dataset_kwargs=options
+    )
+    unpacked = build_gpt_sft_split(source, packed_sequence_size=-1, **build_kwargs)
+    expected = unpacked.collate_fn([unpacked[0]])
+    output = tmp_path / f"packed.{extension}"
+    prepare_gpt_sft_packed_data(
+        source,
+        output,
+        tmp_path / "metadata.json",
+        packed_sequence_size=16,
+        tokenizer=tokenizer,
+        max_seq_length=16,
+        seed=123,
+        dataset_kwargs=options,
+        pad_seq_to_mult=alignment,
+        num_tokenizer_workers=1,
+        dataset_builder=build_gpt_sft_split,
+    )
+    packed = build_gpt_sft_split(
+        output, packed_sequence_size=16, pad_seq_to_mult=alignment, **build_kwargs
+    )
+    actual = packed.collate_fn([packed[0]])
+    assert actual["labels"][0, :4].tolist() == [10, 0, 20, 0]
+    for name in ("tokens", "labels", "loss_mask"):
+        assert actual[name][0, :4].tolist() == expected[name][0, :4].tolist()
+    assert actual["loss_mask"][0, 4:].sum() == 0
+    assert actual["loss_mask"][0, :4].tolist() == ([0, 0, 1, 1] if answer_only else [1, 1, 1, 1])
+
+
+@pytest.mark.parametrize("alignment", [1, 8])
 def test_offline_packing_caps_long_content_and_masks_alignment(tmp_path, alignment):
     from megatron.bridge.data.packing.offline import prepare_gpt_sft_packed_data
 
