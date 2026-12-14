@@ -1,5 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+from __future__ import annotations
+
 import logging
 from typing import Optional
 
@@ -36,13 +38,15 @@ def init_gigatoken_from_hf(tokenizer: "AutoTokenizer", tokenizer_path: str) -> "
 
 
 def check_if_safe_class(
-    tokenizer_class: "MegatronTokenizerBase" | str,
+    tokenizer_class: "MegatronTokenizerBase" | str | None,
     trust_remote_class: bool = False,
     tokenizer_class_path: Optional[str] = None,
 ) -> None:
     """Check if tokenizer class is safe to use."""
-    error_message = _get_error_message(tokenizer_class)
+    if tokenizer_class is None:
+        return
 
+    error_message = _get_error_message(tokenizer_class)
     if not isinstance(tokenizer_class, str):
         if tokenizer_class not in SAFE_CLASSES:
             if not trust_remote_class:

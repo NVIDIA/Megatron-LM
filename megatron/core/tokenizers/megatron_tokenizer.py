@@ -33,7 +33,10 @@ class MegatronTokenizer:
         )
 
     def from_pretrained(
-        tokenizer_path: str = None, metadata_path: Optional[Union[str, dict]] = None, **kwargs
+        tokenizer_path: str = None,
+        metadata_path: Optional[Union[str, dict]] = None,
+        trust_remote_class: Optional[bool] = False,
+        **kwargs,
     ) -> MegatronTokenizerBase:
         """
         Args:
@@ -86,7 +89,7 @@ class MegatronTokenizer:
         check_if_safe_class(
             tokenizer_class=metadata.get('class_name'),
             tokenizer_class_path=metadata.get('class_path'),
-            trust_remote_class=kwargs.get('trust_remote_class', False),
+            trust_remote_class=trust_remote_class,
         )
         tokenizer_cls = _get_tokenizer_model_class(tokenizer_library, metadata)
 
