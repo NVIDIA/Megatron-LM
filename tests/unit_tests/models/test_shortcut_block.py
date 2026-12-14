@@ -10,7 +10,8 @@ import torch.nn.functional as F
 import transformer_engine as te
 from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Tensor
 
-from megatron.core.fusions.wide_residual_shortcut import ColumnSlot, forward_kernel, replay_kernel
+from megatron.core.fusions.wide_residual_shortcut import forward_kernel, replay_kernel
+from megatron.core.fusions.wide_residual_shortcut.residual_replay import ColumnSlot
 from megatron.core.inference.contexts import StaticInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid import hybrid_layer_specs as specs
@@ -1453,9 +1454,7 @@ def test_mxfp8_training_absorbs_every_read_quantization(
     ).train()
     received = _observe_read_consumers(model)
     slots = []
-    monkeypatch.setattr(
-        wide_residual, "ColumnSlot", lambda: slots.append(ColumnSlot()) or slots[-1]
-    )
+    seam.spy(monkeypatch, ColumnSlot, "__init__", slots.append)
     _train_step(model, 2048)
     calls = 2 if recompute_shared_experts else 1  # a recomputed shared expert runs twice
     shared = {block.moe_layer.mlp.shared_experts.linear_fc1 for block in model.decoder.layers

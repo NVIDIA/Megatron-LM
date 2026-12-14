@@ -13,7 +13,7 @@ from triton.experimental import gluon as g
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language import BlockedLayout
 
-from .configs import _MX_SCHEDULES
+from .configs import _MX_REPLAY_SCHEDULE
 from .kernel_utils import (
     _e8m0_scale,
     _fma2,
@@ -338,9 +338,7 @@ def _launch_column_replay(
                 compact_col_scales.append(column._columnwise_scale_inv)
         rmsnorm_mxfp8_compact_col_scales.append(tuple(compact_col_scales))
 
-    cols_per_thread, lanes_per_row, num_warps, maxnreg, prefetch_steps = _MX_SCHEDULES[
-        wr_checkpoint_residual.dtype
-    ]
+    cols_per_thread, lanes_per_row, num_warps, maxnreg, prefetch_steps = _MX_REPLAY_SCHEDULE
     block_cols = cols_per_thread * lanes_per_row
     padded_h = cdiv(h, 128) * 128
     padded_row_blocks = cdiv(m, 128) * 4

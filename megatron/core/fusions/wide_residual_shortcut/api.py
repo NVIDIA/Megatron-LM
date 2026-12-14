@@ -7,7 +7,7 @@ from functools import lru_cache
 import torch
 from torch.autograd.function import once_differentiable
 
-from .residual_replay import ReplayInterval
+from .residual_replay import ColumnSlot, ReplayInterval
 
 
 def resolve_handoff_formats(routed, reads):
@@ -105,18 +105,15 @@ class _Boundary(torch.autograd.Function):
         ctx.replay_before_backward = (
             previous_replay_interval.take() if previous_replay_interval is not None else None
         )
-        # Without replay, let autograd save and release the BF16 reader's input residual.
-        ctx.predecessor = (
-            replay_interval.record(residual, current, saved, mxfp8_columnwise_slots)
-            if replay_interval is not None
-            else None
-        )
+        # Only save the input residual directly when replay won't supply it.
+        ctx.predecessor = None
+        if replay_interval is not None:
+            ctx.predecessor = replay_interval.record(
+                residual, current, saved, mxfp8_columnwise_slots
+            )
+            residual = None
         ctx.save_for_backward(
-            saved.update,
-            saved.coefficients,
-            *saved.gammas,
-            *saved.rstd,
-            residual if replay_interval is None else None,
+            saved.update, saved.coefficients, *saved.gammas, *saved.rstd, residual
         )
         # Autograd owns the saved tensors. Keep only the other SavedWrite fields here.
         ctx.write_metadata = (
@@ -246,7 +243,6 @@ def fused_seam(
     compact_scales_for_tp=None,
     update_formats=None,
     compact_grad_scales_for_tp=False,
-    mxfp8_columnwise_slots=None,
     replay_interval=None,
     previous_replay_interval=None,
     epsilon=1.0e-5,
@@ -260,9 +256,9 @@ def fused_seam(
     Its ``mxfp8_bf16`` output is (BF16, MXFP8). With a single format, ``return_two_outputs``
     returns the same tensor twice.
 
-    A training seam records its write and each reader's ``mxfp8_columnwise_slots`` entry in
-    ``replay_interval``. At a boundary, it takes the records from ``previous_replay_interval``
-    and replays them at backward entry to supply the preceding readers' weight-gradient GEMMs.
+    A training seam creates a separate column slot for each MXFP8 reader.
+    It records the write in ``replay_interval`` and replays
+    ``previous_replay_interval`` at backward entry for the preceding weight-gradient GEMMs.
     A loss using a replayed activation must backpropagate through that closing write.
 
     ``update_formats`` selects the gradient formats for the routed and shared updates,
@@ -284,18 +280,17 @@ def fused_seam(
     count = len(reads)
     outputs = ("bf16",) * count if outputs is None else outputs
     uses = tuple(_consumer_formats(fmt, last=i == count - 1) for i, fmt in enumerate(outputs))
-    mxfp8_columnwise_slots = (
-        (None,) * count if mxfp8_columnwise_slots is None else tuple(mxfp8_columnwise_slots)
-    )
-    if not 1 <= count == len(gammas) == len(uses) == len(mxfp8_columnwise_slots) <= 2:
+    if not 1 <= count == len(gammas) == len(uses) <= 2:
         raise ValueError(
             f"expected one or two readers with matching arguments, got {count} read logits, "
-            f"{len(gammas)} norm weights, {len(uses)} output formats and "
-            f"{len(mxfp8_columnwise_slots)} column slots"
+            f"{len(gammas)} norm weights and {len(uses)} output formats"
         )
     if len(uses[-1]) == 2 and uses[-1][0] == uses[-1][1]:
         return_two_outputs = True
         uses = (*uses[:-1], uses[-1][:1])
+    mxfp8_columnwise_slots = tuple(
+        ColumnSlot() if with_grad and "mxfp8" in use else None for use in uses
+    )
     forward_options = dict(
         wr_num_streams=num_streams,
         rmsnorm_epsilon=epsilon,
@@ -319,13 +314,8 @@ def fused_seam(
     if with_grad:
         if replay_interval is not None and not isinstance(replay_interval, ReplayInterval):
             raise ValueError("replay_interval must be a ReplayInterval or None")
-        if (any(mxfp8_columnwise_slots) and replay_interval is None) or any(
-            ("mxfp8" in use) != (slot is not None)
-            for use, slot in zip(uses, mxfp8_columnwise_slots)
-        ):
-            raise ValueError(
-                "each training MXFP8 reader requires a ReplayInterval and a ColumnSlot; BF16 needs no slot"
-            )
+        if replay_interval is None and any(mxfp8_columnwise_slots):
+            raise ValueError("MXFP8 training readers require a ReplayInterval")
         if residual.is_cuda and not _trains_on(residual.device.index):
             raise ValueError(
                 "training through the fused shortcut seams requires a qualified GB300 (the fused "

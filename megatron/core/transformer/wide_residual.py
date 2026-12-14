@@ -17,7 +17,6 @@ from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fusions.wide_residual_shortcut import (
-    ColumnSlot,
     PendingWideResidualWrites,
     fused_seam,
     install_columns,
@@ -726,16 +725,9 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         # gradients enabled.
         with torch.no_grad() if InferenceMode.is_active() else nullcontext():
             outputs, compact = resolve_handoff_formats(pending.routed, reads)
-            if torch.is_grad_enabled():
-                mxfp8_columnwise_slots = tuple(
-                    ColumnSlot() if "mxfp8" in formats else None for formats in outputs
-                )
-                replay_interval, previous_replay_interval = self.replay_intervals
-                if not replay_interval.checkpoint_residuals and not any(mxfp8_columnwise_slots):
-                    replay_interval = None
-            else:
-                replay_interval = previous_replay_interval = None
-                mxfp8_columnwise_slots = (None,) * len(reads)
+            replay_interval, previous_replay_interval = self.replay_intervals
+            if not replay_interval.checkpoint_residuals and all(fmt == "bf16" for fmt in outputs):
+                replay_interval = None
             if shortcut is not None:
                 # The shortcut reads this weight before the compute read's DDP pre-hook.
                 ensure_params_ready((self.weight,))
@@ -749,7 +741,6 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
                 update_formats=self.update_formats,
                 compact_grad_scales_for_tp=self.compact_grad_scales_for_tp,
                 compact_scales_for_tp=compact,
-                mxfp8_columnwise_slots=mxfp8_columnwise_slots,
                 replay_interval=replay_interval,
                 previous_replay_interval=previous_replay_interval,
                 num_streams=self.num_streams,

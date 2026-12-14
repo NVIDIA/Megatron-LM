@@ -207,9 +207,6 @@ def forward(
             reader_operands.append(rmsnorm_bf16_output)
             continue
         rmsnorm_mxfp8_output = allocate_operand((m, h), device, compact_scales_for_tp=compact)
-        # Inference initializes the full scale tile in the forward launch.
-        if not inference and m % 128:
-            rmsnorm_mxfp8_output._rowwise_scale_inv.zero_()
         rmsnorm_output_buffers.append(
             (
                 rmsnorm_bf16_output,
@@ -258,17 +255,17 @@ def forward(
             output_fp8_compact_scales_for_tp,
         )
 
-    # For short decode batches, blocks in a cluster split a row and exchange partial sums of squares.
+    # During decode, blocks in a cluster split a row and exchange partial sums of squares.
     # Clusters and dependent launches both require SM90+. Unclustered training skips this check.
     clustered = config.CLUSTER > 1
     supports_pdl = (inference or clustered) and _programmatic_launch(device)
-    # A dependent inference launch can prefetch the residual and RMSNorm weights into L2 while
-    # the producer runs. The kernel calls gdc_wait() before consuming the producer's activations.
+    # A dependent launch can compute the coefficients while the previous kernel finishes.
     dependent = inference and supports_pdl
     # Grid axes are token rows, reader groups, and column partitions. Training uses (m, 1, 1).
     grid = (m, 2 if config.SPLIT else 1, config.PARTS)
-    # Spread the last scale tile over rows and parts, then over the CTAs in each cluster.
-    pad_words = cdiv(128 * cdiv(h, 128), m * config.PARTS) if inference and mxfp8 and m % 128 else 0
+    # Clear the unused rows of the last MXFP8 scale tile in this launch. Divide the work
+    # among token rows, column partitions and the CTAs within each cluster.
+    pad_words = cdiv(128 * cdiv(h, 128), m * config.PARTS) if mxfp8 and m % 128 else 0
     kwargs = dict(
         # Tensors read by the kernel.
         wr_input_residual=wr_input_residual,
@@ -299,6 +296,7 @@ def forward(
         OUTPUT_FP8_COMPACT_SCALES_FOR_TP=output_fp8_compact_scales_for_tp,
         PAD_BLOCK=next_power_of_2(cdiv(pad_words, config.CLUSTER)) if pad_words else 0,
         DEPENDENT=dependent,
+        PREFETCH_L2=dependent and rows >= 1024,
         EXCHANGE=_exchange_asm(config.CLUSTER, 1 if config.SPLIT else n) if clustered else None,
     )
     kernel = FORWARD_KERNELS[outputs]
@@ -409,8 +407,8 @@ def _load_residual(
 
     Inline PTX: each thread issues one predicated 16-byte read-only load
     (``ld.global.nc.v4.f32``) per packet. ``gl.load`` emits a plain ``ld.global.v4`` (no
-    ``.nc``), which measured up to 22% slower in the training forward (hidden 3072, 16384 rows:
-    197 -> 241 us).
+    ``.nc``), which was 14% slower on GB300 with six streams, two MXFP8 readers,
+    H=3072 and 16384 rows.
     """
     residual = wr_input_residual + row * (WR_NUM_STREAMS * H) + stream * H + cols
     if wr_input_residual.dtype.element_ty != gl.float32 or H % 4:
@@ -469,6 +467,19 @@ def _load_fragment(
 
 
 @g.jit
+def _owns_columns(cols, H: gl.constexpr, CONFIG: gl.constexpr):
+    """Columns (or 32-column groups) this CTA stores of its row's PARTS replicas.
+
+    A CLUSTER CTA's columns already lie in its own slice (WIDTH divides H / CLUSTER).
+    """
+    if CONFIG.SPLIT and CONFIG.PARTS == 2:
+        owned = (cols < H // 2) == (gl.program_id(2) == 0)
+    else:
+        owned = True if CONFIG.PARTS == 1 else cols // (H // CONFIG.PARTS) == gl.program_id(2)
+    return owned
+
+
+@g.jit
 def _mix_fragment(
     wr_input_residual,
     wr_branch_update,
@@ -483,14 +494,17 @@ def _mix_fragment(
     LEARNED_RETENTION: gl.constexpr,
     TWO_READERS: gl.constexpr,
     CONFIG: gl.constexpr,
-    OWNER,
-    LOADED=None,
+    loaded,
 ):
-    """Store one fragment's residual streams (columns in OWNER) and return both readers'
-    pre-norm inputs (zero outside the row; the second is zero with one reader)."""
+    """Write this CTA's residual columns and return the FP32 inputs to RMSNorm.
+
+    Factor the common update out of the stream sum. Each reader accumulates the retained
+    streams and the scalar weight of the update separately, then combines them in one FMA.
+    Replay uses the same order. Tail columns and an unused second reader contribute zero.
+    """
     mask = cols < H
-    if LOADED is None:
-        LOADED = _load_fragment(
+    if not CONFIG.LOADS_FIRST:
+        loaded = _load_fragment(
             wr_input_residual,
             wr_branch_update,
             wr_shortcut_addend,
@@ -500,7 +514,7 @@ def _mix_fragment(
             WR_NUM_STREAMS,
             CONFIG,
         )
-    update, addend, olds = LOADED
+    update, addend, olds = loaded
     update = update.to(gl.float32)
     if wr_shortcut_addend is not None:
         addend = addend.to(gl.float32)
@@ -511,8 +525,10 @@ def _mix_fragment(
     x1 = gl.full(mask.shape, 0, gl.float32, mask.type.layout)
     update_mix0 = 0.0
     update_mix1 = 0.0
+    owned = _owns_columns(cols, H, CONFIG)
     for stream in gl.static_range(WR_NUM_STREAMS):
-        owner = OWNER & (not CONFIG.SPLIT or gl.program_id(1) == (stream == WR_NUM_STREAMS - 1))
+        # Split readers share stores. Group 1 writes the last stream and group 0 writes the rest.
+        owner = owned & (not CONFIG.SPLIT or gl.program_id(1) == (stream == WR_NUM_STREAMS - 1))
         if CONFIG.LOADS_FIRST:
             old = olds[stream]
         else:
@@ -524,16 +540,14 @@ def _mix_fragment(
             _coefficient(wr_coefficients, WR_NUM_STREAMS + stream) if LEARNED_RETENTION else 1.0
         )
 
-        # One rounded retain product, then a fused write: the rounding replay reproduces.
+        # Replay also rounds the retained value once before the fused multiply-add.
         value = gl.fma(wr_write_coeff, update, wr_retain_coeff * old)
 
-        stored = value.to(wr_output_residual.dtype.element_ty)  # RN for a BF16 residual
+        output = wr_output_residual + row * (WR_NUM_STREAMS * H) + stream * H + cols
+        stored = value.to(wr_output_residual.dtype.element_ty)
+        # The schedule places this store before or after the independent reader FMAs.
         if not CONFIG.STORE_LATE:
-            gl.store(
-                wr_output_residual + row * (WR_NUM_STREAMS * H) + stream * H + cols,
-                stored,
-                mask & owner,
-            )
+            gl.store(output, stored, mask & owner)
         wr_read_coeff0 = _coefficient(wr_coefficients, 2 * WR_NUM_STREAMS + stream)
         x0 = gl.fma(wr_read_coeff0 * wr_retain_coeff, old, x0)
         update_mix0 = gl.fma(wr_read_coeff0, wr_write_coeff, update_mix0)
@@ -542,28 +556,11 @@ def _mix_fragment(
             x1 = gl.fma(wr_read_coeff1 * wr_retain_coeff, old, x1)
             update_mix1 = gl.fma(wr_read_coeff1, wr_write_coeff, update_mix1)
         if CONFIG.STORE_LATE:
-            gl.store(
-                wr_output_residual + row * (WR_NUM_STREAMS * H) + stream * H + cols,
-                stored,
-                mask & owner,
-            )
+            gl.store(output, stored, mask & owner)
     x0 = gl.fma(update_mix0, update, x0)
     if TWO_READERS:
         x1 = gl.fma(update_mix1, update, x1)
     return gl.where(mask, x0, 0.0), gl.where(mask, x1, 0.0)
-
-
-@g.jit
-def _owns_columns(cols, H: gl.constexpr, CONFIG: gl.constexpr):
-    """Columns (or 32-column groups) this CTA stores of its row's PARTS replicas.
-
-    A CLUSTER CTA's columns already lie in its own slice (WIDTH divides H / CLUSTER).
-    """
-    if CONFIG.SPLIT and CONFIG.PARTS == 2:
-        owned = (cols < H // 2) == (gl.program_id(2) == 0)
-    else:
-        owned = True if CONFIG.PARTS == 1 else cols // (H // CONFIG.PARTS) == gl.program_id(2)
-    return owned
 
 
 @g.jit
@@ -625,14 +622,9 @@ def _emit(
 
 @g.jit
 def _prefetch_l2(pointers, cols, H: gl.constexpr):
-    """Prefetch the 128-byte lines under ``pointers`` (columns < H) into L2.
-
-    Inline PTX: Gluon has no L2 prefetch (``prefetch.global.L2``). Dependent (PDL) decode
-    launches warm their row while the previous kernel finishes; removing it measured up to 15%
-    slower decode (hidden 3072, 256 rows, two readers).
-    """
-    LINE: gl.constexpr = 1024 // pointers.dtype.element_ty.primitive_bitwidth  # elements
-    first = (cols < H) & (cols % LINE == 0)  # one prefetch per line
+    """Issue one L2 hint per 128-byte line. Gluon has no native NVIDIA prefetch."""
+    LINE: gl.constexpr = 1024 // pointers.dtype.element_ty.primitive_bitwidth
+    first = (cols < H) & (cols % LINE == 0)
     gl.inline_asm_elementwise(
         """
         {
@@ -721,6 +713,34 @@ def _clear_scale_rows(
                     gl.store(ptr + word, 0, (word < tile_words) & (tile_row >= rows % 128))
 
 
+@g.jit
+def _inverse_rms(
+    totals,
+    reader: gl.constexpr,
+    H: gl.constexpr,
+    RMSNORM_EPSILON: gl.constexpr,
+    PAIRED: gl.constexpr,
+    REDUCE_VECTOR: gl.constexpr,
+    MXFP8_FIRST: gl.constexpr,
+):
+    """Finish one RMSNorm reduction, or both together when the schedule pairs the readers."""
+    warps: gl.constexpr = gl.num_warps()
+    if PAIRED:
+        # The two columns of each pair remain independent through the reduction.
+        if MXFP8_FIRST:
+            lanes: gl.constexpr = BlockedLayout([1], [32], [warps], [0])
+            totals = (gl.convert_layout(totals[0], lanes), gl.convert_layout(totals[1], lanes))
+        pairs: gl.constexpr = BlockedLayout([1, 2], [32, 1], [warps, 1], [0, 1])
+        values = gl.convert_layout(gl.join(totals[0], totals[1]), pairs)
+    else:
+        values = totals[reader]
+        if REDUCE_VECTOR:
+            layout: gl.constexpr = BlockedLayout([REDUCE_VECTOR], [32], [warps], [0])
+            values = gl.convert_layout(values, layout)
+    rstd = gl.rsqrt(gl.sum(values, 0) / H + RMSNORM_EPSILON)
+    return gl.split(rstd) if PAIRED else (rstd,)
+
+
 def _forward_body(
     wr_input_residual,
     wr_branch_update,
@@ -743,6 +763,7 @@ def _forward_body(
     OUTPUT_FP8_COMPACT_SCALES_FOR_TP: gl.constexpr = (False, False),
     PAD_BLOCK: gl.constexpr = 0,
     DEPENDENT: gl.constexpr = False,
+    PREFETCH_L2: gl.constexpr = False,
     EXCHANGE: gl.constexpr = None,
 ):
     """Write the residual and compute each reader's RMSNorm activation for one row or row slice.
@@ -751,15 +772,15 @@ def _forward_body(
     residual each stream keeps. The read logits weight the streams for each reader. RMSNorm
     scales that reader's normalized features with its [H] weight from rmsnorm_gammas.
 
-    DEPENDENT lets inference prefetch the residual and RMSNorm weights into L2 before gdc_wait().
+    DEPENDENT lets inference prepare coefficients and optionally prefetch before the wait.
     EXCHANGE supplies the PTX for sharing partial sums of squares across a CTA cluster.
     """
     NUM_READERS: gl.constexpr = len(rmsnorm_gammas)  # A split CTA computes one reader.
-    TWO_READERS: gl.constexpr = NUM_READERS == 2
     K: gl.constexpr = CONFIG.CLUSTER
     if CONFIG.SPLIT:
         reader = gl.program_id(1)
         rmsnorm_gammas = (gl.where(reader == 0, rmsnorm_gammas[0], rmsnorm_gammas[1]),)
+    READERS_PER_CTA: gl.constexpr = len(rmsnorm_gammas)
     row = gl.program_id(0) // K
     lead = gl.program_id(0) % K == 0  # one owner of per-row statistics
     # Only row zero saves coefficients (in a cluster, only its lead CTA).
@@ -773,8 +794,6 @@ def _forward_body(
     width: gl.constexpr = CONFIG.WIDTH
     warps: gl.constexpr = gl.num_warps()
     lane_layout: gl.constexpr = BlockedLayout([1], [32], [warps], [0])
-    if CONFIG.REDUCE_VECTOR and K == 1:
-        vector_layout: gl.constexpr = BlockedLayout([CONFIG.REDUCE_VECTOR], [32], [warps], [0])
     paired: gl.constexpr = CONFIG.PAIRED_REDUCE and not CONFIG.SPLIT and K == 1
     NUM_SEGMENTS: gl.constexpr = triton.cdiv(H // K, width)
 
@@ -782,20 +801,22 @@ def _forward_body(
         0, width, layout=gl.constexpr(BlockedLayout([CONFIG.VECTOR], [32], [gl.num_warps()], [0]))
     )
     cols += (gl.program_id(0) % K) * (H // K)  # this CTA's column slice
-    if DEPENDENT:
-        # Decode rows are latency bound: warm L2 before waiting. A prefetch is only a hint and
-        # L2 is coherent, so it never observes a stale value; the real loads follow the wait.
+    if PREFETCH_L2:
+        # Long prefill can hide memory latency behind the producer. In short batches
+        # the extra instructions cost more than they save, especially during decode.
         for segment in gl.static_range(NUM_SEGMENTS):
             cc = cols + segment * width
             for stream in gl.static_range(WR_NUM_STREAMS):
                 _prefetch_l2(
                     wr_input_residual + row * (WR_NUM_STREAMS * H) + stream * H + cc, cc, H
                 )
-            for reader in gl.static_range(len(rmsnorm_gammas)):
+            for reader in gl.static_range(READERS_PER_CTA):
                 _prefetch_l2(rmsnorm_gammas[reader] + cc, cc, H)
+    if DEPENDENT:
+        # Only parameters and cache hints may precede the wait for the producer.
         gdc_wait()
     mixed = ()
-    totals = (0.0,) * len(rmsnorm_gammas)
+    totals = (0.0,) * READERS_PER_CTA
     loaded = ()
     if CONFIG.LOADS_FIRST:
         for segment in gl.static_range(NUM_SEGMENTS):
@@ -815,7 +836,7 @@ def _forward_body(
     if EXCHANGE is not None:
         # A single segment tiles this CTA's slice exactly. Overlap one RMSNorm weight load
         # with the residual loads. Holding both readers' weights here costs occupancy on wide rows.
-        if NUM_SEGMENTS == 1 and len(rmsnorm_gammas) == 1:
+        if NUM_SEGMENTS == 1 and READERS_PER_CTA == 1:
             early_rmsnorm_gamma = gl.load(rmsnorm_gammas[0] + cols).to(gl.float32)
         # With the loads in flight, arm this CTA's exchange barrier and signal the cluster
         # (``_exchange_asm``'s PTX: Gluon cannot address peer shared memory).
@@ -833,7 +854,6 @@ def _forward_body(
 
     for segment in gl.static_range(NUM_SEGMENTS):
         cc = cols + segment * width
-        owner = _owns_columns(cc, H, CONFIG)
         fragments = _mix_fragment(
             wr_input_residual,
             wr_branch_update,
@@ -846,13 +866,12 @@ def _forward_body(
             H,
             WR_NUM_STREAMS,
             wr_retain_logits is not None,
-            TWO_READERS and not CONFIG.SPLIT,
+            READERS_PER_CTA == 2,
             CONFIG,
-            OWNER=owner,
-            LOADED=loaded[segment] if CONFIG.LOADS_FIRST else None,
+            loaded[segment] if CONFIG.LOADS_FIRST else None,
         )
         next_totals = ()
-        for reader in gl.static_range(len(rmsnorm_gammas)):
+        for reader in gl.static_range(READERS_PER_CTA):
             x = fragments[reader]
             fragment = x
             if segment < CONFIG.OFFLOAD_SEGMENTS:
@@ -868,7 +887,7 @@ def _forward_body(
     if EXCHANGE is not None:
         # Exchange the partial sums of squares across the cluster (``_exchange_asm``'s PTX).
         partials = ()
-        for reader in gl.static_range(len(rmsnorm_gammas)):
+        for reader in gl.static_range(READERS_PER_CTA):
             partials += (gl.zeros([1], gl.float32, layout=lane_layout) + gl.sum(totals[reader], 0),)
         totals = gl.inline_asm_elementwise(
             EXCHANGE[1],
@@ -879,10 +898,10 @@ def _forward_body(
             pack=1,
         )
     queue = ()
-    # The final reader also drains the queued stages.
-    for reader in gl.static_range(len(rmsnorm_gammas)):
+    # Queue the segments in reader order. The final steps only drain the pipeline.
+    for reader in gl.static_range(READERS_PER_CTA):
         for segment in gl.static_range(
-            NUM_SEGMENTS + (CONFIG.PIPELINE_DEPTH if reader == len(rmsnorm_gammas) - 1 else 0)
+            NUM_SEGMENTS + (CONFIG.PIPELINE_DEPTH if reader == READERS_PER_CTA - 1 else 0)
         ):
             if segment < NUM_SEGMENTS:
                 cc = cols + segment * width
@@ -897,22 +916,15 @@ def _forward_body(
                     ).to(gl.float32)
 
                 if segment == 0 and (not paired or reader == 0):
-                    if paired:
-                        if rmsnorm_mxfp8_output_scales[0] is not None:
-                            totals = (
-                                gl.convert_layout(totals[0], lane_layout),
-                                gl.convert_layout(totals[1], lane_layout),
-                            )
-                        pair_layout: gl.constexpr = BlockedLayout(
-                            [1, 2], [32, 1], [warps, 1], [0, 1]
-                        )
-                        norm_total = gl.convert_layout(gl.join(totals[0], totals[1]), pair_layout)
-                    else:
-                        norm_total = totals[reader]
-                        if CONFIG.REDUCE_VECTOR and K == 1:
-                            norm_total = gl.convert_layout(norm_total, vector_layout)
-                    rstd = gl.rsqrt(gl.sum(norm_total, 0) / H + RMSNORM_EPSILON)
-                    norms = gl.split(rstd) if paired else (rstd,)
+                    norms = _inverse_rms(
+                        totals,
+                        reader,
+                        H,
+                        RMSNORM_EPSILON,
+                        paired,
+                        CONFIG.REDUCE_VECTOR if K == 1 else 0,
+                        rmsnorm_mxfp8_output_scales[0] is not None,
+                    )
                     if rmsnorm_inv_rms_for_bwd[0] is not None:
                         for i in gl.static_range(len(norms)):
                             gl.store(
@@ -920,11 +932,11 @@ def _forward_body(
                                 norms[i],
                                 mask=lead,
                             )
-                prefetch_rstd = norms[reader if paired else 0]
-                x = mixed[segment * len(rmsnorm_gammas) + reader]
+                inv_rms = norms[reader if paired else 0]
+                x = mixed[segment * READERS_PER_CTA + reader]
                 if segment < CONFIG.OFFLOAD_SEGMENTS:
                     x = x.load(cols.type.layout)
-                queue += ((x, rmsnorm_gamma, prefetch_rstd),)
+                queue += ((x, rmsnorm_gamma, inv_rms),)
 
             if reader * NUM_SEGMENTS + segment >= CONFIG.PIPELINE_DEPTH:
                 stage = reader * NUM_SEGMENTS + segment - CONFIG.PIPELINE_DEPTH

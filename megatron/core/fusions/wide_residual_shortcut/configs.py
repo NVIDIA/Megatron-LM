@@ -3,8 +3,6 @@
 
 from typing import NamedTuple
 
-import torch
-
 
 def _cdiv(a, b):
     return -(-a // b)
@@ -340,7 +338,6 @@ def choose_backward_layout(spare, h, readers, *, bf16, mxfp8, paired_shares):
 
 # ---------------------------------------------------------------- replay
 
-# Column replay schedules from an 8K-token Nano/Super/Ultra sweep, indexed by residual dtype.
-# Each tuple gives columns per thread, lanes across a row, warps per CTA, registers per thread,
-# and the number of future writes whose updates to prefetch.
-_MX_SCHEDULES = {torch.float32: (4, 8, 2, 128, 1), torch.bfloat16: (4, 8, 2, 128, 1)}
+# BF16 and FP32 residuals shared the fastest column replay schedule in the 8K-token sweep.
+# Columns per thread, lanes per row, warps per CTA, registers per thread, writes to prefetch.
+_MX_REPLAY_SCHEDULE = (4, 8, 2, 128, 1)

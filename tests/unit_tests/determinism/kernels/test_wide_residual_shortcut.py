@@ -545,7 +545,7 @@ def test_unpacked_columns_weight_gradient_is_deterministic(readers):
         y = seam.consume(layer, out[1])
         observed = seam.observe_weight_grad(layer.weight)
         outputs = (y, out[0], *out[2:])
-        seam.backward_at_exit(interval, outputs, tuple(torch.ones_like(t) for t in outputs))
+        seam.backward_at_exit(interval, outputs)
         assert len(observed) == 1 and torch.equal(observed[0], layer.weight.main_grad)
         assert torch.count_nonzero(observed[0]) > 0
         actual = seam.leaf_grads(raw, layer.weight.main_grad)
