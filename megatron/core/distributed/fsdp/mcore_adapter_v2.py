@@ -58,6 +58,7 @@ try:
         copy_parameter_attributes,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+        get_containing_parameter_group,
         sync_model_weights_from_main_weights,
     )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.utils import get_sharding_strategy
@@ -572,8 +573,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         grads = []
         for parameter in self.parameters():
             if parameter.grad is not None:
+                buffer = get_containing_parameter_group(parameter).pre_optimizer_main_grad
                 assert not any(
-                    placement.is_partial() for placement in parameter.grad.placements
+                    placement.is_partial() for placement in buffer.placements
                 ), "MFSDP v2 gradient scaling requires finalized gradients."
                 grads.append(parameter.grad.to_local())
         if grads:
