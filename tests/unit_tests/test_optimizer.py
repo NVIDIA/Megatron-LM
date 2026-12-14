@@ -748,6 +748,8 @@ def test_chained_optimizer_reports_unsuccessful_when_grad_norm_skipped():
     class MockOptimizer:
         """Mock that mimics the ChainedOptimizer step interface."""
 
+        _uses_decoupled_grad = MegatronOptimizer._uses_decoupled_grad
+
         def __init__(self, param, config):
             self.config = config
             self.param = param
@@ -807,6 +809,8 @@ def test_chained_optimizer_does_not_skip_update_for_large_mtp_grads():
 
     class MockOptimizer:
         """Mock that exposes real MTP grads for group-norm computation."""
+
+        _uses_decoupled_grad = MegatronOptimizer._uses_decoupled_grad
 
         def __init__(self, main_param, mtp_param, config):
             self.config = config
