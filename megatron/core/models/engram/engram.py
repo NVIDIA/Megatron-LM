@@ -21,16 +21,19 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import NamedTuple
+from collections.abc import Callable, Iterable
+from typing import Any, NamedTuple, TypedDict, Unpack
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.distributed import P2POp, ProcessGroup, Work
 
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_pg_rank, get_pg_size, nvtx_range_pop, nvtx_range_push
 
 from .config import EngramConfig
@@ -86,7 +89,13 @@ class _PreviousRankConvHalo(torch.autograd.Function):
     """
 
     @staticmethod
-    def _exchange(send_tensor, recv_tensor, send_peer, recv_peer, group):
+    def _exchange(
+        send_tensor: Tensor | None,
+        recv_tensor: Tensor | None,
+        send_peer: int,
+        recv_peer: int,
+        group: ProcessGroup,
+    ) -> None:
         operations = []
         if send_tensor is not None:
             operations.append(
@@ -110,7 +119,7 @@ class _PreviousRankConvHalo(torch.autograd.Function):
             request.wait()
 
     @staticmethod
-    def forward(ctx, local_slice: Tensor, history_length: int, group) -> Tensor:
+    def forward(ctx: Any, local_slice: Tensor, history_length: int, group: ProcessGroup) -> Tensor:
         """Fetch the previous rank's trailing ``history_length`` rows."""
         ctx.group = group
         ctx.history_length = history_length
@@ -126,7 +135,7 @@ class _PreviousRankConvHalo(torch.autograd.Function):
         return recv_tensor
 
     @staticmethod
-    def backward(ctx, grad_history: Tensor):
+    def backward(ctx: Any, grad_history: Tensor) -> tuple[Tensor, None, None]:
         """Send the history gradient back to the previous rank."""
         rank, size = ctx.rank, ctx.size
         send_tensor = grad_history if rank > 0 else None
@@ -142,6 +151,13 @@ class _PreviousRankConvHalo(torch.autograd.Function):
         return grad_local, None, None
 
 
+class _FactoryKwargs(TypedDict, total=False):
+    """Torch module factory options for Engram weights."""
+
+    device: torch.device | str | int | None
+    dtype: torch.dtype | None
+
+
 class EngramGroupRMSNorm(torch.nn.Module):
     """RMSNorm over groups of ``group_size`` channels with optional zero-centered gamma.
 
@@ -153,7 +169,12 @@ class EngramGroupRMSNorm(torch.nn.Module):
     """
 
     def __init__(
-        self, width: int, group_size: int, eps: float, zero_centered: bool, **factory
+        self,
+        width: int,
+        group_size: int,
+        eps: float,
+        zero_centered: bool,
+        **factory: Unpack[_FactoryKwargs],
     ) -> None:
         super().__init__()
         if width % group_size != 0:
@@ -184,7 +205,10 @@ def _at_least_fp32(tensor: Tensor) -> Tensor:
 
 
 def _gather_tokens_across_cp(
-    input_ids: Tensor, cp_group, cu_seqlens: Tensor | None, contiguous: bool = False
+    input_ids: Tensor,
+    cp_group: ProcessGroup | None,
+    cu_seqlens: Tensor | None,
+    contiguous: bool = False,
 ) -> Tensor:
     """Restore the globally ordered token row from this rank's context-parallel shard.
 
@@ -233,13 +257,14 @@ def _row_document_bounds(
 ) -> tuple[Tensor | None, Tensor | None]:
     """Return the row positions of the packed documents and, if known, their token counts.
 
-    The positions are those of :func:`_row_cu_seqlens`. The token counts are known for a
-    context-parallel row in the contiguous layout (``contiguous_cp``) that pads its documents:
-    its ``cu_seqlens_q`` counts the tokens of the documents, and its ``cu_seqlens_q_padded``
-    holds their positions. They are returned for such a row only, and are None otherwise.
+    The positions are those of :func:`_row_cu_seqlens`. The CP batch producer records
+    logical counts in ``cu_seqlens_q`` and padded positions in ``cu_seqlens_q_padded``
+    for both contiguous and padded per-document zigzag shards.
     """
     positions = _row_cu_seqlens(packed_seq_params)
-    if positions is None or not contiguous_cp:
+    if positions is None or not (
+        contiguous_cp or getattr(packed_seq_params, "cp_partition_mode", None) == "zigzag"
+    ):
         return positions, None
     token_boundaries = getattr(packed_seq_params, "cu_seqlens_q", None)
     if getattr(packed_seq_params, "cu_seqlens_q_padded", None) is None or token_boundaries is None:
@@ -268,7 +293,7 @@ class _ContextParallelConvHalo(torch.autograd.Function):
     """
 
     @staticmethod
-    def _exchange(ops):
+    def _exchange(ops: Iterable[P2POp | None]) -> None:
         pending = [op for op in ops if op is not None]
         if not pending:
             return
@@ -276,13 +301,17 @@ class _ContextParallelConvHalo(torch.autograd.Function):
             request.wait()
 
     @staticmethod
-    def _p2p(kind, tensor, peer, group):
+    def _p2p(
+        kind: Callable[..., Work | None], tensor: Tensor, peer: int, group: ProcessGroup
+    ) -> P2POp:
         return torch.distributed.P2POp(
             kind, tensor, torch.distributed.get_global_rank(group, peer), group
         )
 
     @staticmethod
-    def forward(ctx, chunk_a: Tensor, chunk_b: Tensor, history_length: int, group):
+    def forward(
+        ctx: Any, chunk_a: Tensor, chunk_b: Tensor, history_length: int, group: ProcessGroup
+    ) -> tuple[Tensor, Tensor]:
         """Exchange the convolution context of both zigzag chunks with the CP neighbours."""
         rank, size = get_pg_rank(group), get_pg_size(group)
         ctx.group, ctx.history_length = group, history_length
@@ -323,7 +352,9 @@ class _ContextParallelConvHalo(torch.autograd.Function):
         return history_a, history_b
 
     @staticmethod
-    def backward(ctx, grad_history_a: Tensor, grad_history_b: Tensor):
+    def backward(
+        ctx: Any, grad_history_a: Tensor, grad_history_b: Tensor
+    ) -> tuple[Tensor, Tensor, None, None]:
         """Return the context gradients to the neighbours that sent the context."""
         rank, size, group = ctx.rank, ctx.size, ctx.group
         history_length = ctx.history_length
@@ -368,9 +399,13 @@ class _ContextParallelConvHalo(torch.autograd.Function):
 class Engram(MegatronModule):
     """DeepSeek Engram injection for one selected global transformer layer."""
 
+    tokenizer_remap: Tensor | None
+    hash_multipliers: Tensor
+    table_sizes: Tensor
+
     def __init__(
         self,
-        config,
+        config: TransformerConfig,
         engram_config: EngramConfig,
         layer_number: int,
         pg_collection: ProcessGroupCollection,
@@ -440,7 +475,7 @@ class Engram(MegatronModule):
         # a bound method or a plain object, never a submodule, so the state dict keeps only the
         # embedding's keys.
         self._lookup = make_lookup(self.embedding)
-        factory_kwargs = {"device": device, "dtype": config.params_dtype}
+        factory_kwargs: _FactoryKwargs = {"device": device, "dtype": config.params_dtype}
         self._gated_fusion = engram_config.variant_spec.fusion == GATED_FUSION
         if self._gated_fusion:
             self._build_gated_fusion(factory_kwargs)
@@ -449,7 +484,7 @@ class Engram(MegatronModule):
         self._initialize_dense_parameters()
         self._log_allocation()
 
-    def _build_gated_conv_fusion(self, factory_kwargs: dict) -> None:
+    def _build_gated_conv_fusion(self, factory_kwargs: _FactoryKwargs) -> None:
         """Build the projections, group norms and short convolution of Engram and PLE."""
         config, engram_config = self.config, self.engram_config
         # Official Qwen PLE layout: one fused key projection over all residual streams, one
@@ -465,15 +500,10 @@ class Engram(MegatronModule):
         self.key_projection = nn.Linear(
             engram_config.total_memory_dim, stream_width, bias=use_bias, **factory_kwargs
         )
-        norm_kwargs = dict(
-            group_size=config.hidden_size,
-            eps=config.layernorm_epsilon,
-            zero_centered=zero_centered,
-            **factory_kwargs,
-        )
-        self.key_norm = EngramGroupRMSNorm(stream_width, **norm_kwargs)
-        self.query_norm = EngramGroupRMSNorm(stream_width, **norm_kwargs)
-        self.conv_norm = EngramGroupRMSNorm(stream_width, **norm_kwargs)
+        norm_args = (stream_width, config.hidden_size, config.layernorm_epsilon, zero_centered)
+        self.key_norm = EngramGroupRMSNorm(*norm_args, **factory_kwargs)
+        self.query_norm = EngramGroupRMSNorm(*norm_args, **factory_kwargs)
+        self.conv_norm = EngramGroupRMSNorm(*norm_args, **factory_kwargs)
         channels = self.num_streams * config.hidden_size
         dilation = engram_config.max_ngram_order
         # The causal left context is provided explicitly: zeros at the true sequence start and,
@@ -490,7 +520,7 @@ class Engram(MegatronModule):
             **factory_kwargs,
         )
 
-    def _build_gated_fusion(self, factory_kwargs: dict) -> None:
+    def _build_gated_fusion(self, factory_kwargs: _FactoryKwargs) -> None:
         """Build the DeepSeek-V4.1 fusion: one projection and two per-channel gate weights.
 
         ``wkv`` maps the memory to one key per residual stream followed by the shared value,
@@ -518,13 +548,16 @@ class Engram(MegatronModule):
         return self.embedding.global_parameter_count
 
     def _initialize_dense_parameters(self) -> None:
-        if self._gated_fusion:
-            if self.config.perform_initialization:
-                self.config.init_method(self.wkv.weight)
-        else:
-            if self.config.perform_initialization:
-                self.config.init_method(self.value_projection.weight)
-                self.config.init_method(self.key_projection.weight)
+        if self.config.perform_initialization:
+            init_method = self.config.init_method
+            if init_method is None:
+                raise ValueError("Engram projection initialization requires an init_method.")
+            if self._gated_fusion:
+                init_method(self.wkv.weight)
+            else:
+                init_method(self.value_projection.weight)
+                init_method(self.key_projection.weight)
+        if not self._gated_fusion:
             with torch.no_grad():
                 if self.value_projection.bias is not None:
                     self.value_projection.bias.zero_()
@@ -538,7 +571,7 @@ class Engram(MegatronModule):
             # reduced on a dedicated unflattened path; mark only the dense parameters here.
             for parameter in self.parameters():
                 if not getattr(parameter, "is_engram_embedding", False):
-                    parameter.sequence_parallel = True
+                    setattr(parameter, "sequence_parallel", True)
 
     def _log_allocation(self) -> None:
         """Emit one machine-readable ownership record per instantiated module and rank."""

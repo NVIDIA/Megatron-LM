@@ -11,8 +11,12 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 # Keep the utility runnable in a tokenizer-only environment. Model code validates these stable
 # wire-format constants independently and does not need to be imported here.
@@ -20,7 +24,7 @@ TOKENIZER_MAP_FORMAT = "megatron-engram-token-map"
 TOKENIZER_MAP_VERSION = 1
 
 
-def build_normalizer():
+def build_normalizer() -> normalizers.Sequence:
     """Build the exact official Engram compressed-token normalizer."""
     from tokenizers import Regex, normalizers
 
@@ -39,10 +43,10 @@ def build_normalizer():
     )
 
 
-def build_remap(tokenizer) -> tuple[list[int], int]:
+def build_remap(tokenizer: PreTrainedTokenizerBase) -> tuple[list[int], int]:
     """Build the official first-occurrence canonical-ID projection."""
     normalizer = build_normalizer()
-    key_to_new: dict[str, int] = {}
+    key_to_new: dict[str | None, int] = {}
     remap = []
     for token_id in range(len(tokenizer)):
         text = tokenizer.decode([token_id], skip_special_tokens=False)

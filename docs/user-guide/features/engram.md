@@ -344,18 +344,17 @@ The tables' optimizer state follows the checkpoint format:
 - Sequence parallelism: hashing runs on the full sequence before the sequence-parallel split,
   and the short convolution, in the variants that have it, fetches its left context from the
   previous tensor-parallel rank.
-- Context parallelism: the memory follows the layout its layer runs in, zigzag or contiguous
-  (`--attention-cp-layout`, `--linear-cp-layout`). It restores the token
+- Context parallelism uses the residual layout (`--global-cp-layout`, zigzag or contiguous).
+  Engram runs before attention or a mixer converts its compute branch. It restores the token
   row from the shards of the context-parallel ranks, hashes it, and keeps the rows of its own
   positions. The short convolution takes its left context from the neighboring ranks, so the
   rows of a memory layer must be long enough to hold that context: in one zigzag chunk of an
   unpacked row for a zigzag layer, and in one contiguous slice for a contiguous layer.
 - Packed sequences (THD) are supported through the `--sft` path. Under context parallelism a
   packed row is split per document in the zigzag layout and like an unpacked row in the
-  contiguous one, where documents straddle ranks. With `--linear-cp-layout` and
-  `--attention-cp-layout` set to different layouts the memory must then sit on contiguous
-  layers: a zigzag layer of such a stack gets a packed row in a padded per-sequence zigzag,
-  which the memory does not follow. With pipeline parallelism packed rows require
+  contiguous one, where documents straddle ranks. The memory and the residual share the
+  boundary token IDs and document boundaries even when `--attention-cp-layout` and
+  `--linear-attention-cp-layout` differ. With pipeline parallelism packed rows require
   `--pad-packed-seq-alignment max` and `--max-seqlen-per-dp-cp-rank` equal to the packed row
   width (`--max-seq-length-per-sample` when it is set, `--seq-length` otherwise).
   `--dataloader-inter-document-masking` with context parallelism requires `--sft`.
@@ -436,8 +435,6 @@ Rejected at startup, unless noted:
 - whole-layer and full-iteration CUDA graphs;
 - sequence-packing schedulers (including the one `--use-varlen-dataset` selects) and dynamic
   context parallelism;
-- packed sequences under context parallelism with the memory on a zigzag layer of a stack whose
-  `--linear-cp-layout` and `--attention-cp-layout` differ;
 - `--overlap-moe-expert-parallel-comm`, `--moe-shortcut-connection`,
   `--moe-expert-rank-capacity-factor`, wide residuals and muP;
 - hash-routed MoE layers together with sequence parallelism.

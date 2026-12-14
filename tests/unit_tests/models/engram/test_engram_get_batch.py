@@ -77,7 +77,6 @@ def _stub_get_batch(*, cp_size, pp_size, cp_group, first_or_last, pp_first, pp_l
     data = SimpleNamespace(
         dataset=SimpleNamespace(sequence_length=SEQ_LENGTH),
         has_cu_seqlens=lambda: sft,
-        use_per_sequence_balancing=lambda: False,
         creates_attention_mask=lambda: False,
     )
     # get_batch reads the parallel layout and the Engram switch from the run config.
@@ -88,7 +87,8 @@ def _stub_get_batch(*, cp_size, pp_size, cp_group, first_or_last, pp_first, pp_l
         pipeline_model_parallel_size=pp_size,
         pipeline_model_parallel_layout=None,
         mtp_num_layers=None,
-        linear_cp_layout="zigzag",
+        global_cp_layout="zigzag",
+        linear_attention_cp_layout="zigzag",
         attention_cp_layout="zigzag",
         sequence_parallel=False,
         tensor_model_parallel_size=1,
