@@ -29,8 +29,8 @@ def test_dynamic_grad_scaler_growth_overflow_stays_finite_and_recovers():
     # Backoff must still reduce the scale normally rather than staying trapped at inf.
     scaler.update(found_inf=True)
     assert torch.isfinite(scaler.scale).all()
-    assert scaler.scale.item() == pytest.approx(2.0**126)
-    assert scaler.inv_scale.item() == pytest.approx(2.0**-126)
+    assert scaler.scale.item() == 2.0**126
+    assert scaler.inv_scale.item() == 2.0**-126
 
 
 def test_dynamic_grad_scaler_non_power_of_two_overflow_guard():
