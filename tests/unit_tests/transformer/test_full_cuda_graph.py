@@ -36,6 +36,7 @@ def reset_full_cuda_graph_state():
     FullCudaGraphWrapper.curr_iteration = {'training': 0, 'validation': 0}
     FullCudaGraphWrapper.cuda_graph = {'training': None, 'validation': None}
     FullCudaGraphWrapper.result = {'training': None, 'validation': None}
+    FullCudaGraphWrapper.num_microbatches = {'training': None, 'validation': None}
     StaticBufferLoader.static_buffers = {'training': [], 'validation': []}
 
 
@@ -233,6 +234,44 @@ def test_full_cuda_graph_warmup_with_retained_none_grad_leaf(mocker):
     finally:
         wrapper.reset_cuda_graph()
         accumulators.clear()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.launch_on_gb200
+def test_full_cuda_graph_captures_again_for_another_number_of_microbatches(mocker):
+    """A graph runs the microbatches it was captured with: a step that runs another number (a
+    batch size schedule that goes on without a restart) warms up and captures again."""
+    mocker.patch("megatron.core.full_cuda_graph.get_all_rng_states", return_value={})
+    mocker.patch(
+        "megatron.core.full_cuda_graph.get_rerun_state_machine",
+        return_value=RerunStateMachine(mode=RerunMode.DISABLED),
+    )
+    mocker.patch("torch.autograd.graph.set_override_stale_capture_stream", create=True)
+    Utils.initialize_model_parallel()
+    out = torch.zeros(1, device="cuda")
+
+    def forward_backward(num_microbatches, **_):
+        out.zero_()
+        for _ in range(num_microbatches):
+            out.add_(1)
+        return out
+
+    wrapper = FullCudaGraphWrapper(forward_backward, cuda_graph_warmup_steps=1)
+    wrapper.reset_cuda_graph()
+    try:
+        # warmup, capture, replay; then two microbatches: warmup, capture, replay; then three
+        for n in (1, 1, 1, 2, 2, 2, 3):
+            result = wrapper(
+                model=[torch.nn.Identity()],
+                data_iterator=None,
+                num_microbatches=n,
+                seq_length=8,
+                forward_only=False,
+            )
+            assert result.item() == n
+        assert FullCudaGraphWrapper.cuda_graph["training"] is None  # the third: warming up
+    finally:
+        wrapper.reset_cuda_graph()
         Utils.destroy_model_parallel()
 
 

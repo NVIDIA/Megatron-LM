@@ -33,13 +33,15 @@ LD_PRELOAD=$CGREUSE/libcgreuse_hook.so torchrun ... pretrain_gpt.py ... \
 ```
 
 `torchrun` and `srun` pass `LD_PRELOAD` on to the ranks. The hook has to be preloaded: it
-interposes CUDA driver and NCCL functions, which a library loaded later cannot do.
+interposes CUDA driver and NCCL functions, which a library loaded later cannot do. Persistence
+reads Megatron's parsed arguments: the config-only training entry point stops with an error when
+`cuda_graph_persist_mode` is set.
 
 | Argument | Values | Meaning |
 |---|---|---|
 | `--cuda-graph-persist-mode` | `none` (default), `save`, `load`, `auto` | `save`: warm up and capture as usual, then archive the graph. `load`: rebuild the archived graph instead of warming up and capturing. `auto`: load when the archive matches the job's configuration, otherwise warm up, capture and save it for the next job (a graph cache). |
 | `--cuda-graph-archive-dir` | a directory | Where the archives are kept, one per stage. |
-| `--cuda-graph-persist-strict` | flag | A LOAD that is refused, or given up after mapping, raises an error instead of falling back to warmup and capture. For tests: a LOAD that fell back still trains correctly. |
+| `--cuda-graph-persist-strict` | flag | A job that cannot use persistence (an unsupported configuration, an archive directory it may not use), or a LOAD that is refused or given up after mapping, stops with an error instead of falling back to warmup and capture. For tests: a LOAD that fell back still trains correctly. |
 
 ### What a job does
 
@@ -50,31 +52,40 @@ interposes CUDA driver and NCCL functions, which a library loaded later cannot d
   before Megatron chose one stops the job with an error.
 - The archive directory must belong to the job's user, with no write permission for group or
   others. Otherwise the job runs without persistence, and its log says why. An archive in it with
-  a file or directory that others can write is refused.
+  a file or directory that others can write is refused. What SAVE writes is readable by its owner
+  only: an archive holds the graph's memory, the input batch of the capture among it.
 - An archive is published only once every rank has written its part; until then, no LOAD sees it.
   Two jobs that save the same stage at once each publish their own, one after the other, and a
   LOAD reads one of them, the same on every rank.
-- A SAVE that fails on any rank (for example a full disk) is withdrawn on every rank, and training
-  goes on with the graph it captured.
+- A SAVE that fails on any rank (for example a full disk), also while it completes the archive
+  after the capture, is withdrawn on every rank, and training goes on with the graph it captured.
 - A process that has LOADed does not save: its relocated state would put a new graph in both
   windows.
 - A LOADed graph that the program resets (the MoE paged stash does when it overflows) gives its
   memory back, except what Python still holds, and its stage warms up and captures natively.
+- A graph runs the number of microbatches it was captured with. When a step runs another number
+  (a batch size schedule that goes on without a restart), the wrapper drops the graph, captured or
+  LOADed, and the stage warms up and captures again.
 
 ## When an archive matches
 
-An archive matches a job when its fingerprint matches: the arguments that shape the graph, the
-software versions (PyTorch, CUDA, NCCL, Transformer Engine, Megatron Core, Python), the GPU, and a
-digest of the source code (`megatron/core`, `megatron/training`, the entry script and `cgreuse`).
-The step must also run as many microbatches as the graph was captured with: with a batch size
-ramp-up, a job that resumes at another number warms up and captures anew, as a native job does.
+An archive matches a job when its fingerprint matches: the arguments, the software versions
+(PyTorch, CUDA, NCCL, Transformer Engine, Megatron Core, Python), the GPU, and a digest of the
+source code (`megatron/core`, `megatron/training`, the entry script and `cgreuse`). Every argument
+counts but those that jobs of one configuration may set differently without changing its graph
+(`FINGERPRINT_EXCLUDED` in `megatron/core/full_cuda_graph_persist.py`: paths of data, checkpoints
+and logs, when a job saves, evaluates or stops, the optimizer's hyper-parameters and schedule,
+seeds, logs made outside the graph). The step must also run as many microbatches as the graph was
+captured with: with a batch size schedule, a job that resumes at another number warms up and
+captures anew, as a native job does.
 Environment variables are not part of the fingerprint. The graph's NCCL calls make the choices
 recorded at SAVE, but for other variables that select kernels or communication (for example
 Transformer Engine's `NVTE_*` switches), give jobs that set them differently archive directories
 of their own.
 
-Before LOAD maps anything, every rank checks the archive's state by name and size, every file by
-size and CRC-32, and the memory it will map; all ranks agree on the result. A mismatch or a failed
+Before LOAD maps anything, every rank checks the archive's state by name and size, the generators
+and process groups its graph uses, every file by size and CRC-32 (`meta.json` too, against
+`meta.json.crc32`), and the memory it will map; all ranks agree on the result. A mismatch or a failed
 check is a refusal: the job warms up and captures as usual (and with `auto`, saves a new archive).
 
 Python state that warmup creates and that the program uses afterwards (for example the trackers
@@ -96,9 +107,11 @@ compares its first step with them:
 - without a reference (a job killed between its checkpoint and the next step), the step must be
   finite.
 
-Until the check passes, each rank keeps a fault marker in the archive. A failed check, a crash or a
-hang leaves it; the failed check stops the job, and the next start refuses the archive and
-captures natively (with `auto`, it then saves a new one).
+Until the check passes, each rank of the LOAD keeps a fault marker of its own in the archive. A
+failed check, a crash or a hang leaves it; the failed check stops the job, and the next start
+refuses the archive while any marker is there, also one it cannot read, and captures natively
+(with `auto`, it then saves a new one). Another job that LOADs the same archive at the same time
+removes only its own marker.
 
 ## Environment variables
 
@@ -132,11 +145,16 @@ The `cgreuse` README lists the runtime's own variables.
   quantized copies of the weights, which warmup makes, so SAVE withdraws the archive. With
   `--fp8-param-gather` or `--fp4-param-gather` the weights are those copies, and persistence works.
 - Not supported (the job runs without persistence, and its log says why): NCCL user buffers and
-  symmetric memory (`--use-nccl-ub`, `--gtp-remat-nccl-ub`, `--gtp-expert-remat-nccl-ub`), and the
+  symmetric memory (`--use-nccl-ub`, `--gtp-remat-nccl-ub`, `--gtp-expert-remat-nccl-ub`), the
   MoE transports whose buffers come from constructors that LOAD does not run again (the flex
-  dispatcher's `deepepv2` and `ncclep` backends, the MoE megakernel). HybridEP is supported.
+  dispatcher's `deepepv2` and `ncclep` backends, the MoE megakernel), and in-process restart
+  (`--inprocess-restart`). HybridEP is supported.
 - Random numbers: LOAD advances Megatron's generators (the default one and those of its RNG
-  tracker). A graph that registered another generator is not saved.
+  tracker). A graph that draws from another generator is not saved.
+- Memory the graph reads that is neither state nor scratch is saved by content, up to 1 GiB per
+  allocation (`CONTENT_MAX` in the `cgreuse` README); a larger one fails the SAVE. Only buffers
+  that their owner declares workspaces (Megatron-FSDP's parameter buckets) are left out, and a
+  LOAD fills them with 0xff.
 - Rotary embeddings' cached positional embeddings are left out of the journal: the graph reads the
   embeddings that warmup cached, which the archive holds by content, and a LOAD process fills its
   own cache again on its next eager forward pass.

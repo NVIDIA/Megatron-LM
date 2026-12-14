@@ -312,7 +312,7 @@ def test_fingerprint_filters_volatile_keys():
     assert "rank" not in fields and "load" not in fields and "seed" not in fields
     assert "seq_length" in fields and "num_layers" in fields
     assert "_private" not in fields
-    # whole-key regexes: model-structure keys containing "load" survive, schedule keys do not
+    # whole names: model-structure keys containing "load" are kept, schedule keys are not
     assert "moe_router_load_balancing_type" in fields
     assert "lr" not in fields and "train_iters" not in fields and "save_interval" not in fields
     assert P.is_fingerprint_denied("tensorboard_dir") and not P.is_fingerprint_denied("hidden_size")
@@ -324,12 +324,69 @@ def test_fingerprint_filters_volatile_keys():
 
 def test_fingerprint_comparison_refilters_saved_fields():
     # An archive written before a field was excluded must still load: both sides are
-    # re-filtered with the current deny list (checkpoint flags here).
-    saved = {"num_layers": 8, "save_optim": True, "load_rng": False, "hidden_size": 4096}
-    current = {"num_layers": 8, "save_optim": False, "load_rng": True, "hidden_size": 4096}
+    # re-filtered with the current exclusions (checkpoint flags here).
+    saved = {"num_layers": 8, "no_save_optim": True, "no_load_rng": False, "hidden_size": 4096}
+    current = {"num_layers": 8, "no_save_optim": False, "no_load_rng": True, "hidden_size": 4096}
     assert P.fingerprint_matches(saved, current) == []
     current["hidden_size"] = 2048
     diffs = P.fingerprint_matches(saved, current)
     assert len(diffs) == 1 and diffs[0].startswith("hidden_size")
     # Graph-relevant names that merely contain "load"/"save" are kept.
     assert not P.is_fingerprint_denied("moe_router_load_balancing_type")
+
+
+def test_fingerprint_keeps_every_argument_not_declared_bookkeeping():
+    # Arguments that change the captured graph while their names look like logging, a backend, a
+    # path or checkpointing: a difference in any of them refuses the archive.
+    base = {
+        "num_layers": 2,
+        "attn_logit_softcapping": 10.0,
+        "mtp_kd_logit_temperature": 1.0,
+        "gdn_kernel_backend": "fla",
+        "output_logit_dtype": "fp32",
+        "log_max_attention_logit": False,
+        "data_parallel_sharding_strategy": "optim_grads_params",
+        "heterogeneous_layers_config_path": None,
+        "te_precision_config_file": None,
+        "nccl_communicator_config_path": None,
+        "use_mamba_mem_eff_path": True,
+        "num_microbatches_with_partial_activation_checkpoints": None,
+        "rerun_mode": "validate_results",
+        "a_new_argument": 0,
+    }
+    changed = {
+        "attn_logit_softcapping": 50.0,
+        "mtp_kd_logit_temperature": 2.0,
+        "gdn_kernel_backend": "torch",
+        "output_logit_dtype": "bf16",
+        "log_max_attention_logit": True,
+        "data_parallel_sharding_strategy": "no_shard",
+        "heterogeneous_layers_config_path": "/cfg/layers.json",
+        "te_precision_config_file": "/cfg/te.yaml",
+        "nccl_communicator_config_path": "/cfg/nccl.yaml",
+        "use_mamba_mem_eff_path": False,
+        "num_microbatches_with_partial_activation_checkpoints": 2,
+        "rerun_mode": "disabled",
+        "a_new_argument": 1,
+    }
+    saved = P.select_fingerprint_fields(base)
+    for key, value in changed.items():
+        diffs = P.fingerprint_matches(saved, dict(base, **{key: value}))
+        assert len(diffs) == 1 and diffs[0].startswith(key), (key, diffs)
+    # What jobs of one configuration set differently: no difference.
+    bookkeeping = {
+        "load": "/ckpt/a",
+        "save": "/ckpt/b",
+        "tensorboard_dir": "/tb",
+        "wandb_project": "p",
+        "lr": 1e-3,
+        "lr_warmup_iters": 7,
+        "seed": 7,
+        "train_iters": 99,
+        "exit_interval": 5,
+        "rank": 3,
+        "ckpt_format": "torch",
+        "cuda_graph_persist_mode": "load",
+        "cuda_graph_archive_dir": "/cache",
+    }
+    assert P.fingerprint_matches(saved, dict(base, **bookkeeping)) == []

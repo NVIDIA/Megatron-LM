@@ -5559,7 +5559,7 @@ def train(
                     # Stopping right after a checkpoint: once the checkpoint is complete (a time
                     # limit may kill this step), one more step, neither logged nor saved, writes
                     # the first-step check's reference for it.
-                    maybe_finalize_async_save(blocking=True)
+                    get_checkpoint_manager().finalize_async_saves(blocking=True)
                     loss_dict, _, _, _, _, grad_norm, *_ = train_step(
                         forward_step_func,
                         train_data_iterator,

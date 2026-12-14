@@ -30,7 +30,10 @@ Refused: a graph that draws random numbers from a generator Megatron does not na
 and the job trains on; LOAD advances only the named generators), result checks LOAD could not
 rebuild (SAVE fails), an archive captured with another number of microbatches than the step runs
 (LOAD refused), and configurations whose memory the runtime does not rebuild (_unsupported: NCCL
-user buffers and symmetric memory, DeepEP v2, NCCL EP, the MoE megakernel; persistence off).
+user buffers and symmetric memory, DeepEP v2, NCCL EP, the MoE megakernel; in-process restart;
+persistence off). A graph runs the number of microbatches it was captured with: when the step's
+number changes (a batch size schedule), FullCudaGraphWrapper drops the graph, and the stage warms
+up and captures again.
 
 Enable with ``--cuda-graph-persist-mode save|load|auto --cuda-graph-archive-dir DIR``, the
 ``cgreuse`` package's ``libcgreuse_hook.so`` preloaded (``LD_PRELOAD``; cgreuse/README.md). Before
@@ -49,7 +52,9 @@ every rank has finished it (the derived state decided, the audit done), the rank
 archive it replaces is deleted. A LOAD reads the link once, on rank 0 for all ranks, and then
 only that archive: two jobs that save the same stage at once publish one after the other, and no
 LOAD mixes their ranks. DIR, and everything LOAD reads in it, must belong to the job's user and be
-writable by no one else; otherwise the job runs without persistence, or refuses that archive.
+writable by no one else; otherwise the job runs without persistence (with
+cuda_graph_persist_strict: it stops), or refuses that archive. SAVE makes what it writes readable
+by its owner only. Each rank's meta.json has its size and CRC-32 in meta.json.crc32.
 """
 
 import contextlib
@@ -126,11 +131,13 @@ ENV_NCCL_STRICT = "MCORE_FULLCG_NCCL_STRICT"
 # Library memory (HybridEP's buffers) up to this size per range is saved and restored at LOAD (its
 # flags and counters); larger ranges are taken as scratch (token buffers).
 LIBRARY_CONTENT_MAX = 256 << 20
-# The fault marker: each rank writes it into its archive directory before LOAD builds
-# anything, and removes it once the first training step has passed the first-step check (another
-# stage: once its first replay has finished; a training loop that reports no steps: at the second
-# replay). A LOAD that faults, hangs or fails the check leaves it, and every later LOAD of that
-# archive refuses (the graph cache then captures and saves anew).
+# The fault marker: each rank of a LOAD writes one of its own (LOADING.<random part>) into its
+# archive directory before LOAD builds anything, and removes it once the first training step has
+# passed the first-step check (another stage: once its first replay has finished; a training loop
+# that reports no steps: at the second replay). A LOAD that faults, hangs or fails the check leaves
+# it, and every later LOAD of that archive refuses while any marker is there, also one that cannot
+# be read (the graph cache then captures and saves anew). Another job's LOAD of the same archive
+# removes only its own marker.
 MARKER = "LOADING"
 # What jobs leave in the archive directory (unpublished SAVEs, unlinked archives, deletions cut
 # short) is deleted by the next job that publishes there, once it is this old (seconds).
@@ -220,6 +227,7 @@ class CgreusePersistence:
         self._captures = {}  # id(graph) -> what capture_context() saw
         self._audits = {}  # stage -> iterations the running audit has seen
         self._marked = {}  # stage -> why an earlier LOAD's marker forbids LOAD, or None
+        self._marker = f"{MARKER}.{os.urandom(6).hex()}"  # this process's fault marker
         # stage -> its directory in the archive directory: the archive LOAD reads (all ranks the
         # same), or the one this job's SAVE writes and then publishes
         self._dirs = {}
@@ -267,7 +275,7 @@ class CgreusePersistence:
             with contextlib.suppress(OSError):
                 name = os.readlink(os.path.join(self.archive, stage))
         name = self._broadcast(name)
-        return name if re.fullmatch(re.escape(stage) + r"\.[A-Za-z0-9_-]+", name) else None
+        return name if _archive_name(stage, name) else None
 
     def _new_dir(self, stage: str) -> str:
         """The directory this job's SAVE of `stage` writes: ``<stage>.<tag>.tmp``, the tag being
@@ -286,13 +294,21 @@ class CgreusePersistence:
     def _earlier_load_failed(self, stage: str) -> Optional[str]:
         """Why this stage's archive must not be LOADed: an earlier LOAD of it left its marker on
         some rank (it faulted, hung or was killed before its first step passed its check, or
-        failed the check). All ranks agree; None when no rank has a marker."""
+        failed the check), or a marker there cannot be read. All ranks agree; None when no rank
+        has a marker."""
         if stage not in self._marked:
             mine = None
             if self._dirs.get(stage):
-                with contextlib.suppress(FileNotFoundError):
-                    with open(os.path.join(self.stage_dir(stage), MARKER)) as f:
-                        mine = f.read().strip() or "a marker"
+                try:
+                    adir = self.stage_dir(stage)
+                    names = sorted(n for n in os.listdir(adir) if n.split(".")[0] == MARKER)
+                    if names:
+                        with open(os.path.join(adir, names[0]), "rb") as f:
+                            mine = f.read(400).decode(errors="replace").strip() or "a marker"
+                except FileNotFoundError:
+                    pass  # no rank directory: the preflight refuses the archive
+                except OSError as e:
+                    mine = f"a marker that cannot be read: {e.strerror or e}"
             ok = self._all_ranks_agree(mine is None)
             self._marked[stage] = (
                 None
@@ -309,7 +325,7 @@ class CgreusePersistence:
 
         try:
             write_file(
-                os.path.join(self.stage_dir(stage), MARKER),
+                os.path.join(self.stage_dir(stage), self._marker),
                 f"job {os.environ.get('SLURM_JOB_ID', '-')}, host {socket.gethostname()}, "
                 f"pid {os.getpid()}, {time.strftime('%Y-%m-%d %H:%M:%S')}"
                 f"{': ' + why if why else ''}\n".encode(),
@@ -318,9 +334,10 @@ class CgreusePersistence:
             logger.warning("[fullcg-persist] no fault marker for %s: %s", stage, e)
 
     def _unmark(self, stage: str):
+        """Remove this process's marker of `stage` (another LOAD's stays)."""
         if self._dirs.get(stage):
             with contextlib.suppress(FileNotFoundError):
-                os.remove(os.path.join(self.stage_dir(stage), MARKER))
+                os.remove(os.path.join(self.stage_dir(stage), self._marker))
 
     def fingerprint_fields(self) -> dict:
         """What decides whether an archive matches this job: arguments, software versions, GPU
@@ -461,13 +478,12 @@ class CgreusePersistence:
             except OSError as e:
                 why = str(e)
         if not self._all_ranks_agree(why is None):
+            why = why or "rank 0 refused it"
+            why = f"the archive directory {self.archive} cannot be used ({why})"
+            if self.strict:
+                raise PersistError(f"persistence cannot run this job: {why}")
             self.enabled = False
-            logger.error(
-                "[fullcg-persist] persistence is off for this job: the archive directory "
-                "%s cannot be used (%s)",
-                self.archive,
-                why or "rank 0 refused it",
-            )
+            logger.error("[fullcg-persist] persistence is off for this job: %s", why)
             return
         self._install_library_placement()
         logger.info(
@@ -524,7 +540,12 @@ class CgreusePersistence:
         adir = self.stage_dir(stage)
         cgreuse.owned_dir(self.archive)
         cgreuse.owned_dir(os.path.dirname(adir))
-        meta = json.loads(cgreuse.read_owned(os.path.join(adir, "meta.json")))
+        data = cgreuse.read_owned(os.path.join(adir, "meta.json"))
+        if cgreuse.read_owned(os.path.join(adir, "meta.json.crc32")) != _digest_line(data):
+            raise ValueError(
+                "meta.json is damaged: its size or CRC-32 differs from meta.json.crc32"
+            )
+        meta = json.loads(data)
         if not isinstance(meta, dict):
             raise ValueError(f"meta.json holds a {type(meta).__name__}, not an object")
         return adir, meta
@@ -578,6 +599,7 @@ class CgreusePersistence:
         problems = cgreuse.check(
             os.path.join(adir, "graph"),
             state=state,
+            generators=named_generator_states(),
             restore=meta.get("derived_restore", ()),
             library=False,
         )
@@ -784,16 +806,30 @@ class CgreusePersistence:
             self._finalize(stage)
 
     def _finalize(self, stage: str):
-        """This rank's last step of the archive, after the derived state's samples: which derived
-        state LOAD restores (by policy, see DERIVED_CACHES); then meta.json, which completes this
-        rank's part. Undeclared derived state that warmup changed and that then stayed constant
-        withdraws the archive (it is never published)."""
+        """This rank's last step of the archive, after the derived state's samples (_complete()).
+        An error here withdraws the archive like a failed SAVE: this rank still reaches
+        _publish's agreement, with its part not done."""
         if stage not in self._pending:
             return
         adir, meta, digests, samples, _ = self._pending.pop(stage)
         self._done[stage] = False  # until meta.json is written
         if meta is None:  # this rank's SAVE failed
             return
+        try:
+            self._done[stage] = self._complete(stage, adir, meta, digests, samples)
+        except Exception as e:  # noqa: BLE001 - withdrawn on every rank at _publish
+            logger.error(
+                "[fullcg-persist] archive of %s withdrawn on rank %d: completing it failed: %r",
+                stage,
+                self._rank(),
+                e,
+            )
+
+    def _complete(self, stage, adir, meta, digests, samples) -> bool:
+        """Which derived state LOAD restores (by policy, see DERIVED_CACHES); then meta.json, with
+        its size and CRC-32 in meta.json.crc32, which completes this rank's part: True. Undeclared
+        derived state that warmup changed and that then stayed constant withdraws the archive (it
+        is never published): False."""
 
         def declared(name, env, builtin):
             pats = list(builtin) + [p for p in os.environ.get(env, "").split(",") if p.strip()]
@@ -833,7 +869,7 @@ class CgreusePersistence:
                 len(meta["journal_problems"]),
                 meta["journal_problems"],
             )
-            return
+            return False
         if suspects and os.environ.get("MCORE_FULLCG_DERIVED_UNDECLARED", "refuse") != "keep":
             logger.error(
                 "[fullcg-persist] archive of %s withdrawn on rank %d: %d storages that no "
@@ -848,11 +884,10 @@ class CgreusePersistence:
                 len(samples),
                 suspects[:8],
             )
-            return
-        cgreuse.write_file(
-            os.path.join(adir, "meta.json"), json.dumps(meta, indent=1, default=repr).encode()
-        )
-        self._done[stage] = True
+            return False
+        data = json.dumps(meta, indent=1, default=repr).encode()
+        cgreuse.write_file(os.path.join(adir, "meta.json"), data)
+        cgreuse.write_file(os.path.join(adir, "meta.json.crc32"), _digest_line(data))
         logger.info(
             "[fullcg-persist] archive of %s complete on rank %d: %d derived storages "
             "restored at LOAD (caches warmup built), %d kept as training state",
@@ -861,6 +896,7 @@ class CgreusePersistence:
             len(restore),
             len(meta["derived_kept"]),
         )
+        return True
 
     def _publish(self, stage: str):
         """Publish this job's archive of `stage` once every rank has finished its part (meta.json
@@ -887,7 +923,7 @@ class CgreusePersistence:
                 old = os.readlink(link) if os.path.islink(link) else None
                 os.symlink(name, os.path.join(root, f".{name}.link"))
                 os.replace(os.path.join(root, f".{name}.link"), link)
-                if old is not None and old != name:
+                if old != name and _archive_name(stage, old):  # a link elsewhere: left alone
                     self._discard(old)
                 logger.info(
                     "[fullcg-persist] archive of %s published: %s (replaced: %s)", stage, name, old
@@ -1129,13 +1165,24 @@ class CgreusePersistence:
             if st in self._save_failed:  # this rank's SAVE failed: it started no audit
                 self._save_failed.discard(st)
                 continue
-            hits = cgreuse.audit_stop()
-            seen = cgreuse.hook.audit_counts()
-            adir = self.stage_dir(st)
-            cgreuse.write_file(
-                os.path.join(adir, "audit.json"),
-                json.dumps({"seen": seen, "hits": hits}, indent=1).encode(),
-            )
+            try:
+                hits = cgreuse.audit_stop()
+                seen = cgreuse.hook.audit_counts()
+                adir = self.stage_dir(st)
+                cgreuse.write_file(
+                    os.path.join(adir, "audit.json"),
+                    json.dumps({"seen": seen, "hits": hits}, indent=1).encode(),
+                )
+            except Exception as e:  # noqa: BLE001 - withdrawn on every rank at _publish
+                self._done[st] = False
+                logger.error(
+                    "[fullcg-persist] archive of %s withdrawn on rank %d: its audit report "
+                    "failed: %r",
+                    st,
+                    self._rank(),
+                    e,
+                )
+                continue
             if not hits:
                 logger.info(
                     "[fullcg-persist] audit of %s: no eager access to graph memory the "
@@ -1433,6 +1480,7 @@ class CgreusePersistence:
                 problems = cgreuse.check(
                     os.path.join(adir, "graph"),
                     state=state,
+                    generators=dict(generator_states),
                     restore=meta.get("derived_restore", ()),
                 )
                 if problems:
@@ -1629,9 +1677,10 @@ def _unsupported(args) -> Optional[str]:
     """Why persistence cannot run this configuration, or None. Memory that NCCL registers (user
     buffers, by default as symmetric windows: --use-nccl-ub for the data-parallel and Megatron-FSDP
     buffers; symmetric memory: --gtp-remat-nccl-ub and --gtp-expert-remat-nccl-ub for GTP's
-    weight-gradient pool), which LOAD would have to register again at the archived addresses; and
+    weight-gradient pool), which LOAD would have to register again at the archived addresses;
     communication buffers of MoE transports whose constructors LOAD does not replay (DeepEP v2's
-    elastic buffer, NCCL EP, the MoE megakernel)."""
+    elastic buffer, NCCL EP, the MoE megakernel); and in-process restart, whose next attempt would
+    start in a process whose window, library objects and persistence state the first one set."""
     why = [
         f"{what} ({flag})"
         for attr, flag, what in (
@@ -1649,6 +1698,8 @@ def _unsupported(args) -> Optional[str]:
         why.append(f"the MoE flex dispatcher backend {backend}")
     if getattr(args, "moe_megakernel_backend", None):
         why.append(f"the MoE megakernel ({args.moe_megakernel_backend})")
+    if getattr(args, "inprocess_restart", False):
+        why.append("in-process restart (--inprocess-restart)")
     return ", ".join(why) + " not supported by graph persistence" if why else None
 
 
@@ -1756,7 +1807,7 @@ def _log_save(stage: str, rank: int, summary: dict, warmup_made: int, journal: d
     logger.info(
         "[fullcg-persist] SAVE %s rank %d: %s nodes, %d NCCL calls, allocations %s, "
         "%d state storages (%d more made by warmup), %s MiB saved by content, %s MiB of "
-        "workspaces and %s MiB of large blocks assumed scratch (not saved; 0xff at LOAD), %s "
+        "workspaces (not saved; 0xff at LOAD), %s "
         "MiB of checkpoint state made by warmup left out, %s MiB "
         "of unnamed live blocks in state allocations, %d graph words in freed blocks outside "
         "the graph's pool, window addresses stored in saved memory %s, memory outside the "
@@ -1773,7 +1824,6 @@ def _log_save(stage: str, rank: int, summary: dict, warmup_made: int, journal: d
         warmup_made,
         summary["content_MiB"],
         summary["workspaces_MiB"],
-        summary["assumed_scratch_MiB"],
         summary["others_left_out_MiB"],
         summary["unnamed_live_MiB"],
         summary["graph_words_in_free_blocks"],
@@ -1864,6 +1914,17 @@ def _digest(storage) -> str:
 
 def _crc(data) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _digest_line(data: bytes) -> bytes:
+    """meta.json.crc32's content for meta.json's bytes `data`: their size and CRC-32."""
+    return f"{len(data)} {_crc(data):08x}\n".encode()
+
+
+def _archive_name(stage: str, name: Optional[str]) -> bool:
+    """Whether `name` is the name of an archive of `stage` that a SAVE published:
+    ``<stage>.<job id>-<12 hex digits>`` (_new_dir() without its ``.tmp``)."""
+    return bool(name) and re.fullmatch(re.escape(stage) + r"\.\w+-[0-9a-f]{12}", name) is not None
 
 
 def _number(v) -> Optional[float]:

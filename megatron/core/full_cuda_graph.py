@@ -258,6 +258,8 @@ class FullCudaGraphWrapper:
     curr_iteration = {'training': 0, 'validation': 0}
     cuda_graph = {'training': None, 'validation': None}
     result = {'training': None, 'validation': None}
+    # The number of microbatches each stage's graph runs (it was captured with).
+    num_microbatches = {'training': None, 'validation': None}
     # The most recently constructed wrapper, for restore_persisted_graph().
     _latest = None
 
@@ -347,6 +349,18 @@ class FullCudaGraphWrapper:
 
         training = not kwargs['forward_only']
         training_str = 'training' if training else 'validation'
+        # A graph runs as many microbatches as it was captured with: when the step's number
+        # changes (a batch size schedule that goes on without a restart), the stage warms up and
+        # captures again.
+        if (
+            FullCudaGraphWrapper.cuda_graph[training_str] is not None
+            and FullCudaGraphWrapper.num_microbatches[training_str] != num_microbatches
+        ):
+            logger.info(
+                f'{training_str} runs {num_microbatches} microbatches, its CUDA graph '
+                f'{FullCudaGraphWrapper.num_microbatches[training_str]}: capturing it again'
+            )
+            FullCudaGraphWrapper.reset_cuda_graph(training_str)
         # Graph persistence, before data_read(): a LOAD installs the static input buffers at
         # their archived addresses, and data_read() fills them.
         persist = self._persist_stage_entry(training_str, num_microbatches, model)
@@ -373,6 +387,7 @@ class FullCudaGraphWrapper:
             assert FullCudaGraphWrapper.cuda_graph[training_str] is None
             graph = torch.cuda.CUDAGraph() if persist is None else persist.new_graph()
             FullCudaGraphWrapper.cuda_graph[training_str] = graph
+            FullCudaGraphWrapper.num_microbatches[training_str] = num_microbatches
             if cudagraph_needs_generator_registration():
                 for _, state in get_all_rng_states().items():
                     graph.register_generator_state(state)
@@ -454,6 +469,7 @@ class FullCudaGraphWrapper:
             if loaded is not None:
                 graph, result, static_buffers, validations = loaded
                 FullCudaGraphWrapper.cuda_graph[stage] = graph
+                FullCudaGraphWrapper.num_microbatches[stage] = num_microbatches  # the archive's
                 FullCudaGraphWrapper.result[stage] = result
                 StaticBufferLoader.static_buffers[stage] = static_buffers
                 # The result checks that the capture recorded, over the LOADed graph's memory:
@@ -493,6 +509,7 @@ class FullCudaGraphWrapper:
                 release_capture_constants(graph)
                 cls.cuda_graph[graph_stage] = None
             cls.result[graph_stage] = None
+            cls.num_microbatches[graph_stage] = None
             cls.curr_iteration[graph_stage] = 0
             get_rerun_state_machine().clear_deferred_validations(graph_stage)
         if captured:

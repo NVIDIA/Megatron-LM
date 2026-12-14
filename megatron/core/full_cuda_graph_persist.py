@@ -30,11 +30,10 @@ import inspect
 import logging
 import os
 import platform
-import re
 import sys
 import threading
 import types
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Optional
 
 import torch
 
@@ -163,82 +162,72 @@ def _source_digest() -> str:
     return h.hexdigest()[:16]
 
 
-# Anything whose value legitimately differs between SAVE and LOAD runs of the *same* job config
-# must be excluded: paths, ranks/addresses, timing, logging, checkpoint bookkeeping, seeds
-# (seeds affect RNG contents, not graph structure; RNG is rebound at LOAD), and optimizer
-# hyper-parameters / schedules (applied outside the captured graph). Whole-key regexes rather than
-# substrings so that e.g. ``moe_router_load_balancing_type`` (contains "load") is kept.
-FINGERPRINT_DENY_REGEXES = (
-    (
-        r"^(load|save|pretrained_checkpoint|finetune|no_load_.*|no_save_.*|load_.*|save_.*"
-        r"|ckpt_.*|.*_ckpt.*|.*checkpoint.*)$"
-    ),
-    (
-        r"^(.*_dir|.*_path|.*_paths|.*_file|split|data_.*|.*_data_.*|mock_data|tokenizer_model"
-        r"|.*_tokenizer)$"
-    ),
-    (
-        r"^(tensorboard.*|wandb.*|log_.*|.*_log.*|one_logger.*|timing_.*|.*_timer.*|profile.*"
-        r"|nsys.*|use_pytorch_profiler|record_memory_history|memory_snapshot_path)$"
-    ),
-    (
-        r"^(rank|local_rank|world_size|node_rank|master_.*|.*_port|.*_addr|.*_backend"
-        r"|.*_timeout.*|.*_timeout)$"
-    ),
-    (
-        r"^(.*_interval|exit_.*|iteration|curr_iteration|consumed_.*|skipped_.*|train_iters"
-        r"|train_samples|eval_iters|eval_interval|.*_warmup_samples|.*_warmup_iters"
-        r"|.*_warmup_fraction|.*_warmup_init|num_floating_point_operations_.*)$"
-    ),
-    r"^(seed|.*_seed|data_parallel_random_init)$",
-    (
-        r"^(lr|min_lr|lr_.*|weight_decay.*|start_weight_decay|end_weight_decay|clip_grad"
-        r"|adam_.*|sgd_momentum|.*_lr_mult|loss_scale.*|initial_loss_scale|min_loss_scale"
-        r"|hysteresis)$"
-    ),
-    (
-        r"^(num_workers|straggler.*|.*_signal.*|async_.*|yaml_cfg|app_tag_run_.*|job_name"
-        r"|rerun_.*|error_injection.*|kill_switch_file)$"
-    ),
-    r"^(cuda_graph_persist_.*|cuda_graph_archive_dir|inprocess_.*|enable_.*_restart)$",
-    r"^(override_opt_param_scheduler|use_checkpoint_opt_param_scheduler)$",
+# The arguments that may differ between jobs of one configuration without changing the graph they
+# capture: where data, checkpoints and logs go, when a job saves, evaluates or stops, the
+# optimizer's hyper-parameters and schedule (the optimizer steps outside the graph), the seeds (a
+# LOAD advances the generators the graph draws from, as a replay does), logs and measurements made
+# outside the graph, the processes and fault tolerance, and persistence's own settings. Every other
+# argument is part of the fingerprint, also one Megatron adds later: a difference nobody declared
+# refuses the archive rather than reusing a graph that may not match.
+FINGERPRINT_EXCLUDED_PREFIXES = (
+    "adam_",
+    "async_ckpt_",
+    "ckpt_",
+    "cuda_graph_persist_",
+    "dist_ckpt_",
+    "flight_recorder_",
+    "inprocess_",
+    "lr_",
+    "non_persistent_",
+    "one_logger_",
+    "profile",
+    "straggler_",
+    "tensorboard_",
+    "wandb_",
 )
-_FINGERPRINT_DENY = tuple(re.compile(r) for r in FINGERPRINT_DENY_REGEXES)
-
-# Kept even if a deny regex matches (they change graph structure / allocation sizes).
-FINGERPRINT_FORCE_INCLUDE = (
-    "seq_length",
-    "micro_batch_size",
-    "global_batch_size",
-    "tensor_model_parallel_size",
-    "pipeline_model_parallel_size",
-    "virtual_pipeline_model_parallel_size",
-    "context_parallel_size",
-    "expert_model_parallel_size",
-    "expert_tensor_parallel_size",
-    "data_parallel_size",
-    "num_layers",
-    "hidden_size",
-    "num_attention_heads",
-    "num_experts",
-    "moe_router_topk",
-    "moe_router_load_balancing_type",
-    "moe_token_dispatcher_type",
-    "moe_flex_dispatcher_backend",
-    "attention_backend",
-    "fp8",
-    "fp8_recipe",
-    "fp8_format",
-    "fp4",
-    "bf16",
-    "fp16",
-    "optimizer",
-    "use_distributed_optimizer",
-    "cuda_graph_impl",
-    "cuda_graph_warmup_steps",
-    "deterministic_mode",
-    "attention_dropout",
-    "hidden_dropout",
+FINGERPRINT_EXCLUDED = frozenset(
+    (
+        # checkpoints and resumption
+        "load save save_interval save_retain_interval pretrained_checkpoint finetune "
+        "no_load_optim no_load_rng no_save_optim no_save_rng use_checkpoint_args "
+        "use_checkpoint_opt_param_scheduler override_opt_param_scheduler "
+        "exit_on_missing_checkpoint auto_detect_ckpt_format use_dist_ckpt "
+        "use_dist_ckpt_deprecated load_main_params_from_ckpt override_ckpt_iteration "
+        "use_persistent_ckpt_worker use_mp_args_from_checkpoint_args "
+        "use_tokenizer_model_from_checkpoint_args save_tokenizer_assets stream_ckpt_dequant "
+        "export_kd_teacher_ckpt_format async_save async_strategy async_write_results_mp_mode "
+        # data
+        "data_path train_data_path valid_data_path test_data_path data_args_path "
+        "per_split_data_args_path per_dataset_sequences_path data_cache_path "
+        "object_storage_cache_path split mock_data num_workers data_sharding "
+        "data_per_class_fraction finetune_data_files finetune_data_split tokenizer_model "
+        "vocab_file merge_file "
+        # how long a job runs, and its progress
+        "train_iters train_samples eval_iters eval_interval exit_interval exit_duration_in_mins "
+        "exit_signal exit_signal_handler exit_signal_handler_for_dataloader "
+        "exit_signal_handler_for_training iteration curr_iteration consumed_train_samples "
+        "consumed_valid_samples skipped_train_samples train_sync_interval "
+        # the optimizer and its schedule
+        "lr min_lr head_lr_mult weight_decay start_weight_decay end_weight_decay "
+        "weight_decay_incr_style clip_grad sgd_momentum loss_scale_window initial_loss_scale "
+        "min_loss_scale hysteresis step_lr_rescale_warmup_samples main_params_rounding_seed "
+        # seeds
+        "seed data_parallel_random_init fault_injector_seed "
+        # logs and measurements made outside the graph
+        "log_interval log_params_norm log_num_zeros_in_grad log_throughput log_progress "
+        "log_timers_to_tensorboard log_loss_scale_to_tensorboard "
+        "log_validation_ppl_to_tensorboard log_world_size_to_tensorboard "
+        "log_memory_to_tensorboard log_memory_interval log_device_memory_used log_energy "
+        "log_straggler timing_log_level timing_log_option config_logger_dir enable_one_logger "
+        "app_tag_run_name app_tag_run_version record_memory_history memory_snapshot_path "
+        "use_pytorch_profiler yaml_cfg "
+        # the processes and fault tolerance
+        "rank local_rank distributed_timeout_minutes distributed_timeout_seconds_after_init "
+        "adlr_autoresume_interval check_weight_hash_across_dp_replicas_interval "
+        "gpu_sniff_test_interval manual_gc_interval calc_ft_timeouts ft_num_warmup_iters "
+        # persistence
+        "cuda_graph_archive_dir"
+    ).split()
 )
 
 
@@ -247,23 +236,19 @@ def _is_json_scalar(v: Any) -> bool:
 
 
 def is_fingerprint_denied(key: str) -> bool:
-    """Whether the argument `key` is left out of the fingerprint."""
-    return any(r.match(key) for r in _FINGERPRINT_DENY)
+    """Whether the argument `key` is left out of the fingerprint (FINGERPRINT_EXCLUDED)."""
+    return key in FINGERPRINT_EXCLUDED or key.startswith(FINGERPRINT_EXCLUDED_PREFIXES)
 
 
-def select_fingerprint_fields(
-    args_dict: dict, force_include: Iterable[str] = FINGERPRINT_FORCE_INCLUDE
-) -> dict:
-    """Pick the subset of ``vars(args)`` that determines graph structure/addresses.
+def select_fingerprint_fields(args_dict: dict) -> dict:
+    """The arguments of ``vars(args)`` that decide whether an archive matches: all but those
+    is_fingerprint_denied() leaves out, and private ones (a leading underscore).
 
     Values are coerced to JSON-friendly representations (``repr`` for anything exotic).
     """
-    force = set(force_include)
     out = {}
     for k in sorted(args_dict):
-        if k.startswith("_"):
-            continue
-        if k not in force and is_fingerprint_denied(k):
+        if k.startswith("_") or is_fingerprint_denied(k):
             continue
         v = args_dict[k]
         if _is_json_scalar(v):
@@ -280,7 +265,7 @@ def select_fingerprint_fields(
 def fingerprint_matches(saved_fields: dict, current_fields: dict) -> list[str]:
     """Differences between an archive's recorded fingerprint fields and the current ones.
 
-    Both sides are re-filtered with the *current* deny list, so excluding another
+    Both sides are re-filtered with the *current* exclusions, so excluding another
     run-dependent field later does not invalidate archives written before the change.
     """
     a = select_fingerprint_fields(saved_fields)

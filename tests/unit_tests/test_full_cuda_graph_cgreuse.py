@@ -1,11 +1,12 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """CPU-only tests for the cgreuse backend of full-iteration CUDA graph persistence
-(megatron/core/full_cuda_graph_cgreuse.py): the first-step check, the sweep of what jobs leave in an
-archive directory, the workspaces it declares (Megatron-FSDP's parameter buckets), the
-configurations it refuses, the result checks it carries from SAVE to LOAD, the archives it refuses
-before LOAD (another number of microbatches, a damaged meta.json), and what the journal leaves
-out. No GPU, hook or process group is needed."""
+(megatron/core/full_cuda_graph_cgreuse.py): the first-step check and its fault markers, the sweep
+of what jobs leave in an archive directory and the publication's link, the workspaces it declares
+(Megatron-FSDP's parameter buckets), the configurations it refuses (also on the config-only entry
+point), strict mode, the result checks it carries from SAVE to LOAD, the archives it refuses
+before LOAD (another number of microbatches, a damaged meta.json), a SAVE that fails after the
+capture, and what the journal leaves out. No GPU, hook or process group is needed."""
 
 import json
 import math
@@ -48,7 +49,8 @@ def _loaded(archive, load, deterministic=True):
 
 
 def _marker(p):
-    path = os.path.join(p.stage_dir("training"), B.MARKER)
+    """The text of `p`'s own fault marker of training, or None."""
+    path = os.path.join(p.stage_dir("training"), p._marker)
     return open(path).read() if os.path.exists(path) else None
 
 
@@ -197,6 +199,7 @@ def test_workspaces_are_megatron_fsdp_parameter_buckets(tmp_path):
         ),
         (dict(moe_token_dispatcher_type="flex", moe_flex_dispatcher_backend="ncclep"), "ncclep"),
         (dict(moe_megakernel_backend="mok"), "MoE megakernel"),
+        (dict(inprocess_restart=True), "--inprocess-restart"),
     ],
 )
 def test_unsupported_configurations_run_without_persistence(tmp_path, flags, what):
@@ -316,18 +319,128 @@ def test_load_refuses_another_number_of_microbatches(tmp_path):
     assert why == "the graph was captured with 1 microbatches, this step runs 2"
 
 
-def test_damaged_meta_is_a_refusal_not_an_error(tmp_path):
-    # Every rank must reach the preflight's agreement, also one whose meta.json is not an object.
-    archive = tmp_path / "archive"
+def _published_meta(archive, data: bytes, digest: bytes = None):
+    """A published archive of training whose rank 0 has the meta.json `data`, and the
+    meta.json.crc32 `digest` (default: the right one), the user's own whatever the umask."""
     rank = archive / "training.job-0123456789ab" / "rank0"
     rank.mkdir(parents=True)
-    (rank / "meta.json").write_text("[1]")
-    for path, mode in ((archive, 0o700), (rank.parent, 0o700), (rank, 0o700)):
-        os.chmod(path, mode)  # the user's own, whatever the umask
-    os.chmod(rank / "meta.json", 0o600)
-    os.symlink("training.job-0123456789ab", archive / "training")  # the published archive
-    why, _ = _backend(archive)._preflight("training")
+    (rank / "meta.json").write_bytes(data)
+    (rank / "meta.json.crc32").write_bytes(B._digest_line(data) if digest is None else digest)
+    for path in (archive, rank.parent, rank):
+        os.chmod(path, 0o700)
+    for name in ("meta.json", "meta.json.crc32"):
+        os.chmod(rank / name, 0o600)
+    os.symlink("training.job-0123456789ab", archive / "training")
+
+
+def test_damaged_meta_is_a_refusal_not_an_error(tmp_path):
+    # Every rank must reach the preflight's agreement, also one whose meta.json is not an object,
+    # or was damaged after SAVE wrote it (one digit of an index: still a valid object).
+    _published_meta(tmp_path / "a", b"[1]")
+    why, _ = _backend(tmp_path / "a")._preflight("training")
     assert why.startswith("the archive could not be checked") and "not an object" in why
+    meta = b'{"result": {"t": "tensor", "i": 0}}'
+    _published_meta(tmp_path / "b", meta.replace(b'"i": 0', b'"i": 1'), B._digest_line(meta))
+    why, _ = _backend(tmp_path / "b")._preflight("training")
+    assert why.startswith("the archive could not be checked") and "meta.json is damaged" in why
+
+
+def test_markers_of_other_loads_and_unreadable_markers_refuse(tmp_path):
+    # Two jobs LOAD one archive at once: one fails its first step, the other passes and removes
+    # only its own marker, so the next LOAD still refuses. A marker that cannot be read (bytes
+    # that are no text, a directory) refuses too, without an error.
+    a, b = _loaded(tmp_path / "archive", None), _loaded(tmp_path / "archive", None)
+    with pytest.raises(B.PersistError):
+        a.after_step(1, {"lm loss": torch.tensor(math.nan)}, 3.0)
+    b.after_step(1, {"lm loss": torch.tensor(2.0)}, 3.0)
+    assert _marker(b) is None and "lm loss is nan" in _marker(a)
+
+    def refusal():
+        p = _backend(tmp_path / "archive")
+        p._dirs["training"] = "training.job-0123456789ab"
+        return p._earlier_load_failed("training")
+
+    assert "lm loss is nan" in refusal()
+    os.remove(os.path.join(a.stage_dir("training"), a._marker))
+    assert refusal() is None
+    other = os.path.join(a.stage_dir("training"), f"{B.MARKER}.other")
+    with open(other, "wb") as f:
+        f.write(b"\xff")
+    assert refusal().startswith("an earlier LOAD of this archive did not pass")
+    os.remove(other)
+    os.mkdir(other)
+    assert "cannot be read" in refusal()
+
+
+def test_publish_replaces_only_an_archive(tmp_path, monkeypatch):
+    # The link <stage> may name something that is no archive (a directory of the user's): the
+    # first publication switches the link and leaves it alone; the next deletes the archive it
+    # replaces.
+    import cgreuse
+
+    monkeypatch.setattr(cgreuse.hook, "window", lambda: 0)
+    root = tmp_path / "archive"
+    (root / "checkpoints").mkdir(parents=True)
+    (root / "checkpoints" / "model.pt").write_bytes(b"weights")
+    os.symlink("checkpoints", root / "training")
+    names = ["training.job-0123456789ab", "training.job-ba9876543210"]
+    for name in names:
+        p = _backend(root)
+        p._dirs["training"] = name + ".tmp"
+        (root / p._dirs["training"] / "rank0").mkdir(parents=True)
+        p._done["training"] = True
+        p._publish("training")
+        assert os.readlink(root / "training") == name
+    for t in threading.enumerate():  # the deletions run in the background
+        if t.name == "fullcg-discard":
+            t.join()
+    assert (root / "checkpoints" / "model.pt").read_bytes() == b"weights"
+    assert sorted(os.listdir(root)) == ["checkpoints", "training", names[1]]
+
+
+def test_strict_stops_when_the_archive_directory_cannot_be_used(tmp_path, monkeypatch):
+    import cgreuse
+
+    monkeypatch.setattr(cgreuse.hook, "require", lambda: None)
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    os.chmod(archive, 0o775)  # writable by the group
+    p = _backend(archive)
+    p.after_comm_init()  # not strict: the job runs without persistence
+    assert not p.enabled
+    with pytest.raises(B.PersistError, match="cannot be used"):
+        _backend(archive, strict=True).after_comm_init()
+
+
+def test_a_save_that_fails_after_the_capture_is_withdrawn(tmp_path, monkeypatch):
+    # meta.json cannot be written (a full disk) at the end of the derived state's samples: this
+    # rank's part is not done, so every rank withdraws the archive at the publication's agreement,
+    # and the training step does not raise.
+    import cgreuse
+
+    def full(path, data):
+        raise OSError(28, "No space left on device", path)
+
+    monkeypatch.setattr(cgreuse, "keep_derived", lambda *args: None)
+    monkeypatch.setattr(cgreuse, "write_file", full)
+    p = _backend(tmp_path / "archive")
+    p.mode = "save"
+    p._dirs["training"] = "training.job-0123456789ab.tmp"
+    p._pending["training"] = (p.stage_dir("training"), {"stage": "training"}, {}, [], {})
+    p._finalize("training")
+    assert p._done == {"training": False}
+
+
+def test_config_only_entry_point_refuses_persistence(monkeypatch):
+    # Persistence reads the argument namespace, which the config-only entry point does not make.
+    from megatron.training import initialize
+
+    monkeypatch.setattr(initialize, "get_args", lambda: None)
+    monkeypatch.setattr(initialize, "get_run_config", lambda: SimpleNamespace())
+    with pytest.raises(RuntimeError, match="config-only"):
+        initialize._initialize_distributed(
+            None, None, None, model_config=SimpleNamespace(cuda_graph_persist_mode="load")
+        )
 
 
 def test_journal_leaves_rotary_embedding_caches_out(monkeypatch):
