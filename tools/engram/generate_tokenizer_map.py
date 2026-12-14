@@ -14,8 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-from tokenizers import Regex, normalizers
-from transformers import AutoTokenizer
 
 if TYPE_CHECKING:
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -28,6 +26,8 @@ TOKENIZER_MAP_VERSION = 1
 
 def build_normalizer() -> normalizers.Sequence:
     """Build the exact official Engram compressed-token normalizer."""
+    from tokenizers import Regex, normalizers
+
     sentinel = "\ue000"
     return normalizers.Sequence(
         [
@@ -111,6 +111,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     """Generate the artifact without importing tokenizer code in model execution."""
+    from transformers import AutoTokenizer
+
     args = parse_args()
     tokenizer = AutoTokenizer.from_pretrained(
         args.tokenizer, trust_remote_code=args.trust_remote_code, revision=args.revision
