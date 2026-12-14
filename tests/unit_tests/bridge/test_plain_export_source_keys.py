@@ -84,6 +84,17 @@ def test_custom_plain_suffix_keeps_mapped_tensor(tmp_path):
     assert Custom().hf_source_encoding_scale_keys(source) == {"codec.scale"}
 
 
+def test_dsv4_plain_export_recognizes_packed_expert_without_dtype_hint(tmp_path):
+    name = "layers.0.ffn.experts.0.w1"
+    save_file(
+        {name + ".weight": torch.zeros(1, 16, dtype=torch.int8), name + ".scale": torch.ones(1, 1)},
+        tmp_path / "model.safetensors",
+    )
+    reference = PreTrainedCausalLM(tmp_path)
+    reference.config = PretrainedConfig()
+    assert DeepSeekV4Bridge().hf_source_encoding_scale_keys(reference) == {name + ".scale"}
+
+
 @pytest.mark.parametrize("source_call", ["default", "explicit", "prebuilt"])
 def test_default_export_accepts_legacy_task_builder(source_call):
     class LegacyBridge(MegatronModelBridge):

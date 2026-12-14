@@ -675,7 +675,9 @@ class SafeTensorsStateSource(StateSource):
         self._key_to_filename_map_cache = selected_files
         return dtypes
 
-    def encoded_scale_keys(self, *, packed_weights: bool = False) -> set[str]:
+    def encoded_scale_keys(
+        self, *, packed_weights: bool | Callable[[str], bool] = False
+    ) -> set[str]:
         """Return encoded scale companions, qualifying weights from safetensors headers.
 
         Floating-weight scale pairs remain required. Packed I8/U8 weights are recognized
@@ -698,7 +700,8 @@ class SafeTensorsStateSource(StateSource):
             paired_weights.add(weight)
             dtype = dtypes[weight]
             if (dtype.is_floating_point and torch.finfo(dtype).bits == 8) or (
-                packed_weights and dtype in (torch.int8, torch.uint8)
+                dtype in (torch.int8, torch.uint8)
+                and (packed_weights(weight) if callable(packed_weights) else packed_weights)
             ):
                 encoded.add(key)
             elif dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):

@@ -1024,15 +1024,9 @@ class DeepSeekV4Bridge(MegatronModelBridge):
         source = getattr(getattr(hf_pretrained, "state", None), "source", None)
         if not isinstance(source, SafeTensorsStateSource):
             return None
-        config = hf_pretrained.config
-        text = getattr(config, "text_config", config)
-        expert_dtype = (
-            text.get("expert_dtype", "")
-            if isinstance(text, dict)
-            else getattr(text, "expert_dtype", "")
-        )
-        packed = str(expert_dtype).lower().startswith(("fp4", "mxfp4"))
-        return source.encoded_scale_keys(packed_weights=packed)
+        # Older configs omit expert_dtype. The payload header still identifies
+        # packed bytes, and only routed experts use this codec.
+        return source.encoded_scale_keys(packed_weights=lambda name: ".ffn.experts." in name)
 
     def prepare_plain_hf_export_config(self, config: PretrainedConfig, native_dtype) -> None:
         """Describe plain expert weights with the DeepSeek-V4 dtype aliases."""
