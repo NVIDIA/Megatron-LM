@@ -20,9 +20,17 @@ from megatron.bridge.conversion.param_mapping import ReplicatedMapping
 @pytest.mark.parametrize("weight_dtype", ["source", "megatron", torch.float32])
 def test_modelopt_plan_skips_source_codec_before_packing(monkeypatch, weight_dtype):
     """The source-policy task gets a concrete dtype before ModelOpt packs logical weights."""
-    pytest.importorskip("modelopt.torch.export.quantized_weight_export")
+    weight_export = pytest.importorskip("modelopt.torch.export.quantized_weight_export")
+    from modelopt.torch.quantization.config import QuantizerAttributeConfig
+    from modelopt.torch.quantization.nn import TensorQuantizer
+
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     model = torch.nn.Linear(32, 2, bias=False, dtype=torch.bfloat16)
+    model.weight_quantizer = TensorQuantizer(
+        QuantizerAttributeConfig(
+            num_bits=(2, 1), block_sizes={-1: 32, "type": "dynamic", "scale_bits": (8, 0)}
+        )
+    )
     mapping = ReplicatedMapping("weight", "model.projection.weight")
     mapping.set_process_groups_from_pg_collection(
         SimpleNamespace(pp=SimpleNamespace(size=lambda: 1, rank=lambda: 0))
@@ -35,9 +43,7 @@ def test_modelopt_plan_skips_source_codec_before_packing(monkeypatch, weight_dty
         param_weight=model.weight,
         weight_dtype=weight_dtype,
     )
-    spec = SimpleNamespace(
-        quantization_format="iq2_xxs", block_size=256, input_quantizer_enabled=False
-    )
+    spec = weight_export.get_quantized_weight_export_spec(model)
     # Only metadata capture is substituted; plan construction and HF configuration are real.
     monkeypatch.setattr(
         modelopt_utils,
@@ -53,8 +59,8 @@ def test_modelopt_plan_skips_source_codec_before_packing(monkeypatch, weight_dty
     assert prepared.weight_dtype == (torch.bfloat16 if weight_dtype == "source" else weight_dtype)
     assert prepared.skip_requantize
     assert plan.quantized_params == frozenset({"weight"})
-    assert plan.quantization_config["quant_algo"] == "MIXED_PRECISION"
-    assert plan.quantization_config["config_groups"]["group_0"]["quant_algo"] == "IQ2_XXS"
+    assert plan.quantization_config["quant_algo"] == "W4A16_MXFP4"
+    assert plan.quantization_config["config_groups"]["group_0"]["weights"]["num_bits"] == 4
 
 
 @pytest.mark.parametrize(

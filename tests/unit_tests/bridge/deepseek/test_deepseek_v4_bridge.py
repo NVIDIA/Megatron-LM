@@ -271,7 +271,7 @@ class TestDeepSeekV4RouterExpertBias:
 
     @pytest.mark.parametrize(
         ("weight_dtype", "strict"),
-        [(None, True), (torch.bfloat16, False)],
+        [("source", True), (torch.bfloat16, False)],
         ids=["requantized-strict", "bf16-not-strict"],
     )
     def test_trained_bias_absent_from_source_survives_saving(

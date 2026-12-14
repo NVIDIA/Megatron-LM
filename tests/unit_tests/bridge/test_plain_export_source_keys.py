@@ -248,6 +248,9 @@ class TestPreservedExportDtype:
     def test_preserved_dtype_saves_folded_values_and_mixed_dtypes(
         self, tmp_path, monkeypatch, family, omit_hc
     ):
+        # Each distributed test process owns its tmp_path; exercise the full writer locally.
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
         from tokenizers import Tokenizer
         from tokenizers.models import WordLevel
         from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizerFast

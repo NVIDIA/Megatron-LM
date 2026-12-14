@@ -475,11 +475,11 @@ class TestDeepSeekV4WeightRoundTrip:
     @pytest.mark.parametrize(
         ("quantized", "weight_dtype", "strict", "distributed_save", "second_shard"),
         [
-            (False, None, True, False, None),
+            (False, "source", True, False, None),
             (True, torch.bfloat16, False, False, None),
-            (False, None, True, True, None),
+            (False, "source", True, True, None),
             # A checkpoint saved with an extra shard already has one with that name.
-            (False, None, True, True, "model-extra-keys.safetensors"),
+            (False, "source", True, True, "model-extra-keys.safetensors"),
         ],
         ids=[
             "default-strict",
