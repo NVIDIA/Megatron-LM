@@ -557,14 +557,7 @@ def test_cos_sin_cuda_graph_capture_constants_lifecycle(embedding_type, cache_st
             del ref_module, expected_cos, expected_sin
             embedding_type.clear_cache()
 
-            # CPU-initialized YaRN keeps its frequency vectors on GPU so zero-warmup capture
-            # never triggers a blocking H2D copy, while cos/sin tables stay lazy.
-            if embedding_type is YarnRotaryEmbedding:
-                module = embedding_type(32, 1.0, use_cpu_initialization=True)
-                assert module.inv_freq_extra.device.type == "cuda"
-                assert module.inv_freq_inter.device.type == "cuda"
-            else:
-                module = embedding_type(32, 1.0)
+            module = embedding_type(32, 1.0)
             if cache_state == "warm_emb":
                 emb_ref = weakref.ref(_embedding_tensor(module, 32))
 
@@ -627,6 +620,23 @@ def test_inference_mode_cpu_init_and_migration(embedding_type):
         assert sin_first is sin_second
         assert not emb_first.is_inference()
         assert not cos_first.is_inference()
+
+        # Shared cache hits during eager warmup must still migrate second's frequencies
+        # so a later cache miss during CUDA graph capture does not run a blocking H2D copy.
+        if embedding_type is YarnRotaryEmbedding:
+            assert second.inv_freq_extra.device.type == "cuda"
+            assert second.inv_freq_inter.device.type == "cuda"
+        else:
+            assert second.inv_freq.device.type == "cuda"
+        embedding_type.clear_cache()
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with capture_constants(graph), torch.cuda.graph(graph):
+                _embedding_tensor(second, 32)
+        finally:
+            torch.cuda.synchronize()
+            graph.reset()
+            release_capture_constants(graph)
     finally:
         embedding_type.clear_cache()
         Utils.destroy_model_parallel()
