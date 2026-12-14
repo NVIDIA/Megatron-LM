@@ -90,6 +90,8 @@ _GDN_UNQUANTIZED_OUTPUTS = ("b", "a")
 # and export them in OpenAI's MXFP4 layout, as released GPT-OSS checkpoints:
 # ``<name>_blocks`` / ``<name>_scales``.
 _OAI_MXFP4_FORMAT = "w4a16_mxfp4"
+# OpenAI's MXFP4 layout packs blocks of 32 values, as its loaders expect.
+_OAI_MXFP4_BLOCK_SIZE = 32
 
 
 def _same_storage(left: object, right: object) -> bool:
@@ -361,10 +363,14 @@ def _capture_source_spec(task: WeightConversionTask) -> _SourceState | None:
     if spec is not None:
         _validate_quantized_task(task)
         parallelism = _mapping_parallelism(task.mapping, task.megatron_module)
-        if parallelism == "grouped" and spec.quantization_format != _OAI_MXFP4_FORMAT:
+        if parallelism == "grouped" and (
+            spec.quantization_format != _OAI_MXFP4_FORMAT
+            or spec.block_size != _OAI_MXFP4_BLOCK_SIZE
+        ):
             raise NotImplementedError(
                 f"{task.global_param_name} is exported in OpenAI's MXFP4 layout, which holds "
-                f"weight-only MXFP4, not {spec.quantization_format!r}"
+                f"weight-only MXFP4 in blocks of {_OAI_MXFP4_BLOCK_SIZE}, not "
+                f"{spec.quantization_format!r} in blocks of {spec.block_size}"
             )
     return _SourceState(
         spec,
@@ -916,9 +922,13 @@ def _make_oai_mxfp4_export_hook(task: WeightConversionTask) -> HFExportHook:
         # MXFP4's does.
         if error is None and (
             getattr(source.state, "quantization_format", None) != _OAI_MXFP4_FORMAT
+            or getattr(source.state, "block_size", None) != _OAI_MXFP4_BLOCK_SIZE
             or split_quantized_weight_export_state(source.state)[1]
         ):
-            error = f"{task.global_param_name} is no longer weight-only MXFP4"
+            error = (
+                f"{task.global_param_name} is no longer weight-only MXFP4 in blocks of "
+                f"{_OAI_MXFP4_BLOCK_SIZE}"
+            )
         _raise_distributed_errors(error, _world_group(), f"ModelOpt export of {hf_name} failed")
         # Blocks run along each expert's input dimension, so pack [experts, out, in].
         weight = tensor.transpose(-1, -2)

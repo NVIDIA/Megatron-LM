@@ -1552,14 +1552,14 @@ def test_quantized_weight_must_map_to_hf_weight_tensor():
         )
 
 
-def _mxfp4_weight_only_linear(out_features, in_features):
+def _mxfp4_weight_only_linear(out_features, in_features, block_size=32):
     from modelopt.torch.quantization.config import QuantizerAttributeConfig
     from modelopt.torch.quantization.nn import TensorQuantizer
 
     module = torch.nn.Linear(in_features, out_features, bias=False)
     module.weight_quantizer = TensorQuantizer(
         QuantizerAttributeConfig(
-            num_bits=(2, 1), block_sizes={-1: 32, "type": "dynamic", "scale_bits": (8, 0)}
+            num_bits=(2, 1), block_sizes={-1: block_size, "type": "dynamic", "scale_bits": (8, 0)}
         )
     )
     module.input_quantizer = TensorQuantizer()
@@ -1704,10 +1704,19 @@ def test_gpt_oss_openai_mxfp4_export_rejects_unquantized_experts(expert):
         modelopt_utils.build_modelopt_export_plan(tasks, model=[module])
 
 
-def test_gpt_oss_experts_reject_formats_besides_weight_only_mxfp4():
-    module, tasks = _gpt_oss_expert_tasks(
-        "down_proj", lambda out_features, in_features: _fp8_linear(out_features, in_features)
-    )
+@pytest.mark.parametrize(
+    "factory",
+    [
+        _fp8_linear,
+        # ModelOpt accepts block-64 weight-only MXFP4 under the same format name.
+        lambda out_features, in_features: _mxfp4_weight_only_linear(
+            out_features, in_features, block_size=64
+        ),
+    ],
+    ids=["fp8", "mxfp4_block64"],
+)
+def test_gpt_oss_experts_reject_formats_besides_weight_only_mxfp4(factory):
+    module, tasks = _gpt_oss_expert_tasks("down_proj", factory)
 
     with pytest.raises(RuntimeError, match="OpenAI's MXFP4 layout, which holds weight-only MXFP4"):
         modelopt_utils.build_modelopt_export_plan(tasks, model=[module])
