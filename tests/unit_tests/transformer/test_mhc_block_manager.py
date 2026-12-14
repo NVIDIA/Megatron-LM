@@ -532,10 +532,10 @@ class TestTransformerBlockMHCRecompute:
 
     def test_block_with_activation_offloading_matches(self):
         """mHC recompute with offloading matches no-offload and disables legacy norm offload."""
-        from megatron.core.activation_policy.offload.fine_grained_activation_offload import (
+        from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
+        from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
             PipelineOffloadManager,
         )
-        from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
         from megatron.core.transformer.transformer_layer import TransformerLayer
 
         ref_block, config = self._make_mhc_block(num_layers=2, mhc_recompute_layer_num=2)
