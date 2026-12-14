@@ -3811,6 +3811,14 @@ def _add_engram_args(parser):
         '--engram-parallel-size.',
     )
     group.add_argument(
+        '--engram-table-storage',
+        choices=['model', 'mxfp8'],
+        default='model',
+        help='Store Engram tables in the model parameter dtype or as rowwise MXFP8. '
+        'MXFP8 lookup exchanges quantized rows and their scales and requires --fp8-recipe '
+        'mxfp8 and --fp8-param-gather.',
+    )
+    group.add_argument(
         '--engram-symmetric-workspace-mb',
         type=int,
         default=64,
