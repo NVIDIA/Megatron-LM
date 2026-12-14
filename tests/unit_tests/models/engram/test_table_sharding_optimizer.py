@@ -31,7 +31,6 @@ import torch
 from megatron.core.dist_checkpointing import load, save
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.distributed import DistributedDataParallelConfig
-from megatron.core.models.engram.config import EngramConfig
 from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
 from megatron.core.models.engram.table_sharding import (
     ENGRAM_PARAMETER_DOMAIN,
@@ -53,6 +52,8 @@ from megatron.core.process_groups_config import (
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import get_pg_rank, get_pg_size
 from tests.unit_tests.test_utilities import Utils
+
+from ._test_utils import make_table_config
 
 WORLD_SIZE = 4
 EP_SIZE = 2
@@ -86,27 +87,10 @@ def model_parallel(request):
     Utils.destroy_model_parallel()
 
 
-def _engram_config(parallel_size=None):
-    """A small configuration; the qwen variant needs no tokenizer artifact."""
-    return EngramConfig(
-        global_vocab_sizes=(11, 11),
-        layer_ids=(1,),
-        max_ngram_order=3,
-        num_hash_heads=1,
-        memory_dim=4,
-        kernel_size=4,
-        hash_seed=0,
-        boundary_token_id=0,
-        variant="qwen",
-        unigram_vocab_size=32,
-        parallel_size=parallel_size,
-    )
-
-
 def _pg_collection(parallel_size):
     """The MPU groups, with the Engram groups set up on every rank as the model builder does."""
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    initialize_engram_parallel_state(pg_collection, _engram_config(parallel_size))
+    initialize_engram_parallel_state(pg_collection, make_table_config(parallel_size))
     return pg_collection
 
 
@@ -128,7 +112,7 @@ class _TableModel(torch.nn.Module):
             deterministic_mode=False,
         )
         row_group, replica_group, domain = resolve_engram_groups(
-            pg_collection, _engram_config(parallel_size)
+            pg_collection, make_table_config(parallel_size)
         )
         self.embedding = EPShardedMultiTableEmbedding(
             config=config,

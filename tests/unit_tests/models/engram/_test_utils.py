@@ -10,7 +10,11 @@ from types import SimpleNamespace
 
 import torch
 
-from megatron.core.models.engram.config import TOKENIZER_MAP_FORMAT, TOKENIZER_MAP_VERSION
+from megatron.core.models.engram.config import (
+    TOKENIZER_MAP_FORMAT,
+    TOKENIZER_MAP_VERSION,
+    EngramConfig,
+)
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 
@@ -86,3 +90,20 @@ def packed_seq_params(*, cp_partition_mode: str | None = None, **fields) -> Pack
 def make_pg_collection(ep=None, tp=None, expt_dp=None, cp=None) -> ProcessGroupCollection:
     """Build only the process groups used by the Engram module."""
     return ProcessGroupCollection(ep=ep, tp=tp, expt_dp=expt_dp, cp=cp)
+
+
+def make_table_config(parallel_size=None):
+    """A small configuration; the qwen variant needs no tokenizer artifact."""
+    return EngramConfig(
+        global_vocab_sizes=(11, 11),
+        layer_ids=(1,),
+        max_ngram_order=3,
+        num_hash_heads=1,
+        memory_dim=4,
+        kernel_size=4,
+        hash_seed=0,
+        boundary_token_id=0,
+        variant="qwen",
+        unigram_vocab_size=32,
+        parallel_size=parallel_size,
+    )

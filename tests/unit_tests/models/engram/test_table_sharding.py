@@ -41,7 +41,6 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from megatron.core.models.engram import table_sharding
-from megatron.core.models.engram.config import EngramConfig
 from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
 from megatron.core.models.engram.table_sharding import (
     ENGRAM_PARAMETER_DOMAIN,
@@ -58,7 +57,7 @@ from megatron.core.process_groups_config import (
 from megatron.core.utils import get_pg_rank, get_pg_size
 from megatron.training.engram import validate_engram_training_config
 
-from ._test_utils import make_module_config
+from ._test_utils import make_module_config, make_table_config
 
 WORLD_SIZE = 4
 EP_SIZE = 2
@@ -70,23 +69,6 @@ NUM_MICROBATCHES = 2
 SHARDED_SIZES = (WORLD_SIZE, EP_SIZE)
 # Rank order of parallel_state's groups.
 ORDER = "tp-cp-ep-dp-pp"
-
-
-def _engram_config(parallel_size=None):
-    """A small configuration; the qwen variant needs no tokenizer artifact."""
-    return EngramConfig(
-        global_vocab_sizes=(11, 11),
-        layer_ids=(1,),
-        max_ngram_order=3,
-        num_hash_heads=1,
-        memory_dim=4,
-        kernel_size=4,
-        hash_seed=0,
-        boundary_token_id=0,
-        variant="qwen",
-        unigram_vocab_size=32,
-        parallel_size=parallel_size,
-    )
 
 
 def _ranks(group):
@@ -123,7 +105,7 @@ def test_default_table_lookup_and_duplicate_gradients():
 @pytest.mark.parametrize("parallel_size", [0, -4, 2.0, True, "4"])
 def test_parallel_size_must_be_a_positive_integer(parallel_size):
     with pytest.raises(ValueError, match="engram_parallel_size must be a positive integer"):
-        _engram_config(parallel_size)
+        make_table_config(parallel_size)
 
 
 def _transformer_config(**overrides):
@@ -165,17 +147,17 @@ def _transformer_config(**overrides):
 def test_sharded_tables_reject_tensor_and_gtp_sharding(overrides):
     """dp_cp holds the expert grid, and the norms count each row shard once, only without
     tensor, expert-tensor and GTP sharding."""
-    validate_engram_training_config(_engram_config(WORLD_SIZE), _transformer_config())
+    validate_engram_training_config(make_table_config(WORLD_SIZE), _transformer_config())
     first_field = next(iter(overrides))
     with pytest.raises(ValueError, match=f"{first_field}=2"):
         validate_engram_training_config(
-            _engram_config(WORLD_SIZE), _transformer_config(**overrides)
+            make_table_config(WORLD_SIZE), _transformer_config(**overrides)
         )
     if overrides.get("expert_tensor_parallel_size", 1) == overrides.get(
         "tensor_model_parallel_size", 1
     ):
         # The EP layout keeps every layout it supported (it needs expert TP equal to TP).
-        validate_engram_training_config(_engram_config(), _transformer_config(**overrides))
+        validate_engram_training_config(make_table_config(), _transformer_config(**overrides))
 
 
 _TRAINING_ARGV = (
@@ -440,7 +422,7 @@ def test_builder_sets_up_the_groups_before_building_the_model(monkeypatch):
         return [object()]
 
     monkeypatch.setattr(hybrid, "unimodal_build_distributed_models", build_stages)
-    engram_config = _engram_config(WORLD_SIZE)
+    engram_config = make_table_config(WORLD_SIZE)
     model_config = hybrid.HybridModelConfig(
         transformer=TransformerConfig(num_layers=2, hidden_size=128, num_attention_heads=1),
         vocab_size=1024,
@@ -462,9 +444,9 @@ def test_legacy_hybrid_builder_rejects_table_sharding():
 def test_resolve_requires_initialized_groups():
     """The groups are never created lazily: that collective would hang under pipelining."""
     pg_collection = ProcessGroupCollection()
-    assert resolve_engram_groups(pg_collection, _engram_config()) == (None, None, "expert")
+    assert resolve_engram_groups(pg_collection, make_table_config()) == (None, None, "expert")
     with pytest.raises(RuntimeError, match="initialize_engram_parallel_state"):
-        resolve_engram_groups(pg_collection, _engram_config(WORLD_SIZE))
+        resolve_engram_groups(pg_collection, make_table_config(WORLD_SIZE))
 
 
 def test_destroy_model_parallel_clears_the_engram_state(monkeypatch):
@@ -559,7 +541,7 @@ def _row_groups_case(rank):
         dp_cp = _ranks(groups["dp_cp"])
         position = dp_cp.index(rank)
         for parallel_size in (size for size in (1, 2, 4) if len(dp_cp) % size == 0):
-            config = _engram_config(parallel_size)
+            config = make_table_config(parallel_size)
             pg_collection = _collection(groups)
             initialize_engram_parallel_state(pg_collection, config)
             row_group, replica_group = pg_collection.engram, pg_collection.engram_dp
@@ -596,12 +578,12 @@ def _row_groups_case(rank):
             assert pg_collection.engram is row_group
             # The groups belong to their parallel size.
             with pytest.raises(ValueError, match="parallel_size"):
-                initialize_engram_parallel_state(pg_collection, _engram_config(len(dp_cp) * 2))
+                initialize_engram_parallel_state(pg_collection, make_table_config(len(dp_cp) * 2))
         # The EP layout uses the expert groups and creates none.
         pg_collection = _collection(groups)
-        initialize_engram_parallel_state(pg_collection, _engram_config())
+        initialize_engram_parallel_state(pg_collection, make_table_config())
         assert pg_collection.engram is None and not pg_collection.parameter_replica_groups
-        assert resolve_engram_groups(pg_collection, _engram_config()) == (
+        assert resolve_engram_groups(pg_collection, make_table_config()) == (
             groups["ep"],
             groups["expt_dp"],
             "expert",
@@ -612,7 +594,7 @@ def _row_groups_case(rank):
     # them reach the barrier, and the next call still lines up.
     for parallel_size in (3, 8):
         with pytest.raises(ValueError, match="divisor"):
-            initialize_engram_parallel_state(_collection(groups), _engram_config(parallel_size))
+            initialize_engram_parallel_state(_collection(groups), make_table_config(parallel_size))
         dist.barrier()
     # Tensor parallelism is rejected before any collective, on every rank alike.
     tp_group = None
@@ -623,9 +605,9 @@ def _row_groups_case(rank):
     pg_collection = _collection(groups)
     pg_collection.tp = tp_group
     with pytest.raises(ValueError, match="tp has 2 ranks"):
-        initialize_engram_parallel_state(pg_collection, _engram_config(WORLD_SIZE))
+        initialize_engram_parallel_state(pg_collection, make_table_config(WORLD_SIZE))
     pg_collection = _collection(groups)
-    initialize_engram_parallel_state(pg_collection, _engram_config(EP_SIZE))
+    initialize_engram_parallel_state(pg_collection, make_table_config(EP_SIZE))
     _assert_all_reduce(rank, pg_collection.engram)
 
 
@@ -642,7 +624,7 @@ def _no_warm_up_case(rank):
     for parallel_size, num_created in ((WORLD_SIZE, 1), (EP_SIZE, 2), (1, 1)):
         before = [group._get_sequence_number_for_group() for group in existing]
         pg_collection = _collection(groups)
-        initialize_engram_parallel_state(pg_collection, _engram_config(parallel_size))
+        initialize_engram_parallel_state(pg_collection, make_table_config(parallel_size))
         created = [
             group
             for group in (pg_collection.engram, pg_collection.engram_dp)
@@ -671,7 +653,7 @@ def _timeout_case(rank):
     groups = _mpu_groups(rank, ep=EP_SIZE, timeout=configured)
     assert _created_timeout(groups["dp_cp"]) == configured
     pg_collection = _collection(groups)
-    initialize_engram_parallel_state(pg_collection, _engram_config(EP_SIZE))
+    initialize_engram_parallel_state(pg_collection, make_table_config(EP_SIZE))
     # parallel_size=2 creates both groups, and they take the timeout of dp_cp.
     assert all(
         group is not groups["dp_cp"] for group in (pg_collection.engram, pg_collection.engram_dp)
@@ -681,7 +663,7 @@ def _timeout_case(rank):
     # An explicit timeout wins; parallel_size=4 creates the single-rank replica groups.
     explicit = timedelta(minutes=41)
     pg_collection = _collection(groups)
-    initialize_engram_parallel_state(pg_collection, _engram_config(WORLD_SIZE), timeout=explicit)
+    initialize_engram_parallel_state(pg_collection, make_table_config(WORLD_SIZE), timeout=explicit)
     assert pg_collection.engram is groups["dp_cp"]
     assert _created_timeout(pg_collection.engram_dp) == explicit
 
@@ -695,13 +677,15 @@ def _reuse_case(rank):
     world = dist.group.WORLD
     # The EP layout creates no group, so it runs no collective at all.
     before = world._get_sequence_number_for_group()
-    initialize_engram_parallel_state(_collection(_mpu_groups(rank, ep=EP_SIZE)), _engram_config())
+    initialize_engram_parallel_state(
+        _collection(_mpu_groups(rank, ep=EP_SIZE)), make_table_config()
+    )
     assert world._get_sequence_number_for_group() == before
     # A repeated sharded setup over the same dp_cp groups reuses its groups, without a gather.
     groups = _mpu_groups(rank, ep=EP_SIZE)
-    initialize_engram_parallel_state(_collection(groups), _engram_config(WORLD_SIZE))
+    initialize_engram_parallel_state(_collection(groups), make_table_config(WORLD_SIZE))
     before = world._get_sequence_number_for_group()
-    initialize_engram_parallel_state(_collection(groups), _engram_config(WORLD_SIZE))
+    initialize_engram_parallel_state(_collection(groups), make_table_config(WORLD_SIZE))
     assert world._get_sequence_number_for_group() == before
 
 
@@ -754,7 +738,7 @@ def _full_tables(device, dtype):
 
 def _build(parallel_size, device, dtype, deterministic=False):
     """The tables of one layout (None is the EP layout), set up as the Engram module does."""
-    engram_config = _engram_config(parallel_size)
+    engram_config = make_table_config(parallel_size)
     pg_collection = _collection(_GROUPS)
     initialize_engram_parallel_state(pg_collection, engram_config)
     row_group, replica_group, domain = resolve_engram_groups(pg_collection, engram_config)
@@ -1097,7 +1081,7 @@ def test_table_groups_survive_uneven_group_membership():
     dist.new_group([0, 1])
     clear_engram_parallel_state()
     pg_collection = _collection(_GROUPS)
-    initialize_engram_parallel_state(pg_collection, _engram_config(EP_SIZE))
+    initialize_engram_parallel_state(pg_collection, make_table_config(EP_SIZE))
     assert all(
         group is not _GROUPS["dp_cp"] for group in (pg_collection.engram, pg_collection.engram_dp)
     )

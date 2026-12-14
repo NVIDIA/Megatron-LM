@@ -1417,7 +1417,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/models/engram/test_table_sharding_optimizer.py",
         ),
         kind="torch-op",
-        notes="EP row owners sum gradients for repeated token IDs. The kernel tests replay both "
+        notes="EP request counts use integer scatter-add into fixed owner/table bins. "
+        "Row owners sum gradients for repeated token IDs. The kernel tests replay both "
         "a local lookup and a two-rank lookup bit-exactly under GPU stream contention. "
         "The numerical test compares outputs and gradients with an independent reference."
         " The ownership checks verify exact repeated-row sums."

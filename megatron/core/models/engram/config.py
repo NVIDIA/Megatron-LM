@@ -22,9 +22,11 @@ from typing import Any
 
 import torch
 
+from . import variants
 from .cp_layout import CONTIGUOUS_CP_LAYOUT, ZIGZAG_CP_LAYOUT, stack_cp_layouts
-from .variants import DEEPSEEK_VARIANT_NAME, EngramVariant, resolve_variant
+from .variants import DEEPSEEK_VARIANT_NAME, ENGRAM_VARIANTS, EngramVariant, resolve_variant
 
+build_qwen_layer_multipliers = variants.build_qwen_layer_multipliers
 TOKENIZER_MAP_FORMAT = "megatron-engram-token-map"
 TOKENIZER_MAP_VERSION = 1
 
@@ -56,86 +58,34 @@ def find_next_prime(start: int, seen_primes: set[int]) -> int:
 
 _INT64_MAX = (1 << 63) - 1
 
-# Constants of the official Qwen splitmix64 hash-constant generator.
-_MASK64 = (1 << 64) - 1
-_SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
-_SPLITMIX_M1 = 0xBF58476D1CE4E5B9
-_SPLITMIX_M2 = 0x94D049BB133111EB
-_QWEN_LAYER_SEED_PRIME = 10007
-
-
-def _splitmix64(value: int) -> int:
-    """One official splitmix64 step over unsigned 64-bit integers."""
-    value = (value + _SPLITMIX_GAMMA) & _MASK64
-    value = ((value ^ (value >> 30)) * _SPLITMIX_M1) & _MASK64
-    value = ((value ^ (value >> 27)) * _SPLITMIX_M2) & _MASK64
-    return (value ^ (value >> 31)) & _MASK64
-
-
-def build_qwen_layer_multipliers(
-    unigram_vocab_size: int, max_ngram_order: int, ple_layer_index: int, seed: int
-) -> tuple[int, ...]:
-    """Generate the official Qwen odd multipliers for one PLE layer.
-
-    Multipliers are bounded by ``int64_max // unigram_vocab_size`` so ``token_id * multiplier``
-    never overflows signed int64, mirroring the reference implementation exactly.
-    """
-    half_bound = max(1, (_INT64_MAX // max(unigram_vocab_size, 1)) // 2)
-    base_seed = seed + _QWEN_LAYER_SEED_PRIME * ple_layer_index
-    multipliers = []
-    for index in range(max_ngram_order):
-        value = (base_seed + _SPLITMIX_GAMMA * (index + 1)) & _MASK64
-        multipliers.append(2 * (_splitmix64(value) % half_bound) + 1)
-    return tuple(multipliers)
-
-
-def qwen_head_primes(vocab_size_base: int, count: int) -> list[int]:
-    """Return the first ``count`` primes strictly greater than ``vocab_size_base - 1``.
-
-    Single incremental scan, so allocating every head costs one pass rather than one pass
-    per head.
-    """
-    primes: list[int] = []
-    value = vocab_size_base - 1
-    while len(primes) < count:
-        value += 1
-        while not is_prime(value):
-            value += 1
-        primes.append(value)
-    return primes
-
 
 def allocate_qwen_table_sizes(
     vocab_size_base: int, layer_ids: tuple[int, ...], max_ngram_order: int, num_hash_heads: int
 ) -> dict[int, tuple[int, ...]]:
-    """Allocate the official Qwen per-head prime table sizes.
-
-    Head ``h`` of PLE layer index ``li`` uses the ``(li * heads + h + 1)``-th prime after
-    ``vocab_size_base - 1``, with heads laid out order-major (all bigram heads, then trigram).
-    """
-    heads_per_layer = (max_ngram_order - 1) * num_hash_heads
-    primes = qwen_head_primes(vocab_size_base, heads_per_layer * len(layer_ids))
-    return {
-        layer_id: tuple(primes[index * heads_per_layer : (index + 1) * heads_per_layer])
-        for index, layer_id in enumerate(layer_ids)
-    }
+    """Qwen uses the same prime scan with a shared base for every order."""
+    return allocate_table_sizes(
+        (vocab_size_base,) * (max_ngram_order - 1), layer_ids, num_hash_heads
+    )
 
 
 def allocate_table_sizes(
     global_vocab_sizes: tuple[int, ...], layer_ids: tuple[int, ...], num_hash_heads: int
 ) -> dict[int, tuple[int, ...]]:
     """Allocate the official distinct prime table sizes for every layer and head."""
+    # Resume each budget at its last prime, including the single shared Qwen budget.
+    cursors: dict[int, int] = {}
     seen_primes: set[int] = set()
     result: dict[int, tuple[int, ...]] = {}
     for layer_id in layer_ids:
         layer_sizes = []
         for vocab_size in global_vocab_sizes:
-            search_start = vocab_size - 1
+            search_start = cursors.get(vocab_size, vocab_size - 1)
             for _ in range(num_hash_heads):
                 prime = find_next_prime(search_start, seen_primes)
                 seen_primes.add(prime)
                 layer_sizes.append(prime)
                 search_start = prime
+            cursors[vocab_size] = search_start
         result[layer_id] = tuple(layer_sizes)
     return result
 
@@ -186,9 +136,8 @@ class EngramConfig:
     tokenizer_map_path: str = ""
     """Versioned offline tokenizer-map artifact, required by artifact-based variants."""
 
-    variant: str = DEEPSEEK_VARIANT_NAME
-    """Hashing and layout convention, one of the names in
-    :data:`megatron.core.models.engram.variants.ENGRAM_VARIANTS`."""
+    variant: str | EngramVariant = DEEPSEEK_VARIANT_NAME
+    """A registered name or an explicit descriptor supplied by a custom host."""
 
     unigram_vocab_size: int | None = None
     """Vocabulary size that bounds the generated hash multipliers, required by variants that
@@ -214,9 +163,6 @@ class EngramConfig:
     parallel sizes of 1 and no GTP weight remat. None shards the rows over the expert-parallel
     group and replicates them over expert data parallelism."""
 
-    variant_spec: EngramVariant = field(init=False, repr=False)
-    """Conventions of the selected variant, resolved from variant."""
-
     tokenizer_remap: torch.Tensor | None = field(init=False, repr=False, default=None)
     """Raw-to-compressed token ID map from the artifact; None for variants that hash raw IDs."""
 
@@ -233,28 +179,43 @@ class EngramConfig:
         self.global_vocab_sizes = tuple(self.global_vocab_sizes)
         self.layer_ids = tuple(self.layer_ids)
         self.variant_spec = resolve_variant(self.variant)
+        # The importers identify published checkpoint layouts by their canonical names.
+        if self.variant_spec.name in ENGRAM_VARIANTS:
+            self.variant = self.variant_spec.name
         self._validate_values()
-        if self.variant_spec.uses_tokenizer_artifact:
-            self._load_tokenizer_map()
-            self.table_sizes_by_layer = allocate_table_sizes(
-                self.global_vocab_sizes, self.layer_ids, self.num_hash_heads
-            )
+        build = self.variant_spec.build_multipliers
+        if build is None:
+            if not self.tokenizer_map_path:
+                raise ValueError(
+                    f"engram_tokenizer_map is required for the {self.variant_spec.name} variant."
+                )
+            vocab_size = self._load_tokenizer_map()
         else:
-            self._generate_hash_constants()
-
-    def _generate_hash_constants(self) -> None:
-        """Generate the official hash constants in process (no artifact needed)."""
-        # Raw token IDs are hashed directly; there is no compression remap.
-        self.tokenizer_remap = None
-        self.hash_boundary_token_id = self.boundary_token_id
-        self.layer_multipliers = {
-            layer_id: build_qwen_layer_multipliers(
-                self.unigram_vocab_size, self.max_ngram_order, ple_layer_index, self.hash_seed
-            )
-            for ple_layer_index, layer_id in enumerate(self.layer_ids)
-        }
-        self.table_sizes_by_layer = allocate_qwen_table_sizes(
-            self.global_vocab_sizes[0], self.layer_ids, self.max_ngram_order, self.num_hash_heads
+            if self.unigram_vocab_size is None or self.unigram_vocab_size <= 0:
+                raise ValueError("Hashing raw IDs requires a positive engram_unigram_vocab_size.")
+            vocab_size = self.unigram_vocab_size
+            if self.boundary_token_id >= vocab_size:
+                raise ValueError(
+                    f"{self.variant_spec.boundary_token_flag} must be below "
+                    f"engram_unigram_vocab_size ({vocab_size})."
+                )
+            self.hash_boundary_token_id = self.boundary_token_id
+            self.layer_multipliers = {
+                layer: build(vocab_size, self.max_ngram_order, index, self.hash_seed)
+                for index, layer in enumerate(self.layer_ids)
+            }
+        # Both generated and loaded constants must keep the token products in int64.
+        for layer, values in self.layer_multipliers.items():
+            if len(values) != self.max_ngram_order:
+                raise ValueError(
+                    f"Expected {self.max_ngram_order} layer_multipliers for layer {layer}."
+                )
+            if any(type(value) is not int or value <= 0 or value % 2 == 0 for value in values):
+                raise ValueError("Engram hash multipliers must be positive odd integers.")
+            if max(values) > _INT64_MAX // max(vocab_size - 1, 1):
+                raise ValueError(f"Engram hash multipliers for layer {layer} overflow int64.")
+        self.table_sizes_by_layer = allocate_table_sizes(
+            self.global_vocab_sizes, self.layer_ids, self.num_hash_heads
         )
 
     @property
@@ -328,31 +289,13 @@ class EngramConfig:
                 "engram_parallel_size must be a positive integer or None, got "
                 f"{self.parallel_size!r}."
             )
-        if self.variant_spec.uses_tokenizer_artifact:
-            if not self.tokenizer_map_path:
-                raise ValueError(
-                    f"engram_tokenizer_map is required for the {self.variant} variant."
-                )
-            return
-        if self.unigram_vocab_size is None or self.unigram_vocab_size <= 0:
+        if self.variant_spec.shared_vocab_base and len(set(self.global_vocab_sizes)) != 1:
             raise ValueError(
-                f"The {self.variant} variant requires a positive engram_unigram_vocab_size "
-                "(the HF config.vocab_size that bounds the hash multipliers)."
-            )
-        if self.boundary_token_id >= self.unigram_vocab_size:
-            # The multiplier overflow bound only covers IDs below unigram_vocab_size, and an
-            # out-of-vocabulary boundary token would silently never reset any window.
-            raise ValueError(
-                f"{self.variant_spec.boundary_token_flag} ({self.boundary_token_id}) must be "
-                f"below engram_unigram_vocab_size ({self.unigram_vocab_size})."
-            )
-        if any(size != self.global_vocab_sizes[0] for size in self.global_vocab_sizes):
-            raise ValueError(
-                f"The {self.variant} variant uses one shared ngram_vocab_size_base; every "
+                f"{self.variant_spec.name} uses one shared ngram_vocab_size_base; every "
                 f"engram_vocab_sizes value must be equal, got {self.global_vocab_sizes}."
             )
 
-    def _load_tokenizer_map(self) -> None:
+    def _load_tokenizer_map(self) -> int:
         path = Path(self.tokenizer_map_path)
         if not path.is_file():
             raise ValueError(f"Engram tokenizer-map artifact does not exist: {path}")
@@ -410,45 +353,34 @@ class EngramConfig:
                 "Engram tokenizer-map compressed_pad_token_id does not match remap[pad_token_id]."
             )
 
-        raw_multipliers = artifact.get("layer_multipliers", {})
-        layer_multipliers: dict[int, tuple[int, ...]] = {}
-        for layer_id in self.layer_ids:
-            values = raw_multipliers.get(str(layer_id))
-            if not isinstance(values, list) or len(values) != self.max_ngram_order:
-                raise ValueError(
-                    "Engram tokenizer-map layer_multipliers must contain "
-                    f"{self.max_ngram_order} values for layer {layer_id}."
-                )
-            multipliers = tuple(int(value) for value in values)
-            if any(value <= 0 or value % 2 == 0 for value in multipliers):
-                raise ValueError("Engram hash multipliers must be positive odd integers.")
-            if max(multipliers) > _INT64_MAX // max(compressed_vocab_size - 1, 1):
-                # build_ngram_hashes multiplies compressed IDs by these in int64; wrapping
-                # would silently change the hash instead of failing.
-                raise ValueError(
-                    f"Engram hash multipliers for layer {layer_id} overflow int64 for a "
-                    f"compressed vocabulary of {compressed_vocab_size}."
-                )
-            layer_multipliers[layer_id] = multipliers
-
         self.tokenizer_remap = torch.tensor(remap, dtype=torch.int64)
         self.hash_boundary_token_id = hash_boundary_token_id
-        self.layer_multipliers = layer_multipliers
+        raw = artifact.get("layer_multipliers", {})
+        self.layer_multipliers = {}
+        for layer in self.layer_ids:
+            values = raw.get(str(layer))
+            if not isinstance(values, list):
+                raise ValueError(f"Missing tokenizer-map layer_multipliers for layer {layer}.")
+            self.layer_multipliers[layer] = tuple(values)
+        return compressed_vocab_size
 
     def validate_vocabulary(self, expected_tokenizer_vocab_size: int) -> None:
         """Check the padded vocabulary against the hash-constant bounds."""
-        if self.variant_spec.uses_tokenizer_artifact:
+        if self.tokenizer_remap is not None:
             if self.tokenizer_remap.numel() != expected_tokenizer_vocab_size:
                 raise ValueError(
                     "Engram tokenizer-map vocabulary mismatch: artifact has "
                     f"{self.tokenizer_remap.numel()} raw tokens but the model expects "
                     f"{expected_tokenizer_vocab_size}."
                 )
-        elif expected_tokenizer_vocab_size > self.unigram_vocab_size:
+        elif (
+            self.unigram_vocab_size is not None
+            and expected_tokenizer_vocab_size > self.unigram_vocab_size
+        ):
             # The multiplier bound guarantees token_id * multiplier <= int64_max only for token
             # IDs below unigram_vocab_size; padded vocabulary IDs would overflow the hash.
             raise ValueError(
-                f"The {self.variant} variant requires the padded vocabulary "
+                f"The {self.variant_spec.name} variant requires the padded vocabulary "
                 f"({expected_tokenizer_vocab_size}) to be at most engram_unigram_vocab_size "
                 f"({self.unigram_vocab_size}); adjust make_vocab_size_divisible_by."
             )
@@ -537,11 +469,8 @@ class EngramConfig:
     def _validate_sharded_layout(self, transformer_config: Any) -> None:
         """Reject the parallel layouts that parallel_size cannot shard the tables in.
 
-        The tables are sharded over dp_cp, which holds the expert-parallel grid of a pipeline
-        stage only without tensor, expert-tensor and GTP sharding. Under expert TP, the row
-        groups would also give distinct rows to ranks of different expert-TP ranks, which the
-        gradient and parameter norms skip: they count the tables (``allreduce=False``) on
-        expert-TP rank 0 only.
+        Row sharding over dp_cp assumes that its ranks cover a full pipeline stage.
+        It currently excludes tensor, expert-tensor and GTP sharding.
         """
         tensor_parallel_size = transformer_config.tensor_model_parallel_size
         sizes = {

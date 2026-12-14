@@ -1182,6 +1182,27 @@ class TestParamsNorm:
         yield
         Utils.destroy_model_parallel()
 
+    @pytest.mark.parametrize("tp, etp", [(2, 1), (1, 2)])
+    def test_domain_norms_use_regular_tp(self, tp, etp, run_config):
+        """The same table must contribute once to both norms, regardless of expert TP."""
+        from megatron.training.utils import common_utils
+
+        _require_ranks()
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=tp, expert_tensor_parallel_size=etp
+        )
+        run_config.ddp.use_megatron_fsdp = False
+        run_config.model.transformer.bf16 = True
+
+        def norms(replica_size):
+            groups, shards, _ = _process_groups(replica_size)
+            model, optimizer = _build(groups, shards, _ddp_config())
+            param_norm = common_utils.calc_params_l2_norm([model], pg_collection=groups)
+            _, grad_norms = _train(model, optimizer, steps=1)
+            return param_norm, grad_norms[0]
+
+        assert norms(1) == pytest.approx(norms(None), rel=1e-6)
+
     @pytest.mark.parametrize('replica_size', ['dp_cp', 2, 1], ids=_REPLICA_IDS)
     def test_params_norm_matches_dense_reference(self, replica_size, run_config):
         """A row shard counts on replica rank 0, or as the distributed optimizer's fragments,

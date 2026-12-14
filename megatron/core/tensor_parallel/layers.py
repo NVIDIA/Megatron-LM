@@ -24,7 +24,11 @@ from megatron.core.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.process_groups_config import (
+    ProcessGroupCollection,
+    get_parameter_parallel_domain,
+    resolve_gtp_remat_group,
+)
 from megatron.core.utils import (
     divide,
     get_pg_rank,
@@ -101,8 +105,8 @@ def param_is_not_tensor_parallel_duplicate(param, tp_group=None, expert_tp_group
     """
     if hasattr(param, "tensor_model_parallel") and param.tensor_model_parallel:
         return True
-    # allreduce=False marks parameters using the expert topology, so filter duplicates over ETP.
-    if not getattr(param, "allreduce", True) and expert_tp_group is not None:
+    # Extra domains partition dp_cp and can also carry allreduce=False.
+    if expert_tp_group is not None and get_parameter_parallel_domain(param) == "expert":
         tp_group = expert_tp_group
     # Prefer provided tp_group when available (new explicit path).
     if tp_group is not None:

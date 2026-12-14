@@ -59,8 +59,13 @@ released Qwen checkpoint settings, see [Use the Qwen PLE module](qwen-ple.md).
 
 ## Variants
 
-`--engram-variant` selects the hashing conventions and how the memory enters the hidden states.
-All variants share the tables and every distributed mechanism.
+The CLI selects a preset. Python hosts can pass an `EngramVariant` directly as
+`EngramConfig.variant`. For example, `EngramVariant("raw", "gated", build_multipliers=fn)`
+combines raw IDs with per-channel gates. The function takes vocabulary size, order,
+zero-based memory ordinal and seed, and returns one positive odd int64-safe multiplier
+per order position. Omit it to load the remap and multipliers from a tokenizer artifact.
+Choose EOS resets independently with `resets_windows_at_boundary_token`. Use a new name
+for a custom combination. Existing checkpoint importers require the matching preset.
 
 | | `deepseek` (default) | `deepseek_v41` | `qwen` |
 |---|---|---|---|

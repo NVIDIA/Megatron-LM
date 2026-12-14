@@ -100,7 +100,7 @@ class ModelConfig:
         Includes:
         - _target_: Full class path for deserialization
         - _builder_: Full builder class path (serialized from ClassVar)
-        - All dataclass fields, including nested dataclasses
+        - Constructor fields, including nested dataclasses
         """
 
         from megatron.training.config.utils import serialize_dataclass
@@ -109,6 +109,7 @@ class ModelConfig:
             self,
             skip_fields=frozenset({"pre_wrap_hooks", "post_wrap_hooks"}),
             encode_callables=True,
+            init_only=True,
         )
         result["_builder_"] = self.builder  # Serialize the builder path
         return result
@@ -139,8 +140,8 @@ class ModelConfig:
 
             config_cls = _resolve_target(target, full_key=path)
 
-            # Filter to valid fields for this class
-            valid_fields = {f.name for f in dataclass_fields(config_cls)}
+            # Older dictionaries may contain derived fields that __post_init__ rebuilds.
+            valid_fields = {f.name for f in dataclass_fields(config_cls) if f.init}
             filtered_data = {k: v for k, v in subdata.items() if k in valid_fields and not k.startswith("_")}
 
             kwargs = {

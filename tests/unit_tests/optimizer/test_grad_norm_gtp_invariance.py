@@ -27,6 +27,7 @@ from megatron.core import parallel_state
 from megatron.core.optimizer import OptimizerConfig
 from megatron.core.optimizer.clip_grads import get_grad_norm_fp32
 from megatron.core.optimizer.optimizer import MegatronOptimizer
+from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
 from tests.unit_tests.test_utilities import Utils
 
 # Row count of every logical weight. Must stay divisible by each GTP size under test.
@@ -153,6 +154,32 @@ def _setup_optimizer(gtp_remat_size):
         parallel_state.get_tensor_model_parallel_group(),
     )
     return optimizer, num_layers
+
+
+def test_named_domain_and_expert_grad_stats_replay_bit_exact():
+    """Count a replicated table once and both expert gradients in each TP pair."""
+    if Utils.world_size % 2:
+        pytest.skip("requires TP pairs")
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=2, expert_model_parallel_size=2, expert_tensor_parallel_size=1
+    )
+    try:
+        tp = parallel_state.get_tensor_model_parallel_group()
+        table, expert = (torch.nn.Parameter(torch.zeros(2, device="cuda")) for _ in range(2))
+        table.allreduce = expert.allreduce = False
+        table.parallel_domain = "table"
+        table.grad = table.new_tensor([0.75, 0.0])
+        expert.grad = expert.new_tensor([tp.rank(), 0.0])
+        optimizer = _ParametersOnlyOptimizer([table, expert], tp, tp)
+        optimizer.expert_tp_group = parallel_state.get_expert_tensor_parallel_group()
+
+        def stats():
+            return torch.tensor([float(optimizer.get_grad_norm()), optimizer.count_zeros()])
+
+        outputs, _ = assert_replays_bit_exact(stats, (), backward=False)
+        assert outputs["out"].tolist() == [1.25, 4.0]
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("gtp_remat_size", [1, 2, 4, 8])
