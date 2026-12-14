@@ -196,17 +196,18 @@ def clip_grad_by_total_norm_fp32(
             # The kernel reads a float32 scale. A float64 coefficient is rounded here, once,
             # as a Python float is when it is passed to the float-scalar kernel below.
             multi_tensor_applier(
-                multi_tensor_scale_tensor_impl,
-                dummy_overflow_buf,
-                [grads, grads],
-                scale,
+                multi_tensor_scale_tensor_impl, dummy_overflow_buf, [grads, grads], scale
             )
         else:
             # Capturable fallback when TE's multi_tensor_scale_tensor is unavailable
             # (e.g. native PyTorch optimizer runs with optimizer_cuda_graph=True).
             scale_scalar = scale.reshape(())
             for grad in grads:
-                grad.mul_(scale_scalar.to(grad.dtype))
+                if grad.dtype == torch.float32:
+                    grad.mul_(scale_scalar)
+                else:
+                    # Round the product once, without first rounding the scale to BF16.
+                    grad.copy_(grad.float() * scale_scalar)
     elif clip_coeff < 1.0:
         multi_tensor_applier(
             multi_tensor_scale_impl, dummy_overflow_buf, [grads, grads], clip_coeff

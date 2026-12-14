@@ -16,6 +16,7 @@ from megatron.core.optimizer import (
     Adam,
     OptimizerConfig,
     _get_param_groups,
+    clip_grads,
     get_standard_config_overrides,
 )
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32, get_grad_norm_fp32
@@ -80,15 +81,25 @@ class TestGradNormAndClip:
             fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
         )
 
-    def test_clip_grad_by_total_norm_replays(self):
+    @pytest.mark.parametrize("force_fallback", [False, True])
+    def test_clip_grad_by_total_norm_replays(self, monkeypatch, force_fallback):
         seeded()
-        grads = _grads()
+        if force_fallback:
+            monkeypatch.setattr(clip_grads, "multi_tensor_scale_tensor_impl", None)
+            grads = [
+                torch.randn(4096, device="cuda", dtype=d) for d in (torch.bfloat16, torch.float32)
+            ]
+        else:
+            grads = _grads()
         params = []
         for g in grads:
             p = torch.zeros_like(g)
             p.grad = g.clone()
             params.append(p)
-        total_norm = get_grad_norm_fp32([p.grad for p in params], 2)
+        if force_fallback:
+            total_norm = torch.tensor([3.0], device="cuda")
+        else:
+            total_norm = get_grad_norm_fp32([p.grad for p in params], 2)
 
         ref = None
         for i in range(4):
@@ -99,6 +110,10 @@ class TestGradNormAndClip:
             torch.cuda.synchronize()
             got = [p.grad.clone() for p in params]
             if ref is None:
+                if force_fallback:
+                    scale = 1.0 / (total_norm + 1e-6)
+                    for g, clipped in zip(grads, got):
+                        assert bytes_equal(clipped, (g.float() * scale).to(g.dtype))
                 ref = got
                 continue
             for j, (a, b) in enumerate(zip(ref, got)):

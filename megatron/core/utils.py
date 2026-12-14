@@ -1614,10 +1614,11 @@ def local_multi_tensor_l2_norm(chunk_size, noop_flag, tensor_lists, per_tensor, 
     Computes l2 norm for a list of contiguous tensors
     works as a drop-in replacement for amp_C.multi_tensor_l2norm
     """
-    l2 = [[(torch.norm(tensor)) for tensor in tensor_list] for tensor_list in tensor_lists]
-    l2_reduced = torch.norm(torch.tensor(l2))
-    l2_cuda = torch.tensor([float(l2_reduced)], dtype=torch.float, device="cuda")
-    return l2_cuda, None
+    # Building a tensor from scalar tensors synchronizes with the host during capture.
+    norms = [torch.linalg.vector_norm(t.float()) for tensors in tensor_lists for t in tensors]
+    if not norms:
+        return noop_flag.new_zeros(1, dtype=torch.float32), None
+    return torch.linalg.vector_norm(torch.stack(norms)).reshape(1), None
 
 
 # works as a drop-in replacement for amp_C.multi_tensor_scale

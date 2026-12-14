@@ -264,12 +264,7 @@ class OptimizerParamScheduler:
             pg.get('start_wd', self.start_wd) != pg.get('end_wd', self.end_wd)
             for pg in self.optimizer.param_groups
         )
-        if not has_dynamic_wd:
-            return
-        if any(
-            not isinstance(pg.get('weight_decay'), torch.Tensor)
-            for pg in self.optimizer.param_groups
-        ):
+        if has_dynamic_wd:
             raise ValueError(
                 "Non-constant weight decay schedule "
                 f"(wd_incr_style={self.wd_incr_style!r}, start_wd={self.start_wd}, "
@@ -430,11 +425,7 @@ class OptimizerParamScheduler:
                 param_group['lr'].fill_(self.get_lr(param_group))
             else:
                 param_group['lr'] = self.get_lr(param_group)
-            wd = self.get_wd(param_group) * param_group.get('wd_mult', 1.0)
-            if isinstance(param_group.get('weight_decay'), torch.Tensor):
-                param_group['weight_decay'].fill_(wd)
-            else:
-                param_group['weight_decay'] = wd
+            param_group['weight_decay'] = self.get_wd(param_group) * param_group.get('wd_mult', 1.0)
 
     def state_dict(self) -> dict:
         """Return the state dict."""

@@ -8,12 +8,17 @@ import torch.nn as nn
 
 import megatron.core.optimizer as optimizer_factory
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
+from megatron.core.optimizer import OptimizerConfig, clip_grads, get_megatron_optimizer
 from megatron.core.optimizer.optimizer import ensure_capturable_lr_tensors
 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.utils import (
+    local_multi_tensor_applier,
+    local_multi_tensor_l2_norm,
+    local_multi_tensor_scale,
+)
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -38,10 +43,21 @@ def _reset_optimizer_cuda_graph():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("decoupled_weight_decay", [True, False])
-def test_torch_adam_cuda_graph_tracks_lr_schedule_parity(monkeypatch, decoupled_weight_decay: bool):
+@pytest.mark.parametrize(
+    "decoupled_weight_decay, clip_grad", [(True, 0.0), (False, 0.0), (True, 1.0)]
+)
+def test_torch_adam_cuda_graph_tracks_lr_schedule_parity(
+    monkeypatch, decoupled_weight_decay: bool, clip_grad: float
+):
     """Verify PyTorch Adam/AdamW under OptimizerCudaGraphWrapper tracks LR warmup & decay."""
     monkeypatch.setattr(optimizer_factory, "USING_PYTORCH_OPTIMIZER", True)
+
+    if clip_grad:
+        # Reproduce the full native path when neither Transformer Engine nor Apex is present.
+        monkeypatch.setattr(clip_grads, "multi_tensor_applier", local_multi_tensor_applier)
+        monkeypatch.setattr(clip_grads, "l2_norm_impl", local_multi_tensor_l2_norm)
+        monkeypatch.setattr(clip_grads, "multi_tensor_scale_impl", local_multi_tensor_scale)
+        monkeypatch.setattr(clip_grads, "multi_tensor_scale_tensor_impl", None)
 
     Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
     try:
@@ -63,7 +79,7 @@ def test_torch_adam_cuda_graph_tracks_lr_schedule_parity(monkeypatch, decoupled_
             decoupled_weight_decay=decoupled_weight_decay,
             use_distributed_optimizer=False,
             optimizer_cuda_graph=True,
-            clip_grad=0.0,
+            clip_grad=clip_grad,
         )
         opt_cfg_eager = OptimizerConfig(
             optimizer="adam",
@@ -73,13 +89,11 @@ def test_torch_adam_cuda_graph_tracks_lr_schedule_parity(monkeypatch, decoupled_
             decoupled_weight_decay=decoupled_weight_decay,
             use_distributed_optimizer=False,
             optimizer_cuda_graph=False,
-            clip_grad=0.0,
+            clip_grad=clip_grad,
         )
 
         # Give w_b a distinct max_lr/min_lr so we also verify per-group tensors are NOT aliased.
-        overrides = {
-            optimizer_factory.ParamKey(name="*w_b*"): {"max_lr": 0.1, "min_lr": 0.01},
-        }
+        overrides = {optimizer_factory.ParamKey(name="*w_b*"): {"max_lr": 0.1, "min_lr": 0.01}}
         opt_cg = get_megatron_optimizer(opt_cfg_cg, [model_cg], config_overrides=overrides)
         opt_eager = get_megatron_optimizer(opt_cfg_eager, [model_eager], config_overrides=overrides)
 
@@ -272,10 +286,11 @@ def test_load_state_dict_preserves_capturable_lr_and_cuda_step(monkeypatch):
         Utils.destroy_model_parallel()
 
 
-def test_scheduler_rejects_dynamic_wd_with_optimizer_cuda_graph():
-    """Non-constant WD schedule with scalar weight_decay raises under optimizer_cuda_graph=True."""
+@pytest.mark.parametrize("wd", [0.0, torch.tensor(0.0)])
+def test_scheduler_rejects_dynamic_wd_with_optimizer_cuda_graph(wd):
+    """Neither a scalar nor a tensor weight decay makes a dynamic schedule capturable."""
     p = nn.Parameter(torch.tensor([1.0]))
-    opt = torch.optim.AdamW([{"params": [p], "lr": 0.1, "weight_decay": 0.0}], lr=0.1)
+    opt = torch.optim.AdamW([{"params": [p], "lr": 0.1, "weight_decay": wd}], lr=0.1)
     opt.config = OptimizerConfig(lr=0.1, min_lr=0.0, weight_decay=0.1, optimizer_cuda_graph=True)
 
     with pytest.raises(ValueError, match="Non-constant weight decay schedule"):
@@ -331,9 +346,7 @@ def test_distributed_optimizer_torch_cuda_graph_lr_schedule(monkeypatch):
             params_dtype=torch.bfloat16,
         )
         ddp_cfg = DistributedDataParallelConfig(
-            grad_reduce_in_fp32=True,
-            overlap_grad_reduce=False,
-            use_distributed_optimizer=True,
+            grad_reduce_in_fp32=True, overlap_grad_reduce=False, use_distributed_optimizer=True
         )
 
         def _build(enable_cg: bool):
