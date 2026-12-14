@@ -10,9 +10,6 @@ import torch
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.distributed.fsdp.fsdp_unit_collector import FsdpUnitCollector
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
-from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
-    chunk_metadata_by_fqn,
-)
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TENorm
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
@@ -197,14 +194,12 @@ def test_mhc_training_matches_reference(process_group_collection, recompute_mhc,
     reference_parameters = dict(reference.named_parameters())
     parameters = dict(model.module.named_parameters())
     assert parameters.keys() == reference_parameters.keys()
-    # MFSDP shards packed buffers, not each parameter independently. DTensor's
-    # full_tensor() assumes ordinary Shard(0) chunks, so compare the actual local
-    # chunks with the corresponding reference slices, including empty shards.
+    # MFSDP shards packed buffers, so a rank holds a contiguous run of rows of each
+    # parameter, possibly none. Compare it with the matching rows of the reference.
     reference_slices = {
-        name: tuple(
-            slice(offset, offset + size) for offset, size in zip(chunk.offsets, chunk.sizes)
-        )
-        for name, chunk in chunk_metadata_by_fqn(model.module).items()
+        name: slice(row, row + parameter.size(0))
+        for name, parameter in parameters.items()
+        for row in [parameter.global_offsets[0][0] if parameter.numel() else 0]
     }
     # Identical inputs across ranks make averaged FSDP gradients match the reference.
     for _ in range(3):
@@ -228,7 +223,7 @@ def test_mhc_training_matches_reference(process_group_collection, recompute_mhc,
             if expected is not None:
                 assert parameter.grad is not None, name
                 torch.testing.assert_close(
-                    parameter.grad.to_local(),
+                    parameter.grad,
                     expected[reference_slices[name]],
                     msg=lambda detail: f"{name}: {detail}",
                 )
@@ -238,5 +233,5 @@ def test_mhc_training_matches_reference(process_group_collection, recompute_mhc,
         assert success
         for name, parameter in parameters.items():
             torch.testing.assert_close(
-                parameter.to_local(), reference_parameters[name][reference_slices[name]], msg=name
+                parameter, reference_parameters[name][reference_slices[name]], msg=name
             )
