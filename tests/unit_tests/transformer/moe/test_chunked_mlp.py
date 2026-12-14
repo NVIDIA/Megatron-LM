@@ -311,3 +311,27 @@ def test_replay_indices_must_match_the_token_count(action):
     rr.clear_indices()
     rr.set_target_indices(_unique_topk_indices(6))
     assert ChunkedRouterReplay(rr, [4, 4], pad_tokens=2).chunk_indices(1).shape == (4, K)
+
+
+def test_replay_sliced_layer_validates_once_across_chunks(monkeypatch):
+    rr = RouterReplay()
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    routes = torch.tensor([[[1, 1], [0, 1]]] * 8)
+    calls = []
+
+    def validate(indices):
+        calls.append(indices)
+        RouterReplay.validate_replay_indices(indices)
+
+    monkeypatch.setattr(rr, "validate_replay_indices", validate)
+    target = routes[:, 1, :]
+    rr.set_target_indices(target)
+    chunks = ChunkedRouterReplay(rr, [2] * 4)
+    for i in range(4):
+        with RouterReplay.replay_indices_for_call(rr, chunks.chunk_indices(i)):
+            rr.get_replay_topk(torch.randn(2, E), K)
+    assert len(calls) == 1 and calls[0] is target
+
+    routes[0, 1, 0] = 1
+    with pytest.raises(ValueError, match="duplicate expert IDs"):
+        chunks.chunk_indices(0)

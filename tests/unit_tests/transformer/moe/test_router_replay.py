@@ -187,21 +187,29 @@ def test_set_replay_data_validation_is_atomic_across_layers():
     assert r2.replay_backward_list == []
 
 
-def test_validate_replay_indices_with_replay_mask_allows_unmasked_placeholders():
-    """Rows delegated to native routing (replay_mask == False) may hold placeholder IDs."""
-    # Row 1 has placeholder [-1, -1] (or [0, 0]) and is not replayed -> allowed.
-    indices = torch.tensor([[0, 1], [-1, -1], [2, 3]], dtype=torch.long)
-    mask = torch.tensor([True, False, True], dtype=torch.bool)
-    RouterReplay.validate_replay_indices(indices, replay_mask=mask)
+def test_inference_indices_revalidated_during_no_grad_replay():
+    rr = RouterReplay()
+    rr.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    with torch.inference_mode():
+        target = torch.tensor([[0, 1]])
+    with torch.no_grad():
+        rr.set_target_indices(target)
+        scores = torch.tensor([[0.2, 0.8]])
+        probs, _ = rr.get_replay_topk(scores, 2)
+        torch.testing.assert_close(probs, scores)
+    with torch.inference_mode():
+        target[0, 0] = 1
+    with torch.no_grad(), pytest.raises(ValueError, match="duplicate expert IDs"):
+        rr.get_replay_topk(scores, 2)
 
-    # Replayed row with duplicate IDs -> rejected even when another row is unmasked.
-    bad_indices = torch.tensor([[1, 1], [-1, -1], [2, 3]], dtype=torch.long)
-    with pytest.raises(ValueError, match=r"duplicate expert IDs.*row 0: \[1, 1\]"):
-        RouterReplay.validate_replay_indices(bad_indices, replay_mask=mask)
 
-    # Mismatched replay_mask shape -> rejected clearly.
-    with pytest.raises(ValueError, match="replay_mask shape"):
-        RouterReplay.validate_replay_indices(indices, replay_mask=torch.tensor([True, False]))
+def test_transpose_cannot_reuse_row_validation():
+    rr = RouterReplay()
+    target = torch.tensor([[0, 1], [0, 1]])
+    rr.set_target_indices(target)
+    with pytest.raises(ValueError, match="duplicate expert IDs"):
+        with RouterReplay.replay_indices_for_call(rr, target.t()):
+            pass
 
 
 def test_duplicate_expert_ids_rejected_via_call_override_and_inplace_mutation():

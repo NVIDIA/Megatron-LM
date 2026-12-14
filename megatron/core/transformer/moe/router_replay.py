@@ -44,9 +44,7 @@ class RouterReplay:
         return [instance for instance in instances if instance.is_mtp_layer == is_mtp_layer]
 
     @staticmethod
-    def validate_replay_indices(
-        topk_indices: torch.Tensor, replay_mask: Optional[torch.Tensor] = None
-    ) -> None:
+    def validate_replay_indices(topk_indices: torch.Tensor) -> None:
         """Validate that replayed token rows contain distinct expert IDs along the last dimension.
 
         Duplicate expert IDs within a single token row (e.g., ``[[1, 1]]`` for ``topk=2``) collapse
@@ -57,22 +55,12 @@ class RouterReplay:
         Args:
             topk_indices (torch.Tensor): Replay expert indices with shape ``[..., topk]`` (e.g.,
                 ``[num_tokens, topk]`` or ``[runs, num_tokens, topk]``).
-            replay_mask (Optional[torch.Tensor]): Optional boolean mask with shape
-                ``topk_indices.shape[:-1]`` indicating which rows are actually replayed. Rows where
-                ``replay_mask`` is False are delegated to native routing and may hold placeholder
-                expert IDs (such as ``[-1, -1]``).
 
         Raises:
-            ValueError: If ``replay_mask`` shape mismatches ``topk_indices.shape[:-1]`` or if any
-                replayed row contains repeated expert IDs.
+            ValueError: If any replayed row contains repeated expert IDs.
         """
         if topk_indices.ndim < 2:
             return
-        if replay_mask is not None and replay_mask.shape != topk_indices.shape[:-1]:
-            raise ValueError(
-                f"replay_mask shape {tuple(replay_mask.shape)} does not match replay leading "
-                f"dimensions {tuple(topk_indices.shape[:-1])}."
-            )
         if topk_indices.numel() == 0 or topk_indices.shape[-1] <= 1:
             return
         if topk_indices.is_cuda and torch.cuda.is_current_stream_capturing():
@@ -83,9 +71,6 @@ class RouterReplay:
         else:
             sorted_indices, _ = torch.sort(topk_indices, dim=-1)
             dup_rows = (sorted_indices[..., 1:] == sorted_indices[..., :-1]).any(dim=-1)
-
-        if replay_mask is not None:
-            dup_rows = dup_rows & replay_mask.to(device=dup_rows.device, dtype=torch.bool)
 
         if bool(dup_rows.any().item()):
             first_bad_coords = tuple(int(c) for c in dup_rows.nonzero(as_tuple=False)[0].tolist())
@@ -238,7 +223,10 @@ class RouterReplay:
 
     def _mark_validated(self, topk_indices: torch.Tensor) -> None:
         """Record ``topk_indices`` at its current version as validated."""
-        if topk_indices.is_cuda and torch.cuda.is_current_stream_capturing():
+        # Inference tensors do not track mutations. Revalidate them on each use.
+        if topk_indices.is_inference() or (
+            topk_indices.is_cuda and torch.cuda.is_current_stream_capturing()
+        ):
             return
         key = id(topk_indices)
 
@@ -253,14 +241,13 @@ class RouterReplay:
         )
 
     def _is_validated(self, topk_indices: torch.Tensor) -> bool:
-        """Return whether ``topk_indices`` (or its base) is validated and unmutated."""
-        for candidate in (topk_indices, topk_indices._base):
-            if candidate is None:
-                continue
-            entry = self._validated_tensor_versions.get(id(candidate))
-            if entry is not None and entry[0]() is candidate and entry[1] == topk_indices._version:
-                return True
-        return False
+        """Only trust the exact tensor. Arbitrary views can regroup the expert IDs."""
+        if topk_indices.is_inference():
+            return False
+        entry = self._validated_tensor_versions.get(id(topk_indices))
+        return (
+            entry is not None and entry[0]() is topk_indices and entry[1] == topk_indices._version
+        )
 
     def _ensure_valid_replay_indices(self, topk_indices: torch.Tensor) -> None:
         """Validate ``topk_indices`` unless this exact unmutated tensor was already validated."""
@@ -537,7 +524,12 @@ class ChunkedRouterReplay:
         """Chunk ``i``'s replay indices, or None when not replaying."""
         if self.indices is None:
             return None
-        return self.indices[self.bounds[i] : self.bounds[i + 1]]
+        # A layer target can itself be a view. Cache the exact row slice, since its
+        # _base may refer to a different tensor. Recheck the parent after mutations.
+        self.replay._ensure_valid_replay_indices(self.indices)
+        chunk = self.indices[self.bounds[i] : self.bounds[i + 1]]
+        self.replay._mark_validated(chunk)
+        return chunk
 
     def after_chunk(self) -> None:
         """Keep the indices the last chunk recorded (a static buffer is reused by the next)."""
