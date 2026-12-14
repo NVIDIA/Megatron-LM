@@ -79,9 +79,9 @@ parameters it adds the memory to the hidden states in FP32 and rounds once. Its 
 per hash head, whereas the DeepSeek-V4.1 module stores one fused table per layer.
 
 The positions of a packed row that hold no token are those after the last document boundary
-and, when the row says how many tokens each document holds, the padding of every document. Only
-a context-parallel row in the contiguous layout says so: its `cu_seqlens_q` counts the tokens
-and its `cu_seqlens_q_padded` holds the positions. The `--sft` path counts the padding at the
+and, when the row says how many tokens each document holds, the padding of every document. For
+contiguous and padded zigzag CP rows, `cu_seqlens_q` counts the tokens and
+`cu_seqlens_q_padded` holds the positions. The `--sft` path counts the padding at the
 end of a row as part of the last document, so its rows have no such position and their padding
 is gated like every position.
 
@@ -97,8 +97,8 @@ It reads whole tables or row shards, including Qwen3.8-Flash-Next's 128
 `ngram_embedding.shard_N.weight` tensors, in numerical shard order. Only the tail rows
 used for divisibility padding are dropped. Conversion holds the output for one layer in
 host memory (about 95.4 GiB of BF16 table weights for Qwen3.8-Flash-Next) and reads
-one source shard at a time. Load a bundle into an initialized module with
-`load_bundle_into_engram`.
+one source shard at a time. Pass the bundle path to `load_bundle_into_engram` before
+building the optimizer. It checks the hash settings and reads this rank's rows via mmap.
 
 ## Configuration
 
@@ -301,7 +301,8 @@ The tables' optimizer state follows the checkpoint format:
   positions. The short convolution takes its left context from the neighboring ranks, so the
   rows of a memory layer must be long enough to hold that context: in one zigzag chunk of an
   unpacked row for a zigzag layer, and in one contiguous slice for a contiguous layer.
-- Packed sequences (THD) are supported through the `--sft` path. Under context parallelism a
+- Packed sequences (THD) on the `--sft` path reset n-gram windows at document boundaries. The paper and Qwen
+  variants convolve across these boundaries. Under context parallelism a
   packed row is split per document in the zigzag layout and like an unpacked row in the
   contiguous one, where documents straddle ranks. The memory and the residual share the
   boundary token IDs and document boundaries even when `--attention-cp-layout` and
