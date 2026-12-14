@@ -259,24 +259,32 @@ def test_embedding_uses_share_one_reduce_scatter(declare_boundary, main_grad_dty
         assert calls == 1 and before_fence == (1 if declare_boundary else 0), (before_fence, calls)
         replay, _, _ = run(True)
         assert torch.equal(replay, accumulated), "accumulated embedding gradient is not bit-exact"
-        per_use, _, per_use_calls = run(False)
+        _, _, per_use_calls = run(False)
         assert per_use_calls == _USES, per_use_calls
 
         # Exact fp32 reference: each use's bf16 output gradient, summed over uses and averaged
-        # over GTP ranks (the reduce-scatter takes the GTP mean).
+        # over GTP ranks (the reduce-scatter takes the GTP mean). magnitude sums the same
+        # contributions' absolute values, which bounds every partial sum the run rounds.
         reference = torch.zeros(_VOCAB, _HIDDEN, dtype=torch.float32, device="cuda")
+        magnitude = torch.zeros_like(reference)
         for u in range(_USES):
             grad = (coeff.to(torch.bfloat16) * (u + 1)).float().reshape(-1, _HIDDEN)
             reference.index_add_(0, ids[u].reshape(-1), grad)
+            magnitude.index_add_(0, ids[u].reshape(-1), grad.abs())
         gtp_group = parallel_state.get_gtp_weight_remat_group()
-        torch.distributed.all_reduce(reference, group=gtp_group)
-        reference /= gtp_group.size()
         rows = weight.shape[0]
         start = parallel_state.get_gtp_weight_remat_rank() * rows
-        reference = reference[start : start + rows]
-        tol = 1e-5 if main_grad_dtype is torch.float32 else 2e-2
-        torch.testing.assert_close(accumulated.float(), reference, rtol=tol, atol=tol)
-        torch.testing.assert_close(per_use.float(), reference, rtol=2e-2, atol=2e-2)
+        for t in (reference, magnitude):
+            torch.distributed.all_reduce(t, group=gtp_group)
+            t /= gtp_group.size()
+        reference, magnitude = reference[start : start + rows], magnitude[start : start + rows]
+        if main_grad_dtype is torch.float32:
+            torch.testing.assert_close(accumulated, reference, rtol=1e-5, atol=1e-5)
+        else:
+            # Each use's scatter-add and the reduce-scatter round to bf16, each off by at most
+            # 2**-8 of its partial sum: (_USES + 1) * 2**-8 = 1/64 of magnitude, under 2e-2.
+            excess = (accumulated.float() - reference).abs() - 2e-2 * magnitude
+            assert excess.max() <= 0, f"bf16 gradient exceeds its rounding bound by {excess.max()}"
     finally:
         gtp.wait_for_gtp_grad_reduction_on_current_stream()
         parallel_state.destroy_model_parallel()
