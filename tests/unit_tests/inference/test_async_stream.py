@@ -94,3 +94,14 @@ class TestAsyncStream:
         await s.aclose()
         assert [item async for item in s] == []
         assert called == [True]
+
+
+async def test_finished_stream_stays_exhausted():
+    stream = AsyncStream(request_id=12, cancel=lambda: pytest.fail("unexpected cancellation"))
+    stream.put("queued")
+    stream.finish()
+    assert await stream.__anext__() == "queued"
+    with pytest.raises(StopAsyncIteration):
+        await stream.__anext__()
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(stream.__anext__(), timeout=1)

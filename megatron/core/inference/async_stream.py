@@ -31,6 +31,7 @@ class AsyncStream(Generic[T]):
         self._cancel = cancel
         self._queue: asyncio.Queue = asyncio.Queue()
         self._finished = False
+        self._exhausted = False
         self._cancelled = False
         self._loop = get_asyncio_loop(loop)
 
@@ -62,6 +63,10 @@ class AsyncStream(Generic[T]):
         return self
 
     async def __anext__(self) -> T:
+        # finish() can run before queued items are delivered to the event loop.
+        # Only consuming the sentinel exhausts the iterator.
+        if self._exhausted:
+            raise StopAsyncIteration
         try:
             result = await self._queue.get()
         except asyncio.CancelledError:
@@ -71,7 +76,8 @@ class AsyncStream(Generic[T]):
             await self.aclose()
             raise
         if self._is_raisable(result):
-            if result == STOP_ITERATION:
+            if result is STOP_ITERATION:
+                self._exhausted = True
                 raise StopAsyncIteration
             raise result
         return result
