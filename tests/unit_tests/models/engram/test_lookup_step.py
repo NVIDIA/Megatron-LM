@@ -45,13 +45,14 @@ def _module(
     tp_group=None,
     cp_group=None,
     cp_layout=None,
+    layer_ids=(1, 2),
 ):
     artifact = tmp_path / "map.json"
     if not artifact.exists():
-        write_tokenizer_map(artifact, vocab_size=32, layer_ids=(1, 2))
+        write_tokenizer_map(artifact, vocab_size=32, layer_ids=layer_ids)
     engram_config = EngramConfig(
         global_vocab_sizes=(17, 19),
-        layer_ids=(1, 2),
+        layer_ids=layer_ids,
         max_ngram_order=3,
         num_hash_heads=2,
         memory_dim=8,
@@ -428,7 +429,8 @@ def test_prefetch_preserves_packed_gradients_and_microbatch_order(tmp_path, vari
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA stream handoff")
 @pytest.mark.parametrize("recompute", [False, True])
-def test_hybrid_prefetch_looks_up_once_before_compute(tmp_path, recompute, monkeypatch):
+@pytest.mark.parametrize("layer_ids", [(2,), (2, 4)])
+def test_hybrid_prefetch_looks_up_once_before_compute(tmp_path, recompute, layer_ids, monkeypatch):
     """Check the production schedule and checkpoint replay with two different batches."""
     from threading import Event
 
@@ -438,7 +440,7 @@ def test_hybrid_prefetch_looks_up_once_before_compute(tmp_path, recompute, monke
         def forward(self, hidden_states, **kwargs):
             if self.engram is None:
                 calls.append("compute")
-                if not recompute:
+                if len(layer_ids) == 1 and not recompute:
                     assert submitted.wait(10)
                     computing.set()
                 return hidden_states.sin(), None
@@ -452,40 +454,48 @@ def test_hybrid_prefetch_looks_up_once_before_compute(tmp_path, recompute, monke
                 None,
             )
 
-    module = _module(tmp_path, layer_number=2).cuda()
+    memories = torch.nn.ModuleList(
+        _module(tmp_path, layer_number=i, layer_ids=layer_ids).cuda() for i in layer_ids
+    )
     cfg = dict(recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1)
-    module.engram_config.overlap_lookup = True
-    layers = [Layer(1), Layer(2, engram=module)]
-    stack = _make_stack(layers, "**", **(cfg if recompute else {}))
-    old_lookup = module.lookup
+    layers = []
+    for memory in memories:
+        memory.engram_config.overlap_lookup = True
+        layers.extend((Layer(memory.layer_number - 1), Layer(memory.layer_number, engram=memory)))
+    stack = _make_stack(layers, "*" * len(layers), **(cfg if recompute else {}))
+    old_lookup = Engram.lookup
     calls = []
     computing, submitted = Event(), Event()
 
-    def lookup(*args, **kwargs):
-        calls.append("lookup")
-        # Check concurrent dispatch without relying on the order of two host threads.
-        if not recompute and not computing.is_set():
+    def lookup(memory, *args, **kwargs):
+        # A single lookup can still submit concurrently with the first layer.
+        if len(layer_ids) == 1 and not recompute and not computing.is_set():
             submitted.set()
             assert computing.wait(10)
-        return old_lookup(*args, **kwargs)
+        result = old_lookup(memory, *args, **kwargs)
+        calls.append(memory.layer_number)
+        return result
 
-    monkeypatch.setattr(module, "lookup", lookup)
+    monkeypatch.setattr(Engram, "lookup", lookup)
     for seed in (5, 13):
         ids, hidden = _inputs(seed=seed)
         ids, hidden = ids.cuda(), hidden.cuda().requires_grad_()
         computing.set()
-        expected = module(hidden.sin(), ids, add_to_hidden_states=True)
-        grads = _gradients(module, expected, hidden)
+        expected = hidden
+        for memory in memories:
+            expected = memory(expected.sin(), ids, add_to_hidden_states=True)
+        grads = _gradients(memories, expected, hidden)
         calls.clear()
         computing.clear()
         submitted.clear()
         got = stack(hidden, attention_mask=None, input_ids=ids)
-        assert sorted(calls) == ["compute", "lookup"]
+        if len(layer_ids) > 1:
+            assert calls[: len(layer_ids)] == list(layer_ids)
         assert torch.equal(got, expected)
-        for actual, ref in zip(_gradients(module, got, hidden), grads):
+        for actual, ref in zip(_gradients(memories, got, hidden), grads, strict=True):
             torch.testing.assert_close(actual, ref, rtol=1e-12, atol=1e-14)
-        assert calls.count("lookup") == 1
-        assert calls.count("compute") == 1 + int(recompute)
+        assert [call for call in calls if call != "compute"] == list(layer_ids)
+        assert calls.count("compute") == len(layer_ids) * (1 + int(recompute))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA stream handoff")

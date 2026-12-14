@@ -372,8 +372,11 @@ checkpointing retains the retrieved rows and passes them into the checkpoint, so
 repeats fusion without fetching rows again. This can increase activation memory.
 
 For dense TP1/CP1/PP1 stacks without custom layers or pending parameter publication,
-one worker submits the stage’s lookups in order, so dynamic request counts can be read
-while launching compute. Other layouts submit one ahead on the caller thread. Overlap depends on the
+one worker submits the stage’s lookups in order. With multiple Engram layers on the
+stage, the worker submits all local lookups as a batch before the host starts launching
+model compute. Each layer waits on its own CUDA event at fusion. A single lookup
+can still be submitted concurrently with compute.
+Other layouts submit one ahead on the caller thread. Overlap depends on the
 work available before fusion. CUDA graph capture and symmetric MXFP8 are unsupported
 with this option. Backward follows the original autograd edges.
 
