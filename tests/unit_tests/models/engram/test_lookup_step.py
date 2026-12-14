@@ -7,6 +7,9 @@
 the result to ``forward``. The two calls must then be the one call, bit for bit, in the output
 and in every gradient.
 
+The lookup needs no hidden states, which also makes the context-parallel layouts checkable in
+one process: each rank's lookup, with the token all-gather replaced by the row it would return,
+must hold the rows of that rank's positions of the full row.
 """
 
 import pytest
@@ -16,12 +19,15 @@ from megatron.core import tensor_parallel
 from megatron.core.models.engram import engram as engram_module
 from megatron.core.models.engram import hashing as hashing_module
 from megatron.core.models.engram.config import EngramConfig
+from megatron.core.models.engram.cp_layout import select_contiguous, select_zigzag
 from megatron.core.models.engram.engram import Engram, EngramLookupResult
 from megatron.core.models.engram.variants import GATED_FUSION
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel import random as tensor_parallel_random
 
-from ._test_utils import make_module_config, make_pg_collection, write_tokenizer_map
+from ._test_utils import make_module_config, make_pg_collection
+from ._test_utils import packed_seq_params as tagged_packed_seq_params
+from ._test_utils import write_tokenizer_map
 
 _HIDDEN_SIZE = 8
 _SEQUENCE = 24
@@ -38,6 +44,7 @@ def _module(
     sequence_parallel=False,
     tp_group=None,
     cp_group=None,
+    cp_layout=None,
 ):
     artifact = tmp_path / "map.json"
     if not artifact.exists():
@@ -55,6 +62,8 @@ def _module(
         variant=variant,
     )
     config = make_module_config(num_streams=num_streams, sequence_parallel=sequence_parallel)
+    if cp_layout is not None:
+        config.linear_cp_layout = cp_layout
     torch.manual_seed(100 + layer_number)
     module = Engram(
         config=config,
@@ -288,3 +297,106 @@ def test_lookup_length_follows_sequence_parallelism(tmp_path, monkeypatch):
     # Not sliced without sequence parallelism, whatever the tensor-parallel size.
     module = _module(tmp_path, tp_group=_Group(tp_size, 1))
     assert torch.equal(module.lookup(tokens).memory, reference)
+
+
+def _document_rows(layout):
+    """Positions and token counts of the documents of a packed row of ``_SEQUENCE`` positions."""
+    positions = torch.tensor([0, 7, 19, _SEQUENCE - 3], dtype=torch.int32)
+    if layout == "packed":
+        return positions, None
+    # The documents hold 2, 1 and 1 tokens less than the positions they occupy.
+    padding = torch.tensor([2, 1, 1], dtype=torch.int32)
+    return positions, torch.cat((positions[:1], (positions.diff() - padding).cumsum(0)))
+
+
+@pytest.mark.parametrize("variant", ["deepseek", "deepseek_v41"])
+@pytest.mark.parametrize("layout", ["unpacked", "packed", "packed_padded_documents"])
+@pytest.mark.parametrize("cp_size", [2, 4])
+def test_contiguous_cp_lookup_holds_the_rows_of_each_rank(
+    tmp_path, monkeypatch, cp_size, layout, variant
+):
+    """Each rank's lookup in the contiguous layout against the lookup of the full row.
+
+    A packed row is split like an unpacked one, so its documents straddle the ranks, and a hash
+    window reads the tokens of the previous rank. A row that pads its documents carries their
+    token counts in ``cu_seqlens_q`` and their positions in ``cu_seqlens_q_padded``; the windows
+    follow the positions, and the positions of the padding hold no token.
+    """
+    _patch_groups(monkeypatch)
+    batch_size = 2 if layout == "unpacked" else 1
+    tokens, _ = _inputs(batch_size=batch_size)
+    local = _SEQUENCE // cp_size
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather",
+        lambda parts, tensor, group: [
+            part.copy_(tokens[:, rank * local : (rank + 1) * local])
+            for rank, part in enumerate(parts)
+        ],
+    )
+
+    packed_seq_params = reference_packed_seq_params = None
+    holds_token = torch.ones(_SEQUENCE, dtype=torch.bool)
+    if layout != "unpacked":
+        positions, token_counts = _document_rows(layout)
+        holds_token[positions[-1] :] = False
+        if token_counts is not None:
+            for start, count in zip(positions[:-1].tolist(), token_counts.diff().tolist()):
+                holds_token[start + count : positions[positions > start][0]] = False
+        packed_seq_params = tagged_packed_seq_params(
+            qkv_format="thd",
+            cu_seqlens_q=positions if token_counts is None else token_counts,
+            cu_seqlens_q_padded=None if token_counts is None else positions,
+            cp_partition_mode="contiguous",
+        )
+        reference_packed_seq_params = PackedSeqParams(qkv_format="thd", cu_seqlens_q=positions)
+    reference = _module(tmp_path, variant).lookup(tokens, reference_packed_seq_params)
+
+    for cp_rank in range(cp_size):
+        module = _module(
+            tmp_path, variant, cp_group=_Group(cp_size, cp_rank), cp_layout="contiguous"
+        )
+        assert module.cp_layout == "contiguous"
+        rows = slice(cp_rank * local, (cp_rank + 1) * local)
+        result = module.lookup(tokens[:, rows], packed_seq_params)
+        assert torch.equal(result.memory, reference.memory[rows])
+        if variant == "deepseek_v41" and layout != "unpacked":
+            assert torch.equal(result.valid.flatten(), holds_token[rows])
+        else:
+            assert result.valid is None
+
+
+@pytest.mark.parametrize("layout", ["unpacked", "packed"])
+def test_zigzag_cp_lookup_holds_the_rows_of_each_rank(tmp_path, monkeypatch, layout):
+    """The zigzag layout through the same stand-ins, so the two layouts share one check."""
+    from megatron.core.models.engram.cp_layout import thd_partition_index
+
+    _patch_groups(monkeypatch)
+    cp_size = 2
+    batch_size = 2 if layout == "unpacked" else 1
+    tokens, _ = _inputs(batch_size=batch_size)
+    packed_seq_params = _packed(8, _SEQUENCE) if layout == "packed" else None
+
+    def shard(tensor, cp_rank, sequence_dim):
+        if packed_seq_params is None:
+            return select_zigzag(tensor, cp_size, cp_rank, sequence_dim)
+        index = thd_partition_index(packed_seq_params.cu_seqlens_q, cp_size, cp_rank)
+        return tensor.index_select(sequence_dim, index)
+
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather",
+        lambda parts, tensor, group: [
+            part.copy_(shard(tokens, rank, 1)) for rank, part in enumerate(parts)
+        ],
+    )
+    reference = _module(tmp_path).lookup(tokens, packed_seq_params)
+    for cp_rank in range(cp_size):
+        module = _module(tmp_path, cp_group=_Group(cp_size, cp_rank))
+        assert module.cp_layout == "zigzag"
+        result = module.lookup(shard(tokens, cp_rank, 1), packed_seq_params)
+        assert torch.equal(result.memory, shard(reference.memory, cp_rank, 0))
+        # The contiguous slice of the same rank holds other rows.
+        assert not torch.equal(
+            result.memory, select_contiguous(reference.memory, cp_size, cp_rank, 0)
+        )

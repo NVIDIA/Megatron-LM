@@ -17,6 +17,7 @@ from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.engram import apply_engram_to_hybrid_stack_spec
 from megatron.core.models.engram.config import EngramConfig
+from megatron.core.models.engram.cp_layout import resolve_layer_cp_layout
 from megatron.core.models.engram.engram import Engram
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, validate_segment_layers
@@ -35,6 +36,7 @@ from megatron.core.transformer.transformer_layer import TransformerLayer, Transf
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 from megatron.training.engram import validate_engram_training_config
 
+from ._test_utils import packed_seq_params as tagged_packed_seq_params
 from ._test_utils import write_tokenizer_map
 
 # The hybrid stack specs hold Transformer Engine modules, which the composition copies.
@@ -789,3 +791,144 @@ def test_hybrid_model_rejects_engram_without_a_composed_stack_spec(monkeypatch, 
         _hybrid_model(
             monkeypatch, config, single_rank_groups, hybrid_layer_pattern=Symbols.ATTENTION * 2
         )
+
+
+class _SizedGroup:
+    """A stand-in process group that only answers ``size()``."""
+
+    def __init__(self, size) -> None:
+        self._size = size
+
+    def size(self):
+        return self._size
+
+
+@pytest.mark.parametrize("full_recompute", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "global_layout, attention_layout",
+    [("contiguous", "zigzag"), ("zigzag", "contiguous"), ("contiguous", "contiguous")],
+)
+def test_mixed_stack_hands_engram_layers_their_layout(
+    monkeypatch, full_recompute, packed, global_layout, attention_layout
+):
+    """Both eager and checkpointed layers get boundary-layout IDs and packed metadata."""
+    monkeypatch.setattr(
+        tensor_parallel,
+        "checkpoint",
+        lambda function, _distribute_saved_activations, *args, tp_group=None: function(*args),
+    )
+
+    recompute = (
+        dict(recompute_granularity="full", recompute_method="uniform", recompute_num_layers=3)
+        if full_recompute
+        else {}
+    )
+    config = _transformer_config(
+        num_layers=3,
+        global_cp_layout=global_layout,
+        linear_attention_cp_layout="zigzag",
+        attention_cp_layout=attention_layout,
+        **recompute,
+    )
+    # Attention, MoE, MLP.
+    layer_configs = validate_segment_layers("*E-", config)
+    layers = [
+        _RecordingLayer(layer_number=index + 1, engram=_MemoryStub(), config=layer_config)
+        for index, layer_config in enumerate(layer_configs)
+    ]
+    one = _SizedGroup(1)
+    with mock.patch("megatron.core.models.hybrid.hybrid_block.build_module", side_effect=layers):
+        stack = HybridStack(
+            config=config,
+            # build_module is replaced, so the specs only have to be configured.
+            submodules=HybridStackSubmodules(
+                attention_layer=IdentityOp, mlp_layer=IdentityOp, moe_layer=IdentityOp
+            ),
+            layer_config_list=layer_configs,
+            post_process=False,
+            post_layer_norm=False,
+            pg_collection=SimpleNamespace(pp=one, tp=one, cp=_SizedGroup(2), tp_cp=None),
+        )
+    assert stack.boundary_layout == global_layout
+    assert all(resolve_layer_cp_layout(layer.config) == global_layout for layer in layers)
+    layouts = {global_layout, attention_layout}
+
+    input_ids = torch.arange(8).view(2, 4)
+    packed_seq_params_by_layout = None
+    if packed:
+        cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
+        # The batch split builds the metadata of the layouts the stack runs in, and a plan
+        # that converts between them when there are two.
+        packed_seq_params_by_layout = {
+            layout: tagged_packed_seq_params(
+                qkv_format="thd", cu_seqlens_q=cu_seqlens, cp_partition_mode=layout
+            )
+            for layout in layouts
+        }
+    HybridStack.forward(
+        stack,
+        hidden_states=torch.randn(4, 2, 8),
+        attention_mask=None,
+        input_ids=input_ids,
+        packed_seq_params=packed_seq_params_by_layout[global_layout] if packed else None,
+        packed_seq_params_by_layout=packed_seq_params_by_layout,
+        cp_layout_plan=object() if packed and len(layouts) > 1 else None,
+    )
+    for layer in layers:
+        call = layer.calls[0]
+        assert call["input_ids"] is input_ids
+        if packed:
+            params = call["packed_seq_params"]
+            assert params.cp_partition_mode == global_layout
+            assert params.cu_seqlens_q is packed_seq_params_by_layout[global_layout].cu_seqlens_q
+            if len(layouts) > 1:
+                assert (
+                    params.cp_layout_views.get(attention_layout).cp_partition_mode
+                    == attention_layout
+                )
+        else:
+            assert call["packed_seq_params"] is None
+
+
+@pytest.mark.parametrize("memory_on_attention", [False, True])
+def test_mixed_stack_keeps_boundary_token_ids_for_memory_and_hash_routing(memory_on_attention):
+    """The same CP-local row goes to the memory and hash router, skipping plain MLPs."""
+    config = _transformer_config(
+        num_layers=3, global_cp_layout="contiguous", attention_cp_layout="zigzag"
+    )
+    # Attention, MoE, MLP.
+    layer_configs = validate_segment_layers("*E-", config)
+    layers = [
+        _RecordingLayer(layer_number=index + 1, config=layer_config)
+        for index, layer_config in enumerate(layer_configs)
+    ]
+    if memory_on_attention:
+        layers[0].engram = _MemoryStub()
+    layers[1].mlp = SimpleNamespace(router=SimpleNamespace(is_hash_layer=True))
+    one = _SizedGroup(1)
+    with mock.patch("megatron.core.models.hybrid.hybrid_block.build_module", side_effect=layers):
+        stack = HybridStack(
+            config=config,
+            # build_module is replaced, so the specs only have to be configured.
+            submodules=HybridStackSubmodules(
+                attention_layer=IdentityOp, mlp_layer=IdentityOp, moe_layer=IdentityOp
+            ),
+            layer_config_list=layer_configs,
+            post_process=False,
+            post_layer_norm=False,
+            pg_collection=SimpleNamespace(pp=one, tp=one, cp=_SizedGroup(2), tp_cp=None),
+        )
+    assert stack.boundary_layout == "contiguous"
+
+    input_ids = torch.arange(8).view(2, 4)
+    HybridStack.forward(
+        stack, hidden_states=torch.randn(4, 2, 8), attention_mask=None, input_ids=input_ids
+    )
+    attention_call, moe_call, mlp_call = (layer.calls[0] for layer in layers)
+    assert moe_call["input_ids"] is input_ids
+    assert "input_ids" not in mlp_call
+    if memory_on_attention:
+        assert attention_call["input_ids"] is input_ids
+    else:
+        assert "input_ids" not in attention_call
