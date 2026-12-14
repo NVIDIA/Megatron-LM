@@ -10,14 +10,14 @@
 # Both are licensed under the Apache License, Version 2.0
 # (http://www.apache.org/licenses/LICENSE-2.0).
 
-"""Faithful standard-residual and native-mHC Engram module."""
+"""Standard-residual and native-mHC Engram module."""
 
 from __future__ import annotations
 
 import logging
 import math
 from collections.abc import Callable, Iterable
-from typing import Any, TypedDict, Unpack
+from typing import Any, NamedTuple, TypedDict, Unpack
 
 import torch
 import torch.nn.functional as F
@@ -43,6 +43,23 @@ from .distributed_embedding import EPShardedMultiTableEmbedding
 from .hashing import build_ngram_hashes, slice_hashes_for_sequence_parallel
 
 logger = logging.getLogger(__name__)
+
+
+class EngramLookupResult(NamedTuple):
+    """What :meth:`Engram.lookup` hands to :meth:`Engram.forward` for one microbatch.
+
+    ``memory`` holds the looked-up rows of this rank's positions, ``[S_local, B,
+    total_memory_dim]`` in the table dtype, and carries the gradient edge to the tables.
+    ``valid`` marks the positions that hold a token (``[1, S_local, 1]``), or is None for an
+    unpacked row and for a fusion that does not gate on it. ``cu_seqlens`` holds the positions
+    of the documents of a packed row, or None for an unpacked one; the short convolution splits
+    a context-parallel row by them. No field has a default, so a result that is rebuilt from
+    its tensors cannot drop one.
+    """
+
+    memory: Tensor
+    valid: Tensor | None
+    cu_seqlens: Tensor | None
 
 
 class _SequenceParallelConvHalo(torch.autograd.Function):
@@ -332,7 +349,7 @@ class _ContextParallelConvHalo(torch.autograd.Function):
 
 
 class Engram(MegatronModule):
-    """DeepSeek Engram injection for one selected global transformer layer."""
+    """N-gram memory and residual fusion for one global layer."""
 
     tokenizer_remap: Tensor | None
     hash_multipliers: Tensor
@@ -362,7 +379,7 @@ class Engram(MegatronModule):
                 "tokenizer_remap", engram_config.tokenizer_remap.to(device=device), persistent=False
             )
         else:
-            # The qwen variant hashes raw token IDs directly.
+            # This addressing policy hashes raw token IDs.
             self.tokenizer_remap = None
         self.register_buffer(
             "hash_multipliers",
@@ -389,6 +406,29 @@ class Engram(MegatronModule):
             for table in self.embedding.tables:
                 table.weight.requires_grad_(False)
         factory_kwargs: _FactoryKwargs = {"device": device, "dtype": config.params_dtype}
+        self._build_gated_conv_fusion(factory_kwargs)
+
+        if self.config.sequence_parallel:
+            # Under SP every TP rank sees a distinct sequence slice, so all Engram gradients
+            # need a TP sum. Sparse tables are already marked in EPShardedEmbeddingTable and are
+            # reduced on a dedicated unflattened path; mark only the dense parameters here.
+            for parameter in self.parameters():
+                if not getattr(parameter, "is_engram_embedding", False):
+                    setattr(parameter, "sequence_parallel", True)
+        self._log_allocation()
+
+    def _init_projection(self, projection: nn.Linear) -> None:
+        if self.config.perform_initialization:
+            init_method = self.config.init_method
+            if init_method is None:
+                raise ValueError("Engram projection initialization requires an init_method.")
+            init_method(projection.weight)
+        if projection.bias is not None:
+            nn.init.zeros_(projection.bias)
+
+    def _build_gated_conv_fusion(self, factory_kwargs: _FactoryKwargs) -> None:
+        """Build the projections, group norms and short convolution of Engram and PLE."""
+        config, engram_config = self.config, self.engram_config
         # Official Qwen PLE layout: one fused key projection over all residual streams, one
         # shared value projection, and one group RMSNorm per role. This is mathematically
         # identical to per-stream projections/norms and maps 1:1 onto the HF weights. The
@@ -421,8 +461,10 @@ class Engram(MegatronModule):
             dilation=dilation,
             **factory_kwargs,
         )
-        self._initialize_dense_parameters()
-        self._log_allocation()
+
+        self._init_projection(self.value_projection)
+        self._init_projection(self.key_projection)
+        nn.init.zeros_(self.short_conv.weight)
 
     @property
     def local_sparse_parameter_count(self) -> int:
@@ -433,28 +475,6 @@ class Engram(MegatronModule):
     def global_sparse_parameter_count(self) -> int:
         """Global logical sparse-table parameter count."""
         return self.embedding.global_parameter_count
-
-    def _initialize_dense_parameters(self) -> None:
-        if self.config.perform_initialization:
-            init_method = self.config.init_method
-            if init_method is None:
-                raise ValueError("Engram projection initialization requires an init_method.")
-            init_method(self.value_projection.weight)
-            init_method(self.key_projection.weight)
-        with torch.no_grad():
-            if self.value_projection.bias is not None:
-                self.value_projection.bias.zero_()
-            if self.key_projection.bias is not None:
-                self.key_projection.bias.zero_()
-            self.short_conv.weight.zero_()
-
-        if self.config.sequence_parallel:
-            # Under SP every TP rank sees a distinct sequence slice, so all Engram gradients
-            # need a TP sum. Sparse tables are already marked in EPShardedEmbeddingTable and are
-            # reduced on a dedicated unflattened path; mark only the dense parameters here.
-            for parameter in self.parameters():
-                if not getattr(parameter, "is_engram_embedding", False):
-                    setattr(parameter, "sequence_parallel", True)
 
     def _log_allocation(self) -> None:
         """Emit one machine-readable ownership record per instantiated module and rank."""
@@ -593,30 +613,37 @@ class Engram(MegatronModule):
             dim=0,
         )
 
-    def forward(
+    def lookup(
         self,
-        hidden_states: Tensor,
         input_ids: Tensor,
         packed_seq_params: PackedSeqParams | None = None,
-    ) -> Tensor:
-        """Return an Engram residual with the same standard or mHC layout as input.
+        *,
+        local_sequence_length: int | None = None,
+    ) -> EngramLookupResult:
+        """Hash the token IDs and look up this rank's rows: the first step of :meth:`forward`.
 
-        ``packed_seq_params`` carries the packed (THD) document boundaries. It is only used to
-        stop an n-gram window from reaching back into the previous document of the same row;
-        the causal convolution deliberately still mixes across the boundary, matching both
-        published reference implementations.
+        :meth:`forward` runs this step itself unless it is handed the result, so a caller that
+        wants the lookup ahead of the fusion, for instance in front of a region it recomputes,
+        calls this method and passes the result on with ``forward(..., lookup=result)``.
 
-        The residual has the dtype of the hidden states, except when they are wider than the
-        dense Engram parameters (BF16 parameters under ``fp32_residual_connection``): it then
-        has the parameter dtype, and the caller's add promotes it to that of the hidden states.
+        ``input_ids`` is this rank's ``[B, S]`` token row in the layer's context-parallel
+        layout, not sliced over the tensor-parallel group, and ``packed_seq_params`` describes
+        the packed row as in :meth:`forward`. ``local_sequence_length`` is the length of the
+        hidden states the result is fused into; left out, it is the row length, divided by the
+        tensor-parallel size under sequence parallelism. The result holds everything the fusion
+        needs from the row, so ``forward`` takes it alone.
+
+        The result carries the gradient edge to the tables, and the lookup is a collective over
+        the ranks that share the tables. So every result must be made with gradients enabled
+        when the tables train, and be consumed by exactly one :meth:`forward`, the same one on
+        every rank, with the calls in the same order on every rank.
         """
-        if hidden_states.ndim != 3:
-            raise ValueError(f"Engram hidden_states must be [S,B,H], got {hidden_states.shape}.")
-        expected_hidden = self.num_streams * self.hidden_size
-        if hidden_states.shape[-1] != expected_hidden:
-            raise ValueError(
-                f"Engram expected hidden width {expected_hidden}, got {hidden_states.shape[-1]}."
-            )
+        if local_sequence_length is None:
+            # The hidden states are sliced over TP under sequence parallelism; the row is not.
+            local_sequence_length = input_ids.shape[1]
+            tp_size = get_pg_size(self.tp_group)
+            if self.config.sequence_parallel and tp_size > 1:
+                local_sequence_length //= tp_size
 
         row_cu_seqlens = _row_cu_seqlens(packed_seq_params)
         message = "engram.hash"
@@ -644,17 +671,7 @@ class Engram(MegatronModule):
                 reset_at_boundary=self.engram_config.variant_spec.resets_windows_at_boundary_token,
                 cu_seqlens=row_cu_seqlens,
             )
-            if cp_size > 1:
-                if row_cu_seqlens is not None:
-                    index = thd_partition_index(row_cu_seqlens, cp_size, get_pg_rank(self.cp_group))
-                    hash_ids = hash_ids.index_select(1, index)
-                else:
-                    hash_ids = select_zigzag(
-                        hash_ids, cp_size, get_pg_rank(self.cp_group), sequence_dim=1
-                    )
-            hash_ids = slice_hashes_for_sequence_parallel(
-                hash_ids, hidden_states.shape[0], self.tp_group
-            )
+            hash_ids = self._select_local_positions(hash_ids, row_cu_seqlens, local_sequence_length)
         finally:
             nvtx_range_pop(message)
 
@@ -664,6 +681,56 @@ class Engram(MegatronModule):
             memory = self.embedding(hash_ids).flatten(start_dim=-2).transpose(0, 1).contiguous()
         finally:
             nvtx_range_pop(message)
+        return EngramLookupResult(memory, None, row_cu_seqlens)
+
+    def forward(
+        self,
+        hidden_states: Tensor,
+        input_ids: Tensor | None = None,
+        packed_seq_params: PackedSeqParams | None = None,
+        add_to_hidden_states: bool = False,
+        *,
+        lookup: EngramLookupResult | None = None,
+    ) -> Tensor:
+        """Return an Engram residual with the same standard or mHC layout as input.
+
+        ``packed_seq_params`` carries the packed (THD) document boundaries, as positions of
+        the row. They stop an n-gram window from reaching back into the previous document of the
+        same row; the causal convolution deliberately still mixes across the boundary, matching
+        the reference implementation. With add_to_hidden_states, add the residual in
+        the hidden dtype.
+
+        Without it the residual has the dtype of the hidden states, except in the ``gated_conv``
+        fusion when they are wider than the dense Engram parameters (BF16 parameters under
+        ``fp32_residual_connection``): it then has the parameter dtype, and adding it promotes
+        it to that of the hidden states.
+
+        ``lookup`` takes the result of an earlier :meth:`lookup` call for the same microbatch;
+        ``input_ids`` and ``packed_seq_params`` are then unused. Without it the lookup runs
+        here, which is the same computation in one call.
+        """
+        if hidden_states.ndim != 3:
+            raise ValueError(f"Engram hidden_states must be [S,B,H], got {hidden_states.shape}.")
+        expected_hidden = self.num_streams * self.hidden_size
+        if hidden_states.shape[-1] != expected_hidden:
+            raise ValueError(
+                f"Engram expected hidden width {expected_hidden}, got {hidden_states.shape[-1]}."
+            )
+
+        if lookup is None:
+            if input_ids is None:
+                raise ValueError("Engram needs input_ids, or the result of an earlier lookup().")
+            lookup = self.lookup(
+                input_ids, packed_seq_params, local_sequence_length=hidden_states.shape[0]
+            )
+        if lookup.memory.shape[:2] != hidden_states.shape[:2]:
+            raise ValueError(
+                "Engram lookup result does not match the hidden states: looked up "
+                f"[S,B]={tuple(lookup.memory.shape[:2])}, "
+                f"hidden states {tuple(hidden_states.shape[:2])}."
+            )
+
+        memory = lookup.memory
         streams = hidden_states.view(
             hidden_states.shape[0], hidden_states.shape[1], self.num_streams, self.hidden_size
         )
@@ -679,7 +746,7 @@ class Engram(MegatronModule):
                 # Hidden states wider than the parameters (BF16 parameters under
                 # fp32_residual_connection) are normalized in their own dtype and the query is
                 # then rounded, so the gate and the convolution run in the parameter dtype.
-                # The caller adds their result to the hidden states, which keep their dtype.
+                # Their result is added to the hidden states, which keep their dtype.
                 query = query.to(parameter_dtype)
             query = query.view_as(streams)
             score = (key * query).sum(dim=-1) / math.sqrt(self.hidden_size)
@@ -692,7 +759,25 @@ class Engram(MegatronModule):
         message = "engram.short-conv"
         nvtx_range_push(message)
         try:
-            output = value + self._short_convolution(value, row_cu_seqlens)
+            output = value + self._short_convolution(value, lookup.cu_seqlens)
         finally:
             nvtx_range_pop(message)
-        return output.reshape(hidden_states.shape)
+        output = output.reshape(hidden_states.shape)
+        return hidden_states + output if add_to_hidden_states else output
+
+    def _select_local_positions(
+        self, tensor: Tensor, cu_seqlens: Tensor | None, local_sequence_length: int
+    ) -> Tensor:
+        """Select this rank's positions of a ``[B, S_global, ...]`` tensor.
+
+        The context-parallel step inverts :func:`_gather_tokens_across_cp`; the
+        sequence-parallel slice follows it.
+        """
+        cp_size = get_pg_size(self.cp_group)
+        if cp_size > 1:
+            cp_rank = get_pg_rank(self.cp_group)
+            if cu_seqlens is not None:
+                tensor = tensor.index_select(1, thd_partition_index(cu_seqlens, cp_size, cp_rank))
+            else:
+                tensor = select_zigzag(tensor, cp_size, cp_rank, sequence_dim=1)
+        return slice_hashes_for_sequence_parallel(tensor, local_sequence_length, self.tp_group)

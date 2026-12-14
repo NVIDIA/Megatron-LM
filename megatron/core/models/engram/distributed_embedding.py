@@ -130,6 +130,33 @@ def get_contiguous_row_range(global_rows: int, rank: int, world_size: int) -> tu
     return start, start + local_rows
 
 
+def row_owners_and_offsets(
+    embedding: EPShardedMultiTableEmbedding, rows: Tensor, table_ids: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Invert the balanced partition of get_contiguous_row_range for each request."""
+    base = embedding.table_row_base.index_select(0, table_ids)
+    remainder = embedding.table_row_remainder.index_select(0, table_ids)
+    # The first remainder shards own an extra row. Later shards may be empty.
+    large = (base + 1) * remainder
+    owners = torch.where(
+        rows < large, rows // (base + 1), remainder + (rows - large) // base.clamp_min(1)
+    )
+    return owners, rows - (owners * base + torch.minimum(owners, remainder))
+
+
+def group_row_requests(
+    embedding: EPShardedMultiTableEmbedding, rows: Tensor, table_ids: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return owner-sorted (table, local row) pairs, their order and flat owner/table bins."""
+    owners, local_rows = row_owners_and_offsets(embedding, rows, table_ids)
+    order = torch.argsort(owners, stable=True)
+    requests = torch.stack(
+        (table_ids.index_select(0, order), local_rows.index_select(0, order)), dim=-1
+    )
+    buckets = owners.index_select(0, order) * len(embedding.tables) + requests[:, 0]
+    return requests, order, buckets
+
+
 class EPShardedEmbeddingTable(MegatronModule):
     """One prime-sized embedding table sharded over an explicit EP group."""
 
@@ -374,31 +401,11 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         message = "engram.lookup.owner-map"
         nvtx_range_push(message)
         try:
-            # Balanced contiguous partition: ranks below `remainder` own `base + 1` rows and the
-            # rest own `base`, so the owner of a global row follows in O(1) per request.
-            base = self.table_row_base.index_select(0, table_ids)
-            remainder = self.table_row_remainder.index_select(0, table_ids)
-            large_region_end = (base + 1) * remainder
-            owners = torch.where(
-                rows < large_region_end,
-                rows // (base + 1),
-                remainder + (rows - large_region_end) // base.clamp_min(1),
-            )
-            owner_starts = owners * base + torch.minimum(owners, remainder)
-            local_rows = rows - owner_starts
-
-            owner_order = torch.argsort(owners, stable=True)
-            sorted_owners = owners.index_select(0, owner_order)
-            requests = torch.stack(
-                (table_ids.index_select(0, owner_order), local_rows.index_select(0, owner_order)),
-                dim=-1,
-            )
-            # Count per (peer, table) rather than per peer: the same exchange then yields the
-            # all-to-all splits and the owner-side per-table counts from one host transfer.
+            requests, owner_order, buckets = group_row_requests(self, rows, table_ids)
+            # The fixed histogram avoids reading the bucket extrema on the host before NCCL.
             num_tables = len(self.tables)
-            send_counts = torch.bincount(
-                sorted_owners * num_tables + requests[:, 0], minlength=self.ep_size * num_tables
-            ).to(torch.int64)
+            send_counts = buckets.new_zeros(self.ep_size * num_tables)
+            send_counts.scatter_add_(0, buckets, torch.ones_like(buckets))
             recv_counts = torch.empty_like(send_counts)
         finally:
             nvtx_range_pop(message)

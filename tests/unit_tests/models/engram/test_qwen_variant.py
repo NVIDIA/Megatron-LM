@@ -28,7 +28,11 @@ from megatron.core.models.engram.config import (
     is_prime,
 )
 from megatron.core.models.engram.engram import Engram
-from megatron.core.models.engram.hashing import build_ngram_hashes, shift_right_reset_at_eos
+from megatron.core.models.engram.hashing import (
+    build_ngram_hashes,
+    segment_starts_from_eos,
+    shift_right_within_segments,
+)
 
 from ._test_utils import make_module_config, make_pg_collection
 
@@ -165,8 +169,9 @@ def test_shift_right_reset_at_eos_matches_naive_semantics():
                 segment_start = position + 1
         return torch.tensor(out, dtype=torch.int64)
 
+    starts = segment_starts_from_eos(tokens, _EOS)
     for shift in range(3):
-        shifted = shift_right_reset_at_eos(tokens, shift, _EOS)
+        shifted = shift_right_within_segments(tokens, shift, _EOS, starts)
         for row_index in range(tokens.shape[0]):
             torch.testing.assert_close(shifted[row_index], naive(tokens[row_index], shift))
 
@@ -190,7 +195,8 @@ def test_qwen_hashes_match_naive_reference():
         reset_at_boundary=True,
     )
 
-    shifted = [shift_right_reset_at_eos(tokens, shift, _EOS) for shift in range(3)]
+    starts = segment_starts_from_eos(tokens, _EOS)
+    shifted = [shift_right_within_segments(tokens, shift, _EOS, starts) for shift in range(3)]
     expected_columns = []
     table_index = 0
     for order in (2, 3):
@@ -388,7 +394,9 @@ def test_constants_match_official_reference_file():
     tokens[1, 0] = _EOS
     tokens[2, 31] = _EOS
     tokens[3, 5] = tokens[3, 6] = _EOS
+    starts = segment_starts_from_eos(tokens, _EOS)
     for shift in range(3):
         torch.testing.assert_close(
-            shift_right_reset_at_eos(tokens, shift, _EOS), official_shift(stub, tokens, shift)
+            shift_right_within_segments(tokens, shift, _EOS, starts),
+            official_shift(stub, tokens, shift),
         )

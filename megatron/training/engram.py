@@ -21,31 +21,21 @@ _MOE_CAPTURE_MODULES = frozenset(
 
 
 def _resolve_boundary_token_id(args: Any, variant: EngramVariant) -> int:
-    """Return the boundary token for ``variant``, rejecting the other variant's flags.
-
-    Each variant owns exclusive CLI flags; a mis-paired flag set means the operator expected
-    different semantics, so it fails loudly instead of being silently ignored.
-    """
+    """Validate hash-source and boundary arguments independently."""
     if variant.uses_tokenizer_artifact:
-        if args.engram_eos_token_id is not None or args.engram_unigram_vocab_size is not None:
-            raise ValueError(
-                "--engram-eos-token-id and --engram-unigram-vocab-size do not apply to "
-                f"--engram-variant {variant.name}."
-            )
-        return 0 if args.engram_pad_token_id is None else args.engram_pad_token_id
-    if args.engram_tokenizer_map is not None:
-        raise ValueError(
-            f"--engram-tokenizer-map does not apply to --engram-variant {variant.name}, which "
-            "hashes raw token IDs without an artifact."
-        )
-    if args.engram_pad_token_id is not None:
-        raise ValueError(
-            f"--engram-pad-token-id does not apply to --engram-variant {variant.name}, which "
-            "resets n-gram windows at --engram-eos-token-id instead of padding."
-        )
-    if args.engram_eos_token_id is None:
-        raise ValueError(f"--engram-eos-token-id is required for --engram-variant {variant.name}.")
-    return args.engram_eos_token_id
+        if args.engram_unigram_vocab_size is not None:
+            raise ValueError(f"--engram-unigram-vocab-size does not apply to {variant.name}.")
+    elif args.engram_tokenizer_map is not None:
+        raise ValueError(f"--engram-tokenizer-map does not apply to {variant.name}.")
+    if variant.resets_windows_at_boundary_token:
+        if args.engram_pad_token_id is not None:
+            raise ValueError(f"--engram-pad-token-id does not apply to {variant.name}.")
+        if args.engram_eos_token_id is None:
+            raise ValueError(f"--engram-eos-token-id is required for {variant.name}.")
+        return args.engram_eos_token_id
+    if args.engram_eos_token_id is not None:
+        raise ValueError(f"--engram-eos-token-id does not apply to {variant.name}.")
+    return 0 if args.engram_pad_token_id is None else args.engram_pad_token_id
 
 
 def _dataset_row_length(args: Any) -> int | None:
@@ -129,7 +119,7 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         hash_seed=args.engram_hash_seed,
         boundary_token_id=_resolve_boundary_token_id(args, variant),
         tokenizer_map_path=args.engram_tokenizer_map or "",
-        variant=variant.name,
+        variant=variant,
         unigram_vocab_size=getattr(args, "engram_unigram_vocab_size", None),
         embedding_lr_multiplier=args.engram_embedding_lr_multiplier,
         embedding_weight_decay=args.engram_embedding_weight_decay,
