@@ -2004,7 +2004,9 @@ class TestMoEModules:
         not (HAVE_TE and te_ext._TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR),
         reason="requires TE GroupedLinear with GroupedTensor support",
     )
-    @pytest.mark.parametrize("expert_mode", ["grouped", "list", "gtp-te-unsupported", "gtp-native-fp8"])
+    @pytest.mark.parametrize(
+        "expert_mode", ["grouped", "list", "gtp-te-unsupported", "gtp-native-fp8"]
+    )
     def test_hybridep_pad_to_capacity_expert_split_replays(self, expert_mode, monkeypatch):
         """Replay fixed-capacity metadata and the experts without requiring HybridEP transport."""
         from megatron.core.tensor_parallel import gtp_api
@@ -2031,6 +2033,7 @@ class TestMoEModules:
         spec = get_gpt_layer_with_transformer_engine_spec(num_experts=2, moe_grouped_gemm=True)
         with monkeypatch.context() as patch:
             if expert_mode.startswith("gtp-"):
+
                 def is_gtp_param(weight):
                     if weight is None:
                         return False
