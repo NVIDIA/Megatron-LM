@@ -357,11 +357,14 @@ def shared_prefix_unsupported_settings(config: TransformerConfig, cp_size: int) 
     return [
         reason
         for hit, reason in (
-            # With this layout a stack without attention layers and without MTP converts no
-            # layout, so it may hold no layer that refuses the contiguous rows.
+            # A stack whose layers compute in the layout of its rows converts no layout, so it
+            # may hold no layer that refuses the contiguous rows.
             (
                 config.attention_cp_layout == "contiguous"
-                or (config.linear_cp_layout == "contiguous" and cp_size > 1),
+                or (
+                    "contiguous" in (config.linear_attention_cp_layout, config.global_cp_layout)
+                    and cp_size > 1
+                ),
                 "the contiguous context-parallel layout",
             ),
             (config.mtp_hsm, "MTP hidden-state mixing"),
@@ -394,7 +397,12 @@ def check_shared_prefix_mtp(
         for hit, reason in (
             # A batch can carry a context-parallel size of its own.
             (
-                config.linear_cp_layout == "contiguous"
+                "contiguous"
+                in (
+                    config.linear_attention_cp_layout,
+                    config.global_cp_layout,
+                    packed_seq_params.cp_partition_mode,
+                )
                 and (packed_seq_params.local_cp_size or config.context_parallel_size) > 1,
                 "the contiguous context-parallel layout",
             ),

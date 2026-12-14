@@ -732,7 +732,11 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             if cp_batch.boundary_layout != self.config.global_cp_layout:
                 raise ValueError("CP batch boundary must match global_cp_layout")
             cp_batch.prepare_module_layouts()
-            packed_seq_params = cp_batch.get_packed_seq_params()
+            batch_params = cp_batch.get_packed_seq_params()
+            if batch_params is None or batch_params.seq_prefix is None:
+                # The pack of cp_batch replaces the argument.
+                require_flat(packed_seq_params, "a cp_batch whose pack has no shared prefixes")
+            packed_seq_params = batch_params
         if self.config.fine_grained_activation_offloading:
             self.preprocess_for_fine_grained_offloading()
 

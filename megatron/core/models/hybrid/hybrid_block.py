@@ -34,7 +34,7 @@ from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
 )
-from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
+from megatron.core.packed_seq_params import PackedSeqParams, require_flat, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.shared_prefix import ensure_shared_prefix_support
@@ -660,7 +660,24 @@ class HybridStack(MegatronModule):
             packed_seq_params_by_layout = attach_cp_layout_views(
                 packed_seq_params_by_layout, cp_layout_plan
             )
-            packed_seq_params = packed_seq_params_by_layout[self.boundary_layout]
+            boundary_params = packed_seq_params_by_layout[self.boundary_layout]
+            if boundary_params.seq_prefix is None:
+                # The pack of the boundary layout replaces the argument.
+                require_flat(
+                    packed_seq_params, "a packed_seq_params_by_layout without shared prefixes"
+                )
+            packed_seq_params = boundary_params
+            # The layers get this pack, not the argument.
+            ensure_shared_prefix_support(self, packed_seq_params)
+        if (
+            packed_seq_params is not None
+            and packed_seq_params.seq_prefix is not None
+            and runtime_cp_group.size() > 1
+            and (packed_seq_params.cp_partition_mode or self.boundary_layout) == "contiguous"
+        ):
+            # A layer without a compute module converts no layout. A stack of such layers may
+            # hold no layer that refuses these rows.
+            require_flat(packed_seq_params, "HybridStack (contiguous layout)")
 
         packed_sequence_cp_metadata = None
         if (

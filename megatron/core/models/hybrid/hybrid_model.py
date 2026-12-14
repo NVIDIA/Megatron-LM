@@ -847,6 +847,9 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             raise ValueError(
                 "HybridModel.build_schedule_plan does not support nonempty extra_block_kwargs."
             )
+        # The schedule plan runs the layers without the forward of the model.
+        ensure_shared_prefix_support(self, packed_seq_params)
+        check_shared_prefix_mtp(packed_seq_params, self.config)
         return build_hybrid_schedule_plan(
             self,
             input_ids,
@@ -910,7 +913,11 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             if cp_batch.boundary_layout != get_cp_boundary_layout(self.config):
                 raise ValueError("The producer CP boundary layout does not match the model policy")
             cp_batch.prepare_module_layouts()
-            packed_seq_params = cp_batch.get_packed_seq_params()
+            batch_params = cp_batch.get_packed_seq_params()
+            if batch_params is None or batch_params.seq_prefix is None:
+                # The pack of cp_batch replaces the argument.
+                require_flat(packed_seq_params, "a cp_batch whose pack has no shared prefixes")
+            packed_seq_params = batch_params
 
         if self.config.fine_grained_activation_offloading:
             self.preprocess_for_fine_grained_offloading()
