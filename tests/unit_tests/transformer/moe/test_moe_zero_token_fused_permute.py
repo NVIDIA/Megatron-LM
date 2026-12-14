@@ -162,6 +162,13 @@ def test_fused_permute_unpermute_zero_out_tokens_skips_te_kernel(
             assert torch.count_nonzero(probs.grad) == 0
 
 
+def _assert_routed_to_first_rank(layer):
+    """Check the precondition for zero-token parity after each all-gather."""
+    dispatcher = layer.token_dispatcher
+    expected = dispatcher.local_map.numel() if dispatcher.ep_rank == 0 else 0
+    assert dispatcher.local_map.sum().item() == expected
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or not HAVE_TE, reason="requires CUDA and TE")
 @pytest.mark.parametrize("moe_grouped_gemm", [True, False])
 def test_allgather_dispatcher_zero_token_ep_rank_matches_unfused(moe_grouped_gemm: bool):
@@ -200,12 +207,13 @@ def test_allgather_dispatcher_zero_token_ep_rank_matches_unfused(moe_grouped_gem
                 layer.router.weight[0].fill_(10.0)
                 layer.router.weight[1].fill_(10.0)
 
-        base_x = torch.randn(4, 1, 64, device="cuda", dtype=torch.bfloat16)
+        base_x = torch.rand(4, 1, 64, device="cuda", dtype=torch.bfloat16) + 0.1
 
         # Inference path (e.g. get_logprobs in #8690).
         with torch.no_grad():
             out_fused_eval, _ = layer_fused(base_x)
             out_unfused_eval, _ = layer_unfused(base_x)
+        _assert_routed_to_first_rank(layer_fused)
         torch.testing.assert_close(out_fused_eval, out_unfused_eval, rtol=1e-2, atol=1e-2)
 
         # Training path (forward + backward across all EP ranks without collective deadlock).
@@ -214,6 +222,7 @@ def test_allgather_dispatcher_zero_token_ep_rank_matches_unfused(moe_grouped_gem
 
         out_fused, _ = layer_fused(x_fused)
         out_unfused, _ = layer_unfused(x_unfused)
+        _assert_routed_to_first_rank(layer_fused)
         torch.testing.assert_close(out_fused, out_unfused, rtol=1e-2, atol=1e-2)
 
         grad_out = torch.randn_like(out_fused)
@@ -285,17 +294,19 @@ def test_allgather_dispatcher_zero_token_tp_cp_ep_sp_parity():
                 layer.router.weight[1].fill_(10.0)
 
         # Microbatch size 1 with sequence-parallel local sequence length.
-        base_x = torch.randn(4, 1, 64, device="cuda", dtype=torch.bfloat16)
+        base_x = torch.rand(4, 1, 64, device="cuda", dtype=torch.bfloat16) + 0.1
 
         with torch.no_grad():
             out_f_eval, _ = layer_fused(base_x)
             out_u_eval, _ = layer_unfused(base_x)
+        _assert_routed_to_first_rank(layer_fused)
         torch.testing.assert_close(out_f_eval, out_u_eval, rtol=1e-2, atol=1e-2)
 
         x_f = base_x.clone().detach().requires_grad_(True)
         x_u = base_x.clone().detach().requires_grad_(True)
         out_f, _ = layer_fused(x_f)
         out_u, _ = layer_unfused(x_u)
+        _assert_routed_to_first_rank(layer_fused)
         torch.testing.assert_close(out_f, out_u, rtol=1e-2, atol=1e-2)
 
         grad_out = torch.randn_like(out_f)

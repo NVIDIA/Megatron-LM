@@ -594,13 +594,13 @@ def test_ncclep_padding_mask_metadata_replays(routing):
 # --- permute / unpermute --------------------------------------------------------------------
 
 
-def _permute_roundtrip(fused, with_probs):
+def _permute_roundtrip(fused, with_probs, num_out_tokens=NUM_TOKENS * TOPK):
     def fn(tokens, routing_map, probs):
         permuted, permuted_probs, sorted_indices, *_ = moe_utils.permute(
             tokens,
             routing_map,
             probs=probs if with_probs else None,
-            num_out_tokens=NUM_TOKENS * TOPK,
+            num_out_tokens=num_out_tokens,
             fused=fused,
         )
         # The experts apply the routed probabilities before the combine; every production
@@ -614,6 +614,23 @@ def _permute_roundtrip(fused, with_probs):
         )
 
     return fn
+
+
+@pytest.mark.skipif(not HAVE_TE_PERMUTE, reason="TE permute missing")
+@pytest.mark.single_rank
+def test_fused_empty_permute_roundtrip_replays():
+    """An EP rank with no local routes restores zero tokens and gradients bit-exactly."""
+    tokens = torch.ones(8, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    routing_map = torch.zeros(8, 2, device="cuda", dtype=torch.bool)
+    probs = torch.ones(8, 2, device="cuda", requires_grad=True)
+    outputs, grads = assert_replays_bit_exact(
+        _permute_roundtrip(fused=True, with_probs=True, num_out_tokens=0),
+        (tokens, routing_map, probs),
+        what="fused empty permute/unpermute",
+    )
+    assert len(grads) == 2
+    for tensor in (*outputs.values(), *grads.values()):
+        assert torch.count_nonzero(tensor) == 0
 
 
 @pytest.mark.parametrize(
