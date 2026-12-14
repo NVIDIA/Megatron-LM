@@ -6,7 +6,9 @@ import logging
 import math
 import os
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -483,13 +485,14 @@ def _build_execution_batch_ids(
     return batch_ids, batch_id + 1 if batch_ids else 1
 
 
-def _tensor_mesh(metadata: ParameterMetadata) -> tuple[int, ...]:
+def tensor_mesh(metadata: ParameterMetadata) -> tuple[int, ...]:
     """Return the TP mesh that owns a local parameter shard or replica."""
     ranks = metadata.tensor_parallel_group_ranks
     return tuple(ranks) if ranks else (metadata.owner_rank,)
 
 
-def _global_shape_for_mesh(metadata: ParameterMetadata, mesh: tuple[int, ...]) -> tuple[int, ...]:
+def global_shape_for_mesh(metadata: ParameterMetadata, mesh: tuple[int, ...]) -> tuple[int, ...]:
+    """Reconstruct the global tensor shape from one TP shard's metadata and its mesh."""
     shape = list(metadata.shape)
     if metadata.is_tp:
         shape[metadata.partition_dim] *= len(mesh)
@@ -515,7 +518,7 @@ def _strided_as_packed(metadata: ParameterMetadata) -> ParameterMetadata:
     )
 
 
-def _validate_native_mesh_metadata(
+def validate_native_mesh_metadata(
     resolved_name: str,
     side: str,
     mesh: tuple[int, ...],
@@ -564,8 +567,8 @@ def _native_parameter_parts(
     sharded tensor, but each component is. Plain parameters remain a single
     full-tensor part.
     """
-    src_global_shape = _global_shape_for_mesh(src_metadata, src_mesh)
-    dst_global_shape = _global_shape_for_mesh(dst_metadata, dst_mesh)
+    src_global_shape = global_shape_for_mesh(src_metadata, src_mesh)
+    dst_global_shape = global_shape_for_mesh(dst_metadata, dst_mesh)
     src_sizes = src_metadata.partition_sizes
     dst_sizes = dst_metadata.partition_sizes
     if src_sizes is None and dst_sizes is None:
@@ -676,7 +679,7 @@ def _is_stackable_expert(metadata: ParameterMetadata) -> bool:
         metadata.is_ep
         and metadata.global_expert_index is not None
         and bool(metadata.expert_parallel_group_ranks)
-        and _tensor_mesh(metadata) == (metadata.owner_rank,)
+        and tensor_mesh(metadata) == (metadata.owner_rank,)
         and metadata.partition_sizes is None
         and metadata.partition_stride == 1
         and not metadata.is_gtp
@@ -787,16 +790,18 @@ def _build_stacked_expert_specs(
     return specs, consumed
 
 
-def _build_tensor_reshard_specs(
+def build_tensor_reshard_specs(
     dst_param_metadata_by_rank: dict[int, dict[str, ParameterMetadata]],
     src_param_metadata: dict[str, list[ParameterMetadata]],
     my_global_rank: int,
+    *,
+    sort_key: Callable[[TensorReshardSpec], Any] | None = None,
 ) -> tuple[list[TensorReshardSpec] | None, str | None]:
-    """Build native mesh specs without affecting the generic plan."""
+    """Build backend-neutral native mesh reshard specs from preassembled rosters."""
     dst_groups: dict[tuple[str, tuple[int, ...]], dict[int, ParameterMetadata]] = {}
     for dst_rank in sorted(dst_param_metadata_by_rank):
         for resolved_name, metadata in dst_param_metadata_by_rank[dst_rank].items():
-            mesh = _tensor_mesh(metadata)
+            mesh = tensor_mesh(metadata)
             dst_groups.setdefault((resolved_name, mesh), {})[metadata.owner_rank] = metadata
 
     specs: list[TensorReshardSpec] = []
@@ -821,19 +826,19 @@ def _build_tensor_reshard_specs(
 
         src_groups: dict[tuple[int, ...], dict[int, ParameterMetadata]] = {}
         for metadata in src_meta_list:
-            mesh = _tensor_mesh(metadata)
+            mesh = tensor_mesh(metadata)
             src_groups.setdefault(mesh, {})[metadata.owner_rank] = metadata
         # Validate the same packed representation used for native transfers;
         # validating raw destination metadata rejects supported GLU strides.
         packed_dst_by_rank = {r: _strided_as_packed(m) for r, m in dst_by_rank.items()}
-        error = _validate_native_mesh_metadata(
+        error = validate_native_mesh_metadata(
             resolved_name, "destination", dst_mesh, packed_dst_by_rank
         )
         if error is not None:
             return None, error
         dst_metadata = dst_by_rank[dst_mesh[0]]
         selected_src = select_src_metadata_balanced(src_meta_list, dst_metadata, dst_mesh[0])
-        src_mesh = _tensor_mesh(selected_src)
+        src_mesh = tensor_mesh(selected_src)
         # A plain multi-rank shard is contiguous in the global tensor, not in
         # each GLU component. Inferring packed sizes would silently reorder it.
         src_stride = selected_src.partition_stride
@@ -852,7 +857,7 @@ def _build_tensor_reshard_specs(
         dst_by_rank = packed_dst_by_rank
         dst_metadata = dst_by_rank[dst_mesh[0]]
 
-        error = _validate_native_mesh_metadata(resolved_name, "source", src_mesh, src_by_rank)
+        error = validate_native_mesh_metadata(resolved_name, "source", src_mesh, src_by_rank)
         if error is not None:
             return None, error
         if set(src_mesh) & set(dst_mesh):
@@ -903,12 +908,78 @@ def _build_tensor_reshard_specs(
                 )
             )
 
-    specs.sort(
-        key=lambda spec: (spec.src_ranks, spec.dst_ranks, spec.resolved_name, spec.part_index)
+    key_fn = (
+        sort_key
+        if sort_key is not None
+        else lambda spec: (spec.src_ranks, spec.dst_ranks, spec.resolved_name, spec.part_index)
     )
+    specs.sort(key=key_fn)
     if not specs:
         return None, "the reshard plan contains no parameters"
     return specs, None
+
+
+def collapse_2d_dst_specs(specs: list[TensorReshardSpec]) -> list[TensorReshardSpec]:
+    """Merge replicated 1-D TP destination specs of a parameter part into a 2-D ``dst_mesh`` spec.
+
+    In NCCL M2N, emitting two grouped entries that read from the same source buffer fails with
+    ``overlapping buffers``; collapsing replicated TP destination rows into one 2-D
+    ``(Replicate, Shard)`` mesh avoids overlap and broadcasts across replicas in a single call.
+
+    Eligible row specs are matched independent of input adjacency (so default planner ordering
+    and multi-part packed weights collapse cleanly) and emitted at each group's first position.
+    Destination-local metadata (``dst_param_name``, ``dst_stack_names``, ``dst_param_shape``,
+    ``dst_slice``) is carried from whichever row belongs to the current rank.
+    """
+    groups: dict[tuple[Any, ...], list[int]] = {}
+    for index, spec in enumerate(specs):
+        if spec.dst_shard_dim is None or spec.dst_mesh is not None:
+            continue
+        key = (
+            spec.resolved_name,
+            spec.part_index,
+            spec.part_count,
+            spec.dtype,
+            spec.global_shape,
+            spec.src_shard_dim,
+            spec.dst_shard_dim,
+            spec.src_local_shape,
+            spec.dst_local_shape,
+            spec.src_slice,
+            spec.dst_slice,
+            spec.src_ranks,
+            len(spec.dst_ranks),
+        )
+        groups.setdefault(key, []).append(index)
+
+    merged_at: dict[int, TensorReshardSpec] = {}
+    dropped: set[int] = set()
+    for indices in groups.values():
+        if len(indices) <= 1:
+            continue
+        items = [specs[i] for i in indices]
+        dst_mesh = tuple(s.dst_ranks for s in items)
+        flat_dst = tuple(rank for row in dst_mesh for rank in row)
+        if len(set(flat_dst)) != len(flat_dst):
+            continue
+
+        first = items[0]
+        local_dst = next(
+            (s for s in items if s.dst_param_name is not None or s.dst_stack_names is not None),
+            first,
+        )
+        merged_at[indices[0]] = dataclasses.replace(
+            first,
+            dst_ranks=flat_dst,
+            dst_mesh=dst_mesh,
+            dst_param_name=local_dst.dst_param_name,
+            dst_stack_names=local_dst.dst_stack_names,
+            dst_param_shape=local_dst.dst_param_shape,
+            dst_slice=local_dst.dst_slice,
+        )
+        dropped.update(indices[1:])
+
+    return [merged_at.get(index, spec) for index, spec in enumerate(specs) if index not in dropped]
 
 
 def _extract_module_metadata(
@@ -1037,7 +1108,7 @@ def build_plan_from_rosters(
         f"Rank {my_global_rank}: Built plan locally - {len(my_plan.recv_ops)} recvs, "
         f"{len(my_plan.send_ops)} sends"
     )
-    my_plan.tensor_reshard_specs, my_plan.tensor_reshard_error = _build_tensor_reshard_specs(
+    my_plan.tensor_reshard_specs, my_plan.tensor_reshard_error = build_tensor_reshard_specs(
         dst_param_metadata_by_rank, src_param_metadata, my_global_rank
     )
     return my_plan
