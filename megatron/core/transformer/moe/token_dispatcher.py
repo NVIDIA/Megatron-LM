@@ -1458,6 +1458,10 @@ class _DeepepManager(_DispatchManager):
     A manager class to handle fused all-to-all communication processes for MoE models using
     DeepEP backend. See https://github.com/deepseek-ai/deepep for more details.
 
+    Deprecated. The 'deepep' (DeepEP v1) backend will be removed in a future release; use
+    'ncclep', the default flex backend, instead. TransformerConfig emits the FutureWarning.
+    _DeepepV2Manager subclasses this class for the 'deepepv2' backend, which is not deprecated.
+
     The workflow of the DeepEP dispatcher is:
     (1) setup_metadata(): Process routing map and probabilities to prepare dispatch metadata
     (2) dispatch():
@@ -2266,6 +2270,7 @@ class MoEFlexTokenDispatcher(MoETokenDispatcher):
         self.num_local_experts = num_local_experts
         self.local_expert_indices = local_expert_indices
         if self.config.moe_flex_dispatcher_backend == "deepep":
+            # DeepEP v1 is deprecated; TransformerConfig warns when it is selected.
             assert self.tp_size * self.ep_size > 1, "DeepEP dispatcher requires TPxEP > 1"
             self._comm_manager = _DeepepManager(
                 group=self.tp_ep_group,
