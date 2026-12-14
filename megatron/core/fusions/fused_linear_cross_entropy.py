@@ -37,7 +37,11 @@ class Platform:
             self.forward_func: typing.Callable[..., typing.Any] = gpu_entry.forward
             self.backward_func: typing.Callable[..., typing.Any] = gpu_entry.backward
         else:
-            raise ValueError(f"Unsupported architecture: {cc[0]}")
+            # Any other GPU: the same loss a tile of tokens at a time, in plain PyTorch.
+            from .linear_cross_entropy import generic as generic_entry
+
+            self.forward_func = generic_entry.forward
+            self.backward_func = generic_entry.backward
 
         self._initialized = True
 
