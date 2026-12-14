@@ -459,7 +459,9 @@ def generate_masked_orthogonal_rank_groups(
 
 def _rank_group_at_index(parallel_size: List[int], mask: List[bool], group_index: int) -> List[int]:
     """Compute the single orthogonal rank group at ``group_index`` in O(group_size)."""
-    global_stride, unmasked_stride, masked_stride = [1], [], []
+    global_stride: List[int] = [1]
+    unmasked_stride: List[int] = []
+    masked_stride: List[int] = []
     for s, m in zip(parallel_size, mask):
         (masked_stride if m else unmasked_stride).append(global_stride[-1])
         global_stride.append(global_stride[-1] * s)
@@ -1349,14 +1351,19 @@ def initialize_model_parallel(
             valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(
                 data_parallel_size * context_parallel_size
             )
-            all_dp_cp_lanes = (
-                token_rank_generator.get_ranks("dp-cp") if local_sync else dp_cp_rank_groups
-            )
             for tp_dp_cp_ranks in token_rank_generator._iter_ranks(
                 'tp-dp-cp', local_rank=local_rank
             ):
-                parent_ranks = set(tp_dp_cp_ranks)
-                dp_cp_lanes = [lane for lane in all_dp_cp_lanes if set(lane).issubset(parent_ranks)]
+                if local_sync:
+                    dp_cp_lanes = [
+                        token_rank_generator.get_local_ranks("dp-cp", tp_peer)
+                        for tp_peer in token_rank_generator.get_local_ranks("tp", rank)
+                    ]
+                else:
+                    parent_ranks = set(tp_dp_cp_ranks)
+                    dp_cp_lanes = [
+                        lane for lane in dp_cp_rank_groups if set(lane).issubset(parent_ranks)
+                    ]
                 assert len(dp_cp_lanes) == tensor_model_parallel_size
                 local_dp_cp_idx = (
                     next((lane.index(rank) for lane in dp_cp_lanes if rank in lane), None)
@@ -1977,10 +1984,9 @@ def initialize_model_parallel(
         # world. The per-instance accumulation below would NOT: gtp/egtp are factored out of
         # expert_data_parallel_size (via expert_gtp_remat_size), so expert-generator groups omit
         # gtp/egtp axes — under-counting the grad-norm for gtp/egtp-sharded params. Build one
-        # full-world group from all tp-ep-pp groups instead (get_ranks already applies rank_offset).
-        all_ranks = sorted(
-            r for ranks in expert_decoder_rank_generator.get_ranks('tp-ep-pp') for r in ranks
-        )
+        # full-world group spanning the generator's rank range directly.
+        gen = expert_decoder_rank_generator
+        all_ranks = list(range(gen.rank_offset, gen.rank_offset + gen.world_size))
         intra_dist_opt_instance_group = create_group(
             all_ranks,
             timeout=timeout,

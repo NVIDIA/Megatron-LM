@@ -13,8 +13,9 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -27,7 +28,7 @@ from megatron.core.hyper_comm_grid import HyperCommGrid
 from tests.unit_tests.test_utilities import Utils
 
 NON_MEMBER = dist.GroupMember.NON_GROUP_MEMBER
-_LOCAL = {"use_local_synchronization": True}
+_LOCAL: dict[str, Any] = {"use_local_synchronization": True}
 _MP_KEYS = {
     "vpp": "virtual_pipeline_model_parallel_size",
     "etp": "expert_tensor_parallel_size",
@@ -75,6 +76,11 @@ PARITY_CASES = _params(
             (0, 29, 63),
             _mp(2, 2, 2, 4, dist_opt=2, etp=2, hcp=[2]),
         ),
+        "asymmetric_dense_expert_dist_opt": (
+            64,
+            (0, 29, 63),
+            _mp(2, 1, 2, 2, dist_opt=4, expert_num_distributed_optimizer_instances=2, sep_ag=True),
+        ),
         "gtp_and_dynamic_cp": (64, (0, 43, 63), _mp(2, 2, 4, 2, gtp=2, egtp=2, dyn_cp=True)),
         "asymmetric_pipeline_embedding_groups": (12, None, _mp(2, 3, sep_ag=True)),
         "virtual_pipeline_and_expert_groups": (8, None, _mp(2, 2, ep=2, sep_ag=True, vpp=2)),
@@ -90,6 +96,7 @@ PARITY_CASES_8_GPU = _params(
         "deep_pipeline_asymmetric_embeddings": (_mp(2, 4),),
         "intra_inter_dp_with_cp_and_ep": (_mp(1, 1, 2, 2, dist_opt=2, sep_ag=True),),
         "gtp_and_dynamic_cp": (_mp(1, 1, 2, gtp=2, dyn_cp=True),),
+        "tp_and_dynamic_cp": (_mp(2, 1, 2, dyn_cp=True),),
     }
 )
 
@@ -104,6 +111,8 @@ LARGE_SCALE_CASES = _params(
     {
         "parallel_state_cp_ep_dist_opt": (_PS, 32768, 12345, _mp(cp=8, ep=8, dist_opt=128), 30),
         "parallel_state_full_five_dim": (_PS, 32768, 21005, _mp(8, 8, 4, 8, dist_opt=16), 30),
+        "parallel_state_dynamic_cp_tp": (_PS, 32768, 21005, _mp(8, 4, 4, 8, dyn_cp=True), 45),
+        "parallel_state_gtp_egtp": (_PS, 32768, 21005, _mp(4, 4, 2, 4, gtp=2, egtp=2), 30),
         "hyper_comm_grid_base_and_expert_views": ("hyper_comm_grid", 32768, 21005, _GRID_32K, 8),
     }
 )
@@ -184,6 +193,10 @@ def _dist_env(world_size: int, rank: int, mocked: bool = True):
         pgs = [_new_group(ranks=rlist, backend=backend, **kw) for rlist in ranks_per_subgroup_list]
         return next((p for p in pgs if p != NON_MEMBER), NON_MEMBER), pgs
 
+    def _destroy(pg=None):
+        destroyed.append(pg)
+        pg_map.pop(pg, None)
+
     c10d = dist.distributed_c10d
     with (
         patch.multiple(
@@ -195,7 +208,7 @@ def _dist_env(world_size: int, rank: int, mocked: bool = True):
             barrier=lambda *_a, **_k: None,
             new_group=_new_group,
             new_subgroups_by_enumeration=_new_subgroups,
-            destroy_process_group=lambda pg=None: (destroyed.append(pg), pg_map.pop(pg, None)),
+            destroy_process_group=_destroy,
             get_process_group_ranks=lambda pg: list(pg.ranks),
             group=SimpleNamespace(WORLD=wpg),
         ),
@@ -233,10 +246,17 @@ def _run_pg_init_case(
     if cap is not None:
         rank = ranks[0]
         if kind == _PS:
-            with _dist_env(ws, rank) as ctx:
-                t0 = time.monotonic()
+            with (
+                _dist_env(ws, rank) as ctx,
+                patch.object(
+                    ps.RankGenerator,
+                    "get_ranks",
+                    side_effect=AssertionError("RankGenerator.get_ranks called during local sync"),
+                ),
+            ):
+                start_time = time.monotonic()
                 pg_col = ps.initialize_model_parallel(**cfg, **_LOCAL)
-                assert len(ctx.calls) <= cap and time.monotonic() - t0 < 1.0
+                assert len(ctx.calls) <= cap and time.monotonic() - start_time < 1.0
                 assert all(c.local and rank in c.ranks for c in ctx.calls)
                 assert pg_col.dp is not None and rank in ps.get_data_parallel_group(True).ranks
                 before = len(ctx.calls)
@@ -247,32 +267,16 @@ def _run_pg_init_case(
                 assert ctx.world not in ctx.destroyed and NON_MEMBER not in ctx.destroyed
                 assert len(ctx.destroyed) == len({id(p) for p in ctx.destroyed}) == len(ctx.created)
                 assert not ps._USE_LOCAL_SYNCHRONIZATION and ps._WEIGHT_REPLICA_RANK_SPEC is None
-            monkeypatch.setenv("WORLD_SIZE", "16")
-            for explicit_false in (True, False):
-                calls_by_rank, ag_by_rank = {}, {}
-                for r in (0, 1):
-                    with _dist_env(16, r) as ctx:
-                        ps.initialize_model_parallel(**_mp(2, 1, 2, 2, dist_opt=2), **_LOCAL)
-                        ctx.calls.clear()
-                        if not explicit_false:
-                            monkeypatch.setenv("TORCH_DIST_INIT_BARRIER", "1")
-                        kw = {"use_local_synchronization": False} if explicit_false else {}
-                        dp_ag, ex_ag = ps.create_all_gather_groups(True, **kw)
-                        monkeypatch.delenv("TORCH_DIST_INIT_BARRIER", raising=False)
-                        assert dp_ag and ex_ag and all(not c.local for c in ctx.calls)
-                        calls_by_rank[r], ag_by_rank[r] = [c.ranks for c in ctx.calls], dp_ag.ranks
-                assert calls_by_rank[0] == calls_by_rank[1] and len(calls_by_rank[0]) > 2
-                assert 0 in ag_by_rank[0] and 1 not in ag_by_rank[0] and 1 in ag_by_rank[1]
         else:
             shape, base_dims, expert_dims = cfg
             with _dist_env(ws, rank) as ctx:
-                t0 = time.monotonic()
+                start_time = time.monotonic()
                 grid = HyperCommGrid(shape, base_dims, **_LOCAL)
                 grid.register_view("expert", shape, expert_dims, shared_dims=["dp_rep"])
                 base_q = (["tp"], ["cp"], ["dp_shard"], ["dp_rep"], ["cp", "dp_shard"])
                 pgs = [grid.create_pg(d) for d in base_q]
                 pgs += [grid.create_pg([d], view="expert") for d in ("etp", "ep", "edp_shard")]
-                assert len(ctx.calls) == cap and time.monotonic() - t0 < 0.5
+                assert len(ctx.calls) == cap and time.monotonic() - start_time < 0.5
                 assert all(isinstance(p, _FakePG) and rank in p.ranks for p in pgs)
                 assert all(c.local for c in ctx.calls)
                 assert grid.get_pg(["dp_rep"], view="expert") is grid.get_pg(["dp_rep"])
@@ -288,13 +292,25 @@ def _run_pg_init_case(
     if not mocked:
         Utils.initialize_distributed()
 
-    final_counts, seen_names = [], {}
+    final_counts: list[int] = []
+    seen_names: dict[tuple[Any, tuple[int, ...]], set[str]] = {}
     try:
         for rank in iter_ranks:
             snaps, call_counts = {}, {}
             for local_sync in (False, True):
-                sync_kw = {"use_local_synchronization": local_sync}
-                with _dist_env(ws, rank, mocked) as ctx:
+                sync_kw: dict[str, Any] = {"use_local_synchronization": local_sync}
+                no_global_enum = (
+                    patch.object(
+                        ps.RankGenerator,
+                        "get_ranks",
+                        side_effect=AssertionError(
+                            "RankGenerator.get_ranks called during local sync"
+                        ),
+                    )
+                    if local_sync
+                    else nullcontext()
+                )
+                with _dist_env(ws, rank, mocked) as ctx, no_global_enum:
                     snap = _snapshot_all_groups(ps.initialize_model_parallel(**cfg, **sync_kw))
                     if mocked and cfg.get("context_parallel_size", 1) > 1:
                         dp_cp = dist.get_process_group_ranks(ps.get_data_parallel_group(True))
@@ -328,13 +344,6 @@ def _run_pg_init_case(
     if check_all:
         assert len(set(final_counts)) == 1, f"group_count diverged: {final_counts}"
         assert not {k: v for k, v in seen_names.items() if len(v) > 1}
-    if mocked:
-        gen = ps.RankGenerator(tp=2, ep=1, dp=4, pp=2, cp=2, order="tp-cp-ep-dp-pp", rank_offset=16)
-        for token in ("tp", "cp", "dp", "pp", "dp-cp", "tp-cp", "tp-pp", "tp-dp-cp"):
-            groups = gen.get_ranks(token)
-            for r in (16, 21, 35, 47):
-                assert gen.get_local_ranks(token, r) == next(g for g in groups if r in g)
-            assert gen.get_local_ranks(token, 0) == [] and gen.get_local_ranks(token, 48) == []
 
 
 @pytest.mark.parametrize("ws,ranks,cfg", PARITY_CASES)
@@ -355,6 +364,34 @@ def test_barrier_versus_local_pg_rank_parity_8_gpu(cfg):
 def test_large_scale_local_pg_init_call_count(monkeypatch, kind, ws, rank, cfg, cap):
     """Verify O(1) ``new_group`` call count, barrier/AG fallbacks, and safe teardown."""
     _run_pg_init_case(ws, cfg, ranks=(rank,), monkeypatch=monkeypatch, kind=kind, cap=cap)
+
+
+def test_local_sync_rank_offset_and_all_gather_fallback(monkeypatch):
+    """Verify ``RankGenerator.get_local_ranks`` with rank offset and AG global fallback."""
+    gen = ps.RankGenerator(tp=2, ep=1, dp=4, pp=2, cp=2, order="tp-cp-ep-dp-pp", rank_offset=16)
+    for token in ("tp", "cp", "dp", "pp", "dp-cp", "tp-cp", "tp-pp", "tp-dp-cp"):
+        groups = gen.get_ranks(token)
+        for r in (16, 21, 35, 47):
+            assert gen.get_local_ranks(token, r) == next(g for g in groups if r in g)
+        assert gen.get_local_ranks(token, 0) == [] and gen.get_local_ranks(token, 48) == []
+
+    monkeypatch.setenv("WORLD_SIZE", "16")
+    for explicit_false in (True, False):
+        calls_by_rank, ag_by_rank = {}, {}
+        for r in (0, 1):
+            with _dist_env(16, r) as ctx:
+                ps.initialize_model_parallel(**_mp(2, 1, 2, 2, dist_opt=2), **_LOCAL)
+                ctx.calls.clear()
+                if not explicit_false:
+                    monkeypatch.setenv("TORCH_DIST_INIT_BARRIER", "1")
+                kw = {"use_local_synchronization": False} if explicit_false else {}
+                dp_ag, ex_ag = ps.create_all_gather_groups(True, **kw)
+                monkeypatch.delenv("TORCH_DIST_INIT_BARRIER", raising=False)
+                assert dp_ag and ex_ag and all(not c.local for c in ctx.calls)
+                calls_by_rank[r] = [c.ranks for c in ctx.calls]
+                ag_by_rank[r] = dp_ag.ranks
+        assert calls_by_rank[0] == calls_by_rank[1] and len(calls_by_rank[0]) > 2
+        assert 0 in ag_by_rank[0] and 1 not in ag_by_rank[0] and 1 in ag_by_rank[1]
 
 
 def test_local_sync_skip_with_bound_default_device(monkeypatch):
