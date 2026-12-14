@@ -150,30 +150,33 @@ pack or an input that does not fit raises `ValueError`.
 
 `check_shared_prefix_support` raises for the entries that a module states in
 `shared_prefix_unsupported`: the model settings of the row "Whole model", the core attention
-module and the attention settings of the row "Attention", the contiguous layouts, and the
-dropout that a module holds. Where another module states entries, its row of the table says
-so. A model that no producer checked runs the check on its first shared-prefix pack. Only the
-forward sees the other entries, and it raises for them on every pack: a pack or an input that
-does not fit; an attention mask, an attention bias or a mask type; a cross-attention layer
-that gets the pack; a core-attention variant with extra inputs; an attention class with a
-forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`; the
-head counts and the softmax type at the context-parallel size of the batch; chunkwise
-context parallelism and a convolution state in the gated delta product mixer;
-`tokens_per_sample` on a pack that reaches an MoE router; a CUDA graph capture or warm-up
-pass; an inference context; a `decoder_input` with MTP; and a consumer in the row
+module and the attention settings of the row "Attention", the contiguous layout settings, and
+the dropout that a module holds. Where another module states entries, its row of the table
+says so. A model that no producer checked runs the check on its first shared-prefix pack.
+Only the forward sees the other entries, and it raises for them on every pack: a pack or an
+input that does not fit; an attention mask, an attention bias or a mask type; a
+cross-attention layer that gets the pack; a core-attention variant with extra inputs; an
+attention class with a forward of its own that calls `_run_core_attention` or
+`_checkpointed_attention_forward`; the head counts and the softmax type at the
+context-parallel size of the batch; above context-parallel size 1, a pack with
+`cp_partition_mode="contiguous"`, a pack without `cp_partition_mode` in a `HybridStack` with
+a contiguous `boundary_layout`, and a module whose layout differs from the layout of its
+input; chunkwise context parallelism and a convolution state in the gated delta product
+mixer; `tokens_per_sample` on a pack that reaches an MoE router; a CUDA graph capture or
+warm-up pass; an inference context; a `decoder_input` with MTP; and a consumer in the row
 "Consumers that do not handle the fields".
 
 | Where | Refused |
 | --- | --- |
 | Attention | An attention mask or bias. A mask type that is not causal. Cross attention. A core attention module that does not set `supports_shared_prefix`, such as `DotProductAttention`. A subclass of `TEDotProductAttention` with a forward of its own. Attention dropout. Sliding-window attention. FP8 attention. `qk_clip` and `log_max_attention_logit`. Logit softcapping. Multimodal RoPE. Core-attention variants with extra inputs. An attention class with a forward of its own that calls `_run_core_attention` or `_checkpointed_attention_forward`. A tensor whose row count differs from the rows of the layout, before RoPE runs. |
 | RoPE | A rotary table shorter than the positions that are read: `num_positions` with fused RoPE, the largest `seq_prefix_len` plus stored length without it. A frequency table whose row count is not the larger of `max_seqlen_q` and `max_seqlen_kv`; a longer table holds one row per packed token. |
-| Context parallelism | `attention_cp_layout="contiguous"`, at every context-parallel size. Above size 1: `linear_cp_layout="contiguous"`; a slot that is not a multiple of twice the size; a size that does not divide the attention heads per tensor-parallel rank; key-value heads per rank that neither divide the size nor are divisible by it; a `softmax_type` other than `vanilla`. |
+| Context parallelism | `attention_cp_layout="contiguous"`, at every context-parallel size. Above size 1: `linear_attention_cp_layout="contiguous"`, `global_cp_layout="contiguous"` or a pack with `cp_partition_mode="contiguous"`; a pack without `cp_partition_mode` in a `HybridStack` with a contiguous `boundary_layout`; a module whose layout differs from the layout of its input (`prepare_module_cp_input`); a slot that is not a multiple of twice the size; a size that does not divide the attention heads per tensor-parallel rank; key-value heads per rank that neither divide the size nor are divisible by it; a `softmax_type` other than `vanilla`. |
 | Mamba | The cuDNN backend, and any other scan module whose `supports_shared_prefix` is False. The mixer states it in `shared_prefix_unsupported`, so `check_shared_prefix_support` raises for it. For a scan module of a class that does not declare `supports_shared_prefix`, that check raises `AttributeError`. An inference context. A CUDA graph capture or warm-up pass. Before the layout conversion of the mixer: a tensor whose row count differs from the rows of the layout, and above context-parallel size 1 a slot that is not a multiple of twice the size. |
-| Gated delta product | The cuDNN backend, which is the default: a shared-prefix pack needs `gdp_backend="fla"`. The mixer states it in `shared_prefix_unsupported`, so `check_shared_prefix_support` raises for it. Chunkwise context parallelism, in the forward of the mixer. This mode requires `linear_cp_layout="contiguous"`, so a model in this mode is also refused by that entry of the row "Context parallelism". A forward that carries a convolution state. An inference context. A CUDA graph capture or warm-up pass. Before the layout conversion of the mixer: a tensor whose row count differs from the rows of the layout, and above context-parallel size 1 a slot that is not a multiple of twice the size. |
+| Gated delta product | The cuDNN backend, which is the default: a shared-prefix pack needs `gdp_backend="fla"`. The mixer states it in `shared_prefix_unsupported`, so `check_shared_prefix_support` raises for it. Chunkwise context parallelism, in the forward of the mixer. This mode requires `linear_attention_cp_layout="contiguous"`, so a model in this mode is also refused by that entry of the row "Context parallelism". A forward that carries a convolution state. An inference context. A CUDA graph capture or warm-up pass. Before the layout conversion of the mixer: a tensor whose row count differs from the rows of the layout, and above context-parallel size 1 a slot that is not a multiple of twice the size. |
 | Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. |
 | MoE router | Sinkhorn routing. Quantile balancing with the `micro_batch` estimator. `moe_expert_capacity_factor`. `moe_expert_rank_capacity_factor`. `moe_input_jitter_eps`. `moe_router_force_load_balancing`. `moe_router_force_biased`. `mlp_chunks_for_training` above 1. The router states these settings in `shared_prefix_unsupported`. Its forward reads `moe_expert_capacity_factor` again on every pack, because `set_decode_expert_padding` writes it between forwards. Only its forward sees the rest: `tokens_per_sample` on the pack; the contiguous context-parallel layout above context-parallel size 1; a CUDA graph capture or warm-up pass; a tensor whose row count differs from the rows of the layout. |
 | megatron/rl | At launch: `--rl-training-cuda-graphs`, `--cuda-graph-impl full_iteration`, local CUDA graphs of the MoE router, `global_aux_loss`, and every setting that `check_shared_prefix_support` refuses on the model. |
-| Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. |
+| Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. `finalize_packed_seq_params`, where it builds `cp_layout_views`: above context-parallel size 1, for a pack that has none. A `cp_batch` whose pack has no shared prefixes, next to a `packed_seq_params` that has them. The same for the `packed_seq_params_by_layout` of a `HybridStack`, when the stack takes its pack from it. |
 | Dropout that a module holds | Attention dropout that a layer spec passes to the core attention module while the config has none. Hidden dropout that a layer spec passes to a transformer layer of the model or of the MTP block. |
 | MTP on precomputed embeddings | A `decoder_input` that `HybridModel` gets while its MTP runs, or that `MultiTokenPredictionBlock` gets. An MTP layer fills a zero row of these embeddings with the mean of the rows a rank stores, and a head row is stored once. |
 
@@ -239,9 +242,10 @@ It needs `--rl-use-sequence-packing`.
   check nor the checks of the row "MoE router".
 - `check_shared_prefix_support` does not look at CUDA graphs. Whether a graph runs in the
   training forward is a setting of the producer.
-- `check_shared_prefix_support` judges `linear_cp_layout="contiguous"` at the
-  context-parallel size of the config. It refuses such a model also when every pack carries
-  size 1. A pack that carries a larger size is refused in the forward.
+- `check_shared_prefix_support` judges `linear_attention_cp_layout="contiguous"` and
+  `global_cp_layout="contiguous"` at the context-parallel size of the config. It refuses
+  such a model also when every pack carries size 1. A pack that carries a larger size is
+  refused in the forward.
 - Four model ports under `megatron/bridge` refuse every shared-prefix batch. Inkling 2
   refuses it in its attention and in the short convolution of its MoE layer. Kimi K3 refuses
   it in its KDA layers through `require_flat` and in its MLA layers through
@@ -269,4 +273,5 @@ It needs `--rl-use-sequence-packing`.
 - No test runs a model with pipeline parallelism above 1, a `local_cp_size` that differs from
   the context-parallel size of the model, fine-grained activation offloading or the HybridEP
   dispatcher. No test runs a shared-prefix pack through a schedule plan
-  (`GPTModel.build_schedule_plan`) or a pack that is all padding.
+  (`GPTModel.build_schedule_plan`, `HybridModel.build_schedule_plan`) or a pack that is all
+  padding.

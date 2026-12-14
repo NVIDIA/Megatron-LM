@@ -204,6 +204,15 @@ def _four_more_rows(model, inputs):
 #             row calls the first such layer on the embeddings of this rank's rows.
 # A changed config field is in the row.
 REFUSALS = [
+    # The rows between the layers are contiguous and the attention layers compute in zigzag. Of
+    # the entries of shared_prefix_unsupported, only the model settings state this layout.
+    case(
+        "global_contiguous_cp2",
+        Row(mode="autocast", cp=2, config=dict(global_cp_layout="contiguous")),
+        dict(at_setup=True),
+        NotImplementedError,
+        "the contiguous context-parallel layout",
+    ),
     # The halo against the MTP depth.
     case(
         "halo_below_mtp_depth",
@@ -246,6 +255,14 @@ REFUSALS = [
         dict(forward=_decoder_input),
         NotImplementedError,
         "MTP on precomputed embeddings",
+    ),
+    # The pack says that its rows are contiguous while every layout of the config is zigzag.
+    case(
+        "pack_contiguous_cp2",
+        Row(mode="autocast", cp=2),
+        dict(pack=dict(cp_partition_mode="contiguous")),
+        NotImplementedError,
+        "the contiguous context-parallel layout",
     ),
     # The tokens reach position 227 and the pad rows of that slot position 228. Fused RoPE reads
     # the table for the pad rows too.
@@ -295,6 +312,14 @@ REFUSALS = [
         {},
         NotImplementedError,
         "context-parallel size 2 with 1 heads over 1 key-value heads",
+    ),
+    # The stack says that its rows are contiguous while every layout of the config is zigzag.
+    case(
+        "stack_contiguous_cp2",
+        Row(mode="autocast", cp=2),
+        dict(module=("decoder", "boundary_layout", "contiguous")),
+        NotImplementedError,
+        r"HybridStack \(contiguous layout\)",
     ),
 ]
 
