@@ -158,6 +158,11 @@ def test_pipeline_separators_and_mtp_do_not_shift_layer_numbering(tmp_path):
     with pytest.raises(ValueError, match="assigns to a 'M' layer"):
         _apply(tmp_path, "M*|M*", layer_ids=(3,))
     _apply(tmp_path, "M*|M*", layer_ids=(4,))
+    # Brackets group physical layers for scheduling. Neither they nor the MTP suffix
+    # contribute a decoder layer.
+    _apply(tmp_path, "[M*]|M*/M*", layer_ids=(2, 4))
+    with pytest.raises(ValueError, match="describes only 4 layers"):
+        _apply(tmp_path, "[M*]|M*/M*", layer_ids=(5,))
 
     with pytest.raises(ValueError, match="describes only 4 layers"):
         _apply(tmp_path, "M*M*", layer_ids=(5,))
@@ -361,7 +366,7 @@ def test_hybrid_stack_passes_token_ids_to_engram_layers_only(monkeypatch, full_r
     monkeypatch.setattr(
         tensor_parallel,
         "checkpoint",
-        lambda function, _distribute_saved_activations, *args: function(*args),
+        lambda function, _distribute_saved_activations, *args, tp_group=None: function(*args),
     )
     engram_layer = _RecordingLayer(layer_number=1, engram=_MemoryStub())
     plain_layer = _RecordingLayer(layer_number=2)

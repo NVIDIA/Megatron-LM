@@ -19,6 +19,7 @@ except ImportError:
     HAVE_YAML = False
 
 from megatron.core._rank_utils import safe_get_world_size
+from megatron.core.context_parallel.module import validate_idm_cp_boundary
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.torch_fully_sharded_data_parallel_config import (
     TorchFullyShardedDataParallelConfig,
@@ -332,6 +333,13 @@ class PretrainConfigContainer(ConfigContainerBase):
     comm_overlap: CommOverlapConfig | None = None
     """Convenience config coordinating communication overlap across model, optimizer, and DDP configs."""
 
+    forward_step: str | None = None
+    """The forward step to train with, as a ``module:function`` reference; recipes set it.
+
+    The recipe runner, ``run_recipe.py``, loads it through the config target allowlist, which
+    allows ``megatron.training.`` targets by default.
+    """
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()
@@ -574,6 +582,11 @@ class PretrainConfigContainer(ConfigContainerBase):
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
         transformer = effective.model.transformer
+        validate_idm_cp_boundary(
+            transformer,
+            ordinary_idm=effective.data.use_per_sequence_balancing(),
+            micro_batch_size=effective.train.micro_batch_size,
+        )
         if (
             transformer.max_seq_length_per_sample is not None
             and transformer.max_seq_length_per_sample <= 0
