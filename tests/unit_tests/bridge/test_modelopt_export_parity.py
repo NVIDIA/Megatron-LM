@@ -598,10 +598,11 @@ def _difference(
         # checkpoint, and ModelOpt's HF-side exporter saves them so; Megatron saves the BF16 values.
         # Megatron keeps others in float32, e.g. GLM-5.3-Flash's hyper-connection mappings.
         tensor, expected = tensor.float(), expected.float()
-    if not (tensor.is_floating_point() or expected.is_floating_point()):
-        # DeepSeek-V4's released checkpoint, which its bridge writes, stores hash routing's
-        # token-to-expert table in int32; Transformers keeps it in int64.
-        tensor = tensor.to(expected.dtype)
+    # DeepSeek-V4's released checkpoint, which its bridge writes, stores hash routing's
+    # token-to-expert table in int32; Transformers keeps it in int64.
+    hash_table = (tensor.dtype, expected.dtype) == (torch.int32, torch.int64)
+    if hash_table and name.endswith(".gate.tid2eid"):
+        tensor = tensor.long()
     if (tensor.dtype, tensor.shape) != (expected.dtype, expected.shape):
         layouts = [(t.dtype, tuple(t.shape)) for t in (tensor, expected)]
         return f"{name}: {layouts[0]} != {layouts[1]}"
@@ -721,6 +722,17 @@ def test_normalization_keeps_experts_missing_a_projection():
     for missing in projections:
         partial = config([name for name in projections if name != missing])
         assert _normalized(partial, held) != hf_side, missing
+
+
+def test_difference_widens_only_the_hash_routing_table():
+    """Only DeepSeek-V4's int32 hash table compares by value with Transformers' int64 one."""
+    table = torch.tensor([[0, 3], [2, 1]])
+    assert _difference("layers.0.ffn.gate.tid2eid", table.int(), table) is None
+    assert _difference("layers.0.ffn.gate.tid2eid", table.int() + 1, table) is not None
+    packed = torch.tensor([0, 127, 255], dtype=torch.uint8)
+    for name in ("layers.0.ffn.gate.tid2eid", "layers.1.attn.wq_a.weight"):
+        # Wrongly stored packed weights, equal to the expected ones modulo 256.
+        assert _difference(name, packed.int() + 256, packed) is not None, name
 
 
 class Parallelism(NamedTuple):
