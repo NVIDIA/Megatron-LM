@@ -385,10 +385,26 @@ def _bits(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.uint8) if tensor.element_size() == 1 else tensor
 
 
-def _difference(name: str, tensor: torch.Tensor, expected: torch.Tensor) -> str | None:
+def _kept_in_float32(hf_config: dict) -> tuple[str, ...]:
+    """Modules the HF model keeps in float32 whatever the checkpoint's dtype."""
+    import transformers
+
+    model_class = getattr(transformers, hf_config["architectures"][0])
+    return tuple(getattr(model_class, "_keep_in_fp32_modules_strict", None) or ())
+
+
+def _difference(
+    name: str, tensor: torch.Tensor, expected: torch.Tensor, float32_modules: tuple[str, ...] = ()
+) -> str | None:
     if name.endswith((".k_scale", ".v_scale")) and expected.shape == (1,):
         # ModelOpt's HF-side exporter stores KV-cache scales with shape (1,).
         expected = expected.reshape(tensor.shape)
+    if (tensor.dtype, expected.dtype) == (torch.bfloat16, torch.float32) and any(
+        module in name for module in float32_modules
+    ):
+        # Newer transformers keep e.g. MoE router weights in float32, loaded from the BF16
+        # checkpoint, and ModelOpt's HF-side exporter saves them so; Megatron saves the BF16 values.
+        tensor = tensor.float()
     if (tensor.dtype, tensor.shape) != (expected.dtype, expected.shape):
         layouts = [(t.dtype, tuple(t.shape)) for t in (tensor, expected)]
         return f"{name}: {layouts[0]} != {layouts[1]}"
@@ -556,6 +572,7 @@ def _compare(export: Path, baseline: Path, excluded: str | None) -> list[str]:
     """Differences of ``export`` from ``baseline``, apart from the ``excluded`` tensors."""
     weights, config = _load(export)
     expected, expected_config = _load(baseline)
+    float32_modules = _kept_in_float32(expected_config)
     quantization = _normalized(config["quantization_config"], _expert_projections(weights))
     expected_quantization = _normalized(
         expected_config["quantization_config"], _expert_projections(expected)
@@ -573,7 +590,7 @@ def _compare(export: Path, baseline: Path, excluded: str | None) -> list[str]:
         if excluded is not None and re.search(excluded, name):
             if (tensor.dtype, tensor.shape) != (expected[name].dtype, expected[name].shape):
                 differences.append(f"{name}: {tensor.dtype} {tuple(tensor.shape)}")
-        elif (difference := _difference(name, tensor, expected[name])) is not None:
+        elif (difference := _difference(name, tensor, expected[name], float32_modules)) is not None:
             differences.append(difference)
     if excluded is not None:
         excluded_weights = {name: weights[name] for name in weights if re.search(excluded, name)}
