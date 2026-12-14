@@ -2235,6 +2235,43 @@ class TransformerConfig(ModelParallelConfig):
         details.
         """
         super().__post_init__()
+        for unsupported, requirement in (
+            (
+                not self.moe_grouped_gemm or self.transformer_impl != "transformer_engine",
+                "Transformer Engine grouped experts",
+            ),
+            (
+                self.moe_single_grouped_weight or self.add_bias_linear,
+                "separate, bias-free expert matrices",
+            ),
+            (self.moe_virtual_expert_load_balance, "no virtual experts"),
+            (
+                self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1,
+                "TP=ETP=1",
+            ),
+            (self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1, "PP=CP=1"),
+            (self.expert_gtp_weight_remat_size < 2, "EGTP>1"),
+            (
+                not self.fp8
+                or self.fp8_recipe != "mxfp8"
+                or not self.fp8_param
+                or self.fp4
+                or self.first_last_layers_bf16
+                or self.use_kitchen,
+                "native MXFP8 parameters",
+            ),
+            (
+                self.cuda_graph_impl != "none"
+                or self.enable_cuda_graph
+                or self.external_cuda_graph,
+                "eager execution",
+            ),
+            (self.cpu_offloading, "no CPU offload"),
+        ):
+            if self.expert_gtp_storage_placement == "whole_matrix" and unsupported:
+                raise ValueError(
+                    f"expert_gtp_storage_placement='whole_matrix' requires {requirement}."
+                )
         if self.rmsnorm_impl not in ("te", "liger"):
             raise ValueError(f"rmsnorm_impl must be 'te' or 'liger', not {self.rmsnorm_impl!r}.")
         for unsupported, requirement in (

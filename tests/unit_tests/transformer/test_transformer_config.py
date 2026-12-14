@@ -985,3 +985,46 @@ def test_dynamic_cp_rejects_unsupported_config(overrides, message):
             sequence_packing_scheduler="default_dynamic_cp",
             **overrides,
         )
+
+
+def _make_whole_matrix_config(**overrides):
+    kwargs = dict(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=4,
+        num_moe_experts=4,
+        moe_router_topk=2,
+        moe_grouped_gemm=True,
+        add_bias_linear=False,
+        expert_tensor_parallel_num_weight_shards=2,
+        fp8="e4m3",
+        fp8_recipe="mxfp8",
+        fp8_param=True,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        expert_gtp_storage_placement="whole_matrix",
+    )
+    kwargs.update(overrides)
+    return TransformerConfig(**kwargs)
+
+
+def test_whole_matrix_accepts_supported_config():
+    assert _make_whole_matrix_config().expert_gtp_storage_placement == "whole_matrix"
+
+
+@pytest.mark.parametrize(
+    "overrides, requirement",
+    [
+        (dict(moe_grouped_gemm=False), "grouped experts"),
+        (dict(add_bias_linear=True), "bias-free"),
+        (dict(expert_tensor_parallel_num_weight_shards=None), "EGTP>1"),
+        (dict(fp8=None), "native MXFP8"),
+        (dict(fp8_param=False), "native MXFP8"),
+        (dict(first_last_layers_bf16=True), "native MXFP8"),
+        (dict(use_kitchen=True), "native MXFP8"),
+        (dict(cuda_graph_impl="transformer_engine"), "eager execution"),
+    ],
+)
+def test_whole_matrix_rejects_unsupported_config_at_construction(overrides, requirement):
+    with pytest.raises(ValueError, match=f"whole_matrix' requires .*{requirement}"):
+        _make_whole_matrix_config(**overrides)

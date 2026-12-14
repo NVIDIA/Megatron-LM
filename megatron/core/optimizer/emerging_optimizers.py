@@ -17,6 +17,7 @@ import torch
 from torch.optim.optimizer import ParamsT
 
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
+from megatron.core.tensor_parallel.gtp_whole_matrix import is_whole_matrix
 from megatron.core.utils import (
     get_emerging_optimizers_version,
     get_pg_rank,
@@ -476,6 +477,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             gtp_remat_group is not None
             and get_pg_size(gtp_remat_group) > 1
             and getattr(p, 'is_gtp_weight_remat', False)
+            and not is_whole_matrix(p)
         )
         gtp_remat_size = get_pg_size(gtp_remat_group) if gtp_active else 1
 

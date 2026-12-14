@@ -2404,3 +2404,69 @@ class TestGtpDcpHelper:
         _worker_save_with_gtp_padded_load_without_gtp_shape_mismatch(
             dist.get_rank(), 4, tmp_path_dist_ckpt
         )
+
+
+@pytest.mark.usefixtures("run_config")
+@pytest.mark.parametrize(
+    "saved_placement,loaded_placement",
+    [("whole_matrix", "row_shard"), ("row_shard", "whole_matrix")],
+)
+def test_whole_matrix_restart_across_placements(
+    tmp_path_dist_ckpt, monkeypatch, saved_placement, loaded_placement
+):
+    """Both layouts save the same global expert tensors (incl. expert-DP=2 replicas)."""
+    from megatron.core import dist_checkpointing
+    from megatron.core.utils import unwrap_model
+    from tests.unit_tests.dist_checkpointing import TempNamedDir
+    from tests.unit_tests.generalized_tensor_parallel.gtp_whole_matrix_test_utils import (
+        _case_kwargs,
+        _expert_state,
+        _owner_harness,
+    )
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size != 4:
+        pytest.skip("requires four ranks")
+    _requires_mxfp8()
+    monkeypatch.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")
+    opt_meta = {"distrib_optim_sharding_type": "fully_reshardable"}
+    Utils.initialize_distributed()
+    with TempNamedDir(tmp_path_dist_ckpt / "gtp_whole_matrix_restart", sync=True) as checkpoint:
+        with _owner_harness() as harness:
+            harness._run_test_helper(1, "mxfp8", num_steps=2, **_case_kwargs(saved_placement, 1))
+            saved = _expert_state(harness)
+            model_sd = unwrap_model(harness.model).sharded_state_dict()
+            dist_checkpointing.save(
+                {
+                    "model": model_sd,
+                    "optimizer": harness.optimizer.sharded_state_dict(model_sd, metadata=opt_meta),
+                },
+                checkpoint,
+            )
+            harness.run_train_steps(harness.args, [harness.model], harness.optimizer, num_steps=1)
+            expected = _expert_state(harness)
+
+        with _owner_harness() as harness:
+            harness._run_test_helper(1, "mxfp8", num_steps=0, **_case_kwargs(loaded_placement, 1))
+            model_sd = unwrap_model(harness.model).sharded_state_dict()
+            state = dist_checkpointing.load(
+                {
+                    "model": model_sd,
+                    "optimizer": harness.optimizer.sharded_state_dict(
+                        model_sd, is_loading=True, metadata=opt_meta
+                    ),
+                },
+                checkpoint,
+            )
+            with gtp_native_fp8_load_context(harness.model):
+                harness.model.load_state_dict(state["model"], strict=True)
+            harness.optimizer.load_state_dict(state["optimizer"])
+            harness.optimizer.quantize_and_sync_model_params_from_main_params()
+            for ref, cur in ((saved, _expert_state(harness)),):
+                assert ref.keys() == cur.keys()
+                for name in ref:
+                    torch.testing.assert_close(ref[name], cur[name], rtol=0, atol=0, msg=name)
+            harness.run_train_steps(harness.args, [harness.model], harness.optimizer, num_steps=1)
+            actual = _expert_state(harness)
+            for name in expected:
+                torch.testing.assert_close(expected[name], actual[name], rtol=0, atol=0, msg=name)

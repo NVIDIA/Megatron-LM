@@ -1,0 +1,223 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Whole-matrix storage layout for routed-expert GTP weights.
+
+GTP normally shards every expert matrix by rows: with ``E`` local experts of shape
+``[m, n]`` and ``G`` EGTP ranks, each rank stores rows ``[r*m/G, (r+1)*m/G)`` of all ``E``
+matrices. The ``whole_matrix`` layout shards the expert stack ``[E, m, n]`` along the
+expert axis instead: rank ``r`` stores the complete matrices of experts
+``[r*k, (r+1)*k)``, ``k = E/G``, and a zero-row placeholder for the others. Each rank
+stores the same bytes as before, but every Muon matrix is now local to one rank, so the
+optimizer step needs no matrix communication.
+
+Both layouts materialize the expert stack with one all-gather and reduce its gradients
+with one reduce-scatter; only the payload order differs. Prefetch chains, the buffer
+cache, streams, gradient finalization and DDP readiness are unchanged.
+"""
+
+import collections
+import math
+from types import MethodType
+
+import torch
+
+
+def is_whole_matrix(param) -> bool:
+    """Whether a GTP weight uses the whole-matrix layout."""
+    return getattr(param, "gtp_storage_placement", "row_shard") == "whole_matrix"
+
+
+def _owned(weights) -> slice:
+    """Experts whose complete matrices this rank stores."""
+    group = weights[0].group
+    per_rank = len(weights) // group.size()
+    return slice(group.rank() * per_rank, (group.rank() + 1) * per_rank)
+
+
+def _check_supported(weights) -> None:
+    """Reject runtime layouts the whole-matrix layout does not implement yet.
+
+    Configuration-only requirements are checked in ``TransformerConfig``; these depend on
+    the process groups and expert shapes.
+    """
+    group = weights[0].group
+    if len(weights) % group.size():
+        raise ValueError(
+            f"whole_matrix needs local experts ({len(weights)}) divisible by "
+            f"the EGTP size ({group.size()})"
+        )
+    rows, cols = weights[0]._unsharded_shape
+    if rows % 32 or cols % 32:
+        raise ValueError("whole_matrix MXFP8 matrix dimensions must be multiples of 32")
+    if any(getattr(weight, "_gtp_gather_quantizer", None) is None for weight in weights):
+        raise ValueError("whole_matrix requires native MXFP8 grouped expert parameters")
+
+
+@torch.no_grad()
+def convert_to_whole_matrix(module) -> None:
+    """Replace a grouped module's initialized row shards with whole-matrix storage.
+
+    Runs once, after TE has initialized the row shards, so initial values and RNG use
+    match ``row_shard`` exactly. One all-to-all moves every expert's BF16 rows to its
+    owner, which quantizes the complete matrix.
+    """
+    from megatron.core.extensions.te_batched_linear import (
+        _clear_high_precision_init_val,
+        _get_high_precision_init_val,
+    )
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        _GTP_PARAMS,
+        _gtp_attach_attrs,
+        _gtp_reclass_native_fp8_shard,
+    )
+    from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
+
+    old_weights = list(module.weight0.weight_list)
+    _check_supported(old_weights)
+    group = old_weights[0].group
+    rows, cols = old_weights[0]._unsharded_shape
+    initial = []
+    for weight in old_weights:
+        value = weight.get_high_precision_init_val()
+        if value is None:
+            raise ValueError("whole_matrix requires preserved high-precision initial values")
+        initial.append(value.to(device=weight.device))
+    # Experts are owner-major, so chunk r of the stack is exactly what rank r owns.
+    send = torch.stack(initial)
+    received = torch.empty_like(send)
+    torch.distributed.all_to_all_single(received, send, group=group)
+    # received[source, j] holds the source rank's rows of owned expert j.
+    complete = received.unflatten(0, (group.size(), -1)).transpose(0, 1).flatten(1, 2)[:, :rows]
+
+    owned = _owned(old_weights)
+    old_ids = {id(weight) for weight in old_weights}
+    _GTP_PARAMS[:] = [param for param in _GTP_PARAMS if id(param) not in old_ids]
+    new_weights = []
+    for idx, old in enumerate(old_weights):
+        # The gather quantizer keeps compact scales, the layout consumer views receive.
+        quantizer = old._gtp_gather_quantizer.copy()
+        quantizer.set_usage(rowwise=True, columnwise=True)
+        is_owner = owned.start <= idx < owned.stop
+        if is_owner:
+            value = complete[idx - owned.start].contiguous()
+            param = torch.nn.Parameter(quantizer(value))
+        else:
+            empty = quantizer.make_empty((0, cols), dtype=old.dtype, device=old.device)
+            param = torch.nn.Parameter(empty)
+        param = _gtp_reclass_native_fp8_shard(param)
+        copy_tensor_model_parallel_attributes(param, old)
+        param.pad_length = 0
+        param.gtp_storage_placement = "whole_matrix"
+        param.gtp_is_owner = is_owner
+        param.gtp_matrix_shape = (rows, cols)
+        if is_owner:
+            # Optimizer masters start from the BF16 value, as TE does for FP8 parameters.
+            param._high_precision_init_val = value.cpu()
+            param.get_high_precision_init_val = MethodType(_get_high_precision_init_val, param)
+            param.clear_high_precision_init_val = MethodType(_clear_high_precision_init_val, param)
+        _gtp_attach_attrs(
+            param, group, is_grouped=True, expert_idx=idx, replica_group=old.gtp_replica_group
+        )
+        module._parameters[f"weight{idx}"] = param
+        new_weights.append(param)
+    new_weights[0].weight_list = new_weights
+
+
+# Keep registered RS buffers stream-local so recycling needs no cross-stream waits.
+_STREAM_BUFFERS: dict = collections.defaultdict(list)
+
+
+def clear_whole_matrix_buffers() -> None:
+    """Drop recycled stream-local RS buffers before symmetric memory pools tear down."""
+    _STREAM_BUFFERS.clear()
+
+
+def _buffer(shape, dtype, device, group, collective):
+    """Use ordinary AG memory and recycle registered RS buffers on their issuing stream."""
+    from megatron.core.tensor_parallel.gtp_symmetric_memory import (
+        gtp_symm_pool_ctx,
+        uses_gtp_symm_pool,
+    )
+
+    # Match row_shard's ordinary AG outputs; registering the packed AG buffer slows it down.
+    if collective != "rs" or not uses_gtp_symm_pool(group, collective="rs"):
+        return torch.empty(shape, dtype=dtype, device=device)
+    stream = torch.cuda.current_stream(device)
+    numel = int(math.prod(shape))
+    key = (stream.cuda_stream, numel, dtype, group.group_name)
+    free = _STREAM_BUFFERS[key]
+    if free:
+        flat = free.pop()
+    else:
+        with gtp_symm_pool_ctx(group):
+            flat = torch.empty(numel, dtype=dtype, device=device)
+    out = flat.view(shape)
+    out._gtp_wm_key = key
+    return out
+
+
+def _release(*buffers):
+    """Recycle registered buffers on the stream that used them; stream order protects reuse."""
+    for buf in buffers:
+        key = getattr(buf, "_gtp_wm_key", None)
+        if key is not None:
+            assert key[0] == torch.cuda.current_stream(buf.device).cuda_stream
+            _STREAM_BUFFERS[key].append(buf.view(-1))
+
+
+def gather_whole_matrices(weights, outputs, *, fwd):
+    """All-gather the expert stack into per-expert consumer views, in stream order.
+
+    The payload is native MXFP8 data and scales for one direction: rowwise for forward,
+    columnwise for backward. Each rank packs its experts into its slot of one byte buffer,
+    so a single in-place all-gather lands every expert in order.
+    """
+    group = weights[0].group
+    usage = "rowwise" if fwd else "columnwise"
+    keys = (f"{usage}_data", f"{usage}_scale_inv")
+    sources = [w.get_metadata()[key] for w in weights[_owned(weights)] for key in keys]
+    targets = [out.get_metadata()[key] for out in outputs for key in keys]
+    slot_bytes = sum(t.numel() for t in sources)
+    packed = _buffer((slot_bytes * group.size(),), torch.uint8, weights[0].device, group, "ag")
+    slot = packed[group.rank() * slot_bytes : (group.rank() + 1) * slot_bytes]
+    torch.cat([t.view(torch.uint8).reshape(-1) for t in sources], out=slot)
+    torch.distributed.all_gather_into_tensor(packed, slot, group=group)
+    pieces = packed.split([t.numel() for t in targets])
+    torch._foreach_copy_(targets, [p.view(torch.uint8).view_as(t) for p, t in zip(pieces, targets)])
+    _release(packed)
+    return outputs
+
+
+def reduce_whole_matrices(weights, wgrads, outputs, fp32_accumulation=False):
+    """Reduce-scatter the expert wgrad stack so each owner receives complete matrices.
+
+    ``outputs`` are the per-expert result buffers (``None`` to allocate); nonowners'
+    results have zero rows, matching their placeholder parameters. With
+    ``fp32_accumulation`` the stack is exchanged with one all-to-all and summed locally in
+    FP32 (the one-shot path ``row_shard`` uses), and the owners' results are FP32.
+    """
+    group = weights[0].group
+    owned = _owned(weights)
+    device = wgrads[0].device
+    stacked = _buffer((len(wgrads), *wgrads[0].shape), wgrads[0].dtype, device, group, "rs")
+    torch.stack(wgrads, out=stacked)
+    shape = (owned.stop - owned.start, *stacked.shape[1:])
+    if fp32_accumulation:
+        from megatron.core.distributed.reduce_scatter_with_fp32_accumulation import (
+            reduce_scatter_with_fp32_accumulation,
+        )
+
+        reduced = torch.empty(shape, dtype=torch.float32, device=stacked.device)
+        reduce_scatter_with_fp32_accumulation(
+            reduced, stacked, op=torch.distributed.ReduceOp.SUM, group=group, async_op=False
+        )
+    else:
+        reduced = _buffer(shape, stacked.dtype, device, group, "rs")
+        torch.distributed.reduce_scatter_tensor(reduced, stacked, group=group)
+    outputs = [
+        torch.empty(w.shape, dtype=reduced.dtype, device=stacked.device) if out is None else out
+        for w, out in zip(weights, outputs)
+    ]
+    torch._foreach_copy_(outputs[owned], list(reduced.unbind(0)))
+    _release(stacked, reduced)
+    return outputs
