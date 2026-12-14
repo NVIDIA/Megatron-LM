@@ -23,6 +23,7 @@ from megatron.core.inference.contexts.dynamic_context import (
 )
 from megatron.core.inference.inference_request import (
     RESUMED_GENERATION_FIELD,
+    DynamicInferenceEvent,
     DynamicInferenceEventType,
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
@@ -117,6 +118,50 @@ class RequestIntakeMixin:
         if reply_now and self.use_coordinator and self.is_mp_coordinator:
             self._send_requests_to_coordinator([finished_request])
         return finished_request
+
+    def _accept_prefilled_token(self, request: DynamicInferenceRequest, token: int) -> bool:
+        """Record the first token a prefill outside this engine's steps sampled, as a
+        prefill step would; returns whether it finishes the request.
+
+        Used by engines that admit prefilled requests straight into decode, such as the
+        KV-handoff decode role.
+        """
+        if request.sampling_params.num_tokens_to_generate > 0:
+            request.generated_tokens.append(token)
+            if self.track_generated_token_events:
+                event = request.add_event_generated_token(token)
+            else:
+                event = DynamicInferenceEvent(
+                    type=DynamicInferenceEventType.GENERATED_TOKEN, payload={"token_id": token}
+                )
+            request.ttft = event.timestamp - request.event_add_engine.timestamp
+            stop_word_hit = False
+            if request.stop_word_ids:
+                stop_word_hit, _, _ = self._check_stop_words_for_request_post_append(request)
+            # Match on every model-declared EOS, not just the request's termination_id, so
+            # a prefill that already produced e.g. `<|im_end|>` stops here.
+            if token in self._terminating_token_ids(request) or stop_word_hit:
+                # Preserve the cause even when the matched string was stripped.
+                request.finish_reason = "stop"
+            if self.context.num_speculative_tokens > 0 and request.generated_tokens:
+                # Recorded as a collocated engine would, after stop-word trimming, so
+                # acceptance_step_lengths sums to the generated length.
+                request.acceptance_step_lengths.append(1)
+        return request.finish_reason == "stop" or (
+            len(request.generated_tokens) >= request.sampling_params.num_tokens_to_generate
+        )
+
+    def _complete_without_forward(self, request_id: int) -> None:
+        """Complete a request that ends before it runs a decode step (e.g. its prefilled
+        first token already satisfies it)."""
+        request_entry = self.requests.pop(request_id)
+        request = request_entry.record[-1]
+        self._set_finish_reason(request)
+        request.generated_length = len(request.generated_tokens)
+        request.status = Status.COMPLETED
+        self._complete_request(request_entry, reply_now=True)
+        if self.use_coordinator and self.is_mp_coordinator:
+            self._partial_emit_lengths.pop(request_id, None)
 
     def _handle_failed_request(self, request_id: int, *, stage: str = "be added to the engine"):
         """Handle a failed request by sending the reply immediately.
