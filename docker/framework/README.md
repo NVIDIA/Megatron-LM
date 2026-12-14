@@ -61,6 +61,12 @@ the same `MCORE_SHA`, `MCORE_REF` and `MBRIDGE_SHA` used by the conversion layer
 Its support manifest keeps both Megatron distributions excluded from dependency
 installation and verifies source provenance after environment changes.
 
+The final image defaults to root, matching Bridge's Framework image. NeMo-Run's
+Kubeflow launcher creates the root-level `/nemo_run` symlink before starting the
+training command. `/opt/NeMo-FW` and `/opt/venv` stay owned by UID 1000 for
+launchers that explicitly select that user; those launchers must also provide
+writable job paths.
+
 The final image excludes Export-Deploy, Evaluator and `nvidia-lm-eval`, matching
 Bridge's Framework assembly. The base example skips the unused vLLM wheel.
 Ray's optional Java archive is removed, so Java workers and Python-to-Java

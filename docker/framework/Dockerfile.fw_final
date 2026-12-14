@@ -20,7 +20,7 @@ ARG NEMO_FW_FINAL_BASE_IMAGE
 FROM ${NEMO_FW_FINAL_BASE_IMAGE} AS nemo_fw_final
 
 # The CI base image runs as UID 1000, while framework assembly writes to root-owned system paths.
-# Assembly runs as root; the Bridge layer restores ownership to UID 1000.
+# Keep the root runtime default: NeMo-Run creates /nemo_run when a job starts.
 USER root
 SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
 
@@ -188,6 +188,6 @@ RUN echo "This distribution includes open source which is archived at the follow
 LABEL com.nvidia.mcore.revision="${MCORE_SHA}" \
       com.nvidia.bridge.source="NVIDIA/Megatron-LM"
 
+# Keep these paths writable when a launcher explicitly selects UID 1000.
 RUN chown -R 1000:1000 /opt/NeMo-FW /opt/venv
-USER 1000
 WORKDIR /workspace

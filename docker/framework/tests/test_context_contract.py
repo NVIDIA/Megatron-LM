@@ -166,6 +166,14 @@ class ContextTests(unittest.TestCase):
             "--no-install-package megatron-core --no-install-package megatron-bridge", final
         )
         self.assertIn('com.nvidia.bridge.source="NVIDIA/Megatron-LM"', final)
+        # NeMo-Run creates /nemo_run before invoking the training command.
+        users = [
+            line
+            for line in instructions(FRAMEWORK / "Dockerfile.fw_final")
+            if line.startswith("USER ")
+        ]
+        self.assertEqual(users[-1], "USER root")
+        self.assertIn("chown -R 1000:1000 /opt/NeMo-FW /opt/venv", final)
 
     def test_final_assembly_preserves_runtime_wandb_and_security_steps(self):
         """The inherited wandb keeps its patched build without a new virtualenv copy."""
