@@ -151,9 +151,12 @@ We have provided some pre-defined config to train the popular MoE models in the 
 
 The default training token dispatcher is `flex` with the NCCL-EP backend (`ncclep`), and
 `moe_grouped_gemm=True` selects grouped experts on the Transformer Engine backend. Existing
-`--moe-grouped-gemm` launch arguments remain valid. To explicitly use the previous choices,
-pass `--moe-token-dispatcher-type alltoall` (or `allgather`) and `--no-moe-grouped-gemm`
-(also spelled `--disable-moe-grouped-gemm`). Python callers can set `moe_grouped_gemm=False`.
+`--moe-grouped-gemm` launch arguments remain valid. The two defaults are independent, so each
+can be changed on its own. Other choices include:
+
+- `--moe-token-dispatcher-type alltoall` or `allgather`, with or without grouped experts.
+- `--no-moe-grouped-gemm` (also spelled `--disable-moe-grouped-gemm`), which selects
+  `SequentialMLP`. Python callers can set `moe_grouped_gemm=False`.
 
 For non-packed inputs, NCCL-EP sizes its buffers from the first microbatch's tokens per rank,
 so a later, larger microbatch (for example a larger `--eval-micro-batch-size`) raises an error;
