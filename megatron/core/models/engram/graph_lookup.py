@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
@@ -21,9 +20,6 @@ from .symmetric_lookup import (
     prepare_table_windows,
     select_row_accumulation,
 )
-
-if TYPE_CHECKING:
-    from megatron.core.ops.engram import EngramDeviceTransport
 
 
 def local_graph_lookup(embedding: EPShardedMultiTableEmbedding) -> Callable[[Tensor], Tensor]:
@@ -127,10 +123,7 @@ class _PreparedLookup:
     """
 
     def __init__(
-        self,
-        embedding: EPShardedMultiTableEmbedding,
-        transport: EngramDeviceTransport,
-        hash_ids: Tensor,
+        self, embedding: EPShardedMultiTableEmbedding, transport, hash_ids: Tensor
     ) -> None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Warm up the Engram lookup and backward once before graph capture")
