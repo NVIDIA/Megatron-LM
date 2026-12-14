@@ -648,21 +648,33 @@ class DBuffer:
         non-leading dimensions and only changes the leading dimension.
         """
         shape = self.layout.tensor_shapes[index]
-        owned_range = self._get_owned_range(index)
-
-        row_size = non_leading_numel(shape)
-        if owned_range is None:
+        rows = self.get_owned_rows(index)
+        if rows.numel == 0:
             empty_shape = torch.Size((0, *shape[1:]))
             return torch.empty(empty_shape, dtype=self.dtype, device=self.device)
 
+        row_size = non_leading_numel(shape)
+        buffer_offset = (
+            self.layout.get_tensor_range(index).start + rows.start * row_size - self.offset
+        )
+        local_shape = torch.Size((rows.numel, *shape[1:]))
+        return self.local_buffer.narrow(0, buffer_offset, rows.numel * row_size).view(local_shape)
+
+    def get_owned_rows(self, index: int) -> Range:
+        """Return the dim-0 rows of logical tensor ``index`` that this rank holds.
+
+        Every placement keeps a rank's share of a tensor to whole, contiguous dim-0 rows.
+        Returns ``Range(0, 0)`` when this rank holds none of the tensor.
+        """
+        owned_range = self._get_owned_range(index)
+        if owned_range is None:
+            return Range(0, 0)
+        row_size = non_leading_numel(self.layout.tensor_shapes[index])
         if owned_range.tensor_relative_offset % row_size != 0 or owned_range.numel % row_size != 0:
             raise RuntimeError(
                 f"Local tensor shard for tensor {index} does not preserve dim-0 boundaries."
             )
-        local_shape = torch.Size((owned_range.numel // row_size, *shape[1:]))
-        return self.local_buffer.narrow(
-            0, owned_range.buffer_relative_offset, owned_range.numel
-        ).view(local_shape)
+        return Range(owned_range.tensor_relative_offset // row_size, owned_range.numel // row_size)
 
     def get_dtensor(self, index: int) -> DTensor:
         """Return logical tensor ``index`` as a DTensor."""
