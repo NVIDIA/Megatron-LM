@@ -5,10 +5,12 @@ import importlib.util
 import os
 import subprocess
 import sys
+from contextlib import suppress
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import psutil
 import pytest
 import torch
 from safetensors.torch import save_file
@@ -63,6 +65,33 @@ def _save_tokenizer(path, vocab_size=40):
     ).save_pretrained(path)
 
 
+def _wait_for_fp32_case(process, timeout=180):
+    """Let torchrun reap its workers before propagating a test timeout."""
+    try:
+        returncode = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # torchrun workers start separate sessions, so killing its process group
+        # alone cannot clean them up. Snapshot only this launch's descendants.
+        workers = []
+        with suppress(psutil.NoSuchProcess):
+            workers = psutil.Process(process.pid).children(recursive=True)
+        process.terminate()
+        try:
+            # torchrun allows workers 30 seconds to exit, then kills/reaps them.
+            process.wait(timeout=45)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=10)
+        finally:
+            for worker in workers:
+                with suppress(psutil.NoSuchProcess):
+                    worker.kill()
+            psutil.wait_procs(workers, timeout=10)
+        raise
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, process.args)
+
+
 @pytest.fixture
 def full_precision_gemm(monkeypatch, dtype, request, tmp_path):
     """Use the same FP32 GEMM precision in TE and PyTorch for numerical comparisons."""
@@ -79,7 +108,7 @@ def full_precision_gemm(monkeypatch, dtype, request, tmp_path):
             NVIDIA_TF32_OVERRIDE="0", TORCH_ALLOW_TF32_CUBLAS_OVERRIDE="0", CUDA_VISIBLE_DEVICES=gpu
         )
         (tmp_path / "fp32").mkdir()
-        subprocess.run(
+        with subprocess.Popen(
             [
                 sys.executable,
                 "-m",
@@ -98,9 +127,9 @@ def full_precision_gemm(monkeypatch, dtype, request, tmp_path):
                 str(tmp_path / "fp32" / "pytest"),
             ],
             env=env,
-            check=True,
-            timeout=180,
-        )
+            start_new_session=True,
+        ) as process:
+            _wait_for_fp32_case(process)
         yield False
         return
     monkeypatch.setenv("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE", "0")
@@ -260,7 +289,7 @@ def test_separate_output_width_trims_weights_and_scales():
 
 
 class _Linear(torch.nn.Linear):
-    def __init__(self, input_size, output_size, *, config, bias, **kwargs):
+    def __init__(self, input_size, output_size, *, config, bias, **kwargs) -> None:
         super().__init__(input_size, output_size, bias=bias, dtype=config.params_dtype)
 
     def forward(self, x):
@@ -731,3 +760,51 @@ def test_unaligned_vocab_conversion_and_standard_loss(gpu_checkpoint_dir, family
     loss.backward()
     assert torch.count_nonzero(model.embedding.word_embeddings.weight.grad[37:]) == 0
     assert torch.count_nonzero(model.output_layer.weight.grad[output_width:]) > 0
+
+
+def test_fp32_timeout_reaps_torchrun_worker(tmp_path):
+    import time
+
+    worker = tmp_path / "idle_worker.py"
+    pid_file = tmp_path / "worker.pid"
+    worker.write_text(
+        "import os, pathlib, sys, time\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))\n"
+        "time.sleep(600)\n"
+    )
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    command = [
+        sys.executable,
+        "-m",
+        "torch.distributed.run",
+        "--rdzv-backend=c10d",
+        "--rdzv-endpoint=127.0.0.1:0",
+        "--local-addr=127.0.0.1",
+        "--nproc-per-node=1",
+        str(worker),
+        str(pid_file),
+    ]
+    with subprocess.Popen(command, env=env, start_new_session=True) as process:
+        child = None
+        try:
+            deadline = time.monotonic() + 60
+            while not pid_file.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert pid_file.exists(), "torchrun worker did not start"
+            child = psutil.Process(int(pid_file.read_text()))
+            with pytest.raises(subprocess.TimeoutExpired):
+                _wait_for_fp32_case(process, timeout=0.1)
+            assert process.poll() is not None
+            assert not child.is_running(), "timed-out FP32 worker survived cleanup"
+        finally:
+            # Keep a failing regression from leaving an idle worker behind.
+            if child is not None:
+                with suppress(psutil.NoSuchProcess):
+                    child.kill()
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=45)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=10)

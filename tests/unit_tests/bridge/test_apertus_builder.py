@@ -142,7 +142,7 @@ def test_pipeline_segments_preserve_all_blocks(pattern):
 class _ForwardProbe(torch.nn.Module):
     """Track whether the generation guard runs before any model computation."""
 
-    def __init__(self, config, post_process):
+    def __init__(self, config, post_process) -> None:
         super().__init__()
         self.config = config.transformer
         self.post_process = post_process
