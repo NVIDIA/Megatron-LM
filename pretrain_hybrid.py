@@ -99,7 +99,7 @@ def _engram_tokens(data_iterator, tokens):
     Every pipeline stage needs the token IDs, including middle stages that own no batch, so
     the tokens come from the pre-schedule broadcast rather than this rank's data iterator.
     """
-    prefetched_tokens = get_pipeline_prefetched_tokens(data_iterator)
+    prefetched_tokens = get_pipeline_prefetched_tokens(data_iterator, local_tokens=tokens)
     if tokens is None:
         # Stages that hold no tokens of their own take the full row, which the prefetch pads
         # to the fixed pipeline activation length.

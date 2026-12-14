@@ -28,31 +28,21 @@ _MOE_CAPTURE_MODULES = frozenset(
 
 
 def _resolve_boundary_token_id(args: Any, variant: EngramVariant) -> int:
-    """Return the boundary token for ``variant``, rejecting the other variant's flags.
-
-    Each variant owns exclusive CLI flags; a mis-paired flag set means the operator expected
-    different semantics, so it fails loudly instead of being silently ignored.
-    """
+    """Validate hash-source and boundary arguments independently."""
     if variant.uses_tokenizer_artifact:
-        if args.engram_eos_token_id is not None or args.engram_unigram_vocab_size is not None:
-            raise ValueError(
-                "--engram-eos-token-id and --engram-unigram-vocab-size do not apply to "
-                f"--engram-variant {variant.name}."
-            )
-        return 0 if args.engram_pad_token_id is None else args.engram_pad_token_id
-    if args.engram_tokenizer_map is not None:
-        raise ValueError(
-            f"--engram-tokenizer-map does not apply to --engram-variant {variant.name}, which "
-            "hashes raw token IDs without an artifact."
-        )
-    if args.engram_pad_token_id is not None:
-        raise ValueError(
-            f"--engram-pad-token-id does not apply to --engram-variant {variant.name}, which "
-            "resets n-gram windows at --engram-eos-token-id instead of padding."
-        )
-    if args.engram_eos_token_id is None:
-        raise ValueError(f"--engram-eos-token-id is required for --engram-variant {variant.name}.")
-    return args.engram_eos_token_id
+        if args.engram_unigram_vocab_size is not None:
+            raise ValueError(f"--engram-unigram-vocab-size does not apply to {variant.name}.")
+    elif args.engram_tokenizer_map is not None:
+        raise ValueError(f"--engram-tokenizer-map does not apply to {variant.name}.")
+    if variant.resets_windows_at_boundary_token:
+        if args.engram_pad_token_id is not None:
+            raise ValueError(f"--engram-pad-token-id does not apply to {variant.name}.")
+        if args.engram_eos_token_id is None:
+            raise ValueError(f"--engram-eos-token-id is required for {variant.name}.")
+        return args.engram_eos_token_id
+    if args.engram_eos_token_id is not None:
+        raise ValueError(f"--engram-eos-token-id does not apply to {variant.name}.")
+    return 0 if args.engram_pad_token_id is None else args.engram_pad_token_id
 
 
 def _dataset_row_length(args: Any) -> int | None:
@@ -137,7 +127,7 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         hash_seed=args.engram_hash_seed,
         boundary_token_id=_resolve_boundary_token_id(args, variant),
         tokenizer_map_path=args.engram_tokenizer_map or "",
-        variant=variant.name,
+        variant=variant,
         unigram_vocab_size=getattr(args, "engram_unigram_vocab_size", None),
         embedding_lr_multiplier=args.engram_embedding_lr_multiplier,
         embedding_weight_decay=args.engram_embedding_weight_decay,
@@ -186,10 +176,8 @@ def validate_engram_training_config(
     if expected_tokenizer_vocab_size is not None:
         config.validate_vocabulary(expected_tokenizer_vocab_size)
     memory_layers = {}
-    if transformer_config.context_parallel_size > 1 and (
-        sequence_length is not None or packed_sequences
-    ):
-        memory_layers = _memory_layer_cp_layouts(config, transformer_config, hybrid_layer_pattern)
+    if (packed_sequences or sequence_length is not None) and hybrid_layer_pattern:
+        memory_layers = _legacy_cp_layouts(config, transformer_config, hybrid_layer_pattern)
     config.validate_parallelism(
         transformer_config, sequence_length, packed_sequences, set(memory_layers)
     )
@@ -197,16 +185,14 @@ def validate_engram_training_config(
     _validate_unsupported_features(transformer_config, use_fsdp)
 
 
-def _memory_layer_cp_layouts(
-    config: EngramConfig, transformer_config: Any, hybrid_layer_pattern: str | None
+def _legacy_cp_layouts(
+    config: EngramConfig, transformer_config: Any, hybrid_layer_pattern: str
 ) -> dict[str, list[int]]:
-    """Return the memory layers by the context-parallel layout they run in.
-
-    The pattern gives the type of every layer, and the type gives the layout
-    (cp_layout.cp_layout_of_layer_type). Without a pattern the result is empty, as it is
-    for a layer the pattern does not describe, which the layer specs reject later.
-    """
-    if hybrid_layer_pattern is None:
+    """Only hosts without a global residual layout need per-layer inference."""
+    if (
+        getattr(transformer_config, "global_cp_layout", None) is not None
+        or transformer_config.context_parallel_size == 1
+    ):
         return {}
     layer_types = hybrid_layer_types(hybrid_layer_pattern)
     layer_ids_by_layout: dict[str, list[int]] = {}
@@ -227,11 +213,7 @@ def _validate_packed_sequences(
     if not packed_sequences:
         return
     if transformer_config.context_parallel_size > 1 and stack_mixes_cp_layouts(transformer_config):
-        # A stack that runs its attention layers and its other layers in different layouts
-        # gives a zigzag layer a packed row in the padded per-sequence zigzag, which Engram
-        # does not follow. Engram.lookup raises on such a row, but only on the ranks that
-        # own the layer, so reject the placement here, on every rank and before any table
-        # exists.
+        # Legacy mixed stacks pad zigzag sequences in a layout the lookup cannot consume.
         zigzag_layer_ids = memory_layers.get(ZIGZAG_CP_LAYOUT)
         if zigzag_layer_ids:
             raise ValueError(
@@ -241,11 +223,6 @@ def _validate_packed_sequences(
                 "per-sequence zigzag, which Engram does not follow; place the memory on "
                 "layers that run in the contiguous layout, or use one layout for the stack."
             )
-    # Context parallelism with packed rows is supported: packed rows zigzag per document,
-    # and the convolution restores that layout from cu_seqlens before convolving (verified
-    # at module level to 5.6e-17 against the un-sharded result at CP2 and CP4). The CP data
-    # path partitions unpadded packs by cu_seqlens when cu_seqlens_padded is None. In the
-    # contiguous layout a packed row is split like an unpacked one.
     if transformer_config.pipeline_model_parallel_size > 1:
         # Pipeline activations use the fixed sequence-capacity shape, so packed rows must
         # be padded to the capacity on every stage; the prefetched tokens are zero-padded
