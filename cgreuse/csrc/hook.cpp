@@ -6,7 +6,8 @@
 //   CGREUSE_WINDOW names (0 or 1), else the one the runtime chooses before the process's first
 //   allocation (cgr_choose_window); with neither, allocations are left alone. Each allocation is a
 //   physical allocation of its own, so it can be mapped a second time as a whole: CUDA cannot map a
-//   slice of an allocation (tests/r0_alias.py).
+//   slice of an allocation (tests/r0_alias.py). Freed addresses are used again
+//   (tests/window_test.py).
 // - Address-space reservations (PyTorch's expandable segments, NCCL's buffers) are ranges of that
 //   window too, and every page mapped into one is an allocation as well (its physical handle is
 //   the mapper's).
@@ -325,6 +326,51 @@ bool inside(uint64_t a, uint64_t n, int w) {
   return w >= 0 && w < 2 && a >= kWinBase[w] && a + n <= kWinBase[w] + kWinSize;
 }
 
+// Under g_mu: ranges of the active window that are unused again (freed allocations, released
+// reservations), by address, each merged with its neighbours; one that reaches the cursor moves
+// the cursor back instead. A new allocation or reservation takes the first range it fits in before
+// the cursor moves on, so that a process that allocates and frees over and over (an allocator that
+// empties its cache at every step) keeps finding addresses.
+std::map<uint64_t, uint64_t> g_free;
+
+void give_back(uint64_t a, uint64_t n) {
+  auto next = g_free.lower_bound(a);
+  if (next != g_free.end() && a + n == next->first) {
+    n += next->second;
+    next = g_free.erase(next);
+  }
+  if (next != g_free.begin() && std::prev(next)->first + std::prev(next)->second == a) {
+    auto prev = std::prev(next);
+    a = prev->first;
+    n += prev->second;
+    g_free.erase(prev);
+  }
+  uint64_t& cursor = g_cursor[window()];
+  if (a + n == cursor)
+    cursor = a;
+  else
+    g_free.emplace(a, n);
+}
+
+// Under g_mu: `n` (> 0) bytes of the active window `w` aligned to `align`, or 0 when they do not
+// fit.
+uint64_t take(int w, uint64_t n, uint64_t align) {
+  for (auto it = g_free.begin(); it != g_free.end(); ++it) {
+    const uint64_t lo = it->first, hi = it->first + it->second;
+    const uint64_t a = (lo + align - 1) / align * align;
+    if (a + n > hi) continue;
+    g_free.erase(it);
+    if (a > lo) g_free.emplace(lo, a - lo);
+    if (a + n < hi) g_free.emplace(a + n, hi - (a + n));
+    return a;
+  }
+  const uint64_t a = (g_cursor[w] + align - 1) / align * align;
+  if (!inside(a, n, w)) return 0;
+  if (a > g_cursor[w]) g_free.emplace(g_cursor[w], a - g_cursor[w]);
+  g_cursor[w] = a + n;
+  return a;
+}
+
 bool overlaps_extra(uint64_t a, uint64_t n) {
   auto it = g_extra.upper_bound(a);
   if (it != g_extra.begin()) {
@@ -456,12 +502,14 @@ CGR_EXPORT CUresult cuMemAlloc_v2(CUdeviceptr* dptr, size_t bytes) {
     *dptr = lva;
     return CUDA_SUCCESS;
   }
-  const uint64_t va = g_cursor[w];
-  if (!inside(va, size, w)) return CUDA_ERROR_OUT_OF_MEMORY;
+  const uint64_t va = take(w, size, kGran);
+  if (!va) return CUDA_ERROR_OUT_OF_MEMORY;
   CUmemGenericAllocationHandle h;
   CUresult r = new_mapping(va, size, dev, &h);
-  if (r != CUDA_SUCCESS) return r;
-  g_cursor[w] = va + size;
+  if (r != CUDA_SUCCESS) {
+    give_back(va, size);
+    return r;
+  }
   g_allocs[va] = {size, h, dev, false};
   *dptr = va;
   return CUDA_SUCCESS;
@@ -516,6 +564,7 @@ CGR_EXPORT CUresult cuMemFree_v2(CUdeviceptr p) {
     if (it != g_allocs.end() && !it->second.page) {
       drop_aliases_locked(p);
       free_mapping(p, it->second.size, it->second.handle);
+      give_back(p, it->second.size);
       g_allocs.erase(it);
       return CUDA_SUCCESS;
     }
@@ -548,9 +597,8 @@ CGR_EXPORT CUresult cuMemAddressReserve(CUdeviceptr* ptr, size_t size, size_t al
       const int w = window();
       const uint64_t a = std::max<uint64_t>(align, kGran);
       const uint64_t n = (size + kGran - 1) / kGran * kGran;
-      const uint64_t va = (g_cursor[w] + a - 1) / a * a;
-      if (n && inside(va, n, w)) {
-        g_cursor[w] = va + n;
+      const uint64_t va = n ? take(w, n, a) : 0;
+      if (va) {
         g_resv[va] = n;
         *ptr = va;
         return CUDA_SUCCESS;
@@ -569,8 +617,11 @@ CGR_EXPORT CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size) {
       return CUDA_SUCCESS;
     }
     auto r = g_resv.find(ptr);
-    if (r != g_resv.end()) {  // the range stays part of the window (the cursor does not go back)
+    if (r != g_resv.end()) {  // its range is used again, unless a page is still mapped in it
+      const uint64_t n = r->second;
       g_resv.erase(r);
+      auto page = g_allocs.lower_bound(ptr);
+      if (page == g_allocs.end() || page->first >= ptr + n) give_back(ptr, n);
       return CUDA_SUCCESS;
     }
   }

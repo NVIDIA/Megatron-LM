@@ -1,9 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """The archive's files (python/cgreuse/files.py), without a GPU: what SAVE makes only its owner
-can write, whatever the umask; LOAD reads a file only if its user owns it and no one else can
-write it, nor the directory it is in, and never through a link. Passes when the last line reads
-"files: all checks passed".
+can read or write, whatever the umask; LOAD reads a file only if its user owns it and no one else
+can write it, nor the directory it is in, and never through a link. Passes when the last line
+reads "files: all checks passed".
 
     python tests/files_test.py   (from the cgreuse tree)
 """
@@ -36,13 +36,13 @@ def main():
             files.make_dirs(os.path.join(root, "training.1-ab.tmp", "rank0", "graph"))
             for d in ("", "training.1-ab.tmp", "training.1-ab.tmp/rank0"):
                 mode = stat.S_IMODE(os.stat(os.path.join(root, d)).st_mode)
-                assert not mode & 0o022, (d, oct(mode))
+                assert mode == 0o700, (d, oct(mode))
             f = os.path.join(root, "training.1-ab.tmp", "rank0", "meta.json")
             files.write_file(f, b"{}")
-            assert not os.stat(f).st_mode & 0o022
-            os.chmod(f, 0o666)  # there before, writable by others: writing it fixes that
+            assert stat.S_IMODE(os.stat(f).st_mode) == 0o600
+            os.chmod(f, 0o666)  # there before, open to others: writing it fixes that
             files.write_file(f, b"{}")
-            assert not os.stat(f).st_mode & 0o022 and files.read_owned(f) == b"{}"
+            assert stat.S_IMODE(os.stat(f).st_mode) == 0o600 and files.read_owned(f) == b"{}"
             print("made with mode", oct(stat.S_IMODE(os.stat(f).st_mode)), "under umask 002")
 
             os.chmod(f, 0o664)  # the file writable by the group

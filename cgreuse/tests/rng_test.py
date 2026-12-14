@@ -1,10 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """The generators a captured graph draws from: LOAD advances only those capture_rng() recorded, so
-SAVE refuses a graph that registered another one (cgreuse.other_generators), before it needs the
-hook or writes anything. PyTorch registers the default generator at the capture's start and those
-the caller registers; from 2.14 on, every generator the captured kernels draw from, as they draw.
-One GPU, the runtime extension only:
+SAVE refuses a graph that draws from a generator without a record of its increment
+(cgreuse.generator_increments), before it needs the hook or writes anything: one besides those it
+is given, or one it is given without its record. PyTorch registers the default generator at the
+capture's start and those the caller registers; from 2.14 on, every generator the captured kernels
+draw from, as they draw. One GPU, the runtime extension only:
 
   CGREUSE_EXT_DIR=<dir> python rng_test.py
 """
@@ -46,33 +47,46 @@ def capture(extra=None):
     return graph, records, default
 
 
+def refused(graph, **kwargs):
+    """Why SAVE refused `graph` (save()'s arguments `kwargs`), having written nothing; None if it
+    did not."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "archive")
+        try:
+            cgreuse.save(path, graph, state={}, io={}, pool=[], **kwargs)
+        except RuntimeError as e:
+            assert not os.path.exists(path)
+            return str(e)
+    return None
+
+
 def main():
     torch.cuda.init()  # (the default generators exist once CUDA is initialized)
     graph, records, default = capture()
-    other = cgreuse.other_generators(graph, {"default": default})
-    print(f"default generator only: {other} other generators, records {records}")
-    assert other == 0 and [r["name"] for r in records] == ["default"]
-    assert records[0]["increment"] > 0
+    drawn, others = cgreuse.generator_increments(graph, {"default": default})
+    print(f"default generator only: increments {drawn}, {others} others, records {records}")
+    assert others == 0 and [r["name"] for r in records] == ["default"]
+    assert drawn["default"] == records[0]["increment"] > 0
+    # Its dropout without the default generator's record: refused (its numbers would repeat).
+    why = refused(graph, rng=(), generators={"default": default})
+    print(f"no record of the default generator: SAVE refused: {why}")
+    assert why
 
     extra = torch.Generator(device="cuda")
     extra.manual_seed(7)
     graph, records, default = capture(extra)
-    other = cgreuse.other_generators(graph, {"default": default})
-    named = cgreuse.other_generators(graph, {"default": default, "extra": extra})
-    print(f"a second generator: {other} other generators, {named} once it is named too")
-    assert other == 1 and named == 0
-
-    # SAVE of that graph with the default generator's records only (the extra one's omitted):
-    # refused, with nothing written.
-    with tempfile.TemporaryDirectory() as d:
-        path = os.path.join(d, "archive")
-        try:
-            cgreuse.save(path, graph, state={}, io={}, pool=[], rng=records)
-        except RuntimeError as e:
-            print(f"SAVE refused: {e}")
-        else:
-            raise AssertionError("SAVE accepted a graph with a generator LOAD would not advance")
-        assert not os.path.exists(path)
+    drawn, others = cgreuse.generator_increments(graph, {"default": default})
+    print(f"a second generator: {others} others")
+    assert others == 1
+    drawn, others = cgreuse.generator_increments(graph, {"default": default, "extra": extra})
+    print(f"... once it is named too: increments {drawn}, {others} others")
+    assert others == 0 and drawn["extra"] > 0
+    # SAVE with the default generator's records only: refused when the extra generator is not
+    # given, and when it is given without its record.
+    for generators in ({"default": default}, {"default": default, "extra": extra}):
+        why = refused(graph, rng=records, generators=generators)
+        print(f"generators {sorted(generators)}, records of the default one: SAVE refused: {why}")
+        assert why
     print("rng: all checks passed")
 
 

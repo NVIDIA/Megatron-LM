@@ -4,7 +4,8 @@
 Transformer Engine keeps cuBLAS's scalars 1 and 0 (the beta of its NVFP4 GEMMs) in its library's
 constant memory and sets them on first use. SAVE copies such memory into the archive and points the
 kernel at the copy, so that the graph LOADs without that module's state in the LOAD process, which
-has loaded the module (perhaps at another address) but not set the global. One GPU:
+has loaded the module (perhaps at another address) but not set the global. A graph that copies
+from the global (a copy node, whose address LOAD cannot point elsewhere) is refused. One GPU:
 
   python foreign_test.py build                              (the test's extension, no hook)
   CGREUSE_WINDOW=0 python foreign_test.py save <dir>        (libcgreuse_hook.so preloaded)
@@ -93,8 +94,21 @@ def run_save(d):
         "replay_correct": torch.equal(out, inp * SCALE),
         "outside_window": outside,
     }
+    # A copy from that global (a copy node, not a kernel argument): LOAD would issue it on the same
+    # address, which is not that global in the LOAD process. SAVE refuses it, writing nothing.
+    src = cgreuse.ext().tensor_at(m.scale_address(), [1], [1], torch.float32)
+    dst = torch.zeros(1, device="cuda")
+    copy = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(copy, stream=s):
+        dst.copy_(src)
+    copy.instantiate()
+    try:
+        cgreuse.save(os.path.join(d, "copy"), copy, state={}, io={"dst": dst}, pool=[])
+    except RuntimeError as e:
+        res["copy_refused"] = str(e)
     print("FOREIGN " + json.dumps(res), flush=True)
     assert res["replay_correct"] and len(outside) == 1 and "copy" in next(iter(outside.values()))
+    assert res.get("copy_refused") and not os.path.exists(os.path.join(d, "copy"))
 
 
 def run_load(d):

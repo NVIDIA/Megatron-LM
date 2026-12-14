@@ -28,12 +28,12 @@ Archive layout:
     binaries/<hash>.bin the kernels' binaries
 
 check() verifies, before anything is mapped, everything LOAD will read or need: the state, the
-files (size and CRC-32), the memory it will map. A problem there is a refusal, not a failure
-halfway through a LOAD.
+generators and process groups the graph uses, the files (size and CRC-32), the memory it will map.
+A problem there is a refusal, not a failure halfway through a LOAD.
 
 Reading an archive runs no code from it (no pickle), and LOAD reads only directories and files
 that this process's user owns and no one else can write (files.py); SAVE makes its directories and
-files so, whatever the umask.
+files readable by their owner only, whatever the umask.
 """
 
 import bisect
@@ -50,14 +50,12 @@ import torch
 from . import codec, hook
 from .files import create_file, make_dirs, owned_dir, read_owned, write_file  # noqa: F401
 
-ARCHIVE_VERSION = 6  # the graph file in codec.py's format
-# SAVE: an allocation that would save more bytes than CONTENT_MAX by content fails the SAVE. In an
-# allocation saved by content, a live block larger than SCRATCH_BLOCK that no owner declares a
-# workspace is taken as scratch ("assumed scratch": stash and token buffers). Derived state larger
-# than DERIVED_MAX keeps no bytes. Device memory outside the window that a kernel names is copied
-# into the archive up to FOREIGN_MAX bytes per range.
+ARCHIVE_VERSION = 7  # the graph file in codec.py's format
+# SAVE: an allocation that would save more bytes than CONTENT_MAX by content fails the SAVE (every
+# live block of it is saved, but for the workspaces its owner declares). Derived state larger than
+# DERIVED_MAX keeps no bytes. Device memory outside the window that a kernel names is copied into
+# the archive up to FOREIGN_MAX bytes per range.
 CONTENT_MAX = 1 << 30
-SCRATCH_BLOCK = 256 << 20
 DERIVED_MAX = 64 << 20
 FOREIGN_MAX = 1 << 20
 # LOAD: the device memory it must leave free after mapping, or it refuses.
@@ -291,6 +289,34 @@ def connect(group_names):
     torch.cuda.synchronize()
 
 
+def _group_problems(saved):
+    """What keeps the archive's NCCL calls (its communicators, `saved`) from being issued again
+    here: a process group they name that this process lacks, or has with other ranks. Makes no
+    communicator."""
+    import torch.distributed as dist
+    from torch.distributed import distributed_c10d as c10d
+
+    wanted = {info["group"]: info["ranks"] for info in saved.values()}
+    if not wanted:
+        return []
+    if not dist.is_initialized():
+        return [f"the graph's NCCL calls use process groups {sorted(wanted)}; there are none here"]
+    have = {
+        str(name): [int(r) for r in dist.get_process_group_ranks(pg)]
+        for pg, name in c10d._world.pg_names.items()
+        if pg in c10d._world.pg_map
+    }
+    out = []
+    for group, ranks in sorted(wanted.items()):
+        if group not in have:
+            out.append(f"no process group {group!r} here")
+        elif have[group] != ranks:
+            out.append(
+                f"process group {group!r} has ranks {have[group]}, the archive's had {ranks}"
+            )
+    return out
+
+
 def _live_comms(saved):
     """The archive's communicator handles -> this process's, by process group."""
     live = {info["group"]: (ptr, info) for ptr, info in comm_registry().items()}
@@ -399,13 +425,15 @@ def capture_rng(generators, stream):
     ]
 
 
-def other_generators(graph, generators) -> int:
-    """How many generators `graph` (a captured torch.cuda.CUDAGraph) registered besides the named
-    `generators` ({name: torch.Generator}): PyTorch registers the default one and those the caller
-    registers, and from 2.14 on every generator the captured kernels draw from. LOAD advances only
-    the generators capture_rng() recorded, so a graph with another one would draw the same random
-    numbers at every replay: save() refuses it."""
-    return int(ext().other_generator_states(graph, list(generators.values())))
+def generator_increments(graph, generators):
+    """({name: increment}, others): how far a replay of `graph` (a captured torch.cuda.CUDAGraph)
+    moves the offset of each of the named `generators` ({name: torch.Generator}; 0: the graph
+    draws nothing from it), and from how many other generators it draws. PyTorch registers the
+    default generator and those the caller registers, and from 2.14 on every generator the
+    captured kernels draw from. LOAD advances only the generators of the RNG records, so save()
+    refuses a graph whose draws a record does not cover: they would repeat at every replay."""
+    named, others = ext().generator_increments(graph, list(generators.values()))
+    return dict(zip(generators, (int(x) for x in named))), int(others)
 
 
 def _generators(generators) -> dict:
@@ -443,8 +471,9 @@ def save(
     pool: bases of the allocations made while capturing (scratch: LOAD maps them without content).
     rng: capture_rng()'s records.
     generators: name -> torch.Generator, those given to capture_rng() (default: the default CUDA
-        generator, as "default"). A graph that registered another generator is refused before
-        anything is written: LOAD advances only these, so the other one's random numbers would
+        generator, as "default"). LOAD advances only the generators of the records, so a graph is
+        refused before anything is written unless `rng` holds one record, of the increment the
+        graph moves it by, for each generator it draws from: the others' random numbers would
         repeat at every replay.
     workspaces: name -> tensor or storage that its owner declares a workspace: every replay writes
         it before reading it (Megatron-FSDP's parameter buckets, which each use fills with an
@@ -458,14 +487,19 @@ def save(
     """
     rng = list(rng)
     generators = _generators(generators)
-    unnamed = sorted({r["name"] for r in rng} - set(generators))
-    if unnamed:
-        raise ValueError(f"cgreuse: RNG records of generators not in `generators`: {unnamed}")
-    other = other_generators(graph, generators)
-    if other:
+    names = [r["name"] for r in rng]
+    unknown = sorted({n for n in names if n not in generators or names.count(n) > 1})
+    if unknown:
+        raise ValueError(f"cgreuse: RNG records of generators unknown or named twice: {unknown}")
+    drawn, others = generator_increments(graph, generators)
+    recorded = {r["name"]: r["increment"] for r in rng}
+    uncovered = sorted(n for n, k in drawn.items() if k and recorded.get(n) != k)
+    if others or uncovered:
         raise RuntimeError(
-            f"cgreuse: the graph registered {other} generators besides {sorted(generators)}; LOAD "
-            "would not advance them, so their random numbers would repeat at every replay"
+            f"cgreuse: the graph draws from {others} generators besides {sorted(generators)}, and "
+            f"from {uncovered} without an RNG record of its increment (capture_rng() at the end "
+            "of the capture); LOAD would not advance them, so their random numbers would repeat "
+            "at every replay"
         )
     hook.require()
     if hook.other_window_mappings():
@@ -553,7 +587,6 @@ def save(
         },
         "content_MiB": mib(content_bytes),
         "workspaces_MiB": mib(sum(b - a for e in entries for a, b in e["workspaces"])),
-        "assumed_scratch_MiB": mib(sum(b - a for e in entries for a, b in e["assumed_scratch"])),
         # others= in the archive's allocations, not saved
         "others_left_out_MiB": mib(
             sum(
@@ -725,9 +758,11 @@ class _GraphWords:
         before the graph, and may have loaded the library elsewhere.) The archive holds a copy of
         each such range, up to FOREIGN_MAX bytes, at copy_base and above, and the kernels' words
         point at the copy, which LOAD maps like any memory restored by content: the graph must
-        only read such memory, as it reads constants. Other addresses outside the window (host
-        memory, another GPU's memory mapped here, larger ranges, those a copy, memset or NCCL
-        call names) are only reported. Returns ({range start: (its size, its copy's offset from
+        only read such memory, as it reads constants. Other addresses outside the window that
+        kernels name (host memory, another GPU's memory mapped here, larger ranges) are only
+        reported: a stale word in an unused argument slot can land anywhere. A copy, memset or
+        NCCL call that names memory outside the window would use it in the LOAD process, where
+        it is not this memory: raises. Returns ({range start: (its size, its copy's offset from
         copy_base)}, {range: what names it, and where its copy is})."""
         here = torch.cuda.current_device()
         found = {
@@ -741,6 +776,13 @@ class _GraphWords:
         owner = np.repeat(np.arange(len(self.chunks)), [len(c) for c in self.chunks])
         for i in np.unique(owner[np.isin(self.flat, targets)]).tolist():
             n, j = self.sources[i]
+            if n["kind"] != "kernel":
+                v = next(int(x) for x in self.chunks[i] if int(x) in found)
+                raise RuntimeError(
+                    f"cgreuse: a {n['kind']} node of the graph uses memory outside the window "
+                    f"(0x{v:x}, in a range of {found[v][1]} bytes of memory type {found[v][2]}), "
+                    "which LOAD cannot rebuild"
+                )
             q = self.chunks[i].copy()
             for k in np.flatnonzero(np.isin(q, targets)).tolist():
                 v = int(q[k])
@@ -749,20 +791,20 @@ class _GraphWords:
                     f"0x{start:x}", {"size": size, "memory_type": mtype, "kernels": set()}
                 )
                 r["kernels"].add(n.get("name", n["kind"])[:80])
-                if j is None or mtype != _DEVICE_MEMORY or size > FOREIGN_MAX:
+                if mtype != _DEVICE_MEMORY or size > FOREIGN_MAX:
                     continue  # reported only (a stale word in an unused slot can land anywhere)
                 if start not in copies:  # at the same offset modulo 256: the same alignment
                     end = max((at + s for s, at in copies.values()), default=0)
                     copies[start] = (size, -(-end // 256) * 256 + start % 256)
                 q[k] = copy_base + copies[start][1] + v - start
                 r["copy"] = f"0x{copy_base + copies[start][1]:x}"
-            if j is not None:  # the kernel's argument names the copies
-                old = n["params"][j] if n["params"] is not None else n["arg_buffer"]
-                new = q.tobytes() + old[q.size * 8 :]
-                if n["params"] is not None:
-                    n["params"][j] = new
-                else:
-                    n["arg_buffer"] = new
+            # the kernel's argument names the copies
+            old = n["params"][j] if n["params"] is not None else n["arg_buffer"]
+            new = q.tobytes() + old[q.size * 8 :]
+            if n["params"] is not None:
+                n["params"][j] = new
+            else:
+                n["arg_buffer"] = new
         for r in report.values():
             r["kernels"] = sorted(r["kernels"])
         return copies, report
@@ -953,9 +995,9 @@ class _GraphMemory:
         return state_rec
 
     def lay_out(self, io, rng):
-        """For each allocation of the archive: the spans saved by content, the blocks taken as
-        scratch (workspaces, and by the size rule), and the ranges the audit watches. Returns the
-        audit's ranges; raises when an allocation would save more than CONTENT_MAX bytes."""
+        """For each allocation of the archive: the spans saved by content, the declared workspaces
+        (scratch), and the ranges the audit watches. Returns the audit's ranges; raises when an
+        allocation would save more than CONTENT_MAX bytes."""
         io_spans = [
             (t.data_ptr(), t.data_ptr() + _extent(t.shape, t.stride(), t.element_size()))
             for t in io.values()
@@ -980,24 +1022,16 @@ class _GraphMemory:
             # found blocks would leave it mapped but zero, which reads wrong data without a fault).
             # Free blocks are no valid target and are left out (with the blocks of others=), and so
             # are the named storages of a mixed state allocation (LOAD moves this process's own
-            # bytes there), the workspaces and the blocks the size rule takes as scratch (LOAD fills
-            # them with 0xff). Not PyTorch's: saved whole.
-            live = [
-                (lo, hi, a, z)
-                for lo, hi, a, z, f in (bl or [])
-                if not f and (a, z) not in self.left
-            ]
-            work = [(lo, hi) for lo, hi, a, _ in live if a in self.work_ptrs]
-            big = [
+            # bytes there) and the declared workspaces (LOAD fills them with 0xff). A large block
+            # is saved like any other: only its owner can tell that every replay writes it before
+            # reading it. Not PyTorch's: saved whole.
+            work = [
                 (lo, hi)
-                for lo, hi, a, z in live
-                if a not in self.work_ptrs and z - a > SCRATCH_BLOCK
+                for lo, hi, a, z, f in (bl or [])
+                if not f and (a, z) not in self.left and a in self.work_ptrs
             ]
             e["workspaces"] = _subtract(work, own) if e["saved"] else []
-            e["assumed_scratch"] = _subtract(big, own) if e["saved"] else []
-            e["spans"] = _subtract(
-                whole, free + e["workspaces"] + e["assumed_scratch"] + (own if e["mixed"] else [])
-            )
+            e["spans"] = _subtract(whole, free + e["workspaces"] + (own if e["mixed"] else []))
             e["saved_bytes"] = sum(b - a for a, b in e["spans"]) if e["saved"] else 0
             # The audit watches the graph's part of an allocation PyTorch shares with other
             # tensors: the blocks the graph uses; the allocator reuses the others for eager
@@ -1030,7 +1064,9 @@ class _GraphMemory:
                     f"over CONTENT_MAX. Named state in it (name, offset, MiB): {names}; graph "
                     f"addresses outside it at offsets {[hex(o) for o in sorted(stray)[:6]]} "
                     f"({len(stray)} in all); allocator blocks "
-                    f"{[(hex(a - e['base']), (b - a) >> 20) for a, b in used][:6]}"
+                    f"{[(hex(a - e['base']), (b - a) >> 20) for a, b in used][:6]}. A buffer that "
+                    "every replay writes before reading it is not saved once its owner declares "
+                    "it (save(workspaces=...))"
                 )
         return audit_ranges
 
@@ -1069,7 +1105,6 @@ class _GraphMemory:
                 "why": {"outside the window"},
                 "unnamed_live": 0,
                 "workspaces": [],
-                "assumed_scratch": [],
                 "saved": True,
                 "spans": [
                     (self.copy_base + at, self.copy_base + at + size) for at, size, _ in spans
@@ -1088,8 +1123,8 @@ class _GraphMemory:
     def stored_report(self, stored):
         """Pointers stored in saved memory: the graph can follow one to memory that no kernel
         argument names. LOAD builds what such a word points into with the right bytes when SAVE
-        saved it or it is state; a block taken as scratch (a workspace, or by the size rule) reads
-        0xff at LOAD (NaN in the float formats), memory outside the archive faults. Returns their
+        saved it or it is state; a declared workspace reads 0xff at LOAD (NaN in the float
+        formats), memory outside the archive faults. Returns their
         count by what they point into (a word can also be data), and the first six of those LOAD
         does not build with their bytes."""
         where = collections.Counter()
@@ -1101,17 +1136,12 @@ class _GraphMemory:
                 kind = "unallocated" if i is None else "not in the archive"
             elif any(a <= p < b for a, b in e["workspaces"]):
                 kind = "workspace"
-            elif any(a <= p < b for a, b in e["assumed_scratch"]):
-                kind = "assumed scratch"
             elif e["kind"] != "scratch" and any(a <= p < b for a, b in self.free_blocks.get(i, ())):
                 kind = "free"
             else:
                 kind = "built"
             where[kind] += 1
-            if (
-                kind in ("workspace", "assumed scratch", "not in the archive")
-                and len(unrestored) < 6
-            ):
+            if kind in ("workspace", "not in the archive") and len(unrestored) < 6:
                 unrestored.append((hex(p), kind))
         return dict(where), unrestored
 
@@ -1128,7 +1158,6 @@ def _record(e):
         "unnamed_live": e["unnamed_live"],
         "referenced": bool(e["why"] & {"graph", "io", "rng", "pool", "outside the window"}),
         "workspaces": [(a - e["base"], b - a) for a, b in e["workspaces"]],
-        "assumed_scratch": [(a - e["base"], b - a) for a, b in e["assumed_scratch"]],
     }
     if e["saved"]:
         # The saved blocks, one after the other; "spans" says where each goes.
@@ -1199,8 +1228,9 @@ def _write_binaries(binaries, images):
         dst = os.path.join(binaries, f"{h:016x}.bin")
         out[h] = (len(data), _crc(data))
         try:
-            if os.path.getsize(dst) == len(data):
-                continue  # another rank wrote it
+            with open(dst, "rb") as f:
+                if f.read() == data:
+                    continue  # another rank or job wrote it (a damaged one is written again)
         except OSError:  # not there, or another rank's rename hides it for a moment (NFS)
             pass
         tmp = f"{dst}.{os.urandom(6).hex()}.tmp"  # one per writer: ranks and jobs share binaries/
@@ -1401,11 +1431,12 @@ def _moved_storages(meta, plan):
     )
 
 
-def _problems(meta, live, path, *, restore=(), library=True, force_move=False):
+def _problems(meta, live, path, *, generators, restore=(), library=True, force_move=False):
     """What keeps the archive `meta` (at `path`) from being LOADed in this process, whose state is
-    `live` (_storages()), found before anything is mapped: its version and window, the state's
-    names and sizes, the files LOAD reads (size and CRC-32), the memory LOAD maps, and with
-    `library` the library memory the graph names (after the constructors' replay)."""
+    `live` (_storages()), found before anything is mapped: its version and window, the generators
+    its RNG records name and the process groups its NCCL calls use, the state's names and sizes,
+    the files LOAD reads (size and CRC-32), the memory LOAD maps, and with `library` the library
+    memory the graph names (after the constructors' replay)."""
     if meta["version"] != ARCHIVE_VERSION:
         return [f"archive version {meta['version']}, expected {ARCHIVE_VERSION}"]
     out = []
@@ -1415,6 +1446,12 @@ def _problems(meta, live, path, *, restore=(), library=True, force_move=False):
             f"the archive was saved in window {w}; LOAD in the other one "
             f"(CGREUSE_WINDOW={1 - w})"
         )
+    lacking = sorted({r["name"] for r in meta["rng"]} - set(generators))
+    if lacking:
+        out.append(
+            f"the graph draws from generators {lacking}; this process has {sorted(generators)}"
+        )
+    out += _group_problems(meta["comms"])
     plan = _placement(meta, live, force_move)
     missing = sorted(set(_moved_storages(meta, plan)) - set(live))
     if missing:
@@ -1505,15 +1542,24 @@ def keep_derived(path, names):
                 pass
 
 
-def check(path, *, state, restore=(), library=True):
+def check(path, *, state, generators=None, restore=(), library=True):
     """What keeps the archive at `path` from being LOADed in this process, found without mapping
     anything: [] when nothing does. It reads and verifies every file LOAD will read (load() then
-    uses those bytes) and checks that the memory LOAD maps fits, leaving MEMORY_MARGIN free.
-    load() runs the same checks first and raises on any; with several ranks, run check() on each
-    and let all agree before any calls load(). library=False leaves out the library memory the
-    graph names, for a check before the library constructors are replayed."""
+    uses those bytes), checks that this process has the generators and process groups the graph
+    uses, and that the memory LOAD maps fits, leaving MEMORY_MARGIN free. load() runs the same
+    checks first and raises on any; with several ranks, run check() on each and let all agree
+    before any calls load(). `state`, `generators` and `restore` as for load(). library=False
+    leaves out the library memory the graph names, for a check before the library constructors
+    are replayed."""
     hook.require()
-    return _problems(_read_graph(path), _storages(state), path, restore=restore, library=library)
+    return _problems(
+        _read_graph(path),
+        _storages(state),
+        path,
+        generators=_generators(generators),
+        restore=restore,
+        library=library,
+    )
 
 
 def load(path, *, state, generators=None, verify=False, force_move=False, restore=(), poison=None):
@@ -1531,21 +1577,23 @@ def load(path, *, state, generators=None, verify=False, force_move=False, restor
     force_move: move all state, alias none (tests).
     restore: names of derived state whose saved bytes replace this process's (save(derived=...)).
     poison: a byte value (tests). The memory LOAD maps without contents (scratch, free blocks, the
-        blocks SAVE took as scratch, the rest of moved state's allocations) is filled with it
-        instead of being left zero (the blocks SAVE took as scratch: 0xff without it). A
-        deterministic LOAD that stays bit for bit equal to native with poison shows that these
-        steps do not read any of it before writing it. (0xff reads as NaN in bf16, fp16, fp32 and
-        the FP8 formats, but not in FP4 E2M1 or integers.)"""
+        declared workspaces, the rest of moved state's allocations) is filled with it instead of
+        being left zero (the workspaces: 0xff without it). A deterministic LOAD that stays bit for
+        bit equal to native with poison shows that these steps do not read any of it before
+        writing it. (0xff reads as NaN in bf16, fp16, fp32 and the FP8 formats, but not in FP4
+        E2M1 or integers.)"""
     hook.require()
     C = ext()
     t0 = time.perf_counter()
     meta = _read_graph(path)
     live = _storages(state)
-    problems = _problems(meta, live, path, restore=restore, force_move=force_move)
+    generators = _generators(generators)
+    problems = _problems(
+        meta, live, path, generators=generators, restore=restore, force_move=force_move
+    )
     if problems:
         raise RuntimeError("cgreuse: " + "; ".join(problems))
     files = meta["files"]
-    generators = _generators(generators)
 
     t1 = time.perf_counter()
     plan = _placement(meta, live, force_move)
@@ -1568,14 +1616,13 @@ def load(path, *, state, generators=None, verify=False, force_move=False, restor
             dst.fill_(poison)
         if "file" in e:
             # The saved spans, one after the other in the file (none when every live block of the
-            # allocation was taken as scratch); the rest of the allocation reads zero (or poison),
-            # the blocks taken as scratch (workspaces, and by the size rule) 0xff: a graph that
-            # reads one before writing it gets NaN in the float formats, which a first-step check
-            # sees.
+            # allocation is a workspace); the rest of the allocation reads zero (or poison), the
+            # declared workspaces 0xff: a graph that reads one before writing it gets NaN in the
+            # float formats, which a first-step check sees.
             data = _archive_file(path, e["file"], files[e["file"]])
             if poison is None:
                 dst.zero_()
-                for off, n in e.get("workspaces", []) + e.get("assumed_scratch", []):
+                for off, n in e.get("workspaces", []):
                     dst[off : off + n].fill_(0xFF)
             if data:
                 src = torch.frombuffer(bytearray(data), dtype=torch.uint8)

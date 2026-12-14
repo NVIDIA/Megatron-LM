@@ -10,8 +10,8 @@ start of a job. The package does not depend on Megatron-LM.
 
 - A preloaded hook (`libcgreuse_hook.so`) puts every device allocation of a process into one of
   two windows of virtual addresses (window 0 or 1, chosen before the first allocation:
-  `hook.choose_window()`, or `CGREUSE_WINDOW`), each allocation a physical allocation of its own.
-  Address-space reservations (PyTorch's expandable segments, NCCL's buffers) are ranges of the
+  `hook.choose_window()`, or `CGREUSE_WINDOW`), each allocation a physical allocation of its own;
+  freed addresses are used again. Address-space reservations (PyTorch's expandable segments, NCCL's buffers) are ranges of the
   window too, and every page mapped into one is an allocation. The hook records every kernel
   binary the process loads and every NCCL call made while a stream is captured, and, as NCCL's
   tuner plugin, the algorithm and protocol NCCL picks for each of those collectives.
@@ -26,13 +26,14 @@ start of a job. The package does not depend on Megatron-LM.
   scratch fresh. Then it rebuilds the graph unchanged and issues the NCCL calls again on its own
   communicators, where the hook makes NCCL pick what it picked at SAVE. Before each replay it
   writes the RNG seed and offset where the kernels read them.
-- Before LOAD maps anything, it checks everything it will need: the state's names and sizes, every
-  file (size and CRC-32), and the memory it will map. A problem is a refusal, which all ranks
-  agree on.
+- Before LOAD maps anything, it checks everything it will need: the state's names and sizes, the
+  generators and process groups the graph uses, every file (size and CRC-32), and the memory it
+  will map. A problem is a refusal, which all ranks agree on.
 - An archive can be kept in a shared graph cache. Reading one runs no code from it: its files are
   plain data (JSON followed by the raw bytes it refers to, `python/cgreuse/codec.py`), never
   pickle. LOAD reads only directories and files that the job's user owns and no one else can
-  write (`python/cgreuse/files.py`); SAVE creates them so, whatever the umask.
+  write (`python/cgreuse/files.py`). SAVE creates them readable by their owner only, whatever the
+  umask: an archive holds the graph's memory, the input batch of the capture among it.
 
 ## Requirements
 
@@ -76,19 +77,19 @@ functions, so it has to be preloaded; a library loaded later comes too late in s
 The Python API (`python/cgreuse/__init__.py`):
 
 - `save(...)` writes a captured `torch.cuda.CUDAGraph(keep_graph=True)` with the memory it names,
-  its NCCL calls and its RNG records (`capture_rng()`, taken inside the capture) into an archive
-  directory. It refuses a graph that registered a generator besides those given to it
-  (`generators`, by default the default CUDA generator): LOAD advances only those, so the other
-  one's random numbers would repeat at every replay.
+  its NCCL calls and its RNG records (`capture_rng()`, taken at the end of the capture) into an
+  archive directory. LOAD advances only the generators of the records, so SAVE refuses a graph
+  that draws from a generator without a record of the increment a replay moves it by (the
+  generators are given as `generators`, by default the default CUDA generator): its random
+  numbers would repeat at every replay.
 - `check(...)` checks an archive against this process without mapping anything, and `load(...)`
   maps the archive's memory and rebuilds the graph; the result replays like the captured graph.
   As a test, `load(..., poison=0xff)` fills the memory it maps without contents with that byte
-  instead of zeros (the blocks SAVE took as scratch get 0xff anyway; `poison=0` makes them zero).
-  A deterministic LOAD that stays bit for bit equal to native shows that its steps read none of it
+  instead of zeros (the declared workspaces get 0xff anyway; `poison=0` makes them zero). A
+  deterministic LOAD that stays bit for bit equal to native shows that its steps read none of it
   before writing it. 0xff is NaN in bf16, fp16, fp32 and the FP8 formats, but not in FP4 E2M1
   (-6.0) or in integers.
-- `other_generators(...)` counts the generators a captured graph registered besides the given
-  ones.
+- `generator_increments(...)` tells how far a replay of a captured graph moves each generator.
 - `audit_start()` / `audit_stop()`: the eager-access audit (below).
 
 ## Environment
@@ -128,7 +129,7 @@ deleted instead of published. A LOAD reads the link once (rank 0, for every rank
 that archive; once every rank has checked it, it reads none of its files again, so a newer archive
 may replace it meanwhile.
 
-Archive version 6: the graph file in `codec.py`'s format; windows of 8 TiB at 0x500000000000 and
+Archive version 7: the graph file in `codec.py`'s format; windows of 8 TiB at 0x500000000000 and
 0x580000000000, the library area at 0x600000000000. LOAD refuses other versions.
 
 ## Limits
@@ -156,25 +157,27 @@ Archive version 6: the graph file in `codec.py`'s format; windows of 8 TiB at 0x
 - Indirect pointers: memory reached only through pointers stored in device memory is built only if
   it is named state or in an allocation that SAVE's scan found. SAVE reports the window addresses
   stored in the memory it saves, by what they point into, and warns about those whose target LOAD
-  does not build with its bytes: a pointer into a block taken as scratch reads 0xff, and one
-  outside the archive faults.
+  does not build with its bytes: a pointer into a declared workspace reads 0xff, and one outside
+  the archive faults.
 - Device memory outside the window: a range of this GPU that a kernel argument names (a global of
   a loaded module) is copied into the archive, up to 1 MiB (`FOREIGN_MAX`); the graph must only
-  read it, as it reads constants. Other addresses outside the window are only reported: host
-  memory, other GPUs' memory, larger ranges, and those that a copy, memset or NCCL call names.
+  read it, as it reads constants. Other addresses outside the window that kernel arguments name
+  are only reported (host memory, other GPUs' memory, larger ranges): such a word can be stale. A
+  copy, memset or NCCL call that names memory outside the window fails the SAVE: LOAD would issue
+  it on that address, which is not that memory in the LOAD process.
 - Other GPUs' memory mapped into the window (NCCL maps its peers' buffers into its reservations,
   which are window ranges) is never part of the archive: no kernel but NCCL's uses it, and NCCL's
   calls are issued again at LOAD. A kernel argument word that names it is a stale word and is
   reported with the kernel; a copy, memset or NCCL buffer that names it fails the SAVE.
-- Blocks taken as scratch, buffers that every replay writes before reading them, are not saved.
-  Their owner declares them (`save(workspaces=...)`). Otherwise, in an allocation saved by
-  content, a live block over 256 MiB (`SCRATCH_BLOCK`) is assumed to be one, and SAVE's log
-  reports the total as "assumed scratch". LOAD fills both kinds with 0xff, NaN in the float
-  formats, so that a mistake shows in the first step; in FP4 or integer data it does not. Check a
-  new configuration once with `load(..., poison=0xff)`, in deterministic mode against native:
-  this is evidence for the steps it runs, not a proof.
-- SAVE's other limits are module constants in `python/cgreuse/__init__.py`: `CONTENT_MAX` (1 GiB
-  saved by content per allocation), `DERIVED_MAX` (64 MiB per derived storage), and LOAD's
+- Workspaces, buffers that every replay writes before reading them, are not saved: their owner
+  declares them (`save(workspaces=...)`). Every other live block of an allocation saved by
+  content is saved, whatever its size, up to `CONTENT_MAX` (1 GiB) per allocation; beyond it the
+  SAVE fails, naming the allocation's state and blocks. LOAD fills the workspaces with 0xff, NaN
+  in the float formats, so that a wrong declaration shows in the first step; in FP4 or integer
+  data it does not. Check a new configuration once with `load(..., poison=0xff)`, in
+  deterministic mode against native: this is evidence for the steps it runs, not a proof.
+- SAVE's other limits are module constants in `python/cgreuse/__init__.py`: `DERIVED_MAX` (64 MiB
+  per derived storage), `FOREIGN_MAX` (1 MiB per range outside the window), and LOAD's
   `MEMORY_MARGIN` (1 GiB of device memory left free).
 
 ## Files
@@ -194,16 +197,16 @@ Archive version 6: the graph file in `codec.py`'s format; windows of 8 TiB at 0x
 - `csrc/runtime.cpp`: the PyTorch extension (`cgreuse._runtime`). `describe` turns a captured graph
   into plain data (NCCL units as placeholders, with NCCL's choices and the kernels' launch shapes),
   `Graph` rebuilds and instantiates it and reports NCCL's choices (`nccl_report`), `capture_id` /
-  `rng_capture_info` read the generators' capture state, `other_generator_states` counts the
-  generators a captured graph registered besides the given ones, `rebind_storage` moves a
-  storage, and `tensor_at` makes a tensor over raw memory.
+  `rng_capture_info` read the generators' capture state, `generator_increments` reads how far a
+  replay of a captured graph moves each generator, `rebind_storage` moves a storage, and
+  `tensor_at` makes a tensor over raw memory.
 - `python/cgreuse/`: the API above and the archive format (`__init__.py`), the hook's ctypes
   bindings (`hook.py`), the data format of the archive's files (`codec.py`), the rules for reading
   and writing them (`files.py`) and the stale-word rules (`stale.py`). `save()` runs in steps:
   what the graph names (`_GraphWords`: every word of its kernels' arguments, copies, memsets and
   NCCL buffers), the copies of memory outside the window, the window's allocations the archive
   holds and how LOAD builds each (`_GraphMemory`: why each is there, the state in it, the spans
-  saved by content, the blocks taken as scratch, the audit's ranges), then the files.
+  saved by content, the declared workspaces, the audit's ranges), then the files.
 - `setup.py`, `pyproject.toml`: the package (see Install).
 
 ## Tests
@@ -225,5 +228,6 @@ rank) when a check does not hold:
 | `CGREUSE_WINDOW=0 CGREUSE_AUDIT=1 python tests/audit_probe.py` | 1 | the audit sees PyTorch's kernels, copies, cuBLAS and NCCL calls (every byte of their buffers) |
 | `python tests/stale_test.py` | 0 | the hook's stale-word rules agree with `stale.py` |
 | `python tests/expandable_probe.py` | 1 | what PyTorch's expandable segments reserve and map on this stack (a report) |
-| `python tests/rng_test.py` | 1 | LOAD advances only the generators the graph was saved with, and SAVE refuses a graph that registered another one |
-| `python tests/foreign_test.py build`, then `save <dir>` and `load <dir>` | 1 | a module global that a captured kernel reads, which the LOAD process does not set |
+| `python tests/rng_test.py` | 1 | SAVE refuses a graph that draws from a generator without an RNG record of its increment: one besides those given, or one given without its record |
+| `python tests/foreign_test.py build`, then `save <dir>` and `load <dir>` | 1 | a module global that a captured kernel reads, which the LOAD process does not set; SAVE refuses a graph that copies from it |
+| `CGREUSE_WINDOW=0 python tests/window_test.py` | 1 | freed addresses of the window are used again: more allocations of 1 GiB, one at a time, than the window holds |

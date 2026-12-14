@@ -9,8 +9,8 @@
 //   first.
 // - capture_id(stream), rng_capture_info(generators, id): where the generators keep, for an open
 //   capture, the seed and offset that captured RNG kernels read, and how far a replay moves the
-//   offset. other_generator_states(graph, generators): how many generators a captured graph
-//   registered besides those.
+//   offset. generator_increments(graph, generators): how far a replay of a captured graph moves
+//   those generators, and how many others it moves.
 // - rebind_storage(tensor, address): a storage moved to other memory.
 // - device_ranges(values): the device memory ranges the driver knows those values to lie in.
 // - tensor_at(address, sizes, strides, dtype): a tensor over memory PyTorch does not own.
@@ -938,22 +938,32 @@ py::list rng_capture_info(const py::list& generators, uint64_t id) {
   return out;
 }
 
-// How many generator states `graph` (a torch.cuda.CUDAGraph) registered besides those of
-// `generators` (torch.Generator, CUDA): PyTorch registers the default generator at the capture's
-// start and any other one the caller registers, or, from 2.14 on (pytorch/pytorch#176753), every
-// generator a captured kernel draws from. A replay advances each, so a graph rebuilt elsewhere
-// must advance them all: one not among `generators` is RNG a LOAD would not advance.
-int64_t other_generator_states(const py::object& graph, const py::list& generators) {
+// How far a replay of `graph` (a torch.cuda.CUDAGraph) moves the offsets of the generator states
+// it registered: (the increment of each of `generators` (torch.Generator, CUDA), 0 for one it did
+// not register; how many other registered states have an increment). PyTorch registers the default
+// generator at the capture's start and any other one the caller registers, or, from 2.14 on
+// (pytorch/pytorch#176753), every generator a captured kernel draws from, and notes each one's
+// increment when the capture ends. A replay advances each, so a graph rebuilt elsewhere must
+// advance them all.
+py::tuple generator_increments(const py::object& graph, const py::list& generators) {
   auto* g = graph.cast<at::cuda::CUDAGraph*>();
+  const auto& registered = g->*get(GraphGeneratorsTag());
   std::set<const at::CUDAGeneratorState*> known;
+  py::list named;
   for (auto item : generators) {
     TORCH_CHECK(THPGenerator_Check(item.ptr()), "cgreuse: expected a torch.Generator");
     const at::Generator& gen = reinterpret_cast<THPGenerator*>(item.ptr())->cdata;
-    known.insert((at::check_generator<at::CUDAGeneratorImpl>(gen)->*get(GeneratorStateTag())).get());
+    const auto* impl = at::check_generator<at::CUDAGeneratorImpl>(gen);
+    const auto* state = (impl->*get(GeneratorStateTag())).get();
+    known.insert(state);
+    uint64_t increment = 0;
+    for (const auto& kv : registered)
+      if (kv.first.get() == state) increment = kv.second;
+    named.append(increment);
   }
-  int64_t n = 0;
-  for (const auto& kv : g->*get(GraphGeneratorsTag())) n += known.count(kv.first.get()) ? 0 : 1;
-  return n;
+  int64_t other = 0;
+  for (const auto& kv : registered) other += kv.second && !known.count(kv.first.get()) ? 1 : 0;
+  return py::make_tuple(named, other);
 }
 
 // Points the storage of `t` (and so every tensor sharing it) at `address`, which the caller has
@@ -1002,8 +1012,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("capture_id", &capture_id, "The capture a stream belongs to, or 0");
   m.def("rng_capture_info", &rng_capture_info,
         "(seed address, offset address, increment) of each generator for an open capture");
-  m.def("other_generator_states", &other_generator_states,
-        "How many generators a captured graph registered besides the given ones");
+  m.def("generator_increments", &generator_increments,
+        "How far a replay of a captured graph moves the given generators, and how many others it "
+        "moves");
   m.def("rebind_storage", &rebind_storage, "Point a tensor's storage at other memory");
   m.def("device_ranges", &device_ranges,
         "(value, range start, range size, memory type, device ordinal) for values the driver knows "
