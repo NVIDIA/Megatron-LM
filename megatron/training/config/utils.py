@@ -102,13 +102,18 @@ def apply_config_overrides(config: "ConfigContainerBase", overrides: list[str]) 
 
 
 def serialize_dataclass(
-    config: Any, *, skip_fields: frozenset[str] = frozenset(), encode_callables: bool = False
+    config: Any,
+    *,
+    skip_fields: frozenset[str] = frozenset(),
+    encode_callables: bool = False,
+    init_only: bool = False,
 ) -> dict[str, Any]:
     """Serialize dataclass fields recursively, with an importable class target.
 
     Args:
         config: Dataclass instance to serialize.
         skip_fields: Runtime-only field names to omit throughout this subtree.
+        init_only: Keep only constructor fields when serializing nested dataclasses.
         encode_callables: Encode importable callables for dictionary round trips.
             Unresolvable callable fields are omitted. Otherwise callables pass
             through unchanged for the existing YAML representers.
@@ -123,11 +128,11 @@ def serialize_dataclass(
         # Specs contain partials whose keyword arguments can themselves be dataclasses.
         encode_callables = True
     convert = functools.partial(
-        serialize_value, skip_fields=skip_fields, encode_callables=encode_callables
+        serialize_value, skip_fields=skip_fields, encode_callables=encode_callables, init_only=init_only
     )
     result = {"_target_": f"{config.__class__.__module__}.{config.__class__.__qualname__}"}
     for field in dataclass_fields(config):
-        if field.name.startswith("_") or field.name in skip_fields:
+        if field.name.startswith("_") or field.name in skip_fields or (init_only and not field.init):
             continue
         value = getattr(config, field.name)
         if encode_callables and callable(value) and (
@@ -142,7 +147,11 @@ def serialize_dataclass(
 
 
 def serialize_value(
-    value: Any, *, skip_fields: frozenset[str] = frozenset(), encode_callables: bool = False
+    value: Any,
+    *,
+    skip_fields: frozenset[str] = frozenset(),
+    encode_callables: bool = False,
+    init_only: bool = False,
 ) -> Any:
     """Recursively serialize configs, dataclasses, collections, and model-spec inputs."""
     # Imported lazily: the container and model configs also use these helpers.
@@ -150,7 +159,7 @@ def serialize_value(
     from megatron.training.models.base import Serializable
 
     convert = functools.partial(
-        serialize_value, skip_fields=skip_fields, encode_callables=encode_callables
+        serialize_value, skip_fields=skip_fields, encode_callables=encode_callables, init_only=init_only
     )
     if not isinstance(value, type):
         if isinstance(value, ConfigContainerBase):
@@ -161,7 +170,7 @@ def serialize_value(
             return value.to_cfg_dict()
         if is_dataclass(value):
             return serialize_dataclass(
-                value, skip_fields=skip_fields, encode_callables=encode_callables
+                value, skip_fields=skip_fields, encode_callables=encode_callables, init_only=init_only
             )
     if encode_callables and callable(value):
         encoded = _encode_callable(value, convert)

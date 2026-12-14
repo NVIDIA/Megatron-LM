@@ -741,7 +741,7 @@ class PipelineTokenPrefetchIterator:
         self._last_batch = batch
         return batch
 
-    def pop_pipeline_tokens(self) -> torch.Tensor:
+    def pop_pipeline_tokens(self, local_tokens: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Return the tokens prepared for the next scheduled microbatch.
 
         Packed (THD) rows shorter than the sequence capacity are returned zero-padded to the
@@ -755,6 +755,9 @@ class PipelineTokenPrefetchIterator:
             batch, self._last_batch = self._last_batch, None
             if batch is None:
                 raise RuntimeError("Engram pipeline token prefetch queue is exhausted.")
+            # At PP1/TP1 the batch loader may already have transferred this row.
+            if local_tokens is not None:
+                batch = {"tokens": local_tokens}
             return _pipeline_tokens_from_batch(batch, *self._token_spec)
         if not self._pipeline_tokens:
             raise RuntimeError("Engram pipeline token prefetch queue is exhausted.")
@@ -865,13 +868,15 @@ def prepare_tokens_for_pipeline(
     return _wrap(stacked_tokens.unbind(0), prefetched_batches)
 
 
-def get_pipeline_prefetched_tokens(data_iterator) -> torch.Tensor:
-    """Consume the token batch prepared before the current pipeline schedule."""
+def get_pipeline_prefetched_tokens(
+    data_iterator, *, local_tokens: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Consume the next pipeline row, reusing device tokens only for a local batch."""
     if not isinstance(data_iterator, PipelineTokenPrefetchIterator):
         raise RuntimeError(
             "Engram requires pipeline tokens to be prepared before forward/backward scheduling."
         )
-    return data_iterator.pop_pipeline_tokens()
+    return data_iterator.pop_pipeline_tokens(local_tokens)
 
 
 def update_use_dist_ckpt(args):

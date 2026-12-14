@@ -112,7 +112,9 @@ def test_pp_token_prefetch_replays_source_batches_in_order(monkeypatch):
     first_tokens = get_pipeline_prefetched_tokens(iterator)
     torch.testing.assert_close(first_tokens, batches[0]["tokens"].to(first_tokens.device))
     assert next(iterator) is batches[1]
-    second_tokens = get_pipeline_prefetched_tokens(iterator)
+    local = batches[1]["tokens"].to(first_tokens.device, copy=True)
+    second_tokens = get_pipeline_prefetched_tokens(iterator, local_tokens=local)
+    assert second_tokens is local
     torch.testing.assert_close(second_tokens, batches[1]["tokens"].to(second_tokens.device))
     with pytest.raises(RuntimeError, match="queue is exhausted"):
         get_pipeline_prefetched_tokens(iterator)
