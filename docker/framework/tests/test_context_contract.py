@@ -102,6 +102,17 @@ class ContextTests(unittest.TestCase):
             " ".join(sync.split()),
         )
         self.assertIn('--group test --inexact "${BASE_RUNTIME_UV_ARGS[@]}"', sync)
+        self.assertIn(
+            "FA4_BASE_PYTHON=$(python -c 'import sys; print(sys._base_executable)')", sync
+        )
+        cleanup = (
+            'uv --no-config pip uninstall --python "${FA4_BASE_PYTHON}" '
+            "--break-system-packages flash-attn-4"
+        )
+        self.assertLess(sync.index("uv sync --locked"), sync.index(cleanup))
+        self.assertLess(
+            sync.index(cleanup), sync.index("python /opt/preserve_base_runtime.py check")
+        )
         self.assertNotIn("--recursive", bridge)
         self.assertNotIn("PYTHONPATH=", bridge)
         self.assertIn("com.nvidia.mcore.revision", bridge)

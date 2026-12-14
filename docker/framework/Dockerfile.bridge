@@ -38,6 +38,7 @@ WORKDIR /opt/Megatron-LM
 # training is the current name of the standalone project's deprecated mlm extra.
 # Keep the test group for nemo-run and torchx, without pruning the base runtime.
 # torch-memory-saver in inference builds CUDA-suffixed extensions.
+# Remove only inherited FA4 after sync so FA2 cannot shadow the locked venv FA4.
 RUN TMS_CUDA_MAJOR="$("${CUDA_HOME:-/usr/local/cuda}"/bin/nvcc --version | sed -n 's/.*release \([0-9][0-9]*\).*/\1/p' | sed -n '1p')" && \
     test -n "$TMS_CUDA_MAJOR" && \
     export TMS_CUDA_MAJOR && \
@@ -49,6 +50,8 @@ RUN TMS_CUDA_MAJOR="$("${CUDA_HOME:-/usr/local/cuda}"/bin/nvcc --version | sed -
     uv sync --locked --no-default-groups --extra bridge \
         --extra dev --extra inference --extra training --extra te \
         --group test --inexact "${BASE_RUNTIME_UV_ARGS[@]}" && \
+    FA4_BASE_PYTHON=$(python -c 'import sys; print(sys._base_executable)') && \
+    uv --no-config pip uninstall --python "${FA4_BASE_PYTHON}" --break-system-packages flash-attn-4 && \
     python -c 'import nemo_run; from torchx.specs.api import AppState' && \
     python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json
 # The selected lock can supply NumPy 2.5 while the inherited Numba only supports <2.5.
