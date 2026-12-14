@@ -124,8 +124,9 @@ def test_single_packed_sample_with_optional_alignment(tmp_path, extension):
 @pytest.mark.parametrize("extension", ["npy", "idx.parquet"])
 @pytest.mark.parametrize("answer_only", [False, True])
 @pytest.mark.parametrize("add_eos", [False, True])
+@pytest.mark.parametrize("completion", ["answer", ""])
 def test_offline_packing_preserves_loss_with_shared_bos_eos(
-    tmp_path, alignment, extension, answer_only, add_eos
+    tmp_path, alignment, extension, answer_only, add_eos, completion
 ):
     from megatron.bridge.data.builders.gpt_sft import build_gpt_sft_split
     from megatron.bridge.data.packing.offline import prepare_gpt_sft_packed_data
@@ -140,7 +141,7 @@ def test_offline_packing_preserves_loss_with_shared_bos_eos(
         ],
     )
     source = tmp_path / "source.jsonl"
-    source.write_text(json.dumps({"input": "hello eos", "output": "answer"}) + "\n")
+    source.write_text(json.dumps({"input": "hello eos", "output": completion}) + "\n")
     options = {
         "add_bos": True,
         "add_eos": add_eos,
@@ -170,13 +171,23 @@ def test_offline_packing_preserves_loss_with_shared_bos_eos(
         output, packed_sequence_size=16, pad_seq_to_mult=alignment, **build_kwargs
     )
     actual = packed.collate_fn([packed[0]])
-    target_count = 3 + int(add_eos)
-    assert actual["labels"][0, :target_count].tolist() == [10, 0, 20, 0][:target_count]
+    expected_labels = [10, 0] + ([20] if completion else []) + ([0] if add_eos else [])
+    target_count = len(expected_labels)
+    assert actual["labels"][0, :target_count].tolist() == expected_labels
     for name in ("tokens", "labels", "loss_mask"):
         assert actual[name][0, :target_count].tolist() == expected[name][0, :target_count].tolist()
     assert actual["loss_mask"][0, target_count:].sum() == 0
-    expected_mask = [0, 0, 1, 1] if answer_only else [1, 1, 1, 1]
-    assert actual["loss_mask"][0, :target_count].tolist() == expected_mask[:target_count]
+    expected_mask = ([0, 0] + [1] * (target_count - 2)) if answer_only else [1] * target_count
+    assert actual["loss_mask"][0, :target_count].tolist() == expected_mask
+    assert packed[0]["seq_lengths"] == [target_count]
+    if alignment > 1:
+        assert actual["cu_seqlens_q"][0, 1] == target_count
+    assert packed.collate_fn([packed[-1]])["loss_mask"].sum() == 0
+    packed.enable_global_batch_packing = True
+    sequences = packed.collate_fn([packed[0]])
+    assert len(sequences) == 1
+    assert sequences[0]["labels"].tolist() == expected_labels
+    assert sequences[0]["loss_mask"].tolist() == expected_mask
 
 
 @pytest.mark.parametrize("alignment", [1, 8])
@@ -473,6 +484,16 @@ class TestPackedParquetDatasetSingleFile:
 
 class TestPackedParquetDatasetMultiFile:
     """Tests using multiple Parquet files."""
+
+    def test_optional_lengths_with_legacy_shards(self, tmp_path):
+        legacy = _make_packed_row(n_tokens=8)
+        explicit = {**legacy, "seq_lengths": [2, 3]}
+        write_packed_parquet([legacy], tmp_path / "0.idx.parquet")
+        write_packed_parquet([legacy, explicit], tmp_path / "1.idx.parquet")
+        dataset = _make_dataset(str(tmp_path))
+        assert dataset[0]["seq_lengths"] is None
+        assert dataset[1]["seq_lengths"] is None
+        assert dataset[2]["seq_lengths"] == [2, 3]
 
     @pytest.fixture()
     def multi_parquet(self, tmp_path):

@@ -145,6 +145,9 @@ def _pre_pad_data_point(
         pad_id: Token id used to pad ``input_ids``/``context_ids``.
     """
     assert max_seq_length + 1 >= max_stored_length_to_pad
+    # Keep content length independent of supervision: a real prompt EOS can have
+    # zero loss too. Runtime inputs/targets each omit one token from stored IDs.
+    data["seq_length"] = max(min(len(data["input_ids"]), max_stored_length_to_pad) - 1, 0)
     if "loss_mask" not in data and "answer_start_idx" in data:
         # Build the token-aligned legacy mask before adding padding; packing shifts it
         # to labels later. Alignment EOS tokens must never become answer targets.

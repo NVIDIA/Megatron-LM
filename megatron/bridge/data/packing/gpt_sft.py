@@ -106,7 +106,13 @@ class GPTSFTPackedDataset(GPTSFTDataset):
         loss_mask = self.indexed_dataset[idx]["loss_mask"]
         if is_padding or idx < 0:
             loss_mask = [0] * len(loss_mask)
-        return {"input_ids": input_ids, "seq_boundaries": seq_boundaries, "loss_mask": loss_mask}
+        return {
+            "input_ids": input_ids,
+            "seq_boundaries": seq_boundaries,
+            "loss_mask": loss_mask,
+            "seq_lengths": self.indexed_dataset[idx].get("seq_lengths"),
+            "is_padding": is_padding or idx < 0,
+        }
 
     def _load_dataset(self):
         try:
@@ -133,6 +139,10 @@ class GPTSFTPackedDataset(GPTSFTDataset):
 
     def _build_loss_mask(self, processed_example):
         seq_boundaries = processed_example["seq_boundaries"]
+        if processed_example.get("is_padding", False):
+            return np.zeros(
+                sum(end - start - 1 for start, end in zip(seq_boundaries[:-1], seq_boundaries[1:]))
+            )
         if self.answer_only_loss:
             return np.concatenate(
                 [
@@ -141,13 +151,13 @@ class GPTSFTPackedDataset(GPTSFTDataset):
                 ]
             )
         masks = []
-        for start, end in zip(seq_boundaries[:-1], seq_boundaries[1:]):
+        for index, (start, end) in enumerate(zip(seq_boundaries[:-1], seq_boundaries[1:])):
             labels = np.asarray(processed_example["input_ids"][start + 1 : end])
             stored_mask = np.asarray(processed_example["loss_mask"][start : end - 1])
             # EOS can also be BOS or occur inside text. Only trailing alignment
             # targets are padding. The stored mask is already label-aligned;
             # using inputs here would supervise an inserted EOS when add_eos=False.
-            length = self._logical_sequence_length(labels, stored_mask)
+            length = self._sequence_length(processed_example, index, labels, stored_mask)
             mask = np.ones(len(labels), dtype=np.float32)
             mask[length:] = 0
             masks.append(mask)
@@ -155,6 +165,20 @@ class GPTSFTPackedDataset(GPTSFTDataset):
 
     def _maybe_cast_to_list(self, x):
         return [item.tolist() if isinstance(item, np.ndarray) else item for item in x]
+
+    def _sequence_length(self, item, index, tokens, loss_mask):
+        """Read unpadded input/target length independently of the supervision mask."""
+        lengths = item.get("seq_lengths")
+        if lengths is None:
+            # Backward compatibility: old artifacts cannot distinguish a real
+            # unsupervised terminal EOS from alignment padding. Preserve their fallback.
+            return self._logical_sequence_length(tokens, loss_mask)
+        if len(lengths) != len(item["seq_boundaries"]) - 1:
+            raise ValueError("seq_lengths must contain one length per packed sequence.")
+        length = lengths[index]
+        if not isinstance(length, (int, np.integer)) or not 0 <= length <= len(tokens):
+            raise ValueError("Each seq_lengths entry must fit its physical runtime segment.")
+        return int(length)
 
     def _logical_sequence_length(self, tokens: np.ndarray, loss_mask: np.ndarray) -> int:
         """Return the length of one packed sequence without its alignment padding.
@@ -189,12 +213,12 @@ class GPTSFTPackedDataset(GPTSFTDataset):
             input_ids = np.asarray(item["input_ids"])
             loss_mask = np.asarray(self._build_loss_mask(item), dtype=np.float32)
             offset = 0
-            for start, end in zip(boundaries[:-1], boundaries[1:]):
+            for index, (start, end) in enumerate(zip(boundaries[:-1], boundaries[1:])):
                 tokens = input_ids[start : end - 1]
                 labels = input_ids[start + 1 : end]
                 sequence_mask = loss_mask[offset : offset + len(tokens)]
                 offset += len(tokens)
-                length = self._logical_sequence_length(tokens, sequence_mask)
+                length = self._sequence_length(item, index, tokens, sequence_mask)
                 if length == 0:
                     continue
                 sample = build_unpacked_sequence_sample(
@@ -304,13 +328,9 @@ class GPTSFTPackedDataset(GPTSFTDataset):
                             item["seq_boundaries"][i] : item["seq_boundaries"][i + 1] - 1
                         ]
                     )
-                    logical_seqlen = len(current_seq_arr)
-                    while (
-                        logical_seqlen > 0
-                        and current_seq_arr[logical_seqlen - 1] == self.tokenizer.eos_id
-                        and not current_loss_mask[logical_seqlen - 1]
-                    ):
-                        logical_seqlen -= 1
+                    logical_seqlen = self._sequence_length(
+                        item, i, current_seq_arr, current_loss_mask
+                    )
                     cu_seqlens[-1].append(cu_seqlens[-1][-1] + logical_seqlen)
 
                 # if extra paddings are added in the packed sequence, they can't be counted as

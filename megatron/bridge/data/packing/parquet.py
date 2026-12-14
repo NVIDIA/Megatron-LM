@@ -87,6 +87,11 @@ def write_packed_parquet(
             "seq_start_id": [row["seq_start_id"] for row in rows],
         }
     )
+    if any(row.get("seq_lengths") is not None for row in rows):
+        table = table.append_column(
+            "seq_lengths",
+            pa.array([row.get("seq_lengths") for row in rows], type=pa.list_(pa.int64())),
+        )
 
     if MultiStorageClientFeature.is_enabled():
         msc = MultiStorageClientFeature.import_package()
@@ -114,6 +119,9 @@ class GPTSFTPackedParquetDataset(GPTSFTPackedDataset):
         - input_ids: list<int32> - Token IDs for the packed sequence
         - seq_start_id: list<int32> - Start offsets for each sub-sequence within the pack
         - loss_mask: list<int8> - Per-token loss mask (0 or 1), same length as input_ids
+
+    New artifacts also store optional ``seq_lengths``: unpadded runtime lengths
+    (after the next-token shift), one per ``seq_start_id``. Older files remain readable.
 
     Example:
         >>> # Single file
@@ -446,9 +454,10 @@ class GPTSFTPackedParquetDataset(GPTSFTPackedDataset):
         # Read row group with caching
         cache_key = (file_idx, row_group_id)
         if (self._cached_file_idx, self._cached_row_group_id) != cache_key:
-            self._cached_row_group_table = pf.read_row_group(
-                row_group_id, columns=["input_ids", "seq_start_id", "loss_mask"]
-            )
+            columns = ["input_ids", "seq_start_id", "loss_mask"]
+            if "seq_lengths" in pf.schema_arrow.names:
+                columns.append("seq_lengths")
+            self._cached_row_group_table = pf.read_row_group(row_group_id, columns=columns)
             self._cached_file_idx = file_idx
             self._cached_row_group_id = row_group_id
 
@@ -465,4 +474,14 @@ class GPTSFTPackedParquetDataset(GPTSFTPackedDataset):
         if is_padding_sample:
             loss_mask = [0] * len(loss_mask)
 
-        return {"input_ids": input_ids, "seq_boundaries": seq_boundaries, "loss_mask": loss_mask}
+        return {
+            "input_ids": input_ids,
+            "seq_boundaries": seq_boundaries,
+            "loss_mask": loss_mask,
+            "seq_lengths": (
+                table.column("seq_lengths")[row_in_group].as_py()
+                if "seq_lengths" in table.column_names
+                else None
+            ),
+            "is_padding": is_padding_sample,
+        }

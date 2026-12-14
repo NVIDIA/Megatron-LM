@@ -344,17 +344,20 @@ def fill_packing_strategy(
                     err_msg += f"{err} {per_seq_data[0]}"
                     logging.error(err_msg)
                     raise ValueError(err_msg)
-            ifile_handles[seq_len] = (input_ids, loss_mask)
-    input_ids, loss_mask, seq_start_id = {}, {}, {}
+            seq_lengths = [per_seq_data[index].get("seq_length") for index in perm]
+            ifile_handles[seq_len] = (input_ids, loss_mask, seq_lengths)
+    input_ids, loss_mask, seq_start_id, seq_lengths = {}, {}, {}, {}
     for oindex, assignment in tqdm(enumerate(assignments), total=len(assignments)):
-        _input_ids, _loss_mask, _seq_start_id = [], [], [0]
+        _input_ids, _loss_mask, _seq_start_id, _seq_lengths = [], [], [0], []
         for seq_length in assignment:
             _input_ids.extend(ifile_handles[seq_length][0].pop())
             _loss_mask.extend(ifile_handles[seq_length][1].pop())
+            _seq_lengths.append(ifile_handles[seq_length][2].pop())
             _seq_start_id.append(len(_input_ids))
         input_ids[oindex] = _input_ids
         loss_mask[oindex] = _loss_mask
         seq_start_id[oindex] = _seq_start_id[:-1]
+        seq_lengths[oindex] = _seq_lengths
     output_data = []
     for i in range(len(input_ids)):
         item_dict = {
@@ -362,6 +365,8 @@ def fill_packing_strategy(
             "loss_mask": loss_mask[i],
             "seq_start_id": seq_start_id[i],
         }
+        if all(length is not None for length in seq_lengths[i]):
+            item_dict["seq_lengths"] = seq_lengths[i]
         output_data.append(item_dict)
     assert all(
         not seq[0] for seq in ifile_handles.values()

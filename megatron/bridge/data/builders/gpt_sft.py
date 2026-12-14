@@ -229,6 +229,7 @@ def _packing_fingerprint(
         else:
             chat_templates[name] = None
     packing_identity = {
+        "format_version": 2,  # Store unpadded lengths independently of loss supervision.
         "seq_length": config.seq_length,
         "seed": config.seed,
         "preprocessing_explicit": config.preprocessing is not None,
