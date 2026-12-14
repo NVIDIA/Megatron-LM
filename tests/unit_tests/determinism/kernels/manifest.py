@@ -1404,7 +1404,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="engram_embedding",
-        sources=("megatron/core/models/engram/distributed_embedding.py",),
+        sources=(
+            "megatron/core/models/engram/distributed_embedding.py",
+            "megatron/core/models/engram/mxfp8.py",
+        ),
         tests=(
             K + "test_engram_kernels.py",
             "tests/unit_tests/models/engram/test_engram_numerics.py",
@@ -1415,7 +1418,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="torch-op",
         notes="EP row owners sum gradients for repeated token IDs. The kernel tests replay both "
-        "a local lookup and a two-rank lookup bit-exactly under GPU stream contention. "
+        "a local lookup (including packed MXFP8 rows) and a two-rank lookup bit-exactly "
+        "under GPU stream contention. "
         "The numerical test compares outputs and gradients with an independent reference."
         " The ownership checks verify exact repeated-row sums."
         " The multi-rank checks compare owner gradients and an Adam step with a full table."
@@ -1434,6 +1438,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="engram_symmetric_lookup",
         sources=(
             "megatron/core/models/engram/graph_lookup.py",
+            "megatron/core/models/engram/mxfp8.py",
             "megatron/core/models/engram/symmetric_lookup.py",
             "megatron/core/ops/engram.py",
             "megatron/core/ops/engram_row_accumulation.py",
@@ -1446,7 +1451,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
         notes=(
             "Sorted-segment FP32 Triton row accumulation without atomics; integer bincount "
-            "counts; the CuTe/NCCL exchange and lookup only copy bytes; replayed bit-exactly "
+            "counts; the CuTe/NCCL exchange and lookup copy values and optional MXFP8 scale "
+            "bytes; replayed bit-exactly "
             "under contention. Alternating slots retain peer credits across exchanges; the "
             "GIN backward reuses the forward owner row order. Fixed-capacity CUDA Graph replay "
             "checks changing owner routes, repeated-row gradients and in-place weight updates."

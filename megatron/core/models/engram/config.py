@@ -239,6 +239,9 @@ class EngramConfig:
     The full-iteration training graph selects this path automatically. Warm up with the
     capture shape before capture."""
 
+    table_storage: Literal["model", "mxfp8"] = "model"
+    """Store table rows in the model parameter dtype or in rowwise MXFP8 blocks of 32."""
+
     variant_spec: EngramVariant = field(init=False, repr=False)
     """Conventions of the selected variant, resolved from variant."""
 
@@ -259,6 +262,8 @@ class EngramConfig:
         self.layer_ids = tuple(self.layer_ids)
         self.variant_spec = resolve_variant(self.variant)
         self._validate_values()
+        if self.table_storage not in ("model", "mxfp8"):
+            raise ValueError(f"Unknown Engram table storage {self.table_storage!r}.")
         self._resolve_communication_backend()
         if self.variant_spec.uses_tokenizer_artifact:
             self._load_tokenizer_map()

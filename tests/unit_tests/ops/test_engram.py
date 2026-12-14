@@ -5,8 +5,8 @@
 Ported from tests/unit_tests/ops/test_engram.py of NVIDIA/Megatron-LM#7224 by Hongxiao Bai
 (hxbai), commits 610449cd5 and 906ccd59e, and adapted to the transport's host interface: the
 unique id is passed in, plans carry this rank's splits, and table registration follows the
-flags of the count exchange instead of a per-lookup object gather. The FP8 scale cases are
-gone with the MXFP8 tables. Device cases run under torchrun on GB300: one node with four GPUs
+flags of the count exchange instead of a per-lookup object gather. Compile cases cover plain
+and MXFP8 rows. Device cases run under torchrun on GB300: one node with four GPUs
 for LSA, two nodes in different NVLink domains for GIN. They close their transport
 collectively only when they pass: after a failure on one rank, a clean close would wait in a
 device barrier for peers that are still in the test. The compile checks need no GPU and carry
@@ -416,28 +416,31 @@ def test_engram_device_exchange_compiles(runtime, has_gin, remote_only, direct, 
 
 
 @pytest.mark.parametrize("local_requests", [False, True])
-@pytest.mark.parametrize("data_bytes", [6, 512])
-def test_engram_device_lookup_compiles(runtime, local_requests, data_bytes):
+@pytest.mark.parametrize("data_bytes, scale_bytes", [(6, 0), (512, 0), (128, 4), (160, 5)])
+def test_engram_device_lookup_compiles(runtime, local_requests, data_bytes, scale_bytes):
     import cutlass
     import cutlass.cute as cute
     from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
     from nccl.core.device.cute.runtime import make_fake_dev_comm, make_fake_window
 
-    word_bytes = 4 if data_bytes % 4 == 0 else 1
+    word_bytes = 4 if data_bytes % 4 == scale_bytes % 4 == 0 else 1
+    metadata_width = 4 if scale_bytes else 2
     dtype = cutlass.Int32 if word_bytes == 4 else cutlass.Uint8
     result = cute.compile(
         engram._lookup,
         make_fake_dev_comm(),
         (make_fake_window(), make_fake_window()),
-        (),
-        # [tables, row ranks, (offset, stride)], as the count exchange delivers it.
-        make_fake_tensor(cutlass.Int64, (2, 4, 2), (8, 2, 1)),
+        (make_fake_window(), make_fake_window()) if scale_bytes else (),
+        # Per-rank byte offsets and strides for each registered plane.
+        make_fake_tensor(
+            cutlass.Int64, (2, 4, metadata_width), (4 * metadata_width, metadata_width, 1)
+        ),
         make_fake_tensor(cutlass.Int64, (cute.sym_int64(),), (1,)),
         make_fake_tensor(cutlass.Int64, (4, 4), (4, 1)),
         make_fake_tensor(dtype, (cute.sym_int64(),), (1,)),
         cutlass.Int64(16),
         data_bytes // word_bytes,
-        0,
+        scale_bytes // word_bytes,
         local_requests,
         make_fake_stream(),
         options="--gpu-arch sm_100a",
