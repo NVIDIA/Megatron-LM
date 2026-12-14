@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridMLAModelConfig
-from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
+from megatron.core.models.hybrid.hybrid_layer_allocation import HybridLayerPattern, Symbols
 from megatron.core.transformer.enums import LayerType
 from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
 
@@ -77,7 +77,7 @@ def validate_deepseek_v4_pipeline_segments(config: Any) -> None:
         for vp_rank in range(layout.virtual_pipeline_model_parallel_size)
         for pp_rank in range(layout.pipeline_model_parallel_size)
     ]
-    segment_lengths = [len(segment) for segment in segments]
+    segment_lengths = [HybridLayerPattern.parse(segment).num_layers() for segment in segments]
     if decoder_counts != segment_lengths:
         raise ValueError(
             f"pipeline_model_parallel_layout places {decoder_counts} decoder layers per stage, but the "

@@ -67,7 +67,10 @@ python examples/post_training/modelopt/finetune.py \
 ### Export Checkpoint
 
 Last, we export the Medusa heads or EAGLE module so that it can be deployed on runtime framework (i.e., TensorRT-LLM).
-They are exported with ModelOpt's deprecated `export_mcore_gpt_to_hf` at TP=1.
+Only the draft module is exported. An EAGLE-3 draft is exported with ModelOpt's `export_megatron_speculative_draft`
+at any TP / PP, as a Hugging Face draft checkpoint in the same format as drafts trained in Hugging Face (BF16, or
+quantized after QAT). Medusa heads, and EAGLE drafts with a ModelOpt that lacks it, are exported with the deprecated
+`export_mcore_gpt_to_hf` at TP=1.
 
 ```sh
 python examples/post_training/modelopt/export.py \
