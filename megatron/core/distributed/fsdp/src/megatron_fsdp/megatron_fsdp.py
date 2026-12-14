@@ -452,9 +452,7 @@ class MegatronFSDP(torch.nn.Module):
 
         # Initialize the reduce-scatter pipeline.
         self.grad_reduce_pipeline = GradReducePipeline(
-            self.param_and_grad_buffer,
-            rs_stream=self.side_stream_for_buffer_copy_and_grad_accum,
-            check_nans=self.ddp_config.check_for_nan_in_grad,
+            self.param_and_grad_buffer, rs_stream=self.side_stream_for_buffer_copy_and_grad_accum
         )
 
         # Initialize the all-gather pipeline.
