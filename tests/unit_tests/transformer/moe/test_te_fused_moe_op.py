@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Contracts and distributed numerical checks for the NCCL EP TE backend."""
 
+import inspect
 import warnings
 from dataclasses import replace
 from types import SimpleNamespace
@@ -939,6 +940,11 @@ def test_te_partial_cuda_graph_matches_eager(scope, tp, precision, monkeypatch):
             warmup_inputs = inputs()
             run(reference, warmup_inputs)
             run(candidate, warmup_inputs)
+            markers = []
+            backend._mega_op[0].register_forward_pre_hook(
+                lambda _, args, kwargs: markers.append(kwargs.get("is_first_microbatch")),
+                with_kwargs=True,
+            )
             native_calls = len(buffers)
             hooks_before_capture = len(expert_hooks)
             shared_before_capture = len(shared_calls)
@@ -954,6 +960,11 @@ def test_te_partial_cuda_graph_matches_eager(scope, tp, precision, monkeypatch):
                 expected = run(reference, batches)
                 start = len(buffers)
                 actual = run(candidate, batches)
+                if "is_first_microbatch" in inspect.signature(ops.Sequential.forward).parameters:
+                    assert markers == [True, False]
+                else:
+                    assert markers == [None, None]
+                markers.clear()
                 assert len(buffers) == start + 2
                 assert buffers[start] is not buffers[start + 1]
                 assert not torch.equal(received_routes[start], received_routes[start + 1])

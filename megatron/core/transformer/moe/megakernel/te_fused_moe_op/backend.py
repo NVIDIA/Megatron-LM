@@ -16,6 +16,7 @@ from megatron.core.activation_policy.recompute.checkpointing import precision_aw
 from megatron.core.extensions.transformer_engine import (
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
     _get_fused_linears_quant_context,
+    _run_te_mlp_sequential,
 )
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
@@ -365,7 +366,11 @@ class TEFusedMoEOp(MegakernelBackend):
             with activation_context as offloaded_tokens:
                 if self.offload_fused_moe_op:
                     tokens = offloaded_tokens
-                output = mega_op(tokens, indices, weights, indices).view(shape)
+                # Dispatch occupies slot zero. Only consume the flags here, after partial graph
+                # replay has handed its routing outputs back to the eager expert computation.
+                output = _run_te_mlp_sequential(
+                    experts, mega_op, tokens, indices, weights, indices, fc1_index=1
+                ).view(shape)
         if self.config.moe_paged_stash:
             output = paged_stash_group_commit(output, name="megamoe")
         elif self.offload_fused_moe_op:
