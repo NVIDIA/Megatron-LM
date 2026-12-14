@@ -28,11 +28,9 @@ The Megatron model is a ``HybridModel`` with two hybrid layers per Beam layer ``
 attention at ``decoder.layers.{2i}`` and the dense MLP or MoE at ``decoder.layers.{2i+1}``.
 """
 
-from collections import defaultdict
 from typing import Any, Collection, Mapping
 
 import torch
-from safetensors import safe_open
 
 from megatron.bridge.conversion import quantization_utils
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
@@ -278,19 +276,12 @@ class BeamBridge(MegatronModelBridge):
         if not isinstance(source, SafeTensorsStateSource):
             return None
         encoded = super().hf_source_encoding_scale_keys(hf_pretrained) or set()
-        pairs = defaultdict(list)
-        for scale in source.key_to_filename_map:
-            if not scale.endswith(".weight_scale"):
-                continue
-            weight = scale.removesuffix(self.FP8_WEIGHT_SCALE_SUFFIX)
-            if weight in source.key_to_filename_map:
-                pairs[source.key_to_filename_map[weight]].append((weight, scale))
-        for filename, weights in pairs.items():
-            with safe_open(source.path / filename, framework="pt", device="cpu") as handle:
-                for weight, scale in weights:
-                    storage = handle.get_slice((source.key_prefix or "") + weight).get_dtype()
-                    if storage.startswith("F8_"):
-                        encoded.add(scale)
+        dtypes = source.source_dtypes
+        for scale in dtypes:
+            if scale.endswith(".weight_scale"):
+                dtype = dtypes.get(scale.removesuffix(self.FP8_WEIGHT_SCALE_SUFFIX))
+                if dtype is not None and dtype.is_floating_point and torch.finfo(dtype).bits == 8:
+                    encoded.add(scale)
         return encoded
 
     @staticmethod

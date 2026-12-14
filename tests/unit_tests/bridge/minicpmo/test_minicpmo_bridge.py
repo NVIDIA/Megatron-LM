@@ -196,7 +196,7 @@ def test_export_preserves_remote_tokenizer_schema_without_reverting_model_config
     output = tmp_path / "exported"
     auto_bridge = AutoBridge(wrapper)
     with patch.object(auto_bridge, "save_hf_weights"):
-        auto_bridge.save_hf_pretrained([], output, source_path=source)
+        auto_bridge.save_hf_pretrained([], output, source_path=source, weight_dtype=torch.bfloat16)
     bridge = MiniCPMOBridge()
     for name in original:
         assert (output / name).read_bytes() == (source / name).read_bytes()
@@ -224,6 +224,6 @@ def test_config_only_python_export_disables_tts(tmp_path, monkeypatch, tts_confi
     original = deepcopy(config.to_dict())
     bridge = AutoBridge.from_hf_config(config)
     with patch.object(bridge, "save_hf_weights"):
-        bridge.save_hf_pretrained([], tmp_path)
+        bridge.save_hf_pretrained([], tmp_path, weight_dtype=torch.bfloat16)
     assert json.loads((tmp_path / "config.json").read_text())["init_tts"] is False
     assert config.to_dict() == original

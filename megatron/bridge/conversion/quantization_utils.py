@@ -554,6 +554,25 @@ def maybe_dequantize_hf_quantized_weight(
     )
 
 
+def packed_weight_like_source(
+    packed: torch.Tensor, key: str, hf_state_dict: Mapping[str, torch.Tensor]
+) -> torch.Tensor:
+    """Keep signed or unsigned byte storage for the same packed nibbles."""
+    if key not in hf_state_dict:
+        return packed
+    from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
+
+    source = getattr(hf_state_dict, "source", None)
+    dtype = (
+        source.source_dtypes[key]
+        if isinstance(source, SafeTensorsStateSource)
+        else hf_state_dict[key].dtype
+    )
+    if dtype not in (torch.int8, torch.uint8):
+        raise ValueError(f"{key}: expected packed byte storage, found {dtype}")
+    return packed.view(dtype)
+
+
 def requantize_hf_weight_scale_pairs(
     converted_weights_dict: Mapping[str, torch.Tensor],
     hf_state_dict: Mapping[str, torch.Tensor],
@@ -585,6 +604,7 @@ def requantize_hf_weight_scale_pairs(
         source_scale = hf_state_dict[scale_key]
         if use_mxfp4 is not None and use_mxfp4(hf_param, weight, source_scale):
             q_weight, q_scale = quantize_mxfp4_e2m1_like_scale(weight, source_scale, name=hf_param)
+            q_weight = packed_weight_like_source(q_weight, hf_param, hf_state_dict)
         else:
             q_weight, q_scale = quantize_fp8_e4m3fn_like_scale(
                 weight, source_scale, name=hf_param, block_scales=fp8_block_scales

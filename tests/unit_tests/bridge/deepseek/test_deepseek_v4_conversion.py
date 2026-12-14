@@ -573,7 +573,9 @@ class TestDeepSeekV4WeightRoundTrip:
 
         # The default export restores the source's FP8/MXFP4 codes and E8M0 scales. Requantizing can
         # pick a smaller power-of-two scale for a block, so compare the values the codes store.
-        assert set(requantized) == set(source)
+        assert {k: v.dtype for k, v in requantized.items()} == {
+            k: v.dtype for k, v in source.items()
+        }
         for name, scale in source.items():
             if name.endswith(".scale"):
                 weight = name.removesuffix(".scale") + ".weight"

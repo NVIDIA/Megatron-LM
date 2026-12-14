@@ -18,10 +18,9 @@
 """Source checkpoint keys that a strict plain Hugging Face export leaves out."""
 
 import json
-import sys
 from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
-from unittest.mock import Mock, PropertyMock, patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 import torch
@@ -39,80 +38,50 @@ from megatron.bridge.models.deepseek.deepseek_v3.deepseek_v3_bridge import DeepS
 from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import DeepSeekV4Bridge
 
 
-def _ignored_source_key_suffixes(tmp_path, *, weight_dtype, model_bridge_cls=Mock):
-    """Run ``save_hf_weights`` with a stubbed bridge and model; return the suffixes strict saving ignores."""
-
-    class _PreTrained(PreTrainedCausalLM):
-        def __init__(self):
-            pass  # Skip loading a checkpoint.
-
-    hf_pretrained = _PreTrained()
-    # The model keeps its MTP head, so the export ignores no MTP source keys.
-    hf_pretrained.config = SimpleNamespace(num_hidden_layers=47)
-    model_instance = SimpleNamespace(config=SimpleNamespace(mtp_num_layers=1))
-
-    source = Mock(spec=SafeTensorsStateSource)
-    source.has_glob.return_value = False
-    captured = {}
-
-    def _save_generator(generator, path, **kwargs):
-        captured.update(kwargs)
-        return set()
-
-    source.save_generator.side_effect = _save_generator
-    model_bridge = model_bridge_cls()
-    model_bridge.stream_weights_megatron_to_hf.return_value = iter([])
-    bridge = object.__new__(AutoBridge)
-    bridge.hf_pretrained = hf_pretrained
-    # save_hf_weights asks ModelOpt whether the model holds quantizers; this one holds none.
-    modelopt_utils = SimpleNamespace(is_quantized=lambda module: False)
-    with (
-        patch.object(
-            type(hf_pretrained),
-            "state",
-            new_callable=PropertyMock,
-            return_value=SimpleNamespace(source=source),
-        ),
-        patch.object(
-            AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=model_bridge
-        ),
-        patch.object(AutoBridge, "_get_model_instance", return_value=model_instance),
-        patch.dict(sys.modules, {"modelopt.torch.quantization.utils": modelopt_utils}),
-    ):
-        bridge.save_hf_weights([Mock()], tmp_path, show_progress=False, weight_dtype=weight_dtype)
-    return captured["ignored_source_key_suffixes"]
+@pytest.mark.parametrize("entry", ["save_hf_weights", "save_hf_pretrained", "export_hf_weights"])
+def test_source_requires_reference_weights(tmp_path, entry):
+    auto = AutoBridge(PretrainedConfig(architectures=["DeepseekV3ForCausalLM"]))
+    output = tmp_path / "output"
+    with pytest.raises(ValueError, match="megatron"):
+        if entry == "export_hf_weights":
+            auto.export_hf_weights([])
+        else:
+            getattr(auto, entry)([], output)
+    assert not output.exists()
 
 
-def test_plain_export_ignores_scale_inv_by_default(tmp_path):
-    assert MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES == ("_scale_inv",)
-    assert _ignored_source_key_suffixes(tmp_path, weight_dtype="source") is None
-    assert _ignored_source_key_suffixes(tmp_path, weight_dtype=torch.bfloat16) == ("_scale_inv",)
-
-
-@pytest.mark.parametrize(
-    ("weight_dtype", "expected"), [("source", None), (torch.bfloat16, ("_scale_inv", "_amax"))]
-)
-def test_plain_export_ignores_the_bridge_suffixes(tmp_path, weight_dtype, expected):
-    """A bridge that quantizes back on its default export names the scales a plain export leaves out."""
-
-    class _RequantizingBridge(Mock):
-        PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = ("_scale_inv", "_amax")
-
-    suffixes = _ignored_source_key_suffixes(
-        tmp_path, weight_dtype=weight_dtype, model_bridge_cls=_RequantizingBridge
+@pytest.mark.parametrize("entry", ["save_hf_weights", "save_hf_pretrained", "export_hf_weights"])
+def test_dequantized_source_rejected_from_index_before_writing(tmp_path, entry):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"proj.weight_scale_inv": "unavailable.safetensors"}})
     )
+    pretrained = PreTrainedCausalLM(source)
+    pretrained.config = PretrainedConfig(architectures=["DeepseekV3ForCausalLM"])
+    auto = AutoBridge(pretrained)
+    output = tmp_path / "output"
+    with pytest.raises(ValueError, match="proj.weight_scale_inv.*megatron"):
+        if entry == "export_hf_weights":
+            auto.export_hf_weights([])
+        else:
+            getattr(auto, entry)([], output)
+    assert not output.exists()
 
-    assert suffixes == expected
 
+def test_custom_plain_suffix_keeps_mapped_tensor(tmp_path):
+    class Custom(DeepSeekV3Bridge):
+        PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = ("_scale_inv", ".scale")
 
-def test_plain_export_rejects_empty_suffixes(tmp_path):
-    class _MisconfiguredBridge(Mock):
-        PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = ("",)
+        def mapping_registry(self):
+            return MegatronMappingRegistry(DirectMapping("learned", "learned.scale"))
 
-    with pytest.raises(ValueError, match="PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES"):
-        _ignored_source_key_suffixes(
-            tmp_path, weight_dtype=torch.bfloat16, model_bridge_cls=_MisconfiguredBridge
-        )
+    source = PreTrainedCausalLM(tmp_path)
+    save_file(
+        {"learned.scale": torch.ones(1), "codec.scale": torch.ones(1)},
+        tmp_path / "model.safetensors",
+    )
+    assert Custom().hf_source_encoding_scale_keys(source) == {"codec.scale"}
 
 
 @pytest.mark.parametrize("source_call", ["default", "explicit", "prebuilt"])
@@ -215,6 +184,8 @@ class TestPreservedExportDtype:
 
         bridge = object.__new__(AutoBridge)
         with (
+            patch.object(AutoBridge, "_check_export_source"),
+            patch.object(AutoBridge, "_model_bridge", new_callable=PropertyMock),
             patch.object(
                 AutoBridge,
                 "_save_hf_artifacts",
@@ -226,10 +197,11 @@ class TestPreservedExportDtype:
         ):
             bridge.save_hf_pretrained([], tmp_path, weight_dtype=weight_dtype)
 
+    @pytest.mark.parametrize("weight_dtype", ["megatron", torch.bfloat16, "source"])
     @pytest.mark.parametrize("family", ["v4-mixed", "v3-fp8"])
     @pytest.mark.parametrize("omit_hc", [False, True], ids=["exact-values", "strict-missing"])
     def test_preserved_dtype_saves_folded_values_and_mixed_dtypes(
-        self, tmp_path, monkeypatch, family, omit_hc
+        self, tmp_path, monkeypatch, family, omit_hc, weight_dtype
     ):
         from tokenizers import Tokenizer
         from tokenizers.models import WordLevel
@@ -372,17 +344,25 @@ class TestPreservedExportDtype:
                 wraps=quantization_utils.quantize_mxfp4_e2m1_like_scale,
             ) as fp4,
         ):
+            if weight_dtype == "source" and v3:
+                with pytest.raises(ValueError, match="cannot re-encode"):
+                    auto.save_hf_pretrained([model], output, show_progress=False)
+                assert not output.exists()
+                return
             if omit_hc:
                 with pytest.raises(RuntimeError, match="original checkpoint were not written"):
                     auto.save_hf_pretrained(
-                        [model], output, weight_dtype="megatron", show_progress=False
+                        [model], output, weight_dtype=weight_dtype, show_progress=False
                     )
             else:
                 auto.save_hf_pretrained(
-                    [model], output, weight_dtype="megatron", show_progress=False
+                    [model], output, weight_dtype=weight_dtype, show_progress=False
                 )
-            fp8.assert_not_called()
-            fp4.assert_not_called()
+            if weight_dtype == "source":
+                assert fp8.called and fp4.called
+            else:
+                fp8.assert_not_called()
+                fp4.assert_not_called()
         assert auto.hf_pretrained.state is original_state
         assert auto.hf_pretrained.config.to_dict() == original_config
         assert {p.name: p.read_bytes() for p in source.iterdir()} == source_files
@@ -391,6 +371,20 @@ class TestPreservedExportDtype:
             return
         saved = SafeTensorsStateSource(output)
         actual = saved.load_tensors(saved.get_all_keys())
+        if weight_dtype == "source":
+            assert {key: value.dtype for key, value in actual.items()} == {
+                key: value.dtype for key, value in reference.items() if not key.startswith("mtp.")
+            }
+            assert (
+                json.loads((output / "config.json").read_text())["quantization_config"]
+                == original_config["quantization_config"]
+            )
+            return
+        if isinstance(weight_dtype, torch.dtype):
+            expected = {
+                key: value.to(weight_dtype) if value.is_floating_point() else value
+                for key, value in expected.items()
+            }
         assert set(actual) == set(expected)
         for name, value in expected.items():
             assert actual[name].dtype == value.dtype
@@ -424,3 +418,47 @@ def test_preserved_dtype_skips_kimi_expert_requantization(monkeypatch):
     monkeypatch.setattr(quantization_utils, "quantize_mxfp4_e2m1_like_scale", fail_requantize)
     result = KimiK3Bridge().maybe_modify_converted_hf_weight(task, {name: weight}, source)
     assert result[name] is weight and set(result) == {name}
+
+
+@pytest.mark.parametrize("policy", ["source", "megatron", torch.float16])
+def test_stream_uses_dtype_of_each_final_name(tmp_path, monkeypatch, policy):
+    from megatron.bridge.conversion import model_bridge as conversion
+
+    class Split(DirectMapping):
+        def megatron_to_hf(self, weight, module):
+            return {"left": weight[:1], "right": weight[1:]}
+
+    class Export(DeepSeekV3Bridge):
+        def build_conversion_tasks(self, hf_pretrained, models, weight_dtype="source"):
+            return [
+                WeightConversionTask(
+                    "weight",
+                    "weight",
+                    Split("weight", "left"),
+                    megatron_module=models[0],
+                    param_weight=models[0].weight,
+                    weight_dtype=weight_dtype,
+                )
+            ]
+
+    save_file(
+        {"left": torch.ones(1, 2).bfloat16(), "right": torch.ones(1, 2).double()},
+        tmp_path / "model.safetensors",
+    )
+    pretrained = PreTrainedCausalLM(tmp_path)
+    pretrained.config = PretrainedConfig()
+    auto = AutoBridge(pretrained)
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.config = SimpleNamespace(share_embeddings_and_output_weights=False)
+    bridge = Export()
+    bridge._cached_param_objects_adapter = []
+    monkeypatch.setattr(conversion, "unwrap_model", lambda models: models)
+    with patch.object(AutoBridge, "_model_bridge", new_callable=PropertyMock, return_value=bridge):
+        got = dict(auto.export_hf_weights([model], weight_dtype=policy, show_progress=False))
+    expected = {
+        "source": (torch.bfloat16, torch.float64),
+        "megatron": (torch.float32, torch.float32),
+        torch.float16: (torch.float16, torch.float16),
+    }[policy]
+    for (name, tensor), dtype, row in zip(got.items(), expected, model.weight.split(1)):
+        torch.testing.assert_close(tensor, row.to(dtype), rtol=0, atol=0)

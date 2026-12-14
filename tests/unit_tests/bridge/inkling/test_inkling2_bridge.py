@@ -46,7 +46,6 @@ from megatron.bridge.models.inkling.inkling2 import (
     Inkling2ModelConfig,
 )
 from megatron.bridge.models.inkling.inkling2.inkling2_bridge import (
-    _FLOAT32_PARAM_SUFFIXES,
     _InterleavedGatedExpertMapping,
     _vision_config_dict,
 )
@@ -591,8 +590,8 @@ def test_preserved_dtype_skips_grouped_expert_requantization():
     torch.testing.assert_close(result[name], weight.unsqueeze(0), rtol=0, atol=0)
 
 
-def test_plain_export_keeps_the_float32_tensors_in_float32(monkeypatch):
-    """Each task of a plain export casts to its own dtype; the AttnRes queries and router biases stay FP32."""
+def test_explicit_dtype_includes_float32_tensors(monkeypatch):
+    """The requested cast includes AttnRes queries and router biases."""
     float32 = [
         "decoder.layers.2.attn_res_query",
         "decoder.layers.1.mlp_res_query",
@@ -615,17 +614,11 @@ def test_plain_export_keeps_the_float32_tensors_in_float32(monkeypatch):
     default = Inkling2Bridge().build_conversion_tasks(None, [])
 
     assert {task.global_param_name: task.weight_dtype for task in plain} == {
-        **dict.fromkeys(float32, torch.float32),
+        **dict.fromkeys(float32, torch.bfloat16),
         **dict.fromkeys(cast, torch.bfloat16),
     }
     # The default export casts nothing.
     assert {task.weight_dtype for task in default} == {"source"}
-
-
-def test_float32_tensors_are_named_as_their_mappings(bridge):
-    megatron_params = list(_resolved(bridge))
-    for suffix in _FLOAT32_PARAM_SUFFIXES:
-        assert any(name.endswith(suffix) for name in megatron_params), suffix
 
 
 # The config.json an export saves through Transformers, which records its version.

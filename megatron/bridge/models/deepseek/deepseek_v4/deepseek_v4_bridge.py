@@ -83,7 +83,6 @@ from megatron.bridge.conversion.param_mapping import (
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.common.hybrid.hybrid_builder import transformer_engine_hybrid_stack_spec
 from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.bridge.utils.activation_map import str_to_dtype
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.transformer.enums import AttnBackend
@@ -1000,6 +999,19 @@ class DeepSeekV4Bridge(MegatronModelBridge):
         if task.skip_requantize:
             return converted_weights_dict
 
+        # The hash router uses int32 internally. Restore the release's wider table
+        # without reading its values or rounding any trained weights.
+        for name, weight in converted_weights_dict.items():
+            if name.endswith(".tid2eid") and weight.dtype == torch.int32 and name in hf_state_dict:
+                source = getattr(hf_state_dict, "source", None)
+                dtype = (
+                    source.source_dtypes[name]
+                    if isinstance(source, SafeTensorsStateSource)
+                    else hf_state_dict[name].dtype
+                )
+                if dtype == torch.int64:
+                    converted_weights_dict = {**converted_weights_dict, name: weight.long()}
+
         return quantization_utils.requantize_hf_weight_scale_pairs(
             converted_weights_dict,
             hf_state_dict,
@@ -1031,16 +1043,6 @@ class DeepSeekV4Bridge(MegatronModelBridge):
                 continue
             values = scope if isinstance(scope, dict) else vars(scope)
             if "expert_dtype" in values:
-                try:
-                    existing = str_to_dtype(str(values["expert_dtype"]))
-                except ValueError:
-                    existing = None
-                if (
-                    existing is not None
-                    and existing.is_floating_point
-                    and torch.finfo(existing).bits >= 16
-                ):
-                    continue
                 dtype = values["dtype"]
                 if isinstance(dtype, str):
                     dtype = getattr(torch, dtype)

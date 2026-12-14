@@ -86,6 +86,11 @@ PYTHONPATH=. uv run --no-sync python -m torch.distributed.run \
   --export-weight-dtype bfloat16
 ```
 
+The default `--export-weight-dtype source` uses the source checkpoint's per-tensor
+dtypes and encoding. Use `megatron` to retain converted values and dtypes, or
+`bfloat16`, `float16`, or `float32` to cast floating weights. Both plain modes skip
+source-format encoding. A config-only Python export requires a plain mode.
+
 GPU counts are illustrative; size the allocation for the actual model.
 Use an empty output directory. Existing outputs are protected unless the
 conversion CLI's explicit overwrite option is supplied.

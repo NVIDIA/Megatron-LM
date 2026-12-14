@@ -17,10 +17,11 @@ from megatron.bridge.models.beam.beam_bridge import BeamBridge
 from megatron.bridge.models.inkling.inkling2.inkling2_bridge import Inkling2Bridge
 
 
+@pytest.mark.parametrize("weight_dtype", ["megatron", torch.bfloat16])
 @pytest.mark.parametrize("source_format", ["beam-fp8", "inkling-mxfp8", "inkling-nvfp4"])
 @pytest.mark.parametrize("omit_learned_scale", [False, True], ids=["complete", "missing-learned"])
 def test_preserved_export_omits_only_source_encoding_companions(
-    tmp_path, monkeypatch, source_format, omit_learned_scale
+    tmp_path, monkeypatch, source_format, omit_learned_scale, weight_dtype
 ):
     """Actual strict saving drops codec metadata but still requires learned floating scales."""
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
@@ -88,9 +89,9 @@ def test_preserved_export_omits_only_source_encoding_companions(
             with pytest.raises(
                 RuntimeError, match="tensors from the original checkpoint were not written"
             ):
-                bridge.save_hf_weights([model], output, weight_dtype="megatron", strict=True)
+                bridge.save_hf_weights([model], output, weight_dtype=weight_dtype, strict=True)
         else:
-            bridge.save_hf_weights([model], output, weight_dtype="megatron", strict=True)
+            bridge.save_hf_weights([model], output, weight_dtype=weight_dtype, strict=True)
             actual = load_file(output / "model.safetensors")
             assert set(actual) == set(expected)
             for key, tensor in expected.items():

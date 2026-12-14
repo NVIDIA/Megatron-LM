@@ -35,6 +35,7 @@ a standalone language checkpoint view and builds only the hybrid decoder.
 
 import copy
 import re
+from functools import cached_property
 from typing import Callable, Dict, Iterator, Mapping, Optional
 
 import torch
@@ -360,6 +361,15 @@ class _Qwen4TextStateSource(SafeTensorsStateSource):
             source.model_name_or_path, revision=source.revision, hub_kwargs=source.hub_kwargs
         )
         self._vl_source = source
+
+    @cached_property
+    def source_dtypes(self) -> dict[str, torch.dtype]:
+        """Expose the same text-only names as the shard map."""
+        return {
+            self._text_key(key): dtype
+            for key, dtype in self._vl_source.source_dtypes.items()
+            if key.startswith("model.language_model.") or key == "lm_head.weight"
+        }
 
     @property
     def key_to_filename_map(self) -> dict[str, str]:

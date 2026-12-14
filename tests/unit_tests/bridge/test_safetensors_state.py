@@ -307,3 +307,101 @@ def test_save_rejects_invalid_source_key_renames(tmp_path, distributed_save, ren
             distributed_save=distributed_save,
             source_key_renames=renames,
         )
+
+
+@pytest.mark.parametrize("distributed_save", [False, True])
+def test_strict_source_rejects_wrong_storage_and_drains_stream(tmp_path, distributed_save):
+    weights = _write_source(tmp_path / "source", sharded=True)
+    source = SafeTensorsStateSource(tmp_path / "source")
+    consumed = []
+
+    def stream():
+        for name, value in weights.items():
+            consumed.append(name)
+            yield name, value.half()
+
+    with pytest.raises(
+        (ValueError, RuntimeError),
+        match=r"a.weight: exported torch.float16, source has torch.float32",
+    ):
+        source.save_generator(
+            stream(),
+            tmp_path / "output",
+            distributed_save=distributed_save,
+            check_source_dtypes=True,
+        )
+    assert consumed == list(weights)
+
+
+def test_uncached_hub_headers_only(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import huggingface_hub
+    from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+
+    def cache_only(*args, local_files_only, **kwargs):
+        assert local_files_only
+        raise LocalEntryNotFoundError("empty cache")
+
+    def metadata(repo, *, revision, token):
+        assert (repo, revision, token) == ("example/model", "pinned", "test")
+        tensors = {
+            "text.a": SimpleNamespace(dtype="BF16"),
+            "vision.b": SimpleNamespace(dtype="F32"),
+        }
+        return SimpleNamespace(
+            weight_map=dict.fromkeys(tensors, "model.safetensors"),
+            files_metadata={"model.safetensors": SimpleNamespace(tensors=tensors)},
+        )
+
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", False)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", cache_only)
+    monkeypatch.setattr(huggingface_hub, "get_safetensors_metadata", metadata)
+
+    def index_only(repo, filename, **kwargs):
+        assert filename == "model.safetensors.index.json"
+        raise EntryNotFoundError("single-file source")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", index_only)
+    source = SafeTensorsStateSource(
+        "example/model",
+        revision="pinned",
+        key_prefix="text.",
+        hub_kwargs={"token": "test", "cache_dir": str(tmp_path)},
+    )
+    assert source.key_to_filename_map == {"a": "model.safetensors"}
+    assert source.source_dtypes == {"a": torch.bfloat16}
+    source.save_generator(
+        iter([("a", torch.ones(1, dtype=torch.bfloat16))]),
+        tmp_path / "output",
+        check_source_dtypes=True,
+    )
+    assert load_file(tmp_path / "output/model.safetensors")["a"].dtype == torch.bfloat16
+
+
+def test_deepseek_e8m0_scale_header(tmp_path):
+    dtype = getattr(torch, "float8_e8m0fnu", None)
+    if dtype is None:
+        pytest.skip("PyTorch lacks E8M0 support")
+    save_file({"layer.scale": torch.ones(1, dtype=dtype)}, tmp_path / "model.safetensors")
+    assert SafeTensorsStateSource(tmp_path).source_dtypes == {"layer.scale": dtype}
+
+
+def test_text_views_expose_dtypes_under_exported_names(tmp_path):
+    from megatron.bridge.models.muse.muse_spark_open.text_only import MuseSparkTextStateSource
+    from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import _Qwen4TextStateSource
+
+    save_file(
+        {
+            "model.language_model.w": torch.ones(1, dtype=torch.float16),
+            "vision.w": torch.ones(1),
+            "lm_head.weight": torch.ones(1, dtype=torch.bfloat16),
+        },
+        tmp_path / "model.safetensors",
+    )
+    for view in (
+        MuseSparkTextStateSource(tmp_path, revision=None, hub_kwargs={}),
+        _Qwen4TextStateSource(SafeTensorsStateSource(tmp_path)),
+    ):
+        assert view.source_dtypes == {"model.w": torch.float16, "lm_head.weight": torch.bfloat16}
+        assert view.source_dtypes.keys() == view.key_to_filename_map.keys()

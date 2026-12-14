@@ -79,10 +79,6 @@ def _validate_args(args: argparse.Namespace) -> None:
             raise ValueError("Distributed CPU export requires --distributed-save.")
         if not distributed_save and args.save_every_n_ranks != 1:
             raise ValueError("--save-every-n-ranks requires --distributed-save.")
-        if args.device == "cpu" and not distributed_cpu and args.export_weight_dtype is not None:
-            raise ValueError(
-                "--export-weight-dtype requires distributed CPU export or the GPU backend."
-            )
 
 
 def _run_import(args: argparse.Namespace) -> None:
@@ -135,7 +131,7 @@ def _run_export(args: argparse.Namespace) -> None:
         common_args["text_only"] = True
     distributed_cpu = args.device == "cpu" and _distributed_world_size() > 1
     if args.device == "cpu" and not distributed_cpu:
-        cpu_backend.export_checkpoint(**common_args)
+        cpu_backend.export_checkpoint(**common_args, export_weight_dtype=args.export_weight_dtype)
         return
     distributed_save = args.distributed_save if args.distributed_save is not None else True
     gpu_backend.export_checkpoint(

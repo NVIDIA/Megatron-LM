@@ -784,7 +784,11 @@ def test_auto_bridge_config_only_save_skips_passthrough_reads_on_non_writer_rank
         patch("torch.distributed.barrier"),
     ):
         auto_bridge.save_hf_weights(
-            [SimpleNamespace()], out_dir, show_progress=False, distributed_save=False
+            [SimpleNamespace()],
+            out_dir,
+            show_progress=False,
+            distributed_save=False,
+            weight_dtype="megatron",
         )
 
     assert drained_mapped == ["model.embed_tokens.weight"]
@@ -841,7 +845,11 @@ def test_auto_bridge_config_only_writer_error_propagates_to_non_writer(tmp_path)
         auto_bridge = object.__new__(AutoBridge)
         auto_bridge.hf_pretrained = SimpleNamespace(state=SimpleNamespace())
         return auto_bridge.save_hf_weights(
-            [SimpleNamespace()], out_dir, show_progress=False, distributed_save=False
+            [SimpleNamespace()],
+            out_dir,
+            show_progress=False,
+            distributed_save=False,
+            weight_dtype="megatron",
         )
 
     errors = _run_distributed_capture_errors(

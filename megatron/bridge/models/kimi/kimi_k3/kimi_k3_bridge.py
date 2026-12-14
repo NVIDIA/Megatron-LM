@@ -450,7 +450,9 @@ class KimiK3Bridge(MegatronModelBridge):
                 packed, scale = quantization_utils.quantize_mxfp4_e2m1_like_scale(
                     weight, source_scale, name=name
                 )
-                result[packed_key] = packed.view(hf_state_dict[packed_key].dtype)
+                result[packed_key] = quantization_utils.packed_weight_like_source(
+                    packed, packed_key, hf_state_dict
+                )
                 result[scale_key] = scale
             else:
                 result[name] = weight
@@ -458,28 +460,22 @@ class KimiK3Bridge(MegatronModelBridge):
 
     def hf_source_encoding_key_renames(self, hf_pretrained) -> dict[str, str]:
         """Keep each packed routed expert required under its plain weight name."""
-        from safetensors import safe_open
 
         source = getattr(getattr(hf_pretrained, "state", None), "source", None)
         if not isinstance(source, SafeTensorsStateSource):
             return {}
-        key_map = source.key_to_filename_map
-        by_file: dict[str, list[str]] = {}
-        for key, filename in key_map.items():
+        dtypes = source.source_dtypes
+        renames = {}
+        for key, dtype in dtypes.items():
             if ".block_sparse_moe.experts." in key and key.endswith(
                 (".w1.weight_packed", ".w2.weight_packed", ".w3.weight_packed")
             ):
-                if key.removesuffix("_packed") + "_scale" not in key_map:
+                weight = key.removesuffix("_packed")
+                if weight + "_scale" not in dtypes:
                     raise ValueError(f"Missing MXFP4 scale for {key}")
-                by_file.setdefault(filename, []).append(key)
-        renames = {}
-        for filename, keys in by_file.items():
-            with safe_open(source.path / filename, framework="pt", device="cpu") as handle:
-                for key in keys:
-                    packed = handle.get_slice((source.key_prefix or "") + key)
-                    if packed.get_dtype() not in ("I8", "U8"):
-                        raise ValueError(f"Kimi K3 MXFP4 payload {key!r} must use byte storage")
-                    renames[key] = key.removesuffix("_packed")
+                if dtype not in (torch.int8, torch.uint8):
+                    raise ValueError(f"Kimi K3 MXFP4 payload {key!r} must use byte storage")
+                renames[key] = weight
         return renames
 
     def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str] | None:
@@ -498,13 +494,7 @@ class KimiK3Bridge(MegatronModelBridge):
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
     ) -> list[WeightConversionTask]:
-        """Expose virtual BF16 expert weights for MXFP4 packed/scale pairs.
-
-        Raises:
-            ValueError: If ``weight_dtype`` is a torch dtype and the source stores experts as
-                MXFP4. Their source tensors are the packed codes and scales, so a plain
-                expert weight has no source tensor to be saved under.
-        """
+        """Expose virtual BF16 expert weights for MXFP4 packed/scale pairs."""
         validate_export_weight_dtype(weight_dtype)
         original_get_all_keys = hf_pretrained.state.source.get_all_keys
 
@@ -517,16 +507,6 @@ class KimiK3Bridge(MegatronModelBridge):
                     if f"{virtual_key}_scale" in all_keys:
                         virtual_keys.append(virtual_key)
             return virtual_keys
-
-        if isinstance(weight_dtype, torch.dtype):
-            mxfp4_experts = _virtual_expert_keys(original_get_all_keys())
-            if mxfp4_experts:
-                raise ValueError(
-                    f"Kimi K3 cannot export its MXFP4 routed experts as plain {weight_dtype} "
-                    f"weights: the source stores them as packed codes and scales, such as "
-                    f"{mxfp4_experts[0]}_packed. Omit --export-weight-dtype to export them in "
-                    "the source MXFP4 layout."
-                )
 
         def _get_all_keys_with_virtual() -> list[str]:
             keys = original_get_all_keys()
@@ -585,6 +565,9 @@ class KimiK3Bridge(MegatronModelBridge):
             return
         for name in source.get_all_keys():
             if name.startswith(self._HF_PASSTHROUGH_PREFIXES):
-                yield from HFWeightTuple(name, state[name]).iter_finalized(
+                tensor = state[name]
+                if isinstance(weight_dtype, torch.dtype) and tensor.is_floating_point():
+                    tensor = tensor.to(weight_dtype)
+                yield from HFWeightTuple(name, tensor).iter_finalized(
                     cpu=cpu, megatron_param_names=passthrough_sources
                 )

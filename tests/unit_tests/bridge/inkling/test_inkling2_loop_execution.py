@@ -108,10 +108,12 @@ def build_random(core_end=6, passes=3):
     return bridge, config, model
 
 
-def export(bridge, model):
+def export(bridge, model, weight_dtype="source"):
     return {
         name: value.detach().cpu().clone().contiguous()
-        for name, value in bridge.export_hf_weights([model], cpu=True, show_progress=False)
+        for name, value in bridge.export_hf_weights(
+            [model], cpu=True, show_progress=False, weight_dtype=weight_dtype
+        )
     }
 
 
@@ -149,7 +151,7 @@ def test_native_logits_gradients_and_checkpoint_round_trip(
     source = tmp_path / "source"
     source.mkdir()
     tiny_config(core_end, passes).save_pretrained(source)
-    weights = export(bridge, model)
+    weights = export(bridge, model, "megatron")
     save_file(weights, source / "model.safetensors")
     native, info = Inkling2LoopForConditionalGeneration.from_pretrained(
         source, dtype=torch.float32, output_loading_info=True
@@ -177,7 +179,7 @@ def test_native_logits_gradients_and_checkpoint_round_trip(
     native.save_pretrained(gradients, is_main_process=torch.distributed.get_rank() == 0)
     torch.distributed.barrier()
     reference_grads = load_file(gradients / "model.safetensors")
-    actual_grads = export(bridge, model)
+    actual_grads = export(bridge, model, "megatron")
     assert actual_grads.keys() == reference_grads.keys()
     for name, value in actual_grads.items():
         if not name.endswith(".mlp.gate.bias"):
@@ -314,7 +316,7 @@ def test_single_pass_matches_ordinary_stack_and_supports_overlapping_ddp():
         wrapped.finish_grad_sync()
 
 
-def test_bf16_builder_and_plain_export_keep_loop_fp32_parameters(tmp_path, tmp_path_dist_ckpt):
+def test_bf16_builder_roundtrips_explicitly_cast_loop_parameters(tmp_path, tmp_path_dist_ckpt):
     bridge, _, model = build_random()
     with torch.no_grad():
         for index, layer in enumerate(model.decoder.layers[1::2]):
@@ -322,7 +324,7 @@ def test_bf16_builder_and_plain_export_keep_loop_fp32_parameters(tmp_path, tmp_p
             layer.mlp.router.expert_bias.copy_(
                 torch.tensor([2.0, 1.0, 0.0, -1.0], device="cuda").roll(index)
             )
-    original = export(bridge, model)
+    original = export(bridge, model, "megatron")
     weights = {
         name: value.detach().cpu().clone().contiguous()
         for name, value in bridge.export_hf_weights(
@@ -336,8 +338,8 @@ def test_bf16_builder_and_plain_export_keep_loop_fp32_parameters(tmp_path, tmp_p
     ]
     assert len(loop_fp32) == 34
     for name in loop_fp32:
-        assert weights[name].dtype == torch.float32
-        torch.testing.assert_close(weights[name], original[name], rtol=0, atol=0)
+        assert original[name].dtype == torch.float32
+        torch.testing.assert_close(weights[name], original[name].bfloat16(), rtol=0, atol=0)
     source = tmp_path / "bf16"
     source.mkdir()
     config = tiny_config()

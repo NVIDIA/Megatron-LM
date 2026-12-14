@@ -502,7 +502,7 @@ class TestBailingMoeV2HFExport:
     """An export includes the releases' remote code, or fails before writing anything."""
 
     @pytest.mark.parametrize("with_source", [False, True])
-    @pytest.mark.parametrize("weight_dtype", ["source", "megatron"])
+    @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, "megatron"])
     def test_export_without_trusting_remote_code_raises(self, tmp_path, with_source, weight_dtype):
         bridge = AutoBridge.from_hf_config(_remote_toy_config())
         source = None
@@ -536,7 +536,7 @@ class TestBailingMoeV2HFExport:
         output = tmp_path / f"ling-export-{os.getpid()}"
 
         with patch.object(bridge, "save_hf_weights"):
-            bridge.save_hf_pretrained([], output, source_path=source)
+            bridge.save_hf_pretrained([], output, source_path=source, weight_dtype="megatron")
 
         exported = json.loads((output / "config.json").read_text())
         assert exported["model_type"] == "bailing_moe"

@@ -384,7 +384,7 @@ from .configuration_radio import RADIOConfig as _RADIOConfig
                 if name == self._HF_VIDEO_EMBEDDER_KEY:
                     raise ValueError(missing_video_error) from error
                 raise
-            if name == self._HF_VIDEO_EMBEDDER_KEY and isinstance(weight_dtype, torch.dtype):
+            if isinstance(weight_dtype, torch.dtype) and tensor.is_floating_point():
                 tensor = tensor.to(dtype=weight_dtype)
             # These come straight off disk, so they are on CPU while every
             # mapped tensor in the stream above is on the current device when

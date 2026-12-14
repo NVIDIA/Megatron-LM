@@ -136,6 +136,13 @@ def parse_dtype(name: str) -> torch.dtype:
         raise ValueError(f"Unsupported dtype '{name}'. Choose from {sorted(DTYPE_MAP)}.") from None
 
 
+def parse_export_dtype(name: str | None):
+    """Resolve the HF export mode or floating dtype selected at the CLI."""
+    if name is None or name in ("source", "megatron"):
+        return name or "source"
+    return parse_dtype(name)
+
+
 def validate_output_path(path: str, *, source_paths: Iterable[str]) -> Path:
     """Reject a conversion destination that overlaps an existing local source.
 

@@ -4,7 +4,7 @@
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from transformers import PretrainedConfig
 
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
@@ -230,8 +230,8 @@ class TestKimiK3WeightRoundTrip:
             assert tensor.dtype == expected[name].dtype, name
             torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0, msg=name)
 
-    def test_plain_dtype_save_fails_before_writing_weights(self, tmp_path_dist_ckpt):
-        """Saving MXFP4 experts with an explicit export dtype fails before any weight file is written."""
+    def test_plain_dtype_strict_save_writes_dequantized_experts(self, tmp_path_dist_ckpt):
+        """Saving MXFP4 experts with a forced dtype writes floating expert weights."""
         Utils.initialize_model_parallel(1, 1)
 
         with TempNamedDir(tmp_path_dist_ckpt / "kimi_k3_plain_dtype_source") as hf_path:
@@ -243,11 +243,15 @@ class TestKimiK3WeightRoundTrip:
                 pretrained.config = _toy_config()
                 bridge = AutoBridge(pretrained)
                 models = bridge.get_model(bridge.get_model_config(), wrap_with_ddp=False)
-                with pytest.raises(ValueError, match="--export-weight-dtype"):
-                    bridge.save_hf_weights(
-                        models, export_path, show_progress=False, weight_dtype=torch.bfloat16
-                    )
+                bridge.save_hf_weights(
+                    models, export_path, show_progress=False, weight_dtype=torch.bfloat16
+                )
                 torch.distributed.barrier()
-                written = sorted(path.name for path in export_path.iterdir())
-
-        assert written == []
+                saved = load_file(export_path / "model.safetensors")
+                packed = [name for name in _toy_state_dict() if name.endswith(".weight_packed")]
+                assert packed
+                for name in packed:
+                    assert name not in saved
+                    plain = name.removesuffix("_packed")
+                    assert plain + "_scale" not in saved
+                    assert saved[plain].dtype == torch.bfloat16

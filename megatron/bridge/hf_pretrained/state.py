@@ -25,7 +25,7 @@ import re
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Mapping
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path, PureWindowsPath
 from typing import (
     Any,
@@ -520,8 +520,24 @@ class DictStateSource(StateSource):
             self._keys_cache = sorted(list(self._dict.keys()))
         return self._keys_cache
 
+    @property
+    def source_dtypes(self) -> dict[str, torch.dtype]:
+        return {key: tensor.dtype for key, tensor in self._dict.items()}
+
     def load_tensors(self, keys: List[str]) -> Dict[str, torch.Tensor]:
         return {key: self._dict[key] for key in keys if key in self._dict}
+
+
+def _header_dtype(tag: str) -> torch.dtype:
+    """Translate safetensors storage tags, including E8M0 in DeepSeek scale shards."""
+    from safetensors.torch import _getdtype
+
+    if tag == "F8_E8M0" and hasattr(torch, "float8_e8m0fnu"):
+        return torch.float8_e8m0fnu
+    try:
+        return _getdtype(tag)
+    except KeyError as error:
+        raise ValueError(f"Unsupported safetensors storage dtype {tag!r}") from error
 
 
 class SafeTensorsStateSource(StateSource):
@@ -584,51 +600,109 @@ class SafeTensorsStateSource(StateSource):
         self._keys_cache: Optional[List[str]] = None
         self._key_to_filename_map_cache: Optional[Dict[str, str]] = None
 
+    @cached_property
+    def source_dtypes(self) -> dict[str, torch.dtype]:
+        """Read selected tensor dtypes from shard headers without fetching weight payloads."""
+        from safetensors import safe_open
+
+        directory = Path(self.model_name_or_path)
+        prefix = self.key_prefix or ""
+        if not directory.is_dir():
+            from huggingface_hub import get_safetensors_metadata, snapshot_download
+            from huggingface_hub.constants import HF_HUB_OFFLINE
+            from huggingface_hub.errors import LocalEntryNotFoundError
+
+            try:
+                directory = Path(
+                    snapshot_download(
+                        str(self.model_name_or_path),
+                        revision=self.revision,
+                        local_files_only=True,
+                        cache_dir=self.hub_kwargs.get("cache_dir"),
+                    )
+                )
+            except LocalEntryNotFoundError:
+                pass
+            local_map = self._cached_get_key_to_filename_map(directory)
+            if not (
+                (local_map and all((directory / f).is_file() for f in set(local_map.values())))
+                or (not local_map and (directory / "model.safetensors").is_file())
+            ):
+                if self.hub_kwargs.get("local_files_only") or HF_HUB_OFFLINE:
+                    raise FileNotFoundError(
+                        f"Missing cached safetensors headers for {self.model_name_or_path}"
+                    )
+                metadata = get_safetensors_metadata(
+                    str(self.model_name_or_path),
+                    revision=self.revision,
+                    token=self.hub_kwargs.get("token"),
+                )
+                selected = self._select_keys(metadata.weight_map)
+                dtypes = {
+                    key: _header_dtype(
+                        metadata.files_metadata[filename].tensors[prefix + key].dtype
+                    )
+                    for key, filename in selected.items()
+                }
+                self._key_to_filename_map_cache = {
+                    key: _validate_safetensors_shard_filename(
+                        filename,
+                        tensor_key=key,
+                        index_file=Path(self.model_name_or_path) / "model.safetensors.index.json",
+                    )
+                    for key, filename in selected.items()
+                }
+                return dtypes
+        key_map = self._cached_get_key_to_filename_map(directory)
+        by_file = defaultdict(list)
+        if key_map:
+            for key, filename in self._select_keys(key_map).items():
+                by_file[filename].append(prefix + key)
+        else:
+            by_file.update((path.name, None) for path in directory.glob("*.safetensors"))
+        dtypes = {}
+        selected_files = {}
+        for filename, keys in by_file.items():
+            with safe_open(directory / filename, framework="pt", device="cpu") as handle:
+                for key in keys if keys is not None else handle.keys():
+                    if key.startswith(prefix):
+                        selected_files[key.removeprefix(prefix)] = filename
+                        dtypes[key.removeprefix(prefix)] = _header_dtype(
+                            handle.get_slice(key).get_dtype()
+                        )
+        if not dtypes:
+            raise ValueError(f"No source tensor headers found in {directory} for prefix {prefix!r}")
+        self._key_to_filename_map_cache = selected_files
+        return dtypes
+
     def encoded_scale_keys(self, *, packed_weights: bool = False) -> set[str]:
-        """Return encoded scale companions, qualifying weights from local shard headers only.
+        """Return encoded scale companions, qualifying weights from safetensors headers.
 
         Floating-weight scale pairs remain required. Packed I8/U8 weights are recognized
         only when the caller's source codec declares them, e.g. an FP4 expert format.
         """
-        from safetensors import safe_open
-
-        if self._resolved_path_cache is None and not Path(self.model_name_or_path).is_dir():
-            raise FileNotFoundError(
-                "Encoded scale inspection requires a local checkpoint or resolved cached shards; "
-                "it does not download tensor payloads."
-            )
-        key_map = self.key_to_filename_map
-        pairs = defaultdict(list)
-        paired_weights: set[str] = set()
-        for key in key_map:
+        dtypes = self.source_dtypes
+        paired_weights = set()
+        encoded = set()
+        for key in dtypes:
             if key.endswith(".scale"):
                 weight = key.removesuffix(".scale") + ".weight"
             elif key.endswith(".weight_scale_inv"):
                 weight = key.removesuffix("_scale_inv")
             else:
                 continue
-            if weight not in key_map:
+            if weight not in dtypes:
                 continue
             if weight in paired_weights:
                 raise ValueError(f"Ambiguous weight for source scale {key!r}.")
             paired_weights.add(weight)
-            pairs[key_map[weight]].append((key, weight))
-        encoded: set[str] = set()
-        for filename, weights in pairs.items():
-            file_path = self.path / filename
-            if not file_path.is_file():
-                raise FileNotFoundError(
-                    f"Encoded scale inspection requires the local source shard {file_path}."
-                )
-            with safe_open(file_path, framework="pt", device="cpu") as handle:
-                for key, weight in weights:
-                    storage = handle.get_slice((self.key_prefix or "") + weight).get_dtype()
-                    if storage.startswith("F8_") or (packed_weights and storage in ("I8", "U8")):
-                        encoded.add(key)
-                    elif storage not in ("BF16", "F16", "F32", "F64"):
-                        raise ValueError(
-                            f"Unsupported source weight storage {storage!r} for {weight!r}."
-                        )
+            dtype = dtypes[weight]
+            if (dtype.is_floating_point and torch.finfo(dtype).bits == 8) or (
+                packed_weights and dtype in (torch.int8, torch.uint8)
+            ):
+                encoded.add(key)
+            elif dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+                raise ValueError(f"Unsupported source weight storage {dtype} for {weight!r}.")
         return encoded
 
     @staticmethod
@@ -671,6 +745,20 @@ class SafeTensorsStateSource(StateSource):
             for key, filename in key_to_filename_map.items()
             if key not in ignored and not key.startswith(prefixes) and not key.endswith(suffixes)
         }
+
+    def _source_index_file(self) -> Path | None:
+        """Locate just the index, including when the Hub source has no index."""
+        directory = self._resolved_path_cache or Path(self.model_name_or_path)
+        filename = "model.safetensors.index.json"
+        if directory.is_dir():
+            path = directory / filename
+            return path if path.is_file() else None
+        from huggingface_hub.errors import EntryNotFoundError
+
+        try:
+            return self._download_file(filename)
+        except EntryNotFoundError:
+            return None
 
     @property
     def path(self) -> Path:
@@ -730,7 +818,16 @@ class SafeTensorsStateSource(StateSource):
             return self._key_to_filename_map_cache
 
         # First, try to load from the index file.
-        key_map = self._cached_get_key_to_filename_map(self.path)
+        directory = self._resolved_path_cache or Path(self.model_name_or_path)
+        if not directory.is_dir():
+            index = self._source_index_file()
+            if index is None:
+                # The single-file Hub reference has no index. Inspect its header
+                # to populate both maps without pulling a checkpoint shard.
+                _ = self.source_dtypes
+                return self._key_to_filename_map_cache
+            directory = index.parent
+        key_map = self._cached_get_key_to_filename_map(directory)
         if key_map:
             self._key_to_filename_map_cache = self._select_keys(key_map)
             return self._key_to_filename_map_cache
@@ -1019,6 +1116,7 @@ class SafeTensorsStateSource(StateSource):
         *,
         ignored_source_keys: Iterable[str] | None = None,
         source_key_renames: Mapping[str, str] | None = None,
+        check_source_dtypes: bool = False,
     ) -> Set[str]:
         """
         Saves tensors from a generator to `.safetensors` files, preserving the
@@ -1075,6 +1173,7 @@ class SafeTensorsStateSource(StateSource):
                 output_path,
                 strict,
                 save_every_n_ranks=save_every_n_ranks,
+                check_source_dtypes=check_source_dtypes,
                 ignored_source_key_prefixes=ignored_source_key_prefixes,
                 ignored_source_key_suffixes=ignored_source_key_suffixes,
                 export_if_missing_from_source=export_if_missing_from_source,
@@ -1139,7 +1238,18 @@ class SafeTensorsStateSource(StateSource):
         saved_filenames = set()
         total_saved_tensor_bytes = 0
 
+        stream_error = None
         for name, tensor in generator:
+            if stream_error is not None:
+                continue  # Drain the remaining conversion collectives before raising.
+            if check_source_dtypes and name in all_expected_keys:
+                expected = self.source_dtypes[name]
+                if tensor.dtype != expected:
+                    stream_error = ValueError(
+                        f"{name}: exported {tensor.dtype}, source has {expected}"
+                    )
+                    buffered_tensors.clear()
+                    continue
             all_yielded_keys.add(name)
             if name not in all_expected_keys:
                 if export_if_missing_from_source is not None and export_if_missing_from_source(
@@ -1148,10 +1258,12 @@ class SafeTensorsStateSource(StateSource):
                     extra_tensors[name] = tensor
                     continue
                 if strict:
-                    raise KeyError(
+                    stream_error = KeyError(
                         f"Tensor '{name}' from generator not found in the original model structure. "
                         "Re-run with strict=False to save the partial checkpoint instead of failing."
                     )
+                    buffered_tensors.clear()
+                    continue
                 else:
                     print(
                         f"Warning: tensor '{name}' from generator not found in original model structure. Skipping."
@@ -1190,6 +1302,9 @@ class SafeTensorsStateSource(StateSource):
                 all_saved_keys.update(keys_for_file)
                 del files_to_save[filename]
                 del remaining_keys_by_file[filename]
+
+        if stream_error is not None:
+            raise stream_error
 
         # --- Final Reporting ---
         if files_to_save:
@@ -1298,10 +1413,10 @@ class SafeTensorsStateSource(StateSource):
 
         # Create index file for the saved shards. A single-file source gains one when extra
         # tensors need their own shard.
-        original_index_file = self.path / "model.safetensors.index.json"
-        if original_index_file.exists() or extra_weight_map:
+        original_index_file = self._source_index_file()
+        if original_index_file is not None or extra_weight_map:
             original_index_data = {}
-            if original_index_file.exists():
+            if original_index_file is not None:
                 with open(original_index_file, "r") as f:
                     original_index_data = json.load(f)
 
@@ -1357,6 +1472,7 @@ class SafeTensorsStateSource(StateSource):
         *,
         ignored_source_keys: Iterable[str] | None = None,
         source_key_renames: Mapping[str, str] | None = None,
+        check_source_dtypes: bool = False,
     ) -> Set[str]:
         is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
         if is_distributed:
@@ -1550,6 +1666,10 @@ class SafeTensorsStateSource(StateSource):
                         if fname not in assigned_filenames_set:
                             continue
 
+                        if check_source_dtypes and tensor.dtype != self.source_dtypes[name]:
+                            local_export_error = f"{name}: exported {tensor.dtype}, source has {self.source_dtypes[name]}"
+                            buffered_tensors.clear()
+                            continue
                         remaining_keys = remaining_keys_by_file.get(fname)
                         if remaining_keys is None or name not in remaining_keys:
                             duplicate_message = f"Duplicate tensor '{name}' from generator."
@@ -1733,11 +1853,11 @@ class SafeTensorsStateSource(StateSource):
                     all_saved_keys_aggregated.update(f.keys())
 
         if rank == 0:
-            original_index_file = self.path / "model.safetensors.index.json"
+            original_index_file = self._source_index_file()
             # A single-file source gains an index when extra tensors need their own shard.
-            if original_index_file.exists() or extra_weight_map:
+            if original_index_file is not None or extra_weight_map:
                 original_index_data = {}
-                if original_index_file.exists():
+                if original_index_file is not None:
                     with open(original_index_file, "r") as f:
                         original_index_data = json.load(f)
 

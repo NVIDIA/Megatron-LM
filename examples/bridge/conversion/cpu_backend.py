@@ -28,6 +28,7 @@ from utils import (
     _hf_tokenizer_kwargs,
     _maybe_generate_pipeline_layout,
     parse_dtype,
+    parse_export_dtype,
     prepare_output_directory,
     resolve_hf_model_revision,
     validate_output_path,
@@ -193,6 +194,7 @@ def export_checkpoint(
     trust_remote_code: bool,
     overwrite: bool,
     text_only: bool = False,
+    export_weight_dtype: str | None = None,
 ) -> None:
     """Export a Megatron checkpoint to Hugging Face format on CPU.
 
@@ -232,7 +234,11 @@ def export_checkpoint(
     bridge.hf_pretrained.config = checkpoint_config_bridge.hf_pretrained
     try:
         bridge.export_ckpt(
-            megatron_path=megatron_path, hf_path=hf_path, show_progress=show_progress, strict=strict
+            megatron_path=megatron_path,
+            hf_path=hf_path,
+            show_progress=show_progress,
+            strict=strict,
+            weight_dtype=parse_export_dtype(export_weight_dtype),
         )
     except Exception as error:
         if strict:

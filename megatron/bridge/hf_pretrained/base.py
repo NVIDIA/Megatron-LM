@@ -30,11 +30,7 @@ import torch
 from transformers import AutoConfig, PreTrainedModel, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.utils import CHAT_TEMPLATE_DIR
 
-from megatron.bridge.hf_pretrained.state import (
-    SafeTensorsStateSource,
-    StateDict,
-    StateSource,
-)
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict, StateSource
 
 logger = logging.getLogger(__name__)
 
@@ -413,6 +409,8 @@ class PreTrainedBase(ABC):
         save_directory: Union[str, Path],
         original_source_path: Optional[Union[str, Path]] = None,
         additional_files: Optional[List[str]] = None,
+        *,
+        preserve_quantization_config: bool = False,
     ):
         """
         Saves all loaded, generic artifacts that have a `save_pretrained` method
@@ -436,7 +434,7 @@ class PreTrainedBase(ABC):
 
         _ = getattr(self, "config")  # trigger lazy loading of config
         if hasattr(self, "_config") and self._config is not None:
-            if hasattr(self._config, "quantization_config"):
+            if not preserve_quantization_config and hasattr(self._config, "quantization_config"):
                 # quantized export is not supported currently
                 del self._config.quantization_config
             auto_map_missing = object()
@@ -611,7 +609,14 @@ class PreTrainedBase(ABC):
             elif hasattr(self, "model_name_or_path") and self.model_name_or_path:
                 revision = self.init_kwargs.get("revision")
                 revision = revision if isinstance(revision, str) else None
-                source = SafeTensorsStateSource(self.model_name_or_path, revision=revision)
+                hub_kwargs = {
+                    k: self.init_kwargs[k]
+                    for k in ("token", "cache_dir", "local_files_only")
+                    if k in self.init_kwargs
+                }
+                source = SafeTensorsStateSource(
+                    self.model_name_or_path, revision=revision, hub_kwargs=hub_kwargs or None
+                )
 
             if source is None:
                 raise ValueError(

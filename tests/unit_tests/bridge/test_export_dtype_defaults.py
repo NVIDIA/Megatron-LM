@@ -57,7 +57,7 @@ def test_modelopt_plan_skips_source_codec_before_packing(monkeypatch, weight_dty
     assert plan.quantization_config["config_groups"]["group_0"]["quant_algo"] == "IQ2_XXS"
 
 
-@pytest.mark.parametrize("export_weight_dtype", [None, "float32"])
+@pytest.mark.parametrize("export_weight_dtype", [None, "source", "megatron", "float32"])
 def test_conversion_cli_passes_explicit_source_by_default(
     tmp_path, monkeypatch, export_weight_dtype
 ):
@@ -70,6 +70,24 @@ def test_conversion_cli_passes_explicit_source_by_default(
     utils = importlib.util.module_from_spec(utils_spec)
     monkeypatch.setitem(sys.modules, "utils", utils)
     utils_spec.loader.exec_module(utils)
+    monkeypatch.syspath_prepend(str(directory))
+    from arguments import build_parser
+
+    arguments = [
+        "export",
+        "--device",
+        "gpu",
+        "--hf-model",
+        "ref",
+        "--megatron-path",
+        "in",
+        "--hf-path",
+        "out",
+    ]
+    if export_weight_dtype is not None:
+        arguments.extend(["--export-weight-dtype", export_weight_dtype])
+    selected = build_parser(include_execution=False).parse_args(arguments).export_weight_dtype
+    assert selected == (export_weight_dtype or "source")
     backend_spec = importlib.util.spec_from_file_location(
         "bridge_conversion_gpu_backend_test", directory / "gpu_backend.py"
     )
@@ -112,10 +130,10 @@ def test_conversion_cli_passes_explicit_source_by_default(
         distributed_save=False,
         save_every_n_ranks=1,
         distributed_timeout_minutes=None,
-        export_weight_dtype=export_weight_dtype,
+        export_weight_dtype=selected,
         overwrite=False,
     )
 
     assert bridge.save_hf_pretrained.call_args.kwargs["weight_dtype"] == (
-        "source" if export_weight_dtype is None else torch.float32
+        torch.float32 if export_weight_dtype == "float32" else export_weight_dtype or "source"
     )

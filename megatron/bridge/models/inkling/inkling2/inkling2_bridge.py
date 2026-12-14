@@ -22,9 +22,7 @@
 """Hugging Face <-> Megatron conversion for Inkling2."""
 
 import json
-from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -83,13 +81,6 @@ _VISION_KEY_ALIASES = {
 }
 _EXPERT_SUFFIXES = (".mlp.experts.w13_weight", ".mlp.experts.w2_weight")
 _SCALE_SUFFIXES = ("_scale", "_amax", "_outer_scale_denominator")
-# Tensors the model holds in FP32 and the release stores in FP32: the AttnRes queries and the router biases.
-_FLOAT32_PARAM_SUFFIXES = (
-    ".attn_res_query",
-    ".mlp_res_query",
-    ".output_res_query",
-    ".mlp.router.expert_bias",
-)
 # The dtypes of a plain export: hf_quant_config.json lists plain tensors in BF16 or FP32 groups only
 # (align_precision_config).
 _PLAIN_EXPORT_WEIGHT_DTYPES = (torch.bfloat16, torch.float32)
@@ -191,7 +182,6 @@ class Inkling2Bridge(MegatronModelBridge):
         >>> model_config = bridge.get_model_config()
     """
 
-    FLOAT32_PARAM_SUFFIXES = _FLOAT32_PARAM_SUFFIXES
     MODEL_CONFIG_CLASS = Inkling2ModelConfig
     ADDITIONAL_FILE_PATTERNS = [
         "hf_quant_config.json",
@@ -210,28 +200,22 @@ class Inkling2Bridge(MegatronModelBridge):
         source = getattr(getattr(hf_pretrained, "state", None), "source", None)
         if not isinstance(source, SafeTensorsStateSource):
             return None
-        encoded = super().hf_source_encoding_scale_keys(hf_pretrained) or set()
-        keys = source.key_to_filename_map
-        experts = defaultdict(list)
-        for name, filename in keys.items():
-            if name.endswith(_EXPERT_SUFFIXES):
-                fmt = expert_format(name, keys)
-                if fmt is not None:
-                    experts[filename].append((name, fmt))
-        for filename, weights in experts.items():
-            with safe_open(source.path / filename, framework="pt", device="cpu") as handle:
-                for name, fmt in weights:
-                    storage = handle.get_slice((source.key_prefix or "") + name).get_dtype()
-                    if (fmt == "mxfp8" and storage.startswith("F8_")) or (
-                        fmt == "nvfp4" and storage == "U8"
-                    ):
-                        companions = companion_keys(name, fmt)
-                        missing = set(companions).difference(keys)
-                        if missing:
-                            raise ValueError(
-                                f"Missing Inkling2 {fmt} encoding companions: {sorted(missing)}"
-                            )
-                        encoded.update(companions)
+        encoded = source.encoded_scale_keys()
+        dtypes = source.source_dtypes
+        for name, dtype in dtypes.items():
+            if not name.endswith(_EXPERT_SUFFIXES):
+                continue
+            fmt = expert_format(name, dtypes)
+            if (fmt == "mxfp8" and dtype.is_floating_point and torch.finfo(dtype).bits == 8) or (
+                fmt == "nvfp4" and dtype == torch.uint8
+            ):
+                companions = companion_keys(name, fmt)
+                missing = set(companions).difference(dtypes)
+                if missing:
+                    raise ValueError(
+                        f"Missing Inkling2 {fmt} encoding companions: {sorted(missing)}"
+                    )
+                encoded.update(companions)
         return encoded
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
@@ -543,16 +527,7 @@ class Inkling2Bridge(MegatronModelBridge):
         exclude_module_types: tuple[type[torch.nn.Module], ...] = (),
         exclude_param_patterns: tuple[str, ...] = (),
     ) -> list[WeightConversionTask]:
-        """Build the conversion tasks, with the FP32 tensors exported in FP32 by a plain export.
-
-        A plain export casts each task's weights to the task's ``weight_dtype``. The AttnRes queries and router
-        biases are FP32 in the model and in the release, whose ``hf_quant_config.json`` lists them as FP32, so
-        their tasks export in FP32 whatever dtype the export requests.
-
-        Raises:
-            ValueError: If a plain export requests a dtype other than BF16 or FP32, which
-                ``hf_quant_config.json`` cannot list. The export then stops before writing any weight.
-        """
+        """Check that the precision sidecar can describe the requested cast."""
         validate_export_weight_dtype(weight_dtype)
         if (
             isinstance(weight_dtype, torch.dtype)
@@ -562,23 +537,13 @@ class Inkling2Bridge(MegatronModelBridge):
                 "Inkling2 plain exports write BF16 or FP32, the dtypes hf_quant_config.json can list; "
                 f"got {weight_dtype}."
             )
-        tasks = super().build_conversion_tasks(
+        return super().build_conversion_tasks(
             hf_pretrained,
             megatron_model,
             weight_dtype,
             exclude_module_types=exclude_module_types,
             exclude_param_patterns=exclude_param_patterns,
         )
-        if not isinstance(weight_dtype, torch.dtype):
-            return tasks
-        return [
-            (
-                replace(task, weight_dtype=torch.float32)
-                if task.global_param_name.endswith(self.FLOAT32_PARAM_SUFFIXES)
-                else task
-            )
-            for task in tasks
-        ]
 
     @staticmethod
     def get_hf_import_param_names(
@@ -739,13 +704,6 @@ class Inkling2LoopBridge(Inkling2Bridge):
         >>> bridge = AutoBridge.from_hf_pretrained("thinkingmachines/Inkling-2-Mini")
         >>> model_config = bridge.get_model_config()
     """
-
-    FLOAT32_PARAM_SUFFIXES = _FLOAT32_PARAM_SUFFIXES + (
-        ".middle_cycle_cross_pass_queries",
-        ".middle_cycle_cross_pass_kv_queries",
-        ".gain_weight",
-        ".forget_weight",
-    )
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Add the loop fields to the Inkling2 ``Inkling2ModelConfig`` kwargs."""

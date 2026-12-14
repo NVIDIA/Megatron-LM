@@ -57,6 +57,29 @@ class GPTOSSBridge(MegatronModelBridge):
 
     MODEL_CONFIG_CLASS = BridgeGPTModelConfig
 
+    DEQUANTIZED_SOURCE_KEY_SUFFIXES = (
+        ".mlp.experts.gate_up_proj_blocks",
+        ".mlp.experts.down_proj_blocks",
+    )
+
+    def hf_source_encoding_key_renames(self, hf_pretrained) -> dict[str, str]:
+        """Keep dequantized expert projections required under their HF floating-weight names."""
+        dtypes = hf_pretrained.state.source.source_dtypes
+        renames = {}
+        for name in dtypes:
+            if name.endswith(self.DEQUANTIZED_SOURCE_KEY_SUFFIXES):
+                projection = name.removesuffix("_blocks")
+                if dtypes[name] != torch.uint8 or dtypes.get(projection + "_scales") != torch.uint8:
+                    raise ValueError(f"Expected MXFP4 byte blocks and scales for {projection}")
+                renames[name] = projection
+        return renames
+
+    def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str]:
+        ignored = super().hf_source_encoding_scale_keys(hf_pretrained) or set()
+        return ignored | {
+            name + "_scales" for name in self.hf_source_encoding_key_renames(hf_pretrained).values()
+        }
+
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Convert a Hugging Face GPT-OSS config to builder config kwargs."""
         config_kwargs = super().hf_config_to_model_config_kwargs(hf_config)

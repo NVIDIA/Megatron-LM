@@ -29,7 +29,13 @@ _LEARNED = "language_model.model.layers.0.learned.scale"
 @pytest.mark.parametrize("distributed_save", [False, True])
 @pytest.mark.parametrize(
     ("weight_dtype", "missing"),
-    [("source", None), ("megatron", None), ("megatron", "expert"), ("megatron", "learned_scale")],
+    [
+        (torch.float16, None),
+        ("source", None),
+        ("megatron", None),
+        ("megatron", "expert"),
+        ("megatron", "learned_scale"),
+    ],
 )
 def test_kimi_packed_source_saves_plain_expert_strictly(
     tmp_path, monkeypatch, distributed_save, weight_dtype, missing
@@ -138,11 +144,18 @@ def test_kimi_packed_source_saves_plain_expert_strictly(
     saved = SafeTensorsStateSource(output)
     tensors = saved.load_tensors(saved.get_all_keys())
     saved_config = json.loads((output / "config.json").read_text())
-    assert torch.equal(tensors[_LEARNED], model.learned_scale)
-    assert tensors[_LEARNED].dtype == torch.float32
-    if weight_dtype == "megatron":
+    expected_scale = (
+        model.learned_scale.to(torch.float16)
+        if weight_dtype == torch.float16
+        else model.learned_scale
+    )
+    assert torch.equal(tensors[_LEARNED], expected_scale)
+    assert tensors[_LEARNED].dtype == expected_scale.dtype
+    if weight_dtype != "source":
         assert set(tensors) == {_EXPERT, _LEARNED}
-        assert tensors[_EXPERT].dtype == torch.bfloat16
+        assert tensors[_EXPERT].dtype == (
+            torch.float16 if weight_dtype == torch.float16 else torch.bfloat16
+        )
         assert torch.equal(tensors[_EXPERT], model.expert)
         assert "quantization_config" not in saved_config
     else:

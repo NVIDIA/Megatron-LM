@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import shutil
+from functools import cached_property
 from pathlib import Path
 
 import torch
@@ -34,6 +35,15 @@ class MuseSparkTextStateSource(SafeTensorsStateSource):
             "lm_head.": SafeTensorsStateSource(
                 path, revision=revision, key_prefix="lm_head.", hub_kwargs=hub_kwargs
             ),
+        }
+
+    @cached_property
+    def source_dtypes(self) -> dict[str, torch.dtype]:
+        """Expose the same text-only names as the shard map."""
+        return {
+            prefix + key: dtype
+            for prefix, source in self._parts.items()
+            for key, dtype in source.source_dtypes.items()
         }
 
     @property

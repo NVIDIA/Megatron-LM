@@ -690,7 +690,11 @@ class TestGPTOSSWeightRoundTrip:
 
         bridge = AutoBridge.from_hf_pretrained(tmp_path)
         models = bridge.get_model(wrap_with_ddp=False)
-        exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+        with pytest.raises(ValueError, match="cannot re-encode"):
+            list(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+        exported = dict(
+            bridge.export_hf_weights(models, cpu=True, show_progress=False, weight_dtype="megatron")
+        )
 
         assert set(exported) == set(expected)
         for name, tensor in exported.items():

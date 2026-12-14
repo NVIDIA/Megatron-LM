@@ -86,7 +86,7 @@ from megatron.bridge.conversion.utils import (
 )
 from megatron.bridge.decorators.dispatch import dispatch
 from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.hf_pretrained.state import DictStateSource, SafeTensorsStateSource
 from megatron.bridge.models.common import ModelConfigOverrideMixin
 from megatron.bridge.models.common.transformer_config import (
     TransformerConfig as BridgeTransformerConfig,
@@ -111,8 +111,13 @@ _BridgeImplClass = TypeVar("_BridgeImplClass", bound="MegatronModelBridge")
 ExportWeightDtype = torch.dtype | Literal["source", "megatron"]
 
 
+def is_plain_export(weight_dtype: ExportWeightDtype) -> bool:
+    """Whether to export converted weights without source-format encoding."""
+    return weight_dtype == "megatron" or isinstance(weight_dtype, torch.dtype)
+
+
 def validate_export_weight_dtype(weight_dtype: ExportWeightDtype) -> None:
-    """Validate the source-codec, native-dtype, or explicit-cast export policy."""
+    """Validate the requested HF weight export mode."""
     if isinstance(weight_dtype, torch.dtype):
         return
     if isinstance(weight_dtype, str) and weight_dtype in ("source", "megatron"):
@@ -174,6 +179,7 @@ class HFWeightTuple(NamedTuple):
         *,
         cpu: bool,
         export_hook: Callable[[str, torch.Tensor], Iterable["HFWeightTuple"]] | None = None,
+        source_dtypes: Mapping[str, torch.dtype] | None = None,
         clone_identity_output: bool = False,
         megatron_param_names: tuple[str, ...] | None = None,
     ) -> Iterable["HFWeightTuple | HFSourcedWeightTuple"]:
@@ -202,6 +208,21 @@ class HFWeightTuple(NamedTuple):
         for exported_name, exported_tensor in exported_weights:
             is_identity_output = exported_tensor is source_tensor
             exported_tensor = exported_tensor.detach()
+            expected = source_dtypes.get(exported_name) if source_dtypes is not None else None
+            # Only ordinary floating weights can be restored by a cast. Codec outputs
+            # (packed bytes, FP8 payloads and their scales) must already have the right dtype.
+            if expected in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.float64,
+            ) and exported_tensor.dtype in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.float64,
+            ):
+                exported_tensor = exported_tensor.to(expected)
             if clone_identity_output and is_identity_output:
                 exported_tensor = exported_tensor.clone().detach()
             exported_tensor = exported_tensor.cpu() if cpu else exported_tensor
@@ -260,10 +281,9 @@ class WeightConversionTask(Generic[MappingT]):
             sub-module that owns the parameter (required for loads).
         param_weight (Optional[torch.Tensor]): The actual parameter tensor that will
             receive the converted weight (required for loads).
-        weight_dtype (ExportWeightDtype): Export only. The default ``"source"`` keeps
-            the bridge's existing reference-based export behavior. ``"megatron"`` skips source-codec restoration
-            while keeping each converted tensor's dtype. A torch dtype casts floating
-            weights and skips source-codec restoration.
+        weight_dtype (ExportWeightDtype): ``"source"`` uses the source tensor dtypes and encoding.
+            ``"megatron"`` keeps converted values and dtypes. A ``torch.dtype`` casts floating
+            weights. Both plain modes skip source-format encoding.
         export_hook: Export-only transformation applied after mapping conversion and
             before final device placement.
         required_hf_param_names: Import-only source tensors consumed by the loading
@@ -287,7 +307,7 @@ class WeightConversionTask(Generic[MappingT]):
     @property
     def skip_requantize(self) -> bool:
         """Whether this plain export bypasses the reference's weight codec."""
-        return isinstance(self.weight_dtype, torch.dtype) or self.weight_dtype == "megatron"
+        return is_plain_export(self.weight_dtype)
 
     @property
     def hf_param_names(self) -> tuple[str, ...]:
@@ -625,10 +645,51 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             path: Directory containing the complete exported Hugging Face checkpoint.
         """
 
+    def export_source_dtypes(self, hf_pretrained) -> Mapping[str, torch.dtype]:
+        """Check source-mode support before building tasks and return final-name dtypes."""
+        state = getattr(hf_pretrained, "state", None)
+        source = getattr(state, "source", None)
+        fix = 'use weight_dtype="megatron" or a torch.dtype'
+        if isinstance(source, (SafeTensorsStateSource, DictStateSource)):
+            suffixes = self.DEQUANTIZED_SOURCE_KEY_SUFFIXES
+            if suffixes:
+                # Indexed local references can reject unsupported sources without opening shards.
+                keys = (
+                    source.get_all_keys()
+                    if isinstance(source, DictStateSource)
+                    or Path(source.model_name_or_path).is_dir()
+                    else source.source_dtypes
+                )
+                unsupported = next((name for name in keys if name.endswith(suffixes)), None)
+                if unsupported is not None:
+                    raise ValueError(
+                        f"{type(self).__name__} cannot re-encode {unsupported!r}; {fix}"
+                    )
+            return source.source_dtypes
+        if isinstance(state, dict):
+            return {name: value.dtype for name, value in state.items()}
+        raise ValueError(f'Source weight_dtype requires source tensor metadata; {fix}')
+
     def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str] | None:
-        """Identify source-codec scales without discarding learned floating scales."""
+        """Identify encoding companions while keeping learned floating scales."""
         source = getattr(getattr(hf_pretrained, "state", None), "source", None)
-        return source.encoded_scale_keys() if isinstance(source, SafeTensorsStateSource) else None
+        if not isinstance(source, SafeTensorsStateSource):
+            return None
+        ignored = source.encoded_scale_keys()
+        suffixes = self.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES
+        if not isinstance(suffixes, tuple) or not all(isinstance(s, str) and s for s in suffixes):
+            raise ValueError(
+                "PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES must contain nonempty strings"
+            )
+        # Built-in inverse scales require a matching encoded payload. Honor extra
+        # suffixes declared by a custom bridge without dropping a registered HF weight.
+        extra = tuple(s for s in suffixes if s != "_scale_inv")
+        if extra:
+            registry = self.mapping_registry()
+            for name in source.source_dtypes:
+                if name.endswith(extra) and registry.hf_to_megatron_lookup(name) is None:
+                    ignored.add(name)
+        return ignored
 
     def hf_source_encoding_key_renames(self, hf_pretrained) -> dict[str, str]:
         """Map encoded source payload names to required plain-export tensor names."""
@@ -641,7 +702,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 continue
             values = scope if isinstance(scope, dict) else vars(scope)
             dtype = None
-            for candidate in (values.get("dtype") or values.get("torch_dtype"), native_dtype):
+            for candidate in (native_dtype, values.get("dtype") or values.get("torch_dtype")):
                 try:
                     parsed = (
                         candidate
@@ -2087,6 +2148,12 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             hf_pretrained.state if hasattr(hf_pretrained, "state") else {}
         )
 
+        source_dtypes = None
+        if hasattr(hf_pretrained, "state") and any(
+            task.weight_dtype == "source" for task in conversion_tasks
+        ):
+            source_dtypes = self.export_source_dtypes(hf_pretrained)
+
         _grouped_buffers: Dict[str, Dict[int, torch.Tensor]] = {}
         # Megatron params folded into each packed grouped tensor; only tracked when requested.
         _grouped_sources: Optional[Dict[str, List[str]]] = {} if with_megatron_names else None
@@ -2149,6 +2216,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                         )
                         yield from HFWeightTuple(hf_name, tensor).iter_finalized(
                             export_hook=task.export_hook,
+                            source_dtypes=source_dtypes if task.weight_dtype == "source" else None,
                             cpu=cpu,
                             megatron_param_names=group_sources,
                         )
@@ -2183,12 +2251,14 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
 
                     yield from HFWeightTuple(hf_name, tensor).iter_finalized(
                         export_hook=task.export_hook,
+                        source_dtypes=source_dtypes if task.weight_dtype == "source" else None,
                         cpu=cpu,
                         megatron_param_names=(task.param_name,) if with_megatron_names else None,
                     )
                     if emit_output_weight:
                         yield from HFWeightTuple(tied_output_hf_name, tensor).iter_finalized(
                             export_hook=task.export_hook,
+                            source_dtypes=source_dtypes if task.weight_dtype == "source" else None,
                             cpu=cpu,
                             clone_identity_output=True,
                             megatron_param_names=(
@@ -2207,6 +2277,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                     # Regular case - yield the tensor normally
                     yield from HFWeightTuple(hf_name, tensor).iter_finalized(
                         export_hook=task.export_hook,
+                        source_dtypes=source_dtypes if task.weight_dtype == "source" else None,
                         cpu=cpu,
                         megatron_param_names=(task.param_name,) if with_megatron_names else None,
                     )
@@ -2523,7 +2594,9 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         """Construct the conversion tasks between HF and megatron.
 
         Args:
-            weight_dtype: Export dtype recorded on each task. Overrides must forward it.
+            weight_dtype: ``"source"`` uses the source tensor dtypes and encoding.
+            ``"megatron"`` keeps converted values and dtypes. A ``torch.dtype`` casts floating
+            weights. Both plain modes skip source-format encoding.
             exclude_module_types: Module types whose parameters and persistent buffers
                 are excluded from discovery. Remaining parameters still require mappings.
             exclude_param_patterns: Glob patterns for local parameter and persistent-buffer

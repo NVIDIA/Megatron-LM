@@ -211,7 +211,7 @@ def test_finalize_accepts_single_pass_and_empty_coda(bridge, hf_config, passes, 
     assert loop_core_blocks(config.transformer) == range(3, end)
 
 
-def test_plain_export_keeps_loop_queries_and_gate_projections_fp32(bridge, monkeypatch):
+def test_forced_dtype_includes_loop_queries_and_gate_projections(bridge, monkeypatch):
     from megatron.bridge.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
 
     names = [
@@ -234,10 +234,7 @@ def test_plain_export_keeps_loop_queries_and_gate_projections_fp32(bridge, monke
     monkeypatch.setattr(MegatronModelBridge, "build_conversion_tasks", lambda *a, **k: tasks)
     exported = bridge.build_conversion_tasks(None, [], weight_dtype=torch.bfloat16)
     for task in exported:
-        expected = (
-            torch.bfloat16 if task.global_param_name.endswith("down_weight") else torch.float32
-        )
-        assert task.weight_dtype == expected
+        assert task.weight_dtype == torch.bfloat16
 
 
 def test_native_config_without_release_only_fields(bridge):

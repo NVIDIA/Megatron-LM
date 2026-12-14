@@ -329,11 +329,9 @@ Examples:
     )
     export_parser.add_argument(
         "--export-weight-dtype",
-        choices=DTYPE_CHOICES,
-        help=(
-            "Cast exported Hugging Face weights to this dtype (GPU backend only). Bridges "
-            "whose checkpoint format pins tensors to FP32 keep those tensors in FP32."
-        ),
+        choices=("source", "megatron", *DTYPE_CHOICES),
+        default="source",
+        help="Export using source dtypes and encoding (default), Megatron dtypes, or one floating dtype.",
     )
 
     roundtrip_parser = subparsers.add_parser(
