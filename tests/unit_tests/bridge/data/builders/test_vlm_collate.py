@@ -126,7 +126,10 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(
         EnergonDatasetConfig,
         HFEnergonTaskEncoderConfig,
     )
-    from megatron.bridge.data.energon import prepare_webdataset
+
+    # The builder loads this module before creating factories; do the same for
+    # the direct stock-factory checks below, independently of test execution order.
+    from megatron.bridge.data.energon import base_energon_datamodule, prepare_webdataset
 
     monkeypatch.setattr(
         "megatron.bridge.data.builders.energon.AutoProcessor.from_pretrained",
