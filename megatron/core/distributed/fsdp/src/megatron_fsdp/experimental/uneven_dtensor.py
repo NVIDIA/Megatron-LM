@@ -234,6 +234,9 @@ def _gather(buffer: DBuffer, index: int) -> torch.Tensor:
     # TODO: All-gather only this tensor, not the whole buffer, to avoid redundant communication
     # when gathering every tensor of a group.
     replicated = buffer.redistribute((Replicate(),) * buffer.mesh.ndim)
+    # The clone does two things. It releases the gathered buffer, which holds the whole group.
+    # And when the buffer is already replicated, redistribute() returns it unchanged, so the clone
+    # stops callers from aliasing the live parameter or gradient.
     return replicated.get_tensor_view(index).clone()
 
 
