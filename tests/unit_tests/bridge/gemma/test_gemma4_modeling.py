@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -1448,6 +1448,126 @@ class TestGemma4TEDotProductAttention:
         )
 
         assert calls[0]["config"].window_size is None
+
+    @pytest.mark.parametrize(
+        "via_pg_collection", [False, True], ids=["config-cp", "pg-collection-cp"]
+    )
+    def test_sliding_vision_bidirectional_rejects_context_parallel(
+        self, monkeypatch, via_pg_collection
+    ):
+        from megatron.core.transformer.enums import AttnMaskType
+
+        monkeypatch.setattr(
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TEDotProductAttention.__init__",
+            lambda self, **kwargs: None,
+        )
+        cfg = SimpleNamespace(
+            interleaved_attn_pattern=(1, 1),
+            window_size=1024,
+            context_parallel_size=1 if via_pg_collection else 2,
+            text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+        )
+        pg_collection = (
+            SimpleNamespace(cp=SimpleNamespace(size=lambda: 2)) if via_pg_collection else None
+        )
+
+        with pytest.raises(ValueError, match="use_bidirectional_attention='vision'"):
+            Gemma4TEDotProductAttention(
+                config=cfg,
+                layer_number=1,
+                attn_mask_type=AttnMaskType.causal,
+                attention_type="self",
+                pg_collection=pg_collection,
+            )
+
+    def test_sliding_causal_and_global_vision_allow_context_parallel(self, monkeypatch):
+        from megatron.core.transformer.enums import AttnMaskType
+
+        calls = []
+
+        def fake_init(self, **kwargs):
+            calls.append(kwargs)
+
+        monkeypatch.setattr(
+            "megatron.bridge.models.gemma.modeling_gemma4.model.TEDotProductAttention.__init__",
+            fake_init,
+        )
+        # Causal sliding layer (no bidirectional vision mask) is compatible with CP > 1.
+        causal_cfg = SimpleNamespace(
+            interleaved_attn_pattern=(1, 1),
+            window_size=1024,
+            context_parallel_size=2,
+            text_config=SimpleNamespace(use_bidirectional_attention=None),
+        )
+        Gemma4TEDotProductAttention(
+            config=causal_cfg,
+            layer_number=1,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+        )
+        assert calls[-1]["attn_mask_type"] == AttnMaskType.causal
+        assert calls[-1]["config"].window_size == (1023, 0)
+
+        # Global layer (causal over image tokens) is also compatible with CP > 1.
+        global_cfg = SimpleNamespace(
+            interleaved_attn_pattern=(1, 1),
+            window_size=1024,
+            context_parallel_size=2,
+            text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+        )
+        Gemma4TEDotProductAttention(
+            config=global_cfg,
+            layer_number=2,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+        )
+        assert calls[-1]["attn_mask_type"] == AttnMaskType.causal
+        assert calls[-1]["config"].window_size is None
+
+    def test_forward_rejects_mismatched_explicit_mask_key_length(self):
+        from megatron.core.transformer.enums import AttnMaskType
+
+        attention = object.__new__(Gemma4TEDotProductAttention)
+        attention._image_bidirectional_attention = True
+        attention._left_window = 1024
+        qkv = torch.zeros(516, 1, 2, 16)
+        # Simulates a CP-sliced VL mask [B, 1, S/CP, S] paired with local Q/K length S/CP.
+        cp_sliced_mask = torch.zeros(1, 1, 516, 1032, dtype=torch.bool)
+
+        with pytest.raises(ValueError, match="does not match local key length"):
+            attention.forward(qkv, qkv, qkv, cp_sliced_mask, AttnMaskType.causal)
+
+    def test_gemma4_vl_model_rejects_vision_bidirectional_with_context_parallel(self):
+        from megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model import Gemma4VLModel
+
+        built = []
+
+        def build_lm(**kwargs):
+            built.append(kwargs)
+            return SimpleNamespace(
+                share_embeddings_and_output_weights=False,
+                shared_embedding_or_output_weight=lambda: None,
+            )
+
+        cfg = SimpleNamespace(
+            context_parallel_size=2,
+            text_config=SimpleNamespace(use_bidirectional_attention="vision"),
+        )
+        with pytest.raises(ValueError, match="use_bidirectional_attention='vision'"):
+            Gemma4VLModel(
+                config=cfg, pre_process=False, post_process=False, build_language_model=build_lm
+            )
+        assert not built
+
+        # Disabling bidirectional vision attention allows CP > 1 construction.
+        causal_cfg = SimpleNamespace(
+            context_parallel_size=2, text_config=SimpleNamespace(use_bidirectional_attention=None)
+        )
+        model = Gemma4VLModel(
+            config=causal_cfg, pre_process=False, post_process=False, build_language_model=build_lm
+        )
+        assert len(built) == 1
+        assert model.language_model is not None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")

@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -205,6 +205,20 @@ class Gemma4VLModel(MegatronModule):
         super().__init__(config=config)
         if pg_collection is not None:
             self.pg_collection = pg_collection
+
+        text_config = getattr(config, "text_config", None)
+        if getattr(text_config, "use_bidirectional_attention", None) == "vision":
+            cp_size = getattr(config, "context_parallel_size", 1) or 1
+            if pg_collection is not None and getattr(pg_collection, "cp", None) is not None:
+                cp_size = max(cp_size, pg_collection.cp.size())
+            if cp_size > 1:
+                raise ValueError(
+                    "Gemma4VLModel with use_bidirectional_attention='vision' is not supported "
+                    f"with context_parallel_size={cp_size} > 1: sliding image attention requires "
+                    "an explicit arbitrary mask, which Transformer Engine does not support under "
+                    "context parallelism. Set context_parallel_size=1 or disable bidirectional "
+                    "vision attention."
+                )
 
         self.pre_process = pre_process
         self.post_process = post_process
