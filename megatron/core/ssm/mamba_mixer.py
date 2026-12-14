@@ -1359,7 +1359,6 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
 
         return y
 
-    @torch.no_grad()
     def _new_inference_cache(self, device: torch.device) -> MambaInferenceParamCache:
         conv_dim, d_conv = self.conv1d_weight.shape[0], self.d_conv
         return MambaInferenceParamCache(
@@ -1373,6 +1372,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             ),
         )
 
+    @torch.no_grad()
     def refresh_cache(self) -> None:
         """Refresh the inference caches in place from the current parameters."""
         if self._inference_cache.A_neg_exp.device != self.A_log.device:
