@@ -7,7 +7,10 @@ import torch
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
-from megatron.core.distributed.fsdp.src.megatron_fsdp import experimental as mfsdp_v2
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+    copy_full_tensor_to_gradient,
+    gradient_to_full_tensor,
+)
 
 try:
     from torch.distributed._tensor import DTensor, distribute_tensor
@@ -171,7 +174,7 @@ def _get_position_embedding_weight(model_module: torch.nn.Module) -> torch.nn.Pa
 def _allreduce_word_embedding_grads(
     model: List[torch.nn.Module],
     config: TransformerConfig,
-    embd_group: Optional[torch.distributed.ProcessGroup] = None,
+    embedding_group: Optional[torch.distributed.ProcessGroup] = None,
     pp_group: Optional[torch.distributed.ProcessGroup] = None,
 ):
     """All-reduce word-embedding gradients across the first and last PP stages.
@@ -185,7 +188,7 @@ def _allreduce_word_embedding_grads(
             virtual pipeline chunks).
         config: Transformer configuration. Used for edge
             cases like MTP where embeddings might be shared differently.
-        embd_group: The process
+        embedding_group: The process
             group over which to all-reduce the word-embedding gradients. If
             ``None``, it will be looked up based on the current pipeline model
             parallel group.
@@ -193,15 +196,15 @@ def _allreduce_word_embedding_grads(
             parallel process group used to identify first/last stages. If
             ``None``, it will be looked up.
     """
-    if embd_group is None:
-        embd_group = parallel_state.get_embedding_group(check_initialized=False)
-        if get_pg_size(embd_group) > 1:
+    if embedding_group is None:
+        embedding_group = parallel_state.get_embedding_group(check_initialized=False)
+        if get_pg_size(embedding_group) > 1:
             assert pp_group is None
             pp_group = parallel_state.get_pipeline_model_parallel_group()
 
     _allreduce_embedding_grad(
         model,
-        embd_group,
+        embedding_group,
         pp_group,
         partial(_get_shared_word_embedding_weight, config=config),
         config=config,
@@ -210,7 +213,7 @@ def _allreduce_word_embedding_grads(
 
 def _allreduce_embedding_grad(
     model: List[torch.nn.Module],
-    embd_group: torch.distributed.ProcessGroup,
+    embedding_group: torch.distributed.ProcessGroup,
     pp_group: torch.distributed.ProcessGroup,
     weight_getter: Callable[[torch.nn.Module], Optional[torch.nn.Parameter]],
     skip_if_none: bool = True,
@@ -220,7 +223,7 @@ def _allreduce_embedding_grad(
 
     Args:
         model (List[torch.nn.Module]): A list of model chunks (PP/VPP).
-        embd_group (torch.distributed.ProcessGroup): The process group over which to reduce.
+        embedding_group (torch.distributed.ProcessGroup): The process group over which to reduce.
         pp_group (torch.distributed.ProcessGroup): The pipeline parallel process group for
             first/last stage detection.
         weight_getter (Callable[[torch.nn.Module], Optional[torch.nn.Parameter]]): A function
@@ -231,10 +234,11 @@ def _allreduce_embedding_grad(
     """
 
     if (
-        # embd_group can be None in cases there is no embd_group
-        # get_pg_size(embd_group) will return 1 and the all-reduce will be skipped.
-        get_pg_size(embd_group) > 1
-        and torch.distributed.get_rank() in torch.distributed.get_process_group_ranks(embd_group)
+        # embedding_group can be None in cases there is no embedding_group
+        # get_pg_size(embedding_group) will return 1 and the all-reduce will be skipped.
+        get_pg_size(embedding_group) > 1
+        and torch.distributed.get_rank()
+        in torch.distributed.get_process_group_ranks(embedding_group)
     ):
 
         if is_pp_first_stage(pp_group):
@@ -256,22 +260,25 @@ def _allreduce_embedding_grad(
 
         grad_attr = _get_main_grad_attr(weight)
         orig_grad = getattr(weight, grad_attr)
-        use_mfsdp_v2 = ddp_config.use_megatron_fsdp and ddp_config.megatron_fsdp_version == 2
-        if use_mfsdp_v2:
+        if ddp_config.use_megatron_fsdp:
+            # Megatron-FSDP v1 cannot build its device mesh with pipeline parallelism, so only v2
+            # reaches here.
+            assert ddp_config.megatron_fsdp_version == 2, (
+                "Megatron-FSDP v1 does not support all-reducing embedding gradients across "
+                "pipeline stages."
+            )
             # Different PP stages can pack the shared embedding with different neighbors, so
             # all-reduce the full gradient, in which position ``i`` means the same element on
             # every stage.
-            grad = mfsdp_v2.gradient_to_full_tensor(weight) if orig_grad is not None else None
+            grad = gradient_to_full_tensor(weight) if orig_grad is not None else None
         else:
-            if ddp_config.use_megatron_fsdp:
-                orig_grad = orig_grad._local_tensor if orig_grad is not None else None
             grad = _unshard_if_dtensor(orig_grad)
         # When the embedding is frozen, the grad is None.
         if grad is None and skip_if_none:
             return
-        torch.distributed.all_reduce(grad, group=embd_group)
-        if use_mfsdp_v2:
-            mfsdp_v2.copy_full_tensor_to_gradient(weight, grad)
+        torch.distributed.all_reduce(grad, group=embedding_group)
+        if ddp_config.use_megatron_fsdp:
+            copy_full_tensor_to_gradient(weight, grad)
         else:
             setattr(weight, grad_attr, _reshard_if_dtensor(grad, orig_grad))
 
