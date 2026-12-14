@@ -966,6 +966,22 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
         if in_inference_mode:
             assert runtime_gather_output, "Inference must always gather TP logits"
 
+        # On the first stage, the IDs are ready before even the embedding runs.
+        prefetched = None
+        if (
+            getattr(self.decoder, "_engram_lookahead", ())
+            and self.training
+            and self.pre_process
+            and decoder_input is None
+            and input_ids is not None
+            and not self.config.freeze_base_model_for_mtp
+            and inference_context is None
+            and not in_inference_mode
+        ):
+            from megatron.core.models.engram.overlap import lookahead
+
+            prefetched = lookahead(self.decoder, input_ids, packed_seq_params)
+
         mtp_decoder_input = decoder_input
 
         if decoder_input is None and self.pre_process:
@@ -1087,6 +1103,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 packed_seq_params_by_layout=packed_seq_params_by_layout,
                 cp_layout_plan=cp_layout_plan,
                 input_ids=hash_input_ids,
+                **({"prefetch": prefetched} if prefetched is not None else {}),
             )
         if isinstance(decoder_output, tuple):
             hidden_states, mhc_multistream = decoder_output

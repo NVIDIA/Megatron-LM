@@ -605,9 +605,11 @@ class EPShardedMultiTableEmbedding(MegatronModule):
             # Count per (peer, table) rather than per peer: the same exchange then yields the
             # all-to-all splits and the owner-side per-table counts from one host transfer.
             num_tables = len(self.tables)
-            send_counts = torch.bincount(
-                sorted_owners * num_tables + requests[:, 0], minlength=self.ep_size * num_tables
-            ).to(torch.int64)
+            # The bucket range is known. Avoid bincount's host reads of the extrema
+            # before dispatching the NCCL count exchange.
+            buckets = sorted_owners * num_tables + requests[:, 0]
+            send_counts = buckets.new_zeros(self.ep_size * num_tables)
+            send_counts.scatter_add_(0, buckets, torch.ones_like(buckets))
             recv_counts = torch.empty_like(send_counts)
         finally:
             nvtx_range_pop(message)

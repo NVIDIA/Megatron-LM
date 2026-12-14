@@ -154,6 +154,9 @@ class EngramConfig:
     embedding_weight_decay: float = 0.0
     """Weight decay of the hash-embedding tables."""
 
+    overlap_lookup: bool = False
+    """Prefetch rows on a CUDA stream while earlier layers compute."""
+
     freeze_embedding: bool = False
     """Keep the hash-embedding tables fixed: they still serve lookups, but take no gradient,
     so they get no gradient buffer or optimizer state and the lookup's backward exchange is

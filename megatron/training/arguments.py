@@ -1879,6 +1879,11 @@ def validate_args(args, defaults={}):
         _resolve_engram_max_parallel_size(args)
     if getattr(args, "engram_parallel_size", None) is not None:
         _validate_engram_parallel_size(args)
+    if getattr(args, "engram_overlap_lookup", False):
+        assert args.engram_enabled, "--engram-overlap-lookup requires Engram."
+        assert not getattr(args, "fake_process_group", False), (
+            "--engram-overlap-lookup requires real CUDA process groups."
+        )
     _validate_engram_communication_backend(args)
 
     # Make sure all functionality that requires Gloo process groups is disabled.
@@ -3773,6 +3778,10 @@ def _add_engram_args(parser):
         'bound, and a larger job keeps this many row shards and replicates each of them. A '
         'group size above the bound must be a multiple of it. Cannot be combined with '
         '--engram-parallel-size, whose requirements apply.',
+    )
+    group.add_argument(
+        '--engram-overlap-lookup', action='store_true',
+        help='Prefetch Engram rows on a CUDA stream during earlier decoder layers.',
     )
     group.add_argument(
         '--engram-communication-backend',
