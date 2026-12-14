@@ -203,3 +203,25 @@ def test_step_batch_size_schedule_rejects_decrease_batch_size_if_needed():
             rank=0,
             schedule="0:256 200000:512 600000:1024",
         )
+
+
+def test_step_schedule_keeps_decimal_suffix_boundaries():
+    calc = mb_calculator.StepBatchsizeNumMicroBatchesCalculator(
+        micro_batch_size=1,
+        data_parallel_size=1,
+        decrease_batch_size_if_needed=False,
+        rank=0,
+        schedule="0:8 1.001K:16",
+    )
+    calc.update(1000, consistency_check=True)
+    assert calc.current_global_batch_size == 8
+    calc.update(1001, consistency_check=True)
+    assert calc.current_global_batch_size == 16
+
+
+def test_step_schedule_decimal_batch_size():
+    parse = mb_calculator.StepBatchsizeNumMicroBatchesCalculator._parse_numeric_value
+    assert parse("1.001k") == 1001
+    assert parse("2.5M") == 2_500_000
+    with pytest.raises(ValueError):
+        parse("invalidK")

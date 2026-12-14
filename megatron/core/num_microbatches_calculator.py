@@ -4,6 +4,7 @@
 
 import logging
 from abc import ABC, abstractmethod
+from decimal import Decimal, InvalidOperation
 from typing import List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
@@ -496,7 +497,11 @@ class StepBatchsizeNumMicroBatchesCalculator(NumMicroBatchesCalculator):
             multiplier = 1_000
             value_str = value_str[:-1]
 
-        return int(float(value_str) * multiplier)
+        # Binary rounding can move an exact boundary (e.g. 1.001K) back one sample.
+        try:
+            return int(Decimal(value_str) * multiplier)
+        except InvalidOperation as exc:
+            raise ValueError(f"Invalid numeric value: {value_str!r}") from exc
 
     @classmethod
     def _parse_schedule(cls, schedule_str: str, seq_length: Optional[int]) -> List[Tuple[int, int]]:
