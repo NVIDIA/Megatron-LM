@@ -2,6 +2,7 @@
 
 """MCore optimizer wrapper for experimental Megatron-FSDP v2."""
 
+from functools import partial
 from typing import Any, Callable, List, Optional, override
 
 import torch
@@ -21,6 +22,13 @@ from .grad_scaler import MegatronGradScaler
 from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
 from .optimizer_config import OptimizerConfig
 from .param_norm_constraints import get_param_norm_recipe
+
+try:
+    from transformer_engine.pytorch.optimizers import multi_tensor_applier, multi_tensor_l2norm
+except ImportError:
+    _te_l2_norm = None
+else:
+    _te_l2_norm = partial(multi_tensor_applier, multi_tensor_l2norm)
 
 
 def count_replication(tensor: DTensor) -> int:
@@ -347,6 +355,12 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         total_norm_squared = torch.zeros(
             (), dtype=torch.float32, device=torch.cuda.current_device()
         )
+        # One batch per dtype: the kernel dispatches on the first tensor and returns one FP32 norm.
+        fused_grads_by_dtype: dict[torch.dtype, list[torch.Tensor]] = {
+            torch.float32: [],
+            torch.bfloat16: [],
+            torch.float16: [],
+        }
         for parameter in parameters:
             # MFSDP v2 reduces into parameter.grad; it never populates decoupled_grad,
             # which is a v1 param-and-grad-buffer concept.
@@ -355,8 +369,34 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
                 continue
             replication = count_replication(grad)
             local_grad = grad.to_local()
-            if local_grad.numel() > 0:
+            numel = local_grad.numel()
+            if not numel:
+                continue
+            fused_batch = fused_grads_by_dtype.get(local_grad.dtype)
+            # A replicated shard needs its own divisor; the fused kernel returns one unweighted
+            # norm for the batch. TE before 2.17 also indexes elements with a signed 32-bit int:
+            # https://github.com/NVIDIA/TransformerEngine/commit/5d1dddfe23971a776d8cde9c1e942040b9171cb2
+            if (
+                _te_l2_norm is not None
+                and replication == 1
+                and fused_batch is not None
+                and local_grad.device == total_norm_squared.device
+                and local_grad.is_contiguous()
+                and numel < 2**31
+            ):
+                fused_batch.append(local_grad)
+            else:
                 total_norm_squared += local_grad.float().pow(2).sum() / replication
+
+        if _te_l2_norm is not None:
+            for fused_batch in fused_grads_by_dtype.values():
+                if not fused_batch:
+                    continue
+                unused_overflow_flag = torch.zeros(
+                    1, dtype=torch.int32, device=total_norm_squared.device
+                )
+                local_norm, _ = _te_l2_norm(unused_overflow_flag, [fused_batch], False)
+                total_norm_squared += local_norm.reshape(()).square()
 
         torch.distributed.all_reduce(
             total_norm_squared,
