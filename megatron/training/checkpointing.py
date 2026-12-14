@@ -44,6 +44,7 @@ from megatron.core.dist_checkpointing.strategies.torch import (
     TorchDistLoadShardedStrategy,
     TorchDistSaveShardedStrategy,
 )
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
 from megatron.core.optimizer import DistributedOptimizer
 from megatron.core.optimizer.distrib_optimizer import get_legacy_grad_dtypes
@@ -792,6 +793,8 @@ def save_grads(save_dir, state_dict, iteration, grad_label):
     )
 
 
+# Reports the save to the fault-tolerance monitor (no-op if FT is not enabled); reentrant.
+@ft_integration.checkpoint_save_section()
 def save_checkpoint(
     iteration,
     model,
@@ -874,9 +877,6 @@ def save_checkpoint(
 
     # Prepare E2E metrics at start of save checkpoint
     productive_metrics = on_save_checkpoint_start(checkpoint.async_save)
-
-    # Monitor for the checkpointing timeout (no-op if FT is not enabled)
-    ft_integration.on_checkpointing_start()
 
     # Only rank zero of the data parallel writes to the disk.
     model = unwrap_model(model)
@@ -1254,7 +1254,7 @@ def save_checkpoint(
     maybe_save_dataloader_state(
         train_data_iterator,
         iteration,
-        getattr(args, 'dataloader_save', None),
+        getattr(getattr(getattr(cfg, 'data', None), 'dataloader', None), 'dataloader_save', None),
         tp_group=tp_group,
         pp_group=pp_group,
         dp_group=dp_gtp_remat_group,
@@ -1501,8 +1501,6 @@ def save_checkpoint(
 
         if on_saved is not None:
             on_saved()
-
-    ft_integration.on_checkpointing_end(is_async_finalization=False)
 
 
 def save_tokenizer_assets(
@@ -1800,20 +1798,8 @@ def maybe_save_dataloader_state(
     state_file_rank = 0 if is_save_state_rank_independent else dp_rank
     if dp_rank == 0:
         print(f'saving dataloader checkpoint at iteration {iteration} to {dataloader_save_path}')
-    data_state_save_path = get_checkpoint_name(
-        dataloader_save_path,
-        iteration,
-        pipeline_parallel=(
-            get_pg_size(pp_group) > 1
-            if pp_group is not None
-            else mpu.get_pipeline_model_parallel_world_size() > 1
-        ),
-        # Dataloader state is sharded only by DP rank. Keep it in the canonical TP0/PP0 directory.
-        tensor_rank=0,
-        pipeline_rank=0,
-        expert_parallel=False,
-        expert_rank=0,
-        basename=f'train_dataloader_dprank{state_file_rank:03d}.pt',
+    data_state_save_path = _dataloader_state_file_name(
+        dataloader_save_path, iteration, pp_group, state_file_rank
     )
 
     data_parallel_group = dp_group if dp_group is not None else mpu.get_data_parallel_group()
@@ -1830,6 +1816,95 @@ def maybe_save_dataloader_state(
     dataloader_save_dict = {}
     dataloader_save_dict['dataloader_state_dict'] = train_dataloader_state_dict
     torch.save(dataloader_save_dict, data_state_save_path)
+
+
+def _dataloader_state_file_name(dataloader_path, iteration, pp_group, state_file_rank):
+    """Path of one data-parallel rank's dataloader state file, in the canonical TP0/PP0 directory."""
+    return get_checkpoint_name(
+        dataloader_path,
+        iteration,
+        pipeline_parallel=(
+            get_pg_size(pp_group) > 1
+            if pp_group is not None
+            else mpu.get_pipeline_model_parallel_world_size() > 1
+        ),
+        # Dataloader state is sharded only by DP rank. Keep it in the canonical TP0/PP0 directory.
+        tensor_rank=0,
+        pipeline_rank=0,
+        expert_parallel=False,
+        expert_rank=0,
+        basename=f'train_dataloader_dprank{state_file_rank:03d}.pt',
+    )
+
+
+def maybe_load_dataloader_state(
+    train_iterator,
+    iteration,
+    dataloader_load_path,
+    *,
+    pp_group=None,
+    dp_group=None,
+    strict=False,
+):
+    """Restores dataloader state written by `maybe_save_dataloader_state`, if there is any.
+
+    Mirrors the save side: reads `train_dataloader_dprank{rank}.pt` from the canonical TP0/PP0
+    directory of `iteration`, or `train_dataloader_dprank000.pt` if the dataloader declares
+    `is_save_state_rank_independent`. Must be called before the iterator is consumed.
+
+    Does nothing if there is no iterator, no path, or the iterable has no `restore_state`.
+    Missing or unreadable state is reported and training continues from the start of the
+    dataloader, unless `strict` is set, in which case it raises.
+
+    Args:
+        train_iterator (iterable): Train dataloader iterator.
+        iteration (int): Iteration the model checkpoint was loaded at.
+        dataloader_load_path (str): Root directory holding the dataloader state.
+        pp_group (ProcessGroup): Pipeline-parallel group, or MPU fallback when unset.
+        dp_group (ProcessGroup): Full data-distribution group (dp x gtp_remat), matching the
+            one used on save, or MPU fallback when unset.
+        strict (bool): Raise instead of continuing when state is missing or cannot be restored.
+    """
+    if train_iterator is None or not dataloader_load_path:
+        return
+    iterable = getattr(train_iterator, 'iterable', train_iterator)
+    if not hasattr(iterable, 'restore_state'):
+        if strict:
+            raise RuntimeError(
+                f'Could not find a restore_state for the train_iterator of type '
+                f'{type(train_iterator)}'
+            )
+        return
+
+    dp_rank = get_pg_rank(dp_group) if dp_group is not None else mpu.get_data_parallel_rank()
+    state_file_rank = (
+        0 if getattr(iterable, 'is_save_state_rank_independent', False) else dp_rank
+    )
+    state_path = _dataloader_state_file_name(
+        dataloader_load_path, iteration, pp_group, state_file_rank
+    )
+
+    if not os.path.exists(state_path):
+        message = f'Dataloader state {state_path} does not exist'
+        if strict:
+            raise FileNotFoundError(f'{message}; refusing to resume without dataloader state.')
+        if dp_rank == 0:
+            print_rank_0(f'{message}; continuing without restoring dataloader state.')
+        return
+
+    try:
+        state = torch.load(state_path, map_location='cpu', weights_only=False)
+        iterable.restore_state(state['dataloader_state_dict'])
+    except Exception as e:
+        if strict:
+            raise RuntimeError(f'Failed to restore dataloader state from {state_path}') from e
+        if dp_rank == 0:
+            print_rank_0(
+                f'Failed to restore dataloader state from {state_path}: {e}. '
+                'Continuing without restoring dataloader state.'
+            )
+        return
+    print_rank_0(f'restored dataloader state from {state_path}')
 
 
 def generate_state_dict(
@@ -1872,6 +1947,14 @@ def generate_state_dict(
         )
         # CLI compatibility metadata is optional. Native runs save run_config instead.
         state_dict['args'].padded_vocab_size = get_run_config().tokenizer.padded_vocab_size
+        if (
+            model
+            and isinstance(model[0], HybridModel)
+            and model[0].hybrid_layer_config_list is not None
+        ):
+            # Args-only readers need the architecture kind and the MTP depth inferred by Core.
+            state_dict['args'].uses_hybrid_layer_config_list = True
+            state_dict['args'].mtp_num_layers = model[0].config.mtp_num_layers
     state_dict['checkpoint_version'] = 3.1
     if ckpt_format == 'torch_dist':
         cfg = get_run_config()
@@ -2790,7 +2873,13 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
 
 
 def _maybe_setup_gpt_to_hybrid_load(
-    args, ckpt_args, model, *, load_optim: bool, saved_save_optim: bool, checkpoint_model=None
+    model_config,
+    ckpt_args,
+    model,
+    *,
+    load_optim: bool,
+    saved_save_optim: bool,
+    checkpoint_model=None,
 ):
     """Detect a GPT (pure transformer) checkpoint being loaded into a HybridModel run.
 
@@ -2805,32 +2894,18 @@ def _maybe_setup_gpt_to_hybrid_load(
     RuntimeError for combinations that cannot be loaded.
     """
     from megatron.core.dist_checkpointing.gpt_checkpoint_interop import gpt_compatible_layer_maps
-    from megatron.core.models.hybrid.hybrid_model import HybridModel
-    from megatron.core.models.mimo.model.base import MimoModel
+    from megatron.training.models.hybrid import get_hybrid_decoder, is_hybrid_encoder_stage
 
-    def _contains_hybrid_model(module):
-        # Megatron-FSDP and Float16Module both retain the wrapped module under
-        # ``module`` but are intentionally not handled by the regular
-        # ``unwrap_model`` helper. Multimodal wrappers (e.g. LLaVAModel) attach
-        # the language model under ``language_model`` instead.
-        while module is not None:
-            if isinstance(module, HybridModel):
-                return True
-            if isinstance(module, MimoModel):
-                language_module = module.mimo_config.language_model_spec.module
-                if isinstance(language_module, type) and issubclass(language_module, HybridModel):
-                    return True
-            inner = getattr(module, 'language_model', None)
-            if inner is not None and isinstance(inner, HybridModel):
-                return True
-            module = getattr(module, 'module', None)
-        return False
-
-    runtime_is_hybrid = any(_contains_hybrid_model(m) for m in model)
     if (ckpt_args is None or not vars(ckpt_args)) and not checkpoint_model:
         # Checkpoints imported by Megatron Bridge may omit training args entirely.
         # Without explicit source-model metadata, keep the regular loading path.
         return None, False
+    decoders = map(get_hybrid_decoder, model)
+    decoder = next((chunk for chunk in decoders if chunk is not None), None)
+    # On a dedicated encoder stage the language model lives on another pipeline rank.
+    runtime_is_hybrid = decoder is not None or any(
+        is_hybrid_encoder_stage(chunk, model_config) for chunk in model
+    )
     ckpt_pattern = _checkpoint_model_arg(checkpoint_model, 'hybrid_layer_pattern')
     if ckpt_pattern is _MISSING_CONFIG_VALUE or ckpt_pattern is None:
         ckpt_pattern = _checkpoint_model_arg(checkpoint_model, 'hybrid_override_pattern')
@@ -2838,26 +2913,34 @@ def _maybe_setup_gpt_to_hybrid_load(
         ckpt_pattern = getattr(ckpt_args, 'hybrid_layer_pattern', None) or getattr(
             ckpt_args, 'hybrid_override_pattern', None
         )
-    if runtime_is_hybrid == bool(ckpt_pattern):
+    ckpt_uses_config_list = (
+        (checkpoint_model or {}).get('hybrid_layer_config_list') is not None
+        or getattr(ckpt_args, 'uses_hybrid_layer_config_list', False)
+    )
+    if runtime_is_hybrid == bool(ckpt_pattern or ckpt_uses_config_list):
         return None, False
     if not runtime_is_hybrid:
+        architecture = f'hybrid layer pattern {ckpt_pattern!r}' if ckpt_pattern else 'layer list'
         raise RuntimeError(
-            f'The checkpoint was saved by a hybrid model run (hybrid layer pattern '
-            f'{ckpt_pattern!r}) but the current run builds a non-hybrid model. Load it '
-            f'with the hybrid training entrypoint instead.'
+            f'The checkpoint was saved by a hybrid model run ({architecture}) but the current '
+            f'run builds a non-hybrid model. Load it with the hybrid training entrypoint instead.'
         )
 
     # GPT checkpoint feeding a HybridModel run: translate the sharded state
     # dict at load time instead of converting the checkpoint on disk.
-    cfg = get_run_config()
-    if not cfg.model.hybrid_layer_pattern:
+    runtime_pattern = (
+        decoder.hybrid_layer_pattern
+        if decoder is not None
+        else getattr(model_config, 'hybrid_layer_pattern', None)
+    )
+    if not runtime_pattern:
         raise RuntimeError(
             'Loading a GPT checkpoint into a hybrid model requires '
             '--hybrid-layer-pattern so checkpoint layers can be paired with '
             'hybrid layer positions.'
         )
     try:
-        layer_maps = gpt_compatible_layer_maps(cfg.model.hybrid_layer_pattern)
+        layer_maps = gpt_compatible_layer_maps(runtime_pattern)
     except ValueError as exc:
         raise RuntimeError(f'Cannot load a GPT checkpoint into this hybrid model: {exc}') from exc
 
@@ -2866,7 +2949,7 @@ def _maybe_setup_gpt_to_hybrid_load(
         ckpt_num_layers = getattr(ckpt_args, 'num_layers', None)
     if ckpt_num_layers is not None and ckpt_num_layers != layer_maps.num_gpt_layers:
         raise RuntimeError(
-            f'Hybrid layer pattern {cfg.model.hybrid_layer_pattern!r} pairs with a GPT '
+            f'Hybrid layer pattern {runtime_pattern!r} pairs with a GPT '
             f'checkpoint of {layer_maps.num_gpt_layers} layers, but the checkpoint '
             f'has num_layers={ckpt_num_layers}.'
         )
@@ -3119,7 +3202,11 @@ def load_checkpoint(
     # optimizer state that can be retargeted from GPTModel to HybridModel.
     gpt_compat_layer_maps, gpt_compat_load_optim = (
         _maybe_setup_gpt_to_hybrid_load(
-            args, ckpt_args, model, load_optim=load_optim, saved_save_optim=saved.save_optim,
+            cfg.model,
+            ckpt_args,
+            model,
+            load_optim=load_optim,
+            saved_save_optim=saved.save_optim,
             checkpoint_model=checkpoint_model,
         )
         if ckpt_format in ('torch_dist', 'fsdp_dtensor') and state_dict is not None
