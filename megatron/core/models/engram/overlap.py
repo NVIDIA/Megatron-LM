@@ -23,7 +23,7 @@ def _lookup_stream(device: torch.device) -> torch.cuda.Stream:
 
 @lru_cache
 def _worker(device: torch.device) -> ThreadPoolExecutor:
-    # Keep host-side waits for variable all-to-all counts off the layer launch path.
+    # One submitter keeps the stage's collectives in layer order.
     return ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"engram-{device.index}")
 
 
@@ -66,22 +66,19 @@ def _issue(engram, input_ids, packed_seq_params, stream, grad_enabled):
     return PendingLookup(memory, finish)
 
 
-def _start(engram, input_ids, packed_seq_params, *, background):
+def _prepare_stream(memories, input_ids):
+    """Publish the tables and order the side stream on the input producer's thread."""
     if not input_ids.is_cuda or torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Engram lookup overlap requires eager CUDA execution.")
-    cfg = engram.engram_config
-    if cfg.communication_backend == "symmetric" and cfg.table_storage == "mxfp8":
-        raise ValueError("Engram lookup overlap does not support symmetric MXFP8 tables.")
-    weights = [table.weight for table in engram.embedding.tables]
-    # A table read can precede its module's DDP parameter all-gather hook.
-    ensure_params_ready(weights)
+    for memory in memories:
+        cfg = memory.engram_config
+        if cfg.communication_backend == "symmetric" and cfg.table_storage == "mxfp8":
+            raise ValueError("Engram lookup overlap does not support symmetric MXFP8 tables.")
+        # A table read can precede its module's DDP parameter all-gather hook.
+        ensure_params_ready([table.weight for table in memory.embedding.tables])
     stream = _lookup_stream(input_ids.device)
     stream.wait_stream(torch.cuda.current_stream(input_ids.device))
-    args = (engram, input_ids, packed_seq_params, stream, torch.is_grad_enabled())
-    # Do not race parameter publication or issue collectives from two threads.
-    if background:
-        return _worker(input_ids.device).submit(_issue, *args)
-    return _issue(*args)
+    return stream
 
 
 def prefetch_lookup(engram: Engram, input_ids: Tensor, packed_seq_params=None) -> PendingLookup:
@@ -90,7 +87,8 @@ def prefetch_lookup(engram: Engram, input_ids: Tensor, packed_seq_params=None) -
     Every owner must issue the same calls in the same order. Native autograd owns
     the reverse exchanges. Dynamic counts can still synchronize the issuing host.
     """
-    return _start(engram, input_ids, packed_seq_params, background=False)
+    stream = _prepare_stream((engram,), input_ids)
+    return _issue(engram, input_ids, packed_seq_params, stream, torch.is_grad_enabled())
 
 
 def lookahead(stack, input_ids, packed_seq_params):
@@ -111,13 +109,25 @@ def lookahead(stack, input_ids, packed_seq_params):
             for t in memory.embedding.tables
         )
     )
-    if background:
-        pending = {
-            i: _start(memory, input_ids, packed_seq_params, background=True)
+    if not background:
+        return _in_order(indices, memories, input_ids, packed_seq_params)
+
+    stream = _prepare_stream(memories, input_ids)
+
+    def issue_batch(grad_enabled: bool) -> dict[int, PendingLookup]:
+        return {
+            i: _issue(memory, input_ids, packed_seq_params, stream, grad_enabled)
             for i, memory in zip(indices, memories)
         }
-        return (pending.pop(i).result() if i in pending else None for i in range(indices[-1] + 1))
-    return _in_order(indices, memories, input_ids, packed_seq_params)
+
+    batch = _worker(input_ids.device).submit(issue_batch, torch.is_grad_enabled())
+    if len(indices) == 1:
+        return (batch.result().pop(i) if i == indices[0] else None for i in range(indices[0] + 1))
+
+    # Avoid competing with the decoder for host dispatch across multiple lookups.
+    # Each layer still waits for its own CUDA event at fusion.
+    pending = batch.result()
+    return (pending.pop(i, None) for i in range(indices[-1] + 1))
 
 
 def _in_order(indices, memories, input_ids, packed_seq_params):
