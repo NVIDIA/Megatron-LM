@@ -1,4 +1,6 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Muon precision routing adapted from NVIDIA/Megatron-LM #7553 (BSD-3-Clause):
+# https://github.com/NVIDIA/Megatron-LM/commit/9dc9c555999dfa89d376d27e71a0f59f39a896a4
 
 """Megatron optimizer."""
 
@@ -177,6 +179,19 @@ def get_param_group_identifier_tuple(param_group: Dict) -> tuple:
     )
 
 
+def keep_current_parallel_domain(loaded_group: Dict, current_group: Dict) -> None:
+    """Give a param group loaded from a checkpoint the parameter domain of the current run.
+
+    The domain describes this run's layout, not the saved one, and is not part of the
+    identifier: a table group matches across layouts that place it in different domains (it
+    reports ``is_expert_parallel=True`` in all of them), so the saved group's domain may be
+    stale or missing.
+    """
+    loaded_group.pop('parallel_domain', None)
+    if 'parallel_domain' in current_group:
+        loaded_group['parallel_domain'] = current_group['parallel_domain']
+
+
 _IS_DSA_INDEXER_INDEX = param_group_identifier_keys.index('is_dsa_indexer')
 
 _PRE_SPLIT_CHECKPOINT_HINT = (
@@ -239,7 +254,9 @@ def _expand_pre_split_param_groups(
                 "state back up. These parameters were not tagged with one, so the checkpoint "
                 "cannot be matched; start from fresh optimizer state."
             )
-        final_groups.append({**source, 'params': indices})
+        final_group = {**source, 'params': indices}
+        keep_current_parallel_domain(final_group, group)
+        final_groups.append(final_group)
 
     assigned = [index for group in final_groups for index in group['params']]
     if sorted(assigned) != list(range(len(assigned))):
@@ -305,6 +322,8 @@ def copy_optimizer_param_metadata(destination: torch.Tensor, source: torch.Tenso
     """Copy optimizer-relevant metadata when creating param views/copies."""
     if hasattr(source, 'allreduce'):
         destination.allreduce = source.allreduce
+    if hasattr(source, 'parallel_domain'):
+        destination.parallel_domain = source.parallel_domain
     if hasattr(source, 'shared'):
         destination.shared = source.shared
     if hasattr(source, GRAD_NORM_GROUP_ATTR):
@@ -579,7 +598,7 @@ class MegatronOptimizer(ABC):
 
     def _uses_decoupled_grad(self, param_list) -> bool:
         """Whether clip_grad_norm/count_zeros should read `.decoupled_grad` instead of `.grad`."""
-        if hasattr(param_list[0], "_mfsdp_parameter_group"):
+        if not param_list or hasattr(param_list[0], "_mfsdp_parameter_group"):
             # MFSDP v2 always reduces directly into `.grad`.
             return False
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
@@ -903,10 +922,13 @@ class MegatronOptimizer(ABC):
                 raise ValueError(_missing_param_group_message(key, loaded_groups_map))
 
         final_groups = []
-        for key, params in zip(needed_groups, params_in_state_dict_order):
+        for current_group, key, params in zip(
+            current_groups, needed_groups, params_in_state_dict_order
+        ):
             # Update group's parameters to preserve state dict ordering
             group = loaded_groups_map[key]
             group['params'] = params
+            keep_current_parallel_domain(group, current_group)
             final_groups.append(group)
 
         return final_groups
@@ -1861,7 +1883,19 @@ class ChainedOptimizer(MegatronOptimizer):
                     for model_chunk in optimizer.model_chunks:
                         if model_chunk not in self.model_chunks:
                             self.model_chunks.append(model_chunk)
-                assert self.config == getattr(optimizer, 'config', None)
+                child_config = getattr(optimizer, 'config', None)
+                if child_config != self.config:
+                    # Layer-wise Muon and its scalar Adam children differ only in precision.
+                    assert isinstance(self.config, OptimizerConfig)
+                    assert isinstance(child_config, OptimizerConfig)
+                    assert (
+                        self.config.use_precision_aware_optimizer
+                        != child_config.use_precision_aware_optimizer
+                    )
+                    assert (
+                        self.config.without_precision_aware_optimizer()
+                        == child_config.without_precision_aware_optimizer()
+                    )
             # If all optimizers are stub optimizers, the ChainedOptimizer is also a stub optimizer
             self.is_stub_optimizer = all(
                 getattr(optimizer, 'is_stub_optimizer', False) for optimizer in chained_optimizers
@@ -2138,6 +2172,7 @@ class ChainedOptimizer(MegatronOptimizer):
 
     def _enable_deferred_mxfp8_param_sync(self) -> List[Tuple[Any, Any]]:
         """Enable deferred DistOpt param sync and collect bucket groups to sync later."""
+        from ..distributed.param_and_grad_buffer import get_all_bucket_groups
         from .distrib_optimizer import DistributedOptimizer
         from .layer_wise_optimizer import _bucket_is_managed_by_layer_wise_optimizer
 
@@ -2156,9 +2191,7 @@ class ChainedOptimizer(MegatronOptimizer):
 
             optimizer._defer_param_sync = True
             for model_chunk in optimizer.model_chunks:
-                for bucket_group in (
-                    model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
-                ):
+                for bucket_group in get_all_bucket_groups(model_chunk):
                     if not bucket_group.buckets:
                         continue
                     if _bucket_is_managed_by_layer_wise_optimizer(bucket_group.buckets[0]):
@@ -2297,7 +2330,11 @@ class ChainedOptimizer(MegatronOptimizer):
 
     @torch.no_grad()
     def count_zeros(self):
-        if self.grads_states_parallel_group_is_shared():
+        # Fusing the count requires both one process group and one gradient source.
+        if self.grads_states_parallel_group_is_shared() and all(
+            child.config.use_precision_aware_optimizer == self.config.use_precision_aware_optimizer
+            for child in self.chained_optimizers
+        ):
             params = []
             for optimizer in self.chained_optimizers:
                 params += optimizer.get_parameters()
@@ -2412,8 +2449,8 @@ class ChainedOptimizer(MegatronOptimizer):
             if len(parameters) == 0:
                 continue
 
-            # All members share this config (asserted in __init__).
-            use_decoupled_grad = self._uses_decoupled_grad(parameters)
+            # Each optimizer clips the gradient it will consume on its own update.
+            use_decoupled_grad = optimizer._uses_decoupled_grad(parameters)
             if optimizer.config.dsa_indexer_clip_grad is not None:
                 indexer_clip_grad = optimizer.config.dsa_indexer_clip_grad
                 indexer_params, non_indexer_params = optimizer.get_dsa_split_parameters()
