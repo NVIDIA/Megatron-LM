@@ -28,14 +28,14 @@ class TorchSampling(Sampling):
         self._vocab_size = vocab_size
 
     @staticmethod
-    def _greedy_logits(logits: Tensor) -> Tensor:
+    def _greedy_logits(logits: Tensor, vocab_size: Optional[int] = None) -> Tensor:
         """fp32 logits of greedy decoding: 0 at the lowest-index argmax, -inf elsewhere.
 
         The argmax is of the logits as given, the token `torch.argmax` samples. No temperature
         applies: dividing by one first could round two distinct logits into a tie.
         """
         greedy = torch.full_like(logits, float("-inf"), dtype=torch.float32)
-        return greedy.scatter_(-1, logits.argmax(dim=-1, keepdim=True), 0.0)
+        return greedy.scatter_(-1, logits[..., :vocab_size].argmax(dim=-1, keepdim=True), 0.0)
 
     @staticmethod
     def _modify_logits_for_top_k_filtering(logits: Tensor, top_k: int) -> None:
@@ -78,11 +78,13 @@ class TorchSampling(Sampling):
         `log_probs_kernel` so sampling and processed log-probs apply the same filter.
         """
         if top_k == 1:
-            return TorchSampling._greedy_logits(last_token_logits)
+            return TorchSampling._greedy_logits(last_token_logits, vocab_size)
         assert temperature > 0, f"temperature must be positive, got {temperature}"
         # An fp32 copy: .div_() and the filters below modify in-place, and dividing bf16 logits
         # in bf16 would round the scaled logits, and so the distribution, to bf16 precision.
         last_token_logits = last_token_logits.to(torch.float32, copy=True)
+        if vocab_size is not None and vocab_size < last_token_logits.size(-1):
+            last_token_logits[..., vocab_size:] = float("-inf")
         if temperature != 1.0:
             last_token_logits.div_(temperature)
         if not is_no_op_top_k(top_k):
@@ -120,8 +122,7 @@ class TorchSampling(Sampling):
             row_seeds: Optional per-row request seeds. None entries use the shared RNG.
                 Explicit seeds do not advance that RNG.
             row_positions: Absolute next-token positions paired with row_seeds.
-            vocab_size: When provided, asserts `top_k < vocab_size` and clamps the
-                sampled ids to `[0, vocab_size - 1]`.
+            vocab_size: When provided, exclude padded columns before sampling.
 
         Returns:
             Sampled token ids of shape `[batch_size]`.
@@ -131,7 +132,7 @@ class TorchSampling(Sampling):
         if row_seeds is not None and any(seed is not None for seed in row_seeds):
             assert last_token_logits.is_cuda, "Request-local seeded sampling requires CUDA logits"
         if top_k == 1:
-            return torch.argmax(last_token_logits, dim=-1)
+            return torch.argmax(last_token_logits[..., :vocab_size], dim=-1)
 
         filtered = TorchSampling.filter_logits(
             last_token_logits, temperature, top_k, top_p, vocab_size=vocab_size
@@ -213,7 +214,7 @@ class TorchSampling(Sampling):
         for (t, k, p, greedy), rows in buckets.items():
             idx = torch.tensor(rows, device=logits.device, dtype=torch.long)
             if greedy:
-                log_probs[idx] = TorchSampling._greedy_logits(logits[idx])
+                log_probs[idx] = TorchSampling._greedy_logits(logits[idx], self._vocab_size)
                 continue
             filtered = TorchSampling.filter_logits(
                 logits[idx], float(t), int(k), float(p), vocab_size=self._vocab_size
@@ -259,6 +260,8 @@ class TorchSampling(Sampling):
         """
         del no_top_k, no_top_p, eager, cache_key
 
+        # Padding must not participate in either the greedy or bucketed path.
+        logits = logits[..., : self._vocab_size]
         # Group active requests into sampling buckets by (temperature, top_k, top_p, is_greedy).
         active_request_count = context.total_request_count - context.paused_request_count
         md = context.active_request_metadata

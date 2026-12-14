@@ -141,3 +141,32 @@ def test_temperature_scaling_runs_in_fp32(dtype):
 
     assert scaled.dtype == torch.float32
     assert torch.equal(scaled, logits.float() / 0.7)
+
+
+@pytest.mark.parametrize("all_greedy", [False, True])
+def test_padding_excluded_from_sampling_and_log_probs(all_greedy):
+    sampler = TorchSampling(torch.Generator(), vocab_size=3)
+    logits = torch.tensor([[0.0, -1000.0, -1000.0, 1000.0], [-1000.0, 0.0, -1000.0, 1000.0]])
+    original = logits.clone()
+    context = _make_context(
+        torch.ones(2),
+        torch.tensor([1, int(all_greedy)]),
+        torch.zeros(2),
+        is_greedy=torch.tensor([True, all_greedy]),
+    )
+    sampled = sampler.sample_kernel(logits, 2, context, no_top_k=False, no_top_p=True)
+    assert sampled.tolist() == [0, 1]
+    scores = sampler.log_probs_kernel(logits, context)
+    assert scores.shape == logits.shape
+    assert torch.isneginf(scores[:, 3]).all()
+    assert scores.argmax(dim=-1).tolist() == [0, 1]
+    assert torch.equal(original, logits)
+
+
+@pytest.mark.parametrize("top_k", [0, 1, 2])
+def test_direct_sampling_never_folds_padding_into_final_token(top_k):
+    logits = torch.tensor([[0.0, -1000.0, -1000.0, 1000.0]])
+    result = TorchSampling.sample_from_logits(
+        logits, 1.0, top_k, 0.0, generator=torch.Generator(), vocab_size=3
+    )
+    assert result.item() == 0
