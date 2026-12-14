@@ -18,7 +18,6 @@ from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared,
 from .configs import choose_backward_layout, get_backward_knobs, qualified_device
 from .kernel_utils import (
     OUTPUT_FORMATS,
-    _coefficient,
     _descriptor,
     _e8m0_scale,
     _fma2,
@@ -73,22 +72,22 @@ def _reader_gradients(rmsnorm_output_grads, update):
                 )
             first = torch.zeros_like(update, dtype=torch.bfloat16)
         group = (first,) if second is None else (first, second)
-        for g in group:
+        for grad in group:
             if (
-                not isinstance(g, torch.Tensor)
-                or g.shape != update.shape
-                or g.device != update.device
+                not isinstance(grad, torch.Tensor)
+                or grad.shape != update.shape
+                or grad.device != update.device
             ):
                 raise ValueError(
                     f"Each gradient for reader {index} must match its output, "
-                    f"shape {tuple(update.shape)} on {update.device}. Got {_describe_tensor(g)}."
+                    f"shape {tuple(update.shape)} on {update.device}. Got {_describe_tensor(grad)}."
                 )
         if second is not None and first.dtype != second.dtype:
             raise ValueError(
                 f"The two gradients for reader {index} must have the same dtype. "
                 f"Got {first.dtype} and {second.dtype}."
             )
-        gradients.append(tuple(g.contiguous() for g in group))
+        gradients.append(tuple(grad.contiguous() for grad in group))
     return tuple(gradients)
 
 
@@ -302,21 +301,19 @@ def backward(
     has_retention = saved_write_for_bwd.has_retention
     planes = (1 + n + has_retention) * wr_num_streams
     shares = sum(_share_planes.fn(planes + n, k) for k in (0, 1)) * 512  # paired shares' bytes
+    emit_bf16 = "bf16" in wr_update_grad_formats
+    emit_mxfp8 = "mxfp8" in wr_update_grad_formats
     stash_shared, tma_store, paired = choose_backward_layout(
-        spare, h, n, bf16=bf16, mxfp8="mxfp8" in wr_update_grad_formats, paired_shares=shares
+        spare, h, n, bf16=bf16, mxfp8=emit_mxfp8, paired_shares=shares
     )
     # A shortcut add sends the same update gradient to both branches, once per requested format.
     wr_coefficients_for_bwd = saved_write_for_bwd.coefficients
-    rmsnorm_inv_rms_for_bwd = saved_write_for_bwd.rstd
-    rmsnorm_gammas = saved_write_for_bwd.gammas
     empty = wr_coefficients_for_bwd.new_empty
-    wr_update_grad_bf16 = (
-        empty((m, h), dtype=torch.bfloat16) if "bf16" in wr_update_grad_formats else None
-    )
+    wr_update_grad_bf16 = empty((m, h), dtype=torch.bfloat16) if emit_bf16 else None
     wr_update_grad_mxfp8 = None
     wr_update_grad_row_data = wr_update_grad_row_scales = None
     wr_update_grad_col_data = wr_update_grad_col_scales = None
-    if "mxfp8" in wr_update_grad_formats:
+    if emit_mxfp8:
         wr_update_grad_mxfp8 = allocate_operand(
             (m, h),
             wr_input_residual.device,
@@ -333,9 +330,7 @@ def backward(
             wr_update_grad_col_scales.zero_()
     # An even tile's BF16 gradient waits for the odd tile to quantize their 32-row columns.
     wr_update_grad_stash = (
-        empty((grid * 4096,), dtype=torch.bfloat16)
-        if wr_update_grad_mxfp8 is not None and not stash_shared
-        else None
+        empty((grid * 4096,), dtype=torch.bfloat16) if emit_mxfp8 and not stash_shared else None
     )
     wr_input_residual_grad = empty((m, wr_num_streams * h), dtype=wr_input_residual.dtype)
     # Eight partials per controller plane and (row tile, column tile or half).
@@ -346,26 +341,23 @@ def backward(
 
     # One zeroed workspace: the handoff words, then the admission and row-tile counters.
     workspace = empty((tiles * block + 1,), dtype=torch.int64)
+    workspace.zero_()  # Also reset the tags and counters on every CUDA graph replay.
     rmsnorm_projection_handoff = workspace[:-1]
     tile_counters = workspace[-1:].view(torch.int32)
 
     # TMA stages aligned BF16 reader gradients. The global-load path also accepts offset views.
     staged = wr_num_streams < 6 and all(
-        g.dtype == torch.bfloat16 and g.data_ptr() % 16 == 0
+        grad.dtype == torch.bfloat16 and grad.data_ptr() % 16 == 0
         for group in rmsnorm_output_grads
-        for g in group
+        for grad in group
     )
-    # Reset on every invocation (also under graph replay) so every handoff word starts at tag 0.
-    workspace.zero_()
-    kernel_grad_format = wr_update_grad_formats[0]
-    if kernel_grad_format != wr_update_grad_formats[-1]:
-        kernel_grad_format = "both"
+    kernel_grad_format = "both" if emit_bf16 and emit_mxfp8 else wr_update_grad_formats[0]
     kernel = BACKWARD_KERNELS[n, second_consumer_grad is not None, kernel_grad_format]
     kernel[(grid,)](
         # Forward state and incoming activation gradients.
         wr_coefficients_for_bwd=wr_coefficients_for_bwd,
-        rmsnorm_inv_rms_for_bwd=rmsnorm_inv_rms_for_bwd,
-        rmsnorm_gammas=rmsnorm_gammas,
+        rmsnorm_inv_rms_for_bwd=saved_write_for_bwd.rstd,
+        rmsnorm_gammas=saved_write_for_bwd.gammas,
         wr_output_residual_grad=wr_output_residual_grad,
         rmsnorm_output_grads=rmsnorm_output_grads,
         # TMA loads. Triton requires each descriptor to be a top-level argument.
@@ -439,26 +431,18 @@ def backward(
     return (wr_input_residual_grad, *updates_out, *returned)
 
 
-# Fence-free cross-CTA handoff (projection partials, next row tile): each value travels in one
-# aligned 64-bit word ``value_bits | (row_tile + 1) << 32``, written once per launch (one owning
-# group per tile, no reuse) after the host zeroed it. The producer's st.relaxed.gpu.b64 and the
-# consumers' strong 64-bit loads are morally strong, so seeing the tag implies seeing its value.
-# No other data crosses CTAs, so no fence (no MEMBAR.GPU wait for the tile's dR/du stores) is
-# needed. Arrival counts and L2 warm-ups only pace the wait: every thread checks the tag of
-# each copy it sums (layouts may replicate words, so a CTA-wide count would see one replica).
-# Progress comes from ticket admission (co-resident groups) and eventually visible stores.
+# Each row tile owns a fresh region of the zeroed workspace. Publish each partial and
+# the next tile index once, packing the value and its nonzero tag in one aligned word.
+# A strong 64-bit load that sees the tag also sees the value. No other memory crosses
+# CTAs, so the handoff needs no fence on unrelated activation-gradient stores.
 #
-# Inline PTX: the per-thread poll is what Gluon cannot express. A Gluon wait loop must reduce its
-# condition across the CTA, so each check becomes a CTA-wide reduction; with relaxed
-# gl.atomic_xchg/atomic_add publishing and such loops, the two-reader backward measured ~7%
-# slower. The PTX also stores only from the owning replica (``OWNER_MASK``) with plain relaxed
-# stores rather than atomic exchanges.
+# Only the owning replica issues the relaxed store. Each thread checks every word it
+# uses, including replicas. A CTA-wide reduction could miss a stale replica.
 
 
 @g.jit
 def _publish_word(pointer, value, tag, OWNER_MASK: gl.constexpr):
-    """Store value|tag<<32 (st.relaxed.gpu, morally strong) once, from the threads whose
-    (tid & OWNER_MASK) == 0: one replica of each word in the layout."""
+    """Publish one copy of each tagged value from the thread with (tid & OWNER_MASK) == 0."""
     return _volatile_asm(
         """
         {
@@ -479,50 +463,9 @@ def _publish_word(pointer, value, tag, OWNER_MASK: gl.constexpr):
 
 
 @g.jit
-def _arrive_hint(pointer):
-    """Count this CTA's publication with one relaxed reduction from thread 0 (no fence)."""
-    return _volatile_asm(
-        """
-        {
-            .reg .pred leader;
-            .reg .u32 tid;
-            mov.u32 tid,%tid.x;
-            setp.eq.u32 leader,tid,0;
-            @leader red.relaxed.gpu.global.add.u32 [$1],1;
-            mov.u32 $0,0;
-        }
-        """,
-        "=r,l",
-        [pointer],
-    )
-
-
-@g.jit
-def _await_hint(pointer, expected):
-    """Spin on relaxed loads until the arrival hint reaches ``expected`` (pacing only; the
-    words themselves are verified by ``_verify_word``)."""
-    return _volatile_asm(
-        """
-        {
-            .reg .pred ready;
-            .reg .u32 count;
-        WAIT:
-            ld.relaxed.gpu.global.u32 count,[$1];
-            setp.ge.u32 ready,count,$2;
-            @!ready bra WAIT;
-            mov.u32 $0,count;
-        }
-        """,
-        "=r,l,n",
-        [pointer, expected],
-    )
-
-
-@g.jit
 def _verify_word(word, pointer, tag):
-    """Return word once its high half equals tag, each thread re-polling only its own copy
-    (no CTA-wide reduction per check)."""
-    return gl.inline_asm_elementwise(
+    """Return the low 32 bits once this thread sees the matching tag in the high half."""
+    return _volatile_asm(
         """
         {
             .reg .pred ready;
@@ -536,21 +479,18 @@ def _verify_word(word, pointer, tag):
             ld.relaxed.gpu.global.b64 word,[$2];
             bra CHECK;
         DONE:
-            mov.b64 $0,word;
+            mov.b32 $0,value;
         }
         """,
-        "=l,l,l,r",
+        "=r,l,l,r",
         [word, pointer, tag],
-        dtype=gl.int64,
-        is_pure=False,
-        pack=1,
     )
 
 
 @g.jit
 def _gradient_slice(pointer, tile, start: gl.constexpr, offset, mask):
     if tile is None:
-        value = gl.load(pointer + offset, mask, 0).to(gl.float32)
+        value = gl.load(pointer + offset, mask, 0 if mask is not None else None).to(gl.float32)
     else:
         value = _widen_bf16(tile.slice(start, 16).load(_GRADIENT_LAYOUT))
     return value
@@ -642,95 +582,56 @@ def _defer(queued, a, b, PLANE: gl.constexpr, at, PART: gl.constexpr):
 
 
 @g.jit
-def _pick(cs, scalars, INDEX: gl.constexpr):
-    """Coefficient INDEX: a uniform scalar when loaded once (one reader), else the shared table."""
-    return scalars[INDEX] if len(scalars) else _coefficient(cs, INDEX)
-
-
-@g.jit
 def _partial_offset(reader, rr, cc, NT: gl.constexpr):
-    TILE: gl.constexpr = min(16, NT & -NT)
+    # Group each row's partials without padding. Keep all 32 CTAs contiguous at H=8192,
+    # but split wider rows into tiles to avoid slowing down six-stream backward.
+    TILE: gl.constexpr = min(32, NT & -NT)
     return reader * 16 * NT + (cc // TILE * 16 + rr) * TILE + cc % TILE
 
 
 @g.jit
-def _prefetch_warp_rows(base, rows, ROW: gl.constexpr, STRIDE: gl.constexpr, BYTES: gl.constexpr):
-    """Warm BYTES in L2 at ``base + (warp * 4 + ROW) * STRIDE`` from lane 0 of each of the four
-    warps when that tile row is below ``rows`` (a hint). The address is uniform within a warp,
-    so the bulk prefetch stays one instruction (per-thread addresses make the compiler loop).
+def _prefetch_carry(
+    wr_output_residual_grad, row_tile, column_tile, H: gl.constexpr, WR_NUM_STREAMS: gl.constexpr
+):
+    """Warm each stream's incoming residual gradient in L2 while other CTAs publish.
 
-    Inline PTX: Gluon has no bulk L2 prefetch (``cp.async.bulk.prefetch.L2``). Warming the next
-    claimed tile measured 4-13% of the backward (e.g. hidden 10240: 512 -> 580 us without it).
+    Gluon has no bulk L2 prefetch. One lane per warp prefetches four rows with warp-uniform
+    addresses. Skip the partial column tile to avoid crossing the end of a stream.
     """
-    return _volatile_asm(
-        """
-        {
-            .reg .pred p, q;
-            .reg .u32 tid, lane, row;
-            .reg .u64 offset, address;
-            mov.u32 tid,%tid.x;
-            and.b32 lane,tid,31;
-            shr.u32 row,tid,5;
-            mad.lo.u32 row,row,4,$3;
-            setp.lt.u32 q,row,$2;
-            setp.eq.and.u32 p,lane,0,q;
-            mul.wide.u32 offset,row,$4;
-            add.s64 address,$1,offset;
-            @p cp.async.bulk.prefetch.L2.global [address],$5;
-            mov.u32 $0,0;
-        }
-        """,
-        "=r,l,r,n,n,n",
-        [base, rows, ROW, STRIDE, BYTES],
-    )
-
-
-@g.jit
-def _prefetch(
-    wr_output_residual_grad, rp, cp, M: gl.constexpr, H: gl.constexpr, WR_NUM_STREAMS: gl.constexpr
-):
-    """Warm this tile's carry rows (every stream's 256 columns) in L2: each warp four rows (a
-    width's partial last column tile gets no hint)."""
     ELEMENT: gl.constexpr = wr_output_residual_grad.dtype.element_ty.primitive_bitwidth // 8
-    cc = cp * 256
-    rows = gl.minimum(M - rp * 16, 16)
-    if H % 256:
-        rows = gl.where(cc + 256 <= H, rows, 0)
-    for stream in gl.static_range(WR_NUM_STREAMS):
-        base = wr_output_residual_grad + rp * 16 * (WR_NUM_STREAMS * H) + stream * H + cc
-        for r in gl.static_range(4):
-            _prefetch_warp_rows(base, rows, r, WR_NUM_STREAMS * H * ELEMENT, 256 * ELEMENT)
-
-
-@g.jit
-def _in_range(rows, cols, M: gl.constexpr, H: gl.constexpr):
-    """The slice elements inside the [M, H] tensor."""
-    mask = rows < M
-    if H % 256:
-        mask &= cols < H
-    return mask
-
-
-@g.jit
-def _load_carry_zero(
-    wr_output_residual_grad,
-    rows,
-    cols,
-    M: gl.constexpr,
-    H: gl.constexpr,
-    WR_NUM_STREAMS: gl.constexpr,
-    MASKED: gl.constexpr,
-):
-    """Carry stream zero of a slice, from global memory (later streams arrive by TMA)."""
-    pointer = wr_output_residual_grad + rows * (WR_NUM_STREAMS * H) + cols
-    if MASKED:
-        return _widen_bf16(gl.load(pointer, _in_range(rows, cols, M, H), 0))
-    return _widen_bf16(gl.load(pointer))
+    STRIDE: gl.constexpr = WR_NUM_STREAMS * H
+    ROW_BYTES: gl.constexpr = STRIDE * ELEMENT
+    column = column_tile * 256
+    if column + 256 <= H:
+        for stream in gl.static_range(WR_NUM_STREAMS):
+            base = wr_output_residual_grad + row_tile * 16 * STRIDE + stream * H + column
+            # Use immediate row offsets so all four prefetches share a single warp address.
+            _volatile_asm(
+                """
+                {
+                    .reg .pred leader;
+                    .reg .u32 tid, lane, warp;
+                    .reg .u64 address;
+                    mov.u32 tid,%tid.x;
+                    and.b32 lane,tid,31;
+                    shr.u32 warp,tid,5;
+                    setp.eq.u32 leader,lane,0;
+                    mad.wide.u32 address,warp,$2,$1;
+                    @leader cp.async.bulk.prefetch.L2.global [address],$3;
+                    @leader cp.async.bulk.prefetch.L2.global [address+$4],$3;
+                    @leader cp.async.bulk.prefetch.L2.global [address+$5],$3;
+                    @leader cp.async.bulk.prefetch.L2.global [address+$6],$3;
+                    mov.u32 $0,0;
+                }
+                """,
+                "=r,l,n,n,n,n,n",
+                [base, 4 * ROW_BYTES, 256 * ELEMENT, ROW_BYTES, 2 * ROW_BYTES, 3 * ROW_BYTES],
+            )
 
 
 @g.jit
 def _tma_store(DESC, slot, value, row, column):
-    """Store one 16x128 slice through a ring slot and a TMA bulk store (rows past M clip)."""
+    """Store one 16x128 slice through a ring slot and a TMA bulk store."""
     slot.store(value)
     fence_async_shared()
     # The issuer's earlier bulk stores have read their slots (the other ring slot, written
@@ -756,9 +657,9 @@ def _emit_update_mxfp8(
     H: gl.constexpr,
     OUTPUT_FP8_COMPACT_SCALES_FOR_TP: gl.constexpr,
 ):
-    """Quantize a 16x128 du slice (its BF16 rounding, as TE quantizes the BF16 gradient; column
-    half PART, first column ``column``) to MXFP8. Rowwise 1x32 blocks now;
-    columnwise 32x1 blocks span a row-tile pair, so an even tile stashes its BF16 slice (shared
+    """Quantize a BF16-rounded 16x128 update gradient (half PART, first column ``column``)
+    to MXFP8. Rowwise 1x32 blocks are local to this tile.
+    Columnwise 32x1 blocks span a row-tile pair, so an even tile stashes its BF16 slice (shared
     memory, or a per-CTA global slot each thread rereads itself) and the odd tile quantizes both.
     Row tiles are 16 aligned rows and slices 128 aligned columns, so every scale index
     (kernel_utils._swizzled_scale_index) splits into a per-tile scalar plus a per-thread constant.
@@ -771,7 +672,7 @@ def _emit_update_mxfp8(
     mask = (c + column < H) if not EVEN else None
     local = r * H + c
     base = row_tile * 16 * H + column
-    y = _widen_bf16(_round_bf16(du))
+    y = _widen_bf16(du)
     # Rowwise: a warp holds each 32-column block of four rows.
     blocks = gl.reshape(y, (16, 4, 32))
     exponent, bits = _e8m0_scale(gl.max(gl.abs(blocks), 2))
@@ -796,9 +697,9 @@ def _emit_update_mxfp8(
     # Columnwise: the pair's 32 rows of each column share one scale.
     if row_tile % 2 == 0:
         if SHARED:
-            stash.slice(PART * 16, 16).store(y.to(gl.bfloat16))
+            stash.slice(PART * 16, 16).store(du)
         else:
-            gl.store(stash + PART * 2048 + r * 128 + c, y.to(gl.bfloat16))
+            gl.store(stash + PART * 2048 + r * 128 + c, du)
     else:
         if SHARED:
             first = _widen_bf16(stash.slice(PART * 16, 16).load(L))
@@ -878,6 +779,29 @@ def _load_residual(residuals, cols, part, stream: gl.constexpr, h: gl.constexpr)
     if h % 256:
         value = gl.where(cols < h, value, 0)
     return value
+
+
+@g.jit
+def _normalized_reads(
+    residuals, cols, part: gl.constexpr, alphas, mixes, update, inv_rms, H: gl.constexpr
+):
+    """Rebuild the readers' normalized activations from one 16-row by 128-column tile.
+
+    For each reader, the alphas weight the predecessor streams and the mix weights the branch
+    update. Load each predecessor stream once and share it across readers.
+    """
+    values = (gl.full((16, 128), 0, gl.float32, _GRADIENT_LAYOUT),) * len(mixes)
+    for stream in gl.static_range(len(residuals)):
+        previous = _load_residual(residuals, cols, part, stream, H)
+        sums = ()
+        for reader in gl.static_range(len(mixes)):
+            sums += (_fma2(alphas[reader][stream], previous, values[reader]),)
+        values = sums
+    normalized = ()
+    for reader in gl.static_range(len(mixes)):
+        activation = _fma2(mixes[reader], update, values[reader])
+        normalized += (_mul2(activation, inv_rms[reader][:, None]),)
+    return normalized
 
 
 def _backward_body(
@@ -980,14 +904,14 @@ def _backward_body(
         mbarrier.init(storage.index(index), count=1)
         barriers += (storage.index(index),)
     gl.barrier()  # every init before any shared write
-    copy_barrier = barriers[WR_NUM_STREAMS - 1]
-    copy_barriers = (copy_barrier, barriers[WR_NUM_STREAMS])
+    copy_barriers = barriers[WR_NUM_STREAMS - 1 :]
     LINEAR_SHARED: gl.constexpr = SwizzledSharedLayout(1, 1, 1, [0])
     # Shared projection storage avoids register spills.
     local_projection = gl.allocate_shared_memory(gl.float32, [NUM_READERS, 16], LINEAR_SHARED)
 
     GROUPS: gl.constexpr = GRID // CTAS_PER_GROUP
-    TOTAL_TILES: gl.constexpr = gl.cdiv(M, 16)
+    # M is a multiple of 32. Every active tile has 16 rows, including the final one.
+    TOTAL_TILES: gl.constexpr = M // 16
     cta_ticket_counter = tile_counters
     row_tile_counter = cta_ticket_counter + 1
     BLOCK: gl.constexpr = 16 + NUM_READERS * 16 * CTAS_PER_GROUP
@@ -1014,10 +938,14 @@ def _backward_body(
         if STAGE_EXTRA_GRAD:
             reader_copies += ((rmsnorm_extra_grad_desc, extra_grad_tile, column_tile * 256),)
     reader_copies += ((wr_update_desc, update_shared, column_tile * 256),)
-    # One reader with a BF16 residual lands carries s > 0 in the dy and U slices, free once a
-    # column half's gradient phase holds dy and U, so they are requested a whole half early.
+    # MXFP8 du's 32-row column blocks: a group takes row tiles in pairs (even, then odd).
+    TILE_PAIRS: gl.constexpr = wr_update_grad_row_data is not None
+    # Once dx is in registers, reuse the BF16 reader-gradient and update buffers for
+    # incoming residual gradients. Up to two transfers can overlap the controller gradients.
+    # With two readers this helps the register-heavy MXFP8 conversion. BF16-only output
+    # runs faster when the next tile's reader loads start together.
     EARLY_CARRY: gl.constexpr = (
-        not TWO_READERS
+        (not TWO_READERS or TILE_PAIRS)
         and WR_NUM_STREAMS <= 3
         and STAGE_READER_GRADS
         and wr_input_residual_desc.dtype == gl.bfloat16
@@ -1043,19 +971,11 @@ def _backward_body(
     for reader in gl.static_range(NUM_READERS):
         saved_gamma = gl.load(rmsnorm_gammas[reader] + gamma_cc, gamma_cc < H, 0)
         rmsnorm_gamma_tile.slice(reader * 256, 256).store(saved_gamma.to(gl.float32))
-    # One reader keeps the launch's coefficients as uniform scalars, loaded once (identical
-    # FP32 values); two readers have no registers to spare and read a shared table.
-    coefficient, cs = (), None
-    if TWO_READERS:
-        COEFFICIENTS: gl.constexpr = triton.next_power_of_2(4 * WR_NUM_STREAMS)
-        cs = gl.allocate_shared_memory(gl.float32, [COEFFICIENTS], LINEAR_SHARED)
-        ci = gl.arange(0, COEFFICIENTS, layout=gl.constexpr(BlockedLayout([1], [32], [4], [0])))
-        cs.store(gl.load(wr_coefficients_for_bwd + ci, ci < 4 * WR_NUM_STREAMS, 0))
-    else:
-        for i in gl.static_range(4 * WR_NUM_STREAMS):
-            coefficient += (gl.load(wr_coefficients_for_bwd + i),)
-    # MXFP8 du's 32-row column blocks: a group takes row tiles in pairs (even, then odd).
-    TILE_PAIRS: gl.constexpr = wr_update_grad_row_data is not None
+    # Holding two readers' activations across the reduction costs registers. Rebuild from
+    # shared memory for unstaged gradients, FP32 residuals, or a single residual stream.
+    CACHE_NORMALIZED_READS: gl.constexpr = not TWO_READERS or (
+        STAGE_READER_GRADS and wr_input_residual_desc.dtype == gl.bfloat16 and WR_NUM_STREAMS > 1
+    )
     STASH_SHARED: gl.constexpr = TILE_PAIRS and wr_update_grad_stash is None
     stash = None
     if STASH_SHARED:
@@ -1076,13 +996,13 @@ def _backward_body(
     while tl.condition(row_tile < TOTAL_TILES, disable_licm=True):
         tag = row_tile + 1
         handoff = rmsnorm_projection_handoff + row_tile * BLOCK
-        arrival_hint = handoff  # int32 counter in the low half of header word 0.
+        arrivals = handoff.to(gl.pointer_type(gl.int32))  # Low half of header word 0.
         next_tile_word = handoff + 1
         projection_words = handoff + 16
         rr = row_tile * 16 + rr0
 
-        # The group leader claims the next row tile, publishes it in this tile's word and
-        # warms the claimed tile's block in L2 (its zeroed lines are long evicted by now).
+        # The leader publishes the next tile for the whole group. MXFP8 needs consecutive
+        # pairs of 16-row tiles, so only the odd tile claims a new pair.
         if column_tile == 0:
             if TILE_PAIRS:
                 claimed = row_tile + 1
@@ -1091,44 +1011,47 @@ def _backward_body(
             else:
                 claimed = GROUPS + gl.atomic_add(row_tile_counter, 1, sem="relaxed")
             _publish_word(next_tile_word, claimed, tag, 127)
-            block = rmsnorm_projection_handoff + claimed * BLOCK
-            _prefetch_warp_rows(block, (claimed < TOTAL_TILES).to(gl.int32), 0, 0, BLOCK * 8)
 
         # Wait for column half zero only; half one is awaited inside the reader phase.
-        mbarrier.wait(copy_barrier, iteration & 1, deps=copy_deps)
+        mbarrier.wait(copy_barriers[0], iteration & 1, deps=copy_deps)
         _sync()
 
         # Reader phase: x = sum_s beta t R_s + q u, z = r x, p = sum(dy gamma z) / H per reader.
         reader_inv_rms = ()
         for reader in gl.static_range(NUM_READERS):
-            reader_inv_rms += (gl.load(rmsnorm_inv_rms_for_bwd[reader] + rr, rr < M, 0),)
-        alphas, mixes = ((),) * NUM_READERS, (0.0,) * NUM_READERS
-        for s in gl.static_range(WR_NUM_STREAMS):
-            retain = _pick(cs, coefficient, WR_NUM_STREAMS + s) if HAS_RETENTION else 1.0
-            write = _pick(cs, coefficient, s)
-            new_alphas, new_mixes = (), ()
-            for reader in gl.static_range(NUM_READERS):
-                beta = _pick(cs, coefficient, (2 + reader) * WR_NUM_STREAMS + s)
-                new_alphas += (alphas[reader] + (beta * retain,),)
-                new_mixes += (gl.fma(beta, write, mixes[reader]),)
-            alphas, mixes = new_alphas, new_mixes
+            reader_inv_rms += (gl.load(rmsnorm_inv_rms_for_bwd[reader] + rr),)
+        # Both column halves and gradient phases use the same folded WR coefficients.
+        # Compute them once per row tile so they need no registers between tiles.
+        writes, retains = (), ()
+        for stream in gl.static_range(WR_NUM_STREAMS):
+            writes += (gl.load(wr_coefficients_for_bwd + stream),)
+            retain = (
+                gl.load(wr_coefficients_for_bwd + WR_NUM_STREAMS + stream) if HAS_RETENTION else 1.0
+            )
+            retains += (retain,)
+        alphas, mixes = (), ()
+        for reader in gl.static_range(NUM_READERS):
+            reader_alphas, reader_mix = (), 0.0
+            for stream in gl.static_range(WR_NUM_STREAMS):
+                beta = gl.load(wr_coefficients_for_bwd + (2 + reader) * WR_NUM_STREAMS + stream)
+                reader_alphas += (beta * retains[stream],)
+                reader_mix = gl.fma(beta, writes[stream], reader_mix)
+            alphas += (reader_alphas,)
+            mixes += (reader_mix,)
+        cached_reads = ()
         projections = (gl.full((16, 128), 0, gl.float32, L),) * NUM_READERS
         for part in gl.static_range(2):
             if part == 1:
                 mbarrier.wait(copy_barriers[1], iteration & 1, deps=copy_deps)
             cols = (cc + part * 128)[None, :]
-            mask = _in_range(rr[:, None], cols, M, H)
+            mask = cols < H if H % 256 else None
             u = _widen_bf16(update_shared.slice(part * 16, 16).load(L))
-            xs = (gl.full((16, 128), 0, gl.float32, L),) * NUM_READERS
-            for s in gl.static_range(WR_NUM_STREAMS):
-                rv = _load_residual(residuals, cols, part, s, H)
-                new_xs = ()
-                for reader in gl.static_range(NUM_READERS):
-                    new_xs += (_fma2(alphas[reader][s], rv, xs[reader]),)
-                xs = new_xs
+            normalized = _normalized_reads(
+                residuals, cols, part, alphas, mixes, u, reader_inv_rms, H
+            )
             new_projections = ()
             for reader in gl.static_range(NUM_READERS):
-                z = _mul2(_fma2(mixes[reader], u, xs[reader]), reader_inv_rms[reader][:, None])
+                z = normalized[reader]
                 dy = _load_rmsnorm_output_grad(
                     rmsnorm_output_grads,
                     reader_grad_tile,
@@ -1145,9 +1068,11 @@ def _backward_body(
                     rmsnorm_gamma_grad_partials[reader] + row_tile * H + cc + part * 128
                 )
                 gl.store(
-                    gamma_partials, gl.sum(dy * z, 0), (row_tile * 16 < M) & (cc + part * 128 < H)
+                    gamma_partials, gl.sum(dy * z, 0), (cc + part * 128 < H) if H % 256 else None
                 )
             projections = new_projections
+            if CACHE_NORMALIZED_READS:
+                cached_reads += (normalized,)
         # Publish this CTA's projection partials. In SliceLayout(1, L) each row sum is
         # replicated over tid bits 0-2 and 5-6; replica zero publishes.
         for reader in gl.static_range(NUM_READERS):
@@ -1159,30 +1084,34 @@ def _backward_body(
             )
 
         gl.barrier()
-        _arrive_hint(arrival_hint)
-        _prefetch(wr_output_residual_grad, row_tile, column_tile, M, H, WR_NUM_STREAMS)
+        gl.atomic_add(arrivals, 1, sem="relaxed")
+        _prefetch_carry(wr_output_residual_grad, row_tile, column_tile, H, WR_NUM_STREAMS)
+
         # Finish the projection: sum the width participants' partials.
         PL: gl.constexpr = BlockedLayout([1, 2], [4, 8], [4, 1], [1, 0])
         PROJECTION_COLS: gl.constexpr = triton.next_power_of_2(CTAS_PER_GROUP)
         pcc = gl.arange(0, PROJECTION_COLS, layout=gl.constexpr(SliceLayout(0, PL)))
         prr = gl.arange(0, 16, layout=gl.constexpr(SliceLayout(1, PL)))
-        partial_valid = (prr[:, None] >= 0) & (pcc[None, :] < CTAS_PER_GROUP)
+        partial_valid = pcc[None, :] < CTAS_PER_GROUP
         # Padding columns read the zero word, expect tag 0 and contribute +0.
         partial_tag = gl.where(partial_valid, tag, 0)
-        _await_hint(arrival_hint, CTAS_PER_GROUP)
-        # ld.volatile is relaxed.sys: morally strong with the producers' stores.
+        # Poll one counter to reduce traffic while peers are still working. A relaxed
+        # arrival can precede its stores, so every word still needs its own tag check.
+        while gl.load(arrivals, volatile=True) < CTAS_PER_GROUP:
+            pass
         next_word = gl.load(next_tile_word, volatile=True)
-        words0 = projection_words + _partial_offset(0, prr[:, None], pcc[None, :], CTAS_PER_GROUP)
-        words1 = words0 + 16 * CTAS_PER_GROUP  # Second reader's words follow the first's.
-        w0 = gl.load(words0, partial_valid, 0, volatile=True)
-        w1 = gl.load(words1, partial_valid, 0, volatile=True) if TWO_READERS else w0
-        next_rp = _verify_word(next_word, next_tile_word, tag).to(gl.int32)
-        # Each thread verifies its own copies (the layout may replicate words across threads).
-        w0 = _verify_word(w0, words0, partial_tag)
-        w1 = _verify_word(w1, words1, partial_tag) if TWO_READERS else w0
+        # Issue all readers' loads before polling the tags on this thread's copies.
+        partial_words = ()
         for reader in gl.static_range(NUM_READERS):
-            partial = (w1 if reader else w0).to(gl.int32).to(gl.float32, bitcast=True)
-            local_projection.index(reader).store(gl.sum(partial, 1))
+            pointer = projection_words + _partial_offset(
+                reader, prr[:, None], pcc[None, :], CTAS_PER_GROUP
+            )
+            partial_words += ((gl.load(pointer, partial_valid, 0, volatile=True), pointer),)
+        next_rp = _verify_word(next_word, next_tile_word, tag)
+        for reader in gl.static_range(NUM_READERS):
+            word, pointer = partial_words[reader]
+            bits = _verify_word(word, pointer, partial_tag)
+            local_projection.index(reader).store(gl.sum(bits.to(gl.float32, bitcast=True), 1))
         gl.barrier()
 
         if next_rp < TOTAL_TILES:
@@ -1192,49 +1121,46 @@ def _backward_body(
             mbarrier.expect(copy_barriers[1], HALF_BYTES)
 
         # Gradient phase: dx = r * (dz - z * p); per stream dR = t * dR + sum alpha * dx and du.
-        # Two readers start transfers first; one reader releases each slice after its
-        # controller reductions.
+        # Without spare reader buffers, two readers hold the first residual slices in
+        # registers so their shared memory can receive the incoming gradients.
         OUTPUT_CACHE: gl.constexpr = ".cs" if not TWO_READERS else ""
-        HELD: gl.constexpr = min(
-            2, WR_NUM_STREAMS
-        )  # predecessor slices read before the first barrier
-        # Two readers skip the carry mask when every scheduled element is in range.
-        MASKED: gl.constexpr = not TWO_READERS or H % 256 != 0
+        HELD: gl.constexpr = min(2, WR_NUM_STREAMS) if TWO_READERS and not EARLY_CARRY else 0
         prefetch_active = next_rp < TOTAL_TILES
-        COLUMN_SLOTS: gl.constexpr = gl.cdiv(H, 256) if PAIRED else gl.cdiv(H, 128)
-        stride = gl.cdiv(M, 16) * COLUMN_SLOTS * 8  # between controller partial planes
+        COLUMN_SLOTS: gl.constexpr = gl.cdiv(H, 256 if PAIRED else 128)
+        stride = TOTAL_TILES * COLUMN_SLOTS * 8  # between controller partial planes
         # Planes: write and retention per stream, each reader's read per stream, then raw b.
         READ_PLANE: gl.constexpr = (1 + HAS_RETENTION) * WR_NUM_STREAMS
         U_PLANE: gl.constexpr = (1 + HAS_RETENTION + NUM_READERS) * WR_NUM_STREAMS
         for part in gl.static_range(2):
             cols = (cc + part * 128)[None, :]
             rows = rr[:, None]
-            mask = _in_range(rows, cols, M, H)
+            mask = cols < H if H % 256 else None
             offset = rows * H + cols
             column_slot = column_tile if PAIRED else column_tile * 2 + part
             controller_row = (
                 wr_controller_grad_partials + (row_tile * COLUMN_SLOTS + column_slot) * 8
             )
-            valid = (row_tile * 16 < M) & (column_tile * 2 + part < gl.cdiv(H, 128))
-            # Half one's paired store also covers a half zero whose half one lies past H.
-            store_valid = (row_tile * 16 < M) if PAIRED else valid
-            at = (controller_row, stride, valid if H % 256 else True)
+            valid = (column_tile * 2 + part < gl.cdiv(H, 128)) if H % 256 else True
+            # Paired halves share a slot even when only the first half lies inside H.
+            store_valid = True if PAIRED else valid
+            at = (controller_row, stride, valid)
             at += (shares,) if PAIRED else ()
             refill = (row_tile, next_rp, prefetch_active, copy_barriers[part])
             # One dR row pointer per slice; stream offsets become store immediates.
             residual_grad_rows = wr_input_residual_grad + (rows * (WR_NUM_STREAMS * H) + cols)
 
-            joint_coefficients = ()
-            for i in gl.static_range(4 * WR_NUM_STREAMS):
-                joint_coefficients += (_pick(cs, coefficient, i),)
-
             queued = ()
             u = _widen_bf16(update_shared.slice(part * 16, 16).load(L))
-            incoming_zero = _load_carry_zero(
-                wr_output_residual_grad, rows, cols, M, H, WR_NUM_STREAMS, MASKED
-            )
+            # Stream zero arrives via a global load. TMA stages the other streams.
+            carry_ptr = wr_output_residual_grad + rows * (WR_NUM_STREAMS * H) + cols
+            incoming_zero = _widen_bf16(gl.load(carry_ptr, mask, 0 if mask is not None else None))
+            if CACHE_NORMALIZED_READS:
+                normalized = cached_reads[part]
+            else:
+                normalized = _normalized_reads(
+                    residuals, cols, part, alphas, mixes, u, reader_inv_rms, H
+                )
             dxs = ()
-            update_mixes = ()
             for reader in gl.static_range(NUM_READERS):
                 dy = _load_rmsnorm_output_grad(
                     rmsnorm_output_grads,
@@ -1248,30 +1174,18 @@ def _backward_body(
                 gamma = rmsnorm_gamma_tile.slice(reader * 256 + part * 128, 128).load(_COLUMNS)[
                     None, :
                 ]
-                p = gl.gather(local_projection.index(reader).load(_ROWS), rr0, 0)[:, None]
-                r = gl.gather(reader_inv_rms[reader], rr0, 0)[:, None]
+                p = local_projection.index(reader).load(_ROWS)[:, None]
+                r = reader_inv_rms[reader][:, None]
                 # Packed multiplies round every product exactly like scalar ones.
                 dz = _mul2(dy, gamma)
-                x = gl.full((16, 128), 0, gl.float32, L)
-                update_mix = 0.0
-                for s in gl.static_range(WR_NUM_STREAMS):
-                    R_prev = _load_residual(residuals, cols, part, s, H)
-                    beta = joint_coefficients[(2 + reader) * WR_NUM_STREAMS + s]
-                    retain = joint_coefficients[WR_NUM_STREAMS + s] if HAS_RETENTION else 1.0
-                    x = _fma2(beta * retain, R_prev, x)
-                    update_mix = gl.fma(beta, joint_coefficients[s], update_mix)
-                x = _fma2(update_mix, u, x)
-                dxs += (_mul2(_fma2(_mul2(x, -r), p, dz), r),)
-                update_mixes += (update_mix,)
+                minus_z = -normalized[reader]
+                dxs += (_mul2(_fma2(minus_z, p, dz), r),)
 
-            if EARLY_CARRY:
-                _refill(carry_loads, (), refill, part)
-            if not TWO_READERS:
-                for reader in gl.static_range(NUM_READERS):
-                    queued = _defer(queued, u, dxs[reader], U_PLANE + reader, at, part)
             du = gl.full((16, 128), 0, gl.float32, L)
-
-            if TWO_READERS:
+            if EARLY_CARRY:
+                # Only the first S - 1 reader slots hold carries. Refill the rest immediately.
+                _refill(carry_loads, reader_copies[len(carry_loads) :], refill, part)
+            elif HELD > 0:
                 # Held slices stay in registers, so their refills and the next dy/U start now.
                 held = ()
                 for first in gl.static_range(HELD):
@@ -1280,19 +1194,17 @@ def _backward_body(
                 _refill(carry_loads[:HELD], released + reader_copies, refill, part)
 
             for s in gl.static_range(WR_NUM_STREAMS):
-                if TWO_READERS and s < HELD:
+                if s < HELD:
                     R_prev_s = held[s]
                 else:
                     R_prev_s = _load_residual(residuals, cols, part, s, H)
-                # Stream s's own release: before its controller reductions for two readers past
-                # HELD, after them for one reader.
                 carry = carry_loads[s : s + 1]
                 last_slice = residual_copies[s : s + 1] if s + 1 == WR_NUM_STREAMS else ()
-                if TWO_READERS and s >= HELD:
+                if HELD > 0 and s >= HELD:
                     _refill(carry, last_slice, refill, part)
-                w = joint_coefficients[s]
-                t = joint_coefficients[WR_NUM_STREAMS + s] if HAS_RETENTION else 1.0
-                if TWO_READERS and s == 0:
+                w = writes[s]
+                t = retains[s]
+                if s == 0:
                     for reader in gl.static_range(NUM_READERS):
                         queued = _defer(queued, u, dxs[reader], U_PLANE + reader, at, part)
                 # Raw a[r, s] = sum(Rprev_s * dx_r); the final reduction forms t * a + w * b.
@@ -1305,60 +1217,45 @@ def _backward_body(
                         at,
                         part,
                     )
-                if EARLY_CARRY and prefetch_active:
-                    # Slice s goes straight to the next tile; so does the dy/U slice whose
-                    # carry the previous stream consumed.
-                    _sync()
-                    _copy_tiles((residual_copies[s],), next_rp, copy_barriers[part], part)
+                if EARLY_CARRY:
+                    # Refill each residual as soon as its controller partials are ready.
+                    # Stream s - 1 has also finished using its borrowed reader slot.
+                    released = (residual_copies[s],)
                     if s > 1:
-                        _copy_tiles((reader_copies[s - 2],), next_rp, copy_barriers[part], part)
-                if (
-                    not TWO_READERS
-                    and not EARLY_CARRY
-                    and (s + 1 < WR_NUM_STREAMS or prefetch_active)
-                ):
-                    _sync()
-                    if s + 1 < WR_NUM_STREAMS:
-                        _copy_carry(carry_loads[s], row_tile, part)
-                    else:
-                        _copy_tiles(last_slice, next_rp, copy_barriers[part], part)
-                    if s > 0 and prefetch_active:
-                        # The previous stream's consumed carry slice (or dy/U) for the next tile.
-                        deferred = reader_copies if s == 1 else (residual_copies[s - 2],)
-                        _copy_tiles(deferred, next_rp, copy_barriers[part], part)
+                        released += (reader_copies[s - 2],)
+                    _refill((), released, refill, part)
+                elif not TWO_READERS:
+                    # Reuse the preceding carry slot for the next tile once it is free.
+                    released = last_slice
+                    if s > 0:
+                        released += reader_copies if s == 1 else (residual_copies[s - 2],)
+                    _refill(carry, released, refill, part)
 
                 if s == 0:
                     incoming_dR_s = incoming_zero
                 else:
                     copy, barrier = carry_loads[s - 1]
                     tile = copy[1]
-                    mbarrier.wait(barrier, part & 1, deps=(tile,))
+                    mbarrier.wait(barrier, part, deps=(tile,))
                     incoming_dR_s = _widen_bf16(tile.slice(part * 16, 16).load(L))
-                if TWO_READERS and s > 0 and prefetch_active:
-                    # Release the consumed carry slice to the next tile's predecessor s - 1.
-                    _sync()
-                    _copy_tiles((residual_copies[s - 1],), next_rp, copy_barriers[part], part)
+                if HELD > 0 and s > 0:
+                    # The incoming gradient occupied the preceding residual slot.
+                    _refill((), (residual_copies[s - 1],), refill, part)
+                if H % 256:
+                    # A TMA load past H can read the next stream. Mask before any products.
+                    incoming_dR_s = gl.where(cols < H, incoming_dR_s, 0)
                 if HAS_RETENTION:
                     queued = _defer(queued, incoming_dR_s, R_prev_s, WR_NUM_STREAMS + s, at, part)
-                if H % 256:
-                    incoming_dR_s = gl.where(cols < H, incoming_dR_s, 0)
                 # Differentiate the rounded folded coefficients alpha = FP32(beta * t).
                 d_previous = _mul2(t, incoming_dR_s) if HAS_RETENTION else incoming_dR_s
                 for reader in gl.static_range(NUM_READERS):
-                    alpha = joint_coefficients[(2 + reader) * WR_NUM_STREAMS + s] * t
+                    alpha = alphas[reader][s]
                     d_previous = _fma2(alpha, dxs[reader], d_previous)
 
-                if (
-                    not TWO_READERS
-                    and not EARLY_CARRY
-                    and s + 1 == WR_NUM_STREAMS
-                    and prefetch_active
-                ):
-                    _sync()
-                    # Start the next tile into the consumed column half (the last stream's slice;
-                    # earlier ones went out at the following stream's release barrier).
+                if not TWO_READERS and not EARLY_CARRY and s + 1 == WR_NUM_STREAMS:
+                    # The final carry just released the last slot.
                     pending = reader_copies if s == 0 else (residual_copies[s - 1],)
-                    _copy_tiles(pending, next_rp, copy_barriers[part], part)
+                    _refill((), pending, refill, part)
 
                 d_previous = d_previous.to(wr_input_residual_grad.dtype.element_ty)  # RN for BF16
                 if TMA_STORE:
@@ -1377,17 +1274,18 @@ def _backward_body(
                     _store_partial(queued[k][0], queued[k][1], store_valid)
                 queued = ()
 
-            if EARLY_CARRY:
-                _refill((), reader_copies[max(0, WR_NUM_STREAMS - 2) :], refill, part)
+            if EARLY_CARRY and WR_NUM_STREAMS > 1:
+                # The final stream just released the last borrowed slot.
+                _refill((), (reader_copies[WR_NUM_STREAMS - 2],), refill, part)
             for reader in gl.static_range(NUM_READERS):
-                du = _fma2(update_mixes[reader], dxs[reader], du)
+                du = _fma2(mixes[reader], dxs[reader], du)
 
+            # Both producer formats use the same BF16-rounded update gradient.
+            du = _round_bf16(du)
             du_column = column_tile * 256 + part * 128
             if wr_update_grad_bf16_desc is not None:
                 slot = out_shared.slice((part * RING + WR_NUM_STREAMS) % 2 * 16, 16)
-                _tma_store(
-                    wr_update_grad_bf16_desc, slot, du.to(gl.bfloat16), row_tile * 16, du_column
-                )
+                _tma_store(wr_update_grad_bf16_desc, slot, du, row_tile * 16, du_column)
             elif wr_update_grad_bf16 is not None:
                 gl.store(wr_update_grad_bf16 + offset, du, mask, cache_modifier=OUTPUT_CACHE)
             if TILE_PAIRS:  # a global stash slot is rebuilt here: kept live, it costs registers

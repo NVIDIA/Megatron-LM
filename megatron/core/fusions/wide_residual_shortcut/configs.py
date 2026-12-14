@@ -307,7 +307,9 @@ def get_backward_knobs(m, h, streams, readers=1, *, grid="auto", bf16=False, sec
     # A CTA stages 16 rows by 256 features, including a two-byte branch update per feature.
     # Six-stream tiles leave the reader gradients in global memory.
     shared_bytes = 4096 * ((2 if bf16 else 4) * streams + reader_grad_bytes + 2) + 3000
-    ctas_per_sm = min(SM_SHARED_BYTES // shared_bytes, 4 if readers == 1 or streams == 1 else 3)
+    # Two readers on multiple FP32 streams need more registers for their gradients.
+    max_ctas = 4 if readers == 1 or streams == 1 else (3 if bf16 else 2)
+    ctas_per_sm = min(SM_SHARED_BYTES // shared_bytes, max_ctas)
     if grid == "auto":
         ctas_per_group = _cdiv(h, 256)
         grid = min(_cdiv(m, 16), max(1, ctas_per_sm * SMS // ctas_per_group)) * ctas_per_group

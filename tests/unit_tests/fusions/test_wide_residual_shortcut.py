@@ -615,6 +615,18 @@ def test_native_backward_input_dtypes(reader_dtypes):
 
 
 @REQUIRES_FUSED_BACKWARD
+def test_retention_gradient_masks_the_next_stream():
+    """A partial TMA tile can reach into the next stream, whose carry may be nonfinite."""
+    hidden = 96
+    _, (saved, previous, dys, carry) = backward_args(inputs(3, 1, hidden, 64))
+    expected = bwd(saved, previous, dys, carry)[3]
+    carry[:, 2 * hidden :] = torch.nan
+    retain_grad = bwd(saved, previous, dys, carry)[3]
+    assert torch.equal(retain_grad[:2], expected[:2])
+    assert retain_grad[2].isnan()
+
+
+@REQUIRES_FUSED_BACKWARD
 @pytest.mark.parametrize("streams", [3, 6])
 def test_backward_gradient_views(streams):
     _, (saved, previous, (a, b), carry) = backward_args(inputs(streams, 2, 128, 64), streams)
@@ -1483,7 +1495,7 @@ def test_reads_feed_every_declared_linear_from_one_column_take(monkeypatch, form
         (2, 2, 160, 96, BF16, ("bf16", "mxfp8")),
         (3, 2, 4096, 2048, F32, ("bf16", "mxfp8")),
         (1, 2, 2592, 2080, BF16, ("mxfp8",)),
-        (3, 2, 2048, 2048, BF16, ("mxfp8", "mxfp8")),  # dR alone through the TMA store ring
+        (3, 2, 8192, 8192, BF16, ("mxfp8", "mxfp8")),  # keep both normalized reads for backward
     ],
 )
 @pytest.mark.parametrize("compact", [False, True])
