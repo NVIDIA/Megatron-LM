@@ -654,8 +654,10 @@ def test_qk_l2_norm_is_row_count_invariant_and_matches_fla_formula():
     # FLA's formula: y = x / sqrt(sum x^2 + eps) in FP32, gradient from the rounded output.
     x = big.detach().float()
     ref = (x / torch.sqrt((x * x).sum(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
-    torch.testing.assert_close(y_big, ref, rtol=0, atol=2 ** -8)
+    torch.testing.assert_close(y_big, ref, rtol=0, atol=2**-8)
     y = y_big.detach().float()
     rstd = 1.0 / torch.sqrt((x * x).sum(-1, keepdim=True) + 1e-6)
-    ref_dx = (dy.float() * rstd - (dy.float() * y).sum(-1, keepdim=True) * y * rstd).to(torch.bfloat16)
+    ref_dx = (dy.float() * rstd - (dy.float() * y).sum(-1, keepdim=True) * y * rstd).to(
+        torch.bfloat16
+    )
     torch.testing.assert_close(dx_big, ref_dx, rtol=2e-2, atol=2e-2)
