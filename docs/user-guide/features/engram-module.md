@@ -53,3 +53,9 @@ Engram with the same weights.
 ```bash
 torchrun --standalone --nproc-per-node=2 -m tests.functional_tests.test_cases.common.engram_ep
 ```
+
+The DeepSeek V4.1 variant uses the same tokenizer map and a gated projection.
+Call `self.engram(hidden_states, input_ids, add_to_hidden_states=True)` to add
+the residual in FP32 with a single final cast.
+
+To import pretrained DeepSeek V4.1 weights, follow the [Engram checkpoint guide](deepseek-v41-engram-weights.md).
