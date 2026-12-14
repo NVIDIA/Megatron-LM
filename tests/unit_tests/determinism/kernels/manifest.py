@@ -1561,6 +1561,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         exempt_reason="bincount counts integer owner ids; table rows move through all_to_all, "
         "index_select and index_copy_ without arithmetic: exact regardless of order.",
     ),
+    # ---------------------------------------------------------------- MemT-1.0-Pro (megatron.bridge)
+    KernelEntry(
+        name="memt_gdn2_triton_scan",
+        sources=("megatron/bridge/models/memt/modeling/kernels/triton_scan.py",),
+        tests=(K + "test_memt_kernels.py",),
+        kind="triton",
+        notes="Block-parallel WY preparation, forward chunk scan, bounded-workspace recompute, "
+        "reverse scan, and batched-GEMM backward for MemT-1.0-Pro stable GDN2 / GDN2 memory. "
+        "No atomics; replay covers forward readout, final state, and all input gradients in "
+        "BF16 and FP32 across stable_gdn2 and gdn2 modes.",
+    ),
 )
 
 
