@@ -81,6 +81,23 @@ def _apply(tmp_path, pattern, layer_ids=(2,), enable_mhc_connections=False):
     )
 
 
+def test_hybrid_config_round_trip_rebuilds_engram_state(tmp_path):
+    from megatron.training.models.base import ModelConfig
+
+    model = _hand_assembled_model_config(tmp_path)
+    saved = model.as_dict()
+    fields = saved["engram_config"]
+    assert "tokenizer_remap" not in fields
+    assert "table_sizes_by_layer" not in fields
+
+    for legacy in (False, True):
+        if legacy:
+            fields.update(tokenizer_remap=None, table_sizes_by_layer={})
+        restored = ModelConfig.from_dict(saved).engram_config
+        assert restored.table_sizes_by_layer == model.engram_config.table_sizes_by_layer
+        assert torch.equal(restored.tokenizer_remap, model.engram_config.tokenizer_remap)
+
+
 def _transformer_config(**overrides):
     # The local backend agrees with the NVTE attention env vars that conftest sets for every test.
     values = dict(
