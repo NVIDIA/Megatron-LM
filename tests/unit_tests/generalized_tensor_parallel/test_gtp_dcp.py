@@ -2406,15 +2406,21 @@ class TestGtpDcpHelper:
         )
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.usefixtures("run_config")
 @pytest.mark.parametrize(
-    "saved_placement,loaded_placement",
-    [("whole_matrix", "row_shard"), ("row_shard", "whole_matrix")],
+    "saved_placement,loaded_placement,singleton_local_shards",
+    [
+        ("whole_matrix", "row_shard", False),
+        ("row_shard", "whole_matrix", False),
+        ("whole_matrix", "row_shard", True),
+        ("row_shard", "whole_matrix", True),
+    ],
 )
 def test_whole_matrix_restart_across_placements(
-    tmp_path_dist_ckpt, monkeypatch, saved_placement, loaded_placement
+    tmp_path_dist_ckpt, monkeypatch, saved_placement, loaded_placement, singleton_local_shards
 ):
-    """Both layouts save the same global expert tensors (incl. expert-DP=2 replicas)."""
+    """Both layouts save the same global SwiGLU expert tensors (standard & singleton keys)."""
     from megatron.core import dist_checkpointing
     from megatron.core.utils import unwrap_model
     from tests.unit_tests.dist_checkpointing import TempNamedDir
@@ -2429,13 +2435,19 @@ def test_whole_matrix_restart_across_placements(
         pytest.skip("requires four ranks")
     _requires_mxfp8()
     monkeypatch.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")
-    opt_meta = {"distrib_optim_sharding_type": "fully_reshardable"}
+    ckpt_meta = {"singleton_local_shards": singleton_local_shards}
+    opt_meta = {
+        "distrib_optim_sharding_type": "fully_reshardable",
+        "singleton_local_shards": singleton_local_shards,
+    }
     Utils.initialize_distributed()
     with TempNamedDir(tmp_path_dist_ckpt / "gtp_whole_matrix_restart", sync=True) as checkpoint:
         with _owner_harness() as harness:
-            harness._run_test_helper(1, "mxfp8", num_steps=2, **_case_kwargs(saved_placement, 1))
+            harness._run_test_helper(
+                1, "mxfp8", num_steps=2, swiglu=True, **_case_kwargs(saved_placement, 1)
+            )
             saved = _expert_state(harness)
-            model_sd = unwrap_model(harness.model).sharded_state_dict()
+            model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
             dist_checkpointing.save(
                 {
                     "model": model_sd,
@@ -2447,8 +2459,10 @@ def test_whole_matrix_restart_across_placements(
             expected = _expert_state(harness)
 
         with _owner_harness() as harness:
-            harness._run_test_helper(1, "mxfp8", num_steps=0, **_case_kwargs(loaded_placement, 1))
-            model_sd = unwrap_model(harness.model).sharded_state_dict()
+            harness._run_test_helper(
+                1, "mxfp8", num_steps=0, swiglu=True, **_case_kwargs(loaded_placement, 1)
+            )
+            model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
             state = dist_checkpointing.load(
                 {
                     "model": model_sd,

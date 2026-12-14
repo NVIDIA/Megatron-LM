@@ -2079,6 +2079,7 @@ def test_te_row_parallel_linear_batch_invariant_replays(tp, shards, sequence_par
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.usefixtures("run_config")
 @pytest.mark.parametrize("mode", ["padded", "one_shot_rs", "symmetric_buffers"])
 def test_whole_matrix_lm_loss(mode, monkeypatch):
