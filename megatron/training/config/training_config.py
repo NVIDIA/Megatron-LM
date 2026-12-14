@@ -838,6 +838,8 @@ class CheckpointConfig:
     `_extra_state` are persisted, preserving the previous behavior. Older checkpoints load
     unchanged either way."""
 
+    save_rng_state_per_dp_rank: bool = False
+    """Save distinct RNG states for data-parallel ranks whose runtime RNG streams can diverge."""
     custom_manager_class: str | None = None
     """Fully qualified class name for a custom CheckpointManager implementation.
     When set, checkpoint operations will instantiate and delegate to this class instead of the default
