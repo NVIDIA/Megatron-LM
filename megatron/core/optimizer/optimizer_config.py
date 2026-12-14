@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import fnmatch
 import logging
@@ -802,6 +802,9 @@ class OptimizerConfig:
             )
 
         if self.optimizer_cpu_offload:
+            assert (
+                not ddp_config.fp4_param_gather
+            ), "Optimizer CPU offload is not supported with `--fp4-param-gather`."
             assert not ddp_config.fp8_param_gather or self.fp8_recipe == "delayed", (
                 "When `--fp8-param-gather` is enabled, the optimizer cpu offload "
                 "must be used in conjunction with `--fp8-recipe delayed`."

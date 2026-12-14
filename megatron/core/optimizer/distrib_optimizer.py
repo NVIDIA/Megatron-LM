@@ -541,6 +541,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                     # Generate sharded model param.
                     if cls._quantized_param_lacks_flat_view(model_param, config.fp8_recipe):
+                        if config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                            raise ValueError(
+                                "Quantized parameters without a flat view (e.g. non-delayed FP8, "
+                                "MXFP8, NVFP4, or grouped quantized tensors) are not supported "
+                                "with `use_precision_aware_optimizer_no_fp8_or_ds_fp8` (including "
+                                "`optimizer_cpu_offload` / `HybridDeviceOptimizer`). Disable "
+                                "`optimizer_cpu_offload` or use BF16/FP16 model parameters "
+                                "(or delayed-scaling non-grouped FP8)."
+                            )
                         # MXFP8Tensor, BlockwiseQTensor, grouped quantized tensors, and NVFP4Tensor
                         # don't support view(-1): it would dequantize the whole tensor.
                         shard_model_param = None
