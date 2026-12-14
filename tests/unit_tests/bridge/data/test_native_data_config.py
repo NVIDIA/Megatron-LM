@@ -493,6 +493,37 @@ def test_short_native_batches_broadcast_and_flatten(tmp_path, packed):
         assert flattened["cu_seqlens"][0, -1].item() == mbs * width
 
 
+@pytest.mark.parametrize("extension", ["npy", "idx.parquet"])
+def test_supplied_offline_pack_loads_without_metadata(tmp_path, extension):
+    """Supplied packs need no packing metadata unless pad_cu_seqlens reads it."""
+    import numpy as np
+
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+
+    row = {"input_ids": [1, 2, 3, 4, 5], "loss_mask": [1] * 5, "seq_start_id": [0]}
+    path = tmp_path / f"train.{extension}"
+    if extension == "npy":
+        np.save(path, [row])
+    else:
+        write_packed_parquet([row], path)
+    config = GPTSFTDatasetConfig(
+        dataset_root=str(tmp_path),
+        seq_length=16,
+        enable_offline_packing=True,
+        offline_packing_specs=PackedSequenceSpecs(
+            packed_sequence_size=16, packed_train_data_path=str(path), pad_seq_to_mult=None
+        ),
+        do_validation=False,
+        do_test=False,
+    )
+    assert config.offline_packing_specs.packed_metadata_path is None
+    tokenizer = SimpleNamespace(eos_id=0, eod=0, pad_id=0)
+    train, _, _ = config.build_datasets(DatasetBuildContext(1, 0, 0, tokenizer=tokenizer))
+    batch = config.collate_batch(train, [train[0]])
+    assert batch["tokens"].tolist() == [[1, 2, 3, 4] + [0] * 12]
+    assert batch["labels"][0, :4].tolist() == [2, 3, 4, 5]
+
+
 def test_hf_rewrite_invalidates_external_jsonl_indexes(tmp_path, monkeypatch):
     from megatron.bridge.data.builders import gpt_sft
     from megatron.bridge.data.datasets.utils import _JSONLMemMapDataset, build_index_files

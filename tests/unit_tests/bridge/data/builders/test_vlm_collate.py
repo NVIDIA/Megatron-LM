@@ -131,6 +131,9 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(
     # the direct stock-factory checks below, independently of test execution order.
     from megatron.bridge.data.energon import base_energon_datamodule, prepare_webdataset
 
+    # Each distributed test rank reads its own two-sample dataset. Without a process group
+    # collection, Energon otherwise shards it over the whole world and leaves ranks empty.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     monkeypatch.setattr(
         "megatron.bridge.data.builders.energon.AutoProcessor.from_pretrained",
         Mock(return_value=object()),

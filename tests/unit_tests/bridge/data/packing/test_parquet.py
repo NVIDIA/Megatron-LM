@@ -126,11 +126,16 @@ def test_single_packed_sample_with_optional_alignment(tmp_path, extension):
 @pytest.mark.parametrize("add_eos", [False, True])
 @pytest.mark.parametrize("completion", ["answer", ""])
 def test_offline_packing_preserves_loss_with_shared_bos_eos(
-    tmp_path, alignment, extension, answer_only, add_eos, completion
+    tmp_path, monkeypatch, alignment, extension, answer_only, add_eos, completion
 ):
+    import torch
+
     from megatron.bridge.data.builders.gpt_sft import build_gpt_sft_split
     from megatron.bridge.data.packing.offline import prepare_gpt_sft_packed_data
 
+    # Each distributed test rank has its own source directory. The JSONL dataset otherwise
+    # indexes it on global rank 0 only and waits for the other ranks at barriers.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     tokenizer = SimpleNamespace(
         bos_id=0,
         eos_id=0,
