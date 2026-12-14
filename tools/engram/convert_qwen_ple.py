@@ -263,25 +263,29 @@ def convert_hf_ple_layers(
 @torch.no_grad()
 def load_bundle_into_engram(module, bundle: dict) -> None:
     """Copy a canonical bundle into an initialized Engram module (EP-local row slices)."""
+    dense = []
     for name in _DENSE_KEY_MAP.values():
         owner, attribute = name.rsplit(".", 1)
         parameter = getattr(getattr(module, owner.split(".")[0]), attribute)
         source = bundle[name]
         if parameter.shape != source.shape:
             raise ValueError(f"{name}: module {tuple(parameter.shape)} vs HF {tuple(source.shape)}")
-        parameter.copy_(source.to(parameter.dtype))
+        dense.append((parameter, source))
     if len(module.embedding.tables) != len(bundle["tables"]):
         raise ValueError(
             f"Table count mismatch: module {len(module.embedding.tables)} vs "
             f"bundle {len(bundle['tables'])}."
         )
     for table, source in zip(module.embedding.tables, bundle["tables"]):
-        if table.global_num_embeddings != source.shape[0]:
+        expected = (table.global_num_embeddings, table.embedding_dim)
+        if source.shape != expected:
             raise ValueError(
-                f"Table rows mismatch: module {table.global_num_embeddings} vs "
-                f"HF {source.shape[0]} - prime allocation differs."
+                f"Table shape mismatch: module {expected} vs HF {tuple(source.shape)}."
             )
-        table.weight.copy_(source[table.row_start : table.row_end].to(table.weight.dtype))
+    for parameter, source in dense:
+        parameter.copy_(source)
+    for table, source in zip(module.embedding.tables, bundle["tables"]):
+        table.load_rows(0, source[table.row_start : table.row_end])
 
 
 def main() -> None:
