@@ -332,7 +332,11 @@ class Engram(MegatronModule):
         )
         # The lookup is chosen once, before any table is allocated: the symmetric backend
         # checks its libraries here, so a missing one fails before a parameter exists.
-        make_lookup = select_engram_lookup(engram_config, row_group)
+        make_lookup = select_engram_lookup(
+            engram_config,
+            row_group,
+            full_iteration=getattr(config, "cuda_graph_impl", None) == "full_iteration",
+        )
         self.embedding = EPShardedMultiTableEmbedding(
             config=config,
             table_sizes=table_sizes,
