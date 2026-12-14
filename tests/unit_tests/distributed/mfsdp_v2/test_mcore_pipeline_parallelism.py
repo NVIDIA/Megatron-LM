@@ -3,7 +3,6 @@
 """Pipeline-parallel MCore model tests for MFSDP v2."""
 
 import copy
-import re
 
 import pytest
 import torch
@@ -69,10 +68,6 @@ def test_tied_embedding_gradients_match_unpipelined_model(process_group_collecti
         share_embeddings_and_output_weights=True,
         pg_collection=reference_pg_collection,
     ).cuda()
-
-    # Each stage starts from the reference's weights: the first stage holds the embedding and
-    # layers 0-1, and the last stage holds layers 2-3, the final norm and a copy of the embedding
-    # as its output layer.
     stage = HybridModel(
         config=config,
         hybrid_stack_spec=hybrid_stack_spec,
@@ -85,19 +80,18 @@ def test_tied_embedding_gradients_match_unpipelined_model(process_group_collecti
         share_embeddings_and_output_weights=True,
         pg_collection=pg_collection,
     ).cuda()
-    reference_state = reference.state_dict()
-    layer_offset = 0 if first_stage else 2
+    # Start each stage from the reference's weights. The first stage holds the embedding and
+    # layers 0-1; the last stage holds layers 2-3, the final norm and its copy of the tied weight.
+    reference_layers = reference.decoder.layers[:2] if first_stage else reference.decoder.layers[2:]
+    for stage_layer, reference_layer in zip(stage.decoder.layers, reference_layers, strict=True):
+        stage_layer.load_state_dict(reference_layer.state_dict())
+    if first_stage:
+        stage.embedding.load_state_dict(reference.embedding.state_dict())
+    else:
+        stage.decoder.final_norm.load_state_dict(reference.decoder.final_norm.state_dict())
+        with torch.no_grad():
+            stage.output_layer.weight.copy_(reference.shared_embedding_or_output_weight())
 
-    def reference_key(key: str) -> str:
-        if key == "output_layer.weight":
-            return "embedding.word_embeddings.weight"
-        return re.sub(
-            r"^decoder\.layers\.(\d+)\.",
-            lambda match: f"decoder.layers.{int(match.group(1)) + layer_offset}.",
-            key,
-        )
-
-    stage.load_state_dict({key: reference_state[reference_key(key)] for key in stage.state_dict()})
     model = FullyShardedDataParallel(
         config=config,
         ddp_config=DistributedDataParallelConfig(
