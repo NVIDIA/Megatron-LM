@@ -171,8 +171,15 @@ def test_vision_language_attention_replays(monkeypatch, kind, layer_number):
         future = positions[None, :] > positions[:, None]
         mask = stack_gemma4_layer_masks(mask, future | padding)
 
+    # A full-key mask paired with a local KV shard must fail before TE dispatch.
+    # The same module must still replay exactly with the complete KV tensors.
+    q, k, v = _qkv()
+    if kind == "sliding":
+        with pytest.raises(ValueError, match="does not match local key length"):
+            module(q, k[: SEQ // 2], v[: SEQ // 2], mask, AttnMaskType.causal)
+
     _replay_or_skip(
         lambda q, k, v: module(q, k, v, mask, AttnMaskType.causal),
-        _qkv(),
+        (q, k, v),
         f"Gemma4TEDotProductAttention[vision-language,{kind}]",
     )
