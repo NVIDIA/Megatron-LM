@@ -8,7 +8,11 @@ import pytest
 import zmq
 
 from megatron.core.inference.headers import Headers
-from megatron.core.inference.inference_client import InferenceClient
+from megatron.core.inference.inference_client import (
+    InferenceClient,
+    InferenceRequestAborted,
+    InferenceRequestError,
+)
 from megatron.core.inference.sampling_params import SamplingParams
 
 pytestmark = pytest.mark.asyncio
@@ -53,7 +57,7 @@ async def test_inference_client_lifecycle():
     # one. Subsequent recvs raise zmq.Again so the listener yields back to the
     # event loop.
     recv_queue = [
-        [msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True)],
+        [msgpack.packb([Headers.CONNECT_ACK.value, "coordinator-instance"], use_bin_type=True)],
         [
             msgpack.packb([Headers.ENGINE_REPLY.value, 0], use_bin_type=True),
             msgpack.packb({"foo": "bar"}, use_bin_type=True),
@@ -68,6 +72,7 @@ async def test_inference_client_lifecycle():
     fake_socket.recv_multipart.side_effect = fake_recv
 
     client.start()
+    assert client.coordinator_instance_id == "coordinator-instance"
     assert isinstance(client.listener_task, asyncio.Task)
     sent_connect = fake_socket.send.call_args.args[0]
     assert msgpack.unpackb(sent_connect, raw=False)[0] == Headers.CONNECT.value
@@ -145,6 +150,22 @@ async def test_inference_client_connect_handshake_rejects_unexpected_reply():
         client._connect_with_inference_coordinator()
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_failed_submission_releases_source_ownership(streaming):
+    """A request that never reached the socket cannot own remote state."""
+    client, _, fake_socket = _make_client()
+    fake_socket.send_multipart.side_effect = RuntimeError("send failed")
+
+    submit = client.add_request_streaming if streaming else client.add_request
+    with pytest.raises(RuntimeError, match="send failed"):
+        submit("prompt", SamplingParams())
+
+    assert not client._pending_source_requests
+    assert not client.completion_futures
+    assert not client.streams
+    assert not client.request_submission_times
+
+
 async def test_add_request_with_kv_handoff_returns_future():
     """Non-streaming handoffs use the normal final-reply future path."""
     client, _, fake_socket = _make_client()
@@ -168,6 +189,126 @@ async def test_add_request_with_kv_handoff_returns_future():
     assert msgpack.unpackb(prompt_frame, raw=False) == [1, 2, 3]
     assert msgpack.unpackb(blocks_frame, raw=False) == [10, 11]
     future.cancel()
+
+
+async def test_terminal_error_and_abort_acknowledgement():
+    client, _, fake_socket = _make_client()
+    recv_queue = [[msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True)]]
+
+    def fake_recv(*args, **kwargs):
+        if recv_queue:
+            return recv_queue.pop(0)
+        raise zmq.Again()
+
+    fake_socket.recv_multipart.side_effect = fake_recv
+    client.start()
+
+    failed = client.add_request("failed", SamplingParams())
+    recv_queue.append([msgpack.packb([Headers.REQUEST_ERROR.value, 0, "transfer failed", True])])
+    with pytest.raises(InferenceRequestError, match="transfer failed") as error:
+        await asyncio.wait_for(failed, timeout=2.0)
+    assert error.value.source_safe
+
+    fake_socket.send.reset_mock()
+    unsafe = client.add_request("unsafe", SamplingParams())
+    recv_queue.append([msgpack.packb([Headers.REQUEST_ERROR.value, 1, "read failed", False])])
+    with pytest.raises(InferenceRequestError, match="read failed") as error:
+        await asyncio.wait_for(unsafe, timeout=2.0)
+    assert not error.value.source_safe
+    automatic_abort = msgpack.unpackb(fake_socket.send.call_args.args[0], raw=False)
+    assert automatic_abort == [Headers.ABORT_REQUEST.value, 1]
+    assert 1 not in client.abort_futures
+    fake_socket.send.reset_mock()
+    abort_ack = client.abort_request_and_wait(1)
+    assert abort_ack.get_loop() is asyncio.get_running_loop()
+    assert not abort_ack.done()
+    fake_socket.send.assert_not_called()
+    recv_queue.append([msgpack.packb([Headers.REQUEST_ABORTED.value, 1, True])])
+    assert await asyncio.wait_for(abort_ack, timeout=2.0)
+    await asyncio.sleep(0)
+    assert 1 not in client.abort_futures
+    assert 1 not in client.aborted_request_ids
+
+    recv_queue.append(
+        [
+            msgpack.packb([Headers.ENGINE_REPLY.value, 1], use_bin_type=True),
+            msgpack.packb({}, use_bin_type=True),
+        ]
+    )
+    await asyncio.sleep(0.01)
+    assert not client.listener_task.done()
+
+    client.stop()
+
+
+@pytest.mark.parametrize("completed_before_abort", [False, True])
+async def test_abort_acknowledges_racing_normal_completion(completed_before_abort):
+    client, _, socket = _make_client()
+    replies = [[msgpack.packb([Headers.CONNECT_ACK.value])]]
+
+    def receive(*args, **kwargs):
+        if replies:
+            return replies.pop(0)
+        raise zmq.Again()
+
+    socket.recv_multipart.side_effect = receive
+    client.start()
+    try:
+        stream = client.add_request_streaming([1, 2], SamplingParams())
+        reply = [
+            msgpack.packb([Headers.ENGINE_REPLY.value, stream.request_id]),
+            msgpack.packb({"status": "COMPLETED", "generated_tokens": [3]}),
+        ]
+        if completed_before_abort:
+            replies.append(reply)
+            async with asyncio.timeout(2):
+                while stream.request_id in client.streams:
+                    await asyncio.sleep(0.005)
+        socket.send.reset_mock()
+        ack = client.abort_request_and_wait(stream.request_id)
+        if completed_before_abort:
+            socket.send.assert_not_called()
+        else:
+            with pytest.raises(InferenceRequestAborted) as error:
+                await anext(stream)
+            assert not error.value.source_safe
+            replies.append(reply)
+        assert await asyncio.wait_for(ack, timeout=2)
+        assert not client._pending_source_requests
+        assert not client.aborted_request_ids
+        with pytest.raises(ValueError, match="Unknown request ID"):
+            client.abort_request_and_wait(client.next_request_id)
+    finally:
+        client.stop()
+
+
+async def test_fire_and_forget_abort_acknowledgement_clears_late_reply_guard():
+    client, _, fake_socket = _make_client()
+    recv_queue = [[msgpack.packb([Headers.CONNECT_ACK.value], use_bin_type=True)]]
+
+    def fake_recv(*args, **kwargs):
+        if recv_queue:
+            return recv_queue.pop(0)
+        raise zmq.Again()
+
+    fake_socket.recv_multipart.side_effect = fake_recv
+    client.start()
+
+    request_id, _ = client.add_request_with_id("aborted", SamplingParams())
+    assert client.abort_request(request_id) is None
+    assert request_id in client.aborted_request_ids
+    assert request_id not in client.abort_futures
+
+    recv_queue.append(
+        [msgpack.packb([Headers.REQUEST_ABORTED.value, request_id, True], use_bin_type=True)]
+    )
+    for _ in range(100):
+        if request_id not in client.aborted_request_ids:
+            break
+        await asyncio.sleep(0.005)
+
+    assert request_id not in client.aborted_request_ids
+    client.stop()
 
 
 def _configured_client(policy=None, block_size=4):
@@ -221,19 +362,11 @@ async def test_configured_client_hashes_a_text_prompt():
     )
 
 
-async def test_multimodal_hashes_are_salted_with_the_media_key():
-    """Same tokens, different media, disjoint hashes.
-
-    The client is the only place holding both the tokens and the media key, so
-    it is the only place that can salt them without deriving the key twice --
-    deriving it digests the media, hundreds of MB for video.
-    """
+async def test_multimodal_hashes_keep_text_affinity_independent():
+    """Coordinator text-prefix hashes do not include the orthogonal media identity."""
     import torch
 
-    from megatron.core.inference.inference_request import (
-        compute_block_hashes_batched,
-        compute_media_cache_key,
-    )
+    from megatron.core.inference.inference_request import compute_block_hashes_batched
 
     client, fake_socket = _configured_client()
     tokens = list(range(8))
@@ -244,12 +377,49 @@ async def test_multimodal_hashes_are_salted_with_the_media_key():
     client.add_request(tokens, SamplingParams(), multi_modal_data={"image": b"jpeg"}).cancel()
     media_hashes = _hash_frame(fake_socket)
 
-    assert set(text_hashes).isdisjoint(media_hashes)
+    assert media_hashes == text_hashes
     assert media_hashes == compute_block_hashes_batched(
-        torch.tensor(tokens, dtype=torch.int64),
-        block_size=4,
-        cache_salt=compute_media_cache_key("image", [b"jpeg"]),
+        torch.tensor(tokens, dtype=torch.int64), block_size=4
     )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        pytest.param([1, 9, 2, 3, 4, 5, 6, 7], id="compact"),
+        pytest.param([1, 9, 9, 9, 9, 2, 3, 4, 5, 6, 7], id="expanded"),
+        pytest.param([1, 9, 9, 2, 8, 8, 8, 3, 4, 5, 6, 7, 7, 7], id="two-media-and-real-repeats"),
+        pytest.param([9, 9, 1, 2, 3, 4, 5, 6], id="leading-media"),
+    ],
+)
+async def test_client_and_coordinator_hash_every_prompt_alike(prompt):
+    """The client and the coordinator hash every prompt alike."""
+    from tests.unit_tests.inference.coordinator_test_utils import make_coordinator_direct
+
+    expandable = [8, 9]
+    client, fake_socket = _configured_client()
+    coordinator = make_coordinator_direct(expandable_token_ids=expandable)
+
+    client.add_request(
+        prompt,
+        SamplingParams(),
+        multi_modal_data={"image": b"jpeg", "expandable_token_ids": expandable},
+    ).cancel()
+
+    assert _hash_frame(fake_socket) == coordinator.compute_request_hashes(prompt)
+
+
+async def test_expandable_token_ids_are_not_sent_to_the_coordinator_as_media_metadata():
+    client, fake_socket = _configured_client()
+
+    client.add_request(
+        list(range(8)),
+        SamplingParams(),
+        multi_modal_data={"image": b"jpeg", "expandable_token_ids": [9]},
+    ).cancel()
+
+    frames = fake_socket.send_multipart.call_args.args[0]
+    assert "expandable_token_ids" not in msgpack.unpackb(frames[0], raw=False)[3]
 
 
 async def test_media_bytes_travel_in_their_own_frame():
@@ -272,7 +442,7 @@ async def test_media_bytes_travel_in_their_own_frame():
 
     media_meta = msgpack.unpackb(meta_frame, raw=False)[3]
     assert media_meta == {
-        "media_cache_key": compute_media_cache_key("image", [image]),
+        "media_hash_keychain": [compute_media_cache_key("image", image)],
         "modality": "image",
     }
     # The bytes are in the body frame, and nowhere in the metadata frame.
@@ -284,6 +454,7 @@ async def test_media_frames_round_trip_back_to_serialized_form():
     """What the engine reassembles from the two frames is what was serialized."""
     from megatron.core.inference.inference_request import (
         merge_multimodal_data,
+        normalize_media_cache_keychain,
         serialize_multimodal_data,
     )
 
@@ -297,6 +468,12 @@ async def test_media_frames_round_trip_back_to_serialized_form():
 
     reassembled = merge_multimodal_data(
         msgpack.unpackb(meta_frame, raw=False)[3], msgpack.unpackb(media_frame, raw=False)
+    )
+    # msgpack has no tuples, so the keychain arrives as a list; the coordinator and engine
+    # normalize it back to a tuple on receipt.
+    assert isinstance(reassembled["media_hash_keychain"], list)
+    reassembled["media_hash_keychain"] = normalize_media_cache_keychain(
+        reassembled["media_hash_keychain"]
     )
     assert reassembled == serialize_multimodal_data(multi_modal_data)
 
@@ -352,12 +529,34 @@ async def test_add_request_with_id_returns_the_id_abort_needs():
     delegated.cancel()
 
 
+async def test_fire_and_forget_abort_after_unsafe_terminal_error():
+    client, _, socket = _make_client()
+    request_id, future = client.add_request_with_id("unsafe", SamplingParams())
+    # REQUEST_ERROR(source_safe=False) pops the public future but deliberately
+    # retains this ownership marker until an abort acknowledgement arrives.
+    client.completion_futures.pop(request_id)
+    socket.send.reset_mock()
+    # Only a sent abort is recorded, so one whose send failed is retried.
+    socket.send.side_effect = [RuntimeError("send failed"), None]
+    with pytest.raises(RuntimeError, match="send failed"):
+        client.abort_request(request_id)
+    assert request_id not in client.aborted_request_ids
+
+    client.abort_request(request_id)
+
+    payload = msgpack.unpackb(socket.send.call_args.args[0], raw=False)
+    assert payload == [Headers.ABORT_REQUEST.value, request_id]
+    assert request_id in client.aborted_request_ids
+    future.cancel()
+
+
 def _consume_reply_for_a_completed_request(client):
     """Submit, then stand in for _recv_task delivering the final reply."""
     request_id, future = client.add_request_with_id("hello", SamplingParams())
     # _recv_task pops the future from completion_futures immediately before
     # resolving it.
     client.completion_futures.pop(request_id)
+    client._mark_source_safe(request_id)
     future.set_result({"tokens": [1]})
     return request_id
 
@@ -367,6 +566,7 @@ def _consume_reply_for_a_finished_stream(client):
     stream = client.add_request_streaming("hello", SamplingParams())
     # _recv_task pops the stream before delivering the final frame.
     client.streams.pop(stream.request_id)
+    client._mark_source_safe(stream.request_id)
     return stream.request_id
 
 
