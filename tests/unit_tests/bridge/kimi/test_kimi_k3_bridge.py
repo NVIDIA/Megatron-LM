@@ -15,6 +15,7 @@
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/98c67c6336235e790d7cd3c5b48b58f8b57baf32/tests/unit_tests/models/kimi/test_kimi_k3_bridge.py
 # Source license: Apache-2.0.
 
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -45,9 +46,12 @@ from megatron.bridge.models.kimi.kimi_k3.modeling.pipeline import (
 )
 from megatron.bridge.utils.attn_res import bank_num_rows
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
+from tests.unit_tests.test_utilities import Utils
 
 pytest.importorskip("fla", reason="Kimi K3 KDA layers require flash-linear-attention.")
 
@@ -414,3 +418,98 @@ def test_attention_builds_through_mcore_transformer_layer(
 
     assert isinstance(layer.self_attention, KimiK3Attention)
     assert layer.self_attention.is_kda is is_kda
+
+
+@contextmanager
+def _uninitialized_memory_reads_as_nan():
+    """Fill every uninitialized allocation with NaN, so a value nothing initialized shows up."""
+    enabled = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    fill = torch.utils.deterministic.fill_uninitialized_memory
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.utils.deterministic.fill_uninitialized_memory = True
+    try:
+        yield
+    finally:
+        torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
+        torch.utils.deterministic.fill_uninitialized_memory = fill
+
+
+def _kda_config(**kwargs) -> TransformerConfig:
+    config = TransformerConfig(num_layers=2, num_attention_heads=2, hidden_dropout=0.0, **kwargs)
+    config.kimi_kda_layers = [1]
+    config.kimi_linear_num_heads = 2
+    config.kimi_linear_head_dim = config.hidden_size // 2
+    config.kimi_linear_conv_kernel_size = 4
+    config.kimi_kda_gate_lower_bound = -5.0
+    return config
+
+
+def _build_cpu_kda_attention(monkeypatch: pytest.MonkeyPatch) -> KimiK3Attention:
+    """Build a small KDA layer on CPU, with plain linears and no model-parallel RNG state."""
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    monkeypatch.setattr(
+        "megatron.bridge.models.kimi.kimi_k3.modeling.layers.get_cuda_rng_tracker",
+        lambda: SimpleNamespace(fork=nullcontext),
+    )
+    for builder in ("_column_linear", "_duplicated_linear", "_row_linear"):
+        monkeypatch.setattr(
+            KimiK3Attention,
+            builder,
+            lambda self, input_size, output_size: torch.nn.Linear(
+                input_size, output_size, bias=False
+            ),
+        )
+    group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+    return KimiK3Attention(
+        _kda_config(hidden_size=16),
+        layer_number=1,
+        pg_collection=ProcessGroupCollection(tp=group, cp=group),
+    )
+
+
+def test_kda_float32_parameters_survive_the_float16_wrap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native training wraps models in Core's Float16Module, which keeps only marked tensors in FP32.
+
+    KDA's A_log, dt_bias and short-convolution weights must stay FP32 there, as they do on the
+    conversion path, which restores the parameters named in _keep_in_float32_parameter_names.
+    """
+    attention = _build_cpu_kda_attention(monkeypatch)
+
+    convert_module_to_dtype_except_fp32_marked(attention, torch.bfloat16)
+
+    dtypes = {name: parameter.dtype for name, parameter in attention.named_parameters()}
+    float32 = {"A_log", "dt_bias", "q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight"}
+    assert {name for name, dtype in dtypes.items() if dtype == torch.float32} == float32
+    assert all(dtypes[name] == torch.bfloat16 for name in dtypes.keys() - float32)
+
+
+def test_kda_decay_parameters_start_in_the_reference_ranges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A from-scratch build draws exp(A_log) from [1, 16] and softplus(dt_bias) from [1e-3, 0.1]."""
+    with _uninitialized_memory_reads_as_nan():
+        attention = _build_cpu_kda_attention(monkeypatch)
+
+    decay_scale = attention.A_log.exp()
+    step_size = torch.nn.functional.softplus(attention.dt_bias)
+    # The bounds allow for FP32 rounding in the log and softplus round trips.
+    assert 1 <= decay_scale.min() and decay_scale.max() < 16.0001
+    assert 0.000999 < step_size.min() and step_size.max() < 0.1001
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="KDA's kernels need a GPU.")
+def test_fresh_kda_layer_gives_finite_outputs() -> None:
+    """Training from scratch must not read uninitialized memory, so NaN filling changes nothing."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        config = _kda_config(hidden_size=256, bf16=True, params_dtype=torch.bfloat16)
+        with _uninitialized_memory_reads_as_nan():
+            attention = KimiK3Attention(config, layer_number=1)
+            hidden_states = torch.randn(128, 2, 256, device="cuda", dtype=torch.bfloat16)
+            output, _ = attention(hidden_states)
+
+        assert torch.isfinite(output).all()
+    finally:
+        Utils.destroy_model_parallel()
