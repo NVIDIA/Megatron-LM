@@ -246,12 +246,14 @@ def load_into_engram(module, bundle_dir):
     parameters = dict(module.named_parameters())
     for i, (key, name, _, count, tail) in enumerate(_parameters(layout)):
         begin, end = 0, count
+        table = None
+        shape = parameters[key].shape
         if name == "embed":
             table = module.embedding.tables[i]
             begin, end = table.row_start, table.row_end
-        dest = parameters[key]
-        if tuple(dest.shape) != (end - begin, *tail):
-            raise ValueError(f"{key}: invalid destination shape {tuple(dest.shape)}")
+            shape = (table.local_num_embeddings, table.embedding_dim)
+        if tuple(shape) != (end - begin, *tail):
+            raise ValueError(f"{key}: invalid destination shape {tuple(shape)}")
         for start, stop in _chunks(count, tail, layout["chunk_rows"], begin, end):
             path = folder / f"{key}.{start}.safetensors"
             lo, hi = max(start, begin), min(stop, end)
@@ -263,11 +265,15 @@ def load_into_engram(module, bundle_dir):
                     "F32",
                 ):
                     raise ValueError(f"{path}: invalid parameter chunk")
-            transfers.append((path, key, lo - start, hi - start, dest[lo - begin : hi - begin]))
+            transfers.append((path, key, lo - start, hi - start, lo - begin, table))
 
-    for path, key, begin, end, dest in transfers:
+    for path, key, begin, end, offset, table in transfers:
         with safe_open(path, framework="pt", device="cpu") as source:
-            dest.copy_(source.get_slice(key)[begin:end])
+            rows = source.get_slice(key)[begin:end]
+            if table is None:
+                parameters[key][offset : offset + len(rows)].copy_(rows)
+            else:
+                table.load_rows(offset, rows)
 
 
 def main():

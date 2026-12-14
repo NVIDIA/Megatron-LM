@@ -606,7 +606,11 @@ def _is_routed_expert_param(param: torch.nn.Parameter) -> bool:
 
 
 def _bucket_emerging_param_groups(
-    param_groups: list[dict], eopt_name: str, use_layer_wise: bool, use_hybrid_muon_modes: bool
+    param_groups: list[dict],
+    eopt_name: str,
+    use_layer_wise: bool,
+    use_hybrid_muon_modes: bool,
+    config_overrides: Optional[Dict[ParamKey, Any]] = None,
 ) -> defaultdict[tuple[str, bool, bool], list[dict]]:
     """Bucket param groups by ``(optimizer_name, is_expert_parallel, is_expert_bucket)``; one
     base optimizer is built per bucket.
@@ -631,6 +635,16 @@ def _bucket_emerging_param_groups(
             use_hybrid_muon_modes and opt_name == 'muon' and bool(group.get('is_expert', False))
         )
         grouped[(opt_name, is_expert_parallel, is_expert_bucket)].append(group)
+    if (
+        use_layer_wise
+        and config_overrides
+        and ParamKey(attr="is_engram_embedding") in config_overrides
+    ):
+        # The EP table's LR/WD overrides can sort before dense Adam. Keep dense children
+        # first so the table retains its checkpoint slot when moved to a replica domain.
+        # Use the override shared across ranks, including stages without a local table.
+        # Preserve historical child order for other recipes.
+        grouped = defaultdict(list, sorted(grouped.items(), key=lambda item: item[0][1]))
     return grouped
 
 
@@ -1235,7 +1249,7 @@ def _get_megatron_emerging_optimizer(
             opt_name = group.get('optimizer', eopt_name)
             extra_domain_param_groups[domain][opt_name].append(group)
     grouped_param_groups = _bucket_emerging_param_groups(
-        standard_groups, eopt_name, use_layer_wise, use_hybrid_muon_modes
+        standard_groups, eopt_name, use_layer_wise, use_hybrid_muon_modes, config_overrides
     )
     if extra_replica_groups and not use_layer_wise:
         raise ValueError(

@@ -8,7 +8,7 @@ from torch import Tensor, nn
 from megatron.core.fp8_utils import copy_tensor_to_quantized_param
 
 
-def make_weight(source: nn.Parameter) -> nn.Parameter:
+def _quantize(source: Tensor) -> Tensor:
     """Quantize a CUDA row shard with linear E8M0 scales for random row access."""
     from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
     from transformer_engine_torch import DType
@@ -18,7 +18,12 @@ def make_weight(source: nn.Parameter) -> nn.Parameter:
     quantized = quantizer.make_empty(source.shape, dtype=source.dtype, device=source.device)
     with torch.no_grad():
         copy_tensor_to_quantized_param(quantized, source.detach())
-    return nn.Parameter(quantized, requires_grad=source.requires_grad)
+    return quantized
+
+
+def make_weight(source: nn.Parameter) -> nn.Parameter:
+    """Create the primary MXFP8 parameter from an initialized shard."""
+    return nn.Parameter(_quantize(source), requires_grad=source.requires_grad)
 
 
 def rowwise_storage(weight: Tensor) -> tuple[Tensor, Tensor]:
@@ -41,6 +46,26 @@ def rowwise_storage(weight: Tensor) -> tuple[Tensor, Tensor]:
     ):
         raise ValueError("Engram MXFP8 lookup requires rowwise E4M3 data and linear E8M0 scales.")
     return values, scales[:, : values.shape[1] // 32]
+
+
+def copy_rows(weight: Tensor, start: int, source: Tensor) -> None:
+    """Quantize bounded chunks without slicing or replacing the TE parameter."""
+    values, scales = rowwise_storage(weight)
+    # TE needs a multiple of 32 rows, but each row's quantization is independent.
+    # A bundle chunk may start or end anywhere, including in the middle of a shard.
+    width = weight.shape[1]
+    chunk_rows = max(32, (32 << 20) // (32 * width * weight.element_size()) * 32)
+    for chunk in source.split(chunk_rows):
+        count = chunk.shape[0]
+        block = torch.empty(
+            ((count + 31) // 32 * 32, width), device=weight.device, dtype=weight.dtype
+        )
+        block[:count].copy_(chunk)
+        block[count:].zero_()
+        data, inv = rowwise_storage(_quantize(block))
+        values[start : start + count].copy_(data[:count])
+        scales[start : start + count].copy_(inv[:count])
+        start += count
 
 
 def gather_rows(weight: Tensor, row_ids: Tensor, logical_rows: int) -> Tensor:

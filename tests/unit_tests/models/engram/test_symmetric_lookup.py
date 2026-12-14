@@ -694,6 +694,7 @@ def test_engram_package_never_imports_cutlass_or_nccl():
         "sys.meta_path.insert(0, Block())\n"
         "import megatron.core.models.engram\n"
         "import megatron.core.models.engram.symmetric_lookup\n"
+        "import megatron.core.models.engram.graph_lookup\n"
         "assert 'megatron.core.ops.engram' not in sys.modules\n"
         "assert nccl_modules() == before\n"
     )

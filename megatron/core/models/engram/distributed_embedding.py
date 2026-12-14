@@ -21,7 +21,7 @@ from megatron.core.dist_checkpointing.mapping import (
     ShardedTensorFactory,
 )
 from megatron.core.fp8_utils import dequantize_fp8_tensor, is_mxfp8tensor
-from megatron.core.models.engram.mxfp8 import decode_rows, gather_rows, make_weight
+from megatron.core.models.engram.mxfp8 import copy_rows, decode_rows, gather_rows, make_weight
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_pg_rank, get_pg_size, nvtx_range_pop, nvtx_range_push
 
@@ -290,6 +290,25 @@ class EPShardedEmbeddingTable(MegatronModule):
     def local_num_embeddings(self) -> int:
         """Number of rows owned by this rank."""
         return self.row_end - self.row_start
+
+    @torch.no_grad()
+    def load_rows(self, start: int, source: Tensor) -> None:
+        """Load a slice of this rank's logical rows before constructing the optimizer."""
+        if source.ndim != 2 or source.shape[1] != self.embedding_dim:
+            raise ValueError(f"Expected rows of width {self.embedding_dim}, got {source.shape}.")
+        end = start + source.shape[0]
+        if start < 0 or end > self.local_num_embeddings:
+            raise ValueError(f"Rows [{start}, {end}) exceed the local logical table.")
+        if start == end:
+            return
+        if not is_mxfp8tensor(self.weight):
+            # Includes CPU initialization before the deferred MXFP8 conversion.
+            self.weight[start:end].copy_(source)
+            return
+        copy_rows(self.weight, start, source)
+        initial = getattr(self, "_high_precision_init_val", None)
+        if initial is not None:
+            initial[start:end].copy_(source)
 
     def forward(self, local_row_ids: Tensor, packed: bool = False) -> Tensor:
         """Look up owner-local row IDs."""
