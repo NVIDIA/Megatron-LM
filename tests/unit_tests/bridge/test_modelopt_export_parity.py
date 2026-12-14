@@ -25,7 +25,7 @@ import re
 import subprocess
 import sys
 import traceback
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from pathlib import Path
 from typing import NamedTuple
@@ -377,14 +377,13 @@ def _load(path: Path) -> tuple[dict[str, torch.Tensor], dict]:
 
 
 # ModelOpt's HF-side exporter attaches KV-cache scales to k_proj / v_proj, Megatron's export to the
-# attention. vLLM reads both, but for MLA (kv_b_proj) only ModelOpt's names, which Megatron then
-# uses too.
+# attention, unless the bridge's deployment reads only ModelOpt's names (DeepSeek-V3's MLA).
 _KV_SCALE = re.compile(r"\.([kv])_proj\.\1_scale$")
 
 
-def _kv_scale_name(name: str, names: Collection[str]) -> str:
+def _kv_scale_name(name: str, on_kv_projections: bool) -> str:
     match = _KV_SCALE.search(name)
-    if match is None or f"{name[: match.start()]}.kv_b_proj.weight" in names:
+    if match is None or on_kv_projections:
         return name
     return f"{name[: match.start()]}.{match.group(1)}_scale"
 
@@ -579,7 +578,9 @@ def _check_fused_fp8_scales(
                 yield f"{module}: fused FP8 weight scale {scale}, largest projection's {largest}"
 
 
-def _compare(export: Path, baseline: Path, excluded: str | None) -> list[str]:
+def _compare(
+    export: Path, baseline: Path, excluded: str | None, kv_scales_on_kv_projections: bool
+) -> list[str]:
     """Differences of ``export`` from ``baseline``, apart from the ``excluded`` tensors."""
     weights, config = _load(export)
     expected, expected_config = _load(baseline)
@@ -590,7 +591,10 @@ def _compare(export: Path, baseline: Path, excluded: str | None) -> list[str]:
     )
     if quantization != expected_quantization:
         return list(_config_differences(quantization, expected_quantization))
-    expected = {_kv_scale_name(name, expected): tensor for name, tensor in expected.items()}
+    expected = {
+        _kv_scale_name(name, kv_scales_on_kv_projections): tensor
+        for name, tensor in expected.items()
+    }
     if weights.keys() != expected.keys():
         return [
             f"Only in Megatron's export: {sorted(weights.keys() - expected.keys())}",
@@ -710,6 +714,7 @@ def test_export_matches_modelopt_hf_export(hf_side_exports, model_parallel, tmp_
                 tmp_path / "megatron",
                 hf_side_exports / family / recipe,
                 EXCLUDED.get((family, recipe)),
+                bridge._model_bridge.KV_SCALES_ON_KV_PROJECTIONS,
             )
         except Exception:  # The other ranks wait for the outcome.
             differences[0] = [traceback.format_exc()]

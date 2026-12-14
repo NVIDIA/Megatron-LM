@@ -1020,7 +1020,10 @@ class AutoBridge(Generic[MegatronModelT]):
                 if alias is not None:
                     tied_weight_aliases[alias] = task.mapping.hf_param
         return build_modelopt_export_plan(
-            conversion_tasks, model=model, tied_weight_aliases=tied_weight_aliases
+            conversion_tasks,
+            model=model,
+            tied_weight_aliases=tied_weight_aliases,
+            kv_scales_on_kv_projections=bridge.KV_SCALES_ON_KV_PROJECTIONS,
         )
 
     def export_hf_weight_groups_modelopt(

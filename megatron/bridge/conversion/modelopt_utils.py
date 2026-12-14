@@ -898,6 +898,7 @@ def build_modelopt_export_plan(
     *,
     model: list[torch.nn.Module],
     tied_weight_aliases: dict[str, str] | None = None,
+    kv_scales_on_kv_projections: bool = False,
 ) -> ModelOptExportPlan:
     """Prepare canonical ModelOpt export state without encoding a quantization format.
 
@@ -906,6 +907,8 @@ def build_modelopt_export_plan(
         model: Megatron model chunks used to capture quantization state.
         tied_weight_aliases: HF alias-to-source weight names that share export specifications
             even when the alias has no separate conversion task.
+        kv_scales_on_kv_projections: Name K/V-cache scales after k_proj / v_proj instead of the
+            attention; see ``MegatronModelBridge.KV_SCALES_ON_KV_PROJECTIONS``.
     """
     # ModelOpt converts quantizer state into deployment scales from the owning
     # weight task. Amax mappings are only part of the fake-quant refit path.
@@ -921,7 +924,7 @@ def build_modelopt_export_plan(
     capture_error = None
     local_kv_hooks = {}
     try:
-        local_kv_hooks = _local_kv_hooks(concrete_tasks, model)
+        local_kv_hooks = _local_kv_hooks(concrete_tasks, model, kv_scales_on_kv_projections)
         for task in concrete_tasks:
             mapping = getattr(task, "mapping", None)
             if mapping is None or not mapping.is_expert:
@@ -986,7 +989,9 @@ def build_modelopt_export_plan(
     kv_formats = []
     kv_error = None
     try:
-        kv_hooks = _attach_kv_hooks(concrete_tasks, local_kv_hooks, _world_group())
+        kv_hooks = _attach_kv_hooks(
+            concrete_tasks, local_kv_hooks, _world_group(), kv_scales_on_kv_projections
+        )
         kv_formats = [hook.spec[0] for hook in kv_hooks.values() if hook.spec is not None]
         if kv_formats:
             from megatron.bridge.conversion.quant_mapping import derive_kv_bmm_amax_map

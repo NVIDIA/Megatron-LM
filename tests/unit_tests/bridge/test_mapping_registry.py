@@ -167,16 +167,18 @@ class TestMegatronMappingRegistry:
         assert mapping.hf_param["k"] == "model.layers.5.self_attn.k_proj.weight"
         assert mapping.hf_param["v"] == "model.layers.5.self_attn.v_proj.weight"
 
-    def test_mla_kv_cache_ranges_map_through_kv_up_projection(self):
+    # Megatron-Core's MLA, and Kimi K3's attention, which keeps the HF name.
+    @pytest.mark.parametrize("kv_up_proj", ["linear_kv_up_proj", "kv_b_proj"])
+    def test_mla_kv_cache_ranges_map_through_kv_up_projection(self, kv_up_proj):
         """MLA's K/V-cache ranges get HF names from its key/value up-projection, except in MTP."""
         mtp = "mtp.layers.0.mtp_model_layer"
         registry = MegatronMappingRegistry(
             AutoMapping(
-                megatron_param="decoder.layers.*.self_attention.linear_kv_up_proj.weight",
+                megatron_param=f"decoder.layers.*.self_attention.{kv_up_proj}.weight",
                 hf_param="model.layers.*.self_attn.kv_b_proj.weight",
             ),
             AutoMapping(
-                megatron_param=f"{mtp}.self_attention.linear_kv_up_proj.weight",
+                megatron_param=f"{mtp}.self_attention.{kv_up_proj}.weight",
                 hf_param="model.layers.2.self_attn.kv_b_proj.weight",
             ),
         )

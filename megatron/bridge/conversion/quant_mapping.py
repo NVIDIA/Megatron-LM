@@ -313,16 +313,20 @@ def _has_skipped_qkv_path_segment(path: str) -> bool:
     return any(segment in _SKIPPED_QKV_PATH_SEGMENTS for segment in path.split("."))
 
 
-# MLA's key/value up-projection in Megatron and HF names.
-_MLA_KV_UP = (".self_attention.linear_kv_up_proj.weight", ".kv_b_proj.weight")
+# MLA's key/value up-projection in Megatron (Megatron-Core's MLA, Kimi K3's attention) and HF names.
+_MLA_KV_UP_MEGATRON = (
+    ".self_attention.linear_kv_up_proj.weight",
+    ".self_attention.kv_b_proj.weight",
+)
+_MLA_KV_UP_HF = ".kv_b_proj.weight"
 
 
 def is_mla_kv_up_mapping(mapping: MegatronParamMapping) -> bool:
     """Whether ``mapping`` is MLA's key/value up-projection, which owns the K/V-cache state."""
     return (
         isinstance(mapping.hf_param, str)
-        and mapping.megatron_param.endswith(_MLA_KV_UP[0])
-        and mapping.hf_param.endswith(_MLA_KV_UP[1])
+        and mapping.megatron_param.endswith(_MLA_KV_UP_MEGATRON)
+        and mapping.hf_param.endswith(_MLA_KV_UP_HF)
     )
 
 
@@ -362,10 +366,8 @@ def derive_kv_bmm_amax_map(mappings: list[MegatronParamMapping]) -> list[Megatro
             hf_parent = _derive_qkv_hf_parent(mapping.hf_param)
         elif is_mla_kv_up_mapping(mapping):
             hf_paths = [mapping.hf_param]
-            megatron_parent = (
-                mapping.megatron_param.removesuffix(".linear_kv_up_proj.weight") + ".core_attention"
-            )
-            hf_parent = mapping.hf_param.removesuffix(_MLA_KV_UP[1])
+            megatron_parent = mapping.megatron_param.rsplit(".", 2)[0] + ".core_attention"
+            hf_parent = mapping.hf_param.removesuffix(_MLA_KV_UP_HF)
         else:
             continue
         if _has_skipped_qkv_path_segment(mapping.megatron_param):

@@ -156,12 +156,17 @@ class TestKVExportPlan:
 
     @pytest.mark.parametrize("kv_format", ["FP8", "NVFP4"])
     @pytest.mark.parametrize("query", [False, True])
-    def test_checkpoint_plan_writes_kv_scales_like_modelopt_exporters(self, kv_format, query):
+    @pytest.mark.parametrize("on_kv_projections", [False, True])
+    def test_checkpoint_plan_writes_kv_scales_like_modelopt_exporters(
+        self, kv_format, query, on_kv_projections
+    ):
         from modelopt.torch.export.quant_utils import get_kv_cache_scaling_factor
 
         model, attention, task = _model_and_task(kv_format, query)
         plan = modelopt_utils._checkpoint_export_plan(
-            modelopt_utils.build_modelopt_export_plan([task], model=[model])
+            modelopt_utils.build_modelopt_export_plan(
+                [task], model=[model], kv_scales_on_kv_projections=on_kv_projections
+            )
         )
         prepared = modelopt_utils.prepare_modelopt_export_tasks(plan)[0]
         outputs = dict(
@@ -173,7 +178,14 @@ class TestKVExportPlan:
         prefix = "model.layers.0.self_attn"
         # FP8 K/V scales are raised to at least one; a Q scale is written only for a quantized query.
         k_scale, v_scale = get_kv_cache_scaling_factor(attention)
-        expected = {f"{prefix}.k_scale": k_scale.item(), f"{prefix}.v_scale": v_scale.item()}
+        # Named after k_proj / v_proj for deployments that load them only so; Q stays.
+        kv_prefix = {
+            axis: f"{prefix}.{axis}_proj" if on_kv_projections else prefix for axis in "kv"
+        }
+        expected = {
+            f"{kv_prefix['k']}.k_scale": k_scale.item(),
+            f"{kv_prefix['v']}.v_scale": v_scale.item(),
+        }
         if query:
             expected[f"{prefix}.q_scale"] = 0.5
         scales = {
