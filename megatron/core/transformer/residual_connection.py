@@ -121,7 +121,7 @@ def apply_residual_fusion_specs(
 def build_residual_fusion_stack(
     constructor, config, submodules, *, is_enabled, get_endpoints, make_binder, **kwargs
 ):
-    """Apply the recipe to the local schedule, construct the stack, then bind its physical layers."""
+    """Apply the recipe to the local schedule, build the stack, then bind its physical layers."""
     layer_configs = kwargs.get("layer_config_list")
     layer_types = kwargs.get("layer_type_list")
     if not is_enabled(config, **kwargs) or (layer_configs is None) == (layer_types is None):

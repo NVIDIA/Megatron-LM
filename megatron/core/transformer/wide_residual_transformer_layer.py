@@ -81,7 +81,8 @@ class WideResidualTransformerLayer(TransformerLayer):
         location = self.submodules_config.get_input_layernorm_module()
         if len(location) != 2:
             raise ValueError(
-                f"cannot fuse layer {self.layer_number}: expected an input projection, got {location[0]}"
+                f"cannot fuse layer {self.layer_number}: "
+                f"expected an input projection, got {location[0]}"
             )
         return (self.get_submodule(".".join(location)),)
 

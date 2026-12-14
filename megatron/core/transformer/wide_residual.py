@@ -904,7 +904,8 @@ class WideResidualFusionSubmoduleMixin:
             }.get(getattr(modules, projection, None))
             if linear is None:
                 raise ValueError(
-                    f"cannot fuse layer {layer_number}: unsupported input RMSNorm at {branch_name}.{projection}"
+                    f"cannot fuse layer {layer_number}: "
+                    f"unsupported input RMSNorm at {branch_name}.{projection}"
                 )
             modules = replace(modules, **{projection: linear})
             overrides = {branch_name: rebuild(branch, submodules=modules)}

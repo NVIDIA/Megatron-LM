@@ -98,7 +98,7 @@ def _validate_backward_tensors(
     wr_output_residual_grad,
     wr_update_grad_formats,
 ):
-    """Check the saved geometry and normalize the residual gradient, reader gradients and formats."""
+    """Validate saved shapes, normalize gradients and resolve update gradient formats."""
     streams = saved_write_for_bwd.num_streams
     readers = len(saved_write_for_bwd.gammas)
     updates = saved_write_for_bwd.update_count
@@ -118,7 +118,8 @@ def _validate_backward_tensors(
     if readers not in (1, 2) or updates not in (1, 2) or len(rmsnorm_output_grads) != readers:
         raise ValueError(
             "A residual write takes one or two branch updates and feeds one or two RMSNorm "
-            f"readers. Pass one gradient entry per reader. Got updates={updates}, readers={readers}, "
+            "readers. Pass one gradient entry per reader. "
+            f"Got updates={updates}, readers={readers}, "
             f"len(rmsnorm_output_grads)={len(rmsnorm_output_grads)}."
         )
     formats = (
@@ -161,8 +162,9 @@ def _validate_backward_tensors(
     ):
         raise ValueError(
             "The gradient of the updated residual must match the residual input "
-            f"in shape {tuple(wr_input_residual.shape)}, dtype {wr_input_residual.dtype} and device "
-            f"{wr_input_residual.device}. Got {_describe_tensor(wr_output_residual_grad)}."
+            f"in shape {tuple(wr_input_residual.shape)}, dtype {wr_input_residual.dtype} "
+            f"and device {wr_input_residual.device}. "
+            f"Got {_describe_tensor(wr_output_residual_grad)}."
         )
     elif not wr_output_residual_grad.is_contiguous() or wr_output_residual_grad.data_ptr() % 16:
         # TMA needs an aligned base even for a contiguous offset view.

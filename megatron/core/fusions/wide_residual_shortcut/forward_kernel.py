@@ -373,7 +373,8 @@ def _exchange_asm(ctas, partials):
         if k:
             lines.append(f"@send add.u32 peer_slot, peer_slot, {ctas * 4};")
         lines.append(
-            f"@send st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [peer_slot], ${partials + k}, [peer_mbar];"
+            "@send st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 "
+            f"[peer_slot], ${partials + k}, [peer_mbar];"
         )
     lines += [
         "WAIT_${:uid}:",
