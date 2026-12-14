@@ -1,5 +1,8 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Muon precision routing adapted from NVIDIA/Megatron-LM #7553 (BSD-3-Clause):
+# https://github.com/NVIDIA/Megatron-LM/commit/9dc9c555999dfa89d376d27e71a0f59f39a896a4
 
+import copy
 import fnmatch
 import logging
 import math
@@ -721,9 +724,19 @@ class OptimizerConfig:
         # Dtypes may still be CLI strings here; finalize_optimizer_config maps them to torch.dtype.
         fp32 = (torch.float32, 'fp32')
         if self.use_precision_aware_optimizer:
-            assert (
-                self.optimizer == 'adam'
-            ), '--use-precision-aware-optimizer only supported with adam'
+            if self.optimizer in ('muon', 'dist_muon'):
+                if self.muon_scalar_optimizer != 'adam' or not will_be_layer_wise:
+                    raise ValueError(
+                        "Precision-aware Muon requires the layer-wise path with a separate "
+                        "distributed Adam optimizer for scalar parameters."
+                    )
+            else:
+                assert (
+                    self.optimizer == 'adam'
+                ), '--use-precision-aware-optimizer only supported with adam'
+            # Capturable TE FusedAdam uses a full master even with BF16 model weights.
+            if self.optimizer_cuda_graph:
+                self.store_param_remainders = False
 
             # Only the FusedAdam in TE and HybridDeviceOptimizer supports
             # --use-precision-aware-optimizer.
@@ -900,6 +913,16 @@ class OptimizerConfig:
                 or self.optimizer_cpu_offload
             )
         )
+
+    def without_precision_aware_optimizer(self) -> "OptimizerConfig":
+        """Return the configuration for Muon's FP32 matrix updates next to precision-aware Adam."""
+        if not self.use_precision_aware_optimizer:
+            return self
+        config = copy.copy(self)
+        config.use_precision_aware_optimizer = False
+        config.main_grads_dtype = config.main_params_dtype = torch.float32
+        config.exp_avg_dtype = config.exp_avg_sq_dtype = torch.float32
+        return config
 
     def finalize_optimizer_config(self) -> None:
         """Resolve dtypes, derived flags and optimizer aliases once the config is validated."""
