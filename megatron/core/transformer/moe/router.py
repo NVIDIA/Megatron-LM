@@ -17,7 +17,7 @@ from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
-from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP_DENSE_ROUTING
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.moe_utils import (
@@ -275,6 +275,10 @@ class TopKRouter(Router):
                 torch.tensor(0, dtype=torch.float32, device=torch.cuda.current_device()),
                 persistent=False,
             )
+            # BF16 can stop counting unit increments at 256, and accumulated
+            # token counts can exceed FP16's finite range in one update.
+            mark_keep_in_fp32(self.global_tokens_per_expert)
+            mark_keep_in_fp32(self.ga_steps)
         else:
             self.global_tokens_per_expert = None
             self.ga_steps = None
@@ -408,6 +412,14 @@ class TopKRouter(Router):
         if hasattr(self, 'expert_bias') and self.expert_bias is not None:
             if self.expert_bias.dtype != torch.float32:
                 self.expert_bias.data = self.expert_bias.data.to(torch.float32)
+        # A direct .half() or .bfloat16() bypasses Float16Module's FP32 markers.
+        if getattr(self, 'global_tokens_per_expert', None) is not None:
+            if self.global_tokens_per_expert.dtype != torch.float32:
+                self.global_tokens_per_expert = mark_keep_in_fp32(
+                    self.global_tokens_per_expert.float()
+                )
+            if self.ga_steps.dtype != torch.float32:
+                self.ga_steps = mark_keep_in_fp32(self.ga_steps.float())
         # Keep the QB bias in fp32 for the same reason.
         if hasattr(self, 'qb_beta') and self.qb_beta is not None:
             if self.qb_beta.dtype != torch.float32:
