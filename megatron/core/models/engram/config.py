@@ -225,10 +225,8 @@ class EngramConfig:
     domains) and adds the gradients, row-sparse, into main_grad; it needs parallel_size, CUDA,
     Triton, nvidia-cutlass-dsl >= 4.8.1, nccl4py >= 0.6.0 with a matching NCCL runtime and
     device bitcode, and table storage that NCCL can register
-    (PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True). None resolves to 'symmetric' when
-    parallel_size is above 1 and to 'nccl' otherwise: one rank per row group owns every row, and
-    both backends then look the rows up locally. The expert-parallel layout supports only
-    'nccl'."""
+    (PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True). NCCL is the default for every layout and
+    the only backend for EP."""
 
     symmetric_workspace_mb: int = 64
     """Size in MiB of the workspace window the symmetric transport of each row group registers on
@@ -375,13 +373,8 @@ class EngramConfig:
 
     def _resolve_communication_backend(self) -> None:
         """Resolve communication_backend in place and reject the unsupported combinations."""
-        sharded = self.parallel_size is not None
         if self.communication_backend is None:
-            # A single-rank row group looks its rows up locally with either backend, so the
-            # default asks nothing of the symmetric transport's toolchain there.
-            self.communication_backend = (
-                "symmetric" if sharded and self.parallel_size > 1 else "nccl"
-            )
+            self.communication_backend = "nccl"
         elif self.communication_backend not in COMMUNICATION_BACKENDS:
             raise ValueError(
                 f"engram_communication_backend must be one of {COMMUNICATION_BACKENDS} or None, "
@@ -394,9 +387,7 @@ class EngramConfig:
             )
         if self.communication_backend != "symmetric":
             return
-        if not sharded:
-            # The expert-parallel layout keeps PR 8225's NCCL lookup; parallel_size = size(EP)
-            # reproduces its row groups with the symmetric transport.
+        if self.parallel_size is None:
             raise ValueError(
                 "engram_communication_backend='symmetric' requires engram_parallel_size: the "
                 "expert-parallel table layout looks its rows up with NCCL all-to-alls only."

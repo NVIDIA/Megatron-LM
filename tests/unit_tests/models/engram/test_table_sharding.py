@@ -89,12 +89,8 @@ SHARDED_SIZES = (WORLD_SIZE, EP_SIZE)
 ORDER = "tp-cp-ep-dp-pp"
 
 
-def _engram_config(parallel_size=None, communication_backend="nccl", **overrides):
-    """A small configuration; the qwen variant needs no tokenizer artifact.
-
-    The NCCL lookup unless a case names another backend: the symmetric one, the sharded
-    layout's default, needs GPUs and the transport's libraries.
-    """
+def _engram_config(parallel_size=None, communication_backend=None, **overrides):
+    """Small tables using raw token IDs, without a tokenizer artifact."""
     return EngramConfig(
         global_vocab_sizes=(11, 11),
         layer_ids=(1,),
@@ -213,18 +209,12 @@ _ENGRAM_FLAGS = (
 )
 
 
-def _validate_cli(monkeypatch, flags, engram=True, backend="nccl", world_size=WORLD_SIZE):
-    """Parse and validate the arguments of a run, of four ranks unless told otherwise.
-
-    With Engram, the NCCL lookup unless ``backend`` names another one or is None (the
-    layout's default).
-    """
+def _validate_cli(monkeypatch, flags, engram=True, world_size=WORLD_SIZE):
+    """Parse and validate the supplied flags on the given world size."""
     from megatron.training.arguments import parse_args, validate_args
 
     monkeypatch.setenv("WORLD_SIZE", str(world_size))
     engram_flags = _ENGRAM_FLAGS if engram else ""
-    if engram and backend is not None:
-        engram_flags += f" --engram-communication-backend {backend}"
     argv = f"{_TRAINING_ARGV} {engram_flags} {flags}"
     monkeypatch.setattr(sys, "argv", argv.split())
     args = parse_args()
@@ -432,23 +422,13 @@ def test_cli_rejects_unsupported_max_parallel_sizes(monkeypatch, flags, world_si
         _validate_cli(monkeypatch, flags, world_size=world_size)
 
 
-def test_communication_backend_follows_the_layout(monkeypatch):
-    """None looks the EP layout up with NCCL and the sharded one with the symmetric transport,
-    except one rank per row group, whose rows either backend looks up locally."""
+def test_default_lookup_needs_no_symmetric_transport(monkeypatch):
+    """Plain EP and sharded configurations both use the embedding's own lookup."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    assert _engram_config(communication_backend=None).communication_backend == "nccl"
-    assert _engram_config(WORLD_SIZE).communication_backend == "nccl"
-    # Without CUDA too: a single-rank row group asks nothing of the symmetric toolchain.
-    assert _engram_config(1, communication_backend=None).communication_backend == "nccl"
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    sharded = _engram_config(WORLD_SIZE, communication_backend=None)
-    assert sharded.communication_backend == "symmetric"
-    assert sharded.symmetric_workspace_mb == 64
-    assert _engram_config(EP_SIZE, communication_backend=None).communication_backend == (
-        "symmetric"
-    )
-    # Named explicitly, symmetric stays symmetric (and is checked) with one rank per row group.
-    assert _engram_config(1, "symmetric").communication_backend == "symmetric"
+    embedding = torch.nn.Identity()
+    for size in (None, 1, EP_SIZE, WORLD_SIZE):
+        config = _engram_config(size)
+        assert select_engram_lookup(config, None)(embedding) == embedding.__call__
 
 
 @pytest.mark.parametrize(
@@ -457,9 +437,7 @@ def test_communication_backend_follows_the_layout(monkeypatch):
         (None, dict(communication_backend="symmetric"), True, "requires engram_parallel_size"),
         (WORLD_SIZE, dict(communication_backend="all_to_all"), True, "must be one of"),
         (WORLD_SIZE, dict(communication_backend="symmetric"), False, "needs CUDA"),
-        # Without CUDA the sharded layout's default fails too (above one rank per row group); it
-        # never turns into NCCL silently.
-        (WORLD_SIZE, dict(communication_backend=None), False, "needs CUDA"),
+        (1, dict(communication_backend="symmetric"), False, "needs CUDA"),
         (WORLD_SIZE, dict(symmetric_workspace_mb=0), True, "positive integer"),
         (WORLD_SIZE, dict(symmetric_workspace_mb=64.0), True, "positive integer"),
     ],
@@ -467,7 +445,7 @@ def test_communication_backend_follows_the_layout(monkeypatch):
         "ep_layout",
         "unknown_backend",
         "no_cuda",
-        "default_without_cuda",
+        "single_rank_explicit_symmetric",
         "empty_workspace",
         "float_workspace",
     ],
@@ -478,8 +456,8 @@ def test_communication_backend_rejections(monkeypatch, parallel_size, overrides,
         _engram_config(parallel_size, **overrides)
 
 
-# A sharded run that validate_args accepts with the symmetric backend's setup.
 _SHARDED_FLAGS = "--engram-parallel-size 4 --use-distributed-optimizer"
+_SYMMETRIC_FLAGS = f"{_SHARDED_FLAGS} --engram-communication-backend symmetric"
 
 
 def _symmetric_setup(
@@ -500,35 +478,23 @@ def _symmetric_setup(
 
 
 def test_cli_resolves_the_communication_backend(monkeypatch):
-    """Each layout's default backend reaches EngramConfig, with the workspace size."""
-    args = _validate_cli(monkeypatch, "", backend=None)
-    assert args.engram_communication_backend == "nccl"
-    # One rank per row group defaults to NCCL, without CUDA or the allocator setup.
+    """All layouts work without CUDA or allocator settings unless symmetric is requested."""
     _symmetric_setup(monkeypatch, cuda=False, alloc_conf=None)
-    args = _validate_cli(
-        monkeypatch, "--engram-parallel-size 1 --use-distributed-optimizer", backend=None
-    )
-    assert args.engram_communication_backend == "nccl"
-    assert build_engram_config(args, _transformer_config()).communication_backend == "nccl"
+    for flags in ("", "--engram-parallel-size 1 --use-distributed-optimizer", _SHARDED_FLAGS):
+        args = _validate_cli(monkeypatch, flags)
+        assert build_engram_config(args, _transformer_config()).communication_backend == "nccl"
+
     # The device-generic variable counts when the CUDA one is unset.
     _symmetric_setup(monkeypatch, alloc_conf=None, generic_alloc_conf="expandable_segments:True")
-    args = _validate_cli(monkeypatch, _SHARDED_FLAGS, backend=None)
-    assert args.engram_communication_backend == "symmetric"
+    _validate_cli(monkeypatch, _SYMMETRIC_FLAGS)
     _symmetric_setup(monkeypatch, alloc_conf="max_split_size_mb:512,expandable_segments:True")
-    args = _validate_cli(
-        monkeypatch, f"{_SHARDED_FLAGS} --engram-symmetric-workspace-mb 16", backend=None
-    )
-    assert args.engram_communication_backend == "symmetric"
+    args = _validate_cli(monkeypatch, f"{_SYMMETRIC_FLAGS} --engram-symmetric-workspace-mb 16")
     config = build_engram_config(args, _transformer_config())
     assert (config.parallel_size, config.communication_backend, config.symmetric_workspace_mb) == (
         WORLD_SIZE,
         "symmetric",
         16,
     )
-    # The NCCL reference stays available to the sharded layout, without the symmetric setup.
-    _symmetric_setup(monkeypatch, cuda=False, alloc_conf=None)
-    args = _validate_cli(monkeypatch, _SHARDED_FLAGS)
-    assert build_engram_config(args, _transformer_config()).communication_backend == "nccl"
 
 
 # Neither CUDA nor expandable segments: the setups the transport cannot serve at all are named
@@ -540,23 +506,27 @@ _BARE = dict(cuda=False, alloc_conf=None)
     ("flags", "setup", "error"),
     [
         ("--engram-communication-backend symmetric", {}, "requires --engram-parallel-size"),
-        (_SHARDED_FLAGS, dict(cuda=False), "needs CUDA"),
-        (_SHARDED_FLAGS, dict(alloc_conf=None), "expandable_segments:True"),
-        (_SHARDED_FLAGS, dict(alloc_conf="expandable_segments:False"), "expandable_segments:True"),
+        (_SYMMETRIC_FLAGS, dict(cuda=False), "needs CUDA"),
+        (_SYMMETRIC_FLAGS, dict(alloc_conf=None), "expandable_segments:True"),
+        (
+            _SYMMETRIC_FLAGS,
+            dict(alloc_conf="expandable_segments:False"),
+            "expandable_segments:True",
+        ),
         # PyTorch reads the CUDA variable when it is set and ignores the device-generic one.
         (
-            _SHARDED_FLAGS,
+            _SYMMETRIC_FLAGS,
             dict(alloc_conf="max_split_size_mb:512", generic_alloc_conf="expandable_segments:True"),
             "expandable_segments:True",
         ),
-        (f"{_SHARDED_FLAGS} --fake-process-group", _BARE, "fake process group"),
+        (f"{_SYMMETRIC_FLAGS} --fake-process-group", _BARE, "fake process group"),
         (
-            f"{_SHARDED_FLAGS} --moe-use-upcycling --save /nonexistent --save-interval 1",
+            f"{_SYMMETRIC_FLAGS} --moe-use-upcycling --save /nonexistent --save-interval 1",
             _BARE,
             "--moe-use-upcycling",
         ),
-        (f"{_SHARDED_FLAGS} --inprocess-restart", _BARE, "--inprocess-restart"),
-        (f"{_SHARDED_FLAGS} --engram-symmetric-workspace-mb 0", {}, "must be positive"),
+        (f"{_SYMMETRIC_FLAGS} --inprocess-restart", _BARE, "--inprocess-restart"),
+        (f"{_SYMMETRIC_FLAGS} --engram-symmetric-workspace-mb 0", {}, "must be positive"),
     ],
     ids=[
         "ep_layout",
@@ -574,7 +544,7 @@ def test_cli_rejects_unsupported_symmetric_setups(monkeypatch, flags, setup, err
     """The symmetric transport's requirements are errors at startup, not warnings."""
     _symmetric_setup(monkeypatch, **setup)
     with pytest.raises(AssertionError, match=error):
-        _validate_cli(monkeypatch, flags, backend=None)
+        _validate_cli(monkeypatch, flags)
 
 
 def test_cli_backend_requires_engram(monkeypatch):
