@@ -18,6 +18,7 @@ from megatron.core.transformer.moe.token_dispatcher import (
     _compact_mask_indices,
     _token_destination_hit_map,
 )
+from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.moe.test_token_dispatcher import MoEModelTestContainer
 
@@ -224,3 +225,19 @@ class TestTokenDedupDispatcher:
         assert len(dw_ref) == len(dw_ded) > 0
         for g_ref, g_ded in zip(dw_ref, dw_ded):
             torch.testing.assert_close(g_ded, g_ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("fp16_kwargs", [{"fp16": True}, {"params_dtype": torch.float16}])
+def test_token_dedup_rejects_fp16(fp16_kwargs):
+    """Probabilities ride the fp16 payload, so their gradients would overflow to inf."""
+    with pytest.raises(ValueError, match="moe_token_dedup does not support fp16"):
+        TransformerConfig(
+            num_layers=1,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_moe_experts=8,
+            moe_router_topk=2,
+            moe_token_dispatcher_type="alltoall",
+            moe_token_dedup=True,
+            **fp16_kwargs,
+        )

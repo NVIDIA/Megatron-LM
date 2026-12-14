@@ -79,6 +79,7 @@ if triton is not None:
         num_grad_output_rows,
         hidden_size: tl.constexpr,
         topk: tl.constexpr,
+        topk_pow2: tl.constexpr,
         block_size: tl.constexpr,
     ):
         token = tl.program_id(0).to(tl.int64)
@@ -104,19 +105,22 @@ if triton is not None:
 
         # Every token/route slot occurs in exactly one wire row.  Have the first
         # hidden tile also recover those tiny metadata gradients so packing adds
-        # no separate backward kernel.
-        prob_mask = (block == 0) & (columns < topk)
-        slot_wire_row = tl.load(
-            slot_wire_rows_ptr + token * topk + columns, mask=prob_mask, other=0
-        )
-        prob_grad = tl.load(
-            grad_output_ptr
-            + slot_wire_row * grad_output_stride_0
-            + (hidden_size + topk + columns) * grad_output_stride_1,
-            mask=prob_mask & (slot_wire_row >= 0) & (slot_wire_row < num_grad_output_rows),
-            other=0.0,
-        )
-        tl.store(grad_prob_ptr + token * topk + columns, prob_grad, mask=prob_mask)
+        # no separate backward kernel.  The slots get their own topk-wide range
+        # (not the hidden tile's columns) so every slot is written for any topk.
+        if block == 0:
+            slots = tl.arange(0, topk_pow2)
+            prob_mask = slots < topk
+            slot_wire_row = tl.load(
+                slot_wire_rows_ptr + token * topk + slots, mask=prob_mask, other=0
+            )
+            prob_grad = tl.load(
+                grad_output_ptr
+                + slot_wire_row * grad_output_stride_0
+                + (hidden_size + topk + slots) * grad_output_stride_1,
+                mask=prob_mask & (slot_wire_row >= 0) & (slot_wire_row < num_grad_output_rows),
+                other=0.0,
+            )
+            tl.store(grad_prob_ptr + token * topk + slots, prob_grad, mask=prob_mask)
 
     @triton.jit
     def _unpack_token_dedup_grad_kernel(
@@ -341,6 +345,7 @@ class _PackTokenDedup(torch.autograd.Function):
             grad_output.shape[0],
             hidden_size=hidden_size,
             topk=token_wire_rows.shape[1],
+            topk_pow2=triton.next_power_of_2(token_wire_rows.shape[1]),
             block_size=block_size,
         )
         return grad_hidden, grad_prob, None, None, None, None

@@ -234,3 +234,36 @@ def test_triton_and_torch_paths_agree():
     hidden_cols = packed_gpu[:, : HIDDEN + 2 * TOPK]
     torch.testing.assert_close(hidden_cols.cpu(), packed_cpu[:, : HIDDEN + 2 * TOPK])
     assert token_dedup.triton is not None
+
+
+def test_pack_backward_writes_every_prob_grad_above_one_tile():
+    """topk above the 256-column backward tile: every probability gradient is written.
+
+    Each token sends one wire row carrying all of its slots; the Triton backward must
+    recover the gradient of every slot, matching the torch fallback.
+    """
+    seeded()
+    num_tokens, hidden, topk = 64, 128, 300
+    device = torch.device("cuda")
+    wire_tokens = torch.arange(num_tokens, device=device)
+    wire_experts = (
+        torch.arange(topk, device=device).remainder(NUM_LOCAL_EXPERTS).expand(num_tokens, -1)
+    ).contiguous()
+    token_wire_rows = torch.full((num_tokens, topk), -1, dtype=torch.long, device=device)
+    token_wire_rows[:, 0] = wire_tokens
+    slot_wire_rows = wire_tokens.unsqueeze(1).expand(-1, topk).contiguous()
+    hidden_states = torch.randn(num_tokens, hidden, device=device, requires_grad=True)
+    probs = torch.rand(num_tokens, topk, device=device, requires_grad=True)
+    index_args = (wire_tokens, wire_experts, token_wire_rows, slot_wire_rows)
+
+    packed = pack_token_dedup_payload(hidden_states, probs, *index_args)
+    grad_output = torch.randn_like(packed)
+    packed.backward(grad_output)
+
+    hidden_cpu = hidden_states.detach().cpu().requires_grad_()
+    probs_cpu = probs.detach().cpu().requires_grad_()
+    packed_cpu = pack_token_dedup_payload(hidden_cpu, probs_cpu, *(a.cpu() for a in index_args))
+    packed_cpu.backward(grad_output.cpu())
+
+    torch.testing.assert_close(probs.grad.cpu(), probs_cpu.grad, rtol=0, atol=0)
+    torch.testing.assert_close(hidden_states.grad.cpu(), hidden_cpu.grad)
