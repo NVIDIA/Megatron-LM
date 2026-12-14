@@ -711,6 +711,26 @@ class TestTEWrappers:
                 )
         assert calls == {"TN", "NN", "NT"}
 
+    def test_caller_managed_row_linear_replays_after_reset(self):
+        """Resetting an explicitly reduced linear preserves the input-shard axis."""
+        seeded()
+        with te_ext.te_explicit_tp_comm_context():
+            module = TERowParallelLinear(
+                256,
+                128,
+                config=_config(),
+                init_method=init_method_normal(0.02),
+                bias=False,
+                input_is_parallel=True,
+                skip_bias_add=False,
+                is_expert=False,
+            ).cuda()
+        module.reset_parameters()
+        assert module.weight.partition_dim == 1
+        assert module.parallel_mode is None
+        x = torch.randn(32, 2, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        assert_module_replays_bit_exact(module, (x,), what="caller-managed row linear")
+
     def test_te_row_parallel_linear_replays(self):
         seeded()
         module = TERowParallelLinear(

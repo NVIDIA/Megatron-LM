@@ -1765,6 +1765,47 @@ class TestMoEModules:
         finally:
             PipelineOffloadManager.reset_instance()
 
+    @pytest.mark.skipif(not HAVE_TE, reason="shared expert overlap needs Transformer Engine")
+    def test_shared_expert_overlap_replays(self):
+        """Replay the shared expert's explicit gather, FP8 projections and reduction."""
+        from megatron.core.transformer.mlp import MLPSubmodules
+        from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
+
+        tp = 2 if Utils.world_size % 2 == 0 else 1
+        Utils.initialize_model_parallel(tensor_model_parallel_size=tp)
+        model_parallel_cuda_manual_seed(123)
+        seeded()
+        config = _moe_config(
+            hidden_size=256,
+            tensor_model_parallel_size=tp,
+            sequence_parallel=tp > 1,
+            moe_shared_expert_intermediate_size=512,
+            moe_shared_expert_overlap=True,
+            fp8="e4m3",
+            fp8_recipe="tensorwise",
+        )
+
+        class OverlappedExpert(SharedExpertMLP):
+            def forward(self, hidden_states):
+                self.pre_forward_comm(hidden_states)
+                self.linear_fc1_forward_and_act()
+                self.linear_fc2_forward()
+                self.post_forward_comm()
+                return self.get_output()
+
+        expert = OverlappedExpert(
+            config,
+            MLPSubmodules(
+                linear_fc1=te_ext.TEColumnParallelLinear, linear_fc2=te_ext.TERowParallelLinear
+            ),
+            gate=False,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        ).cuda()
+        x = torch.randn(32, 2, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        assert_module_replays_bit_exact(
+            _InQuantizationContext(expert, config), (x,), what="overlapped FP8 shared expert"
+        )
+
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not HAVE_TE, reason="the fused shared expert needs Transformer Engine")
     @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
