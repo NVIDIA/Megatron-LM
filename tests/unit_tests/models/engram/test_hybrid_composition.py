@@ -13,7 +13,6 @@ from unittest import mock
 import pytest
 import torch
 
-import megatron.core.context_parallel.layout as cp_layout_module
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.engram import apply_engram_to_hybrid_stack_spec
@@ -161,6 +160,11 @@ def test_pipeline_separators_and_mtp_do_not_shift_layer_numbering(tmp_path):
     with pytest.raises(ValueError, match="assigns to a 'M' layer"):
         _apply(tmp_path, "M*|M*", layer_ids=(3,))
     _apply(tmp_path, "M*|M*", layer_ids=(4,))
+    # Brackets group physical layers for scheduling. Neither they nor the MTP suffix
+    # contribute a decoder layer.
+    _apply(tmp_path, "[M*]|M*/M*", layer_ids=(2, 4))
+    with pytest.raises(ValueError, match="describes only 4 layers"):
+        _apply(tmp_path, "[M*]|M*/M*", layer_ids=(5,))
 
     with pytest.raises(ValueError, match="describes only 4 layers"):
         _apply(tmp_path, "M*M*", layer_ids=(5,))
@@ -364,7 +368,7 @@ def test_hybrid_stack_passes_token_ids_to_engram_layers_only(monkeypatch, full_r
     monkeypatch.setattr(
         tensor_parallel,
         "checkpoint",
-        lambda function, _distribute_saved_activations, *args: function(*args),
+        lambda function, _distribute_saved_activations, *args, tp_group=None: function(*args),
     )
     engram_layer = _RecordingLayer(layer_number=1, engram=_MemoryStub())
     plain_layer = _RecordingLayer(layer_number=2)
@@ -802,32 +806,18 @@ class _SizedGroup:
 @pytest.mark.parametrize("full_recompute", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize(
-    "linear_cp_layout, attention_cp_layout",
+    "global_layout, attention_layout",
     [("contiguous", "zigzag"), ("zigzag", "contiguous"), ("contiguous", "contiguous")],
 )
 def test_mixed_stack_hands_engram_layers_their_layout(
-    monkeypatch, full_recompute, packed, linear_cp_layout, attention_cp_layout
+    monkeypatch, full_recompute, packed, global_layout, attention_layout
 ):
-    """A stack gives each memory the tokens and the packed metadata of its layer's layout.
-
-    The stage boundary runs in ``linear_cp_layout``, so the stack converts the tokens for the
-    layers in the other layout, whichever of the two fields is contiguous. A stack that is
-    contiguous throughout converts nothing. The layer configs, the layout manager and its state
-    are the real ones; only the collective that converts a tensor between layouts is replaced,
-    by one that tags converted token IDs.
-    """
+    """Both eager and checkpointed layers get boundary-layout IDs and packed metadata."""
     monkeypatch.setattr(
         tensor_parallel,
         "checkpoint",
-        lambda function, _distribute_saved_activations, *args: function(*args),
+        lambda function, _distribute_saved_activations, *args, tp_group=None: function(*args),
     )
-
-    def convert(input_, source_layout, target_layout, *args):
-        if source_layout == target_layout or input_.dtype != torch.int64:
-            return input_
-        return input_ + 1000
-
-    monkeypatch.setattr(cp_layout_module, "convert_cp_layout", convert)
 
     recompute = (
         dict(recompute_granularity="full", recompute_method="uniform", recompute_num_layers=3)
@@ -836,8 +826,9 @@ def test_mixed_stack_hands_engram_layers_their_layout(
     )
     config = _transformer_config(
         num_layers=3,
-        linear_cp_layout=linear_cp_layout,
-        attention_cp_layout=attention_cp_layout,
+        global_cp_layout=global_layout,
+        linear_attention_cp_layout="zigzag",
+        attention_cp_layout=attention_layout,
         **recompute,
     )
     # Attention, MoE, MLP.
@@ -859,10 +850,9 @@ def test_mixed_stack_hands_engram_layers_their_layout(
             post_layer_norm=False,
             pg_collection=SimpleNamespace(pp=one, tp=one, cp=_SizedGroup(2), tp_cp=None),
         )
-    layouts = stack._cp_layout_manager.layer_layouts
-    assert layouts == (attention_cp_layout, linear_cp_layout, linear_cp_layout)
-    # What each memory resolves from the config of its own layer.
-    assert layouts == tuple(resolve_layer_cp_layout(layer.config) for layer in layers)
+    assert stack.boundary_layout == global_layout
+    assert all(resolve_layer_cp_layout(layer.config) == global_layout for layer in layers)
+    layouts = {global_layout, attention_layout}
 
     input_ids = torch.arange(8).view(2, 4)
     packed_seq_params_by_layout = None
@@ -874,45 +864,38 @@ def test_mixed_stack_hands_engram_layers_their_layout(
             layout: tagged_packed_seq_params(
                 qkv_format="thd", cu_seqlens_q=cu_seqlens, cp_partition_mode=layout
             )
-            for layout in set(layouts)
+            for layout in layouts
         }
     HybridStack.forward(
         stack,
         hidden_states=torch.randn(4, 2, 8),
         attention_mask=None,
         input_ids=input_ids,
-        packed_seq_params=packed_seq_params_by_layout[linear_cp_layout] if packed else None,
+        packed_seq_params=packed_seq_params_by_layout[global_layout] if packed else None,
         packed_seq_params_by_layout=packed_seq_params_by_layout,
-        cp_layout_plan=object() if packed and len(set(layouts)) > 1 else None,
+        cp_layout_plan=object() if packed and len(layouts) > 1 else None,
     )
-    for layer, layout in zip(layers, layouts):
+    for layer in layers:
         call = layer.calls[0]
-        # The tokens arrive in linear_cp_layout, the layout of the stage boundary, so only a
-        # layer in the other layout gets converted tokens.
-        expected_ids = input_ids if layout == linear_cp_layout else input_ids + 1000
-        assert torch.equal(call["input_ids"], expected_ids)
+        assert call["input_ids"] is input_ids
         if packed:
-            assert call["packed_seq_params"] is packed_seq_params_by_layout[layout]
+            params = call["packed_seq_params"]
+            assert params.cp_partition_mode == global_layout
+            assert params.cu_seqlens_q is packed_seq_params_by_layout[global_layout].cu_seqlens_q
+            if len(layouts) > 1:
+                assert (
+                    params.cp_layout_views.get(attention_layout).cp_partition_mode
+                    == attention_layout
+                )
         else:
             assert call["packed_seq_params"] is None
 
 
 @pytest.mark.parametrize("memory_on_attention", [False, True])
-def test_mixed_stack_converts_token_ids_for_memory_layers_only(monkeypatch, memory_on_attention):
-    """A hash-routed MoE layer takes the token IDs as they arrive, with or without a memory
-    elsewhere in the stack; only the layouts of memory layers are converted."""
-    converted_to = []
-
-    def convert(input_, source_layout, target_layout, *args):
-        if source_layout == target_layout or input_.dtype != torch.int64:
-            return input_
-        converted_to.append(target_layout)
-        return input_ + 1000
-
-    monkeypatch.setattr(cp_layout_module, "convert_cp_layout", convert)
-
+def test_mixed_stack_keeps_boundary_token_ids_for_memory_and_hash_routing(memory_on_attention):
+    """The same CP-local row goes to the memory and hash router, skipping plain MLPs."""
     config = _transformer_config(
-        num_layers=3, linear_cp_layout="contiguous", attention_cp_layout="zigzag"
+        num_layers=3, global_cp_layout="contiguous", attention_cp_layout="zigzag"
     )
     # Attention, MoE, MLP.
     layer_configs = validate_segment_layers("*E-", config)
@@ -936,7 +919,7 @@ def test_mixed_stack_converts_token_ids_for_memory_layers_only(monkeypatch, memo
             post_layer_norm=False,
             pg_collection=SimpleNamespace(pp=one, tp=one, cp=_SizedGroup(2), tp_cp=None),
         )
-    assert stack._cp_layout_manager.layer_layouts == ("zigzag", "contiguous", "contiguous")
+    assert stack.boundary_layout == "contiguous"
 
     input_ids = torch.arange(8).view(2, 4)
     HybridStack.forward(
@@ -946,8 +929,6 @@ def test_mixed_stack_converts_token_ids_for_memory_layers_only(monkeypatch, memo
     assert moe_call["input_ids"] is input_ids
     assert "input_ids" not in mlp_call
     if memory_on_attention:
-        assert torch.equal(attention_call["input_ids"], input_ids + 1000)
-        assert converted_to == ["zigzag"]
+        assert attention_call["input_ids"] is input_ids
     else:
         assert "input_ids" not in attention_call
-        assert converted_to == []

@@ -46,6 +46,14 @@ The loss on the updated states backpropagates through the fusion, input states a
 trainable table rows. The distributed lookup routes row gradients back to the rank that
 owns each row. Pass the host's raw IDs to every pipeline stage containing an Engram layer.
 
+To check a standalone pick on two GPUs, run the functional test from the repository root.
+It compares the residual output, gradients and an optimizer update against an unsharded
+Engram with the same weights.
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m tests.functional_tests.test_cases.common.engram_ep
+```
+
 To capture Engram inside your own CUDA graph, set `cuda_graph_lookup=True` on `EngramConfig`.
 Warm up forward and backward on every row-group rank using that rank's capture shape.
 Keep the input and table storage addresses fixed and copy new tokens into the input before
