@@ -173,6 +173,15 @@ def test_routed_lookup_and_owner_gradients_replay_bit_exact():
     reference = runs[0]
     # The output, and the gradient of either table: each shard serves requests for both.
     assert len(reference) == 1 + len(table_sizes)
+    # The count exchange must preserve the uneven requester splits, including
+    # peers that send zero rows. Check the restored token/head order independently.
+    assert reference["output"].shape == (*hash_ids.shape, embedding_dim)
+    for i, table in enumerate(embedding.tables):
+        local = (hash_ids[:, i] >= table.row_start) & (hash_ids[:, i] < table.row_end)
+        rows = hash_ids[local, i] - table.row_start
+        assert torch.equal(
+            reference["output"][local, i], table.weight.detach().index_select(0, rows)
+        )
     assert all(torch.count_nonzero(tensor) > 0 for tensor in reference.values())
     for index, replay in enumerate(runs[1:], start=1):
         assert replay.keys() == reference.keys()

@@ -330,56 +330,25 @@ def test_contiguous_slices_must_hold_the_convolution_history(tmp_path, layouts, 
     )
 
 
-def test_a_stack_of_both_layouts_must_fit_the_history_in_each(tmp_path):
-    # linear_cp_layout='contiguous' next to zigzag attention layers: a memory may sit on a layer
-    # of either layout, so an unpacked row must fit the history in a zigzag chunk, which is half
-    # a contiguous slice, and a packed row in a contiguous slice.
-    config = _startup_engram_config(tmp_path)
-    transformer_config = _startup_transformer_config(
-        context_parallel_size=4, linear_cp_layout="contiguous"
-    )
-    with pytest.raises(ValueError, match="each zigzag chunk to own at least 9 positions"):
-        validate_engram_training_config(config, transformer_config, 16, sequence_length=64)
-    validate_engram_training_config(config, transformer_config, 16, sequence_length=72)
-    with pytest.raises(ValueError, match="each contiguous slice to own at least 9 positions"):
-        validate_engram_training_config(
-            config, transformer_config, 16, packed_sequences=True, sequence_length=32
-        )
-    validate_engram_training_config(
-        config, transformer_config, 16, packed_sequences=True, sequence_length=36
-    )
-
-
-def test_history_limit_follows_the_layout_of_the_memory_layers(tmp_path):
-    """With the layer pattern at hand, only the layouts of the memory layers limit the length.
-
-    linear_cp_layout='contiguous' leaves the attention layers of "*-*-" zigzag. A memory on an
-    MLP layer convolves contiguous slices, so 36 positions over 4 ranks hold its history of 9;
-    a memory on an attention layer convolves zigzag chunks and needs twice the length.
-    """
-    transformer_config = _startup_transformer_config(
+@pytest.mark.parametrize(
+    "layers,pattern,packed,minimum,layout",
+    [
+        ((2, 4), None, False, 72, "zigzag chunk"),
+        ((2, 4), None, True, 36, "contiguous slice"),
+        ((2, 4), "*-*-", False, 36, "contiguous slice"),
+        ((1, 2), "*-*-", False, 72, "zigzag chunk"),
+    ],
+)
+def test_legacy_memory_layout_history(tmp_path, layers, pattern, packed, minimum, layout):
+    """Legacy hosts without a global boundary must fit the nine-token history."""
+    config = _startup_engram_config(tmp_path, layer_ids=layers)
+    host = _startup_transformer_config(
         context_parallel_size=4, linear_cp_layout="contiguous", num_layers=4
     )
-    on_mlp = _startup_engram_config(tmp_path, layer_ids=(2, 4))
-    validate_engram_training_config(
-        on_mlp, transformer_config, 16, sequence_length=36, hybrid_layer_pattern="*-*-"
-    )
-    with pytest.raises(ValueError, match="each contiguous slice to own at least 9 positions"):
-        validate_engram_training_config(
-            on_mlp, transformer_config, 16, sequence_length=32, hybrid_layer_pattern="*-*-"
-        )
-    # Without the pattern the zigzag attention layers count too.
-    with pytest.raises(ValueError, match="each zigzag chunk to own at least 9 positions"):
-        validate_engram_training_config(on_mlp, transformer_config, 16, sequence_length=36)
-
-    on_attention = _startup_engram_config(tmp_path, layer_ids=(1, 2))
-    with pytest.raises(ValueError, match="each zigzag chunk to own at least 9 positions"):
-        validate_engram_training_config(
-            on_attention, transformer_config, 16, sequence_length=64, hybrid_layer_pattern="*-*-"
-        )
-    validate_engram_training_config(
-        on_attention, transformer_config, 16, sequence_length=72, hybrid_layer_pattern="*-*-"
-    )
+    kwargs = dict(hybrid_layer_pattern=pattern, packed_sequences=packed)
+    with pytest.raises(ValueError, match=f"each {layout} to own at least 9 positions"):
+        validate_engram_training_config(config, host, 16, sequence_length=minimum - 8, **kwargs)
+    validate_engram_training_config(config, host, 16, sequence_length=minimum, **kwargs)
 
 
 def test_cp_partition_mode_is_ignored_under_an_explicit_linear_layout(tmp_path):

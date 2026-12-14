@@ -13,7 +13,7 @@ from torch import Tensor
 
 from megatron.core.utils import ensure_params_ready
 
-from .distributed_embedding import EPShardedMultiTableEmbedding
+from .distributed_embedding import EPShardedMultiTableEmbedding, row_owners_and_offsets
 from .symmetric_lookup import (
     _accumulates_into_main_grad,
     _transport_for,
@@ -45,12 +45,7 @@ def fixed_route(
         return rows.new_empty((0, 2)), rows, positions, positions, ranks[:-1] * 0
 
     tables = positions % len(embedding.tables)
-    base, remainder = embedding.table_row_base[tables], embedding.table_row_remainder[tables]
-    large = (base + 1) * remainder
-    owners = torch.where(
-        rows < large, rows // (base + 1), remainder + (rows - large) // base.clamp_min(1)
-    )
-    local = rows - owners * base - torch.minimum(owners, remainder)
+    owners, local = row_owners_and_offsets(embedding, rows, tables)
     stride = max(embedding.table_sizes)
     if stride * len(embedding.tables) * embedding.ep_size <= 2**63:
         keys = (owners * len(embedding.tables) + tables) * stride + rows

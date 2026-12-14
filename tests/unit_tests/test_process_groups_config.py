@@ -511,6 +511,9 @@ def _error_after_collective_case(rank):
         # Only rank 1 is wrong; had it raised before the shared collective, the other ranks
         # would wait in it forever.
         (whole, 0 if rank == 1 else 2),
+        # These pairs compare equal in Python but have different types.
+        (whole, 2.0 if rank == 1 else 2),
+        (whole, True if rank == 1 else 1),
         # The size divides no parent.
         (whole, 3),
         # The parents overlap on rank 2 instead of partitioning the world.
@@ -529,6 +532,10 @@ def _error_after_collective_case(rank):
     )
     _assert_all_reduce(rank, shard_group, [0, 1] if rank < 2 else [2, 3])
     _assert_all_reduce(rank, replica_group, [rank % 2, rank % 2 + 2])
+
+    parallel_state.destroy_model_parallel()
+    registered = dist.distributed_c10d._world.pg_map
+    assert whole in registered and shard_group not in registered and replica_group not in registered
 
 
 class TestCreateRowParallelGroups:
