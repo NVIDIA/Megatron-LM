@@ -772,7 +772,7 @@ class FsdpModule:
 
     @property
     def _allgather_stream(self) -> torch.cuda.Stream:
-        """All-gather stream for this FsdpModule's mesh; see ``FsdpContext.allgather_stream_for``."""
+        """Return the all-gather stream for this module's mesh."""
         mesh = self._parameter_groups[0].mesh if self._parameter_groups else None
         return self.context.allgather_stream_for(mesh)
 

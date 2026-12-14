@@ -519,6 +519,7 @@ def test_each_mesh_gets_its_own_allgather_stream(distributed_setup, overlap_allg
     assert root._allgather_stream is context.allgather_stream
     if overlap_allgather_reduction:
         assert second._allgather_stream is not context.allgather_stream
+        assert second._allgather_stream.priority == context.allgather_stream.priority
         assert context.allgather_streams() == [context.allgather_stream, second._allgather_stream]
     else:
         assert second._allgather_stream is context.allgather_stream

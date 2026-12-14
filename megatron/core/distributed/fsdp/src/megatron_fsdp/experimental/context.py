@@ -17,9 +17,8 @@
 import enum
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from weakref import WeakKeyDictionary
-
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import torch
 from torch import nn
@@ -244,7 +243,9 @@ class FsdpContext:
             stream = (
                 self.allgather_stream
                 if not self._allgather_streams
-                else torch.cuda.Stream(self.allgather_stream.device)
+                else torch.cuda.Stream(
+                    self.allgather_stream.device, priority=self.allgather_stream.priority
+                )
             )
             self._allgather_streams[key] = stream
         return stream
