@@ -42,8 +42,8 @@ def checkpointed_forward(
             pipeline stage. Used to convert local layer indices to
             global indices when checking extract_layer_indices.
         packed_sequence_cp_metadata (optional): Packed-sequence CP metadata for Mamba layers.
-        input_ids (Tensor, optional): Boundary-layout token IDs for hash-routed MoE
-            and custom layers.
+        input_ids (Tensor, optional): Boundary-layout token IDs for hash-routed MoE,
+            Engram and custom layers.
 
     Returns:
         If extract_layer_indices is empty: hidden_states tensor
@@ -134,9 +134,11 @@ def checkpointed_forward(
                     hybrid_layer_utils.get_custom_layer_type(getattr(layer, "config", None))
                     is not None
                 )
+                # Replay Engram on the same boundary-layout IDs as the eager residual.
+                owns_engram = getattr(inner_layer, "engram", None) is not None
                 layer_input_ids = input_ids
                 if input_ids is not None and (
-                    is_custom_layer or getattr(router, "is_hash_layer", False)
+                    is_custom_layer or owns_engram or getattr(router, "is_hash_layer", False)
                 ):
                     layer_kwargs["input_ids"] = layer_input_ids
                 with inner_quantization_context:
