@@ -82,7 +82,9 @@ class ContextTests(unittest.TestCase):
         for argument in ("MCORE_SHA", "MCORE_REF", "MBRIDGE_SHA"):
             self.assertIn(f"ARG {argument}", bridge)
         self.assertIn(
-            "uv sync --locked --no-default-groups --extra bridge --group test --inexact", bridge
+            "uv sync --locked --no-default-groups --extra bridge "
+            "--extra dev --extra inference --extra training --extra te --group test --inexact",
+            " ".join(" ".join(instructions(FRAMEWORK / "Dockerfile.bridge")).split()),
         )
         self.assertNotIn("--recursive", bridge)
         self.assertNotIn("PYTHONPATH=", bridge)

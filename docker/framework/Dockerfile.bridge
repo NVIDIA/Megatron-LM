@@ -34,10 +34,12 @@ RUN test ! -e /opt/Megatron-Bridge && \
     test "$(git -C /opt/Megatron-Bridge rev-parse HEAD)" = "${MBRIDGE_SHA}"
 
 WORKDIR /opt/Megatron-LM
-# The selected root lock owns conversion dependencies. Its test group supplies
-# nemo-run and torchx for the independent conversion launcher. Do not install
-# default build groups or unrelated training extras, or prune the base runtime.
-RUN uv sync --locked --no-default-groups --extra bridge --group test --inexact && \
+# Sync the selected root lock's Bridge and standalone runtime dependencies.
+# training is the current name of the standalone project's deprecated mlm extra.
+# Keep the test group for nemo-run and torchx, without pruning the base runtime.
+RUN uv sync --locked --no-default-groups --extra bridge \
+        --extra dev --extra inference --extra training --extra te \
+        --group test --inexact && \
     python -c 'import nemo_run; from torchx.specs.api import AppState' && \
     python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json
 # The selected lock can supply NumPy 2.5 while the inherited Numba only supports <2.5.

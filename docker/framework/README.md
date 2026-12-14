@@ -17,11 +17,16 @@ docker build -f docker/framework/Dockerfile.bridge \
   -t framework-bridge .
 ```
 
-`Dockerfile.bridge` installs the selected root `megatron-core[bridge]` project
-and lock in `/opt/Megatron-LM`. It also installs that lock's `test` group because
-MLM currently declares the conversion launcher's `nemo-run` dependency there;
-`torchx` is part of its locked dependency closure. The image checks both imports
-before verifying the selected package. The conversion layer also installs a
+`Dockerfile.bridge` installs the selected root project and lock in
+`/opt/Megatron-LM`, with the `bridge`, `dev`, `inference`, `training` and `te`
+extras. These include the MCore runtime dependencies that standalone Bridge
+requests, such as Energon from `dev`. `training` is the current name of the
+standalone project's deprecated `mlm` extra.
+
+It also installs that lock's `test` group because MLM currently declares the
+conversion launcher's `nemo-run` dependency there; `torchx` is part of its locked
+dependency closure. The image checks both imports before verifying the selected
+package. The conversion layer also installs a
 Numba/LLVM pair compatible with NumPy 2.5 without resolving or replacing the
 selected lock's dependencies. Its import guard rejects incompatible combinations.
 Final assembly preserves this NumPy, Numba and LLVM runtime together.
