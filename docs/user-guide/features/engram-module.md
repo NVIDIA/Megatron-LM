@@ -54,6 +54,12 @@ Engram with the same weights.
 torchrun --standalone --nproc-per-node=2 -m tests.functional_tests.test_cases.common.engram_ep
 ```
 
+To capture Engram inside your own CUDA graph, set `cuda_graph_lookup=True` on `EngramConfig`.
+Warm up forward and backward on every row-group rank using that rank's capture shape.
+Keep the input and table storage addresses fixed and copy new tokens into the input before
+replay. Optimizers can update tables in place. If table storage moves, reinitialize the
+transport and recapture the graph. See [Full-iteration CUDA graphs](engram.md#full-iteration-cuda-graphs).
+
 The Qwen PLE variant hashes raw token IDs, resets its history at EOS and uses
 Qwen's projection and normalization conventions. See [Use the Qwen PLE module](qwen-ple.md).
 
