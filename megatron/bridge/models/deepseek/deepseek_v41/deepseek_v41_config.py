@@ -7,6 +7,7 @@ from typing import ClassVar
 
 from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels
 
 
 @dataclass
@@ -21,6 +22,11 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     and on sliding-window-only attention layers). ``csa_window_size``,
     ``csa_compress_rotary_base``, ``dsa_indexer_n_heads``, ``dsa_indexer_head_dim`` and
     ``dsa_indexer_topk`` are inherited too.
+
+    The inherited ``dsa_kernel_backend`` selects how the sparse attention and the sparse indexer
+    loss run: ``"cudnn"`` on Megatron Core's fused FlashMLA/cuDNN kernels, ``"none"`` in plain
+    PyTorch. Left unset, the kernels are used wherever they can run (see
+    :func:`~.modeling.kernels.unavailable_reason`).
     """
 
     q_lora_rank: int = 1280
@@ -102,6 +108,19 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     """A pipeline stage sends its state inside the activation tensor, whose width therefore
     varies with the state; the stages exchange the tensor's shape with every send."""
 
+    def finalize(self) -> None:
+        """Run the deferred Megatron Core post-init, then settle ``dsa_kernel_backend``.
+
+        Raises:
+            ValueError: If the fused kernels are requested but cannot run this model here.
+        """
+        requested = self.dsa_kernel_backend
+        super().finalize()
+        reason = None if requested == "none" else kernels.unavailable_reason(self)
+        if requested == "cudnn" and reason is not None:
+            raise ValueError(f"dsa_kernel_backend='cudnn' cannot run here: {reason}.")
+        self.dsa_kernel_backend = "none" if requested == "none" or reason is not None else "cudnn"
+
 
 @dataclass(kw_only=True)
 class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
@@ -173,6 +192,11 @@ class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
                     "DeepSeek-V4.1 sends its activations between pipeline stages unchanged; "
                     "pipeline_dtype must equal params_dtype."
                 )
+        if self.dsa_kernel_backend not in (None, "none", "cudnn"):
+            raise ValueError(
+                "DeepSeek-V4.1 runs dsa_kernel_backend 'cudnn' or 'none', not "
+                f"{self.dsa_kernel_backend!r}."
+            )
         if self.cuda_graph_impl != "none":
             raise NotImplementedError("DeepSeek-V4.1 CUDA graphs are not supported yet.")
         if self.recompute_granularity not in (None, "full"):

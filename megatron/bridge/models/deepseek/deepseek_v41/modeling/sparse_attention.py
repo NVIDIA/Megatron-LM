@@ -16,6 +16,10 @@ share that compressed sequence and the selection through a :class:`CSA2State`:
   selected positions (a "Full" layer is both; a "Reindex" layer is an index source only);
 * every other layer with a compression ratio reuses the last published selection ("Reuse").
 
+With ``dsa_kernel_backend="cudnn"`` the sparse attention, the sparse indexer loss and the hyper
+connections run on Megatron Core's fused kernels (:mod:`.kernels`); otherwise everything is
+:mod:`.ops`.
+
 The parameter names match Megatron Core's DeepSeek-V4 attention and hyper-connection modules.
 All modules take batch-major tensors and treat every row as one causal document. With context
 parallelism a row is the stretch of a document that one rank holds; the layout in the
@@ -31,7 +35,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from megatron.bridge.models.deepseek.deepseek_v41.modeling import ops
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, ops
 
 
 @dataclass(frozen=True)
@@ -129,6 +133,35 @@ class CSA2State:
         return ((positions + 1) // ratio).unsqueeze(-1)
 
 
+@dataclass
+class IndexerSupervision:
+    """What an index source's loss needs once the layer's attention has run."""
+
+    scores: Tensor
+    """``[batch, sequence, positions]`` indexer scores; they carry the gradient unless the
+    loss runs on the fused kernels."""
+
+    target_set: Tensor | None = None
+    """``[batch, sequence, positions]`` bool of the positions each query is trained on."""
+
+    selected: Tensor | None = None
+    """Fused loss only: ``[batch, sequence, slots]`` selected positions, -1 in unused slots."""
+
+    index_query: Tensor | None = None
+    """Fused loss only: ``[batch, sequence, index_heads, index_dim]`` rotated indexer queries."""
+
+    index_keys: Tensor | None = None
+    """Fused loss only: ``[batch, positions, index_dim]`` rotated indexer keys."""
+
+    head_weights: Tensor | None = None
+    """Fused loss only: ``[batch, sequence, index_heads]`` scaled head weights."""
+
+
+def uses_fused_kernels(config: Any) -> bool:
+    """Whether the config asks for Megatron Core's fused sparse-attention kernels."""
+    return getattr(config, "dsa_kernel_backend", None) == "cudnn"
+
+
 class V41RMSNorm(nn.Module):
     """RMS normalization computed in FP32, with the epsilon inside the square root."""
 
@@ -201,6 +234,13 @@ class V41Indexer(nn.Module):
         self.candidate_block_size = config.csa2_candidate_block_size
         self.loss_coeff = float(getattr(config, "dsa_indexer_loss_coeff", None) or 0.0)
         self.sparse_loss = bool(getattr(config, "dsa_indexer_use_sparse_loss", False))
+        # The fused loss trains the indexer on its own selection only, and cuDNN's backward for
+        # it is built for one head width; any other setting keeps the PyTorch loss.
+        self.fused_loss = (
+            uses_fused_kernels(config)
+            and self.sparse_loss
+            and self.head_dim == kernels.INDEX_HEAD_DIM
+        )
         self.linear_wq_b = _linear(config.q_lora_rank, self.n_heads * self.head_dim, init_method)
         self.linear_weights_proj = _linear(config.hidden_size, self.n_heads, init_method)
         # Index keys derive from the compressor's latent, so only a KV source owns them.
@@ -220,7 +260,7 @@ class V41Indexer(nn.Module):
         group_freqs: Tensor,
         state: CSA2State,
         offset: int,
-    ) -> tuple[Tensor, Tensor | None, Tensor | None]:
+    ) -> tuple[Tensor, IndexerSupervision | None]:
         """Select compressed positions and, when the indexer trains, keep what its loss needs.
 
         Args:
@@ -236,8 +276,7 @@ class V41Indexer(nn.Module):
 
         Returns:
             ``[batch, sequence, slots]`` rows of the selected compressed positions; then, only
-            while the indexer trains, its ``[batch, sequence, positions]`` scores with gradient
-            and the bool mask of the positions each query is supervised on.
+            while the indexer trains, the inputs of its loss.
         """
         ratio = self.role.compress_ratio
         seq_len = x.size(1)
@@ -258,12 +297,12 @@ class V41Indexer(nn.Module):
                 # No document here is long enough to have a compressed position yet.
                 selected = torch.empty(x.size(0), seq_len, 0, dtype=torch.long, device=x.device)
                 if not supervised:
-                    return selected, None, None
+                    return selected, None
                 # The other ranks of a context-parallel group may hold positions. Every rank
                 # returns its share of the index keys' gradient, so this rank's (zero) loss
                 # must depend on them too.
                 scores = state.index_keys.new_zeros(x.size(0), seq_len, 0) + state.index_keys.sum()
-                return selected, scores, selected.bool()
+                return selected, IndexerSupervision(scores, selected.bool())
             query = self.linear_wq_b(query_latent.detach())
             query = ops.rotate_tail(
                 query.unflatten(-1, (self.n_heads, self.head_dim)), freqs, self.rope_dim
@@ -272,7 +311,9 @@ class V41Indexer(nn.Module):
                 self.head_dim**-0.5 * self.n_heads**-0.5
             )
             visible = state.visible_lengths(seq_len, ratio, x.device)
-            scores = ops.indexer_scores(query, state.index_keys, head_weights, visible)
+            # The fused loss differentiates the selected scores itself.
+            with torch.set_grad_enabled(supervised and not self.fused_loss):
+                scores = ops.indexer_scores(query, state.index_keys, head_weights, visible)
 
         with torch.no_grad():
             ranking = scores.detach()
@@ -286,13 +327,21 @@ class V41Indexer(nn.Module):
                 ranking = ranking.masked_fill(~state.candidates, -torch.inf)
             selected = ops.select_topk_positions(ranking, visible, self.topk, offset)
             if not supervised:
-                return selected, None, None
+                return selected, None
+            if self.fused_loss:
+                return selected, IndexerSupervision(
+                    ranking,
+                    selected=torch.where(selected < 0, -1, selected - offset),
+                    index_query=query,
+                    index_keys=state.index_keys,
+                    head_weights=head_weights,
+                )
             if self.sparse_loss:
                 target_set = ops.selected_positions_mask(selected, offset, positions)
             else:
                 # Every key in reach; a Reindex layer inside the candidates only sees those.
                 target_set = ranking > -torch.inf
-        return selected, scores, target_set
+        return selected, IndexerSupervision(scores, target_set)
 
 
 class V41CoreAttention(nn.Module):
@@ -312,7 +361,7 @@ class V41CoreAttention(nn.Module):
 
     def compressed_inputs(
         self, x: Tensor, query_latent: Tensor, freqs: Tensor, state: CSA2State, offset: int
-    ) -> tuple[Tensor, Tensor, tuple[Tensor, Tensor] | None]:
+    ) -> tuple[Tensor, Tensor, IndexerSupervision | None]:
         """Return this layer's compressed keys/values and the rows its queries select from them.
 
         Args:
@@ -326,7 +375,7 @@ class V41CoreAttention(nn.Module):
         Returns:
             ``[batch, positions, head_dim]`` keys/values of the rows' documents,
             ``[batch, sequence, slots]`` selected rows, and, on an index source whose indexer
-            trains, its scores and supervised positions (see :class:`V41Indexer`).
+            trains, the inputs of its loss (see :class:`V41Indexer`).
         """
         ratio = self.role.compress_ratio
         seq_len = x.size(1)
@@ -337,12 +386,9 @@ class V41CoreAttention(nn.Module):
         # The indexer reads the latent before RoPE, so it runs before the latent is published.
         supervision = None
         if self.indexer is not None:
-            selected, scores, target_set = self.indexer(
+            state.topk_indices, supervision = self.indexer(
                 x, query_latent, latent, freqs, group_freqs, state, offset
             )
-            if scores is not None:
-                supervision = (scores, target_set)
-            state.topk_indices = selected
         if latent is not None:
             state.compressed_kv = state.publish(
                 ops.rotate_tail(latent, group_freqs, self.rope_dim), ratio
@@ -377,6 +423,7 @@ class V41SelfAttention(nn.Module):
         self.o_lora_rank = config.output_projection_lora_rank
         self.window = config.csa_window_size
         self.scale = self.head_dim**-0.5
+        self.fused = uses_fused_kernels(config)
         self.per_token_loss = bool(getattr(config, "calculate_per_token_loss", False))
         if self.n_heads % self.n_groups:
             raise ValueError("The attention heads must divide evenly into output groups.")
@@ -442,16 +489,21 @@ class V41SelfAttention(nn.Module):
         kv = self.kv_layernorm(self.linear_kv_proj(x))
         kv = ops.rotate_tail(kv, freqs, self.rope_dim)
         indices = ops.window_indices(seq_len, self.window, x.device).expand(batch, -1, -1)
+        window_kv, compressed, supervision = kv, None, None
         if self.role.compress_ratio:
             compressed, selected, supervision = self.core_attention.compressed_inputs(
                 x, query_latent, freqs, state, offset=seq_len
             )
-            if supervision is not None:
-                self._supervise_indexer(*supervision, query, kv, compressed, state)
             kv = torch.cat([kv, compressed], dim=1)
             indices = torch.cat([indices, selected], dim=-1)
 
-        output = ops.sparse_attention(query, kv, self.core_attention.attn_sink, indices, self.scale)
+        sink, lse = self.core_attention.attn_sink, None
+        if self.fused:
+            output, lse = kernels.sparse_attention(query, kv, sink, indices, self.scale)
+        else:
+            output = ops.sparse_attention(query, kv, sink, indices, self.scale)
+        if supervision is not None:
+            self._supervise_indexer(supervision, query, window_kv, compressed, lse, state)
         # Remove the query's rotation again, so every position's output is in one frame.
         output = ops.rotate_tail(output, freqs, self.rope_dim, inverse=True)
         output = output.reshape(batch, seq_len, self.n_groups, -1)
@@ -461,25 +513,41 @@ class V41SelfAttention(nn.Module):
 
     def _supervise_indexer(
         self,
-        scores: Tensor,
-        target_set: Tensor,
+        supervision: IndexerSupervision,
         query: Tensor,
         window_kv: Tensor,
         compressed: Tensor,
+        lse: Tensor | None,
         state: CSA2State,
     ) -> None:
         """Add this layer's indexer loss, per real token and scaled, to the shared state."""
-        loss = ops.indexer_supervision_loss(
-            scores,
-            target_set,
-            query.detach(),
-            window_kv.detach(),
-            compressed.detach(),
-            self.core_attention.attn_sink.detach(),
-            self.window,
-            self.scale,
-            state.valid_tokens,
-        )
+        scores, sink = supervision.scores, self.core_attention.attn_sink
+        if supervision.selected is not None:
+            loss = kernels.sparse_indexer_loss(
+                supervision.index_query,
+                supervision.index_keys,
+                supervision.head_weights,
+                scores,
+                supervision.selected,
+                query,
+                compressed,
+                sink,
+                lse,
+                self.scale,
+                state.valid_tokens,
+            )
+        else:
+            loss = ops.indexer_supervision_loss(
+                scores,
+                supervision.target_set,
+                query.detach(),
+                window_kv.detach(),
+                compressed.detach(),
+                sink.detach(),
+                self.window,
+                self.scale,
+                state.valid_tokens,
+            )
         if not self.per_token_loss:
             tokens = (
                 scores.size(0) * scores.size(1)
@@ -520,6 +588,7 @@ class V41HyperConnection(nn.Module):
         self.norm_eps = config.layernorm_epsilon
         self.eps = config.mhc_epsilon
         self.sinkhorn_iterations = config.mhc_sinkhorn_iterations
+        self.fused = uses_fused_kernels(config)
         num_mixes = self.n * self.n + 2 * self.n
         self.mapping_proj = nn.Linear(self.n * config.hidden_size, num_mixes, bias=False)
         nn.init.xavier_uniform_(self.mapping_proj.weight)
@@ -545,6 +614,21 @@ class V41HyperConnection(nn.Module):
         """
         if pre_mix is None:
             pre_mix = ops.initial_pre_mix(streams, self.n)
+        if self.fused:
+            return kernels.hyper_connection(
+                streams,
+                pre_mix,
+                branch,
+                self.mapping_proj.weight,
+                self.bias,
+                self.alpha_pre,
+                self.alpha_post,
+                self.alpha_res,
+                self.n,
+                self.norm_eps,
+                self.eps,
+                self.sinkhorn_iterations,
+            )
         next_pre, post, comb = ops.hyper_connection_mixes(
             streams,
             self.mapping_proj.weight,

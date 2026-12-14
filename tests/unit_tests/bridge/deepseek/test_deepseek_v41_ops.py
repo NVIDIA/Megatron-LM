@@ -26,6 +26,24 @@ def test_rms_norm_matches_definition_and_keeps_dtype():
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("name", ["rms_norm", "project_streams"])
+def test_recomputing_backward_matches_autograd(name):
+    """Both keep only their input for the backward pass and recompute the FP32 arithmetic."""
+    torch.manual_seed(0)
+    x = torch.randn(3, 5, 16, requires_grad=True)
+    weight = torch.randn(16 if name == "rms_norm" else (6, 16), requires_grad=True)
+    wide = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+    expected = weight * wide if name == "rms_norm" else wide @ weight.t()
+    actual = getattr(ops, name)(x, weight, 1e-6)
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    seed = torch.randn_like(expected)
+    for mine, autograd in zip(
+        torch.autograd.grad((actual * seed).sum(), [x, weight]),
+        torch.autograd.grad((expected * seed).sum(), [x, weight]),
+    ):
+        torch.testing.assert_close(mine, autograd, rtol=1e-4, atol=1e-5)
+
+
 def test_rope_frequencies_without_yarn_are_the_plain_geometric_series():
     freqs = ops.rope_frequencies(8, 5, base=10000.0)
     expected = torch.tensor([10000.0 ** (-2 * i / 8) for i in range(4)])

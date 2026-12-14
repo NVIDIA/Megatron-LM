@@ -13,6 +13,7 @@ decoding state. Unlike the reference, nothing here quantizes activations to FP8 
 """
 
 import math
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -25,12 +26,40 @@ _SCORE_CHUNK_BYTES = 256 << 20
 """Budget for one chunk of indexer scores or gathered attention keys."""
 
 
+class _RMSNorm(torch.autograd.Function):
+    """:func:`rms_norm` with a backward pass that keeps the input only, in its own dtype.
+
+    Autograd would keep two FP32 copies of the activations for the backward pass; this
+    recomputes them from the input instead.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, x: Tensor, weight: Tensor, eps: float) -> Tensor:
+        """Normalize in FP32 and return the dtype of ``x``."""
+        wide = x.float()
+        rstd = torch.rsqrt(wide.square().mean(-1, keepdim=True) + eps)
+        ctx.save_for_backward(x, weight, rstd)
+        return (weight.float() * (wide * rstd)).to(x.dtype)
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, Tensor | None, None]:
+        """Gradients of the input and the weight."""
+        x, weight, rstd = ctx.saved_tensors
+        grad, wide = grad.float(), x.float()
+        grad_x = grad_weight = None
+        if ctx.needs_input_grad[1]:
+            grad_weight = (grad * wide * rstd).flatten(0, -2).sum(0).to(weight.dtype)
+        if ctx.needs_input_grad[0]:
+            scaled = grad * weight.float()
+            # d rstd / d x = -rstd ** 3 * x / dim
+            pull = (scaled * wide).mean(-1, keepdim=True) * rstd**3
+            grad_x = (scaled * rstd - wide * pull).to(x.dtype)
+        return grad_x, grad_weight, None
+
+
 def rms_norm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
     """RMS-normalize ``x`` over its last dimension in FP32 and return it in its own dtype."""
-    dtype = x.dtype
-    x = x.float()
-    x = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
-    return (weight.float() * x).to(dtype)
+    return _RMSNorm.apply(x, weight, eps)
 
 
 def rope_frequencies(
@@ -436,6 +465,48 @@ def engram_gated_residual(
     return (hidden + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(streams.dtype)
 
 
+class _ProjectStreams(torch.autograd.Function):
+    """:func:`project_streams` with a backward pass that keeps the streams in their own dtype."""
+
+    @staticmethod
+    def forward(ctx: Any, streams: Tensor, weight: Tensor, eps: float) -> Tensor:
+        """Project and normalize in FP32."""
+        wide = streams.float()
+        projected = F.linear(wide, weight.float())
+        rstd = torch.rsqrt(wide.square().mean(-1, keepdim=True) + eps)
+        ctx.save_for_backward(streams, weight, projected, rstd)
+        return projected * rstd
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, Tensor | None, None]:
+        """Gradients of the streams and the projection."""
+        streams, weight, projected, rstd = ctx.saved_tensors
+        wide = streams.float()
+        scaled = grad * rstd
+        grad_streams = grad_weight = None
+        if ctx.needs_input_grad[1]:
+            grad_weight = (scaled.flatten(0, -2).t() @ wide.flatten(0, -2)).to(weight.dtype)
+        if ctx.needs_input_grad[0]:
+            # d rstd / d streams = -rstd ** 3 * streams / width
+            pull = (grad * projected).sum(-1, keepdim=True) * rstd**3 / wide.size(-1)
+            grad_streams = (scaled @ weight.float() - wide * pull).to(streams.dtype)
+        return grad_streams, grad_weight, None
+
+
+def project_streams(streams: Tensor, weight: Tensor, eps: float) -> Tensor:
+    """Project the RMS-normalized, flattened residual streams onto the mixing logits.
+
+    Args:
+        streams: ``[..., width]`` flattened residual streams.
+        weight: ``[mixes, width]`` projection.
+        eps: Epsilon inside the square root of the normalization.
+
+    Returns:
+        FP32 ``[..., mixes]``: ``streams @ weight.T * rsqrt(mean(streams ** 2) + eps)``.
+    """
+    return _ProjectStreams.apply(streams, weight, eps)
+
+
 def hyper_connection_mixes(
     streams: Tensor,
     weight: Tensor,
@@ -473,8 +544,7 @@ def hyper_connection_mixes(
         ``[..., num_streams, num_streams]``.
     """
     n = num_streams
-    x = streams.float()
-    mixes = F.linear(x, weight.float()) * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm_eps)
+    mixes = project_streams(streams, weight, norm_eps)
     bias = bias.float()
     pre = torch.sigmoid(mixes[..., :n] * alpha_pre.float() + bias[:n]) + eps
     post = 2 * torch.sigmoid(mixes[..., n : 2 * n] * alpha_post.float() + bias[n : 2 * n])

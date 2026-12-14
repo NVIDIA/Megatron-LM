@@ -1,0 +1,318 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
+"""Fused GPU kernels for DeepSeek-V4.1 attention and hyper connections, as drop-ins for :mod:`.ops`.
+
+:mod:`.ops` defines the arithmetic in plain PyTorch, where the sparse attention gathers every
+selected key of every query and the indexer loss scores every compressed position. This module
+runs the two through the kernels that Megatron Core's DeepSeek-V4 attention uses instead:
+
+* FlashMLA's sparse attention forward with cuDNN's backward for it;
+* cuDNN's teacher distribution and indexer gradients for the sparse indexer loss.
+
+The hyper connections of :mod:`.ops` mix the full-width residual streams in FP32 and keep those
+copies for the backward pass; :func:`hyper_connection` runs the same mixing on Megatron Core's
+fused mHC operations, which keep the streams in their own dtype.
+
+The kernels need a CUDA device of compute capability 9.0 or later, BF16 activations and 512-wide
+attention heads; :func:`unavailable_reason` says whether a model can use them. Importing the
+module needs PyTorch only: Megatron Core's wrappers are loaded on first use.
+"""
+
+from collections.abc import Callable
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import ops
+
+HEAD_DIM = 512
+"""Width of the key/value latent that FlashMLA's sparse attention kernel is built for."""
+
+INDEX_HEAD_DIM = 128
+"""Width of an indexer head that cuDNN's sparse indexer backward is built for."""
+
+_BACKWARD_BLOCK = 128
+"""Selected positions per block of cuDNN's sparse indexer backward."""
+
+
+def unavailable_reason(config: Any) -> str | None:
+    """Why the fused kernels cannot run a model here, or None when they can.
+
+    Args:
+        config: Transformer config with ``v_head_dim``, ``num_attention_heads`` and
+            ``params_dtype``.
+    """
+    if not torch.cuda.is_available():
+        return "no CUDA device is available"
+    if getattr(config, "deterministic_mode", False):
+        return "deterministic_mode is not supported by the DeepSeek-V4.1 kernel path yet"
+    if config.v_head_dim != HEAD_DIM:
+        return f"FlashMLA needs {HEAD_DIM}-wide attention heads, not {config.v_head_dim}"
+    if config.params_dtype != torch.bfloat16:
+        return f"the kernels run in BF16, not {config.params_dtype}"
+    from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
+    from megatron.core.utils import _missing_cudnn_dsa_kernel_dependencies
+
+    missing = _missing_cudnn_dsa_kernel_dependencies()
+    if missing:
+        return f"missing packages: {', '.join(missing)}"
+    if dsa_cudnn_kernels._flash_mla_head_padding(config.num_attention_heads) is None:
+        return (
+            f"FlashMLA cannot run {config.num_attention_heads} attention heads on a device of "
+            f"compute capability {torch.cuda.get_device_capability()}"
+        )
+    return None
+
+
+def sparse_attention(
+    query: Tensor, kv: Tensor, attn_sink: Tensor, indices: Tensor, scale: float
+) -> tuple[Tensor, Tensor]:
+    """:func:`.ops.sparse_attention` on FlashMLA, differentiable through cuDNN's backward.
+
+    Args:
+        query: ``[batch, sequence, heads, dim]`` BF16.
+        kv: ``[batch, rows, dim]`` BF16.
+        attn_sink: ``[heads]`` FP32.
+        indices: ``[batch, sequence, slots]`` row numbers into ``kv``; -1 marks an empty slot.
+        scale: Multiplier of the attention logits.
+
+    Returns:
+        The ``[batch, sequence, heads, dim]`` output, and the FP32 ``[batch, sequence, heads]``
+        log-sum-exp of each head's logits over its keys, the sink excluded and detached.
+    """
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+        packed_sparse_attention,
+    )
+
+    batch, seq_len, heads, dim = query.shape
+    rows = kv.size(1)
+    # The kernels address the keys of all rows as one table.
+    first_row = torch.arange(batch, device=indices.device).view(batch, 1, 1) * rows
+    flat = torch.where(indices >= 0, indices + first_row, -1).reshape(batch * seq_len, -1)
+    # The used slots of a query move to the front; the kernels then skip the rest.
+    flat, used = packed_sparse_attention._compact_flat_topk_idxs(flat.int())
+    output, lse, _ = packed_sparse_attention.CSASparseAttnFunc.apply(
+        query.reshape(batch * seq_len, heads, dim),
+        kv.reshape(batch * rows, dim),
+        attn_sink.float(),
+        flat,
+        used,
+        scale,
+        0,
+    )
+    return output.view(batch, seq_len, heads, -1), lse.detach().view(batch, seq_len, heads).float()
+
+
+class _SparseIndexerLoss(torch.autograd.Function):
+    """Sum over the queries of ``KL(attention || indexer)`` on each query's selected positions.
+
+    cuDNN computes the attention's distribution and the gradients of the three indexer inputs
+    in the forward pass; the backward pass scales the stored gradients.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        index_query: Tensor,
+        index_keys: Tensor,
+        head_weights: Tensor,
+        scores: Tensor,
+        selected: Tensor,
+        query: Tensor,
+        compressed_kv: Tensor,
+        lse: Tensor,
+        scale: float,
+    ) -> Tensor:
+        """See :func:`sparse_indexer_loss` for the arguments."""
+        from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
+
+        dsa_cudnn_kernels._ensure_dsa_namespace()
+        batch, seq_len, slots = selected.shape
+        positions = index_keys.size(1)
+        queries = batch * seq_len
+        tiny = torch.finfo(torch.float32).tiny
+
+        supervised = selected >= 0
+        student = scores.gather(-1, selected.clamp(min=0).long()).float()
+        some = supervised.any(dim=-1, keepdim=True)
+        student = student.masked_fill(~supervised & some, -torch.inf).log_softmax(dim=-1)
+
+        # One table of keys for all rows, as in the attention itself.
+        first_row = torch.arange(batch, device=selected.device).view(batch, 1, 1) * positions
+        table_rows = torch.where(supervised, selected + first_row, -1).view(1, queries, slots)
+        target = dsa_cudnn_kernels._compute_attn_target(
+            query.reshape(1, queries, *query.shape[2:]),
+            compressed_kv.reshape(1, batch * positions, -1),
+            lse.reshape(1, queries, -1),
+            table_rows.int(),
+            supervised.sum(dim=-1).view(1, queries).int(),
+            scale,
+            qhead_per_kv_head=query.size(2),
+        ).view(batch, seq_len, slots)
+        target = target.masked_fill(~supervised, 0.0)
+        target = target / target.sum(dim=-1, keepdim=True).clamp_min(tiny)
+        terms = target * (target.clamp_min(1e-10).log() - student)
+        loss = torch.where(supervised, terms, 0.0).sum()
+
+        # cuDNN averages over the queries; the coefficient turns that into their sum. A slot
+        # with no key points at row 0 with zero attention and (almost) zero indexer mass.
+        predict = student.exp().masked_fill(~supervised, 0.0).clamp_min(tiny)
+        padded_query, padded_weights, index_heads = (
+            dsa_cudnn_kernels._pad_indexer_heads_for_backward(
+                index_query.reshape(1, queries, *index_query.shape[2:]),
+                head_weights.reshape(1, queries, -1),
+            )
+        )
+        target, predict, table_rows = dsa_cudnn_kernels._pad_sparse_backward_topk(
+            target.view(1, queries, slots),
+            predict.view(1, queries, slots),
+            table_rows.int(),
+            _BACKWARD_BLOCK,
+        )
+        grad_query, grad_weights, grad_keys = dsa_cudnn_kernels._run_sparse_indexer_backward(
+            padded_query.contiguous(),
+            padded_weights.contiguous(),
+            index_keys.reshape(1, batch * positions, -1),
+            target.contiguous(),
+            predict.contiguous(),
+            table_rows.contiguous(),
+            loss_coeff=float(queries),
+            grad_loss=torch.ones((), dtype=torch.float32, device=selected.device),
+            block_i=_BACKWARD_BLOCK,
+        )
+        grad_query, grad_weights = dsa_cudnn_kernels._slice_indexer_backward_head_grads(
+            grad_query, grad_weights, index_heads
+        )
+        ctx.save_for_backward(
+            grad_query.view_as(index_query).to(index_query.dtype),
+            grad_keys.view_as(index_keys).to(index_keys.dtype),
+            grad_weights.view_as(head_weights).to(head_weights.dtype),
+        )
+        return loss
+
+    @staticmethod
+    def backward(ctx: Any, grad_loss: Tensor) -> tuple[Tensor | None, ...]:
+        """Scale the gradients that the forward pass stored."""
+        grad_query, grad_keys, grad_weights = ctx.saved_tensors
+        return (
+            grad_query * grad_loss,
+            grad_keys * grad_loss,
+            grad_weights * grad_loss,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def sparse_indexer_loss(
+    index_query: Tensor,
+    index_keys: Tensor,
+    head_weights: Tensor,
+    scores: Tensor,
+    selected: Tensor,
+    query: Tensor,
+    compressed_kv: Tensor,
+    attn_sink: Tensor,
+    lse: Tensor,
+    scale: float,
+    valid: Tensor | None = None,
+) -> Tensor:
+    """:func:`.ops.indexer_supervision_loss` for an indexer trained on its own selection.
+
+    The attention then attends to exactly the supervised keys, so the teacher's normalizer is
+    the one the attention kernel returned. Gradients reach the three indexer inputs only.
+
+    Args:
+        index_query: ``[batch, sequence, index_heads, index_dim]`` BF16 rotated indexer queries.
+        index_keys: ``[batch, positions, index_dim]`` BF16 rotated indexer keys.
+        head_weights: ``[batch, sequence, index_heads]`` BF16, already scaled.
+        scores: ``[batch, sequence, positions]`` indexer scores that made the selection.
+        selected: ``[batch, sequence, slots]`` selected compressed positions, used slots first;
+            -1 marks an unused slot.
+        query: ``[batch, sequence, heads, dim]`` BF16 rotated attention queries.
+        compressed_kv: ``[batch, positions, dim]`` BF16 rotated compressed keys/values.
+        attn_sink: ``[heads]`` sink logits.
+        lse: ``[batch, sequence, heads]`` from :func:`sparse_attention` run on the query's
+            window and ``selected``.
+        scale: Multiplier of the attention logits.
+        valid: ``[batch, sequence]`` bool of the real tokens; None counts every token.
+
+    Returns:
+        The FP32 scalar sum over the real tokens.
+    """
+    if valid is not None:
+        selected = selected.masked_fill(~valid.unsqueeze(-1), -1)
+    # cuDNN walks the selection in whole blocks.
+    selected = F.pad(selected, (0, -selected.size(-1) % _BACKWARD_BLOCK), value=-1)
+    heads = attn_sink.numel()
+    return _SparseIndexerLoss.apply(
+        index_query,
+        index_keys,
+        head_weights,
+        scores.detach(),
+        selected,
+        query.detach(),
+        compressed_kv.detach(),
+        torch.logaddexp(lse, attn_sink.detach().float().view(1, 1, heads)),
+        scale,
+    )
+
+
+def hyper_connection(
+    streams: Tensor,
+    pre_mix: Tensor,
+    branch: Callable[[Tensor], Tensor],
+    weight: Tensor,
+    bias: Tensor,
+    alpha_pre: Tensor,
+    alpha_post: Tensor,
+    alpha_res: Tensor,
+    num_streams: int,
+    norm_eps: float,
+    eps: float,
+    sinkhorn_iterations: int,
+) -> tuple[Tensor, Tensor]:
+    """One single-pass hyper connection on Megatron Core's fused mHC operations.
+
+    The arithmetic is :func:`.ops.hyper_connection_mixes`, :func:`.ops.aggregate_streams` and
+    :func:`.ops.mix_streams` around ``branch``.
+
+    Args:
+        streams: ``[..., num_streams * dim]`` residual streams.
+        pre_mix: ``[..., num_streams]`` FP32 collapse weights of this sublayer.
+        branch: The sublayer, mapping ``[..., dim]`` to the same shape.
+        weight: ``[num_streams ** 2 + 2 * num_streams, num_streams * dim]`` projection.
+        bias: ``[num_streams ** 2 + 2 * num_streams]``.
+        alpha_pre: Scalar scale of the ``pre`` logits.
+        alpha_post: Scalar scale of the ``post`` logits.
+        alpha_res: Scalar scale of the ``comb`` logits.
+        num_streams: Number of residual streams.
+        norm_eps: Epsilon inside the square root of the stream normalization.
+        eps: Epsilon of the ``pre`` weights and of the Sinkhorn normalizations.
+        sinkhorn_iterations: Number of column normalizations of ``comb``.
+
+    Returns:
+        The updated streams and the FP32 collapse weights for the next sublayer.
+    """
+    from megatron.core.fusions import fused_mhc_kernels as fused
+
+    n = num_streams
+    mixes = ops.project_streams(streams, weight, norm_eps)
+    bias = bias.float()
+    next_pre = torch.sigmoid(mixes[..., :n] * alpha_pre.float() + bias[:n]) + eps
+    post = 2 * torch.sigmoid(mixes[..., n : 2 * n] * alpha_post.float() + bias[n : 2 * n])
+    comb = mixes[..., 2 * n :] * alpha_res.float() + bias[2 * n :]
+    # The fused operations take [sequence, batch, ...]: every token is its own sequence entry.
+    split = streams.reshape(-1, 1, n, streams.size(-1) // n)
+    comb = fused.fused_sinkhorn(comb.reshape(-1, 1, n, n), sinkhorn_iterations, eps)
+    collapsed = fused.fused_h_aggregate(split, pre_mix.reshape(-1, 1, n))
+    output = branch(collapsed.view(*streams.shape[:-1], -1))
+    mixed = fused.fused_h_post_bda(
+        comb, split, post.reshape(-1, 1, n), output.reshape(-1, 1, output.size(-1)), None
+    )
+    return mixed.to(streams.dtype).view_as(streams), next_pre

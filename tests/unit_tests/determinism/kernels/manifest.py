@@ -1568,6 +1568,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "--deterministic-mode sets it. bincount counts integer owner and table ids, and the "
         "all_to_all exchange moves rows and row gradients without arithmetic.",
     ),
+    KernelEntry(
+        name="deepseek_v41_fused_kernel_dispatch",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/kernels.py",),
+        kind="dispatch",
+        exempt_reason="Calls FlashMLA's sparse attention forward, cuDNN's default sparse-attention "
+        "and sparse-indexer backward (both accumulate with atomics) and the fused mHC operations "
+        "in their default modes, which are not bit-exact across runs. With --deterministic-mode "
+        "the DeepSeek-V4.1 layers do not use this module: an unset dsa_kernel_backend resolves to "
+        "the plain PyTorch arithmetic and an explicit 'cudnn' is rejected. Numerical parity with "
+        "that arithmetic is in tests/unit_tests/bridge/deepseek/test_deepseek_v41_kernels.py.",
+    ),
 )
 
 

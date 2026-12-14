@@ -261,6 +261,7 @@ class TestDeepSeekV41Config:
             ("context_parallel_size", 2, ValueError),
             ("recompute_granularity", "selective", NotImplementedError),
             ("enable_mhc_connections", True, ValueError),
+            ("dsa_kernel_backend", "tilelang", ValueError),
             ("csa2_kv_source_layers", [2, 8], ValueError),
             ("csa2_index_source_layers", [6, 10], ValueError),
             ("csa2_candidate_source_layer", 4, ValueError),
