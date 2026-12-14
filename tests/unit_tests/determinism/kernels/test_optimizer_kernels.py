@@ -11,6 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from megatron.core.optimizer import (
     Adam,
@@ -24,7 +26,7 @@ from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.param_norm_constraints import EmbeddingMinNormRecipe, ParamNormPlan
 from megatron.core.optimizer_param_scheduler import OptimizerParamScheduler
 from megatron.training.tensor_metrics.definitions import L2NormMetric, _fused_l2_norm_impl
-from megatron.training.utils.common_utils import _get_param_data
+from megatron.training.utils.common_utils import _calculate_sharded_params_l2_norm, _get_param_data
 from tests.unit_tests.determinism.kernels.harness import (
     assert_replays_bit_exact,
     bytes_equal,
@@ -78,6 +80,55 @@ class TestGradNormAndClip:
 
         assert_replays_bit_exact(
             fn, tuple(grads), replays=8, backward=False, contention=True, what="get_grad_norm_fp32"
+        )
+
+    def test_sharded_param_norm_replays(self):
+        """The Megatron-FSDP parameter norm is exact, replays bit-exactly, and counts replicas once.
+
+        The two FP32 shards have different shapes but share a mesh and placement, so they
+        are normed together. The BF16 shard and the replicated parameter each get a group of
+        their own. The FP16 shard has rows only on rank 0, so on every other rank its whole
+        group is empty.
+        """
+        seeded()
+        rank = torch.distributed.get_rank()
+        mesh = init_device_mesh("cuda", (torch.distributed.get_world_size(),))
+        shard_gen = torch.Generator().manual_seed(100 + rank)
+        replicate_gen = torch.Generator().manual_seed(200)
+        local_tensors = (
+            torch.randn(1000, 4, generator=shard_gen).cuda(),
+            torch.randn(300, 8, generator=shard_gen).cuda(),
+            torch.randn(7, 4, generator=shard_gen).to("cuda", torch.bfloat16),
+            torch.randn(5 if rank == 0 else 0, 4, generator=shard_gen).to("cuda", torch.float16),
+            torch.randn(64, generator=replicate_gen).cuda(),
+        )
+        placements = (Shard(0), Shard(0), Shard(0), Shard(0), Replicate())
+
+        def fn(*local_tensors):
+            params = [
+                DTensor.from_local(local, mesh, [placement], run_check=False)
+                for local, placement in zip(local_tensors, placements)
+            ]
+            return _calculate_sharded_params_l2_norm(params, return_squared_tensor=True)
+
+        reference, _ = assert_replays_bit_exact(
+            fn,
+            local_tensors,
+            replays=8,
+            backward=False,
+            contention=True,
+            what="_calculate_sharded_params_l2_norm",
+        )
+
+        # Every rank's shards add up; the replicated parameter counts once.
+        expected = torch.zeros((), dtype=torch.float64, device="cuda")
+        for local, placement in zip(local_tensors, placements):
+            if placement.is_shard():
+                expected += local.double().pow(2).sum()
+        torch.distributed.all_reduce(expected)
+        expected += local_tensors[-1].double().pow(2).sum()
+        torch.testing.assert_close(
+            reference["out"].double(), expected.reshape(1), rtol=1e-5, atol=0
         )
 
     def test_clip_grad_by_total_norm_replays(self):
