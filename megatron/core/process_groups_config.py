@@ -151,8 +151,8 @@ def create_row_parallel_groups(
     once, at the same point. The ranks exchange their configuration before validating it, so a
     bad one raises on every rank instead of leaving the others waiting. Every rank then creates
     every group in the same order, as ``torch.distributed.new_group`` requires. The groups go
-    through ``parallel_state.create_group``, which registers them for timeout updates;
-    ``destroy_model_parallel`` does not release them, so callers drop their own references.
+    through ``parallel_state.create_group``, which registers new groups for timeout updates
+    and destruction by ``destroy_model_parallel``. Reused parents retain their original owner.
 
     Communicators are created at a group's first collective, so an unused group costs nothing.
     In case a launcher creates them eagerly, single-rank NCCL groups are limited to one CTA.
@@ -185,17 +185,14 @@ def create_row_parallel_groups(
 
     # Validate only after the exchange: a bad local configuration then raises on every rank
     # instead of leaving its peers waiting in the group creation below.
-    if any(description[1:] != descriptions[0][1:] for description in descriptions):
+    # Equal values such as 2 and 2.0 must not pass agreement and fail on just one rank.
+    if any(type(d[1]) is not int or d[1:] != descriptions[0][1:] for d in descriptions):
         raise ValueError(
-            f"{name}: shard size, backend and name must agree on all ranks, got "
+            f"{name}: all ranks must agree on an integer shard size, backend and name, got "
             f"{sorted({str(description[1:]) for description in descriptions})}"
         )
     parents = sorted({description[0] for description in descriptions})
-    if (
-        type(shard_size) is not int
-        or shard_size <= 0
-        or any(len(parent) % shard_size for parent in parents)
-    ):
+    if shard_size <= 0 or any(len(parent) % shard_size for parent in parents):
         raise ValueError(
             f"{name}: shard size {shard_size!r} must be a positive divisor of every parent "
             f"group size, got sizes {sorted({len(parent) for parent in parents})}"
