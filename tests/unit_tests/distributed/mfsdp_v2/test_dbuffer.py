@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import Partial, Replicate, Shard
+from torch.distributed.tensor import Partial, Replicate
 
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import layout_builder
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.dbuffer import DBuffer
@@ -114,7 +114,6 @@ def test_compute_layout_fills_lcm_padding_gaps(distributed_setup):
     expected_local_shapes = expected_local_shapes_by_rank[mesh.get_local_rank(0)]
     for index, expected_shape in enumerate(expected_local_shapes):
         assert buffer.get_tensor_view(index).shape == torch.Size(expected_shape)
-        assert buffer.get_dtensor(index).shape == shapes[index]
     assert layout.has_equal_shard_sizes
     assert layout.dp_size == 5
     assert layout.rank_to_offset == (0, 12, 24, 36, 48)
@@ -342,16 +341,14 @@ def test_view_rejects_non_aliasing_placement_change(distributed_setup):
         buffer.view([Replicate()])
 
 
-def test_replicate_get_tensor_view_and_dtensor(distributed_setup):
-    """Replicated DBuffer returns full local tensors and replicated DTensors."""
+def test_replicate_get_tensor_view(distributed_setup):
+    """Replicated DBuffer returns full local tensors."""
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
     tensors = _same_tensors_on_all_ranks(distributed_setup.device)
 
     buffer = DBuffer.distribute_tensors(tensors, mesh, [Replicate()])
 
     _assert_dbuffer_local_tensors_close(buffer, tensors)
-    dtensor = buffer.get_dtensor(0)
-    torch.testing.assert_close(dtensor.to_local(), tensors[0], rtol=0, atol=0)
     assert all(
         buffer.get_owned_rows(index) == Range(0, tensor.size(0))
         for index, tensor in enumerate(tensors)
@@ -676,21 +673,6 @@ def test_symmetric_memory_partial_reduce_scatter_to_row_atomic_sum(distributed_s
         torch.full((4,), scale_sum * 10, dtype=torch.float32, device=device),
     ]
     _assert_dbuffer_local_tensors_close(replicated_buffer, expected_tensors)
-
-
-def test_get_dtensor_from_sharded_buffer(distributed_setup):
-    """Sharded DBuffer exposes per-tensor local shards as DTensors."""
-    mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-    tensors = _same_tensors_on_all_ranks(distributed_setup.device)
-    sharded_buffer = DBuffer.distribute_tensors(tensors, mesh, [RowAtomic()])
-
-    dtensor = sharded_buffer.get_dtensor(0)
-
-    torch.testing.assert_close(
-        dtensor.to_local(), sharded_buffer.get_tensor_view(0), rtol=0, atol=0
-    )
-    assert dtensor.shape == tensors[0].shape
-    assert dtensor.placements == (Shard(0),)
 
 
 def test_get_owned_rows_from_sharded_buffer(distributed_setup):

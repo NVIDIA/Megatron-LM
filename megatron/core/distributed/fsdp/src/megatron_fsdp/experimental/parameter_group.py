@@ -30,6 +30,7 @@ from torch.distributed.tensor.placement_types import Placement
 from ..mixed_precision import MixedPrecisionPolicy
 from ..utils import HAVE_TE
 from . import layout_builder
+from .checkpointable import set_checkpoint_coordinates
 from .dbuffer import DBuffer
 from .layout import GlobalLayout
 from .module_utils import copy_parameter_attributes, get_parameter_owner
@@ -212,6 +213,9 @@ class FsdpParameterGroup:
             use_symmetric_memory,
         )
         self.fsdp_parameters = self._build_fsdp_parameters(parameter_to_fqns)
+        self._sharded_parameter_to_index = {
+            parameter.sharded: index for index, parameter in enumerate(self.fsdp_parameters)
+        }
 
         # Building Parameter views requires live storage. Release temporary gather
         # storage afterward; replicated weights keep their persistent buffer.
@@ -436,9 +440,16 @@ class FsdpParameterGroup:
             setattr(parameter, _CONTAINING_PARAMETER_GROUP_ATTR, ref(self))
 
             sharded_parameter = nn.Parameter(
-                self.main_weight.get_dtensor(index), requires_grad=parameter.requires_grad
+                self.main_weight.get_tensor_view(index), requires_grad=parameter.requires_grad
             )
             copy_parameter_attributes(parameter, sharded_parameter)
+            # The layout fixes where this shard sits in the logical parameter, so DCP can
+            # checkpoint the sharded parameter as is.
+            set_checkpoint_coordinates(
+                sharded_parameter,
+                self.main_weight.layout.tensor_shapes[index],
+                self.main_weight.get_owned_rows(index).start,
+            )
             if main_grad_dtype:
                 sharded_parameter.grad_dtype = main_grad_dtype
             setattr(sharded_parameter, _CONTAINING_PARAMETER_GROUP_ATTR, ref(self))
@@ -459,6 +470,14 @@ class FsdpParameterGroup:
         for fqn in fqns:
             module, parameter_name = get_parameter_owner(owning_module, fqn)
             module._parameters[parameter_name] = parameter
+
+    def get_index(self, parameter: nn.Parameter) -> int | None:
+        """Return the logical-tensor index of a sharded parameter in this group's buffers.
+
+        The same index addresses the parameter in every buffer of the group, such as
+        ``main_weight`` and ``main_grad``. Returns None for any other tensor.
+        """
+        return self._sharded_parameter_to_index.get(parameter)
 
     def bind_sharded_parameters(self) -> None:
         """Install sharded parameter references without changing storage."""
@@ -836,7 +855,7 @@ class FsdpParameterGroup:
         """Attach the optimizer's gradient views to the sharded parameters."""
         assert self.pre_optimizer_main_grad is not None
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            fsdp_parameter.sharded.grad = self.pre_optimizer_main_grad.get_dtensor(index)
+            fsdp_parameter.sharded.grad = self.pre_optimizer_main_grad.get_tensor_view(index)
 
 
 def get_containing_parameter_group(parameter: nn.Parameter) -> FsdpParameterGroup | None:

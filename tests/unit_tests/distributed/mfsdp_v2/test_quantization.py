@@ -25,6 +25,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     fully_shard,
     fully_shard_context,
     fully_shard_optimizer,
+    gradient_to_full_tensor,
 )
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.dbuffer import DBuffer
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.module_utils import (
@@ -171,9 +172,9 @@ def _check_recompute_matches_no_recompute(distributed_setup, recipe, build, use_
             loss = output.float().square().mean()
             loss.backward()
             losses.append(loss.detach())
-            grads.append([parameter.grad.to_local().clone() for parameter in model.parameters()])
+            grads.append([parameter.grad.clone() for parameter in model.parameters()])
             optimizer.step()
-        weights = [parameter.to_local().clone() for parameter in model.parameters()]
+        weights = [parameter.clone() for parameter in model.parameters()]
         return losses, grads, weights
 
     expected_losses, expected_grads, expected_weights = train(*build(None))
@@ -543,6 +544,5 @@ def test_mxfp8_fused_wgrad_matches_reference(distributed_setup, placements):
             expected = reference(x)
         (0.5 * expected.float().square().mean()).backward()
     dist.all_reduce(reference.weight.grad, op=dist.ReduceOp.AVG)
-    torch.testing.assert_close(
-        model.weight.grad.full_tensor(), reference.weight.grad, rtol=1.6e-2, atol=1e-5
-    )
+    grad = gradient_to_full_tensor(model.weight)
+    torch.testing.assert_close(grad, reference.weight.grad, rtol=1.6e-2, atol=1e-5)

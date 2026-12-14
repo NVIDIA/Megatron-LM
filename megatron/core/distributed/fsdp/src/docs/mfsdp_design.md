@@ -317,8 +317,10 @@ module reference.
 
 - dtype
 - requires_grad: bool
-- A sharded `nn.Parameter` for every logical parameter. Its `.data` is a DTensor backed
-  by `main_weight`, and it is the parameter visible to the optimizer.
+- A sharded `nn.Parameter` for every logical parameter. Its `.data` is this rank's local
+  view of `main_weight`, and it is the parameter visible to the optimizer. It records its
+  place in the logical parameter through PyTorch's `CheckpointableTensor` protocol, so
+  distributed checkpointing saves and loads it in place.
 - The original `nn.Parameter` objects remain attached to the module. During compute,
   their `.data` views a temporary replicated buffer materialized from `model_weight`;
   their `.grad` is temporary full-gradient storage.
@@ -337,8 +339,8 @@ one contiguous local buffer.
 
 - `local_buffer`: a flat `torch.Tensor` holding this rank’s contiguous shard.
 - `mesh` and a per-mesh-axis `placements` tuple. The current implementation requires the
-  mesh to contain only data-parallel axes; callers extend returned DTensors with TP or
-  EP axes when needed.
+  mesh to contain only data-parallel axes; tensor-parallel metadata stays on the
+  `nn.Parameter`.
 - `GlobalLayout`: global tensor shapes and stable offsets used to compute every rank’s
   local range.
 - `redistribute(new_placements)`, with `allgather`, `allreduce`, `reduce_scatter`, and
@@ -346,8 +348,8 @@ one contiguous local buffer.
   the global layout; [the optimizer subdesign](optimizer.md) converts between `RowAtomic` and
   `TensorAtomic` this way.
 - `get_tensor_view(index)`: the local view for one logical tensor.
-- `get_dtensor(index)`: the corresponding DTensor, used by the optimizer and distributed
-  checkpointing.
+- `get_owned_rows(index)`: the range of dim-0 rows of that logical tensor the local view
+  holds, used to place the view for distributed checkpointing.
 
 # Flow
 
@@ -358,16 +360,16 @@ backward.
 
 | Stage                                        | Action                                                                                                                                            | param.data after action       | param.grad after action                      |
 | :------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------ | :---------------------------- | :------------------------------------------- |
-| After fully_shard / Start of a training loop | optimizer.zero_grad(set_to_none=True)                                                                                                             | DTensor backed by main_weight | None or a zeroed DTensor backed by main_grad |
+| After fully_shard / Start of a training loop | optimizer.zero_grad(set_to_none=True)                                                                                                             | Local view of main_weight     | None or a zeroed local view of main_grad     |
 | Pre-forward / during forward                 | Switch to the unsharded parameter; allgather model_weight into param.data                                                                         | A full-size plain Tensor      | None                                         |
 | During forward                               | None                                                                                                                                              | Unchanged                     | Unchanged                                    |
-| Post-forward                                 | Release param.data; switch to the sharded parameter                                                                                               | DTensor backed by main_weight | None or a DTensor backed by main_grad        |
+| Post-forward                                 | Release param.data; switch to the sharded parameter                                                                                               | Local view of main_weight     | None or a local view of main_grad            |
 | Pre-backward                                 | Switch to the unsharded parameter; allgather model_weight into param.data                                                                         | A full-size plain Tensor      | None                                         |
 | During backward                              | Autograd sets param.grad                                                                                                                          | Unchanged                     | A full-size plain Tensor                     |
-| Post-backward                                | Reduce-scatter param.grad; The result is written/accumulated to the sharded parameter’s grad; Release param.grad; switch to the sharded parameter | DTensor backed by main_weight | DTensor backed by main_grad                  |
+| Post-backward                                | Reduce-scatter param.grad; The result is written/accumulated to the sharded parameter’s grad; Release param.grad; switch to the sharded parameter | Local view of main_weight     | Local view of main_grad                      |
 | If more microbatches                         | Go back to pre-forward                                                                                                                            | Unchanged                     | Unchanged                                    |
-| Optimizer step                               | optimizer.step()                                                                                                                                  | DTensor backed by main_weight | DTensor backed by main_grad                  |
-| Post optimizer step                          | Quantize main_weight to model_weight                                                                                                              | DTensor backed by main_weight | DTensor backed by main_grad                  |
+| Optimizer step                               | optimizer.step()                                                                                                                                  | Local view of main_weight     | Local view of main_grad                      |
+| Post optimizer step                          | Quantize main_weight to model_weight                                                                                                              | Local view of main_weight     | Local view of main_grad                      |
 
 For HSDP and HFSDP, during post-backward for the last microbatch, we should further
 reduce-scatter the sharded parameters according to `Placements.optimizer`. This way, the

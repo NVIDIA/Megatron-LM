@@ -26,7 +26,7 @@ __all__ = ["fully_shard_optimizer", "init_optimizer_state"]
 
 
 def init_optimizer_state(optimizer: torch.optim.Optimizer) -> None:
-    """Allocate optimizer state so a DCP load has DTensors to fill.
+    """Allocate optimizer state so a DCP load has tensors to fill.
 
     :func:`~torch.distributed.checkpoint.state_dict.get_optimizer_state_dict` initializes empty
     optimizer state via torch's ``_init_optim_state``, but that assigns a parameter-dtype gradient.
