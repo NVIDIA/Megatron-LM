@@ -85,7 +85,7 @@ replay-owned forward so that replay and offloading do not release the same activ
 --fine-grained-offloading-buffer-size-gib <GiB>
 ```
 
-`TransformerConfig.fine_grained_offloading_max_inflight_offloads` caps, per offload group (for example `moe_act`, `qkv_linear`), how many D2H copies may be in flight before a main-stream `wait_event`. `0` waits after each offload; larger values allow more overlap; `None` skips these joins.
+`TransformerConfig.fine_grained_offloading_max_inflight_offloads` caps, per offload group (for example `moe_act`, `qkv_linear`), how many D2H copies may be in flight before draining older D2H events: during CUDA graph capture this inserts a main-stream `wait_event`, and outside capture (eager execution or warmup) it calls host `event.synchronize()` so CPU launch cannot outrun D2H completion and accumulate deferred-free memory. `0` waits after each offload; larger values allow more overlap; `None` skips these waits.
 
 With full-iteration CUDA graphs (local graph impl, `full_iteration` in `cuda_graph_scope`) and fine-grained activation offloading enabled, set it to a non-None integer: that path does not rely on `record_stream`, so explicit joins are required.
 
