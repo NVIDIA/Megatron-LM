@@ -9,11 +9,12 @@ checkpoint shapes and rank-local initialization that preserves replicated RNG.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Callable, Optional
+from typing import Any, Callable, Optional, cast
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.distributed import ProcessGroup
 
 from megatron.core.dist_checkpointing.mapping import (
     ShardedStateDict,
@@ -23,6 +24,7 @@ from megatron.core.dist_checkpointing.mapping import (
 from megatron.core.fp8_utils import dequantize_fp8_tensor, is_mxfp8tensor
 from megatron.core.models.engram.mxfp8 import copy_rows, decode_rows, gather_rows, make_weight
 from megatron.core.transformer.module import MegatronModule
+from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_pg_rank, get_pg_size, nvtx_range_pop, nvtx_range_push
 
 
@@ -30,7 +32,12 @@ class _DifferentiableEngramAllToAll(torch.autograd.Function):
     """Variable-split all-to-all with Engram-specific forward/backward NVTX ranges."""
 
     @staticmethod
-    def _exchange(group, input_: Tensor, output_splits: list[int], input_splits: list[int]):
+    def _exchange(
+        group: ProcessGroup | None,
+        input_: Tensor,
+        output_splits: list[int],
+        input_splits: list[int],
+    ) -> Tensor:
         output = input_.new_empty((sum(output_splits), *input_.shape[1:]))
         torch.distributed.all_to_all_single(
             output,
@@ -42,7 +49,13 @@ class _DifferentiableEngramAllToAll(torch.autograd.Function):
         return output
 
     @staticmethod
-    def forward(ctx, group, input_: Tensor, output_splits: list[int], input_splits: list[int]):
+    def forward(
+        ctx: Any,
+        group: ProcessGroup | None,
+        input_: Tensor,
+        output_splits: list[int],
+        input_splits: list[int],
+    ) -> Tensor:
         """Exchange owner embeddings while retaining peer splits for the reverse exchange."""
         ctx.group = group
         ctx.output_splits = output_splits
@@ -57,7 +70,7 @@ class _DifferentiableEngramAllToAll(torch.autograd.Function):
             nvtx_range_pop(message)
 
     @staticmethod
-    def backward(ctx, grad_output: Tensor):
+    def backward(ctx: Any, grad_output: Tensor) -> tuple[None, Tensor, None, None]:
         """Return embedding gradients to the owners using the reversed peer splits."""
         message = "engram.lookup.return-a2a.backward"
         nvtx_range_push(message)
@@ -74,7 +87,7 @@ class _DeterministicEmbedding(torch.autograd.Function):
     """Embedding lookup with sorted, segmented accumulation for repeated-row gradients."""
 
     @staticmethod
-    def forward(ctx, weight: Tensor, row_ids: Tensor) -> Tensor:
+    def forward(ctx: Any, weight: Tensor, row_ids: Tensor) -> Tensor:
         """Gather requested rows and save their IDs for deterministic accumulation."""
         ctx.save_for_backward(row_ids)
         ctx.weight_shape = weight.shape
@@ -82,7 +95,7 @@ class _DeterministicEmbedding(torch.autograd.Function):
         return weight.index_select(0, row_ids)
 
     @staticmethod
-    def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None]:
+    def backward(ctx: Any, grad_output: Tensor) -> tuple[Tensor, None]:
         """Sum duplicate-row gradients in sorted order and write each unique row once."""
         message = "engram.embedding.backward"
         nvtx_range_push(message)
@@ -167,13 +180,13 @@ class EPShardedEmbeddingTable(MegatronModule):
 
     def __init__(
         self,
-        config,
+        config: TransformerConfig,
         global_num_embeddings: int,
         embedding_dim: int,
-        init_method: Callable[[Tensor], None],
-        ep_group=None,
-        tp_group=None,
-        expt_dp_group=None,
+        init_method: Callable[[Tensor], None] | None,
+        ep_group: ProcessGroup | None = None,
+        tp_group: ProcessGroup | None = None,
+        expt_dp_group: ProcessGroup | None = None,
         fp8_storage: bool = False,
     ) -> None:
         super().__init__(config=config)
@@ -205,6 +218,8 @@ class EPShardedEmbeddingTable(MegatronModule):
             torch.empty((rows, embedding_dim), device=device, dtype=config.params_dtype)
         )
         if config.perform_initialization:
+            if init_method is None:
+                raise ValueError("Engram table initialization requires an init_method.")
             self._initialize_weight(init_method)
 
         if fp8_storage:
@@ -213,11 +228,11 @@ class EPShardedEmbeddingTable(MegatronModule):
             self._materialize_mxfp8()
 
         # The row shard is distinct across EP and synchronized only over expert-DP.
-        self.weight.allreduce = False
-        self.weight.is_engram_embedding = True
-        self.weight.is_embedding_or_output_parameter = True
+        setattr(self.weight, "allreduce", False)
+        setattr(self.weight, "is_engram_embedding", True)
+        setattr(self.weight, "is_embedding_or_output_parameter", True)
         if config.sequence_parallel:
-            self.weight.sequence_parallel = True
+            setattr(self.weight, "sequence_parallel", True)
 
     def _materialize_mxfp8(self):
         """Convert a CUDA table to primary MXFP8; CPU initialization is deferred until .cuda()."""
@@ -406,15 +421,18 @@ class EPShardedEmbeddingTable(MegatronModule):
 class EPShardedMultiTableEmbedding(MegatronModule):
     """Batch variable-size requests for multiple independently EP-sharded tables."""
 
+    table_row_base: Tensor
+    table_row_remainder: Tensor
+
     def __init__(
         self,
-        config,
+        config: TransformerConfig,
         table_sizes: tuple[int, ...],
         embedding_dim: int,
-        init_method: Callable[[Tensor], None],
-        ep_group=None,
-        tp_group=None,
-        expt_dp_group=None,
+        init_method: Callable[[Tensor], None] | None,
+        ep_group: ProcessGroup | None = None,
+        tp_group: ProcessGroup | None = None,
+        expt_dp_group: ProcessGroup | None = None,
         fp8_storage: bool = False,
     ) -> None:
         super().__init__(config=config)
@@ -440,7 +458,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
 
         # Per-table balanced-partition constants let forward resolve the owning EP rank of any
         # global row in closed form, without materializing per-request [N, ep_size] boundaries.
-        device = self.tables[0].weight.device
+        device = cast(EPShardedEmbeddingTable, self.tables[0]).weight.device
         bases_and_remainders = [divmod(table_size, self.ep_size) for table_size in self.table_sizes]
         self.register_buffer(
             "table_row_base",
@@ -462,7 +480,10 @@ class EPShardedMultiTableEmbedding(MegatronModule):
     @property
     def local_parameter_count(self) -> int:
         """Local sparse parameter count."""
-        return sum(table.local_num_embeddings for table in self.tables) * self.embedding_dim
+        return (
+            sum(cast(EPShardedEmbeddingTable, table).local_num_embeddings for table in self.tables)
+            * self.embedding_dim
+        )
 
     @property
     def global_parameter_count(self) -> int:
@@ -476,7 +497,7 @@ class EPShardedMultiTableEmbedding(MegatronModule):
         sharded_state_dict = {}
         for table_id, table in enumerate(self.tables):
             sharded_state_dict.update(
-                table.sharded_state_dict(
+                cast(EPShardedEmbeddingTable, table).sharded_state_dict(
                     prefix=f"{prefix}tables.{table_id}.",
                     sharded_offsets=sharded_offsets,
                     metadata=metadata,
