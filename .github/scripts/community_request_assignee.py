@@ -20,6 +20,11 @@ import os
 import sys
 from dataclasses import dataclass
 
+from github_issue_assignment import (
+    get_assignment_snapshot,
+    get_latest_assignment_event,
+    is_automatic_assignment,
+)
 from github_slack_utils import get_headers, get_slack_client, get_slack_user_id, get_user_email
 
 try:
@@ -94,6 +99,10 @@ def get_repo_info() -> tuple[str, str]:
     repo_env = get_required_env("GITHUB_REPOSITORY")
     owner, repo = repo_env.split("/", maxsplit=1)
     return owner, repo
+
+
+def get_issue_api_url(owner: str, repo: str, number: int) -> str:
+    return f"{GITHUB_API_URL}/repos/{owner}/{repo}/issues/{number}"
 
 
 def get_issue_context() -> IssueContext:
@@ -380,7 +389,7 @@ def select_candidate_assignee(
     return CandidateDecision(assignee=candidate)
 
 
-def assign_issue(issue: IssueContext, assignees: list[str], dry_run: bool = False) -> None:
+def assign_issue(issue: IssueContext, assignees: list[str], dry_run: bool = False) -> dict | None:
     if not assignees:
         print("No assignable users found; skipping issue assignment")
         return
@@ -389,8 +398,59 @@ def assign_issue(issue: IssueContext, assignees: list[str], dry_run: bool = Fals
     if dry_run:
         return
 
-    url = f"{GITHUB_API_URL}/repos/{issue.owner}/{issue.repo}/issues/{issue.number}/assignees"
-    request_json("POST", url, json={"assignees": assignees[:10]})
+    url = f"{get_issue_api_url(issue.owner, issue.repo, issue.number)}/assignees"
+    return request_json("POST", url, json={"assignees": assignees[:10]})
+
+
+def handoff_automatic_assignee(
+    issue: IssueContext, assignment: str, candidate: str, dry_run: bool
+) -> bool:
+    _, incumbent, event_id = assignment.split(":")
+    if incumbent.lower() == candidate.lower():
+        return True
+
+    print(f"Requesting handoff of issue #{issue.number} from {incumbent} to {candidate}")
+    updated_issue = assign_issue(issue, [candidate], dry_run=dry_run)
+    if dry_run:
+        return True
+
+    assignees = {user["login"].lower(): user["id"] for user in updated_issue["assignees"]}
+    candidate_id = assignees.get(candidate.lower())
+    if candidate_id is None:
+        print(f"GitHub did not assign {candidate}; leaving the existing assignee in place")
+        sys.exit(1)
+    incumbent_id = assignees.get(incumbent.lower())
+    if incumbent_id is None:
+        return True
+
+    issue_url = get_issue_api_url(issue.owner, issue.repo, issue.number)
+    event = get_latest_assignment_event(issue_url, incumbent_id, get_headers())
+    live_issue = request_json("GET", issue_url)
+    live_assignees = {user["id"] for user in live_issue["assignees"]}
+    if (
+        not is_automatic_assignment(event)
+        or str(event["id"]) != event_id
+        or live_issue["state"] != "open"
+        or live_assignees != {incumbent_id, candidate_id}
+    ):
+        print(
+            f"Added {candidate}, but issue #{issue.number} changed during handoff; "
+            "leaving assignees in place"
+        )
+        return False
+
+    print(f"Removing the automatic assignment of {incumbent} from issue #{issue.number}")
+    updated_issue = request_json(
+        "DELETE", f"{issue_url}/assignees", json={"assignees": [incumbent]}
+    )
+    remaining_assignees = {user["id"] for user in updated_issue["assignees"]}
+    if incumbent_id in remaining_assignees:
+        print(f"GitHub did not remove the automatic assignment of {incumbent}")
+        sys.exit(1)
+    if candidate_id not in remaining_assignees:
+        print(f"GitHub no longer lists {candidate} as an assignee")
+        sys.exit(1)
+    return True
 
 
 def create_assignment_plan(analysis: dict, issue: IssueContext) -> AssignmentPlan:
@@ -562,10 +622,17 @@ def send_slack_notifications(
             sys.exit(1)
 
 
-def run(dry_run: bool = False, require_slack: bool = True) -> AssignmentPlan:
+def run(dry_run: bool = False, require_slack: bool = True) -> AssignmentPlan | None:
     issue = get_issue_context()
     analysis = apply_requested_assignee_override(parse_analysis(get_required_env("ANALYSIS_JSON")))
     plan = create_assignment_plan(analysis, issue)
+
+    assignment = get_assignment_snapshot(
+        get_issue_api_url(issue.owner, issue.repo, issue.number), get_headers()
+    )
+    if assignment == "blocked" or assignment != os.environ.get("EXPECTED_ASSIGNMENT", "unassigned"):
+        print(f"Skipping assignment for issue #{issue.number} because its assignees changed")
+        return None
 
     if plan.mode == "manual_rejected":
         rejected_candidate = plan.rejected_candidate or "requested-user"
@@ -576,7 +643,12 @@ def run(dry_run: bool = False, require_slack: bool = True) -> AssignmentPlan:
             sys.exit(1)
         return plan
 
-    assign_issue(issue, plan.assignees, dry_run=dry_run)
+    if assignment == "unassigned":
+        assign_issue(issue, plan.assignees, dry_run=dry_run)
+    elif plan.mode == "candidate" and not handoff_automatic_assignee(
+        issue, assignment, plan.assignees[0], dry_run
+    ):
+        return None
     send_slack_notifications(issue, plan, dry_run=dry_run, require_slack=require_slack)
 
     return plan
@@ -594,7 +666,16 @@ def main() -> None:
         action="store_true",
         help="Do not fail when Slack cannot be notified",
     )
+    parser.add_argument(
+        "--check-eligibility", action="store_true", help="Print the live assignment snapshot"
+    )
     args = parser.parse_args()
+
+    if args.check_eligibility:
+        owner, repo = get_repo_info()
+        number = int(get_required_env("ISSUE_NUMBER"))
+        print(get_assignment_snapshot(get_issue_api_url(owner, repo, number), get_headers()))
+        return
 
     run(dry_run=args.dry_run, require_slack=not args.allow_missing_slack)
 

@@ -25,6 +25,8 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from megatron.bridge.conversion.param_mapping import AutoMapping, QKVGMapping
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models.beam.beam_bridge import (
     _DENSE_EXPORT_DROPS,
     BeamBridge,
@@ -45,9 +47,7 @@ from megatron.bridge.models.beam.beam_mappings import (
     merge_qkv_gate_weights,
     split_qkv_gate_weights,
 )
-from megatron.bridge.models.beam.modeling_beam.model import BeamOutputLayer, beam_logit_softcapping
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, QKVGMapping
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.models.beam.modeling.model import BeamOutputLayer, beam_logit_softcapping
 
 
 @pytest.fixture
@@ -737,7 +737,7 @@ class TestFp32RouterParameters:
 
     def test_export_weight_dtype_semantics(self):
         """``weight_dtype=None`` keeps the mixed-dtype state (fp32 routers); an explicit dtype casts everything."""
-        from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+        from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 
         weights = {
             "model.layers.1.mlp.gate.weight": torch.randn(8, 128),
@@ -779,8 +779,8 @@ class TestDenseExport:
         to a reference (MoE) BeamConfig, construct BeamConfig, and get a dense model config back from the bridge.
         """
         from megatron.bridge import AutoBridge
-        from megatron.bridge.models.conversion.auto_bridge import _drop_readonly_config_properties
-        from megatron.bridge.models.conversion.utils import conform_config_to_reference
+        from megatron.bridge.conversion.auto_bridge import _drop_readonly_config_properties
+        from megatron.bridge.conversion.utils import conform_config_to_reference
 
         dense_cfg = self._dense(hf_config)
         exported = BeamBridge.megatron_to_hf_config(dense_cfg)
@@ -836,7 +836,7 @@ class TestBeamOutputLayer:
         assert beam_logit_softcapping(x, None) is x and beam_logit_softcapping(x, 0) is x
 
     def test_registered_as_column_parallel_for_conversion(self):
-        from megatron.bridge.models.conversion.param_mapping import AutoMapping
+        from megatron.bridge.conversion.param_mapping import AutoMapping
 
         assert "BeamOutputLayer" in AutoMapping._MODULE_TYPE_REGISTRY["column"]
 

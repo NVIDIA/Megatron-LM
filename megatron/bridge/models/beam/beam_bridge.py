@@ -32,12 +32,12 @@ from typing import Any, Collection, Mapping
 
 import torch
 
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.param_mapping import AutoMapping, GatedMLPMapping
 from megatron.bridge.models.beam.beam_config import BeamModelConfig
 from megatron.bridge.models.beam.beam_mappings import BeamQKVGateMapping
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 

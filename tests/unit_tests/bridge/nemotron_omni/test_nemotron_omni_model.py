@@ -27,24 +27,28 @@ import pytest
 import torch
 from torch import nn
 
-from megatron.bridge.models.nemotron_3 import modeling_super_vl
-from megatron.bridge.models.nemotron_3 import super_vl_builder as super_vl_builder_module
-from megatron.bridge.models.nemotron_3.modeling_super_vl import (
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl import (
+    super_vl_builder as super_vl_builder_module,
+)
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.modeling import modeling_super_vl
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.modeling.modeling_super_vl import (
     Nemotron35SuperVLModel,
     _pad_patch_grid_to_even,
     _pixel_shuffle_dynamic_resolution,
     _project_multimodal_embeddings,
 )
-from megatron.bridge.models.nemotron_3.super_vl_builder import (
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_builder import (
     _make_omni_vision_config,
     _make_omni_vision_projection_config,
 )
-from megatron.bridge.models.nemotron_omni.modeling_nemotron_omni.sound_encoder import (
-    BridgeSoundEncoder,
+from megatron.bridge.models.nemotron.nemotron_omni.modeling.sound_encoder import BridgeSoundEncoder
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_builder import (
+    NemotronOmniModelBuilder,
 )
-from megatron.bridge.models.nemotron_omni.nemotron_omni_bridge import NemotronOmniBridge
-from megatron.bridge.models.nemotron_omni.nemotron_omni_builder import NemotronOmniModelBuilder
-from megatron.bridge.models.nemotron_omni.nemotron_omni_config import NemotronOmniModelConfig
+from megatron.bridge.models.nemotron.nemotron_omni.nemotron_omni_config import (
+    NemotronOmniModelConfig,
+)
 from megatron.core.activations import squared_relu
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection

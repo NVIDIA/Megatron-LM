@@ -22,8 +22,8 @@ from dataclasses import dataclass
 
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.conversion.transformers_compat import rope_theta_from_hf
-from megatron.bridge.models.gpt.model_config import BridgeGPTModelConfig
+from megatron.bridge.conversion.transformers_compat import rope_theta_from_hf
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTModelConfig
 
 
 def get_common_config(hf_config: PretrainedConfig) -> dict:

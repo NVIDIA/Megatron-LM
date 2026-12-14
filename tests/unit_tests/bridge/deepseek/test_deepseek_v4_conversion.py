@@ -27,10 +27,10 @@ import torch
 from safetensors.torch import load_file, save_file
 from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
 
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.deepseek.deepseek_v4_bridge import DeepSeekV4Bridge
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import DeepSeekV4Bridge
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 

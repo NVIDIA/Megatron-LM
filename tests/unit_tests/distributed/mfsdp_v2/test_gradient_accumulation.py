@@ -86,14 +86,14 @@ def test_partial_grad_buffer_follows_grad_comm_dtype(
 
     # Observe the dtype of the partial-grad buffer FSDP allocates during backward.
     allocated_dtypes: list[torch.dtype] = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    original = FsdpParameterGroup.allocate_partial_gradients
 
     def spy(self: FsdpParameterGroup):
-        buffer = original(self)
-        allocated_dtypes.append(buffer.dtype)
-        return buffer
+        original(self)
+        assert self.partial_grad is not None
+        allocated_dtypes.append(self.partial_grad.dtype)
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", spy)
 
     x = torch.randn(4, 8, device=device, dtype=torch.bfloat16)
     model(x).float().sum().backward()
@@ -102,6 +102,48 @@ def test_partial_grad_buffer_follows_grad_comm_dtype(
     assert allocated_dtypes == expected_dtypes, allocated_dtypes
     for name, parameter in model.named_parameters():
         assert parameter.grad.dtype == (main_grads_dtype or torch.bfloat16), name
+
+
+@pytest.mark.parametrize("dp_inner_size", [1, 2])
+def test_fused_wgrad_destination_dtype(distributed_setup, dp_inner_size):
+    """TE accumulates in FP32 locally or writes BF16 for an inner reduce-scatter."""
+    device = distributed_setup.device
+    world_size = distributed_setup.world_size
+    if world_size % dp_inner_size:
+        pytest.skip(f"Cannot form DP-inner groups of {dp_inner_size} from {world_size} ranks.")
+    mesh = init_device_mesh(device.type, (world_size // dp_inner_size, dp_inner_size))
+    placements = Placements(
+        dp_axes=[0, 1],
+        parameter=[Replicate(), Shard(0)],
+        gradient=[Partial("avg"), Shard(0)],
+        optimizer=[Replicate(), Shard(0)],
+    )
+    model = te.Linear(
+        16, 16, bias=False, params_dtype=torch.bfloat16, device=device, fuse_wgrad_accumulation=True
+    )
+    policy = MixedPrecisionPolicy(
+        main_params_dtype=torch.float32,
+        main_grads_dtype=torch.float32,
+        grad_comm_dtype=torch.bfloat16,
+    )
+    with fully_shard_context(FsdpContext(device=device)):
+        fully_shard(model, mesh=mesh, placements=placements, mixed_precision_policy=policy)
+
+    def check_te_wgrad_destination(module, _grad_output):
+        # With one inner rank, TE accumulates directly into FP32 main_grad.
+        # With two, it writes into the BF16 reduce-scatter input.
+        expected = torch.float32 if dp_inner_size == 1 else torch.bfloat16
+        assert module.weight.main_grad.dtype == expected
+        if dp_inner_size == 1:
+            (group,) = module.parameter_groups
+            assert (
+                module.weight.main_grad.data_ptr() == group.main_grad.get_tensor_view(0).data_ptr()
+            )
+
+    model.register_full_backward_pre_hook(check_te_wgrad_destination)
+    x = torch.randn(4, 16, device=device, dtype=torch.bfloat16)
+    model(x).float().sum().backward()
+    assert model.weight.grad.dtype == torch.float32
 
 
 @pytest.mark.launch_on_gb200
@@ -148,14 +190,14 @@ def test_mxfp8_partial_grad_buffer_follows_grad_comm_dtype(
         assert group.main_grad.dtype == (main_grads_dtype or torch.bfloat16)
 
     allocated_dtypes: list[torch.dtype] = []
-    original = FsdpParameterGroup.allocate_partial_grad_buffer
+    original = FsdpParameterGroup.allocate_partial_gradients
 
     def spy(self: FsdpParameterGroup):
-        buffer = original(self)
-        allocated_dtypes.append(buffer.dtype)
-        return buffer
+        original(self)
+        assert self.partial_grad is not None
+        allocated_dtypes.append(self.partial_grad.dtype)
 
-    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_grad_buffer", spy)
+    monkeypatch.setattr(FsdpParameterGroup, "allocate_partial_gradients", spy)
 
     # FP8 GEMMs need the token count divisible by 8 and the feature dim by 16.
     x = torch.randn(32, 64, device=device, dtype=torch.bfloat16)
@@ -353,7 +395,7 @@ def test_local_accumulation_scaling_matches_reference(distributed_setup, grad_co
             mode=(
                 GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
                 if index == len(inputs) - 1
-                else GradientFinalizationMode.SKIP_OUTER
+                else GradientFinalizationMode.REDUCE_INNER_ONLY
             )
         ):
             model(x).float().sum().backward()
@@ -415,7 +457,7 @@ def test_multiple_backward_calls_match_baseline(distributed_setup):
 
     # One layer contributes twice and the other once, in separate backward calls.
     nodes = (0, 1, 0)
-    modes = (GradientFinalizationMode.SKIP_OUTER, GradientFinalizationMode.REDUCE_OUTER)
+    modes = (GradientFinalizationMode.REDUCE_INNER_ONLY, GradientFinalizationMode.REDUCE_OUTER)
     torch.manual_seed(123 + setup.rank)
     steps = torch.randn(2, len(modes), len(nodes), 4, 16, device=setup.device)
 
@@ -424,16 +466,17 @@ def test_multiple_backward_calls_match_baseline(distributed_setup):
         context = module.context if sharded else None
         if sharded:
             fully_shard_optimizer(optimizer)
-        losses, gradients, weights = [], [], []
+        losses, gradients = [], []
+        weights: list[torch.Tensor] = []
         for microbatches in steps:
             optimizer.zero_grad()
             for mode, inputs in zip(modes, microbatches):
-                with context.finalize_gradients(mode) if sharded else nullcontext():
+                with context.finalize_gradients(mode) if context is not None else nullcontext():
                     for node, node_inputs in zip(nodes, inputs):
                         losses.append(_forward_backward(module, node_inputs, node, sharded=sharded))
                     if sharded:
                         complete_fsdp_unit_backward(module)
-            if sharded:
+            if context is not None:
                 context.finish_grad_sync()
             for parameter in module.parameters():
                 if sharded:
@@ -479,7 +522,7 @@ def test_local_accumulation_scales_before_narrowing(distributed_setup, set_to_no
     optimizer.zero_grad(set_to_none=set_to_none)
 
     # 99840 overflows FP16 before scaling. The accumulated gradient is 49920 + 32.
-    with context.finalize_gradients(mode=GradientFinalizationMode.SKIP_OUTER):
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
         model(x.fill_(99840)).sum().backward()
     model(x.fill_(64)).sum().backward()
     actual = model.weight.grad.to_local()

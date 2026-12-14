@@ -8,7 +8,7 @@ import torch
 from transformers import PretrainedConfig
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+from megatron.bridge.conversion import checkpoint as checkpoint_module
 from megatron.bridge.models.minicpmo import MiniCPMOBridge, MiniCPMOModelConfig
 
 
