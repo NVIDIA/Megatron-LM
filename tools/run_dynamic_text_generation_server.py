@@ -81,12 +81,6 @@ def add_text_generation_server_args(parser: argparse.ArgumentParser):
     parser = add_multimodal_extra_args(parser)
     parser.add_argument("--port", type=int, default=5000, help="Port for Flask server to run on")
     parser.add_argument(
-        "--host",
-        type=str,
-        default=None,
-        help="Hostname or IP address to bind the server to. Defaults to 0.0.0.0 (all interfaces).",
-    )
-    parser.add_argument(
         "--parsers", type=str, nargs="+", default=[], help="Parsers to use for parsing the response"
     )
     parser.add_argument(
@@ -371,7 +365,9 @@ async def run_text_generation_server(
         engine (DynamicInferenceEngine): The dynamic inference engine.
         coordinator_port (int): The network port for the dynamic inference DP coordinator.
         server_port (int): The network for port the frontend text generation server.
-        hostname (str | None): Hostname or IP address for coordinator and HTTP traffic.
+        hostname (str | None): Address that the HTTP frontend binds to. None binds loopback
+            (``127.0.0.1``). The coordinator and engine sockets use the engine's
+            `coordinator_host` (``--coordinator-host``) instead.
         chat_template (str | None): Inline chat template or contents loaded from a file.
         default_temperature (float | None): Sampling default when a request omits
             `temperature`. None leaves it unset so the model's generation_config.json
@@ -386,7 +382,6 @@ async def run_text_generation_server(
     coordinator_addr = await engine.start_listening_to_data_parallel_coordinator(
         inference_coordinator_port=coordinator_port,
         launch_inference_coordinator=True,
-        hostname=hostname,
     )
 
     num_replicas = getattr(args, 'frontend_replicas', -1)
@@ -427,8 +422,10 @@ async def run_text_generation_server(
                 num_replicas=num_replicas,
                 hostname=hostname,
                 chat_template=chat_template,
-                multimodal_prompt_config=(
-                    engine.controller.inference_wrapped_model.multimodal_prompt_config
+                multimodal_prompt_config=getattr(
+                    engine.controller.inference_wrapped_model,
+                    "multimodal_prompt_config",
+                    None,
                 ),
                 default_temperature=default_temperature,
                 default_top_p=default_top_p,

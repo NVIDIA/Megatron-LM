@@ -8,6 +8,8 @@ import torch
 
 from megatron.core.transformer.residual_connection import ResidualConnection
 
+pytestmark = pytest.mark.single_rank
+
 
 class _ProtocolResidualConnection(ResidualConnection):
     """Minimal configurable connection for exercising the abstract runtime contract."""

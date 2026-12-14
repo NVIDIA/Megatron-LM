@@ -11,10 +11,11 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_decoder_block_spec,
     get_gpt_mtp_block_spec,
 )
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.quant_config import MatchContext, RecipeConfig
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, te_reads_legacy_grouped_env
 
 try:
     from megatron.core.extensions.kitchen import (
@@ -86,6 +87,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -191,6 +193,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -309,6 +312,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -426,6 +430,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -540,6 +545,7 @@ class TestGPTModelKitchenQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {
@@ -613,7 +619,8 @@ class TestGPTModelTEQuantizationConfig:
         if not is_op_fuser_grouped_tensor_path_supported(None, torch.bfloat16):
             pytest.skip("Native BF16 grouped GEMM requires a supported GPU and cuBLASLt version")
 
-        monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
+        if te_reads_legacy_grouped_env():
+            monkeypatch.setenv("NVTE_CUTEDSL_FUSED_GROUPED_MLP", "1")
         linear_paths = [f"{experts_path}.linear_fc{idx}" for idx in (1, 2)]
         precision_recipe = RecipeConfig.from_config_dict(
             {
@@ -661,6 +668,7 @@ class TestGPTModelTEQuantizationConfig:
             ),
             vocab_size=512,
             max_sequence_length=64,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         ).cuda()
         modules = dict(model.named_modules())
         experts = modules[experts_path]
@@ -842,6 +850,7 @@ class TestGPTModelTEQuantizationConfig:
             ),
             vocab_size=256,
             max_sequence_length=32,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         quantized_names = []
         use_mxfp8_storage = transformer_impl == "inference_optimized" or recipe_storage.get(
@@ -912,6 +921,7 @@ class TestGPTModelTEQuantizationConfig:
             transformer_layer_spec=transformer_layer_spec,
             vocab_size=padded_vocab_size,
             max_sequence_length=max_position_embeddings,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
         expected_types = {

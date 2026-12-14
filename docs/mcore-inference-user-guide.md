@@ -155,8 +155,11 @@ workload rather than generalizing from any single comparison.
 > training-policy comparisons. Batch invariance needs no extra dependency: training
 > experts use TE's native grouped GEMM under the starved cuBLASLt workspace with
 > either backend, and the `torch` inference backend's BF16 experts use
-> `torch._grouped_mm`. Context parallelism and attention dropout are not supported
-> in either case. MXFP8 training uses
+> `torch._grouped_mm`. Attention dropout is not supported in either case. Training
+> supports context parallelism only with `cp_comm_type="all_gather"` for every layer
+> (no hierarchical CP), Transformer Engine >= 2.20 and FlashAttention 4; its forward
+> then matches the CP=1 forward bitwise. Inference does not support context
+> parallelism, so generation runs at CP=1. MXFP8 training uses
 > `batch_invariant_backend="te_native"`. Legacy TE GroupedLinear remains the
 > default. On SM100 with cuBLASLt 13.5.1, `moe_use_grouped_tensor=True` opts into
 > TE device-metadata grouped GEMM and its required 256-row expert padding.
@@ -408,10 +411,11 @@ asyncio.run(main())
 |---|---|
 | `num_tokens_to_generate` | Max new tokens to generate |
 | `num_tokens_total` | Cap on prompt + generated length. Mutually exclusive with `num_tokens_to_generate` |
-| `temperature` | Softmax temperature (`1.0` = unmodified) |
+| `temperature` | Softmax temperature (`1.0` = unmodified; `0.0`, or anything below `1e-6`, = greedy). Must be finite and nonnegative |
 | `seed` | Optional nonnegative int64 request seed; dynamic Torch sampling only |
-| `top_k` | Keep top-k logits (`0` = disabled) |
-| `top_p` | Nucleus sampling threshold (`0.0` = disabled) |
+| `top_k` | Keep top-k logits (`0` = disabled, as is a value at or above the vocabulary size; `1` = greedy) |
+| `top_p` | Nucleus sampling threshold (`0.0` or `1.0` = disabled); applied after `top_k` when both are set |
+| `is_greedy` | Greedy decoding: the lowest-index maximum logit, ignoring `temperature`, `top_k` and `top_p` (a greedy request's filters read `top_k=1`, `top_p=0.0`). Set from `temperature` below `1e-6` or `top_k=1`, never from `top_p` |
 | `termination_id` | Token id that stops generation (commonly the EOD token) |
 | `stop_words` | List of strings that stop generation when produced |
 | `detokenize_stop_sequence` | Keep the stop word and EOD in `generated_text` |
@@ -512,6 +516,7 @@ used fields:
 | `image_preprocessing_config` | Image preprocessing for vision-language models |
 | `use_flashinfer_fused_rope` | Use FlashInfer's fused RoPE kernel |
 | `ep_consensus_interval`, `use_synchronous_zmq_collectives` | MoE and expert-parallel coordination tuning |
+| `coordinator_host` | Address that the coordinator and the engine ranks' own ZMQ sockets bind to. Defaults to `127.0.0.1` (loopback), so nothing is reachable from another machine. Multi-node inference or RL must opt in, typically with `0.0.0.0`; peers are then given each machine's hostname to connect to. The sockets have no authentication or encryption, so only use `0.0.0.0` on an isolated or secure network (CLI: `--coordinator-host`). The HTTP frontend binds separately (`--host`), see [OpenAI-Compatible HTTP Server](#openai-compatible-http-server) |
 | `track_paused_request_events`, `track_generated_token_events`, `metrics_writer`, `logging_step_interval` | Observability |
 
 ```python
@@ -701,6 +706,16 @@ coordinator mode* and raises `ValueError` otherwise. The routes are:
 Each route is also served without the `/v1` prefix. Chat completions report
 prefix-cache hits as `usage.prompt_tokens_details.cached_tokens`.
 
+The server binds to `127.0.0.1` by default, so only the same machine can connect.
+To accept clients from other machines (for example, multi-node RL environments),
+opt in with `ServeConfig(host="0.0.0.0")`, or `--host 0.0.0.0` in the launch
+scripts. This only affects the HTTP server. The coordinator and engine ZMQ sockets
+have their own address, `coordinator_host` / `--coordinator-host`, which also
+defaults to `127.0.0.1` and has to be opened separately for multi-node runs.
+**Only use `0.0.0.0` on an isolated or secure network.** The server has no
+authentication, and the coordinator and engine sockets have no authentication or
+encryption.
+
 The runnable script is
 [`examples/inference/launch_inference_server.py`](https://github.com/NVIDIA/Megatron-LM/blob/main/examples/inference/launch_inference_server.py),
 with the shell wrapper
@@ -719,6 +734,7 @@ async def main():
         use_coordinator=True,
     ) as llm:
         await llm.serve(
+            # 0.0.0.0 accepts clients from other machines: only on an isolated or secure network.
             ServeConfig(host="0.0.0.0", port=5000),
             blocking=True,          # blocks until shutdown
         )
@@ -726,7 +742,7 @@ async def main():
 asyncio.run(main())
 ```
 
-`ServeConfig` fields: `host` (`"0.0.0.0"`), `port` (`5000`), `parsers` (`[]` —
+`ServeConfig` fields: `host` (`"127.0.0.1"`), `port` (`5000`), `parsers` (`[]` —
 response/reasoning/tool parsers, named by their registry keys:
 `deepseek-r1-reasoning`, `nemotron-v3-reasoning`, `qwen3-coder-tool`), `verbose`
 (`False` — per-request logging), `frontend_replicas` (`4` — HTTP frontend
@@ -760,7 +776,7 @@ To verify that the server is ready, verify that you receive the following output
 
 ```
 INFO:root:Inference co-ordinator is ready to receive requests!
-INFO:hypercorn.error:Running on http://0.0.0.0:5000 (CTRL + C to quit)
+INFO:hypercorn.error:Running on http://127.0.0.1:5000 (CTRL + C to quit)
 ```
 
 Then query it with any OpenAI-compatible client. Chat templates, tool calling,
