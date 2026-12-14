@@ -865,7 +865,7 @@ class MultiLatentAttention(Attention):
             forced = [
                 t
                 for t in [query, key, value]
-                if t is not None and not isinstance(t, QuantizedTensor)
+                if t is not None and (QuantizedTensor is None or not isinstance(t, QuantizedTensor))
             ]
             core_attn_out = core_attn_manager.group_offload(
                 core_attn_out, forced_released_tensors=forced

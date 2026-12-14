@@ -1,15 +1,22 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
 
 
+import math
+from types import SimpleNamespace
+
 import pytest
 import torch
 
+import megatron.core.transformer.multi_latent_attention as mla_module
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.attention import CrossAttention
 from megatron.core.transformer.dot_product_attention import DotProductAttention
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.multi_latent_attention import MLASelfAttention
+from megatron.core.transformer.transformer_config import MLATransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.single_rank
@@ -136,3 +143,166 @@ class TestDotProductAttentionSoftcap:
         assert (without - wrong).abs().max() > 1e-3, "inputs do not separate the two caps"
 
         torch.testing.assert_close(with_scaling, without, rtol=1e-2, atol=1e-2)
+
+
+class TestDotProductAttentionAsymmetricChannels:
+    """DotProductAttention must honor separate k_channels and v_channels (e.g. MLA)."""
+
+    @staticmethod
+    def _make_attention(
+        config, *, tp_size=1, k_channels=None, v_channels=None, softmax_scale=None, layer_number=1
+    ):
+        pg_collection = ProcessGroupCollection(tp=SimpleNamespace(size=lambda: tp_size))
+        return DotProductAttention(
+            config=config,
+            layer_number=layer_number,
+            attn_mask_type=AttnMaskType.causal,
+            attention_type="self",
+            softmax_scale=softmax_scale,
+            pg_collection=pg_collection,
+            k_channels=k_channels,
+            v_channels=v_channels,
+        )
+
+    def test_channel_attributes_and_default_softmax_scale(self):
+        config = TransformerConfig(
+            num_layers=1, hidden_size=512, num_attention_heads=8, use_cpu_initialization=True
+        )
+        assert config.kv_channels == 64
+
+        default_attn = self._make_attention(config)
+        assert default_attn.hidden_size_per_attention_head == 64
+        assert default_attn.hidden_size_per_attention_head_v == 64
+        assert default_attn.hidden_size_per_partition == 8 * 64
+        assert default_attn.softmax_scale == pytest.approx(1.0 / math.sqrt(64))
+
+        mla_attn = self._make_attention(config, tp_size=2, k_channels=192, v_channels=128)
+        assert mla_attn.hidden_size_per_attention_head == 192
+        assert mla_attn.hidden_size_per_attention_head_v == 128
+        assert mla_attn.hidden_size_per_partition == 4 * 128
+        assert mla_attn.softmax_scale == pytest.approx(1.0 / math.sqrt(192))
+
+        k_only_attn = self._make_attention(config, k_channels=192)
+        assert k_only_attn.hidden_size_per_attention_head == 192
+        assert k_only_attn.hidden_size_per_attention_head_v == 64
+        assert k_only_attn.hidden_size_per_partition == 8 * 64
+        assert k_only_attn.softmax_scale == pytest.approx(1.0 / math.sqrt(192))
+
+        v_only_attn = self._make_attention(config, v_channels=128)
+        assert v_only_attn.hidden_size_per_attention_head == 64
+        assert v_only_attn.hidden_size_per_attention_head_v == 128
+        assert v_only_attn.hidden_size_per_partition == 8 * 128
+        assert v_only_attn.softmax_scale == pytest.approx(1.0 / math.sqrt(64))
+
+        # Positional callers up through pg_collection must remain compatible.
+        pg_collection = ProcessGroupCollection(tp=SimpleNamespace(size=lambda: 1))
+        positional_attn = DotProductAttention(
+            config, 1, AttnMaskType.causal, "self", 0.0, 0.25, None, pg_collection
+        )
+        assert positional_attn.tp_group is pg_collection.tp
+        assert positional_attn.softmax_scale == 0.25
+        assert positional_attn.hidden_size_per_partition == 8 * 64
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_asymmetric_channels_forward_matches_reference(self):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+        try:
+            config = TransformerConfig(
+                num_layers=1,
+                hidden_size=32,
+                num_attention_heads=4,
+                attention_dropout=0.0,
+                use_cpu_initialization=True,
+            )
+            k_channels, v_channels = 24, 16
+            attn = DotProductAttention(
+                config=config,
+                layer_number=1,
+                attn_mask_type=AttnMaskType.causal,
+                attention_type="self",
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(required_pgs=['tp']),
+                k_channels=k_channels,
+                v_channels=v_channels,
+            ).cuda()
+
+            torch.manual_seed(7)
+            sq, b, np = 8, 2, config.num_attention_heads
+            q = torch.randn(sq, b, np, k_channels, device="cuda", requires_grad=True)
+            # Split along the last dim so key and value are non-contiguous views.
+            kv = torch.randn(sq, b, np, k_channels + v_channels, device="cuda", requires_grad=True)
+            k, v = torch.split(kv, [k_channels, v_channels], dim=-1)
+
+            out = attn(q, k, v, attention_mask=None)
+            assert out.shape == (sq, b, np * v_channels)
+            out.sum().backward()
+            assert q.grad is not None and torch.isfinite(q.grad).all()
+            assert kv.grad is not None and torch.isfinite(kv.grad).all()
+
+            def _reference(scale):
+                q_bns = q.detach().permute(1, 2, 0, 3)
+                k_bns = k.detach().permute(1, 2, 0, 3)
+                v_bns = v.detach().permute(1, 2, 0, 3)
+                scores = torch.matmul(q_bns, k_bns.transpose(-1, -2)) * scale
+                causal = torch.triu(torch.ones(sq, sq, device=q.device, dtype=torch.bool), 1)
+                probs = torch.softmax(scores.masked_fill(causal, float("-inf")), dim=-1)
+                return (
+                    torch.matmul(probs, v_bns).permute(2, 0, 1, 3).reshape(sq, b, np * v_channels)
+                )
+
+            expected = _reference(1.0 / math.sqrt(k_channels))
+            wrong_scale = _reference(1.0 / math.sqrt(config.kv_channels))
+            assert (expected - wrong_scale).abs().max() > 1e-2
+            torch.testing.assert_close(out.detach(), expected, rtol=1e-3, atol=1e-3)
+        finally:
+            Utils.destroy_model_parallel()
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    @pytest.mark.parametrize("q_lora_rank,qk_layernorm", [(64, False), (64, True), (None, False)])
+    def test_mla_self_attention_local_spec(self, monkeypatch, q_lora_rank, qk_layernorm):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+        # Exercise the local-spec path as if Transformer Engine were unavailable.
+        monkeypatch.setattr(mla_module, "QuantizedTensor", None)
+        try:
+            config = MLATransformerConfig(
+                num_layers=1,
+                hidden_size=64,
+                num_attention_heads=4,
+                q_lora_rank=q_lora_rank,
+                kv_lora_rank=32,
+                qk_head_dim=24,
+                qk_pos_emb_head_dim=8,
+                v_head_dim=20,
+                qk_layernorm=qk_layernorm,
+                attention_dropout=0.0,
+                use_cpu_initialization=True,
+            )
+            submodules = get_gpt_layer_local_spec(
+                multi_latent_attention=True,
+                qk_layernorm=qk_layernorm,
+                normalization=config.normalization,
+            ).submodules.self_attention.submodules
+            attention = MLASelfAttention(
+                config,
+                submodules=submodules,
+                layer_number=0,
+                attn_mask_type=AttnMaskType.causal,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            ).cuda()
+
+            assert isinstance(attention.core_attention, DotProductAttention)
+            assert attention.core_attention.hidden_size_per_attention_head == 32
+            assert attention.core_attention.hidden_size_per_attention_head_v == 20
+            assert attention.core_attention.hidden_size_per_partition == 4 * 20
+
+            torch.manual_seed(7)
+            hidden_states = torch.randn(8, 2, config.hidden_size, device="cuda", requires_grad=True)
+            output, bias = attention(hidden_states, attention_mask=None)
+            assert output.shape == (8, 2, config.hidden_size)
+            assert bias.shape == (config.hidden_size,)
+            assert torch.isfinite(output).all()
+            output.sum().backward()
+            assert hidden_states.grad is not None and torch.isfinite(hidden_states.grad).all()
+        finally:
+            Utils.destroy_model_parallel()
