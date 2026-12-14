@@ -5,6 +5,7 @@ import sys
 from argparse import Namespace
 from contextlib import contextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Literal
 
 import torch
@@ -54,6 +55,30 @@ def make_flops_test_layer(module_type, config, **children):
     for name, child in children.items():
         setattr(module, name, child)
     return module
+
+
+def make_hybrid_flops_test_chunk(
+    config, layers, *, post_process=True, pp_group=None, vocab_size=32
+):
+    """Build a pipeline chunk from the layer instances whose work the test exercises."""
+    from megatron.core.models.hybrid.hybrid_block import HybridStack
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
+    return make_flops_test_layer(
+        HybridModel,
+        config,
+        decoder=make_flops_test_layer(HybridStack, config, layers=torch.nn.ModuleList(layers)),
+        mtp_process=False,
+        post_process=post_process,
+        vocab_size=vocab_size,
+        share_embeddings_and_output_weights=False,
+        output_layer=(
+            torch.nn.Linear(config.hidden_size, vocab_size, bias=False, device="meta")
+            if post_process
+            else None
+        ),
+        pg_collection=SimpleNamespace(pp=pp_group),
+    )
 
 
 class TestModel(torch.nn.Module):

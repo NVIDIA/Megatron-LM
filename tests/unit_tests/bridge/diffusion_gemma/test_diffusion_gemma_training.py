@@ -67,7 +67,9 @@ def hf_checkpoint_dir(tmp_path):
 
 
 def test_recipe_is_the_bridge_sft_setup_on_native_configs(hf_checkpoint_dir):
-    from megatron.bridge.models.gemma.recipes.diffusion_gemma import diffusion_gemma_26b_sft_config
+    from megatron.bridge.models.gemma.recipes.gb200.diffusion_gemma import (
+        diffusion_gemma_26b_sft_config,
+    )
 
     cfg = diffusion_gemma_26b_sft_config(hf_checkpoint_dir)
     transformer = cfg.model.transformer
@@ -91,7 +93,9 @@ def test_recipe_is_the_bridge_sft_setup_on_native_configs(hf_checkpoint_dir):
 def test_recipe_finetunes_from_the_pretrained_checkpoint_once_then_resumes(
     hf_checkpoint_dir, tmp_path
 ):
-    from megatron.bridge.models.gemma.recipes.diffusion_gemma import diffusion_gemma_26b_sft_config
+    from megatron.bridge.models.gemma.recipes.gb200.diffusion_gemma import (
+        diffusion_gemma_26b_sft_config,
+    )
     from megatron.training.checkpointing import (
         get_checkpoint_tracker_filename,
         read_metadata,
@@ -120,7 +124,9 @@ def test_recipe_finetunes_from_the_pretrained_checkpoint_once_then_resumes(
 
 
 def test_data_recipe_uses_synthetic_examples_without_train_files():
-    from megatron.bridge.models.gemma.recipes.diffusion_gemma import diffusion_gemma_data_config
+    from megatron.bridge.models.gemma.recipes.gb200.diffusion_gemma import (
+        diffusion_gemma_data_config,
+    )
 
     data = diffusion_gemma_data_config()
     assert data.train_path is None and data.hf_processor_path is None
@@ -133,7 +139,9 @@ def test_data_recipe_uses_synthetic_examples_without_train_files():
 def test_pretrain_runs_the_training_loop_with_the_diffusion_gemma_step(
     hf_checkpoint_dir, monkeypatch
 ):
-    from megatron.bridge.models.gemma.recipes.diffusion_gemma import diffusion_gemma_26b_sft_config
+    from megatron.bridge.models.gemma.recipes.gb200.diffusion_gemma import (
+        diffusion_gemma_26b_sft_config,
+    )
 
     calls = []
     monkeypatch.setattr(training, "set_run_config", lambda config: calls.append(("set", config)))
@@ -156,7 +164,9 @@ def test_pretrain_runs_the_training_loop_with_the_diffusion_gemma_step(
 
 
 def test_pretrain_rejects_configs_it_cannot_train(hf_checkpoint_dir):
-    from megatron.bridge.models.gemma.recipes.diffusion_gemma import diffusion_gemma_26b_sft_config
+    from megatron.bridge.models.gemma.recipes.gb200.diffusion_gemma import (
+        diffusion_gemma_26b_sft_config,
+    )
 
     data = DiffusionGemmaDataConfig()
     with pytest.raises(TypeError, match="PretrainConfigContainer"):

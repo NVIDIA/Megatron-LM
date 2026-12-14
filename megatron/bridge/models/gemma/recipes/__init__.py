@@ -1,3 +1,3 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Gemma-family MLM training recipes."""
+"""Native MLM training recipes, launched with examples/bridge/recipes/run_recipe.py."""

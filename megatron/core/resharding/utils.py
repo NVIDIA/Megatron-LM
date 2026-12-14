@@ -126,7 +126,9 @@ class TensorReshardSpec:
     backend with a native reshard primitive can instead consume these specs
     before the plan is lowered into point-to-point slices. Most parameters
     produce one full-tensor spec. Packed parameters whose components are
-    independently TP-sharded produce one spec per contiguous component.
+    independently TP-sharded produce one spec per contiguous component. When
+    ``dst_mesh`` is set, it describes a 2-D ``(Replicate, Shard)`` destination
+    rank grid (e.g. replicated TP groups).
     """
 
     resolved_name: str
@@ -155,6 +157,13 @@ class TensorReshardSpec:
     # experts stacked in local-index order; these are their parameter names.
     src_stack_names: tuple[str, ...] | None = None
     dst_stack_names: tuple[str, ...] | None = None
+    # Optional 2-D destination rank grid; None defaults to the 1-D grid ``(dst_ranks,)``.
+    dst_mesh: tuple[tuple[int, ...], ...] | None = None
+
+    @property
+    def effective_dst_mesh(self) -> tuple[tuple[int, ...], ...]:
+        """Destination rank grid (2-D when ``dst_mesh`` is set, else 1-D ``(dst_ranks,)``)."""
+        return self.dst_mesh if self.dst_mesh is not None else (self.dst_ranks,)
 
 
 @dataclass
