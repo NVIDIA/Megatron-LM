@@ -142,12 +142,13 @@ class GPTSFTPackedDataset(GPTSFTDataset):
             )
         masks = []
         for start, end in zip(seq_boundaries[:-1], seq_boundaries[1:]):
-            tokens = np.asarray(processed_example["input_ids"][start : end - 1])
+            labels = np.asarray(processed_example["input_ids"][start + 1 : end])
             stored_mask = np.asarray(processed_example["loss_mask"][start : end - 1])
             # EOS can also be BOS or occur inside text. Only trailing alignment
-            # positions are padding; full loss still supervises prompt targets.
-            length = self._logical_sequence_length(tokens, stored_mask)
-            mask = np.ones(len(tokens), dtype=np.float32)
+            # targets are padding. The stored mask is already label-aligned;
+            # using inputs here would supervise an inserted EOS when add_eos=False.
+            length = self._logical_sequence_length(labels, stored_mask)
+            mask = np.ones(len(labels), dtype=np.float32)
             mask[length:] = 0
             masks.append(mask)
         return np.concatenate(masks)

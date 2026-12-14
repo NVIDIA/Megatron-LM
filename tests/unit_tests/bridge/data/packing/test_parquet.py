@@ -123,8 +123,9 @@ def test_single_packed_sample_with_optional_alignment(tmp_path, extension):
 @pytest.mark.parametrize("alignment", [1, 8])
 @pytest.mark.parametrize("extension", ["npy", "idx.parquet"])
 @pytest.mark.parametrize("answer_only", [False, True])
+@pytest.mark.parametrize("add_eos", [False, True])
 def test_offline_packing_preserves_loss_with_shared_bos_eos(
-    tmp_path, alignment, extension, answer_only
+    tmp_path, alignment, extension, answer_only, add_eos
 ):
     from megatron.bridge.data.builders.gpt_sft import build_gpt_sft_split
     from megatron.bridge.data.packing.offline import prepare_gpt_sft_packed_data
@@ -140,7 +141,12 @@ def test_offline_packing_preserves_loss_with_shared_bos_eos(
     )
     source = tmp_path / "source.jsonl"
     source.write_text(json.dumps({"input": "hello eos", "output": "answer"}) + "\n")
-    options = {"add_bos": True, "answer_only_loss": answer_only, "pad_to_max_length": True}
+    options = {
+        "add_bos": True,
+        "add_eos": add_eos,
+        "answer_only_loss": answer_only,
+        "pad_to_max_length": True,
+    }
     build_kwargs = dict(
         tokenizer=tokenizer, seq_length=16, memmap_workers=1, seed=123, dataset_kwargs=options
     )
@@ -164,11 +170,13 @@ def test_offline_packing_preserves_loss_with_shared_bos_eos(
         output, packed_sequence_size=16, pad_seq_to_mult=alignment, **build_kwargs
     )
     actual = packed.collate_fn([packed[0]])
-    assert actual["labels"][0, :4].tolist() == [10, 0, 20, 0]
+    target_count = 3 + int(add_eos)
+    assert actual["labels"][0, :target_count].tolist() == [10, 0, 20, 0][:target_count]
     for name in ("tokens", "labels", "loss_mask"):
-        assert actual[name][0, :4].tolist() == expected[name][0, :4].tolist()
-    assert actual["loss_mask"][0, 4:].sum() == 0
-    assert actual["loss_mask"][0, :4].tolist() == ([0, 0, 1, 1] if answer_only else [1, 1, 1, 1])
+        assert actual[name][0, :target_count].tolist() == expected[name][0, :target_count].tolist()
+    assert actual["loss_mask"][0, target_count:].sum() == 0
+    expected_mask = [0, 0, 1, 1] if answer_only else [1, 1, 1, 1]
+    assert actual["loss_mask"][0, :target_count].tolist() == expected_mask[:target_count]
 
 
 @pytest.mark.parametrize("alignment", [1, 8])
