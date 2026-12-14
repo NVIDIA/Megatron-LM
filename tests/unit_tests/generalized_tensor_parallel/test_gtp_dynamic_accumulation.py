@@ -225,6 +225,8 @@ def test_embedding_uses_share_one_reduce_scatter(declare_boundary, main_grad_dty
     world_size = torch.distributed.get_world_size()
     if world_size < 2 or world_size % 2:
         pytest.skip("Requires an even number of ranks")
+    # The reference below is the GTP mean, which per-token loss would turn into a sum.
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", False)
     parallel_state.destroy_model_parallel()
     parallel_state.initialize_model_parallel(gtp_remat_size=2)
     model_parallel_cuda_manual_seed(42)
@@ -260,12 +262,15 @@ def test_embedding_uses_share_one_reduce_scatter(declare_boundary, main_grad_dty
         per_use, _, per_use_calls = run(False)
         assert per_use_calls == _USES, per_use_calls
 
-        # Exact fp32 reference: each use's bf16 output gradient, summed over uses and GTP ranks.
+        # Exact fp32 reference: each use's bf16 output gradient, summed over uses and averaged
+        # over GTP ranks (the reduce-scatter takes the GTP mean).
         reference = torch.zeros(_VOCAB, _HIDDEN, dtype=torch.float32, device="cuda")
         for u in range(_USES):
             grad = (coeff.to(torch.bfloat16) * (u + 1)).float().reshape(-1, _HIDDEN)
             reference.index_add_(0, ids[u].reshape(-1), grad)
-        torch.distributed.all_reduce(reference, group=parallel_state.get_gtp_weight_remat_group())
+        gtp_group = parallel_state.get_gtp_weight_remat_group()
+        torch.distributed.all_reduce(reference, group=gtp_group)
+        reference /= gtp_group.size()
         rows = weight.shape[0]
         start = parallel_state.get_gtp_weight_remat_rank() * rows
         reference = reference[start : start + rows]
