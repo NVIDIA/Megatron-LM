@@ -13,7 +13,8 @@ import contextlib
 import enum
 import functools
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
 import torch
@@ -151,6 +152,24 @@ def is_checkpointing():
     return IS_CHECKPOINTING
 
 
+_ACTIVATION_RECOMPUTE = ContextVar("activation_recompute", default=False)
+
+
+@contextlib.contextmanager
+def activation_recompute_context() -> Iterator[None]:
+    """Mark MCore activation replay independently of quantization, preserving nested scopes."""
+    token = _ACTIVATION_RECOMPUTE.set(True)
+    try:
+        yield
+    finally:
+        _ACTIVATION_RECOMPUTE.reset(token)
+
+
+def is_activation_recomputing() -> bool:
+    """Return whether execution is inside a checkpoint's replayed forward."""
+    return _ACTIVATION_RECOMPUTE.get()
+
+
 _R = TypeVar('_R')
 _Ts = TypeVarTuple('_Ts')
 
@@ -169,6 +188,7 @@ class CheckpointFunction(torch.autograd.Function):
         ctx: Any,
         run_function: Callable[[Unpack[_Ts]], _R],
         distribute_saved_activations: bool,
+        tp_group: Optional[torch.distributed.ProcessGroup],
         *args: Unpack[_Ts],
     ) -> _R:
         """Forward pass."""
@@ -176,6 +196,7 @@ class CheckpointFunction(torch.autograd.Function):
 
         ctx.run_function = run_function
         ctx.distribute_saved_activations = distribute_saved_activations
+        ctx.tp_group = tp_group
         # Activation recomputation must use the same autocast policy as the original forward.
         # Otherwise it replays under the ambient autocast state.
         ctx.autocast_enabled = torch.is_autocast_enabled("cuda")
@@ -194,7 +215,9 @@ class CheckpointFunction(torch.autograd.Function):
             ctx.input_0_shape = args[0].data.shape
             safely_set_viewless_tensor_data(
                 args[0],
-                _tp_utils().split_tensor_into_1d_equal_chunks(args[0].data, new_buffer=True),
+                _tp_utils().split_tensor_into_1d_equal_chunks(
+                    args[0].data, new_buffer=True, tp_group=tp_group
+                ),
             )
 
         # Store everything.
@@ -220,7 +243,9 @@ class CheckpointFunction(torch.autograd.Function):
         if ctx.distribute_saved_activations:
             safely_set_viewless_tensor_data(
                 inputs[0],
-                _tp_utils().gather_split_1d_tensor(inputs[0].data).view(ctx.input_0_shape),
+                _tp_utils()
+                .gather_split_1d_tensor(inputs[0].data, tp_group=ctx.tp_group)
+                .view(ctx.input_0_shape),
             )
 
         with _tp_random()._fork_rng():
@@ -235,7 +260,12 @@ class CheckpointFunction(torch.autograd.Function):
                 enabled=ctx.autocast_enabled,
                 cache_enabled=ctx.autocast_cache_enabled,
             )
-            with torch.enable_grad(), autocast_context, suspend_tensor_observations():
+            with (
+                torch.enable_grad(),
+                autocast_context,
+                activation_recompute_context(),
+                suspend_tensor_observations(),
+            ):
                 outputs = ctx.run_function(*detached_inputs)
 
         if isinstance(outputs, torch.Tensor):
@@ -249,14 +279,31 @@ class CheckpointFunction(torch.autograd.Function):
         grads = tuple(inp.grad if isinstance(inp, torch.Tensor) else inp for inp in detached_inputs)
 
         _unset_checkpointing()
-        return (None, None) + grads
+        return (None, None, None) + grads
 
 
 def checkpoint(
-    function: Callable[[Unpack[_Ts]], _R], distribute_saved_activations: bool, *args: Unpack[_Ts]
+    function: Callable[[Unpack[_Ts]], _R],
+    distribute_saved_activations: bool,
+    *args: Unpack[_Ts],
+    tp_group: Optional[torch.distributed.ProcessGroup] = None,
 ) -> _R:
     """Checkpoint a model or part of the model.
-    This has been directly copied from torch.utils.checkpoint."""
+
+    This has been directly copied from torch.utils.checkpoint.
+
+    Args:
+        function: Callable to checkpoint.
+        distribute_saved_activations: If True, save only this rank's 1-D chunk of the first
+            input and all-gather it over ``tp_group`` before recomputation.
+        *args: Positional arguments for ``function``.
+        tp_group: Tensor-parallel group of the checkpointed module, over which the first input
+            is split when ``distribute_saved_activations`` is set. If None, the global
+            tensor-parallel group is used.
+
+    Returns:
+        The output of ``function``.
+    """
     from megatron.core.transformer.cuda_graphs import is_graph_capturing, is_graph_warmup
 
     # Skip checkpointing during CUDA graph warmup and capture, matching the behavior of
@@ -264,7 +311,7 @@ def checkpoint(
     # run inside a captured graph.
     if is_graph_warmup() or is_graph_capturing():
         return function(*args)
-    return CheckpointFunction.apply(function, distribute_saved_activations, *args)
+    return CheckpointFunction.apply(function, distribute_saved_activations, tp_group, *args)
 
 
 class _RegionState(enum.Enum):
@@ -395,7 +442,7 @@ class _RecomputeRegion:
         self._function = function
         self._layout = _ArgLayout(args)
         # Taken before the function draws any random number.
-        self._rng_states = _tp_random()._get_all_rng_states()
+        self._rng_states, self._rng_contents = _tp_random()._get_recompute_rng_states()
         self._te_context = _TERecomputeContext(use_te_context)
         self._retained_storage_ptrs = (
             frozenset(t.untyped_storage().data_ptr() for t in self._layout.tensors_of(args))
@@ -450,14 +497,19 @@ class _RecomputeRegion:
             )
 
         leaves = self._unstash_inputs()
-        with _tp_random()._fork_rng():
-            _tp_random()._set_all_rng_states(*self._rng_states)
-            with torch.enable_grad(), self._te_context.second_pass(), suspend_tensor_observations():
+        with _tp_random()._replay_rng_states(self._rng_states, self._rng_contents):
+            with (
+                torch.enable_grad(),
+                self._te_context.second_pass(),
+                activation_recompute_context(),
+                suspend_tensor_observations(),
+            ):
                 outputs = _as_tuple(self._function(*self._layout.rebuild(leaves)))
 
         self._share_rebuilt_storages(outputs)
         self._rebuilt = (outputs, leaves)
-        self._function = self._layout = self._rng_states = self._te_context = None
+        self._function = self._layout = self._rng_states = self._rng_contents = None
+        self._te_context = None
         self._output_aliases = ()
         self.state = _RegionState.REBUILT
 
@@ -719,7 +771,8 @@ def precision_aware_checkpoint(
     Args:
         function: Callable to checkpoint.
         config: Transformer config whose ``fp8`` and ``fp4`` fields select the implementation.
-        tp_group: Tensor-parallel group for Transformer Engine's checkpoint.
+        tp_group: Tensor-parallel group of the checkpointed module. With
+            ``distribute_saved_activations``, the first input is saved split across it.
         *args: Positional arguments for ``function``.
         distribute_saved_activations: Passed through to the checkpoint implementation.
         **kwargs: Keyword arguments for ``function``.
@@ -743,4 +796,6 @@ def precision_aware_checkpoint(
         )
     if kwargs:
         function = functools.partial(function, **kwargs)
-    return tensor_parallel.checkpoint(function, distribute_saved_activations, *args)
+    return tensor_parallel.checkpoint(
+        function, distribute_saved_activations, *args, tp_group=tp_group
+    )
