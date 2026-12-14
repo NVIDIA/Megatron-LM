@@ -262,7 +262,15 @@ class TestGLM53FlashModelConfig:
             with pytest.raises(ValueError, match="dynamic context parallelism"):
                 model_config.finalize()
 
-    @pytest.mark.parametrize("field", ["attention_cp_layout", "linear_cp_layout"])
+    @pytest.mark.parametrize(
+        "field",
+        [
+            "attention_cp_layout",
+            "linear_cp_layout",
+            "linear_attention_cp_layout",
+            "global_cp_layout",
+        ],
+    )
     def test_finalize_rejects_contiguous_context_parallel_layouts(self, field):
         """The model selects each CP rank's tokens in the zigzag split."""
         model_config = _model_config()
