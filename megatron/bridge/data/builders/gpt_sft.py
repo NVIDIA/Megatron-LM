@@ -815,12 +815,9 @@ def build_gpt_sft_split(
     is_not_packing = packed_sequence_size <= 0
     if enable_in_batch_packing and not is_not_packing:
         raise ValueError("Offline packed data cannot also use in-batch packing.")
-    effective_metadata_path = None
-    if not is_not_packing:
-        if pad_cu_seqlens:
-            effective_metadata_path = pack_metadata_path
-        elif not is_packed_parquet_spec(path_str):
-            effective_metadata_path = pack_metadata_path
+    # Only fixed-shape boundaries (pad_cu_seqlens) read the packing metadata. Supplied
+    # NumPy and Parquet packs need none otherwise.
+    effective_metadata_path = pack_metadata_path if pad_cu_seqlens and not is_not_packing else None
 
     options = dict(dataset_kwargs or {})
     chat = options.pop("chat", False)
