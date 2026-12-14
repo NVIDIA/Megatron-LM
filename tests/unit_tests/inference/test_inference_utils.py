@@ -5,8 +5,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from megatron.core.inference import utils as inference_utils
 from megatron.core.inference.utils import (
     Counter,
+    check_flashinfer_jit_cache_installed,
     detokenize_tokens,
     get_language_model,
     lm_head_can_emit,
@@ -82,6 +84,43 @@ class TestInferenceUtils:
         tokenizer = _tokenizer()
         assert detokenize_tokens(tokenizer, [5, 11, 2]) == "5 11"
 
+    def test_moe_cache_follows_the_current_model(self, monkeypatch):
+        """Metadata sync and decode padding act on a replacement model, not a stale cache."""
+        from megatron.core.inference import utils as inference_utils
+        from megatron.core.transformer.moe import moe_layer as moe_layer_module
+
+        class FakeMoELayer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._inference_token_dispatcher = SimpleNamespace(_runs_metadata_sync=True)
+                self.token_dispatcher = SimpleNamespace(drop_and_pad=False)
+                self.router = SimpleNamespace()
+
+        class FakeModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace()
+                self.layers = torch.nn.ModuleList([FakeMoELayer(), FakeMoELayer()])
+
+        monkeypatch.setattr(moe_layer_module, "MoELayer", FakeMoELayer)
+        monkeypatch.setattr(inference_utils, "moe_layer_cache", None)
+        monkeypatch.setattr(inference_utils, "_moe_layer_cache_owner", None)
+        monkeypatch.setattr(inference_utils, "_moe_metadata_sync_initialized", False)
+
+        first, replacement = FakeModel(), FakeModel()
+        for model in (first, replacement):
+            inference_utils.set_moe_metadata_sync(model)
+            flags = [
+                layer._inference_token_dispatcher._runs_metadata_sync for layer in model.layers
+            ]
+            assert flags == [True, False]
+        assert inference_utils._moe_layer_cache_owner() is replacement
+        assert inference_utils.moe_layer_cache == list(replacement.layers)
+
+        inference_utils.set_decode_expert_padding(replacement, set_to=True, capacity_factor=2)
+        assert all(layer.token_dispatcher.drop_and_pad for layer in replacement.layers)
+        assert not any(layer.token_dispatcher.drop_and_pad for layer in first.layers)
+
     @staticmethod
     def _head_capabilities(monkeypatch, general_gemm, batch_invariant=False):
         monkeypatch.setattr(
@@ -136,3 +175,14 @@ class TestInferenceUtils:
         assert model.lm_head_can_emit_fp32 is False
         mode["enabled"] = False
         assert model.lm_head_can_emit_fp32 is True
+
+    @pytest.mark.parametrize(
+        "cuda_version, expected",
+        [("13.0", "uv sync --extra inference"), ("12.9", "whl/cu129"), (None, "is not installed")],
+    )
+    def test_flashinfer_jit_cache_missing_hint(self, monkeypatch, cuda_version, expected):
+        monkeypatch.setattr(inference_utils, "FLASHINFER_JIT_CACHE_VERSION", None)
+        monkeypatch.setattr(torch.version, "cuda", cuda_version)
+        with pytest.raises(RuntimeError, match="flashinfer-jit-cache") as excinfo:
+            check_flashinfer_jit_cache_installed()
+        assert expected in str(excinfo.value)

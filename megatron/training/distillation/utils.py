@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Storage helpers for cached-logit tar shards.
 
@@ -22,6 +22,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -47,9 +48,12 @@ except ImportError:
 
 from megatron.core import parallel_state as mpu
 from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
-from megatron.training import get_args, get_train_state
+from megatron.training import get_train_state
 from megatron.training.global_vars import get_run_config
-from megatron.training.utils import get_blend_and_blend_per_split
+
+if TYPE_CHECKING:
+    from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
+    from megatron.training.config import DataConfig, PretrainConfigContainer
 
 logger = logging.getLogger(__name__)
 
@@ -229,38 +233,149 @@ def get_current_iteration() -> int:
     return get_train_state().iteration
 
 
-def is_packed_sequence_run() -> bool:
+def is_packed_sequence_run(data: "DataConfig | None" = None) -> bool:
     """Return whether the current run packs multiple documents per sequence.
 
-    Mirrors ``training.py``'s ``has_cu_seqlens`` formula
-    (``training.py:3059``): packing is active under ``--sft`` or
-    ``--dataloader-inter-document-masking``. Shared by the saver
-    (``LogitsSaverHooks``, to know whether to capture/persist
-    ``cu_seqlens_padded``) and the loader (``TeacherTarDataset``'s
-    document-aware CP reslicing requirement, and ``CachedLogitsKDLoss``'s
-    sequence-length-trim safety check) so the two can't drift out of sync.
+    ``get_batch``'s ``has_cu_seqlens``, read from the same source: the data section of the
+    registered run config (the SFT family, or inter-document masking). Shared by the saver
+    (``LogitsSaverHooks``, to know whether to capture/persist ``cu_seqlens_padded``) and the
+    loader (``TeacherTarDataset``'s document-aware CP reslicing requirement, and
+    ``CachedLogitsKDLoss``'s sequence-length-trim safety check) so the two can't drift out of
+    sync with the batch path.
     """
-    args = get_args()
-    return bool(
-        getattr(args, 'sft', False) or getattr(args, 'dataloader_inter_document_masking', False)
+    data = get_run_config().data if data is None else data
+    return bool(data.has_cu_seqlens())
+
+
+def uses_logical_idm_cache(cfg=None) -> bool:
+    """Keep ordinary IDM caches in original sample order, independent of CP layout."""
+    cfg = get_run_config() if cfg is None else cfg
+    transformer = getattr(getattr(cfg, "model", None), "transformer", None)
+    return (
+        cfg.data.use_per_sequence_balancing()
+        and getattr(transformer, "sequence_packing_scheduler", None) is None
+        and not getattr(transformer, "dynamic_context_parallel", False)
     )
+
+
+def unflatten_logit_samples(tensor: torch.Tensor, sample_length: int) -> torch.Tensor:
+    """Restore sample columns, including older IDM payloads with flattened microbatches."""
+    if tensor.ndim != 3 or sample_length <= 0 or tensor.size(0) % sample_length:
+        raise ValueError("Cached logits do not match the original dataset sample length")
+    if tensor.size(0) == sample_length:
+        return tensor
+    samples_per_column = tensor.size(0) // sample_length
+    return (
+        tensor.reshape(samples_per_column, sample_length, tensor.size(1), tensor.size(2))
+        .permute(1, 2, 0, 3)
+        .reshape(sample_length, -1, tensor.size(2))
+        .contiguous()
+    )
+
+
+@dataclass
+class PackedLogitsLayout:
+    """IO adapter over indices prepared by the canonical batch producer.
+
+    Ordinary IDM payloads retain logical sample rows. GPU activations can have padded
+    per-sequence shards without changing that on-disk format. This is not a second
+    layout planner or communication backend.
+    """
+
+    source_indices: torch.Tensor
+    cu_seqlens: torch.Tensor
+    sample_length: int
+    batch_size: int
+    local_cpu_indices: Optional[torch.Tensor] = None
+
+    def select(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Select one CP shard before transferring the cached top-K tensors to GPU."""
+        tensor = unflatten_logit_samples(tensor, self.sample_length)
+        if tensor.size(1) != self.batch_size or self.local_cpu_indices is None:
+            raise ValueError("Cached IDM samples or producer CP indices do not match this batch")
+        full = tensor.transpose(0, 1).reshape(-1, 1, tensor.size(-1))
+        indices = self.local_cpu_indices
+        result = full.index_select(0, indices.clamp_min(0))
+        return result.masked_fill((indices < 0).view(-1, 1, 1), 0)
+
+    def restore(self, shards: List[torch.Tensor]) -> torch.Tensor:
+        """Restore original logical sample rows without persisting newly inserted padding."""
+        received = torch.cat(shards, dim=0)
+        indices = self.source_indices.flatten()
+        if received.size(0) != indices.numel() or received.size(1) != 1:
+            raise ValueError("Cached IDM output shape disagrees with its producer indices")
+        valid = indices >= 0
+        full = received.new_zeros((self.sample_length * self.batch_size, 1, received.size(-1)))
+        full.index_copy_(0, indices[valid], received[valid])
+        return unflatten_logit_samples(full, self.sample_length)
+
+    def sample_boundaries(self) -> torch.Tensor:
+        """Persist logical document boundaries per original dataset sample."""
+        boundaries = self.cu_seqlens.detach().cpu()
+        rows = []
+        for sample in range(self.batch_size):
+            start, end = sample * self.sample_length, (sample + 1) * self.sample_length
+            row = boundaries[(boundaries >= start) & (boundaries <= end)] - start
+            if row.numel() < 2 or row[0] != 0 or row[-1] != self.sample_length:
+                raise ValueError("IDM document boundaries must preserve dataset sample boundaries")
+            rows.append(row.unsqueeze(0))
+        return pad_and_stack_cu_seqlens(rows)
+
+
+def prepare_cached_logits_batch(cp_batch, *, pg_collection, packed_seq_params=None) -> None:
+    """Pair teacher/student IO with the current producer view before model forward."""
+    from megatron.training.distillation.cached_logits_loss import get_student_logits_capture
+    from megatron.training.distillation.logits_saver import get_logits_saver
+
+    saver, capture = get_logits_saver(), get_student_logits_capture()
+    if saver is None and capture is None:
+        return
+    cfg = get_run_config()
+    params = cp_batch.get_packed_seq_params() if cp_batch is not None else packed_seq_params
+    layout = None
+    if uses_logical_idm_cache(cfg):
+        if pg_collection is None:
+            raise ValueError("Cached IDM requires the model's process-group collection")
+        cp_group = pg_collection.cp
+        if params is None or cp_batch is None or cp_batch.source_token_indices is None:
+            raise ValueError("Cached IDM requires source indices from the canonical batch producer")
+        indices = cp_batch.source_token_indices[cp_batch.boundary_layout]
+        if indices.size(0) != cp_group.size() or params.tokens_per_sample is None:
+            raise ValueError("Cached IDM producer topology or original sample length is missing")
+        layout = PackedLogitsLayout(
+            indices,
+            params.cu_seqlens_q,
+            params.tokens_per_sample,
+            cfg.train.micro_batch_size,
+            # One required metadata copy for CPU IO; reused for values and indices, not per layer.
+            indices[cp_group.rank()].detach().cpu() if capture is not None else None,
+        )
+    if capture is not None:
+        capture.set_packed_layout(layout)
+    if saver is not None:
+        boundaries = None
+        if params is not None:
+            boundaries = params.cu_seqlens_q_padded
+            if boundaries is None:
+                boundaries = params.cu_seqlens_q
+        saver.set_current_cu_seqlens(boundaries, packed_layout=layout)
 
 
 def get_consumed_train_samples() -> int:
     """Return the cumulative global sample count consumed so far.
 
-    ``training.py`` only updates ``args.consumed_train_samples`` **after**
+    ``training.py`` only updates ``TrainState.consumed_train_samples`` **after**
     ``train_step()`` returns, so at forward-hook time (inside
     ``train_step``) this value is exactly the global sample count *before*
     the in-flight iteration's batch -- i.e. the v2 tar naming scheme's
     ``start_sample``, for free.
     """
-    return get_args().consumed_train_samples
+    return get_train_state().consumed_train_samples
 
 
-def _blend_identifiers(args: Any) -> Dict[str, Any]:
+def _blend_identifiers(dataset: "GPTDatasetConfig") -> Dict[str, Any]:
     """Build a path-agnostic representation of the training data blend."""
-    blend, blend_per_split = get_blend_and_blend_per_split(args)
+    blend, blend_per_split = dataset.blend, dataset.blend_per_split
 
     def _normalise(blend_tuple) -> Optional[List[List[Any]]]:
         if blend_tuple is None:
@@ -281,15 +396,16 @@ def _blend_identifiers(args: Any) -> Dict[str, Any]:
     return {"kind": "mock", "mock": True}
 
 
-def compute_dataset_hash() -> Tuple[str, Dict[str, Any]]:
+def compute_dataset_hash(
+    cfg: "PretrainConfigContainer | None" = None,
+) -> Tuple[str, Dict[str, Any]]:
     """Compute the dataset-identity hash for the current training run.
 
     The fields included are exactly those that determine the global sample
-    stream itself: ``seed``, ``train_samples`` (with a fall-back to
+    stream itself: ``seed`` (the dataset's ``random_seed``), ``train_samples`` (with a fall-back to
     ``train_iters * global_batch_size``), and the data ``blend``.
     """
-    cfg = get_run_config()
-    args = get_args()
+    cfg = get_run_config() if cfg is None else cfg
     train_samples = cfg.train.train_samples
     if train_samples is None:
         train_iters = cfg.train.train_iters
@@ -298,9 +414,9 @@ def compute_dataset_hash() -> Tuple[str, Dict[str, Any]]:
             train_samples = int(train_iters) * int(global_batch_size)
 
     identifiers = OrderedDict()
-    identifiers["seed"] = cfg.rng.seed
+    identifiers["seed"] = cfg.data.dataset.random_seed
     identifiers["train_samples"] = train_samples
-    identifiers["blend"] = _blend_identifiers(args)
+    identifiers["blend"] = _blend_identifiers(cfg.data.dataset)
 
     description = json.dumps(identifiers, sort_keys=False, separators=(',', ':'))
     md5_hex = hashlib.md5(description.encode("utf-8"), usedforsecurity=False).hexdigest()
@@ -417,6 +533,7 @@ def slice_tensor_for_cp_rank(
     cp_rank: int,
     cp_size: int,
     cu_seqlens: Optional[torch.Tensor] = None,
+    cp_layout: str = "zigzag",
 ) -> torch.Tensor:
     """Return this CP rank's zigzag sequence slice from a full sequence tensor.
 
@@ -432,8 +549,15 @@ def slice_tensor_for_cp_rank(
     document layout -- required whenever different samples in the same
     saved iteration were packed differently.
     """
+    if cp_layout not in ("zigzag", "contiguous"):
+        raise ValueError(f"Unsupported CP layout: {cp_layout}")
     if cp_size <= 1:
         return tensor
+
+    if cp_layout == "contiguous":
+        if tensor.size(0) % cp_size:
+            raise ValueError("Sequence length must be divisible by CP size")
+        return tensor.chunk(cp_size, dim=0)[cp_rank].contiguous()
 
     if cu_seqlens is None:
         num_cp_chunks = 2 * cp_size
@@ -468,7 +592,9 @@ def slice_tensor_for_cp_rank(
 
 
 def reassemble_cp_sequence(
-    local_tensors: List[torch.Tensor], cu_seqlens: Optional[torch.Tensor] = None
+    local_tensors: List[torch.Tensor],
+    cu_seqlens: Optional[torch.Tensor] = None,
+    cp_layout: str = "zigzag",
 ) -> torch.Tensor:
     """Reassemble CP-rank zigzag sequence shards into full sequence order.
 
@@ -476,6 +602,8 @@ def reassemble_cp_sequence(
     zigzag. With *cu_seqlens* given (see :func:`slice_tensor_for_cp_rank`
     for its shape conventions), inverts the per-document zigzag instead.
     """
+    if cp_layout not in ("zigzag", "contiguous"):
+        raise ValueError(f"Unsupported CP layout: {cp_layout}")
     cp_size = len(local_tensors)
     if cp_size == 1:
         return local_tensors[0]
@@ -487,6 +615,9 @@ def reassemble_cp_sequence(
                 f"All CP shards must have matching shapes; got {tensor.shape} "
                 f"for rank {cp_rank}, expected {first.shape}."
             )
+
+    if cp_layout == "contiguous":
+        return torch.cat(local_tensors, dim=0).contiguous()
 
     if cu_seqlens is None:
         if first.size(0) % 2 != 0:

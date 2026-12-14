@@ -27,6 +27,7 @@ from megatron.core.models.common.embeddings.rope_utils import (  # for backward 
     apply_rotary_pos_emb,
     get_pos_emb_on_this_cp_rank,
 )
+from megatron.core.process_groups_config import warn_global_process_group_fallback
 from megatron.core.transformer.cuda_graphs import register_capture_constant
 from megatron.core.utils import deprecate_inference_params, internal_api
 
@@ -66,7 +67,8 @@ class RotaryEmbedding(nn.Module):
         use_cpu_initialization (bool, optional): If False, initialize the inv_freq directly
             on the GPU. Defaults to False
         cp_group (torch.distributed.ProcessGroup, optional): Process group for context parallel.
-            Defaults to None.
+            Omitting it is deprecated: the global context-parallel group is used and a
+            FutureWarning is emitted. It becomes required when the fallback is removed.
     """
 
     # Maximum number of ordinary cached entries shared across instances of this class.
@@ -101,11 +103,10 @@ class RotaryEmbedding(nn.Module):
         if rope_scaling:
             self.inv_freq = self._apply_scaling(self.inv_freq, factor=rope_scaling_factor)
 
-        self.cp_group = (
-            cp_group
-            if cp_group is not None
-            else parallel_state.get_context_parallel_group(check_initialized=False)
-        )
+        if cp_group is None:
+            warn_global_process_group_fallback(type(self).__name__, "cp_group")
+            cp_group = parallel_state.get_context_parallel_group(check_initialized=False)
+        self.cp_group = cp_group
 
     @classmethod
     def _remove_expired_cache_entries(cls, _owner: ReferenceType[RotaryEmbedding]) -> None:
@@ -357,6 +358,14 @@ class RotaryEmbedding(nn.Module):
         if packed_seq_params is not None:
             # max_seqlen are the max sequence length in the packed sequence before being divived
             # by the tp and cp size.
+            if packed_seq_params.cp_layout_views is not None:
+                views = packed_seq_params.cp_layout_views
+                return max(
+                    views.contiguous.max_seqlen_q,
+                    views.contiguous.max_seqlen_kv,
+                    views.zigzag.max_seqlen_q,
+                    views.zigzag.max_seqlen_kv,
+                )
             return max(packed_seq_params.max_seqlen_q, packed_seq_params.max_seqlen_kv)
         elif inference_context is not None:
             # Dynamic MTP forwards can stage unpublished lookahead beyond the logical
@@ -432,11 +441,10 @@ class MultimodalRotaryEmbedding(nn.Module):
                 / dim
             )
         )
-        self.cp_group = (
-            cp_group
-            if cp_group is not None
-            else parallel_state.get_context_parallel_group(check_initialized=False)
-        )
+        if cp_group is None:
+            warn_global_process_group_fallback(type(self).__name__, "cp_group")
+            cp_group = parallel_state.get_context_parallel_group(check_initialized=False)
+        self.cp_group = cp_group
 
     def forward(
         self,

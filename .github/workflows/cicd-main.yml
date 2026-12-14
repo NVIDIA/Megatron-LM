@@ -21,6 +21,11 @@ on:
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
+    inputs:
+      run_large_unit_tests:
+        description: Also run the unit tests marked large (several GiB of device memory each)
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.head_ref || github.event.merge_group.head_ref || github.ref }}
@@ -204,9 +209,8 @@ jobs:
       n_repeat:       ${{ steps.configure.outputs.n_repeat }}
       lightweight:    ${{ steps.configure.outputs.lightweight }}
       lts:            ${{ steps.configure.outputs.lts }}
-      mbridge_suite:  ${{ steps.configure.outputs.mbridge_suite }}
-      run_mbridge:    ${{ steps.configure.outputs.run_mbridge }}
       run_nemo_rl:    ${{ steps.configure.outputs.run_nemo_rl }}
+      run_large_unit_tests: ${{ steps.configure.outputs.run_large_unit_tests }}
       run_functional: ${{ steps.configure.outputs.run_functional }}
       run_h100_functional: ${{ steps.configure.outputs.run_h100_functional }}
       h100_cloud: ${{ steps.configure.outputs.h100_cloud }}
@@ -267,9 +271,13 @@ jobs:
           IS_MERGE_GROUP: ${{ needs.pre-flight.outputs.is_merge_group }}
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
+          DISPATCH_LARGE_UNIT_TESTS: ${{ inputs.run_large_unit_tests }}
           FORCE_RUN_ALL: ${{ needs.pre-flight.outputs.force_run_all }}
           ENABLE_SELECTIVE_UNIT_TESTS: ${{ vars.ENABLE_SELECTIVE_UNIT_TESTS }}
           H100_TRAFFIC_MODE: ${{ env.H100_RUNNER_TRAFFIC_MODE }}
+          # Each cloud accepts a login or a list of logins, e.g. {"gcp":["alice"],"aws":"bob"}.
+          H100_RUNNER_USER_OVERRIDES: ${{ vars.H100_RUNNER_USER_OVERRIDES }}
+          PR_AUTHOR: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').user.login }}
           PREFLIGHT_IS_MEMBER: ${{ needs.pre-flight.outputs.is_member }}
           IS_PR: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') }}
           IS_MAINTAINER: ${{ needs.is-not-external-contributor.outputs.is_maintainer }}
@@ -292,8 +300,8 @@ jobs:
           HAS_RUN_MERGE_QUEUE_JOBS=$(echo "$LABELS" | jq 'any(. == "Run Merge-Queue jobs")')
           HAS_RUN_FUNCTIONAL=$(echo "$LABELS" | jq 'any(. == "Run functional tests")')
           HAS_LTS=$(echo "$LABELS"            | jq 'any(. == "container::lts")')
-          HAS_MBRIDGE=$(echo "$LABELS"        | jq 'any(. == "Run MBridge tests")')
           HAS_NEMO_RL=$(echo "$LABELS"        | jq 'any(. == "Run NeMoRL tests")')
+          HAS_LARGE_UNIT_TESTS=$(echo "$LABELS" | jq 'any(. == "Run large unit tests")')
           HAS_UNIT_TESTMON=$(echo "$LABELS"   | jq 'any(. == "Run selective unit tests")')
           HAS_DISABLE_UNIT_TESTMON=$(echo "$LABELS" | jq 'any(. == "Disable selective unit tests")')
           MERGE_QUEUE_JOBS=$IS_MERGE_GROUP
@@ -337,6 +345,16 @@ jobs:
 
           if [ "$IS_PR" == "true" ] && [ "$MERGE_QUEUE_JOBS" != "true" ]; then
             if [ "$PREFLIGHT_IS_MEMBER" == "true" ]; then
+              # Use the repository traffic mode when both or neither cloud matches.
+              if [[ -n "${H100_RUNNER_USER_OVERRIDES:-}" ]]; then
+                H100_TRAFFIC_MODE=$(jq -r --arg author "${PR_AUTHOR,,}" --arg fallback "$H100_TRAFFIC_MODE" '
+                  def matches_author:
+                    (if type == "string" then [.] else . // [] end)
+                    | any(.[]; ascii_downcase == $author);
+                  . as $users | ["aws", "gcp"] | map(select($users[.] | matches_author))
+                  | if length == 1 then .[0] else $fallback end
+                ' <<< "$H100_RUNNER_USER_OVERRIDES")
+              fi
               case "$H100_TRAFFIC_MODE" in
                 aws)
                   ;;
@@ -397,31 +415,22 @@ jobs:
             SCOPE=L0; N_REPEAT=2; LIGHTWEIGHT=false
           fi
 
-          if [ "$HAS_MBRIDGE" == "true" ] || [ "$MERGE_QUEUE_JOBS" == "true" ]; then
-            MBRIDGE_SUITE="L1"
-          else
-            MBRIDGE_SUITE="unit-only"
-          fi
-
-          # MBridge job gating: PR pushes skip the downstream MBridge trigger
-          # by default. The historical triggers (merge_group, schedule,
-          # workflow_dispatch) continue to run it, and PR authors can opt in
-          # by adding the `Run MBridge tests` label.
-          if [ "$HAS_MBRIDGE" == "true" ] \
-            || [ "$MERGE_QUEUE_JOBS" == "true" ] \
-            || [ "$EVENT_NAME" == "schedule" ] \
-            || [ "$EVENT_NAME" == "workflow_dispatch" ]; then
-            RUN_MBRIDGE=true
-          else
-            RUN_MBRIDGE=false
-          fi
-
           # NeMo RL job gating: PR authors opt in by adding the `Run NeMoRL tests`
           # label. Merge queue validation intentionally skips the downstream run.
           if [ "$HAS_NEMO_RL" == "true" ] && [ "$MERGE_QUEUE_JOBS" != "true" ]; then
             RUN_NEMO_RL=true
           else
             RUN_NEMO_RL=false
+          fi
+
+          # Large unit-test gating: tests marked large need several GiB of device
+          # memory each, so they run only on request, with the `Run large unit tests`
+          # label or the dispatch input. Merge queue validation skips them.
+          if { [ "$HAS_LARGE_UNIT_TESTS" == "true" ] || [ "${DISPATCH_LARGE_UNIT_TESTS:-false}" == "true" ]; } \
+            && [ "$MERGE_QUEUE_JOBS" != "true" ]; then
+            RUN_LARGE_UNIT_TESTS=true
+          else
+            RUN_LARGE_UNIT_TESTS=false
           fi
 
           # Cadence: trigger-driven test selection axis (see filter_by_cadence
@@ -481,9 +490,8 @@ jobs:
           echo "n_repeat=$N_REPEAT"             | tee -a $GITHUB_OUTPUT
           echo "lightweight=$LIGHTWEIGHT"       | tee -a $GITHUB_OUTPUT
           echo "lts=$HAS_LTS"                   | tee -a $GITHUB_OUTPUT
-          echo "mbridge_suite=$MBRIDGE_SUITE"   | tee -a $GITHUB_OUTPUT
-          echo "run_mbridge=$RUN_MBRIDGE"       | tee -a $GITHUB_OUTPUT
           echo "run_nemo_rl=$RUN_NEMO_RL"       | tee -a $GITHUB_OUTPUT
+          echo "run_large_unit_tests=$RUN_LARGE_UNIT_TESTS" | tee -a $GITHUB_OUTPUT
           echo "run_functional=$RUN_FUNCTIONAL" | tee -a $GITHUB_OUTPUT
           echo "run_h100_functional=$RUN_H100_FUNCTIONAL" | tee -a $GITHUB_OUTPUT
           echo "h100_cloud=$H100_CLOUD" | tee -a $GITHUB_OUTPUT
@@ -519,13 +527,12 @@ jobs:
           | \`lightweight\` | \`$LIGHTWEIGHT\` |
           | \`lts\` | \`$HAS_LTS\` |
           | \`dev\` | \`$DEV\` |
-          | \`run_mbridge\` | \`$RUN_MBRIDGE\` |
           | \`run_nemo_rl\` | \`$RUN_NEMO_RL\` |
+          | \`run_large_unit_tests\` | \`$RUN_LARGE_UNIT_TESTS\` |
           | \`run_functional\` | \`$RUN_FUNCTIONAL\` |
           | \`run_h100_functional\` | \`$RUN_H100_FUNCTIONAL\` |
           | \`h100_cloud\` | \`$H100_CLOUD\` |
           | \`h100_traffic_mode\` | \`$H100_TRAFFIC_MODE\` |
-          | \`mbridge_suite\` | \`$MBRIDGE_SUITE\` |
           | \`cadence\` | \`$CADENCE\` |
           | \`cadence_bypass\` | \`$CADENCE_BYPASS\` |
           | \`unit_testmon_default_enabled\` | \`$UNIT_TESTMON_DEFAULT_ENABLED\` |
@@ -566,8 +573,8 @@ jobs:
           - **\`lts\`**: uses the Long Term Support container base image instead of the latest dev image; merge-queue mode uses dev
           - **\`dev\`**: uses the latest development container base image (default)
           - **\`cadence\`**: per-test trigger filter (recipe \`cadence:\` field). Recipes default to \`[pr, nightly, mergegroup]\`.
-          - **\`run_mbridge\`**: whether to trigger the Megatron-Bridge downstream CI. Merge-queue mode enables its L1 suite; ordinary PRs opt in with _Run MBridge tests_.
           - **\`run_nemo_rl\`**: whether to trigger the NeMo RL downstream CI. Off for merge queue validation; PR authors can opt in by adding the _Run NeMoRL tests_ label.
+          - **\`run_large_unit_tests\`**: whether to run the unit tests marked \`large\`, one process per case. Off for merge queue validation; PR authors can opt in by adding the _Run large unit tests_ label.
           SUMMARY
 
       - name: Get changed files for mandatory unit tests
@@ -759,9 +766,31 @@ jobs:
           export SKIP_DOCS=false
           bash tools/autoformat.sh
 
-  cicd-wait-in-queue:
+  # `/ci <sha>` gate, independent of the `test` queue below.
+  # Skipped: pre-flight or linting did not succeed, or the queue's skip set
+  #   (CI workload, deployment, merge group, docs-only).
+  # Waits: any run on `pull-request/*` (push or `workflow_dispatch`) binds the
+  #   protected `public-ci` environment until `/ci <sha>` approves it.
+  # No environment: every other ref (e.g. `workflow_dispatch` on a release
+  #   branch) passes at once, so downstream `success()` sees no skipped ancestor.
+  cicd-wait-for-ci-command:
     runs-on: ubuntu-latest
     needs: [pre-flight, linting]
+    permissions: {}
+    environment: ${{ startsWith(github.ref, 'refs/heads/pull-request/') && 'public-ci' || '' }}
+    if: |
+      !(needs.pre-flight.outputs.is_ci_workload == 'true'
+      || needs.pre-flight.outputs.is_deployment_workflow == 'true'
+      || needs.pre-flight.outputs.is_merge_group == 'true'
+      || needs.pre-flight.outputs.docs_only == 'true')
+    steps:
+      - name: Passed CI command gate
+        run: |
+          echo "Passed CI command gate"
+
+  cicd-wait-in-queue:
+    runs-on: ubuntu-latest
+    needs: [pre-flight, linting, cicd-wait-for-ci-command]
     environment: "test"
     if: |
       !(needs.pre-flight.outputs.is_ci_workload == 'true'
@@ -774,108 +803,18 @@ jobs:
           echo "Running CI tests"
           echo "is_merge_group: ${{ needs.pre-flight.outputs.is_merge_group }}"
 
-  cicd-parse-downstream-testing:
-    runs-on: ubuntu-latest
-    needs:
-      - pre-flight
-      - configure
-      - cicd-wait-in-queue
-    if: |
-      needs.pre-flight.result != 'cancelled'
-      && needs.configure.result != 'cancelled'
-      && needs.cicd-wait-in-queue.result != 'cancelled'
-      && (
-        success()
-        || needs.pre-flight.outputs.is_ci_workload == 'true'
-        || needs.pre-flight.outputs.force_run_all == 'true'
-        || needs.pre-flight.outputs.is_merge_group == 'true'
-      )
-      && !cancelled()
-    outputs:
-      mbridge-test-suite: ${{ needs.configure.outputs.mbridge_suite }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: How-To
-        run: bash .github/scripts/readme.sh
-
-  cicd-mbridge-testing:
-    runs-on: ubuntu-latest
-    needs:
-      - pre-flight
-      - configure
-      - cicd-wait-in-queue
-      - cicd-parse-downstream-testing
-    # Skip downstream MBridge testing for docs-only changes and PR pushes by
-    # default. Non-docs merge_group and nightly (schedule / workflow_dispatch)
-    # triggers still run it, and PR authors can opt in by adding the
-    # "Run MBridge tests" label — all three cases set
-    # configure.outputs.run_mbridge == 'true'.
-    if: |
-      needs.pre-flight.result != 'cancelled'
-      && needs.configure.result != 'cancelled'
-      && needs.cicd-wait-in-queue.result != 'cancelled'
-      && needs.cicd-parse-downstream-testing.result != 'cancelled'
-      && vars.ENABLE_CICD_MBRIDGE_TESTING == 'true'
-      && github.event_name == 'push'
-      && startsWith(github.ref, 'refs/heads/pull-request/')
-      && needs.configure.outputs.run_mbridge == 'true'
-      && needs.pre-flight.outputs.docs_only == 'false'
-      && (
-        success()
-        || needs.pre-flight.outputs.is_ci_workload == 'true'
-        || needs.pre-flight.outputs.force_run_all == 'true'
-        || needs.pre-flight.outputs.is_merge_group == 'true'
-      )
-      && !cancelled()
-    timeout-minutes: 300
-    steps:
-      - name: Checkout Megatron-LM
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-
-      - name: Trigger and wait for MBridge tests
-        env:
-          BOT_ID: ${{ vars.COMMUNITY_BOT_ID }}
-          BOT_KEY: ${{ secrets.COMMUNITY_BOT_KEY }}
-          MBRIDGE_MCORE_REF: ${{ needs.configure.outputs.sha }}
-          MBRIDGE_TEST_SUITE: ${{ needs.cicd-parse-downstream-testing.outputs.mbridge-test-suite }}
-          MBRIDGE_POLL_TIMEOUT_SECONDS: "12600"
-        run: python3 -u .github/scripts/trigger_workflow_and_wait.py
-
-  cicd-mbridge-testing-notify:
-    runs-on: ubuntu-latest
-    needs: [cicd-mbridge-testing]
-    # Notify on both success and failure of the MBridge downstream tests.
-    # Skipped/cancelled runs are intentionally not announced.
-    if: |
-      always()
-      && (needs.cicd-mbridge-testing.result == 'success' || needs.cicd-mbridge-testing.result == 'failure')
-    steps:
-      - name: Send Slack alert
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/send-slack-alert@209ac7913b0419a5ccbac47b02d00fbea4939243 # main
-        with:
-          webhook: ${{ secrets.SLACK_WH_MLM_MB_ALERTS }}
-          message: |
-            ${{ needs.cicd-mbridge-testing.result == 'success' && ':white_check_mark: *MBridge downstream tests passed*' || ':rotating_light: *MBridge downstream tests failed*' }}
-            • Trigger: `${{ github.event_name }}` on `${{ github.ref_name }}`
-            • Run: <https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}|workflow run #${{ github.run_id }}>
-            ${{ needs.cicd-mbridge-testing.result == 'failure' && format('cc <!subteam^{0}>', secrets.SLACK_NEMO_MB_CODEOWNERS_GROUP_ID) || '' }}
-
   cicd-nemo-rl-testing:
     runs-on: ubuntu-latest
     needs:
       - pre-flight
       - configure
       - cicd-wait-in-queue
-      - cicd-parse-downstream-testing
     # Skip downstream NeMo RL testing for docs-only and merge queue changes.
     # PR authors opt in with the "Run NeMoRL tests" label.
     if: |
       needs.pre-flight.result != 'cancelled'
       && needs.configure.result != 'cancelled'
       && needs.cicd-wait-in-queue.result != 'cancelled'
-      && needs.cicd-parse-downstream-testing.result != 'cancelled'
       && needs.configure.outputs.run_nemo_rl == 'true'
       && github.event_name != 'merge_group'
       && needs.pre-flight.outputs.docs_only == 'false'
@@ -1008,6 +947,11 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.configure.outputs.sha }}
+      # Keep this checkout's matrix definition: a prepared checkout can restore an older
+      # Testmon baseline tree that predates it.
+      - name: Save unit-test matrix definition
+        id: save-matrix-definition
+        run: cp .github/scripts/unit_test_buckets.jq "$RUNNER_TEMP/"
       - name: Restore prepared unit-test checkout
         if: needs.configure.outputs.unit_testmon_checkout_artifact_id != ''
         uses: ./.github/actions/testmon-checkout
@@ -1017,7 +961,11 @@ jobs:
       - name: Parse unit tests
         id: parse-unit-tests
         run: |
-          cat tests/test_utils/recipes/h100/unit-tests.yaml | yq -o json '[.products[].test_case[] | { "bucket": .}] | sort_by(.model, .test_case)' | jq -c > unit-tests.json
+          # yq only converts YAML: given no opt-outs, its object construction still emits the
+          # constant mode field, adding an entry with no bucket. jq builds none. A product with
+          # `shards: N` becomes N entries with shard "K/N" (.github/scripts/unit_test_buckets.jq,
+          # saved before the restore).
+          yq -o json . tests/test_utils/recipes/h100/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; [.products[] | select(.testmon != false) | unit_test_entries] + [.products[] | select(.testmon == false) | unit_test_entries + {"mode": "testmon-disabled"}] | sort_by(.model, .test_case)' > unit-tests.json
           echo "unit-tests=$(cat unit-tests.json)" | tee -a $GITHUB_OUTPUT
 
   cicd-unit-tests-latest:
@@ -1049,10 +997,78 @@ jobs:
       runner: ${{ needs.configure.outputs.h100_gpu_runs_on }}
       container-image: ${{ format('{0}/megatron-lm:{1}-{2}', needs.configure.outputs.h100_registry, needs.configure.outputs.sha, needs.configure.outputs.h100_cloud) }}
       sha: ${{ needs.configure.outputs.sha }}
-      unit_testmon_mode: ${{ needs.configure.outputs.unit_testmon_eligible == 'true' && 'enforce' || 'full' }}
-      unit_testmon_target_branch: ${{ needs.configure.outputs.target_branch }}
+      # Merge groups targeting main record Testmon baselines for the post-merge publisher.
+      unit_testmon_mode: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'baseline' || (needs.configure.outputs.unit_testmon_eligible == 'true' && 'enforce' || 'full') }}
+      unit_testmon_target_branch: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'main' || needs.configure.outputs.target_branch }}
       unit_test_pr_files_artifact_id: ${{ needs.configure.outputs.unit_test_pr_files_artifact_id }}
       unit_testmon_checkout_artifact_id: ${{ needs.configure.outputs.unit_testmon_checkout_artifact_id }}
+
+  # Unit tests marked large run only on request (see run_large_unit_tests in
+  # configure). Nemo_CICD_Test neither needs nor counts these jobs.
+  cicd-parse-unit-tests-large:
+    runs-on: ubuntu-latest
+    outputs:
+      unit-tests-large: ${{ steps.parse-unit-tests.outputs.unit-tests-large }}
+    needs:
+      - pre-flight
+      - configure
+      - cicd-wait-in-queue
+      - cicd-container-build
+    if: |
+      needs.pre-flight.result != 'cancelled'
+      && needs.configure.result != 'cancelled'
+      && needs.cicd-wait-in-queue.result != 'cancelled'
+      && needs.cicd-container-build.result != 'cancelled'
+      && needs.configure.outputs.run_large_unit_tests == 'true'
+      && github.event_name != 'merge_group'
+      && (
+        success()
+        || needs.pre-flight.outputs.is_ci_workload == 'true'
+        || needs.pre-flight.outputs.force_run_all == 'true'
+      )
+      && !cancelled()
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.configure.outputs.sha }}
+      - name: Parse unit tests
+        id: parse-unit-tests
+        run: |
+          cat tests/test_utils/recipes/h100/unit-tests-large.yaml | yq -o json '[.products[].test_case[] | { "bucket": .}] | sort_by(.model, .test_case)' | jq -c > unit-tests-large.json
+          echo "unit-tests-large=$(cat unit-tests-large.json)" | tee -a $GITHUB_OUTPUT
+
+  cicd-unit-tests-large:
+    needs:
+      - is-not-external-contributor
+      - pre-flight
+      - configure
+      - cicd-wait-in-queue
+      - cicd-container-build
+      - cicd-parse-unit-tests-large
+    name: Large unit tests (H100)
+    if: |
+      needs.is-not-external-contributor.result != 'cancelled'
+      && needs.pre-flight.result != 'cancelled'
+      && needs.configure.result != 'cancelled'
+      && needs.cicd-wait-in-queue.result != 'cancelled'
+      && needs.cicd-container-build.result != 'cancelled'
+      && needs.cicd-parse-unit-tests-large.result == 'success'
+      && (
+        success()
+        || needs.pre-flight.outputs.is_ci_workload == 'true'
+        || needs.pre-flight.outputs.force_run_all == 'true'
+      )
+      && !cancelled()
+    uses: ./.github/workflows/_unit-tests.yml
+    with:
+      buckets: ${{ needs.cicd-parse-unit-tests-large.outputs.unit-tests-large }}
+      scope: unit-tests-large
+      runner: ${{ needs.configure.outputs.h100_gpu_runs_on }}
+      container-image: ${{ format('{0}/megatron-lm:{1}-{2}', needs.configure.outputs.h100_registry, needs.configure.outputs.sha, needs.configure.outputs.h100_cloud) }}
+      sha: ${{ needs.configure.outputs.sha }}
+      # Every large case runs; Testmon neither selects nor records them.
+      unit_testmon_mode: full
 
   cicd-parse-unit-tests-gb200:
     runs-on: ubuntu-latest
@@ -1084,6 +1100,11 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.configure.outputs.sha }}
+      # Keep this checkout's matrix definition: a prepared checkout can restore an older
+      # Testmon baseline tree that predates it.
+      - name: Save unit-test matrix definition
+        id: save-matrix-definition
+        run: cp .github/scripts/unit_test_buckets.jq "$RUNNER_TEMP/"
       - name: Restore prepared unit-test checkout
         if: needs.configure.outputs.unit_testmon_checkout_artifact_id != ''
         uses: ./.github/actions/testmon-checkout
@@ -1093,7 +1114,11 @@ jobs:
       - name: Parse unit tests
         id: parse-unit-tests
         run: |
-          cat tests/test_utils/recipes/gb200/unit-tests.yaml | yq -o json '[.products[].test_case[] | { "bucket": .}] | sort_by(.model, .test_case)' | jq -c > unit-tests-gb200.json
+          # yq only converts YAML: given no opt-outs, its object construction still emits the
+          # constant mode field, adding an entry with no bucket. jq builds none. A product with
+          # `shards: N` becomes N entries with shard "K/N" (.github/scripts/unit_test_buckets.jq,
+          # saved before the restore).
+          yq -o json . tests/test_utils/recipes/gb200/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; [.products[] | select(.testmon != false) | unit_test_entries] + [.products[] | select(.testmon == false) | unit_test_entries + {"mode": "testmon-disabled"}] | sort_by(.model, .test_case)' > unit-tests-gb200.json
           echo "unit-tests-gb200=$(cat unit-tests-gb200.json)" | tee -a $GITHUB_OUTPUT
 
   cicd-unit-tests-latest-gb200:
@@ -1128,8 +1153,9 @@ jobs:
       container-image: ${{ needs.cicd-parse-unit-tests-gb200.outputs.container-image }}
       platform: dgx_gb200
       sha: ${{ needs.configure.outputs.sha }}
-      unit_testmon_mode: ${{ needs.configure.outputs.unit_testmon_eligible == 'true' && 'enforce' || 'full' }}
-      unit_testmon_target_branch: ${{ needs.configure.outputs.target_branch }}
+      # Merge groups targeting main record Testmon baselines for the post-merge publisher.
+      unit_testmon_mode: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'baseline' || (needs.configure.outputs.unit_testmon_eligible == 'true' && 'enforce' || 'full') }}
+      unit_testmon_target_branch: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main' && 'main' || needs.configure.outputs.target_branch }}
       unit_test_pr_files_artifact_id: ${{ needs.configure.outputs.unit_test_pr_files_artifact_id }}
       unit_testmon_checkout_artifact_id: ${{ needs.configure.outputs.unit_testmon_checkout_artifact_id }}
 
@@ -1507,8 +1533,9 @@ jobs:
               .status == "completed"
               and (.conclusion == "failure" or .conclusion == "cancelled")
               and .name != "merge-queue-notification"
-              and .name != "cicd-mbridge-testing"
               and .name != "cicd-nemo-rl-testing"
+              and .name != "cicd-parse-unit-tests-large"
+              and (.name | startswith("Large unit tests (H100)") | not)
             )] | length
           ') || BAD_JOBS=0
 
@@ -1519,8 +1546,9 @@ jobs:
                 .status == "completed"
                 and (.conclusion == "failure" or .conclusion == "cancelled")
                 and .name != "merge-queue-notification"
-                and .name != "cicd-mbridge-testing"
                 and .name != "cicd-nemo-rl-testing"
+                and .name != "cicd-parse-unit-tests-large"
+                and (.name | startswith("Large unit tests (H100)") | not)
               ) | .name + " → " + .conclusion
             '
             FAILED=true
@@ -1625,7 +1653,7 @@ jobs:
               if os.environ["SELECTIVE"] != "true":
                   raise SystemExit("Missing unit-test coverage artifacts")
               expected = {
-                  (platform, entry["bucket"])
+                  (platform, entry["bucket"], entry.get("shard", ""))
                   for platform, variable in (
                       ("dgx_h100", "H100_BUCKETS"), ("dgx_gb200", "GB200_BUCKETS")
                   )
@@ -1634,7 +1662,7 @@ jobs:
               observed = set()
               for path in Path.cwd().glob("unit-test-plan-*/plan.json"):
                   plan = json.loads(path.read_text())
-                  identity = (plan["platform"], plan["bucket"])
+                  identity = (plan["platform"], plan["bucket"], plan.get("shard", ""))
                   if (
                       identity not in expected
                       or plan.get("schema") != 1

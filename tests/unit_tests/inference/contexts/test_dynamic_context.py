@@ -12,7 +12,11 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.inference.batch_dimensions_utils import InferenceBatchDimensions
-from megatron.core.inference.config import InferenceConfig, MambaInferenceStateConfig
+from megatron.core.inference.config import (
+    InferenceConfig,
+    KVCacheManagementMode,
+    MambaInferenceStateConfig,
+)
 from megatron.core.inference.contexts import zero_padding_rows_kernel
 from megatron.core.inference.contexts.dynamic_context import (
     DynamicInferenceContext,
@@ -23,10 +27,16 @@ from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.sampling.flashinfer_sampling import FlashInferSampling
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
 from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.moe.token_dispatcher_inference import (
+    InferenceAllGatherDispatcherBase,
+    NVLSAllGatherVDispatcher,
+)
 from megatron.core.transformer.transformer_block import get_num_layers_to_build
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from tests.unit_tests.inference.paged_attention_test_utils import reference_paged_attention
 from tests.unit_tests.test_utilities import Utils
 
@@ -51,6 +61,18 @@ def rounder_override(n):
         DynamicInferenceContext.REQUEST_ROUNDER = original_request_rounder
 
 
+@contextlib.contextmanager
+def _no_host_sync():
+    """Raise on any CUDA call that synchronizes the host with the device."""
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        yield
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+
+
+@pytest.mark.single_rank
 @pytest.mark.parametrize(
     "using_cuda_graph, num_prefill_requests, padded_prefill_requests, expected",
     [(False, 0, 1, True), (False, 1, 0, False), (True, 1, 0, True), (True, 0, 1, False)],
@@ -65,7 +87,7 @@ def test_is_decode_only_uses_current_execution_snapshot(
     context.padded_batch_dimensions = mock.Mock(prefill_req_count=padded_prefill_requests)
     # Must be explicitly falsy: a bare Mock attribute is truthy, which would short-circuit
     # `is_decode_only` to False and make every case below pass for the wrong reason.
-    context.mtp_metadata = mock.Mock(is_varlen_forward=False)
+    context.mtp_metadata = mock.Mock(is_varlen_forward=False, is_graphed_commit_forward=False)
 
     assert context.is_decode_only() is expected
 
@@ -78,9 +100,22 @@ def test_is_decode_only_is_false_during_the_mtp_commit_pass(using_cuda_graph):
     # Request counts that would otherwise classify this step as decode-only.
     context.num_prefill_requests = 0
     context.padded_batch_dimensions = mock.Mock(prefill_req_count=0)
-    context.mtp_metadata = mock.Mock(is_varlen_forward=True)
+    context.mtp_metadata = mock.Mock(is_varlen_forward=True, is_graphed_commit_forward=False)
 
     assert context.is_decode_only() is False
+
+
+@pytest.mark.parametrize("using_cuda_graph", [False, True])
+def test_is_decode_only_is_true_during_the_graphed_mtp_commit_pass(using_cuda_graph):
+    """The graphed commit pass is uniform per request, so it takes the decode kernel even when
+    the step's request counts include prefills."""
+    context = DynamicInferenceContext.__new__(DynamicInferenceContext)
+    context._using_cuda_graph_this_step = using_cuda_graph
+    context.num_prefill_requests = 1
+    context.padded_batch_dimensions = mock.Mock(prefill_req_count=1)
+    context.mtp_metadata = mock.Mock(is_varlen_forward=False, is_graphed_commit_forward=True)
+
+    assert context.is_decode_only() is True
 
 
 def _processed_rows_context(sampling_and_counts, num_sampled=None):
@@ -98,11 +133,14 @@ def _processed_rows_context(sampling_and_counts, num_sampled=None):
         total_request_count=len(sampling_and_counts),
         paused_request_count=0,
         active_request_metadata={
-            name: torch.tensor([sp[name] for sp, _ in sampling_and_counts], dtype=dtype)
+            name: torch.tensor(
+                [{"is_greedy": False, **sp}[name] for sp, _ in sampling_and_counts], dtype=dtype
+            )
             for name, dtype in (
                 ("temperature", torch.float32),
                 ("top_k", torch.long),
                 ("top_p", torch.float32),
+                ("is_greedy", torch.bool),
             )
         },
     )
@@ -135,6 +173,29 @@ def _token_major_activations(num_rows: int, contiguous: bool = True) -> torch.Te
 CONTIGUITY = pytest.mark.parametrize("contiguous", [True, False], ids=["kernel", "fallback"])
 
 
+@pytest.mark.single_rank
+def test_dynamic_context_rejects_context_parallelism_before_allocating_cache():
+    """A model configured for CP=2 is rejected instead of building a CP-unaware KV cache.
+
+    Without an inference pg_collection the context reads the CP size from the model config, so
+    the check needs no CP process group: building one cost a whole model-parallel setup and
+    teardown at full width.
+    """
+    model_config = TransformerConfig(
+        params_dtype=torch.bfloat16,
+        num_layers=1,
+        hidden_size=32,
+        kv_channels=8,
+        num_attention_heads=4,
+        context_parallel_size=2,
+    )
+
+    allocated = torch.cuda.memory_allocated()
+    with pytest.raises(ValueError, match="does not support context parallelism"):
+        DynamicInferenceContext(model_config, InferenceConfig(buffer_size_gb=0.01))
+    assert torch.cuda.memory_allocated() == allocated
+
+
 def test_zero_padding_rows_module_supports_missing_triton(monkeypatch):
     """The torch fallback remains importable and functional without Triton installed."""
     module_name = f"{zero_padding_rows_kernel.__name__}_without_triton"
@@ -162,6 +223,7 @@ def test_zero_padding_tokens_accepts_empty_activation():
     assert activations.numel() == 0
 
 
+@pytest.mark.single_rank
 @CONTIGUITY
 @pytest.mark.parametrize("num_rows, real_token_count", [(16, 10), (16, 16), (16, 0), (7, 1)])
 def test_zero_padding_tokens_zeroes_rows_past_real_token_count(
@@ -271,8 +333,10 @@ class TestDynamicContext:
         enable_chunked_prefill: bool = False,
         max_requests: int = None,
         expert_model_parallel_size: int = 1,
+        expert_tensor_parallel_size: int = None,
         reserve_recurrent_state_dummy_slot: bool = False,
         mamba_memory_ratio: float = None,
+        kv_cache_management_mode: KVCacheManagementMode = KVCacheManagementMode.PERSIST,
     ):
         if is_hybrid_model:
             if layer_type_list is None:
@@ -296,6 +360,7 @@ class TestDynamicContext:
                 kv_channels=kv_channels,
                 num_attention_heads=num_attention_heads,
                 expert_model_parallel_size=expert_model_parallel_size,
+                expert_tensor_parallel_size=expert_tensor_parallel_size,
                 num_moe_experts=2 if expert_model_parallel_size > 1 else None,
             ),
             inference_config=InferenceConfig(
@@ -317,6 +382,7 @@ class TestDynamicContext:
                 max_requests=max_requests,
                 reserve_recurrent_state_dummy_slot=reserve_recurrent_state_dummy_slot,
                 mamba_memory_ratio=mamba_memory_ratio,
+                kv_cache_management_mode=kv_cache_management_mode,
             ),
         )
         return dynamic_context
@@ -324,6 +390,79 @@ class TestDynamicContext:
     @classmethod
     def teardown_class(cls):
         Utils.destroy_model_parallel()
+
+    @pytest.mark.single_rank
+    @pytest.mark.internal
+    def test_ep1_nvls_masks_cuda_graph_padding_routes(self, monkeypatch):
+        from megatron.core.activations import squared_relu
+        from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
+        from megatron.core.transformer.moe.token_dispatcher_inference import (
+            NVLSAllGatherVDispatcher,
+        )
+
+        monkeypatch.setattr(
+            NVLSAllGatherVDispatcher,
+            "_real_token_count_tensor",
+            NVLSAllGatherVDispatcher._real_token_count_tensor,
+        )
+        allocate_buffers = mock.Mock()
+        monkeypatch.setattr(NVLSAllGatherVDispatcher, "allocate_buffers", allocate_buffers)
+        model_config = TransformerConfig(
+            params_dtype=torch.bfloat16,
+            num_layers=1,
+            hidden_size=32,
+            ffn_hidden_size=64,
+            moe_ffn_hidden_size=64,
+            kv_channels=8,
+            num_attention_heads=4,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            num_moe_experts=2,
+            moe_router_topk=1,
+            moe_router_pre_softmax=True,
+            moe_router_dtype="fp32",
+            activation_func=squared_relu,
+            transformer_impl="inference_optimized",
+            inference_grouped_gemm_backend="torch",
+            inference_moe_token_dispatcher_type="nvls",
+        )
+        context = DynamicInferenceContext(
+            model_config=model_config,
+            inference_config=InferenceConfig(
+                max_sequence_length=32,
+                buffer_size_gb=0.02,
+                block_size_tokens=8,
+                max_tokens=16,
+                max_requests=4,
+                unified_memory_level=0,
+            ),
+        )
+        assert context._nvls_dispatcher
+        allocate_buffers.assert_not_called()
+        assert (
+            NVLSAllGatherVDispatcher._real_token_count_tensor.data_ptr()
+            == context.gpu_view.real_token_count.data_ptr()
+        )
+
+        dispatcher = NVLSAllGatherVDispatcher(
+            num_local_experts=2,
+            local_expert_indices=[0, 1],
+            config=model_config,
+            pg_collection=get_default_pg_collection(),
+        )
+        hidden = torch.randn(8, 32, device="cuda", dtype=torch.bfloat16)
+        probs = torch.ones(8, 1, device="cuda", dtype=torch.float32)
+        original_routes = torch.arange(8, device="cuda", dtype=torch.int64).remainder(2)[:, None]
+        dispatcher.routing_map = original_routes.clone()
+        context.gpu_view.real_token_count.fill_(3)
+
+        dispatched_hidden, dispatched_probs = dispatcher.token_dispatch(hidden, probs)
+        torch.cuda.synchronize()
+
+        assert dispatched_hidden is hidden
+        assert dispatched_probs is probs
+        torch.testing.assert_close(dispatcher.routing_map[:3], original_routes[:3])
+        assert torch.all(dispatcher.routing_map[3:] == -1)
 
     @pytest.mark.internal
     def test_prefill_batch_never_advertises_max_seqlen_q_of_one(self):
@@ -355,6 +494,7 @@ class TestDynamicContext:
         _, max_seqlen_q = ctx.cu_query_lengths()
         assert max_seqlen_q >= 2
 
+    @pytest.mark.single_rank
     @pytest.mark.internal
     @pytest.mark.parametrize("flash_attention_version", [2, 4])
     def test_one_token_prefill_metadata_is_correct_under_flash_attention(
@@ -567,6 +707,102 @@ class TestDynamicContext:
 
     @pytest.mark.internal
     @rounder_override(64)
+    @pytest.mark.parametrize(
+        "max_tokens,tp_size,batch_invariant,match",
+        [(1060, 8, False, "divisible"), (12, 1, True, "batch-invariant")],
+    )
+    def test_rejects_incompatible_token_capacity(self, max_tokens, tp_size, batch_invariant, match):
+        model_config = TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=8,
+            tensor_model_parallel_size=tp_size,
+            params_dtype=torch.bfloat16,
+            batch_invariant_mode=batch_invariant,
+            attention_backend=AttnBackend.flash,
+            flash_attention_version=3,
+            attention_dropout=0.0,
+        )
+        inference_config = InferenceConfig(max_tokens=max_tokens, max_requests=8)
+        with pytest.raises(ValueError, match=match):
+            DynamicInferenceContext(model_config, inference_config)
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    @pytest.mark.parametrize("max_tokens,mixed", [(12, False), (1064, False), (1064, True)])
+    def test_eager_prefill_padding_fits_token_capacity(self, max_tokens, mixed):
+        ctx = self._get_dynamic_context(
+            params_dtype=torch.bfloat16,
+            num_layers=2,
+            kv_channels=16,
+            num_attention_heads=8,
+            max_sequence_length=2048,
+            buffer_size_gb=0.01,
+            block_size_tokens=128,
+            max_tokens=max_tokens,
+            max_requests=4,
+        )
+        if mixed:
+            ctx.add_request(
+                DynamicInferenceRequest(
+                    request_id=0,
+                    prompt_tokens=torch.tensor([7]),
+                    sampling_params=SamplingParams(num_tokens_to_generate=4),
+                )
+            )
+            ctx.initialize_attention_state()
+            ctx.update_requests(
+                active_requests_mask=torch.ones(1, dtype=torch.int32, device="cuda"),
+                new_tokens=torch.tensor([9], device="cuda"),
+            )
+        prompt_length = max_tokens - 1 - int(mixed)
+        prompt = torch.arange(prompt_length)
+        ctx.add_request(
+            DynamicInferenceRequest(
+                request_id=1,
+                prompt_tokens=prompt,
+                sampling_params=SamplingParams(num_tokens_to_generate=4),
+            )
+        )
+        ctx.initialize_attention_state()
+        inputs, positions = ctx.current_input_and_position_ids()
+
+        assert not ctx.using_cuda_graph_this_step()
+        assert ctx.max_tokens == max_tokens
+        assert ctx.active_token_count == max_tokens - 1
+        assert ctx.padded_active_token_count == max_tokens
+        assert inputs.shape == positions.shape == (1, max_tokens)
+        assert ctx.num_decode_requests == int(mixed)
+        assert ctx.num_prefill_requests == 1
+        assert torch.equal(inputs[0, int(mixed) : max_tokens - 1].cpu(), prompt)
+        assert inputs[0, -1].item() == 0
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    def test_graph_prefill_padding_keeps_selected_dimensions(self):
+        ctx = self._get_dynamic_context(
+            params_dtype=torch.bfloat16,
+            num_layers=2,
+            kv_channels=16,
+            num_attention_heads=8,
+            max_sequence_length=2048,
+            buffer_size_gb=0.01,
+            block_size_tokens=128,
+            max_tokens=1064,
+            max_requests=4,
+            num_cuda_graphs=4,
+        )
+        graph = next(
+            dims for dims in ctx.cuda_graph_batch_dimensions_list if dims.prefill_req_count > 0
+        )
+        ctx.initialize_attention_state(construct_graph_dimensions=graph)
+        inputs, positions = ctx.current_input_and_position_ids()
+        assert ctx.using_cuda_graph_this_step()
+        assert ctx.padded_batch_dimensions == graph
+        assert inputs.shape == positions.shape == (1, graph.token_count)
+
+    @pytest.mark.internal
+    @rounder_override(64)
     def test_current_input_and_position_ids_view_cache(self):
         dynamic_context = self._get_dynamic_context(
             params_dtype=torch.float32,
@@ -743,6 +979,37 @@ class TestDynamicContext:
         expected[dynamic_context.padding_slice] = 0.0
         dynamic_context.zero_padding_tokens(activations)
         assert torch.equal(activations, expected)
+
+    @pytest.mark.internal
+    def test_nvls_routing_mask_reads_the_token_count_after_a_recompute_resume(self, monkeypatch):
+        """A RECOMPUTE resume rebuilds gpu_view; the NVLS dispatcher must read the new one."""
+        monkeypatch.setattr(NVLSAllGatherVDispatcher, "_real_token_count_tensor", None)
+        dynamic_context = self._get_dynamic_context(
+            params_dtype=torch.bfloat16,
+            num_layers=2,
+            kv_channels=64,
+            num_attention_heads=8,
+            max_sequence_length=256,
+            buffer_size_gb=0.05,
+            block_size_tokens=256,
+            max_tokens=None,
+            max_requests=16,
+            kv_cache_management_mode=KVCacheManagementMode.RECOMPUTE,
+        )
+        # The dispatcher itself needs an EP group; binding its mask only needs this flag.
+        dynamic_context._nvls_dispatcher = True
+        dynamic_context.deallocate_inference_state_buffers()
+        dynamic_context.reinitialize_inference_state_buffers()
+
+        dynamic_context.add_request(
+            DynamicInferenceRequest(
+                request_id=0,
+                prompt_tokens=torch.arange(5, device="cuda"),
+                sampling_params=SamplingParams(num_tokens_to_generate=2, termination_id=-1),
+            )
+        )
+        dynamic_context.initialize_attention_state()
+        assert NVLSAllGatherVDispatcher._real_token_count_tensor.item() == 5
 
     @pytest.mark.internal
     @rounder_override(8)
@@ -1444,9 +1711,13 @@ class TestDynamicContext:
             last_block_offsets=last_offsets,
         )
         original_tokens = ctx.token_to_input_ids[:active_request_count].clone()
+        ctx._zero_pending_kv_pages()  # the previous step's publish (the reset queued the dummy)
         ctx.memory_buffer[1].fill_(5)
 
-        ctx.prepare_requests()
+        # Prepare overlaps the previous forward, so it must not wait on the GPU, even when a
+        # row acquires a new KV block.
+        with _no_host_sync():
+            ctx.prepare_requests()
 
         assert ctx.active_token_count == active_request_count
         assert torch.equal(
@@ -1465,9 +1736,109 @@ class TestDynamicContext:
         if last_offsets and last_offsets[0] == ctx.block_size_tokens - 1:
             assert ctx.request_kv_block_counts[0] == 2
             assert ctx.token_to_block_idx[0] == ctx.request_last_kv_block_id[0]
+            # The async publish ahead of the forward zeroes the new page, without waiting either.
+            with _no_host_sync():
+                done_event = ctx.transfer_bookkeeping_to_gpu(
+                    skip_token_input_ids=True, record_done_event=True
+                )
+            done_event.synchronize()
             new_value_page = ctx.memory_buffer[1, :, ctx.request_last_kv_block_id[0].item()]
             assert torch.count_nonzero(new_value_page) == 0
             assert torch.count_nonzero(ctx.memory_buffer[1] != 5) == new_value_page.numel()
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    @pytest.mark.parametrize("cache_mla_latents", [False, True], ids=["mha", "mla_latents"])
+    def test_new_kv_pages_are_zeroed_for_every_layout(self, cache_mla_latents):
+        """Pages handed to a request are zero before the forward that first writes them.
+
+        Paged attention multiplies the masked (zero) probabilities of a request's last page
+        by that page's unwritten rows, so a stale NaN there reaches the output. MLA latent
+        pages hold the values too and need the same initialization as MHA value pages. The
+        dummy block, which padding rows point at, is never acquired and is zeroed after the
+        pool is reset.
+        """
+        model_config_kwargs = dict(params_dtype=torch.float32, num_layers=2)
+        if cache_mla_latents:
+            model_config = MLATransformerConfig(
+                hidden_size=64,
+                num_attention_heads=2,
+                q_lora_rank=32,
+                kv_lora_rank=32,
+                qk_head_dim=16,
+                qk_pos_emb_head_dim=16,
+                v_head_dim=16,
+                cache_mla_latents=True,
+                **model_config_kwargs,
+            )
+        else:
+            model_config = TransformerConfig(
+                kv_channels=8, num_attention_heads=2, **model_config_kwargs
+            )
+        ctx = DynamicInferenceContext(
+            model_config=model_config,
+            inference_config=InferenceConfig(
+                max_sequence_length=256,
+                buffer_size_gb=0.01,
+                block_size_tokens=64,  # the latent cache requires 64
+                max_tokens=256,
+                max_requests=8,
+                unified_memory_level=0,
+            ),
+        )
+        assert ctx.cache_mla_latent == cache_mla_latents
+        # Pages written by the forward: MHA values, or whole MLA latents.
+        pages = ctx.memory_buffer if cache_mla_latents else ctx.memory_buffer[1]
+        pages.fill_(float("nan"))
+
+        ctx.add_request(
+            DynamicInferenceRequest(
+                request_id=0,
+                prompt_tokens=torch.arange(70, device="cpu"),  # one full page and a partial one
+                sampling_params=SamplingParams(num_tokens_to_generate=4, termination_id=-1),
+            )
+        )
+        ctx.initialize_attention_state()
+
+        block_ids = ctx.request_to_kv_block_ids[0, : ctx.request_kv_block_counts[0]].long()
+        assert block_ids.numel() == 2
+        new_pages = pages[:, block_ids.to(pages.device)]
+        assert torch.count_nonzero(new_pages) == 0
+        dummy_page = pages[:, ctx.kv_block_allocator.dummy_block_idx]
+        assert torch.count_nonzero(dummy_page) == 0
+        # Only these pages are initialized; the rest of the pool is untouched.
+        assert torch.count_nonzero(~torch.isnan(pages)) == new_pages.numel() + dummy_page.numel()
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    def test_kv_page_zeroing_is_dropped_when_its_block_is_released(self):
+        """Zeroing queued for a block is dropped if the block returns to the free pool first.
+
+        The block's next owner may write it outside a forward (a disaggregated KV import),
+        so the publish must not zero it on the previous owner's behalf. Releasing and
+        acquiring a block more times than the pool holds blocks still fits the staging
+        buffers.
+        """
+        ctx = self._get_async_sched_context()
+        allocator = ctx.kv_block_allocator
+        ctx._zero_pending_kv_pages()  # the previous step's publish (the reset queued the dummy)
+        ctx.memory_buffer[1].fill_(float("nan"))
+        for _ in range(allocator.pool_size):
+            block_ids = allocator.allocate_memory_blocks(1)
+            ctx._queue_kv_page_zeroing(block_ids)
+            allocator.release_memory_blocks(block_ids)
+        # The block's last owner imports its KV; another request's new page is queued.
+        imported = allocator.allocate_memory_blocks(1).item()
+        ctx.memory_buffer[1, :, imported] = 3.0
+        written = allocator.allocate_memory_blocks(1).item()
+        ctx._queue_kv_page_zeroing([written])
+
+        ctx.transfer_bookkeeping_to_gpu()
+
+        assert torch.all(ctx.memory_buffer[1, :, imported] == 3.0)
+        assert torch.count_nonzero(ctx.memory_buffer[1, :, written]) == 0
+        page_numel = ctx.memory_buffer[1, :, written].numel()
+        assert torch.count_nonzero(~torch.isnan(ctx.memory_buffer[1])) == 2 * page_numel
 
     @pytest.mark.internal
     @rounder_override(8)
@@ -2022,6 +2393,118 @@ class TestDynamicContext:
         conv_state_layer3, ssm_state_layer3 = dynamic_context.mamba_states_cache(layer_number=3)
         assert torch.all(conv_state_layer3 == 30.0)
         assert torch.all(ssm_state_layer3 == 40.0)
+
+    @staticmethod
+    def _latent_mla_model_config(num_layers):
+        """An MLA model config that caches latents of width 32 + 16."""
+        return MLATransformerConfig(
+            params_dtype=torch.float32,
+            num_layers=num_layers,
+            hidden_size=64,
+            num_attention_heads=4,
+            kv_lora_rank=32,
+            qk_pos_emb_head_dim=16,
+            cache_mla_latents=True,
+        )
+
+    @staticmethod
+    def _assert_latents_use_one_plane_per_layer(dynamic_context, kv_layer_numbers):
+        """The latent KV buffer has one plane per KV-cache layer, in layer order, and each
+        layer's latents land in, and are read back from, that layer's plane."""
+        assert dynamic_context.memory_buffer.shape == (
+            len(kv_layer_numbers),
+            dynamic_context.kv_block_allocator.pool_size,
+            64,
+            32 + 16,
+        )
+
+        context_length = 10
+        dynamic_context.add_request(
+            DynamicInferenceRequest(
+                request_id=0,
+                prompt_tokens=torch.arange(0, context_length, dtype=torch.long, device="cpu"),
+                sampling_params=SamplingParams(num_tokens_to_generate=10),
+            )
+        )
+        dynamic_context.initialize_attention_state()
+        block_idx = dynamic_context.gpu_view.token_to_block_idx[:context_length]
+        position = dynamic_context.gpu_view.token_to_local_position_within_kv_block[:context_length]
+
+        for fill, layer_number in enumerate(kv_layer_numbers, start=1):
+            latents = torch.full(
+                (dynamic_context.padded_active_token_count, 1, 32 + 16), float(fill), device="cuda"
+            )
+            dynamic_context.append_key_value_cache(layer_number, latents, None)
+        for fill, layer_number in enumerate(kv_layer_numbers, start=1):
+            kv_cache, value_cache, _ = dynamic_context.key_value_cache(layer_number)
+            assert value_cache is None
+            assert torch.all(kv_cache[block_idx, position] == fill)
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    @pytest.mark.parametrize(
+        "layer_type_list, layer_map, kv_layer_numbers",
+        [
+            ([Symbols.MAMBA, Symbols.MLA, Symbols.MLP] * 2, {0: 0, 1: 0, 3: 1, 4: 1}, (2, 5)),
+            # Per-symbol maps would give the DSA and MLA layers the same plane.
+            (
+                [Symbols.MAMBA, Symbols.DS_ATTENTION, Symbols.MLA, Symbols.MLP],
+                {0: 0, 1: 0, 2: 1},
+                (2, 3),
+            ),
+        ],
+        ids=["mamba-mla", "mamba-dsa-mla"],
+    )
+    def test_hybrid_mla_layers_get_their_own_latent_kv_planes(
+        self, layer_type_list, layer_map, kv_layer_numbers
+    ):
+        """Each KV-cache layer of a Mamba hybrid maps to its own plane of the latent KV cache.
+
+        Attention, DSA and MLA layers share one KV plane numbering in layer order, apart from the
+        Mamba state slots. `kv_layer_numbers` are the 1-based numbers of the KV-cache layers.
+        """
+        dynamic_context = DynamicInferenceContext(
+            model_config=self._latent_mla_model_config(len(layer_type_list)),
+            inference_config=InferenceConfig(
+                max_sequence_length=512,
+                buffer_size_gb=0.03,
+                block_size_tokens=64,  # FlashMLA's block size, required with cached latents
+                mamba_inference_state_config=MambaInferenceStateConfig(
+                    layer_type_list, (544, 4), (8, 64, 16), torch.float32, torch.float32
+                ),
+                unified_memory_level=0,
+            ),
+        )
+
+        assert dynamic_context.layer_map == layer_map
+        assert dynamic_context.num_attention_layers == len(kv_layer_numbers)
+        assert dynamic_context.num_mamba_layers == layer_type_list.count(Symbols.MAMBA)
+        self._assert_latents_use_one_plane_per_layer(dynamic_context, kv_layer_numbers)
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    def test_hybrid_without_recurrent_layers_gets_kv_planes_for_attention_layers_only(self):
+        """A hybrid model without Mamba or GDN layers sizes its KV cache by its attention layers.
+
+        It has no Mamba state config, so its layer types come from `InferenceConfig`. A KV plane
+        for every layer would leave half of this buffer to the MoE layers.
+        """
+        layer_type_list = [Symbols.MLA, Symbols.MOE] * 2
+        dynamic_context = DynamicInferenceContext(
+            model_config=self._latent_mla_model_config(len(layer_type_list)),
+            inference_config=InferenceConfig(
+                max_sequence_length=512,
+                buffer_size_gb=0.03,
+                block_size_tokens=64,  # FlashMLA's block size, required with cached latents
+                layer_type_list=layer_type_list,
+                unified_memory_level=0,
+            ),
+        )
+
+        assert dynamic_context.layer_map == {0: 0, 2: 1}
+        assert dynamic_context.num_attention_layers == 2
+        assert dynamic_context.num_mamba_layers == 0
+        self._assert_latents_use_one_plane_per_layer(dynamic_context, kv_layer_numbers=(1, 3))
 
     @pytest.mark.internal
     @rounder_override(64)
@@ -2917,6 +3400,25 @@ class TestDynamicContext:
         assert metadata.mamba_state_free_slot_count == 0
 
     @pytest.mark.internal
+    @rounder_override(64)
+    @pytest.mark.parametrize(
+        "expert_model_parallel_size, expert_tensor_parallel_size, expected",
+        [(1, 1, False), (2, 1, True), (1, 2, True)],
+    )
+    def test_hybrid_dummy_slot_reserved_when_tp_ep_group_has_peers(
+        self, expert_model_parallel_size, expert_tensor_parallel_size, expected
+    ):
+        # The work consensus runs over the tp_ep group (ETP x EP), so TP > 1 with EP = 1
+        # can also run a dummy forward and needs the reserved recurrent-state slot.
+        ctx = self._get_hybrid_ep_context(
+            num_cuda_graphs=16,
+            expert_model_parallel_size=expert_model_parallel_size,
+            expert_tensor_parallel_size=expert_tensor_parallel_size,
+            reserve_recurrent_state_dummy_slot=True,
+        )
+        assert ctx.reserve_recurrent_state_dummy_slot is expected
+
+    @pytest.mark.internal
     @rounder_override(1)
     def test_hybrid_ep_dummy_requires_positive_request_capacity(self):
         with pytest.raises(ValueError, match="leaves no request capacity"):
@@ -2967,6 +3469,55 @@ class TestDynamicContext:
         assert dynamic_context.num_attention_heads_per_partition == 1
 
         self._restore_model_parallel()
+
+    @pytest.mark.internal
+    @pytest.mark.parametrize("num_moe_experts", [None, 4])
+    def test_nvls_dispatcher_buffers_only_for_moe_models(self, num_moe_experts):
+        """At TP > 1 only a model with MoE layers sets up the NVLS dispatcher.
+
+        For a dense model the tp_ep group is the TP group, and the dispatcher buffers would
+        need a symmetric-memory rendezvous over it that no layer ever uses.
+        """
+        tp_size = 2
+        if Utils.world_size < tp_size:
+            pytest.skip(f"requires {tp_size} ranks, got {Utils.world_size}")
+        self._setup_model_parallel_group(tensor_parallel_size=tp_size, pipeline_parallel_size=1)
+        try:
+            model_config = TransformerConfig(
+                params_dtype=torch.bfloat16,
+                num_layers=2,
+                kv_channels=64,
+                num_attention_heads=8,
+                tensor_model_parallel_size=tp_size,
+                num_moe_experts=num_moe_experts,
+                # Expert TP defaults to TP, which MoE supports only without linear biases.
+                add_bias_linear=False,
+            )
+            assert model_config.inference_moe_token_dispatcher_type == "nvls"
+            inference_config = InferenceConfig(
+                max_sequence_length=512, buffer_size_gb=0.1, block_size_tokens=128, max_requests=8
+            )
+            with (
+                mock.patch.object(NVLSAllGatherVDispatcher, "allocate_buffers") as allocate,
+                mock.patch.object(SymmetricMemoryManager, "get_buffer") as get_symm_buffer,
+                mock.patch.object(InferenceAllGatherDispatcherBase, "_valid_tokens_tensor", None),
+            ):
+                context = DynamicInferenceContext(
+                    model_config=model_config, inference_config=inference_config
+                )
+                # The fused MoE kernels read this scalar even without dispatcher buffers.
+                assert InferenceAllGatherDispatcherBase._valid_tokens() is not None
+
+            if num_moe_experts is None:
+                assert not context._nvls_dispatcher
+                allocate.assert_not_called()
+                get_symm_buffer.assert_not_called()
+            else:
+                assert context._nvls_dispatcher
+                allocate.assert_called_once()
+                assert allocate.call_args.kwargs["tp_ep_group"].size() == tp_size
+        finally:
+            self._restore_model_parallel()
 
     @pytest.mark.internal
     @rounder_override(64)
@@ -4141,6 +4692,85 @@ class TestDynamicContext:
         assert ctx.request_kv_block_counts[:3].tolist() == [2, 3, 3]
         assert alloc.pool_avail == 0
 
+    def _context_with_full_pool_and_paused_requests(self, chunked_prefill_block_count):
+        """Two paused requests own two full blocks each and need a third; both fit the
+        retention budget. Optionally an active chunked prefill request (row 2) owns the rest of
+        the pool; otherwise those blocks are allocated to nothing a test frees. Chunked prefill
+        is enabled, as a mid-prompt chunked prefill request requires (and max_sequence_length
+        exceeds max_tokens)."""
+        ctx = self._get_dynamic_context(
+            params_dtype=torch.float32,
+            num_layers=2,
+            kv_channels=8,
+            num_attention_heads=2,
+            max_sequence_length=128,
+            buffer_size_gb=0.01,
+            block_size_tokens=16,
+            max_tokens=64,
+            enable_chunked_prefill=True,
+            paused_buffer_size_gb=0.0,
+            max_requests=8,
+        )
+        ctx.kv_block_allocator = type(ctx.kv_block_allocator)(
+            context=ctx, pool_size=9, paused_limit=7
+        )
+        alloc = ctx.kv_block_allocator
+        blocks = alloc.allocate_memory_blocks(8)
+        assert alloc.pool_avail == 0
+        ctx.request_ids[:2] = torch.tensor([10, 11], dtype=torch.int64, device="cpu")
+        ctx.request_kv_block_counts[:2] = 2
+        ctx.request_to_kv_block_ids[:2, :2] = blocks[:4].reshape(2, 2)
+        ctx.request_last_kv_block_id[:2] = blocks[:4].reshape(2, 2)[:, -1]
+        ctx.request_last_kv_block_offset[:2] = ctx.block_size_tokens - 1
+        ctx.paused_request_count = 2
+        ctx.total_request_count = 2
+        if chunked_prefill_block_count:
+            ctx.request_ids[2] = 12
+            ctx.request_kv_block_counts[2] = chunked_prefill_block_count
+            ctx.request_to_kv_block_ids[2, :chunked_prefill_block_count] = blocks[4:]
+            ctx.request_last_kv_block_id[2] = blocks[-1]
+            ctx.request_last_kv_block_offset[2] = ctx.block_size_tokens - 1
+            ctx.chunked_prefill_request_id = 12
+            ctx.total_request_count = 3
+        assert ctx._get_paused_request_count_within_block_budget() == 2
+        return ctx
+
+    @pytest.mark.internal
+    @rounder_override(1)
+    def test_eviction_makes_progress_when_no_request_is_active(self):
+        """With no active request, paused requests that fit the retention budget but cannot
+        resume would wait forever (no block is ever freed); eviction must let one resume."""
+        ctx = self._context_with_full_pool_and_paused_requests(chunked_prefill_block_count=0)
+
+        evicted_request_ids = ctx.evict_overflow_paused_requests(
+            active_request_count=0, next_tokens=torch.arange(2, dtype=torch.int64, device="cpu")
+        )
+        # The fewest evictions that let a request resume: the right-most one (retaining both
+        # would evict nothing and resume nothing).
+        assert evicted_request_ids.tolist() == [11]
+        active_request_count, _ = ctx.resume_paused_requests(0, None)
+        assert active_request_count == 1
+        assert ctx.paused_request_count == 0
+
+    @pytest.mark.internal
+    @rounder_override(1)
+    def test_eviction_makes_progress_when_only_a_chunked_prefill_is_active(self):
+        """A mid-prompt chunked prefill request is active during update_requests but hidden
+        right after it, and its next chunk needs a free block. It must not count as a request
+        that will free blocks for the paused ones."""
+        ctx = self._context_with_full_pool_and_paused_requests(chunked_prefill_block_count=4)
+
+        evicted_request_ids = ctx.evict_overflow_paused_requests(
+            active_request_count=1, next_tokens=torch.arange(3, dtype=torch.int64, device="cpu")
+        )
+        assert evicted_request_ids.tolist() == [11]
+        # The chunked prefill request stays active, right of the remaining paused request.
+        assert ctx.paused_request_count == 1 and ctx.total_request_count == 2
+        assert ctx.request_ids[:2].tolist() == [10, 12]
+        active_request_count, _ = ctx.resume_paused_requests(1, None)
+        assert active_request_count == 2
+        assert ctx.paused_request_count == 0
+
     @pytest.mark.internal
     @rounder_override(1)
     def test_update_requests_allows_every_request_to_be_evicted(self):
@@ -4624,6 +5254,52 @@ class TestDynamicContext:
 
     @pytest.mark.internal
     @rounder_override(64)
+    def test_mixed_cuda_graph_step_keeps_every_speculative_verify_row(self):
+        """A graphed mixed step returns a logit row for every position it verifies.
+
+        7 decode requests with 3 speculative tokens and 1 prefill request need
+        7 * 4 + 1 = 29 rows. The [128]: 2 P + 6 D graph has enough request slots but
+        returns 6 * 4 + 2 = 26 rows, so the step must take the graph with 7 decode slots.
+        """
+        num_spec, num_decode, prefill_length = 3, 7, 40
+        ctx = DynamicInferenceContext(
+            model_config=TransformerConfig(
+                params_dtype=torch.float32, num_layers=2, kv_channels=8, num_attention_heads=2
+            ),
+            inference_config=InferenceConfig(
+                max_sequence_length=512,
+                buffer_size_gb=0.05,
+                block_size_tokens=256,
+                num_speculative_tokens=num_spec,
+                max_requests=8,
+                num_cuda_graphs=4,
+                use_cuda_graphs_for_non_decode_steps=True,
+                unified_memory_level=0,
+            ),
+        )
+        self._add_and_step_decode_requests(ctx, num_decode)
+        ctx.add_request(
+            DynamicInferenceRequest(
+                request_id=100,
+                prompt_tokens=torch.arange(0, prefill_length, device="cuda"),
+                sampling_params=SamplingParams(num_tokens_to_generate=50),
+            )
+        )
+        ctx.cuda_graph_batch_dimensions_list = [
+            InferenceBatchDimensions(token_count=128, prefill_req_count=2, decode_req_count=6),
+            InferenceBatchDimensions(token_count=256, prefill_req_count=1, decode_req_count=7),
+        ]
+
+        ctx.initialize_attention_state()
+
+        assert ctx.using_cuda_graph_this_step()
+        decode_rows = num_decode * (num_spec + 1)
+        assert ctx.num_last_token_logits == decode_rows + 1
+        expected_idxs = list(range(decode_rows)) + [decode_rows + prefill_length - 1]
+        assert ctx.speculative_required_logit_indices().tolist() == expected_idxs
+
+    @pytest.mark.internal
+    @rounder_override(64)
     def test_pad_active_slices_speculative_all_prefill(self):
         """Verify active_logit_idxs with only prefill requests (no decode) and speculative tokens."""
         num_spec = 2
@@ -4752,6 +5428,84 @@ class TestDynamicContext:
         assert indices.data_ptr() == ctx.active_logit_idxs.data_ptr()
 
 
+class TestDynamicContextPipelineStages:
+    """PP=2 contexts whose stages hold different layer types, under one PP=2 setup."""
+
+    @classmethod
+    def setup_class(cls):
+        Utils.initialize_model_parallel(
+            tensor_model_parallel_size=1, pipeline_model_parallel_size=2
+        )
+        model_parallel_cuda_manual_seed(123)
+
+    @classmethod
+    def teardown_class(cls):
+        Utils.destroy_model_parallel()
+
+    def _get_context_for_stage_layer_types(self, stage_layer_types):
+        """Build a PP=2 context for a hybrid model without recurrent layers, whose stage i
+        holds the layer types `stage_layer_types[i]`."""
+        params_dtype = torch.float32
+        layer_type_list = stage_layer_types[parallel_state.get_pipeline_model_parallel_rank()]
+        return DynamicInferenceContext(
+            model_config=TransformerConfig(
+                params_dtype=params_dtype,
+                num_layers=sum(len(types) for types in stage_layer_types),
+                kv_channels=64,
+                num_attention_heads=8,
+                pipeline_model_parallel_size=2,
+                tensor_model_parallel_size=1,
+                pipeline_dtype=params_dtype,
+            ),
+            inference_config=InferenceConfig(
+                max_sequence_length=128,
+                buffer_size_gb=0.1,
+                block_size_tokens=16,
+                max_tokens=1024,
+                # One KV plane leaves room for about 1600 blocks; keep the request count, which
+                # would follow the block count, within max_tokens.
+                max_requests=128,
+                unified_memory_level=0,
+                layer_type_list=layer_type_list,
+            ),
+        )
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    def test_pipeline_stage_without_attention_layers_initializes(self):
+        """In the pattern `*|-`, the MLP-only stage 1 initializes alongside the attention stage.
+
+        It has no KV-cache layer to map, so it keeps one placeholder plane and the stages
+        agree on the KV block capacity that drives scheduling. The placeholder is not a layer:
+        the stages' KV-layer counts, which the disaggregated KV handoff sums, add up to 1.
+        """
+        context = self._get_context_for_stage_layer_types(([Symbols.ATTENTION], [Symbols.MLP]))
+        rank = parallel_state.get_pipeline_model_parallel_rank()
+        assert context.layer_map == ({0: 0} if rank == 0 else {})
+        assert context.num_attention_layers == (1 if rank == 0 else 0)
+        assert context.num_kv_cache_planes == 1
+        assert context.memory_buffer.shape[1] == 1
+
+        stage_counts = torch.tensor(
+            [context.kv_block_allocator.pool_size, context.num_attention_layers],
+            device="cuda",
+            dtype=torch.long,
+        )
+        gathered = [torch.zeros_like(stage_counts) for _ in range(2)]
+        torch.distributed.all_gather(
+            gathered, stage_counts, group=parallel_state.get_pipeline_model_parallel_group()
+        )
+        assert len({t[0].item() for t in gathered}) == 1
+        assert sum(t[1].item() for t in gathered) == 1
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    def test_pipeline_without_attention_layers_is_rejected_on_every_stage(self):
+        """A model with no KV-cache layer on any stage is still rejected, by every stage."""
+        with pytest.raises(NotImplementedError, match="with no attention is not supported"):
+            self._get_context_for_stage_layer_types(([Symbols.MLP], [Symbols.MLP]))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashInfer log-probs need CUDA")
 @pytest.mark.parametrize(
     "top_k,top_p,finite_counts",
@@ -4769,11 +5523,20 @@ def test_flashinfer_no_op_filter_rows_get_exact_log_softmax(top_k, top_p, finite
     temperature = torch.ones(n)
     top_k = torch.tensor(top_k, dtype=torch.int32)
     top_p = torch.tensor(top_p)
+    is_greedy = torch.zeros(n, dtype=torch.bool)
     context = SimpleNamespace(
         gpu_view=SimpleNamespace(
-            temperature=temperature.cuda(), top_k=top_k.cuda(), top_p=top_p.cuda()
+            temperature=temperature.cuda(),
+            top_k=top_k.cuda(),
+            top_p=top_p.cuda(),
+            is_greedy=is_greedy.cuda(),
         ),
-        active_request_metadata={"temperature": temperature, "top_k": top_k, "top_p": top_p},
+        active_request_metadata={
+            "temperature": temperature,
+            "top_k": top_k,
+            "top_p": top_p,
+            "is_greedy": is_greedy,
+        },
         total_request_count=n,
         paused_request_count=0,
     )
@@ -4792,6 +5555,7 @@ def test_flashinfer_no_op_filter_rows_get_exact_log_softmax(top_k, top_p, finite
             assert int(torch.isfinite(log_probs[row]).sum()) == finite_count
 
 
+@pytest.mark.single_rank
 @pytest.mark.parametrize(
     "no_top_k,no_top_p,top_k,top_p,expected_kernel",
     [
@@ -4823,12 +5587,17 @@ def test_flashinfer_sample_kernel_dispatch(
         getattr(fake.sampling, name).return_value = torch.zeros(n, dtype=torch.int32)
     monkeypatch.setattr("megatron.core.inference.sampling.flashinfer_sampling.flashinfer", fake)
 
+    metadata = {
+        "temperature": torch.ones(n),
+        "top_k": torch.tensor(top_k, dtype=torch.int32),
+        "top_p": torch.tensor(top_p),
+        "is_greedy": torch.zeros(n, dtype=torch.bool),
+    }
     context = SimpleNamespace(
-        gpu_view=SimpleNamespace(
-            temperature=torch.ones(n),
-            top_k=torch.tensor(top_k, dtype=torch.int32),
-            top_p=torch.tensor(top_p),
-        )
+        gpu_view=SimpleNamespace(**metadata),
+        active_request_metadata=metadata,
+        total_request_count=n,
+        paused_request_count=0,
     )
     rng = torch.Generator()
     backend = FlashInferSampling(vocab_size, rng)

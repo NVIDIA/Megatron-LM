@@ -20,6 +20,7 @@ from megatron.core.ssm.gated_delta_net.common import (
     _GDNBase,
     a2a_cp_to_hp,
     causal_conv1d,
+    gdn_flops,
     get_parameter_local_cp,
     l2norm,
 )
@@ -62,8 +63,21 @@ class GatedDeltaNet2(_GDNBase):
     The layer takes input with size [s, b, h] and returns output of the same size.
     """
 
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+    ) -> float:
+        """Estimate FLOPs including GDN2's channel-wise gate projections."""
+        forward = gdn_flops(self.config, total_real_tokens_in_batch, use_gdn2=True)
+        return (3 if include_backward else 1) * forward
+
     def _setup_variant_attrs(self):
         """Set the GDN2 in_proj sizing, split tables, gate parameter dims, and kernel."""
+        if self.cp_size > 1 and self.config.linear_cp_mode != "headwise":
+            raise ValueError("GDN2 context parallelism requires linear_cp_mode='headwise'")
         # f (decay pre-activation), b (erase gate), w (write gate), on top of the
         # q/k/v/z sections the base class already accounts for.
         # TODO: for now, output gate is forced for GDN2.
@@ -191,6 +205,8 @@ class GatedDeltaNet2(_GDNBase):
 
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         cp_size = get_pg_size(cp_group)
+        if cp_size > 1 and self.config.linear_cp_mode != "headwise":
+            raise ValueError("GDN2 runtime context parallelism requires linear_cp_mode='headwise'")
 
         seq_len, batch, _ = hidden_states.shape
         seq_len = seq_len * self.sp_size * cp_size

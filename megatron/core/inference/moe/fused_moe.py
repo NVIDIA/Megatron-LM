@@ -26,6 +26,12 @@ from megatron.core.inference.quantization.mxfp8_quantize import (
     mxfp8_quantize_rows,
 )
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor, ensure_mxfp8_scale_dtype
+from megatron.core.transformer.moe.ep_invariant_combine import (
+    EPInvariantCombineArgs,
+    expert_tp_fold,
+    tree_combine_forward,
+    tree_combine_topk_forward,
+)
 
 from . import batch_invariant
 
@@ -128,6 +134,27 @@ def _quantize_mxfp8_used_rows(x: torch.Tensor, n_used: Optional[torch.Tensor]) -
     )
 
 
+def _rows_in_topk_order(
+    rows: torch.Tensor,
+    inverse_map: torch.Tensor,
+    routing_map: torch.Tensor,
+    local_expert_start: int,
+    num_local_experts: int,
+) -> torch.Tensor:
+    """Expert-grouped ``rows`` reordered per top-k slot: row t * topk + k is token t's slot k.
+
+    The permutation assigns rows within an expert with atomic counters, so the expert-grouped
+    order differs between ranks; this order depends only on the routing. Slots routed to other
+    ranks and tokens beyond the valid prefix (inverse map -1) get +0.0 rows.
+    """
+    lid = routing_map.to(torch.int64) - local_expert_start
+    local = (lid >= 0) & (lid < num_local_experts)
+    pos = inverse_map.to(torch.int64).gather(1, lid.clamp(0, num_local_experts - 1))
+    pos = torch.where(local, pos, -1).flatten()
+    picked = rows.index_select(0, pos.clamp(min=0))
+    return torch.where((pos >= 0).unsqueeze(1), picked, torch.zeros_like(picked))
+
+
 def mcore_fused_moe(
     hidden_states: torch.Tensor,
     probs: torch.Tensor,
@@ -141,6 +168,7 @@ def mcore_fused_moe(
     disable_fused_quant_kernels: bool = False,
     out: torch.Tensor = None,
     activation_clamp_scale: Optional[float] = None,
+    batch_invariant_kwargs: Optional[EPInvariantCombineArgs] = None,
 ) -> torch.Tensor:
     """Fused MoE: permute -> pad -> FC1 -> activation -> FC2 -> unpad -> unpermute.
 
@@ -164,16 +192,18 @@ def mcore_fused_moe(
         disable_fused_quant_kernels: if True, disable fused permute+quantize and
             activation+quantize kernels for MXFP8, using separate launches instead.
             Useful for debugging. Ignored when weights are BF16.
-        out: optional pre-allocated output buffer. If provided, unpermute writes
+        out: optional pre-allocated output buffer. If provided, the combine writes
             directly into this tensor (e.g. the RSV symmetric buffer), avoiding a
             separate copy before reduce-scatter.
         activation_clamp_scale: config.activation_func_tanh_clamp_scale. When set, the
             squared-ReLU pre-activation is soft-clamped with ``s * tanh(x / s)`` before the
             square, bounding the activation output by ``s ** 2``.
+        batch_invariant_kwargs: optional EP-invariant combine settings for batch-invariant
+            mode. When supplied, the fused MoE returns this rank's subtree partial.
 
     Returns:
-        [max_tokens, hidden_size] BF16 output. Only the first valid_tokens rows are
-        meaningful; rows beyond that are undefined.
+        [max_tokens, hidden_size] output, allocated in fp32 when out is omitted.
+        Only rows in the live prefix are meaningful.
     """
     assert (
         hidden_states.dtype == torch.bfloat16
@@ -201,10 +231,9 @@ def mcore_fused_moe(
         # scaled_grouped_mm needs each expert's token count aligned to 32; the
         # swizzled MXFP8 scale layout needs 128, which satisfies both constraints.
         expert_alignment = MXFP8_SCALE_ROW_BLOCK
-    elif batch_invariant_mode:
-        mm_fn = batch_invariant.grouped_mm
-        expert_alignment = batch_invariant.grouped_mm_alignment()
     else:
+        # grouped_mm is batch-invariant as well: a row's output does not depend on the
+        # other rows of any group (tested in test_moe_batch_invariant.py).
         assert (
             HAVE_GROUPED_MM
         ), "torch.nn.functional.grouped_mm not available. Install PyTorch 2.10+."
@@ -218,6 +247,11 @@ def mcore_fused_moe(
     )
 
     # --- Pre-processing: permute ---
+    # The permute also returns the one map the combine reads: the slot map, (token, top-k
+    # slot) -> expert-grouped row (-1 when the expert is not local), which the unpermute
+    # gathers through in both modes. Only moe_ep_invariant_combine, whose tree is keyed by
+    # expert id, takes the inverse map, (token, local expert) -> row, instead.
+    use_inverse_map = batch_invariant_kwargs is not None
     if use_fused_permute_quant:
         # Fused permute + MXFP8 quantize: single kernel produces MXFP8Tensor
         permuted = permute_and_quantize_mxfp8(
@@ -229,10 +263,9 @@ def mcore_fused_moe(
             valid_tokens,
             alignment=expert_alignment,
             zero_padding=batch_invariant_mode,
-            return_batch_invariant_inverse_map=batch_invariant_mode,
+            return_batch_invariant_inverse_map=use_inverse_map,
+            return_slot_map=not use_inverse_map,
         )
-        hidden_states, permuted_probs, permutation_map, offs = permuted[:4]
-        batch_invariant_inverse_map = permuted[4] if batch_invariant_mode else None
     else:
         permuted = permute_tokens(
             hidden_states,
@@ -244,12 +277,10 @@ def mcore_fused_moe(
             alignment=expert_alignment,
             row_alignment=MXFP8_SCALE_ROW_BLOCK if use_mxfp8 else 1,
             zero_padding=batch_invariant_mode and use_mxfp8,
-            return_batch_invariant_inverse_map=batch_invariant_mode,
+            return_batch_invariant_inverse_map=use_inverse_map,
+            return_slot_map=not use_inverse_map,
         )
-        hidden_states, permuted_probs, permutation_map, offs = permuted[:4]
-        # Maps each (token, local expert) pair to its row in the expert-grouped buffer,
-        # allowing batch-invariant unpermute to read contributions in fixed expert order.
-        batch_invariant_inverse_map = permuted[4] if batch_invariant_mode else None
+    hidden_states, permuted_probs, permutation_map, offs, combine_map = permuted
 
     # --- FC1 -> activation -> FC2 ---
     # Quantize if MXFP8 path and hidden_states not already quantized (fused permute+quant
@@ -262,7 +293,7 @@ def mcore_fused_moe(
 
     # offs[-1:] is a 1-element view pointing to inclusive_expert_offsets[-1] — the total
     # number of rows actually used by experts this iteration (valid tokens + alignment
-    # padding within expert blocks). Passed to activation and unpermute to skip unused rows.
+    # padding within expert blocks). Passed to the activation to skip unused rows.
     n_used = offs[-1:]
     if batch_invariant_mode:
         # Match training: BF16 activation, FP32 probability multiply, then BF16 before FC2.
@@ -296,15 +327,34 @@ def mcore_fused_moe(
             activation_out, n_used if batch_invariant_mode else None
         )
     fc2_output = mm_fn(activation_out, fc2_weight, offs)
+    if batch_invariant_kwargs is not None:
+        assert batch_invariant_mode, "moe_ep_invariant_combine requires batch-invariant mode"
+        expert_tp_group = batch_invariant_kwargs.expert_tp_group
+        if expert_tp_group is None or expert_tp_group.size() == 1:
+            return tree_combine_forward(
+                fc2_output, combine_map, batch_invariant_kwargs.leaves, valid_tokens, out
+            )
+        # moe_ep_invariant_combine with expert TP: sum each (token, expert) row over expert TP,
+        # as training does, in a row order every expert-TP rank shares, then the subtree.
+        rows = _rows_in_topk_order(
+            fc2_output, combine_map, routing_map, local_expert_start, num_local_experts
+        )
+        rows = expert_tp_fold(rows, expert_tp_group)
+        if out is None:
+            out = torch.empty(max_tokens, rows.shape[-1], dtype=torch.float32, device=rows.device)
+        if expert_tp_group.rank() != 0:
+            # Expert-TP rank 0 contributes this subtree; adding +0.0 for the others is exact.
+            return out.zero_()
+        return tree_combine_topk_forward(
+            rows,
+            routing_map,
+            local_expert_start,
+            num_local_experts,
+            batch_invariant_kwargs.leaves,
+            valid_tokens,
+            out,
+        )
 
-    # --- Post-processing: unpermute ---
     return unpermute_tokens(
-        fc2_output,
-        None if batch_invariant_mode else permuted_probs,
-        permutation_map,
-        max_tokens,
-        n_used,
-        valid_tokens,
-        out=out,
-        batch_invariant_inverse_map=batch_invariant_inverse_map,
+        fc2_output, None if batch_invariant_mode else permuted_probs, combine_map, valid_tokens, out
     )

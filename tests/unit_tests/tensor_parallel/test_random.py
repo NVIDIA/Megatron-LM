@@ -1,10 +1,15 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import contextlib
 
 import pytest
 import torch
 
+from megatron.core import parallel_state
+from megatron.core.activation_policy.recompute.checkpointing import (
+    activation_recompute_context,
+    is_activation_recomputing,
+)
 from megatron.core.tensor_parallel.random import (
     CheckpointWithoutOutput,
     CheckpointWithoutOutputManager,
@@ -13,8 +18,10 @@ from megatron.core.tensor_parallel.random import (
     convert_cuda_rng_state,
     cudagraph_needs_generator_registration,
     get_cuda_rng_tracker,
+    is_graph_safe_cuda_rng_tracker,
     model_parallel_cuda_manual_seed,
 )
+from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -213,6 +220,18 @@ def test_model_parallel_cuda_manual_seed():
     Utils.destroy_model_parallel()
 
 
+def test_activation_recompute_context():
+    assert not is_activation_recomputing()
+    with activation_recompute_context():
+        assert is_activation_recomputing()
+        with pytest.raises(RuntimeError, match="replay failed"):
+            with activation_recompute_context():
+                assert is_activation_recomputing()
+                raise RuntimeError("replay failed")
+        assert is_activation_recomputing()
+    assert not is_activation_recomputing()
+
+
 def test_checkpoint():
     def test_forward(*input):
         return input[0] + input[1]
@@ -235,6 +254,43 @@ def test_checkpoint():
     assert torch.equal(input1.grad, torch.ones((4, 4)).cuda())
 
     Utils.destroy_model_parallel()
+
+
+def test_checkpoint_distributes_saved_input_over_the_given_tp_group():
+    """``distribute_saved_activations`` splits and regathers the saved input over ``tp_group``,
+    not over the global tensor-parallel group."""
+    if Utils.world_size < 4 or Utils.world_size % 2:
+        pytest.skip("needs an even world size of at least 4")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        # The global TP groups are {0, 1}, {2, 3}, ...; the module's TP group is the
+        # data-parallel group {0, 2, ...} or {1, 3, ...}. The input is replicated over the
+        # module's group only, so a split and gather over the global group would restore a
+        # mix of two different inputs.
+        tp_group = parallel_state.get_data_parallel_group()
+        assert tp_group is not parallel_state.get_tensor_model_parallel_group()
+        group_id = min(torch.distributed.get_process_group_ranks(tp_group))
+        full = torch.arange(48.0, device="cuda").view(8, 6) + 100.0 * group_id
+        scale = torch.full((8, 6), 2.0, device="cuda")
+        recomputed_inputs = []
+
+        def forward(x, y):
+            if torch.is_grad_enabled():
+                # Only the recomputation in backward runs with grad enabled.
+                recomputed_inputs.append(x.detach().clone())
+            return x * x * y
+
+        x = full.clone().requires_grad_(True)
+        output = checkpoint(forward, True, x, scale, tp_group=tp_group)
+        assert x.data.numel() == full.numel() // tp_group.size()
+        output.sum().backward()
+
+        assert torch.equal(output, full * full * scale)
+        assert len(recomputed_inputs) == 1
+        assert torch.equal(recomputed_inputs[0], full)
+        assert torch.equal(x.grad, 2 * full * scale)
+    finally:
+        Utils.destroy_model_parallel()
 
 
 def test_checkpoint_without_output():
@@ -477,5 +533,60 @@ def test_checkpoint_without_output_multiple_hook_tensors():
         assert torch.allclose(input1.grad, input2.grad)
         assert torch.allclose(weight_a1.grad, weight_a2.grad)
         assert torch.allclose(weight_b1.grad, weight_b2.grad)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def _graph_safe_generator_offsets():
+    """Philox offsets of the live default generator state and every tracker state."""
+    default_generator = torch.cuda.default_generators[torch.cuda.current_device()]
+    tracker_states = get_cuda_rng_tracker().get_states()
+    return [default_generator.graphsafe_get_state().get_offset()] + [
+        tracker_states[name].get_offset() for name in sorted(tracker_states)
+    ]
+
+
+@pytest.mark.parametrize("draw", ["default", "default_then_tracker"])
+@pytest.mark.parametrize("fork_tracker", [False, True])
+@pytest.mark.parametrize("tracker", ["te", "cudagraphable"])
+def test_checkpoint_without_output_replays_graph_safe_rng(tracker, fork_tracker, draw):
+    """A rebuild under a graph-safe RNG tracker replays the forward dropout masks.
+
+    Graph-safe trackers hold live generator states that the forward pass advances. The
+    rebuild must draw from the forward position of every stream it uses, the current default
+    stream and the tracker's, and leave the live states where the forward pass left them.
+    """
+    if tracker == "te" and not is_te_min_version("1.5.0"):
+        pytest.skip("Transformer Engine RNG tracker is unavailable")
+    Utils.initialize_model_parallel()
+    try:
+        model_parallel_cuda_manual_seed(
+            123,
+            te_rng_tracker=tracker == "te",
+            use_cudagraphable_rng=tracker == "cudagraphable",
+            force_reset_rng=True,
+        )
+        assert is_graph_safe_cuda_rng_tracker(get_cuda_rng_tracker())
+
+        def dropout(x):
+            y = torch.nn.functional.dropout(x, p=0.5, training=True)
+            if draw == "default":
+                return y
+            with get_cuda_rng_tracker().fork():
+                return torch.nn.functional.dropout(y, p=0.5, training=True)
+
+        x = torch.randn(64, 64, device="cuda", requires_grad=True)
+        manager = CheckpointWithoutOutputManager()
+        with get_cuda_rng_tracker().fork() if fork_tracker else contextlib.nullcontext():
+            output = CheckpointWithoutOutput(ckpt_manager=manager).checkpoint(dropout, x)
+        # Each p=0.5 dropout keeps an element with scale 2; d(sum(output))/dx is that product.
+        expected_grad = (output.detach() != 0).to(x.dtype) * (2 if draw == "default" else 4)
+        consumer = output * 1.0
+        manager.discard_all_outputs_and_register_unified_recompute(consumer)
+
+        offsets = _graph_safe_generator_offsets()
+        consumer.sum().backward()
+        torch.testing.assert_close(x.grad, expected_grad, rtol=0, atol=0)
+        assert _graph_safe_generator_offsets() == offsets
     finally:
         Utils.destroy_model_parallel()

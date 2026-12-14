@@ -21,8 +21,6 @@ from megatron.core.inference.quantization.mxfp8_quantize import (
 )
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor, ensure_mxfp8_scale_dtype
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
-    grouped_gemm_batch_invariant,
-    grouped_gemm_batch_invariant_alignment,
     is_batch_invariant_mode_enabled,
 )
 from megatron.core.utils import null_decorator
@@ -50,18 +48,6 @@ except ImportError:
 def enabled() -> bool:
     """Return whether global batch-invariant mode is active."""
     return is_batch_invariant_mode_enabled()
-
-
-def grouped_mm(x_bf16: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
-    """Batch-invariant BF16 grouped GEMM used by inference fused MoE."""
-    return grouped_gemm_batch_invariant(
-        x_bf16, weight, offs=offs.to(torch.int32), m_total=x_bf16.shape[0]
-    )
-
-
-def grouped_mm_alignment() -> int:
-    """Per-expert row alignment required by the batch-invariant grouped GEMM."""
-    return grouped_gemm_batch_invariant_alignment()
 
 
 @triton.jit
@@ -156,9 +142,9 @@ def _swiglu_with_probs_kernel(
                     up = tl.load(input_ptr + row_i64 * two_n + ffn_size + cols, mask=mask).to(
                         tl.float32
                     )
-                    # Match training's fused SiLU instruction order. Multiplying
-                    # by sigmoid can round differently before MXFP8 quantization.
-                    value = (gate / (1.0 + libdevice.exp(-gate))) * up * prob
+                    # Compute SiLU exactly the way training's Triton SwiGLU does,
+                    # so the results match bit for bit.
+                    value = gate * tl.sigmoid(gate) * up * prob
                     tl.store(
                         output_ptr + row_i64 * ffn_size + cols, value.to(tl.bfloat16), mask=mask
                     )
@@ -204,17 +190,12 @@ def swiglu_with_probs(
 def _weighted_silu_mul_bounded_kernel(
     in_ptr0, in_ptr1, out_ptr0, bound_ptr, xnumel, HALF_N: tl.constexpr, XBLOCK: tl.constexpr
 ):
-    """Device-bounded weighted SwiGLU with training-parity rounding.
+    """Weighted SwiGLU that matches training bit for bit.
 
-    The per-element instruction sequence is copied VERBATIM from Inductor's
-    emitted Triton for the training fused weighted-swiglu
-    (bf16 -> fp32 silu(gate) * up * prob -> bf16, single final rounding), so a
-    token's activation bits match the training forward exactly. Elementwise
-    kernels have no cross-element reduction, so only the per-element sequence
-    determines bits; the schedule below is a persistent 1D grid (static launch,
-    CUDA-graph-safe) striding while xoffset < a DEVICE element bound
-    (= valid_tokens * topk * HALF_N — the live prefix of the flat token-major
-    layout). Rows beyond the bound are neither read nor written.
+    Each element is computed the same way as training's Triton SwiGLU:
+    gate * sigmoid(gate) * up * prob in fp32, rounded once to bf16. The kernel
+    only touches the valid prefix of the buffer (valid_tokens * topk * HALF_N
+    elements, read from the device), so it is safe inside a CUDA graph.
     """
     xbound = tl.load(bound_ptr)
     num_progs = tl.num_programs(0)
@@ -224,21 +205,10 @@ def _weighted_silu_mul_bounded_kernel(
         xmask = (xindex < xbound) & (xindex < xnumel)
         x0 = xindex % HALF_N
         x1 = xindex // HALF_N
-        tmp0 = tl.load(in_ptr0 + (x0 + 2 * HALF_N * x1), xmask).to(tl.float32)
-        tmp8 = tl.load(in_ptr0 + (HALF_N + x0 + 2 * HALF_N * x1), xmask).to(tl.float32)
-        tmp11 = tl.load(in_ptr1 + (x1), xmask, eviction_policy='evict_last')
-        tmp1 = tmp0.to(tl.float32)
-        tmp2 = -tmp1
-        tmp3 = libdevice.exp(tmp2)
-        tmp4 = tl.full([1], 1.0, tl.float32)
-        tmp5 = tmp3 + tmp4
-        tmp6 = tmp1 / tmp5
-        tmp7 = tmp6.to(tl.float32)
-        tmp9 = tmp7 * tmp8
-        tmp10 = tmp9.to(tl.float32)
-        tmp12 = tmp10 * tmp11
-        tmp13 = tmp12.to(tl.float32)
-        tl.store(out_ptr0 + xindex, tmp13, xmask)
+        gate = tl.load(in_ptr0 + (x0 + 2 * HALF_N * x1), xmask).to(tl.float32)
+        up = tl.load(in_ptr0 + (HALF_N + x0 + 2 * HALF_N * x1), xmask).to(tl.float32)
+        prob = tl.load(in_ptr1 + (x1), xmask, eviction_policy='evict_last')
+        tl.store(out_ptr0 + xindex, gate * tl.sigmoid(gate) * up * prob, xmask)
         xoffset += num_progs * XBLOCK
 
 
@@ -309,6 +279,23 @@ def squared_relu_with_probs(
         NUM_BLOCKS=num_blocks,
     )
     return out
+
+
+@triton.jit
+def _peer_rows_tree(
+    buffer_ptrs, input_byte_offset, row_offsets, mask, START: tl.constexpr, N: tl.constexpr
+):
+    """Pairwise fp32 tree over the rows of peers [START, START + N), unrolled at compile time."""
+    if N == 1:
+        peer_base = tl.load(buffer_ptrs + START).to(tl.pointer_type(tl.uint8))
+        peer_ptr = (peer_base + input_byte_offset).to(tl.pointer_type(tl.float32))
+        acc = tl.load(peer_ptr + row_offsets, mask=mask, other=0.0)
+    else:
+        acc = _peer_rows_tree(buffer_ptrs, input_byte_offset, row_offsets, mask, START, N // 2)
+        acc = acc + _peer_rows_tree(
+            buffer_ptrs, input_byte_offset, row_offsets, mask, START + N // 2, N // 2
+        )
+    return acc
 
 
 @triton.jit
@@ -449,8 +436,10 @@ def _ordered_reduce_scatter_v_kernel(
     BLOCK_SIZE: tl.constexpr,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    PAIRWISE_TREE: tl.constexpr,
 ):
-    """Reduce peer rows with an explicit rank-order FP32 sum."""
+    """Reduce peer rows with an explicit rank-order FP32 sum (PAIRWISE_TREE: a pairwise
+    tree in rank order, (r0 + r1) + (r2 + r3), the top of the EP-invariant combine tree)."""
     pid = tl.program_id(axis=0)
 
     ep_max_tokens = tl.load(ep_max_tokens_ptr)
@@ -477,15 +466,24 @@ def _ordered_reduce_scatter_v_kernel(
         for channel_offset in range(0, HIDDEN_SIZE, BLOCK_SIZE):
             offsets = channel_offset + tid
             mask = offsets < HIDDEN_SIZE
-            acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
-
-            for src_rank in tl.range(0, WORLD_SIZE):
-                peer_base = tl.load(buffer_ptrs + src_rank).to(tl.pointer_type(tl.uint8))
-                peer_ptr = (peer_base + input_byte_offset).to(tl.pointer_type(tl.float32))
-                values = tl.load(
-                    peer_ptr + global_token * HIDDEN_SIZE + offsets, mask=mask, other=0.0
+            if PAIRWISE_TREE:
+                acc = _peer_rows_tree(
+                    buffer_ptrs,
+                    input_byte_offset,
+                    global_token * HIDDEN_SIZE + offsets,
+                    mask,
+                    0,
+                    WORLD_SIZE,
                 )
-                acc += values
+            else:
+                acc = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
+                for src_rank in tl.range(0, WORLD_SIZE):
+                    peer_base = tl.load(buffer_ptrs + src_rank).to(tl.pointer_type(tl.uint8))
+                    peer_ptr = (peer_base + input_byte_offset).to(tl.pointer_type(tl.float32))
+                    values = tl.load(
+                        peer_ptr + global_token * HIDDEN_SIZE + offsets, mask=mask, other=0.0
+                    )
+                    acc += values
 
             tl.store(local_ptr + token_offset * HIDDEN_SIZE + offsets, acc, mask=mask)
 
@@ -498,9 +496,14 @@ def ordered_reduce_scatter_v(
     ep_max_tokens: torch.Tensor,
     per_rank_max_tokens: int,
     input_byte_offset: int = 0,
+    pairwise_tree: bool = False,
     **kwargs,
 ) -> torch.Tensor:
-    """Reduce-scatter variable token rows with a fixed FP32 rank order."""
+    """Reduce-scatter variable token rows with a fixed FP32 rank order.
+
+    ``pairwise_tree`` adds the rank rows as a pairwise tree in rank order instead of a
+    chain (``moe_ep_invariant_combine``; needs a power-of-two world size).
+    """
     assert HAVE_TRITON, "Triton is required for ordered_reduce_scatter_v."
     assert (
         output_tensor.ndim == 2 and input_tensor.ndim == 2
@@ -521,6 +524,10 @@ def ordered_reduce_scatter_v(
     assert (
         input_tensor.shape[1] == hidden_size
     ), f"input and output hidden_size mismatch: {input_tensor.shape[1]} vs {hidden_size}"
+    world_size = symm_mem_hdl.world_size
+    assert (
+        not pairwise_tree or world_size & (world_size - 1) == 0
+    ), "pairwise_tree requires a power-of-two world size"
 
     # Do not autotune the number of blocks with Triton: every rank must launch the same grid
     # of at most max_num_blocks blocks, or the barrier overflows the signal pad or hangs.
@@ -543,76 +550,7 @@ def ordered_reduce_scatter_v(
         BLOCK_SIZE=block_size,
         RANK=symm_mem_hdl.rank,
         WORLD_SIZE=symm_mem_hdl.world_size,
+        PAIRWISE_TREE=pairwise_tree,
         num_warps=num_warps,
     )
     return output_tensor
-
-
-@triton.jit
-def _unpermute_tokens_in_expert_order_kernel(
-    expert_out_ptr,  # [output_size, hidden_dim] bf16 expert outputs
-    inverse_map_ptr,  # [num_tokens, num_local_experts] permuted row or -1
-    valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens
-    output_ptr,  # [num_tokens, hidden_dim] fp32 output buffer
-    hidden_dim,
-    num_tokens,
-    num_local_experts: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    NUM_PROGRAMS: tl.constexpr,
-):
-    """Token-local batch-invariant unpermute.
-
-    Each program owns a strided set of output tokens and one hidden tile. Contributions
-    are accumulated by increasing local expert id, avoiding atomic-add order, in fp64
-    and rounded once to the fp32 rank partial, as training's batch-invariant
-    unpermute does. An fp32 accumulator drops small contributions next to a large one.
-    The fixed grid walks only the valid tokens (read on device), so the work scales with
-    the live tokens rather than the worst-case buffer while staying CUDA-graph safe.
-    """
-    pid = tl.program_id(0)
-    block_h = tl.program_id(1)
-    valid_tokens = tl.load(valid_tokens_ptr)
-    offsets = block_h * BLOCK_H + tl.arange(0, BLOCK_H)
-    mask_h = offsets < hidden_dim
-
-    for tok in tl.range(pid, tl.minimum(valid_tokens, num_tokens), NUM_PROGRAMS):
-        tok_i64 = tok.to(tl.int64)
-        acc = tl.zeros([BLOCK_H], dtype=tl.float64)
-        for lid in tl.range(0, num_local_experts):
-            pos = tl.load(inverse_map_ptr + tok_i64 * num_local_experts + lid)
-            if pos >= 0:
-                pos_i64 = pos.to(tl.int64)
-                vals = tl.load(expert_out_ptr + pos_i64 * hidden_dim + offsets, mask=mask_h).to(
-                    tl.float64
-                )
-                acc += vals
-        tl.store(output_ptr + tok_i64 * hidden_dim + offsets, acc.to(tl.float32), mask=mask_h)
-
-
-def unpermute_tokens_in_expert_order(
-    expert_output: torch.Tensor,
-    inverse_map: torch.Tensor,
-    valid_tokens: torch.Tensor,
-    out: Optional[torch.Tensor],
-) -> torch.Tensor:
-    """Reduce local expert contributions token-by-token in fixed expert order."""
-    _, hidden_dim = expert_output.shape
-    num_tokens, num_local_experts = inverse_map.shape
-    if out is None:
-        out = torch.empty(num_tokens, hidden_dim, dtype=torch.float32, device=expert_output.device)
-
-    BLOCK_H = min(triton.next_power_of_2(hidden_dim), 1024)
-    num_programs = max(1, min(num_tokens, 1024))
-    grid = (num_programs, triton.cdiv(hidden_dim, BLOCK_H))
-    _unpermute_tokens_in_expert_order_kernel[grid](
-        expert_output,
-        inverse_map,
-        valid_tokens,
-        out,
-        hidden_dim,
-        num_tokens,
-        num_local_experts,
-        BLOCK_H=BLOCK_H,
-        NUM_PROGRAMS=num_programs,
-    )
-    return out
