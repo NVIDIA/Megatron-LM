@@ -76,24 +76,17 @@ class YarnRotaryEmbedding(RotaryEmbedding):
         self.mscale_all_dim = mscale_all_dim
         self.correction_range_round_to_int = correction_range_round_to_int
 
-        # Keep the tiny frequency vectors on GPU when CUDA is available (matching prior
-        # eager init) so zero-warmup CUDA-graph capture never hits a blocking H2D copy,
-        # while keeping cos/sin tables lazy.
-        freq_device = torch.cuda.current_device() if torch.cuda.is_available() else 'cpu'
+        device = 'cpu' if use_cpu_initialization else torch.cuda.current_device()
 
-        with torch.inference_mode(False), torch.device(freq_device):
+        with torch.inference_mode(False), torch.device(device):
             self.inv_freq_extra = 1.0 / (
                 self.rotary_base
-                ** (
-                    torch.arange(0, self.dim, 2, dtype=torch.float32, device=freq_device) / self.dim
-                )
+                ** (torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim)
             )
             self.inv_freq_inter = 1.0 / (
                 self.scaling_factor
                 * self.rotary_base
-                ** (
-                    torch.arange(0, self.dim, 2, dtype=torch.float32, device=freq_device) / self.dim
-                )
+                ** (torch.arange(0, self.dim, 2, dtype=torch.float32, device=device) / self.dim)
             )
             super().__init__(
                 kv_channels=kv_channels,
