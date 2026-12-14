@@ -142,6 +142,7 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         embedding_lr_multiplier=args.engram_embedding_lr_multiplier,
         embedding_weight_decay=args.engram_embedding_weight_decay,
         freeze_embedding=getattr(args, "engram_freeze_embedding", False),
+        parallel_size=getattr(args, "engram_parallel_size", None),
     )
     packed_sequences = _validate_packed_sequence_args(args)
     validate_engram_training_config(
