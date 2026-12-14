@@ -122,6 +122,15 @@ class DirectHFSFTDatasetConfig(DatasetConfig):
         # longest example in the current microbatch. Keep standalone builders unchanged.
         return DirectHFSFTDatasetBuilder(replace(self, pad_to_max_length=True)).build(context)
 
+    def collate_batch(self, dataset: Any, samples: list) -> Any:
+        """Apply the same attention-mask selection as Bridge's GPT and VLM steps."""
+        batch = super().collate_batch(dataset, samples)
+        if self.skip_getting_attention_mask_from_dataset:
+            # HF's 2D padding mask is not a native causal attention mask.
+            # Mask-dependent VLM/custom recipes explicitly retain it with False.
+            batch["attention_mask"] = None
+        return batch
+
     def validate(self) -> None:
         """Validate declarative source and dataset settings."""
         if self.seq_length <= 0:

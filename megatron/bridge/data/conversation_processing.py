@@ -689,8 +689,10 @@ def is_text_only_chat_example(example: Mapping[str, Any]) -> bool:
         "audio_path",
         "audio_paths",
     )
-    if any(example.get(key) is not None for key in top_level_media_keys):
-        return False
+    for key in top_level_media_keys:
+        value = example.get(key)
+        if value is not None and not (isinstance(value, list) and not value):
+            return False
     try:
         conversation = normalize_chat_conversation(example)
     except ValueError:

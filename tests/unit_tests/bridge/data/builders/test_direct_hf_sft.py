@@ -7,12 +7,16 @@ from collections import Counter
 from types import SimpleNamespace
 
 import pytest
+import torch
 from datasets import Dataset  # type: ignore[import-untyped]
 
 from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
 from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.utils import attention_mask_func
 from megatron.training.config import DataConfig, DataloaderConfig
 from megatron.training.datasets import data_samplers
 from megatron.training.datasets.providers import build_gpt_datasets
@@ -24,7 +28,10 @@ def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_k
     from transformers import PreTrainedTokenizerFast
 
     from megatron.bridge.data.base import DatasetBuildContext
-    from megatron.bridge.data.conversation_processing import get_processor_tokenizer
+    from megatron.bridge.data.conversation_processing import (
+        get_processor_tokenizer,
+        is_text_only_chat_example,
+    )
     from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
 
     template = (
@@ -66,6 +73,10 @@ def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_k
         {"messages": conversation, "tools": []},
         {"messages": conversation, "tools": tool_schema},
     ]
+    if template_kind == "named":
+        rows[0].update(images=[], videos=[], audio_paths=[])
+        assert is_text_only_chat_example(rows[0])
+        assert not is_text_only_chat_example({**rows[0], "images": ["image.png"]})
     source = tmp_path / "chat.jsonl"
     source.write_text("\n".join(map(json.dumps, rows)) + "\n")
     config = DirectHFSFTDatasetConfig(
@@ -78,6 +89,26 @@ def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_k
     )
     train, _, _ = config.build_datasets(DatasetBuildContext(3, 0, 0, tokenizer=wrapper))
     batch = config.collate_batch(train, [train[index] for index in range(3)])
+    softmax = FusedScaleMaskSoftmax(
+        input_in_fp16=False,
+        input_in_bf16=False,
+        attn_mask_type=AttnMaskType.causal,
+        scaled_masked_softmax_fusion=False,
+        mask_func=attention_mask_func,
+        softmax_in_fp32=True,
+        scale=None,
+    )
+    scores = torch.zeros(3, 1, 8, 8, device="cuda")
+    mask = batch.get("attention_mask")
+    probabilities = softmax(scores, None if mask is None else mask.cuda())
+    expected_causal = torch.ones(8, 8, device="cuda").tril()
+    expected_causal /= expected_causal.sum(dim=-1, keepdim=True)
+    torch.testing.assert_close(probabilities, expected_causal.expand_as(probabilities))
+    samples = [train[index] for index in range(3)]
+    standalone_mask = train.collate_fn(samples)["attention_mask"]
+    assert standalone_mask.dtype == torch.long and standalone_mask.shape == (3, 8)
+    config.skip_getting_attention_mask_from_dataset = False
+    assert torch.equal(config.collate_batch(train, samples)["attention_mask"], standalone_mask)
     raw = get_processor_tokenizer(wrapper)
     for index, row in enumerate(rows):
         expected = raw.apply_chat_template(

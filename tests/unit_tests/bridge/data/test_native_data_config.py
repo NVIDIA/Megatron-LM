@@ -429,6 +429,7 @@ def test_short_native_batches_broadcast_and_flatten(tmp_path, packed):
         is_pipeline_last_stage=True,
     )
     assert torch.equal(transmitted["tokens"].cpu(), batch["tokens"])
+    assert transmitted["attention_mask"] is None
     flattened = flatten_batch_for_packed_sequences(transmitted)
     assert flattened["tokens"].shape == ((1, mbs * width) if packed else (mbs, width))
     if packed:
