@@ -273,11 +273,19 @@ REFUSALS = [
         ValueError,
         "the rotary table covers 228 positions",
     ),
-    # The router refuses a contiguous linear_cp_layout itself, at context-parallel size 2.
+    # The router refuses a contiguous global_cp_layout itself, at context-parallel size 2.
     case(
         "router_contiguous_cp2",
-        Row(pattern="E*-*", mode="bf16", cp=2, config=dict(MOE, linear_cp_layout="contiguous")),
+        Row(pattern="E*-*", mode="bf16", cp=2, config=dict(MOE, global_cp_layout="contiguous")),
         dict(layer=TopKRouter),
+        NotImplementedError,
+        "shared-prefix routing does not support the contiguous context-parallel layout",
+    ),
+    # The same refusal for a pack that says its rows are contiguous.
+    case(
+        "router_pack_contiguous_cp2",
+        Row(pattern="E*-*", mode="bf16", cp=2, config=MOE),
+        dict(layer=TopKRouter, pack=dict(cp_partition_mode="contiguous")),
         NotImplementedError,
         "shared-prefix routing does not support the contiguous context-parallel layout",
     ),

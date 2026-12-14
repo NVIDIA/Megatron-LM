@@ -1593,7 +1593,13 @@ class TopKRouter(Router):
                 # A batch can carry a context-parallel size of its own.
                 (
                     cp_size > 1
-                    and "contiguous" in (config.attention_cp_layout, config.linear_cp_layout),
+                    and "contiguous"
+                    in (
+                        config.attention_cp_layout,
+                        config.linear_attention_cp_layout,
+                        config.global_cp_layout,
+                        packed_seq_params.cp_partition_mode,
+                    ),
                     "the contiguous context-parallel layout",
                 ),
                 (capturing_cuda_graph(), "CUDA graphs"),
