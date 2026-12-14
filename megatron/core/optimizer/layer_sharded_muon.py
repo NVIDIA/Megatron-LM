@@ -342,7 +342,7 @@ class LayerShardedMuon(TensorParallelMuon):
             buffers of all groups are live at once -- lower ``ns_batch_size`` or set
             this to False if that pushes peak memory too high. No effect with fewer
             than two param groups or without CUDA. Requires the groups' domains to
-            be disjoint; groups sharing a (gtp_remat, tp) domain are automatically
+            be disjoint; groups sharing either GTP rematerialization or TP communicators are automatically
             serialized (NCCL forbids concurrent collectives on one communicator).
         All other args: same as :class:`TensorParallelMuon`. In particular
             ``split_qkv`` / ``is_qkv_fn`` / ``qkv_split_shapes``, ``tp_mode`` and
@@ -576,7 +576,7 @@ class LayerShardedMuon(TensorParallelMuon):
 
         Concurrency requires the groups' communication domains to be disjoint:
         NCCL serializes collectives per communicator, so two param groups
-        sharing a (gtp_remat, tp) domain (e.g. two dense groups produced by a
+        sharing either GTP rematerialization or TP communicators (e.g. two dense groups produced by a
         per-layer lr override) issuing collectives from different streams can
         interleave and deadlock. Such configurations fall back to serialized
         execution (bitwise-neutral, see the concurrent_groups docstring).
@@ -585,22 +585,26 @@ class LayerShardedMuon(TensorParallelMuon):
             return None
         if not torch.cuda.is_available():
             return None
-        domain_keys = []
+        seen_pg_ids: set[int] = set()
         for group_index in range(len(self.param_groups)):
             pgs = self._group_process_groups.get(group_index, (self.gtp_remat_group, self.tp_group))
-            domain_keys.append((id(pgs[0]), id(pgs[1])))
-        if len(set(domain_keys)) != len(domain_keys):
-            if not self._warned_shared_domain:
-                self._warned_shared_domain = True
-                log_single_rank(
-                    logger,
-                    logging.INFO,
-                    "LayerShardedMuon: param groups share a (gtp_remat, tp) "
-                    "communication domain; serializing groups instead of running "
-                    "them on concurrent streams (NCCL requires per-communicator "
-                    "serialization). Results are unaffected.",
-                )
-            return None
+            # Check individual non-trivial communicators rather than (gtp, tp) tuples:
+            # two groups sharing either axis (e.g. shared tp_group with distinct
+            # gtp_remat groups) still issue collectives on the same NCCL communicator.
+            group_pg_ids = {id(pg) for pg in pgs if pg is not None and get_pg_size(pg) > 1}
+            if seen_pg_ids & group_pg_ids:
+                if not self._warned_shared_domain:
+                    self._warned_shared_domain = True
+                    log_single_rank(
+                        logger,
+                        logging.INFO,
+                        "LayerShardedMuon: param groups share a multi-rank "
+                        "communicator; serializing groups instead of running "
+                        "them on concurrent streams (NCCL requires per-communicator "
+                        "serialization). Results are unaffected.",
+                    )
+                return None
+            seen_pg_ids.update(group_pg_ids)
         if self._group_streams is None or len(self._group_streams) != len(self.param_groups):
             self._group_streams = [torch.cuda.Stream() for _ in self.param_groups]
         return self._group_streams
