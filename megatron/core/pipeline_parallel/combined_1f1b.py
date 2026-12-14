@@ -15,7 +15,6 @@ from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.pipeline_parallel.utils import (
     AbstractSchedulePlan,
     ScheduleNode,
-    ScheduleNodeInputWrapper,
     get_comp_stream,
     set_streams,
 )
@@ -23,36 +22,6 @@ from megatron.core.utils import get_attr_wrapped_model
 
 # Types
 Shape = Union[List[int], torch.Size]
-
-
-def _release_tensor_storage(tensors):
-    """Release tensor storage after all backward users are done.
-
-    Supports flat or nested ``dict``/``list``/``tuple`` containers. Storage-free
-    ``ScheduleNodeInputWrapper`` leaves and non-differentiable tensors are
-    skipped so caller-owned or logging-retained tensors are never invalidated.
-    """
-    if tensors is None:
-        return
-
-    if isinstance(tensors, torch.Tensor):
-        if (
-            not isinstance(tensors, ScheduleNodeInputWrapper)
-            and tensors.is_cuda
-            and tensors.requires_grad
-        ):
-            tensors.record_stream(torch.cuda.current_stream())
-            tensors.untyped_storage().resize_(0)
-        return
-
-    if isinstance(tensors, dict):
-        for value in tensors.values():
-            _release_tensor_storage(value)
-        return
-
-    if isinstance(tensors, (list, tuple)):
-        for item in tensors:
-            _release_tensor_storage(item)
 
 
 def combined_1f1b_schedule_for_no_pipelining(
@@ -448,7 +417,6 @@ def combined_forward_backward_step(
     # backward preprocess, the same as the backward_step()
     unwrap_input_tensor_grad = False
     b_schedule_plan = None
-    loss_node_inputs_to_release = None
     if b_model is not None:
         # Retain the grad on the input_tensor.
         if not isinstance(b_input_tensor, list):
@@ -476,7 +444,6 @@ def combined_forward_backward_step(
             # Backward pass for loss function
             torch.autograd.backward(b_output_tensor[0], grad_tensors=b_output_tensor_grad[0])
             b_output_tensor_grad[0] = loss_node.get_grad()
-            loss_node_inputs_to_release = loss_node.inputs
             loss_node._release_state()
 
     # If fp8_recipe is delayed, wrap the entire pass with get_fp8_context(),
@@ -500,8 +467,6 @@ def combined_forward_backward_step(
             post_forward=post_forward,
             post_backward=post_backward,
         )
-    _release_tensor_storage(loss_node_inputs_to_release)
-    loss_node_inputs_to_release = None
 
     # forward post process
     num_tokens = None

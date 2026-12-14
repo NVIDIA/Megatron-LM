@@ -3,6 +3,7 @@
 import logging
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, nullcontext
+from dataclasses import is_dataclass
 from typing import Callable, Optional
 
 import torch
@@ -301,7 +302,8 @@ def _prepare_structured_input(value, stream, free_input, *, allow_non_tensor_lea
             real_items.append(real_item)
             grad_items.append(grad_item)
         return _rebuild_tuple(value, real_items), _rebuild_tuple(value, grad_items)
-    if allow_non_tensor_leaf:
+    # Dataclasses can hide tensor leaves whose autograd edges would bypass this node.
+    if allow_non_tensor_leaf and not is_dataclass(value):
         return value, None
     raise TypeError(
         "ScheduleNode inputs must be tensors, None, or nested dict/list/tuple containers, "
@@ -338,6 +340,15 @@ def _extract_output_edges(value):
     if isinstance(value, tuple):
         return _rebuild_tuple(value, (_extract_output_edges(item) for item in value))
     return None
+
+
+def _has_output_edge(edges):
+    """Check for differentiable leaves when no incoming gradient was supplied."""
+    if isinstance(edges, GradientEdge):
+        return True
+    if isinstance(edges, dict):
+        edges = edges.values()
+    return edges is not None and any(_has_output_edge(edge) for edge in edges)
 
 
 def _collect_structured_backward_pairs(edges, grads, pairs):
@@ -586,6 +597,10 @@ class ScheduleNode:
                     backward_pairs.append((edge, grad))
                 else:
                     _collect_structured_backward_pairs(edge, grad, backward_pairs)
+            if not backward_pairs and _has_output_edge(output_edges):
+                raise RuntimeError(
+                    "No gradient supplied for any differentiable ScheduleNode output"
+                )
             backward_edges = tuple(edge for edge, _ in backward_pairs)
             backward_grads = tuple(grad for _, grad in backward_pairs)
             grads_to_record = self.backward_func(backward_edges, backward_grads)

@@ -298,7 +298,7 @@ def conversion_helper(val, conversion):
         return conversion(val)
     rtn = [conversion_helper(v, conversion) for v in val]
     if isinstance(val, tuple):
-        rtn = tuple(rtn)
+        rtn = type(val)(*rtn) if hasattr(val, "_fields") else tuple(rtn)
     return rtn
 
 

@@ -4,6 +4,7 @@ import gc
 import weakref
 from collections import namedtuple
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import pytest
 import torch
@@ -11,10 +12,7 @@ import torch.nn.functional as F
 
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
-from megatron.core.pipeline_parallel.combined_1f1b import (
-    _release_tensor_storage,
-    combined_1f1b_schedule_for_no_pipelining,
-)
+from megatron.core.pipeline_parallel.combined_1f1b import combined_1f1b_schedule_for_no_pipelining
 from megatron.core.pipeline_parallel.schedules import (
     forward_backward_no_pipelining,
     forward_backward_pipelining_with_interleaving,
@@ -113,6 +111,8 @@ def _make_logprob_entropy_processor(return_kind):
                 "caller_mask": kwargs["loss_mask"],
                 "meta": {"kind": "verl", "seq_len": token_logprobs.shape[-1]},
             }
+        if return_kind == "namedtuple":
+            return _NamedOutputs(token_logprobs.bfloat16(), entropy.bfloat16())
         if return_kind == "tuple":
             return (token_logprobs, entropy)
         if return_kind == "list":
@@ -137,6 +137,9 @@ def _make_loss_func(return_kind, loss_mask):
             assert model_output["meta"]["kind"] == "verl"
             assert model_output["caller_mask"] is not None
             per_token = -model_output["log_probs"] - 0.05 * model_output["entropy"]
+        elif return_kind == "namedtuple":
+            assert model_output.log_probs.dtype == model_output.entropy.dtype == torch.float32
+            per_token = -model_output.log_probs - 0.05 * model_output.entropy
         elif return_kind == "tuple":
             assert isinstance(model_output, tuple) and len(model_output) == 2
             log_probs, entropy = model_output
@@ -222,10 +225,8 @@ def test_schedule_node_structured_dict_unused_and_nondiff_leaves():
     assert grad_dict["caller_mask"] is None
     assert grad_dict["meta"] is None
 
-    saved_for_release = loss_node.inputs
     loss_node._release_state()
     x_grad = prod_node.backward(grad_dict)
-    _release_tensor_storage(saved_for_release)
 
     assert torch.allclose(loss, ref_loss)
     assert torch.allclose(x_grad, ref_x.grad)
@@ -314,6 +315,19 @@ def test_schedule_node_structured_no_grad_validation_and_device_lookup():
     bad_node = _TestScheduleNode(lambda obj: obj.tensor, stream=stream, event=None)
     with pytest.raises(TypeError, match="ScheduleNode inputs must be tensors"):
         bad_node.forward((_OpaqueOutput(x),))
+
+    @dataclass
+    class Extra:
+        entropy: torch.Tensor
+
+    with pytest.raises(TypeError, match="ScheduleNode inputs must be tensors"):
+        bad_node.forward({"log_probs": x, "extra": Extra(x * 2)})
+
+    # Partial gradients may be absent, but silently losing every edge breaks training.
+    node = _TestScheduleNode(lambda t: t * 2, stream=stream, event=None)
+    node.forward(x)
+    with pytest.raises(RuntimeError, match="No gradient supplied"):
+        node.backward(None)
 
     # Mismatched dict keys in backward raises ValueError.
     dict_node = _TestScheduleNode(lambda t: {"a": t * 2.0, "b": t * 3.0}, stream=stream, event=None)
@@ -415,7 +429,7 @@ def test_structured_microbatch_outputs_not_retained_past_consumption():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Combined 1F1B requires CUDA")
-@pytest.mark.parametrize("return_kind", ["dict", "tuple", "list", "nested", "tensor"])
+@pytest.mark.parametrize("return_kind", ["dict", "tuple", "namedtuple", "list", "nested", "tensor"])
 def test_combined_1f1b_gpt_structured_output_parity(return_kind):
     """Combined 1F1B matches ordinary forward/backward for structured output processors."""
     Utils.initialize_model_parallel(1, 1)
