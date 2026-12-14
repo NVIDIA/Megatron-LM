@@ -46,6 +46,7 @@ from tests.unit_tests.inference.engines.ssm_test_helpers import (
 from tests.unit_tests.inference.engines.test_dynamic_engine import (
     DynamicInferenceEngineTestBase,
     reset_rounder,
+    run_paused_behind_stalled_chunked_prefill,
     set_rounder,
     skip_if_mamba_sequence_packing_not_available,
 )
@@ -187,6 +188,44 @@ class TestDynamicInferenceEngineParallel(DynamicInferenceEngineTestBase):
         assert all(
             len(request.generated_log_probs) == len(request.generated_tokens)
             for request in env.requests
+        )
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        ("model_provider", "async_sched_mode"),
+        [
+            pytest.param("gpt", AsyncScheduleMode.ASYNC, id="gpt-async"),
+            pytest.param("gpt", AsyncScheduleMode.LEGACY, id="gpt-legacy"),
+            pytest.param("hybrid", AsyncScheduleMode.ASYNC, id="hybrid-async"),
+        ],
+    )
+    @torch.inference_mode()
+    def test_paused_requests_behind_stalled_chunked_prefill_expert_parallel(
+        self, model_provider, async_sched_mode
+    ):
+        """EP=2 run of `run_paused_behind_stalled_chunked_prefill` on both ranks.
+
+        Both ranks hold the same requests, so they reach the stall on the same step. With
+        async scheduling, a rank whose batch has no active request runs the dummy base
+        forward to join its peers' MoE collectives; with paused requests resident that dummy
+        forward used to fail, and for a hybrid model every recurrent-state slot was held by
+        the paused requests and the chunked prefill (max_requests = 3).
+        """
+        skip_if_mamba_sequence_packing_not_available(model_provider)
+        if int(os.environ.get("WORLD_SIZE", "1")) < 2:
+            pytest.skip("Test requires at least 2 GPUs")
+
+        run_paused_behind_stalled_chunked_prefill(
+            self,
+            mock_forward=False,
+            model_provider=model_provider,
+            expert_model_parallel_size=2,
+            async_sched_mode=async_sched_mode,
+            context_max_requests=3,
+            offset_sampling_seed_by_dp_rank=False,
         )
 
     @pytest.mark.internal

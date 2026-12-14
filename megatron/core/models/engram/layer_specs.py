@@ -34,13 +34,21 @@ def _attach_to_layer_spec(layer_spec: ModuleSpec, engram_spec: ModuleSpec) -> No
 
 def hybrid_layer_types(hybrid_layer_pattern: str | None) -> list[str]:
     """Return the hybrid pattern's ordered layer-type symbols, one per global layer."""
-    from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, parse_hybrid_pattern
+    from megatron.core.models.hybrid.hybrid_layer_allocation import (
+        HybridLayerPattern,
+        Symbols,
+        parse_hybrid_pattern,
+    )
 
     main_pattern = parse_hybrid_pattern(hybrid_layer_pattern).main_pattern
     if not main_pattern:
         raise ValueError("Engram requires --hybrid-layer-pattern to place its memory layers.")
-    # Pipe symbols are pipeline-stage boundaries, not layers, so they must not shift numbering.
-    return [symbol for symbol in main_pattern if symbol != Symbols.PIPE]
+    # Memory IDs count physical layers across pipeline stages and schedule groups.
+    return [
+        symbol
+        for segment in main_pattern.split(Symbols.PIPE)
+        for symbol in HybridLayerPattern.parse(segment).layers
+    ]
 
 
 def apply_engram_to_hybrid_stack_spec(
