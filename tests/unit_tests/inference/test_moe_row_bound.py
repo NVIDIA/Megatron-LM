@@ -33,25 +33,23 @@ class TestRowBound:
     @pytest.mark.parametrize("n_used,valid", [(0, 0), (5, 3), (1500, 700)])
     def test_unpermute_leaves_rows_beyond_valid_untouched(self, n_used, valid):
         torch.manual_seed(1)
-        height, num_tokens, hidden = 6000, 2048, 64
+        height, num_tokens, hidden, topk = 6000, 2048, 64, 2
         expert_output = torch.randn(height, hidden, device="cuda", dtype=torch.bfloat16)
         probs = torch.rand(height, device="cuda", dtype=torch.float32)
-        permutation_map = torch.full((height,), -1, dtype=torch.int32, device="cuda")
-        if valid:
-            permutation_map[:n_used] = torch.randint(0, valid, (n_used,), device="cuda").int()
-            permutation_map[:n_used:7] = -1
-        # Rows past n_used point at real tokens: reading them would corrupt the output.
-        permutation_map[n_used:] = 0
+        # Live tokens gather up to topk of the first n_used rows; -1 marks a non-local slot.
+        slot_map = torch.full((num_tokens, topk), -1, dtype=torch.int32, device="cuda")
+        if valid and n_used:
+            slot_map[:valid] = torch.randint(0, n_used, (valid, topk), device="cuda").int()
+            slot_map[:valid:5, 1] = -1
+        # Slots of tokens past valid point at real rows: writing them would be visible.
+        slot_map[valid:] = 0
         out = torch.full((num_tokens, hidden), SENTINEL, device="cuda", dtype=torch.float32)
-        unpermute_tokens(
-            expert_output, probs, permutation_map, num_tokens, _scalar(n_used), _scalar(valid), out
-        )
+        unpermute_tokens(expert_output, probs, slot_map, _scalar(valid), out)
 
         expected = torch.zeros(valid, hidden, device="cuda", dtype=torch.float32)
-        live = permutation_map[:n_used] >= 0
-        rows = torch.arange(n_used, device="cuda")[live]
-        expected.index_add_(
-            0, permutation_map[rows].long(), expert_output[rows].float() * probs[rows, None]
-        )
+        for k in range(topk):
+            rows = slot_map[:valid, k].long()
+            live = rows >= 0
+            expected[live] += expert_output[rows[live]].float() * probs[rows[live], None]
         torch.testing.assert_close(out[:valid], expected, atol=1e-5, rtol=1e-5)
         assert torch.all(out[valid:] == SENTINEL)
