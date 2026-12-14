@@ -191,8 +191,8 @@ class Gemma4ModelBuilder(GPTModelBuilder):
                 setattr(model_config, name, value)
 
         config = model_config.transformer
+        model_pg_collection = getattr(model, "pg_collection", pg_collection)
         if hasattr(model, "embedding"):
-            model_pg_collection = getattr(model, "pg_collection", pg_collection)
             tp_group = getattr(
                 model_pg_collection, "tp", getattr(model.embedding, "tp_group", None)
             )
@@ -206,6 +206,11 @@ class Gemma4ModelBuilder(GPTModelBuilder):
                 pg_collection=model_pg_collection,
             )
 
+        cp_group = getattr(
+            model_pg_collection,
+            "cp",
+            getattr(getattr(model, "rotary_pos_emb", None), "cp_group", None),
+        )
         model.rotary_pos_emb = Gemma4RotaryEmbedding(
             kv_channels=config.kv_channels,
             rotary_percent=1.0,
@@ -217,6 +222,7 @@ class Gemma4ModelBuilder(GPTModelBuilder):
             rotary_base_local=rotary_base_local,
             global_kv_channels=config.global_head_dim,
             global_rotary_percent=config.global_rotary_percent,
+            cp_group=cp_group,
         )
 
         _install_softcapped_output_layer(model, config)
