@@ -297,6 +297,16 @@ class LanguageModule(MegatronModule):
         # The shared embedding weights need to be materialized before they are all-reduced.
         self._materialize_shared_embedding_weight()
 
+        if self.share_embeddings_and_output_weights and self.pre_process and self.post_process:
+            # When the input embedding and output projection share one weight
+            # tensor on the same pipeline stage at PP > 1 (e.g., an
+            # encoder-decoder model with decoder_pp_size == 1 or a custom
+            # pipeline layout placing both on one stage), DDP's post-acc-grad
+            # hook must still add ``weight.grad`` into ``weight.main_grad`` even
+            # after fused output-head accumulation sets
+            # ``grad_added_to_main_grad = True``.
+            self.shared_embedding_or_output_weight().zero_out_wgrad = True
+
         if (
             is_vp_first_stage(self.vp_stage, self.vp_size)
             and is_pp_first_stage(self.pp_group)
