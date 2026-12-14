@@ -26,13 +26,19 @@ def _make_mock_group(name: str, size: int):
 class TestMoEMetricsTrackerUnit:
     """Single-process unit tests for MoEMetricsTracker reduction order and PP alignment."""
 
-    def test_sync_metrics_reduces_stage_local_before_pp(self):
+    @pytest.mark.parametrize("include_cp", [False, True])
+    def test_sync_metrics_reduces_stage_local_before_pp(self, include_cp):
         tracker = MoEMetricsTracker()
         pp_group = _make_mock_group("pp", 2)
         tp_cp_group = _make_mock_group("tp_cp", 4)
         avg_group = _make_mock_group("avg", 2)
-        dp_group = _make_mock_group("dp", 2)
-        pg = ProcessGroupCollection(pp=pp_group, dp=dp_group)
+        pg = ProcessGroupCollection(
+            pp=pp_group,
+            dp=_make_mock_group("dp", 2),
+            dp_gtp_remat=_make_mock_group("dp_gtp_remat", 4),
+        )
+        if include_cp:
+            pg.dp_cp_gtp_remat = _make_mock_group("dp_cp_gtp_remat", 8)
 
         tracker.record(
             "load_balancing_loss",
@@ -65,7 +71,7 @@ class TestMoEMetricsTrackerUnit:
         assert call_order == [
             ("tp_cp", torch.distributed.ReduceOp.SUM),
             ("avg", torch.distributed.ReduceOp.AVG),
-            ("dp", torch.distributed.ReduceOp.AVG),
+            ("dp_cp_gtp_remat" if include_cp else "dp_gtp_remat", torch.distributed.ReduceOp.AVG),
             ("pp", torch.distributed.ReduceOp.SUM),
         ]
 
@@ -73,7 +79,7 @@ class TestMoEMetricsTrackerUnit:
         tracker = MoEMetricsTracker()
         pp_group = _make_mock_group("pp", 4)
         dp_group = _make_mock_group("dp", 2)
-        pg = ProcessGroupCollection(pp=pp_group, dp=dp_group)
+        pg = ProcessGroupCollection(pp=pp_group, dp_gtp_remat=dp_group)
 
         all_reduce_groups = []
 

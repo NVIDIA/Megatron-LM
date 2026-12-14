@@ -349,7 +349,7 @@ class MoEMetricsTracker:
         else:
             pp_group = pg_collection.pp
             dp_group = getattr(pg_collection, 'dp_cp_gtp_remat', None) or getattr(
-                pg_collection, 'dp', None
+                pg_collection, 'dp_gtp_remat', None
             )
         # The metric DP-average must span gtp_remat peers (they hold distinct tokens), else the
         # displayed value is a 1/gtp_remat subsample and looks noisy. Use the gtp_remat-inclusive
