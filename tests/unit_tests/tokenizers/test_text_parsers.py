@@ -531,3 +531,10 @@ def test_qwen3_coder_preserves_unknown_nonempty_function_name():
         tools=COERCION_TOOLS,
     )
     assert metadata["tool_calls"][0]["function"] == {"name": "unknown", "arguments": '{"i": "7"}'}
+
+
+@pytest.mark.parametrize("value", ["9007199254740993", "-9007199254740993", "18446744073709551615"])
+def test_qwen3_coder_preserves_integer_literals_in_number_arguments(value):
+    assert coerce("n", value) == int(value)
+    assert coerce("n", "1.25") == 1.25
+    assert coerce("n", "2e3") == 2000

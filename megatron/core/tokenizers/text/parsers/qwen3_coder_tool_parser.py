@@ -133,6 +133,11 @@ def _coerce_to_schema_type(value: str, schema_type: str | list[str]) -> Any:
             except (ValueError, TypeError):
                 continue
         if candidate == "number":
+            # An integer is also a JSON number. Preserve digits beyond float precision.
+            try:
+                return int(value)
+            except (ValueError, TypeError):
+                pass
             try:
                 parsed = float(value)
             except (ValueError, TypeError):
