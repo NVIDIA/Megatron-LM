@@ -134,10 +134,26 @@ def test_create_cuda_graphs_captures_a_commit_graph_per_bounded_moe_row_variant(
     assert engine.mtp_keys == [("mtp_commit", 8, True)]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="graph capture reads CUDA memory stats")
+def test_first_resume_of_a_suspended_start_captures_the_bounded_graphs():
+    """A start_suspended engine attaches the communicator before its first resume(), whose
+    capture of every graph includes the bounded variants."""
+    engine = _engine({DECODE: (False, True)})
+
+    with InferenceMode.active():
+        engine.create_cuda_graphs()
+
+    assert engine.captured == [(DECODE, False), (DECODE, True)]
+
+
+@pytest.mark.parametrize("suspended_start", [False, True])
 @pytest.mark.parametrize("agreed", [False, True])
-def test_attaching_the_tp_ep_communicator_captures_the_bounded_graphs(agreed):
-    """Once the replicas can agree that a step is decode-only, its graphs may bound the rows."""
+def test_attaching_the_tp_ep_communicator_captures_the_bounded_graphs(agreed, suspended_start):
+    """Once the replicas can agree that a step is decode-only, its graphs may bound the rows.
+    A start_suspended engine has no context buffers to capture with until its first resume(),
+    which captures them."""
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine._deferred_cuda_graph_capture = suspended_start
     engine.context = SimpleNamespace(set_ep_zmq_communicator=mock.Mock())
     engine.context.set_ep_zmq_communicator.side_effect = lambda communicator: setattr(
         engine.context, "moe_step_phase_is_agreed", agreed
@@ -149,7 +165,7 @@ def test_attaching_the_tp_ep_communicator_captures_the_bounded_graphs(agreed):
 
     assert engine.expert_parallel_zmq_communicator is communicator
     engine.context.set_ep_zmq_communicator.assert_called_once_with(communicator)
-    if agreed:
+    if agreed and not suspended_start:
         engine.create_cuda_graphs.assert_called_once_with(bounded_moe_rows_only=True)
     else:
         engine.create_cuda_graphs.assert_not_called()

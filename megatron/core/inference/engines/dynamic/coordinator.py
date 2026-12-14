@@ -1198,7 +1198,8 @@ class CoordinatorMixin:
         # match_graph_config() can avoid a per-step NCCL AllReduce kernel.
         if hasattr(self.context, "set_ep_zmq_communicator"):
             self.context.set_ep_zmq_communicator(communicator)
-            if self.context.moe_step_phase_is_agreed:
-                # The replicas can now agree that a step is decode-only, so its CUDA graphs may
-                # bound the MoE rows.
+            # The replicas can now agree that a step is decode-only, so its CUDA graphs may
+            # bound the MoE rows. A start_suspended engine has no context buffers yet: its first
+            # resume() restores them and then captures every graph, these included.
+            if self.context.moe_step_phase_is_agreed and not self._deferred_cuda_graph_capture:
                 self.create_cuda_graphs(bounded_moe_rows_only=True)
