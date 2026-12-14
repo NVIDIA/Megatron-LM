@@ -209,7 +209,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "softmax_scale, at KV lengths past FA4's split-KV threshold (split only on SM100/SM110). "
         "YaRN with RoPE fusion (TE fused RoPE, concentration factor squared in the softmax "
         "scale) is replayed there with and without a learnable softmax sink, and with partial "
-        "RoPE, which keeps the factor in the unfused RoPE.",
+        "RoPE, which keeps the factor in the unfused RoPE. "
+        "Local and TE CrossAttention Q/KV projections replay with sequence parallelism over "
+        "explicit TP groups distinct from the MPU groups, including input/parameter gradients.",
     ),
     KernelEntry(
         name="fused_vocab_parallel_cross_entropy",
@@ -801,7 +803,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             R + 'test_ssm_replay.py',
         ),
         kind="torch.compile",
-        notes="deterministic_mode selects torch_chunk_gated_delta_rule over FLA (recorded non-deterministic). "
+        notes="test_fla_chunkwise_cp_replays_fwd_bwd covers FLA CP2 convolution and recurrence. "
+        "deterministic_mode selects torch_chunk_gated_delta_rule over FLA (recorded non-deterministic). "
         "Dynamic-inference decode runs the Megatron forks causal_conv1d_update and "
         "fused_recurrent_gated_delta_rule_update (in-kernel gate), both replayed in "
         "test_ssm_kernels.py. Dynamic-inference prefill runs the GDP chunk scan with a single "
@@ -862,6 +865,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
         "test_optimizer_kernels.py. "
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
+    ),
+    KernelEntry(
+        name="mfsdp_v2_grad_norm",
+        sources=("megatron/core/optimizer/fully_sharded_optimizer.py",),
+        tests=(K + "test_optimizer_kernels.py",),
+        kind="dispatch",
+        notes="FullyShardedOptimizer.get_grad_norm dispatches TE multi-tensor L2 for contiguous "
+        "unreplicated FP32, BF16, and FP16 shards, one batch per dtype. The global norm is "
+        "replayed under side-stream contention.",
     ),
     KernelEntry(
         name="param_norm_constraints",
@@ -976,7 +988,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         kind="triton",
         training_path=False,
-        notes="Batch-invariant paths replay bit-exactly; the atomic default unpermute is the negative control. "
+        notes="Batch-invariant paths and the default slot-order unpermute replay bit-exactly. "
         "Ordinary vLLM MoE also covers parallel alignment, tiled slot reduction, and decode/prefill hints. "
         "ordered_reduce_scatter_v (multi-rank) is not replayed here. The BF16 expert GEMM "
         "(torch grouped_mm) is checked row-invariant in test_moe_batch_invariant.py.",
