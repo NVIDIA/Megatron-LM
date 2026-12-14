@@ -179,3 +179,19 @@ def test_kimi_plain_name_collision_fails_before_conversion(tmp_path, monkeypatch
     stream.assert_not_called()
     assert source.key_to_filename_map == original_inventory
     assert not output.exists()
+
+
+def test_kimi_plain_rename_needs_only_the_source_index(tmp_path):
+    """Packed-to-plain inventory renaming must not download or inspect original shards."""
+    index = {
+        _EXPERT + "_packed": "not-downloaded.safetensors",
+        _EXPERT + "_scale": "not-downloaded.safetensors",
+        _LEARNED: "not-downloaded.safetensors",
+    }
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+    source = SafeTensorsStateSource(tmp_path)
+    pretrained = SimpleNamespace(state=SimpleNamespace(source=source))
+    assert KimiK3Bridge().hf_source_encoding_key_renames(pretrained) == {
+        _EXPERT + "_packed": _EXPERT
+    }
+    assert {path.name for path in tmp_path.iterdir()} == {"model.safetensors.index.json"}

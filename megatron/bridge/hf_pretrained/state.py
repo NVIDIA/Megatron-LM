@@ -584,60 +584,12 @@ class SafeTensorsStateSource(StateSource):
         self._keys_cache: Optional[List[str]] = None
         self._key_to_filename_map_cache: Optional[Dict[str, str]] = None
 
-    def encoded_scale_keys(self, *, packed_weights: bool = False) -> set[str]:
-        """Return encoded scale companions, qualifying weights from local shard headers only.
-
-        Floating-weight scale pairs remain required. Packed I8/U8 weights are recognized
-        only when the caller's source codec declares them, e.g. an FP4 expert format.
-        """
-        from safetensors import safe_open
-
-        if self._resolved_path_cache is None and not Path(self.model_name_or_path).is_dir():
-            raise FileNotFoundError(
-                "Encoded scale inspection requires a local checkpoint or resolved cached shards; "
-                "it does not download tensor payloads."
-            )
-        key_map = self.key_to_filename_map
-        pairs = defaultdict(list)
-        paired_weights: set[str] = set()
-        for key in key_map:
-            if key.endswith(".scale"):
-                weight = key.removesuffix(".scale") + ".weight"
-            elif key.endswith(".weight_scale_inv"):
-                weight = key.removesuffix("_scale_inv")
-            else:
-                continue
-            if weight not in key_map:
-                continue
-            if weight in paired_weights:
-                raise ValueError(f"Ambiguous weight for source scale {key!r}.")
-            paired_weights.add(weight)
-            pairs[key_map[weight]].append((key, weight))
-        encoded: set[str] = set()
-        for filename, weights in pairs.items():
-            file_path = self.path / filename
-            if not file_path.is_file():
-                raise FileNotFoundError(
-                    f"Encoded scale inspection requires the local source shard {file_path}."
-                )
-            with safe_open(file_path, framework="pt", device="cpu") as handle:
-                for key, weight in weights:
-                    storage = handle.get_slice((self.key_prefix or "") + weight).get_dtype()
-                    if storage.startswith("F8_") or (packed_weights and storage in ("I8", "U8")):
-                        encoded.add(key)
-                    elif storage not in ("BF16", "F16", "F32", "F64"):
-                        raise ValueError(
-                            f"Unsupported source weight storage {storage!r} for {weight!r}."
-                        )
-        return encoded
-
     @staticmethod
     def _filter_source_keys(
         key_to_filename_map: Mapping[str, str] | None,
         ignored_source_key_prefixes: Iterable[str] | None,
         ignored_source_key_suffixes: Iterable[str] | None,
         *,
-        ignored_source_keys: Iterable[str] | None = None,
         source_key_renames: Mapping[str, str] | None = None,
     ) -> Dict[str, str]:
         key_to_filename_map = dict(key_to_filename_map or {})
@@ -656,20 +608,15 @@ class SafeTensorsStateSource(StateSource):
             key_to_filename_map = renamed
         if not key_to_filename_map:
             return {}
-        if (
-            not ignored_source_key_prefixes
-            and not ignored_source_key_suffixes
-            and not ignored_source_keys
-        ):
+        if not ignored_source_key_prefixes and not ignored_source_key_suffixes:
             return dict(key_to_filename_map)
 
         prefixes = tuple(ignored_source_key_prefixes or ())
         suffixes = tuple(ignored_source_key_suffixes or ())
-        ignored = set(ignored_source_keys or ())
         return {
             key: filename
             for key, filename in key_to_filename_map.items()
-            if key not in ignored and not key.startswith(prefixes) and not key.endswith(suffixes)
+            if not key.startswith(prefixes) and not key.endswith(suffixes)
         }
 
     @property
@@ -1017,7 +964,6 @@ class SafeTensorsStateSource(StateSource):
         ignored_source_key_suffixes: Iterable[str] | None = None,
         export_if_missing_from_source: Callable[[str], bool] | None = None,
         *,
-        ignored_source_keys: Iterable[str] | None = None,
         source_key_renames: Mapping[str, str] | None = None,
     ) -> Set[str]:
         """
@@ -1049,7 +995,6 @@ class SafeTensorsStateSource(StateSource):
                 source sharding map when saving.
             ignored_source_key_suffixes: Source tensor key suffixes to omit from the expected
                 source sharding map when saving.
-            ignored_source_keys: Exact source tensor names to omit from the expected sharding map.
             source_key_renames: Exact source-to-output tensor names. Renamed tensors remain
                 required by strict saving and keep their source shard assignment. The input
                 checkpoint's inventory is unchanged.
@@ -1078,7 +1023,6 @@ class SafeTensorsStateSource(StateSource):
                 ignored_source_key_prefixes=ignored_source_key_prefixes,
                 ignored_source_key_suffixes=ignored_source_key_suffixes,
                 export_if_missing_from_source=export_if_missing_from_source,
-                ignored_source_keys=ignored_source_keys,
                 source_key_renames=source_key_renames,
             )
 
@@ -1107,7 +1051,6 @@ class SafeTensorsStateSource(StateSource):
             self.key_to_filename_map,
             ignored_source_key_prefixes,
             ignored_source_key_suffixes,
-            ignored_source_keys=ignored_source_keys,
             source_key_renames=source_key_renames,
         )
         all_expected_keys = set(key_to_filename_map.keys())
@@ -1355,7 +1298,6 @@ class SafeTensorsStateSource(StateSource):
         ignored_source_key_suffixes: Iterable[str] | None = None,
         export_if_missing_from_source: Callable[[str], bool] | None = None,
         *,
-        ignored_source_keys: Iterable[str] | None = None,
         source_key_renames: Mapping[str, str] | None = None,
     ) -> Set[str]:
         is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
@@ -1389,7 +1331,6 @@ class SafeTensorsStateSource(StateSource):
             self.key_to_filename_map,
             ignored_source_key_prefixes,
             ignored_source_key_suffixes,
-            ignored_source_keys=ignored_source_keys,
             source_key_renames=source_key_renames,
         )
 

@@ -83,6 +83,20 @@ from megatron.training.utils.common_utils import get_local_rank_preinit
 
 logger = logging.getLogger(__name__)
 
+
+def _raise_hf_export_errors(error: Exception | None, context: str) -> None:
+    """Synchronize failures without replacing a local exception or its traceback."""
+    message = f"{type(error).__name__}: {error}" if error is not None else None
+    try:
+        _raise_distributed_errors(message, _world_group(), context)
+    except RuntimeError:
+        if error is None:
+            raise
+    if error is not None:
+        # Raise outside the summary handler to retain the original exception chain.
+        raise error.with_traceback(error.__traceback__)
+
+
 MegatronModelT = TypeVar("MegatronModelT", bound=MegatronModule)
 
 # Supported HuggingFace architecture suffixes for causal generation models, plus a
@@ -939,9 +953,11 @@ class AutoBridge(Generic[MegatronModelT]):
                 *Please note that this is an advanced feature and should be used with caution.
                 The tasks needs to be built with the `get_conversion_tasks` method first and
                 carefully adjust based on your needs.*
-            weight_dtype: ``"source"`` keeps the existing reference-based export;
-                ``"megatron"`` keeps converted tensor values and dtypes; a ``torch.dtype``
-                requests a floating-weight cast.
+            weight_dtype: ``"source"`` re-encodes FP8/FP4 weights against source scales
+                where supported; other tensors keep their Megatron dtype. ``"megatron"``
+                keeps converted values and dtypes without re-encoding. A ``torch.dtype``
+                casts floating weights. ``"source"`` does not force every tensor to the
+                reference checkpoint's dtype.
             with_megatron_names: Yield ``HFSourcedWeightTuple`` (param_name, weight,
                 megatron_param_names) instead of the two-field tuple, so each exported weight can
                 be traced back to the Megatron parameter(s) it came from (e.g. by RL weight-sync
@@ -970,6 +986,11 @@ class AutoBridge(Generic[MegatronModelT]):
             ... ))
         """
         validate_export_weight_dtype(weight_dtype)
+        if self.export_weight_dtype == "fp8" and weight_dtype != "source":
+            raise ValueError(
+                f"weight_dtype={weight_dtype!r} cannot be combined with "
+                "export_weight_dtype='fp8'; use weight_dtype='source' or disable FP8 parameter export."
+            )
         # Build conversion tasks based on export_weight_dtype configuration
         if conversion_tasks is None and self.export_weight_dtype == "fp8":
             if not isinstance(model, list):
@@ -1158,9 +1179,9 @@ class AutoBridge(Generic[MegatronModelT]):
         from_pretrained methods.
 
         With ``weight_dtype="megatron"``, converted tensors retain their values and
-        dtypes without source-format requantization. The default ``"source"``
-        keeps the existing model-specific reference export behavior; a
-        ``torch.dtype`` requests a cast.
+        dtypes without re-encoding. The default ``"source"`` re-encodes FP8/FP4 weights
+        against source scales where supported; other tensors keep their Megatron dtype.
+        It does not reproduce every source tensor's dtype. A ``torch.dtype`` requests a cast.
 
         If the original model was loaded with trust_remote_code=True, any custom
         modeling files (e.g., modeling_*.py, configuration_*.py) will be preserved
@@ -1185,9 +1206,11 @@ class AutoBridge(Generic[MegatronModelT]):
                 For example, if set to 2, only ranks 0, 2, 4, ... will save weights.
                 This is useful for reducing I/O pressure when dealing with large-scale distributed
                 training. Only effective when distributed_save=True. Default is 1 (all ranks save).
-            weight_dtype: ``"source"`` keeps the existing reference-based export;
-                ``"megatron"`` keeps converted tensor values and dtypes; a ``torch.dtype``
-                requests a floating-weight cast.
+            weight_dtype: ``"source"`` re-encodes FP8/FP4 weights against source scales
+                where supported; other tensors keep their Megatron dtype. ``"megatron"``
+                keeps converted values and dtypes without re-encoding. A ``torch.dtype``
+                casts floating weights. ``"source"`` does not force every tensor to the
+                reference checkpoint's dtype.
 
         Example:
             >>> # Save model after training
@@ -1210,8 +1233,8 @@ class AutoBridge(Generic[MegatronModelT]):
                 path, source_path, model=model, weight_dtype=weight_dtype
             )
         except Exception as exception:
-            error = f"{type(exception).__name__}: {exception}"
-        _raise_distributed_errors(error, _world_group(), "HF artifact export failed")
+            error = exception
+        _raise_hf_export_errors(error, "HF artifact export failed")
 
         self.save_hf_weights(
             model,
@@ -1232,8 +1255,8 @@ class AutoBridge(Generic[MegatronModelT]):
                     if weight_postprocessor is not None:
                         weight_postprocessor(model_bridge, Path(path))
         except Exception as exception:
-            error = f"{type(exception).__name__}: {exception}"
-        _raise_distributed_errors(error, _world_group(), "HF export post-processing failed")
+            error = exception
+        _raise_hf_export_errors(error, "HF export post-processing failed")
 
     def save_hf_pretrained_modelopt(
         self,
@@ -1386,13 +1409,16 @@ class AutoBridge(Generic[MegatronModelT]):
             config = copy.deepcopy(
                 self.hf_pretrained if is_config_only else self.hf_pretrained.config
             )
-            if weight_dtype == "megatron":
+            if weight_dtype != "source":
                 if model_bridge is None:
-                    raise NotImplementedError("Dtype-preserving export requires a model bridge")
+                    raise NotImplementedError("Plain HF export requires a model bridge")
                 native = self._get_model_instance(model)
-                model_bridge.prepare_plain_hf_export_config(
-                    config, getattr(getattr(native, "config", None), "params_dtype", None)
+                output_dtype = (
+                    weight_dtype
+                    if isinstance(weight_dtype, torch.dtype)
+                    else getattr(getattr(native, "config", None), "params_dtype", None)
                 )
+                model_bridge.prepare_plain_hf_export_config(config, output_dtype)
             if is_config_only:
                 artifact_source_path = self.hf_model_id or source_path
                 if artifact_source_path is not None:
@@ -1465,25 +1491,26 @@ class AutoBridge(Generic[MegatronModelT]):
             _save_artifacts()
         return model_bridge
 
-    def _preserved_source_inventory(self) -> tuple[set[str] | None, dict[str, str]]:
-        """Qualify encoding companions and payload renames before conversion collectives."""
-        result: list[Any] = [None, {}, None]
+    def _plain_export_source_key_renames(self) -> dict[str, str]:
+        """Validate packed-to-plain names before conversion collectives."""
+        result: list[Any] = [{}, None]
         if not dist.is_initialized() or dist.get_rank() == 0:
             try:
-                result[0] = self._model_bridge.hf_source_encoding_scale_keys(self.hf_pretrained)
-                result[1] = self._model_bridge.hf_source_encoding_key_renames(self.hf_pretrained)
+                result[0] = self._model_bridge.hf_source_encoding_key_renames(self.hf_pretrained)
                 source = getattr(getattr(self.hf_pretrained, "state", None), "source", None)
-                if result[1] and isinstance(source, SafeTensorsStateSource):
+                if result[0] and isinstance(source, SafeTensorsStateSource):
                     source._filter_source_keys(
-                        source.key_to_filename_map, None, None, source_key_renames=result[1]
+                        source.key_to_filename_map, None, None, source_key_renames=result[0]
                     )
             except Exception as exception:
-                result[2] = f"{type(exception).__name__}: {exception}"
+                result[1] = f"{type(exception).__name__}: {exception}"
         if dist.is_initialized():
             dist.broadcast_object_list(result, src=0)
-        if result[2] is not None:
-            raise ValueError(f"Cannot preserve HF parameter dtypes: {result[2]}")
-        return result[0], result[1]
+        if result[1] is not None:
+            raise ValueError(
+                f"Cannot resolve source tensor renames for a plain HF export: {result[1]}"
+            )
+        return result[0]
 
     def save_hf_weights(
         self,
@@ -1514,9 +1541,11 @@ class AutoBridge(Generic[MegatronModelT]):
                 part of weights independently.
             save_every_n_ranks: Interval for saving weights across ranks in distributed mode.
                 For example, if set to 2, only ranks 0, 2, 4, ... will save weights.
-            weight_dtype: ``"source"`` keeps the existing reference-based export;
-                ``"megatron"`` keeps converted tensor values and dtypes; a ``torch.dtype``
-                requests a floating-weight cast.
+            weight_dtype: ``"source"`` re-encodes FP8/FP4 weights against source scales
+                where supported; other tensors keep their Megatron dtype. ``"megatron"``
+                keeps converted values and dtypes without re-encoding. A ``torch.dtype``
+                casts floating weights. ``"source"`` does not force every tensor to the
+                reference checkpoint's dtype.
 
         Raises:
             ValueError: If the state source doesn't support streaming save
@@ -1543,8 +1572,8 @@ class AutoBridge(Generic[MegatronModelT]):
         if is_distributed:
             dist.barrier()
         bridge = self._model_bridge
-        ignored_source_keys, source_key_renames = (
-            self._preserved_source_inventory() if weight_dtype == "megatron" else (None, {})
+        source_key_renames = (
+            self._plain_export_source_key_renames() if weight_dtype == "megatron" else {}
         )
         generator = bridge.stream_weights_megatron_to_hf(
             model,
@@ -1638,12 +1667,10 @@ class AutoBridge(Generic[MegatronModelT]):
                     )
                 ignored_source_key_suffixes = tuple(
                     dict.fromkeys(
-                        (plain_export_suffixes if isinstance(weight_dtype, torch.dtype) else ())
+                        (plain_export_suffixes if weight_dtype != "source" else ())
                         + tuple(getattr(type(bridge), "DEQUANTIZED_SOURCE_KEY_SUFFIXES", ()))
                     )
                 )
-                if weight_dtype == "megatron":
-                    ignored_source_key_suffixes = ()
                 registry = None
 
                 def export_if_missing_from_source(name: str) -> bool:
@@ -1662,7 +1689,6 @@ class AutoBridge(Generic[MegatronModelT]):
                     save_every_n_ranks=save_every_n_ranks,
                     ignored_source_key_prefixes=ignored_source_key_prefixes,
                     ignored_source_key_suffixes=ignored_source_key_suffixes or None,
-                    ignored_source_keys=ignored_source_keys,
                     source_key_renames=source_key_renames,
                     export_if_missing_from_source=export_if_missing_from_source,
                 )

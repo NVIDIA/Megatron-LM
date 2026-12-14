@@ -157,6 +157,20 @@ def test_default_export_accepts_legacy_task_builder(source_call):
     torch.testing.assert_close(actual["weight"], expected, rtol=0, atol=0)
 
 
+def test_dsv4_scale_suffixes_do_not_hide_learned_registry_parameters():
+    """DSV4's encoding names stay disjoint from its actual learned scale mappings."""
+    bridge = DeepSeekV4Bridge()
+    bridge.hf_config = SimpleNamespace(num_hidden_layers=1, num_nextn_predict_layers=1)
+    names = set()
+    for mapping in bridge.mapping_registry().mappings:
+        value = mapping.hf_param
+        names.update((value,) if isinstance(value, str) else value.values())
+    assert {"layers.0.hc_attn_scale", "layers.0.hc_ffn_scale", "hc_head_scale"} <= names
+    suffixes = bridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES
+    assert not any(name.endswith(suffixes) for name in names)
+    assert "layers.0.ffn.experts.0.w2.scale".endswith(suffixes)
+
+
 class TestPreservedExportDtype:
     @pytest.mark.parametrize("missing", ["ninja", "nvidia-modelopt"])
     def test_plain_export_propagates_broken_modelopt_installation(self, tmp_path, missing):
@@ -222,7 +236,7 @@ class TestPreservedExportDtype:
                 return_value=Hooks(),
             ),
             patch.object(AutoBridge, "save_hf_weights"),
-            pytest.raises(RuntimeError, match="Artifact write failed"),
+            pytest.raises(OSError, match="Artifact write failed"),
         ):
             bridge.save_hf_pretrained([], tmp_path, weight_dtype=weight_dtype)
 

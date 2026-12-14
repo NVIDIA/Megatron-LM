@@ -80,10 +80,8 @@ from megatron.bridge.conversion.param_mapping import (
     HCAlphaMapping,
     ReplicatedMapping,
 )
-from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.common.hybrid.hybrid_builder import transformer_engine_hybrid_stack_spec
 from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.bridge.utils.activation_map import str_to_dtype
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.transformer.enums import AttnBackend
@@ -452,6 +450,10 @@ class DeepSeekV4Bridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = DeepSeekV4ModelConfig
+    # DeepSeek-V4 stores FP8/MXFP4 encoding companions under <module>.scale.
+    PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = (
+        MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES + (".scale",)
+    )
 
     # ------------------------------------------------------------------
     # Model configuration
@@ -1007,21 +1009,6 @@ class DeepSeekV4Bridge(MegatronModelBridge):
             fp8_block_scales=True,
         )
 
-    def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str] | None:
-        """Qualify packed expert scales using the DeepSeek-V4 source format."""
-        source = getattr(getattr(hf_pretrained, "state", None), "source", None)
-        if not isinstance(source, SafeTensorsStateSource):
-            return None
-        config = hf_pretrained.config
-        text = getattr(config, "text_config", config)
-        expert_dtype = (
-            text.get("expert_dtype", "")
-            if isinstance(text, dict)
-            else getattr(text, "expert_dtype", "")
-        )
-        packed = str(expert_dtype).lower().startswith(("fp4", "mxfp4"))
-        return source.encoded_scale_keys(packed_weights=packed)
-
     def prepare_plain_hf_export_config(self, config: PretrainedConfig, native_dtype) -> None:
         """Describe plain expert weights with the DeepSeek-V4 dtype aliases."""
         super().prepare_plain_hf_export_config(config, native_dtype)
@@ -1031,16 +1018,6 @@ class DeepSeekV4Bridge(MegatronModelBridge):
                 continue
             values = scope if isinstance(scope, dict) else vars(scope)
             if "expert_dtype" in values:
-                try:
-                    existing = str_to_dtype(str(values["expert_dtype"]))
-                except ValueError:
-                    existing = None
-                if (
-                    existing is not None
-                    and existing.is_floating_point
-                    and torch.finfo(existing).bits >= 16
-                ):
-                    continue
                 dtype = values["dtype"]
                 if isinstance(dtype, str):
                     dtype = getattr(torch, dtype)

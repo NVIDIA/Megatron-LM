@@ -22,7 +22,6 @@
 """Hugging Face <-> Megatron conversion for Inkling2."""
 
 import json
-from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -48,7 +47,6 @@ from megatron.bridge.conversion.param_mapping import (
     ReplicatedMapping,
     RowParallelMapping,
 )
-from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 from megatron.bridge.models.inkling.inkling2.inkling2_config import Inkling2ModelConfig
 from megatron.bridge.models.inkling.inkling2.inkling2_quantization import (
     LazyQuantizedExperts,
@@ -204,35 +202,6 @@ class Inkling2Bridge(MegatronModelBridge):
         MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES
         + tuple(f"{expert}{scale}" for expert in _EXPERT_SUFFIXES for scale in _SCALE_SUFFIXES)
     )
-
-    def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str] | None:
-        """Identify companions only for experts stored in their encoded source format."""
-        source = getattr(getattr(hf_pretrained, "state", None), "source", None)
-        if not isinstance(source, SafeTensorsStateSource):
-            return None
-        encoded = super().hf_source_encoding_scale_keys(hf_pretrained) or set()
-        keys = source.key_to_filename_map
-        experts = defaultdict(list)
-        for name, filename in keys.items():
-            if name.endswith(_EXPERT_SUFFIXES):
-                fmt = expert_format(name, keys)
-                if fmt is not None:
-                    experts[filename].append((name, fmt))
-        for filename, weights in experts.items():
-            with safe_open(source.path / filename, framework="pt", device="cpu") as handle:
-                for name, fmt in weights:
-                    storage = handle.get_slice((source.key_prefix or "") + name).get_dtype()
-                    if (fmt == "mxfp8" and storage.startswith("F8_")) or (
-                        fmt == "nvfp4" and storage == "U8"
-                    ):
-                        companions = companion_keys(name, fmt)
-                        missing = set(companions).difference(keys)
-                        if missing:
-                            raise ValueError(
-                                f"Missing Inkling2 {fmt} encoding companions: {sorted(missing)}"
-                            )
-                        encoded.update(companions)
-        return encoded
 
     def hf_config_to_model_config_kwargs(self, hf_config: PretrainedConfig) -> dict[str, Any]:
         """Map the nested Inkling2 text configuration onto ``Inkling2ModelConfig`` kwargs."""

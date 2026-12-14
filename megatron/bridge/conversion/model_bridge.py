@@ -260,10 +260,11 @@ class WeightConversionTask(Generic[MappingT]):
             sub-module that owns the parameter (required for loads).
         param_weight (Optional[torch.Tensor]): The actual parameter tensor that will
             receive the converted weight (required for loads).
-        weight_dtype (ExportWeightDtype): Export only. The default ``"source"`` keeps
-            the bridge's existing reference-based export behavior. ``"megatron"`` skips source-codec restoration
-            while keeping each converted tensor's dtype. A torch dtype casts floating
-            weights and skips source-codec restoration.
+        weight_dtype (ExportWeightDtype): Export only. The default ``"source"`` re-encodes
+            FP8/FP4 weights against source scales where supported; other tensors keep their
+            Megatron dtype. ``"megatron"`` keeps converted values and dtypes without
+            re-encoding. A torch dtype casts floating weights and skips re-encoding.
+            ``"source"`` does not force every tensor to the reference checkpoint's dtype.
         export_hook: Export-only transformation applied after mapping conversion and
             before final device placement.
         required_hf_param_names: Import-only source tensors consumed by the loading
@@ -606,7 +607,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
     # these source keys instead of reporting them as missing.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ()
 
-    # Source checkpoint key suffixes that only a plain export (an explicit ``weight_dtype``) leaves out:
+    # Source checkpoint key suffixes that a plain export (``"megatron"`` or a torch dtype) leaves out:
     # the scale companions of quantized source weights. A bridge that quantizes such weights back on its
     # default export writes these keys there, so strict saving ignores them for plain exports only.
     PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ("_scale_inv",)
@@ -625,11 +626,6 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             path: Directory containing the complete exported Hugging Face checkpoint.
         """
 
-    def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str] | None:
-        """Identify source-codec scales without discarding learned floating scales."""
-        source = getattr(getattr(hf_pretrained, "state", None), "source", None)
-        return source.encoded_scale_keys() if isinstance(source, SafeTensorsStateSource) else None
-
     def hf_source_encoding_key_renames(self, hf_pretrained) -> dict[str, str]:
         """Map encoded source payload names to required plain-export tensor names."""
         return {}
@@ -641,7 +637,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
                 continue
             values = scope if isinstance(scope, dict) else vars(scope)
             dtype = None
-            for candidate in (values.get("dtype") or values.get("torch_dtype"), native_dtype):
+            for candidate in (native_dtype, values.get("dtype") or values.get("torch_dtype")):
                 try:
                     parsed = (
                         candidate

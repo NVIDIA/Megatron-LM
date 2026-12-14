@@ -514,8 +514,12 @@ class TestBailingMoeV2HFExport:
         with (
             patch.object(bridge, "save_hf_weights") as save_weights,
             pytest.raises(
-                RuntimeError,
-                match="HF artifact export failed: ValueError: .*trust_remote_code=True",
+                (
+                    ValueError
+                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+                    else RuntimeError
+                ),
+                match="trust_remote_code=True",
             ),
         ):
             bridge.save_hf_pretrained([], output, source_path=source, weight_dtype=weight_dtype)

@@ -57,13 +57,43 @@ def test_modelopt_plan_skips_source_codec_before_packing(monkeypatch, weight_dty
     assert plan.quantization_config["config_groups"]["group_0"]["quant_algo"] == "IQ2_XXS"
 
 
-@pytest.mark.parametrize("export_weight_dtype", [None, "float32"])
-def test_conversion_cli_passes_explicit_source_by_default(
-    tmp_path, monkeypatch, export_weight_dtype
+@pytest.mark.parametrize(
+    ("export_weight_dtype", "expected"),
+    [(None, "source"), ("source", "source"), ("megatron", "megatron"), ("float32", torch.float32)],
+)
+def test_conversion_cli_passes_export_dtype_policy(
+    tmp_path, monkeypatch, export_weight_dtype, expected
 ):
     import megatron.bridge.decorators
 
     directory = Path(__file__).resolve().parents[3] / "examples/bridge/conversion"
+    arguments_spec = importlib.util.spec_from_file_location(
+        "bridge_conversion_arguments_test", directory / "arguments.py"
+    )
+    arguments = importlib.util.module_from_spec(arguments_spec)
+    arguments_spec.loader.exec_module(arguments)
+    command = [
+        "export",
+        "--device",
+        "gpu",
+        "--hf-model",
+        "reference",
+        "--megatron-path",
+        str(tmp_path),
+        "--hf-path",
+        str(tmp_path / "output"),
+    ]
+    if export_weight_dtype is not None:
+        command.extend(["--export-weight-dtype", export_weight_dtype])
+    launcher = arguments.build_parser(include_execution=True)
+    parsed = launcher.parse_args(command)
+    worker = arguments.build_parser(include_execution=False).parse_args(
+        arguments.conversion_worker_args(parsed)
+    )
+    if export_weight_dtype in ("source", "megatron"):
+        # Export policies are not valid dtypes for constructing the native model.
+        with pytest.raises(SystemExit):
+            launcher.parse_args([*command, "--torch-dtype", export_weight_dtype])
     # Import the real CLI without its launcher wrapper: this is a single-process caller test.
     monkeypatch.setattr(megatron.bridge.decorators, "torchrun_main", lambda function: function)
     utils_spec = importlib.util.spec_from_file_location("utils", directory / "utils.py")
@@ -112,10 +142,8 @@ def test_conversion_cli_passes_explicit_source_by_default(
         distributed_save=False,
         save_every_n_ranks=1,
         distributed_timeout_minutes=None,
-        export_weight_dtype=export_weight_dtype,
+        export_weight_dtype=worker.export_weight_dtype,
         overwrite=False,
     )
 
-    assert bridge.save_hf_pretrained.call_args.kwargs["weight_dtype"] == (
-        "source" if export_weight_dtype is None else torch.float32
-    )
+    assert bridge.save_hf_pretrained.call_args.kwargs["weight_dtype"] == expected

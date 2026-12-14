@@ -3,12 +3,13 @@
 
 """Strict plain export of model-specific source encoding companions."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
 
 import pytest
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
 from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.auto_bridge import AutoBridge
@@ -18,11 +19,11 @@ from megatron.bridge.models.inkling.inkling2.inkling2_bridge import Inkling2Brid
 
 
 @pytest.mark.parametrize("source_format", ["beam-fp8", "inkling-mxfp8", "inkling-nvfp4"])
-@pytest.mark.parametrize("omit_learned_scale", [False, True], ids=["complete", "missing-learned"])
-def test_preserved_export_omits_only_source_encoding_companions(
-    tmp_path, monkeypatch, source_format, omit_learned_scale
+@pytest.mark.parametrize("omit_learned", [False, True], ids=["complete", "missing-learned"])
+def test_preserved_export_omits_declared_encoding_companions(
+    tmp_path, monkeypatch, source_format, omit_learned
 ):
-    """Actual strict saving drops codec metadata but still requires learned floating scales."""
+    """Known model suffixes omit encoding metadata without reading original weight shards."""
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     fp8 = torch.float8_e4m3fn
     beam = source_format == "beam-fp8"
@@ -32,14 +33,9 @@ def test_preserved_export_omits_only_source_encoding_companions(
         if beam
         else "model.llm.layers.0.mlp.experts.w13_weight"
     )
-    learned_weight = name.replace("layers.0.", "layers.1.")
-    learned_scale = learned_weight + "_scale"
-    # A scale alongside a floating expert/projection is learned state, not disposable metadata.
+    learned = "model.layers.0.mlp.gate.weight" if beam else "model.llm.layers.0.mlp.gate.bias"
     shape = (2, 32) if beam else (1, 2, 32)
-    source_tensors = {
-        learned_weight: torch.ones(shape, dtype=torch.bfloat16),
-        learned_scale: torch.tensor([0.123456789], dtype=torch.float32),
-    }
+    source_tensors = {learned: torch.tensor([0.123456789], dtype=torch.float32)}
     if source_format == "inkling-nvfp4":
         source_tensors.update(
             {
@@ -56,20 +52,21 @@ def test_preserved_export_omits_only_source_encoding_companions(
         )
     source_dir = tmp_path / "source"
     source_dir.mkdir()
-    source_file = source_dir / "model.safetensors"
-    save_file(source_tensors, source_file)
-    source_bytes = source_file.read_bytes()
+    source_index = source_dir / "model.safetensors.index.json"
+    source_index.write_text(
+        json.dumps({"weight_map": dict.fromkeys(source_tensors, "model.safetensors")})
+    )
+    source_bytes = source_index.read_bytes()
     pretrained = SimpleNamespace(
         state=SimpleNamespace(source=SafeTensorsStateSource(source_dir)), config=PretrainedConfig()
     )
     expected = {
         name: torch.full(shape, 0.25, dtype=torch.bfloat16),
-        learned_weight: source_tensors[learned_weight],
-        learned_scale: source_tensors[learned_scale],
+        learned: source_tensors[learned],
     }
     exported = dict(expected)
-    if omit_learned_scale:
-        del exported[learned_scale]
+    if omit_learned:
+        del exported[learned]
     bridge = object.__new__(AutoBridge)
     bridge.hf_pretrained = pretrained
     model = torch.nn.Linear(2, 2, bias=False)
@@ -84,7 +81,7 @@ def test_preserved_export_omits_only_source_encoding_companions(
             model_bridge, "stream_weights_megatron_to_hf", return_value=iter(exported.items())
         ),
     ):
-        if omit_learned_scale:
+        if omit_learned:
             with pytest.raises(
                 RuntimeError, match="tensors from the original checkpoint were not written"
             ):
@@ -96,4 +93,5 @@ def test_preserved_export_omits_only_source_encoding_companions(
             for key, tensor in expected.items():
                 assert actual[key].dtype == tensor.dtype
                 torch.testing.assert_close(actual[key], tensor, rtol=0, atol=0)
-    assert source_file.read_bytes() == source_bytes
+    assert source_index.read_bytes() == source_bytes
+    assert {path.name for path in source_dir.iterdir()} == {source_index.name}

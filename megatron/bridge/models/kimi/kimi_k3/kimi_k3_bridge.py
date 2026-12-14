@@ -70,6 +70,10 @@ class KimiK3Bridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = KimiK3ModelConfig
+    PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES = (
+        MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES
+        + tuple(f".{projection}.weight_scale" for projection in ("w1", "w2", "w3"))
+    )
 
     _HF_PASSTHROUGH_PREFIXES = ("vision_tower.", "mm_projector.")
 
@@ -457,37 +461,21 @@ class KimiK3Bridge(MegatronModelBridge):
         return result
 
     def hf_source_encoding_key_renames(self, hf_pretrained) -> dict[str, str]:
-        """Keep each packed routed expert required under its plain weight name."""
-        from safetensors import safe_open
-
+        """Keep packed routed experts required under their plain export names."""
         source = getattr(getattr(hf_pretrained, "state", None), "source", None)
         if not isinstance(source, SafeTensorsStateSource):
             return {}
-        key_map = source.key_to_filename_map
-        by_file: dict[str, list[str]] = {}
-        for key, filename in key_map.items():
+        keys = source.key_to_filename_map
+        renames = {}
+        for key in keys:
             if ".block_sparse_moe.experts." in key and key.endswith(
                 (".w1.weight_packed", ".w2.weight_packed", ".w3.weight_packed")
             ):
-                if key.removesuffix("_packed") + "_scale" not in key_map:
+                plain_key = key.removesuffix("_packed")
+                if plain_key + "_scale" not in keys:
                     raise ValueError(f"Missing MXFP4 scale for {key}")
-                by_file.setdefault(filename, []).append(key)
-        renames = {}
-        for filename, keys in by_file.items():
-            with safe_open(source.path / filename, framework="pt", device="cpu") as handle:
-                for key in keys:
-                    packed = handle.get_slice((source.key_prefix or "") + key)
-                    if packed.get_dtype() not in ("I8", "U8"):
-                        raise ValueError(f"Kimi K3 MXFP4 payload {key!r} must use byte storage")
-                    renames[key] = key.removesuffix("_packed")
+                renames[key] = plain_key
         return renames
-
-    def hf_source_encoding_scale_keys(self, hf_pretrained) -> set[str] | None:
-        """Omit only the scales paired with confirmed packed expert payloads."""
-        ignored = super().hf_source_encoding_scale_keys(hf_pretrained)
-        return (ignored or set()) | {
-            name + "_scale" for name in self.hf_source_encoding_key_renames(hf_pretrained).values()
-        }
 
     def build_conversion_tasks(
         self,
