@@ -576,6 +576,18 @@ class DSAIndexerLossLoggingHelper:
         if wandb_writer is not None:
             wandb_writer.log({"indexer loss": avg_indexer_loss}, iteration)
 
+        if per_layer_logging and (writer is not None or wandb_writer is not None):
+            metrics = {"indexer loss": indexer_loss_values}
+            if "raw_values" in tracker:
+                metrics["indexer raw loss"] = raw_values
+            for name, values in metrics.items():
+                for layer, value in enumerate(values.tolist()):
+                    tag = f"dsa/{name}_layer_{layer}"
+                    if writer is not None:
+                        writer.add_scalar(tag, value, iteration)
+                    if wandb_writer is not None:
+                        wandb_writer.log({tag: value}, iteration)
+
         DSAIndexerLossLoggingHelper.clean_loss_in_tracker(preserve_groups=preserve_groups)
 
 
