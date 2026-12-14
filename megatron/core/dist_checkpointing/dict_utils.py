@@ -106,13 +106,18 @@ def diff(x1: Any, x2: Any, prefix: Tuple = ()) -> Tuple[list, list, list]:
         mismatch_debug_data = [prefix, type(x1), type(x2)]
         if isinstance(x1, torch.Tensor) and isinstance(x2, torch.Tensor):
             try:
-                if x1.device != x2.device:
-                    _is_mismatch = not torch.all(x1.cpu() == x2.cpu())
+                if x1.shape != x2.shape:
+                    _is_mismatch = True
+                    mismatch_debug_data.extend([x1.shape, x2.shape])
                 else:
-                    _is_mismatch = not torch.all(x1 == x2)
-                mismatch_debug_data.extend(
-                    [(x1 != x2).sum(), (x1 != x2).shape, (x1 != x2).nonzero().tolist()]
-                )
+                    if x1.device != x2.device:
+                        x1, x2 = x1.cpu(), x2.cpu()
+                    different = x1 != x2
+                    _is_mismatch = bool(different.any())
+                    if _is_mismatch:
+                        mismatch_debug_data.extend(
+                            [different.sum(), different.shape, different.nonzero().tolist()]
+                        )
             except (RuntimeError, TypeError, ValueError):
                 _is_mismatch = True
                 mismatch_debug_data.extend([x1.shape, x2.shape])
