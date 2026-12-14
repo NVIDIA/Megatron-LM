@@ -35,18 +35,18 @@ class SavedWrite:
     has_retention [bool]: True for learned retention. Fixed retention has coefficient one.
     update_count [int]: Number of branch updates that contributed to the write, one or two.
     compact_scales_for_tp [tuple[bool, ...]]: Per-reader flags selecting compact MXFP8
-        scales for tensor-parallel gathering. An empty tuple selects GEMM layout for all.
+        scales for tensor-parallel gathering. False selects the local GEMM layout.
     """
 
     update: torch.Tensor
     coefficients: torch.Tensor
-    gammas: tuple
-    rstd: tuple
-    controller_sizes: tuple
-    num_streams: int = 3
-    has_retention: bool = True
-    update_count: int = 1
-    compact_scales_for_tp: tuple = ()
+    gammas: tuple[torch.Tensor, ...]
+    rstd: tuple[torch.Tensor, ...]
+    controller_sizes: tuple[int, ...]
+    num_streams: int
+    has_retention: bool
+    update_count: int
+    compact_scales_for_tp: tuple[bool, ...]
 
 
 def validate_num_streams(num_streams):
@@ -144,7 +144,7 @@ def _e8m0_scale(amax):
     # TE's E8M0 exponent; 254 has a subnormal reciprocal and 255 preserves NaN encoding.
     bits = gl.where(exponent == 254, 0x00400000, (254 - exponent) << 23)
     bits = gl.where(exponent == 255, 0x7FFFFFFF, bits)
-    return exponent, bits
+    return exponent, bits.to(gl.float32, bitcast=True)
 
 
 @g.jit
@@ -269,24 +269,6 @@ def _widen_bf16(x):
             pack=2,
         )
     return x.to(gl.float32)
-
-
-# Replay needs the same rounded product as forward, including subnormals. Explicit PTX
-# prevents contraction into the following FMA and avoids a flush-to-zero multiply.
-
-
-@g.jit
-def _mul_rn(a, b):
-    """``a * b`` rounded to nearest, never fused into an FMA."""
-    return gl.inline_asm_elementwise(
-        "mul.rn.f32 $0,$1,$2;", "=f,f,f", [a, b], dtype=gl.float32, is_pure=True, pack=1
-    )
-
-
-@g.jit
-def _forward_value(wr_input_residual, wr_update, wr_write_coeff, wr_retain_coeff):
-    """The forward's residual write: the rounded retain product, then one fused write."""
-    return gl.fma(wr_write_coeff, wr_update, _mul_rn(wr_retain_coeff, wr_input_residual))
 
 
 def named_jit(fn, name):

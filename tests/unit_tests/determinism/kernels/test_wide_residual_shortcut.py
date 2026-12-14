@@ -146,10 +146,11 @@ def test_inference_graph_replay(monkeypatch, quantized):
     raw = seam.inputs(3, 2, 4096, 64)
     formats = seam.mx_formats(raw) if quantized else ("bf16", "bf16")
     with torch.inference_mode(), InferenceMode.active():
-        actual = seam.run(raw, outputs=formats)
+        actual = seam.run(raw, reader_output_formats=formats)
         assert all(not t.requires_grad and seam.column_slot(t) is None for t in actual)
         graph_replay(
-            lambda: seam.buffers(seam.run(raw, outputs=formats)), list(seam.buffers(actual))
+            lambda: seam.buffers(seam.run(raw, reader_output_formats=formats)),
+            list(seam.buffers(actual)),
         )
 
 
@@ -278,6 +279,6 @@ def test_interval_replay_preserves_exceptional_values(columns):
         updates[0].zero_()
         expected, tape, _ = seam.fwd((initial, updates, controllers, gammas))
         actual = torch.empty_like(initial)
-        replay_interval(initial, [tape], prepare_columns=columns, terminal_output=actual)
+        replay_interval(initial, [tape], prepare_columns=((columns,),), terminal_output=actual)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
     assert torch.count_nonzero(actual[4:])

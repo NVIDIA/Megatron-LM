@@ -730,30 +730,34 @@ class WriteReadNorm(StreamwiseSigmoidWideResidualConnection):
         # Inference builds no autograd graph (and uses the inference MXFP8 eligibility) even with
         # gradients enabled.
         with torch.no_grad() if InferenceMode.is_active() else nullcontext():
-            outputs, compact = resolve_handoff_formats(pending.routed, reads)
+            reader_output_formats, reader_compact_scales_for_tp = resolve_handoff_formats(
+                pending.routed, reads
+            )
             replay_interval, previous_replay_interval = self.replay_intervals
-            if not replay_interval.checkpoint_residuals and all(fmt == "bf16" for fmt in outputs):
+            if not replay_interval.checkpoint_residuals and all(
+                fmt == "bf16" for fmt in reader_output_formats
+            ):
                 replay_interval = None
-            gammas = tuple(
+            rmsnorm_gammas = tuple(
                 read.norm.weight if read.norm is not None else read.weight for read in reads
             )
             if shortcut is not None or self.norm is not None:
                 # We bypass the norm's forward and may run before the compute read's DDP pre-hook.
-                ensure_params_ready(gammas)
+                ensure_params_ready(rmsnorm_gammas)
             return fused_seam(
-                pending,
-                tuple(read.read_map(return_logits=True) for read in reads),
-                gammas,
-                outputs=outputs,
+                pending_write=pending,
+                wr_read_logits=tuple(read.read_map(return_logits=True) for read in reads),
+                rmsnorm_gammas=rmsnorm_gammas,
+                wr_num_streams=self.num_streams,
+                reader_output_formats=reader_output_formats,
                 fp32_residual_connection=fp32_residual_connection,
-                return_two_outputs=reads[-1].return_two_outputs,
-                update_formats=self.update_formats,
-                compact_grad_scales_for_tp=self.compact_grad_scales_for_tp,
-                compact_scales_for_tp=compact,
+                return_last_reader_pair=reads[-1].return_two_outputs,
+                wr_update_grad_formats=self.update_formats,
+                wr_update_grad_compact_scales_for_tp=self.compact_grad_scales_for_tp,
+                reader_compact_scales_for_tp=reader_compact_scales_for_tp,
                 replay_interval=replay_interval,
                 previous_replay_interval=previous_replay_interval,
-                num_streams=self.num_streams,
-                epsilon=self.eps,
+                rmsnorm_epsilon=self.eps,
                 batch_invariant=is_batch_invariant_mode_enabled(),
                 fuse_wgrad_accumulation=self.fuse_wgrad_accumulation,
             )

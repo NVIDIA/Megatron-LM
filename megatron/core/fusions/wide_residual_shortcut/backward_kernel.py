@@ -675,8 +675,8 @@ def _emit_update_mxfp8(
     y = _widen_bf16(du)
     # Rowwise: a warp holds each 32-column block of four rows.
     blocks = gl.reshape(y, (16, 4, 32))
-    exponent, bits = _e8m0_scale(gl.max(gl.abs(blocks), 2))
-    blocks, block_scale = gl.broadcast(blocks, gl.expand_dims(bits.to(gl.float32, bitcast=True), 2))
+    exponent, inv_scale = _e8m0_scale(gl.max(gl.abs(blocks), 2))
+    blocks, block_scale = gl.broadcast(blocks, gl.expand_dims(inv_scale, 2))
     q = gl.reshape(
         _mul2(blocks, block_scale).to(gl.float8e4nv).to(gl.uint8, bitcast=True), (16, 128)
     )
@@ -706,8 +706,8 @@ def _emit_update_mxfp8(
         else:
             first = _widen_bf16(gl.load(stash + PART * 2048 + r * 128 + c))
         amax = gl.max(gl.maximum(gl.abs(first), gl.abs(y)), 0)  # one cross-lane reduction
-        column_exponent, column_bits = _e8m0_scale(amax)
-        first, column_scale = gl.broadcast(first, column_bits.to(gl.float32, bitcast=True)[None, :])
+        column_exponent, column_inv_scale = _e8m0_scale(amax)
+        first, column_scale = gl.broadcast(first, column_inv_scale[None, :])
         for k in gl.static_range(2):
             value = first if k == 0 else y
             quantized = _mul2(value, column_scale).to(gl.float8e4nv).to(gl.uint8, bitcast=True)

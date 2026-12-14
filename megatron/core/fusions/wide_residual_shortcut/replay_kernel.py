@@ -17,10 +17,8 @@ from .configs import _MX_REPLAY_SCHEDULE
 from .kernel_utils import (
     _e8m0_scale,
     _fma2,
-    _forward_value,
     _load_f32x4,
     _mul2,
-    _mul_rn,
     _round_bf16,
     _store_bf16x4,
     allocate_operand,
@@ -68,7 +66,7 @@ def bwd_wr_writeread_recompute_bf16(
                 if HAS_RETENTION[step]
                 else 1.0
             )
-            value = _forward_value(wr_stream_values[s], wr_update, wr_write_coeff, wr_retain_coeff)
+            value = gl.fma(wr_write_coeff, wr_update, wr_retain_coeff * wr_stream_values[s])
             wr_output_residual = wr_output_residuals[step]
             # The next write starts from the stored residual, including any BF16 rounding.
             value = value.to(wr_output_residual.dtype.element_ty)
@@ -87,8 +85,8 @@ def _emit_columns(rmsnorm_output, col_data_ptrs, compact_col_scales, scale_offse
     """Quantize each feature across 32 token rows and write one E8M0 scale per feature.
     The caller supplies zeros for padded rows and columns so the full scale tile is initialized.
     """
-    exponent, bits = _e8m0_scale(gl.max(gl.abs(rmsnorm_output), 0))
-    q = _mul2(rmsnorm_output, gl.expand_dims(bits.to(gl.float32, bitcast=True), 0))
+    exponent, inv_scale = _e8m0_scale(gl.max(gl.abs(rmsnorm_output), 0))
+    q = _mul2(rmsnorm_output, gl.expand_dims(inv_scale, 0))
     q = q.to(gl.float8e4nv).to(gl.uint8, bitcast=True)
     gl.store(col_data_ptrs, q, data_mask)
     gl.store(compact_col_scales + scale_offsets, exponent.to(gl.uint8))
@@ -111,11 +109,8 @@ def bwd_wr_writeread_recompute_mxfp8(
     HAS_RETENTION: gl.constexpr,
     READER_INDICES: gl.constexpr,
     COEFFICIENT_COUNTS: gl.constexpr,
-    ALIGNED_COEFFICIENTS: gl.constexpr,
     COLS_PER_THREAD: gl.constexpr,
     LANES_PER_ROW: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
-    PREFETCH_STEPS: gl.constexpr,
 ):
     """Reconstruct each requested reader on 32-row tiles and emit its columnwise MXFP8 input.
 
@@ -127,7 +122,7 @@ def bwd_wr_writeread_recompute_mxfp8(
     # Interior 128 x 128 tiles need no padding. Mask the edges when either dimension has a tail.
     EVEN: gl.constexpr = (M % 128 == 0) and (H % 128 == 0)
     L: gl.constexpr = gl.BlockedLayout(
-        [1, COLS_PER_THREAD], [32 // LANES_PER_ROW, LANES_PER_ROW], [NUM_WARPS, 1], [1, 0]
+        [1, COLS_PER_THREAD], [32 // LANES_PER_ROW, LANES_PER_ROW], [gl.num_warps(), 1], [1, 0]
     )
     COL_TILES: gl.constexpr = gl.cdiv(H, 128) * (128 // BLOCK_COLS)
     row_tile = gl.program_id(0) // COL_TILES
@@ -142,7 +137,6 @@ def bwd_wr_writeread_recompute_mxfp8(
         ptr = wr_checkpoint_residual + rr[:, None] * (WR_NUM_STREAMS * H) + s * H + cc[None, :]
         wr_stream_values += (gl.load(ptr, mask, other).to(gl.float32),)
     NUM_WRITES: gl.constexpr = len(wr_updates_for_bwd)
-    COEFFS_PER_LOAD: gl.constexpr = 4 if ALIGNED_COEFFICIENTS else 1
     # Updates and columnwise data both use [M, H]. The checkpoint packs S streams per row.
     # Compact scales hold one byte per feature for each group of 32 rows.
     offsets = rr[:, None] * H + cc[None, :]
@@ -151,25 +145,17 @@ def bwd_wr_writeread_recompute_mxfp8(
     SCALE_BYTES_PER_OPERAND: gl.constexpr = gl.cdiv(M, 128) * 4 * PADDED_H
     scale_index = row_tile * PADDED_H + cc
     scratch_index = 0
-    # Prefetch later updates while earlier writes are still in flight.
-    pending = ()
-    for k in gl.static_range(min(PREFETCH_STEPS, NUM_WRITES)):
-        pending += (gl.load(wr_updates_for_bwd[k] + offsets, mask, other),)
+    # Load the next update while the current write is being replayed.
+    next_update = gl.load(wr_updates_for_bwd[0] + offsets, mask, other)
     for step in gl.static_range(NUM_WRITES):
-        if PREFETCH_STEPS == 0:
-            pending = (gl.load(wr_updates_for_bwd[step] + offsets, mask, other),)
-        wr_update = pending[0].to(gl.float32)
-        pending = pending[1:]
-        if PREFETCH_STEPS and step + PREFETCH_STEPS < NUM_WRITES:
-            pending += (gl.load(wr_updates_for_bwd[step + PREFETCH_STEPS] + offsets, mask, other),)
+        wr_update = next_update.to(gl.float32)
+        if step + 1 < NUM_WRITES:
+            next_update = gl.load(wr_updates_for_bwd[step + 1] + offsets, mask, other)
         # Stop after the last requested reader's coefficients. A residual-only step needs
         # just the write and retention coefficients.
         wr_coefficients = ()
-        for k in gl.static_range(gl.cdiv(COEFFICIENT_COUNTS[step], COEFFS_PER_LOAD)):
-            if ALIGNED_COEFFICIENTS:
-                wr_coefficients += _load_f32x4(wr_coefficients_for_bwd[step] + 4 * k)
-            else:
-                wr_coefficients += (gl.load(wr_coefficients_for_bwd[step] + k),)
+        for k in gl.static_range(gl.cdiv(COEFFICIENT_COUNTS[step], 4)):
+            wr_coefficients += _load_f32x4(wr_coefficients_for_bwd[step] + 4 * k)
         for reader_slot in gl.static_range(len(READER_INDICES[step])):
             wr_read_activation = None
             wr_update_mix = 0.0
@@ -178,9 +164,8 @@ def bwd_wr_writeread_recompute_mxfp8(
                     (2 + READER_INDICES[step][reader_slot]) * WR_NUM_STREAMS + s
                 ]
                 # Forward rounds this product before accumulating the read across streams.
-                retained_read_coeff = _mul_rn(
-                    wr_read_coeff,
-                    (wr_coefficients[WR_NUM_STREAMS + s] if HAS_RETENTION[step] else 1.0),
+                retained_read_coeff = wr_read_coeff * (
+                    wr_coefficients[WR_NUM_STREAMS + s] if HAS_RETENTION[step] else 1.0
                 )
                 wr_read_activation = (
                     _mul2(retained_read_coeff, wr_stream_values[s])
@@ -321,7 +306,10 @@ def _launch_column_replay(
     rmsnorm_mxfp8_col_data = []
     rmsnorm_mxfp8_compact_col_scales = []
     rmsnorm_mxfp8_gemm_col_scales = []
-    for saved, columns in zip(saved_writes, reader_columns):
+    for saved, columns in zip(saved_writes, reader_columns, strict=True):
+        # Forward allocates a fresh FP32 table. Each vector load reads four coefficients.
+        if saved.coefficients.data_ptr() % 16:
+            raise ValueError("MXFP8 replay requires 16-byte aligned wide-residual coefficients")
         selected = tuple(i for i, column in enumerate(columns) if column is not None)
         reader_indices.append(selected)
         rmsnorm_inv_rms_for_bwd.append(tuple(saved.rstd[i] for i in selected))
@@ -338,7 +326,7 @@ def _launch_column_replay(
                 compact_col_scales.append(column._columnwise_scale_inv)
         rmsnorm_mxfp8_compact_col_scales.append(tuple(compact_col_scales))
 
-    cols_per_thread, lanes_per_row, num_warps, maxnreg, prefetch_steps = _MX_REPLAY_SCHEDULE
+    cols_per_thread, lanes_per_row, num_warps, maxnreg = _MX_REPLAY_SCHEDULE
     block_cols = cols_per_thread * lanes_per_row
     padded_h = cdiv(h, 128) * 128
     padded_row_blocks = cdiv(m, 128) * 4
@@ -362,6 +350,8 @@ def _launch_column_replay(
         rmsnorm_mxfp8_col_data=tuple(rmsnorm_mxfp8_col_data),
         rmsnorm_mxfp8_compact_col_scales=tuple(rmsnorm_mxfp8_compact_col_scales),
         compact_scale_scratch=compact_scale_scratch,
+        # Match forward rounding for standalone products. Explicit FMAs stay fused.
+        enable_fp_fusion=False,
         maxnreg=maxnreg,
         num_warps=num_warps,
         M=m,
@@ -372,11 +362,8 @@ def _launch_column_replay(
         COEFFICIENT_COUNTS=tuple(
             (3 + max(indices, default=-1)) * wr_num_streams for indices in reader_indices
         ),
-        ALIGNED_COEFFICIENTS=all(saved.coefficients.data_ptr() % 16 == 0 for saved in saved_writes),
         COLS_PER_THREAD=cols_per_thread,
         LANES_PER_ROW=lanes_per_row,
-        NUM_WARPS=num_warps,
-        PREFETCH_STEPS=prefetch_steps,
     )
     if rmsnorm_mxfp8_gemm_col_scales:
         grid = (cdiv(m, 128) * cdiv(h, 128), len(rmsnorm_mxfp8_gemm_col_scales))
@@ -389,36 +376,9 @@ def _launch_column_replay(
         )
 
 
-def column_requests(tapes, prepare_columns):
-    """Normalize column requests into reader order for each write.
-
-    tapes [Sequence[SavedWrite]]: Writes in forward order, each with one or two readers.
-    prepare_columns [bool | Sequence]: A single bool applies to reader zero of every write.
-        A sequence supplies one bool or one sequence of reader flags per write.
-
-    Returns:
-        A tuple per write containing one bool per reader.
-    """
-    entries = (
-        (prepare_columns,) * len(tapes)
-        if isinstance(prepare_columns, bool)
-        else tuple(prepare_columns)
-    )
-    if len(entries) != len(tapes):
-        raise ValueError("one column request per transition is required")
-    requested = []
-    for tape, entry in zip(tapes, entries):
-        readers = len(tape.rstd)
-        needs = (entry,) + (False,) * (readers - 1) if isinstance(entry, bool) else tuple(entry)
-        if len(needs) != readers or not all(isinstance(need, bool) for need in needs):
-            raise ValueError("a transition's column request needs one bool per reader")
-        requested.append(needs)
-    return tuple(requested)
-
-
 @torch.no_grad()
 def replay_interval(
-    checkpoint, tapes, outputs=None, columns=None, *, prepare_columns=False, terminal_output=None
+    checkpoint, tapes, outputs=None, columns=None, *, prepare_columns, terminal_output=None
 ):
     """Rebuild the residual before each write and the columnwise activations requested by GEMMs.
 
@@ -432,8 +392,8 @@ def replay_interval(
         None allocates these buffers on the checkpoint device.
     columns [Sequence[Sequence[MXFP8Tensor | None]] | None]: Optional output buffers in write
         and reader order. Requested entries hold columnwise activations [M, H]. Others are None.
-    prepare_columns [bool | Sequence]: Request reader zero for every write with a single flag,
-        or supply a flag or sequence of reader flags per write.
+    prepare_columns [Sequence[Sequence[bool]]]: One flag per reader, grouped by write.
+        True reconstructs that reader's columnwise MXFP8 activation for its weight gradient.
     terminal_output [Tensor | None]: Optional [M, S * H] buffer for the residual after the
         final write. It has the checkpoint dtype, as do the intermediate residuals.
 
@@ -454,7 +414,12 @@ def replay_interval(
         or any(t.update.shape != (m, h) or t.num_streams != streams for t in tapes)
     ):
         raise ValueError("inconsistent replay interval geometry")
-    requested = column_requests(tapes, prepare_columns)
+    requested = tuple(tuple(flags) for flags in prepare_columns)
+    if len(requested) != len(tapes) or any(
+        len(flags) != len(tape.rstd) or not all(isinstance(flag, bool) for flag in flags)
+        for tape, flags in zip(tapes, requested)
+    ):
+        raise ValueError("prepare_columns requires one boolean per reader for each write")
     scratch = () if outputs is None else tuple(outputs)
     terminal = () if terminal_output is None else (terminal_output,)
     if outputs is not None and len(scratch) != len(tapes) - 1:
@@ -476,9 +441,7 @@ def replay_interval(
                         checkpoint.device,
                         rowwise=False,
                         columnwise=True,
-                        compact_scales_for_tp=bool(
-                            tape.compact_scales_for_tp and tape.compact_scales_for_tp[i]
-                        ),
+                        compact_scales_for_tp=tape.compact_scales_for_tp[i],
                     )
                     if need
                     else None

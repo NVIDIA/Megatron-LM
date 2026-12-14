@@ -232,74 +232,111 @@ def _trains_on(device_index: int) -> bool:
 
 
 def fused_seam(
-    pending,
-    reads,
-    gammas,
+    pending_write,
+    wr_read_logits,
+    rmsnorm_gammas,
     *,
-    num_streams,
-    outputs=None,
-    fp32_residual_connection=False,
-    return_two_outputs=False,
-    compact_scales_for_tp=None,
-    update_formats=None,
-    compact_grad_scales_for_tp=False,
-    replay_interval=None,
-    previous_replay_interval=None,
-    epsilon=1.0e-5,
-    batch_invariant=False,
-    fuse_wgrad_accumulation=False,
+    wr_num_streams,
+    reader_output_formats,
+    fp32_residual_connection,
+    return_last_reader_pair,
+    reader_compact_scales_for_tp,
+    wr_update_grad_formats,
+    wr_update_grad_compact_scales_for_tp,
+    replay_interval,
+    previous_replay_interval,
+    rmsnorm_epsilon,
+    batch_invariant,
+    fuse_wgrad_accumulation,
 ):
-    """Write the pending updates and return ``(residual, *readers)`` after RMSNorm.
+    """Write one branch's update and prepare the next branch inputs in one kernel.
 
-    Each reader takes read logits and a norm weight and emits BF16 by default. An MXFP8
-    read quantizes directly from FP32. Only the last reader can serve two consumers.
-    Its ``mxfp8_bf16`` output is (BF16, MXFP8). With a single format, ``return_two_outputs``
-    returns the same tensor twice.
+    A seam joins a deferred wide-residual (WR) write to one or two reads. Each reader
+    mixes the updated streams in FP32 before the residual is rounded for storage.
+    For each token, RMSNorm maps that mix x to gamma * x / sqrt(mean(x**2) + epsilon).
+    MXFP8 readers quantize this result directly from FP32. With two readers, the
+    compute branch comes first and the shortcut branch second.
 
-    A training seam creates a separate column slot for each MXFP8 reader.
-    It records the write in ``replay_interval`` and replays
-    ``previous_replay_interval`` at backward entry for the preceding weight-gradient GEMMs.
-    A loss using a replayed activation must backpropagate through that closing write.
+    S is the number of streams, H is the hidden width of one stream, and ... denotes
+    the shared token and batch dimensions. Only the first S entries of a logit vector
+    of length P >= S are used.
 
-    ``update_formats`` selects the gradient formats for the routed and shared updates,
-    in that order. The two compact-scale options select
-    TP all-gather layout for reader operands and update gradients, respectively.
-    ``fuse_wgrad_accumulation`` lets eligible controller and norm parameters accumulate
-    gradients in DDP's ``main_grad``. In inference, ``batch_invariant`` fixes the schedule
-    across batch sizes.
+    pending_write [PendingWideResidualWrites]: Incoming residual [..., S * H], one or
+        two BF16 updates [..., H], write logits [P] and optional retention logits [P].
+        The write logits control how much of the update each stream adds. Without
+        retention logits, each stream keeps its full prior value. A shortcut add
+        sums the routed and shared updates and rounds to BF16 before the write.
+    wr_read_logits [Sequence[Tensor]]: One BF16 or FP32 vector [P] per reader. Its S active logits
+        pass through sigmoid to weight the streams in that reader's sum.
+    rmsnorm_gammas [Sequence[Tensor]]: One learned BF16 scale [H] per reader, in the
+        same order as wr_read_logits. Each scale multiplies the normalized features.
+    wr_num_streams [int]: Number of residual streams S packed into the last dimension.
+    reader_output_formats [Sequence[str | tuple[str, ...]]]: One format per reader,
+        "bf16" or rowwise "mxfp8". The last reader can request a pair in consumer
+        order. The aliases "both" and "mxfp8_bf16" return (BF16, MXFP8) for the
+        router and shared expert, respectively.
+    fp32_residual_connection [bool]: Require an FP32 residual if True. Otherwise accept
+        BF16 or FP32. The write preserves the input dtype.
+    return_last_reader_pair [bool]: When both consumers use the same format, return
+        the last reader's tensor twice. A mixed-format request always returns a pair.
+    reader_compact_scales_for_tp [Sequence[bool]]: One flag per reader. True lays out
+        MXFP8 scales for a tensor-parallel all-gather, including during replay.
+        False keeps the local GEMM layout.
+    wr_update_grad_formats [Sequence[str] | None]: Gradient format ("bf16" or "mxfp8")
+        for each producer, routed then shared if present. None disables MXFP8 gradient
+        handoff and sends BF16 gradients to all producers.
+    wr_update_grad_compact_scales_for_tp [bool]: Lay out MXFP8 update-gradient scales
+        for a tensor-parallel all-gather instead of a local GEMM.
+    replay_interval [ReplayInterval | None]: Record this write for backward to rebuild
+        checkpointed residuals or columnwise MXFP8 inputs for weight gradients.
+        Required for MXFP8 readers when gradients are enabled.
+    previous_replay_interval [ReplayInterval | None]: Interval closed by this write.
+        Its replay runs at the start of this seam's backward. The loss must depend
+        on the closing write for replay to run.
+    rmsnorm_epsilon [float]: Add this to each reader's mean square before taking the
+        reciprocal square root.
+    batch_invariant [bool]: Use the same inference kernel schedule across batch sizes.
+    fuse_wgrad_accumulation [bool]: Accumulate eligible WR logit and RMSNorm weight
+        gradients directly into Megatron DDP's main_grad buffers.
+
+    Returns:
+        (updated_residual, *reader_outputs). The residual has shape [..., S * H].
+        Each reader returns one normalized activation [..., H] or, for the last
+        reader with two consumers, a pair of activations of that shape.
     """
-    residual = pending.residual
+    residual = pending_write.residual
     with_grad = torch.is_grad_enabled()
     validate_input(
         residual,
-        pending.routed.shape[-1],
-        num_streams,
+        pending_write.routed.shape[-1],
+        wr_num_streams,
         inference=not with_grad,
         require_fp32=fp32_residual_connection,
     )
-    count = len(reads)
-    outputs = ("bf16",) * count if outputs is None else outputs
-    uses = tuple(_consumer_formats(fmt, last=i == count - 1) for i, fmt in enumerate(outputs))
-    if not 1 <= count == len(gammas) == len(uses) <= 2:
+    count = len(wr_read_logits)
+    uses = tuple(
+        _consumer_formats(fmt, last=i == count - 1) for i, fmt in enumerate(reader_output_formats)
+    )
+    if not 1 <= count == len(rmsnorm_gammas) == len(uses) <= 2:
         raise ValueError(
             f"expected one or two readers with matching arguments, got {count} read logits, "
-            f"{len(gammas)} norm weights and {len(uses)} output formats"
+            f"{len(rmsnorm_gammas)} norm weights and {len(uses)} output formats"
         )
     if len(uses[-1]) == 2 and uses[-1][0] == uses[-1][1]:
-        return_two_outputs = True
+        return_last_reader_pair = True
         uses = (*uses[:-1], uses[-1][:1])
     mxfp8_columnwise_slots = tuple(
         ColumnSlot() if with_grad and "mxfp8" in use else None for use in uses
     )
     forward_options = dict(
-        wr_num_streams=num_streams,
-        rmsnorm_epsilon=epsilon,
+        wr_num_streams=wr_num_streams,
+        rmsnorm_epsilon=rmsnorm_epsilon,
         batch_invariant=batch_invariant,
-        output_fp8_compact_scales_for_tp=compact_scales_for_tp,
+        output_fp8_compact_scales_for_tp=reader_compact_scales_for_tp,
     )
     backward_options = dict(
-        wr_update_grad_formats=update_formats,
-        output_fp8_compact_scales_for_tp=compact_grad_scales_for_tp,
+        wr_update_grad_formats=wr_update_grad_formats,
+        output_fp8_compact_scales_for_tp=wr_update_grad_compact_scales_for_tp,
     )
     options = (
         replay_interval,
@@ -310,7 +347,13 @@ def fused_seam(
         forward_options,
         backward_options,
     )
-    write_inputs = (residual, pending.routed, pending.shared, pending.write, pending.retain)
+    write_inputs = (
+        residual,
+        pending_write.routed,
+        pending_write.shared,
+        pending_write.write,
+        pending_write.retain,
+    )
     if with_grad:
         if replay_interval is not None and not isinstance(replay_interval, ReplayInterval):
             raise ValueError("replay_interval must be a ReplayInterval or None")
@@ -321,17 +364,17 @@ def fused_seam(
                 "training through the fused shortcut seams requires a qualified GB300 (the fused "
                 f"backward is GB300-only); got {torch.cuda.get_device_name(residual.device)}"
             )
-        flat = _Boundary.apply(options, *write_inputs, *reads, *gammas)
+        flat = _Boundary.apply(options, *write_inputs, *wr_read_logits, *rmsnorm_gammas)
         for fmt, tensor in zip((fmt for use in uses for fmt in use), flat[1:]):
             if fmt == "mxfp8":
                 # TE caches requires_grad before autograd attaches this seam.
                 tensor.requires_grad_(True)
     else:
-        flat = _Boundary.forward(None, options, *write_inputs, *reads, *gammas)
+        flat = _Boundary.forward(None, options, *write_inputs, *wr_read_logits, *rmsnorm_gammas)
 
     if len(uses[-1]) == 2:
         return (*flat[:-2], flat[-2:])
-    if return_two_outputs:
+    if return_last_reader_pair:
         return (*flat[:-1], (flat[-1], flat[-1]))
     return flat
 

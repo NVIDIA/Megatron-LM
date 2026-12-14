@@ -339,5 +339,5 @@ def choose_backward_layout(spare, h, readers, *, bf16, mxfp8, paired_shares):
 # ---------------------------------------------------------------- replay
 
 # BF16 and FP32 residuals shared the fastest column replay schedule in the 8K-token sweep.
-# Columns per thread, lanes per row, warps per CTA, registers per thread, writes to prefetch.
-_MX_REPLAY_SCHEDULE = (4, 8, 2, 128, 1)
+# Columns per thread, lanes per row, warps per CTA, registers per thread.
+_MX_REPLAY_SCHEDULE = (4, 8, 2, 128)

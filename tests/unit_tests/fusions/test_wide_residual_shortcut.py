@@ -104,10 +104,24 @@ def mx_inputs(m, h, readers):
 def run(raw, streams=3, epsilon=1e-5, **options):
     """Call one fused seam with the supplied replay and precision options."""
     residual, updates, controllers, gammas = raw
-    options.update(num_streams=streams, epsilon=epsilon)
     shared = updates[1] if len(updates) == 2 else None
     pending = PendingWideResidualWrites(residual, updates[0], shared, *controllers[:2])
-    return fused_seam(pending, tuple(controllers[2:]), tuple(gammas), **options)
+    options = {
+        "reader_output_formats": ("bf16",) * len(gammas),
+        "fp32_residual_connection": residual.dtype == F32,
+        "return_last_reader_pair": False,
+        "reader_compact_scales_for_tp": (False,) * len(gammas),
+        "wr_update_grad_formats": ("bf16",) * len(updates),
+        "wr_update_grad_compact_scales_for_tp": False,
+        "replay_interval": None,
+        "previous_replay_interval": None,
+        "batch_invariant": False,
+        "fuse_wgrad_accumulation": False,
+        **options,
+    }
+    return fused_seam(
+        pending, controllers[2:], gammas, wr_num_streams=streams, rmsnorm_epsilon=epsilon, **options
+    )
 
 
 def mx_formats(raw):
@@ -117,7 +131,7 @@ def mx_formats(raw):
 
 def boundary(raw):
     interval = ReplayInterval()
-    return run(raw, outputs=mx_formats(raw), replay_interval=interval), interval
+    return run(raw, reader_output_formats=mx_formats(raw), replay_interval=interval), interval
 
 
 def backward_at_exit(interval, loss):
@@ -435,7 +449,9 @@ def test_batch_invariant_inference_across_prefill(rows, outputs):
 @torch.no_grad()
 @pytest.mark.parametrize("fmt", ["bf16", "mxfp8", "mxfp8_bf16"])
 def test_two_decode_outputs(fmt):
-    _, (router, projection) = run(mx_inputs(1, 2048, 1), outputs=(fmt,), return_two_outputs=True)
+    _, (router, projection) = run(
+        mx_inputs(1, 2048, 1), reader_output_formats=(fmt,), return_last_reader_pair=True
+    )
     if fmt == "mxfp8_bf16":
         assert type(router) is torch.Tensor and router.dtype == BF16
         assert isinstance(projection, MXFP8Tensor)
@@ -460,20 +476,18 @@ def test_split_inference_with_mixed_read_logit_dtypes():
 def test_rejects_invalid_inputs():
     r, us, cs, gs = inputs(3, 1, 128)
     with pytest.raises(ValueError, match="ReplayInterval"):
-        run((r, us, cs, gs), outputs=("mxfp8",))
+        run((r, us, cs, gs), reader_output_formats=("mxfp8",))
     with torch.no_grad(), pytest.raises(ValueError, match="FP32 or BF16 residuals"):
         run((r.half(), us, cs, gs))
     with pytest.raises(ValueError, match="only the last"):
-        run(inputs(3, 2), outputs=(("bf16", "bf16"), "bf16"))
+        run(inputs(3, 2), reader_output_formats=(("bf16", "bf16"), "bf16"))
 
-    # Training reads updates through TMA. Inference can consume an offset BF16 update.
-    shifted = (r, (offset_view(us[0]),), cs, gs)
-    with pytest.raises(ValueError, match="16-byte aligned"):
-        fwd(shifted)
-    with pytest.raises(ValueError, match="16-byte aligned"):
-        fwd((offset_view(r), us, cs, gs), inference=True)
+    # Only backward's TMA loads require 16-byte alignment.
     expected = written(*fwd((r, us, cs, gs), inference=True))
-    all_bytes_equal(written(*fwd(shifted, inference=True)), expected)
+    for shifted in ((offset_view(r), us, cs, gs), (r, (offset_view(us[0]),), cs, gs)):
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            fwd(shifted)
+        all_bytes_equal(written(*fwd(shifted, inference=True)), expected)
 
 
 # ---------------------------------------------------------------- checkpoint replay scopes
@@ -732,7 +746,7 @@ def test_consumers_share_replayed_columns():
     """A single replay feeds two GEMMs and the BF16 router shares their input."""
     raw = mx_inputs(2048, 2048, 1)
     interval = ReplayInterval()
-    current, (router, read) = run(raw, outputs=("both",), replay_interval=interval)
+    current, (router, read) = run(raw, reader_output_formats=("both",), replay_interval=interval)
     slot = column_slot(read)
     assert slot.columns is None
     layers = [linear(2048) for _ in range(2)]
@@ -823,7 +837,7 @@ def test_fused_wgrad_accumulation_matches_ddp(readers, retention, logits, main, 
 def test_shared_read_accumulates_both_gradients(dtype, readers):
     """Both uses of one BF16 operand contribute to its single autograd edge."""
     raw = inputs(3, readers, 2048, 2048, residual_dtype=dtype, logit_dtype=dtype, pad=0)
-    out = run(raw, 3, return_two_outputs=True)
+    out = run(raw, 3, return_last_reader_pair=True)
     first, second = out[readers]
     assert first is second
     g0, g1 = torch.randn_like(first), torch.randn_like(first)

@@ -98,13 +98,12 @@ def _validate_forward_tensors(
             )
     for rmsnorm_gamma in rmsnorm_gammas:
         _tensor(rmsnorm_gamma, (h,), torch.bfloat16, device, "rmsnorm_gammas entry")
-    if type(residual).__name__ not in ("FakeTensor", "FunctionalTensor"):
-        # Packet loads need an aligned FP32 residual. Backward TMA also reads the updates.
-        packets = h % 4 == 0 and residual.dtype == torch.float32
-        tma = not inference and m % 32 == 0 and h % 32 == 0
-        aligned = ((residual,) if packets or tma else ()) + (tuple(wr_updates) if tma else ())
-        if any(t.data_ptr() % 16 for t in aligned):
-            raise ValueError("FP32 packet or training TMA operands must be 16-byte aligned")
+    # Backward uses TMA to load the residual and branch updates.
+    if not inference and m % 32 == 0 and h % 32 == 0:
+        if type(residual).__name__ not in ("FakeTensor", "FunctionalTensor") and any(
+            t.data_ptr() % 16 for t in (residual, *wr_updates)
+        ):
+            raise ValueError("Training TMA operands must be 16-byte aligned")
     if mxfp8 and (h % 32 or (not inference and m % 32)):
         raise ValueError("MXFP8 requires aligned hidden width and, for training, aligned rows")
     return m, h, outputs, mxfp8
@@ -394,53 +393,6 @@ def _exchange_asm(ctas, partials):
 
 
 @g.jit
-def _load_residual(
-    wr_input_residual,
-    row,
-    stream,
-    cols,
-    H: gl.constexpr,
-    WR_NUM_STREAMS: gl.constexpr,
-    CONFIG: gl.constexpr,
-):
-    """One stream's residual fragment: FP32 4-wide packets when H allows, else plain loads.
-
-    Inline PTX: each thread issues one predicated 16-byte read-only load
-    (``ld.global.nc.v4.f32``) per packet. ``gl.load`` emits a plain ``ld.global.v4`` (no
-    ``.nc``), which was 14% slower on GB300 with six streams, two MXFP8 readers,
-    H=3072 and 16384 rows.
-    """
-    residual = wr_input_residual + row * (WR_NUM_STREAMS * H) + stream * H + cols
-    if wr_input_residual.dtype.element_ty != gl.float32 or H % 4:
-        old = gl.load(residual, cols < H, 0)  # BF16 stays packed until _mix_fragment widens it
-    else:
-        # Packets are wholly valid or wholly masked; whole tiles pass a constant-true predicate.
-        if H % CONFIG.WIDTH:
-            valid = (cols < H).to(gl.int32)
-        else:
-            valid = gl.full(cols.shape, 1, gl.int32, cols.type.layout)
-        old = gl.inline_asm_elementwise(
-            """
-            {
-                .reg .pred p;
-                setp.ne.u32 p, $8, 0;
-                mov.b32 $0, 0;
-                mov.b32 $1, 0;
-                mov.b32 $2, 0;
-                mov.b32 $3, 0;
-                @p ld.global.nc.v4.f32 {$0,$1,$2,$3},[$4];
-            }
-            """,
-            "=f,=f,=f,=f,l,l,l,l,r,r,r,r",
-            (residual.to(gl.uint64), valid),
-            dtype=gl.float32,
-            is_pure=False,
-            pack=4,
-        )
-    return old
-
-
-@g.jit
 def _load_fragment(
     wr_input_residual,
     wr_branch_update,
@@ -459,10 +411,10 @@ def _load_fragment(
         addend = gl.load(wr_shortcut_addend + (row * H + cols), mask, 0)
     olds = ()
     if CONFIG.LOADS_FIRST:
+        row_start = row * (WR_NUM_STREAMS * H)
         for stream in gl.static_range(WR_NUM_STREAMS):
-            olds += (
-                _load_residual(wr_input_residual, row, stream, cols, H, WR_NUM_STREAMS, CONFIG),
-            )
+            residual = wr_input_residual + row_start + stream * H + cols
+            olds += (gl.load(residual, mask, 0),)
     return update, addend, olds
 
 
@@ -526,13 +478,14 @@ def _mix_fragment(
     update_mix0 = 0.0
     update_mix1 = 0.0
     owned = _owns_columns(cols, H, CONFIG)
+    row_start = row * (WR_NUM_STREAMS * H)
     for stream in gl.static_range(WR_NUM_STREAMS):
         # Split readers share stores. Group 1 writes the last stream and group 0 writes the rest.
         owner = owned & (not CONFIG.SPLIT or gl.program_id(1) == (stream == WR_NUM_STREAMS - 1))
         if CONFIG.LOADS_FIRST:
             old = olds[stream]
         else:
-            old = _load_residual(wr_input_residual, row, stream, cols, H, WR_NUM_STREAMS, CONFIG)
+            old = gl.load(wr_input_residual + row_start + stream * H + cols, mask, 0)
         old = old.to(gl.float32)  # exact for BF16
 
         wr_write_coeff = _coefficient(wr_coefficients, stream)
@@ -543,7 +496,7 @@ def _mix_fragment(
         # Replay also rounds the retained value once before the fused multiply-add.
         value = gl.fma(wr_write_coeff, update, wr_retain_coeff * old)
 
-        output = wr_output_residual + row * (WR_NUM_STREAMS * H) + stream * H + cols
+        output = wr_output_residual + row_start + stream * H + cols
         stored = value.to(wr_output_residual.dtype.element_ty)
         # The schedule places this store before or after the independent reader FMAs.
         if not CONFIG.STORE_LATE:
@@ -568,7 +521,7 @@ def _emit_mxfp8(
     y, data, scale, row, group, H: gl.constexpr, OUTPUT_FP8_COMPACT_SCALES_FOR_TP: gl.constexpr
 ):
     """Store rowwise E4M3 data and E8M0 scales, including the unused scale columns."""
-    exponent, bits = _e8m0_scale(gl.max(gl.abs(y), 1))
+    exponent, inv_scale = _e8m0_scale(gl.max(gl.abs(y), 1))
     stride: gl.constexpr = gl.cdiv(H, 128) * 4
     index = (
         row * stride + group
@@ -577,7 +530,7 @@ def _emit_mxfp8(
     )
     scale_pointer, scale_mask = scale
     data_pointer, data_mask = data
-    q = y * gl.expand_dims(bits.to(gl.float32, bitcast=True), 1)
+    q = y * gl.expand_dims(inv_scale, 1)
     q = q.to(gl.float8e4nv).to(gl.uint8, bitcast=True)
     gl.store(data_pointer, gl.reshape(q, data_pointer.shape), data_mask)
     gl.store(scale_pointer + index, exponent.to(gl.uint8), scale_mask)
