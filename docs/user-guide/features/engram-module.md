@@ -46,6 +46,14 @@ The loss on the updated states backpropagates through the fusion, input states a
 trainable table rows. The distributed lookup routes row gradients back to the rank that
 owns each row. Pass the host's raw IDs to every pipeline stage containing an Engram layer.
 
+To check a standalone pick on two GPUs, run the functional test from the repository root.
+It compares the residual output, gradients and an optimizer update against an unsharded
+Engram with the same weights.
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m tests.functional_tests.test_cases.common.engram_ep
+```
+
 The Qwen PLE variant hashes raw token IDs, resets its history at EOS and uses
 Qwen's projection and normalization conventions. See [Use the Qwen PLE module](qwen-ple.md).
 

@@ -131,29 +131,23 @@ def test_layout_fields_resolve_like_the_stack():
 
 
 @pytest.mark.parametrize(
-    "linear_cp_layout, attention_cp_layout",
-    [("contiguous", "zigzag"), ("zigzag", "contiguous"), ("contiguous", "contiguous")],
+    "global_layout, linear_layout, attention_layout",
+    [
+        ("contiguous", "zigzag", "zigzag"),
+        ("zigzag", "contiguous", "contiguous"),
+        ("contiguous", "contiguous", "zigzag"),
+    ],
 )
 def test_layer_layout_is_the_one_hybrid_stack_selects(
-    monkeypatch, linear_cp_layout, attention_cp_layout
+    monkeypatch, global_layout, linear_layout, attention_layout
 ):
-    """Every layer type resolves to the layout HybridStack hands its layout manager.
-
-    Either of the two layout fields is contiguous with the other zigzag, or both are.
-    """
+    """Engram consumes the residual before any compute-branch layout conversion."""
     import megatron.core.models.hybrid.hybrid_block as hybrid_block_module
     from megatron.core.models.hybrid.hybrid_block import HybridStack
     from megatron.core.models.hybrid.hybrid_layer_allocation import validate_segment_layers
     from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
     from megatron.core.transformer.transformer_config import MLATransformerConfig
 
-    layout_manager_kwargs = {}
-
-    class CapturingLayoutManager:
-        def __init__(self, **kwargs) -> None:
-            layout_manager_kwargs.update(kwargs)
-
-    monkeypatch.setattr(hybrid_block_module, "ContextParallelLayoutManager", CapturingLayoutManager)
     monkeypatch.setattr(
         hybrid_block_module, "build_module", lambda module_spec, **kwargs: torch.nn.Identity()
     )
@@ -161,13 +155,14 @@ def test_layer_layout_is_the_one_hybrid_stack_selects(
         num_layers=8,
         hidden_size=64,
         num_attention_heads=4,
-        linear_cp_layout=linear_cp_layout,
-        attention_cp_layout=attention_cp_layout,
+        global_cp_layout=global_layout,
+        linear_attention_cp_layout=linear_layout,
+        attention_cp_layout=attention_layout,
     )
     layer_config_list = validate_segment_layers("MGK*-E", config) + validate_segment_layers(
         "D+", config
     )
-    HybridStack(
+    stack = HybridStack(
         config=config,
         submodules=hybrid_stack_spec.submodules,
         layer_config_list=layer_config_list,
@@ -180,5 +175,6 @@ def test_layer_layout_is_the_one_hybrid_stack_selects(
     )
 
     resolved = tuple(resolve_layer_cp_layout(layer_config) for layer_config in layer_config_list)
-    assert resolved == layout_manager_kwargs["layer_layouts"]
-    assert set(resolved) == {linear_cp_layout, attention_cp_layout} == stack_cp_layouts(config)
+    assert stack.boundary_layout == global_layout
+    assert resolved == (global_layout,) * len(layer_config_list)
+    assert stack_cp_layouts(config) == {global_layout}
