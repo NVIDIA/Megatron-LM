@@ -28,7 +28,7 @@ for VLMs. The model's positional capacity is independent of these dataset and ex
 Entry points with their own data pipeline carry a loader-only section (``dataset is None``) and
 nothing here runs for them.
 
-DatasetConfig implementations (including Bridge SFT datasets) use their own source builder and
+CustomDatasetConfig implementations (including Bridge SFT datasets) use their own source builder and
 collator while sharing this same data section and native DataloaderConfig. Their runtime tokenizer
 is bound on this section, not serialized with the dataset. Loader compatibility is checked here;
 model/data length and parallelism consistency are checked by the run container.
@@ -40,7 +40,7 @@ from typing import Any, Literal, get_args
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
 from megatron.core.datasets.gpt_fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
 from megatron.training.config.utils import serialize_value
-from megatron.training.datasets.base import DatasetConfig
+from megatron.training.datasets.base import CustomDatasetConfig
 from megatron.training.datasets.sft_dataset import MockSFTDataset, SFTDataset, SFTDatasetConfig
 from megatron.training.datasets.varlen_dataset import MockVarlenDataset, VarlenDataset
 
@@ -253,7 +253,7 @@ class DataConfig:
     nothing dataset-related is validated, bound or built for it.
     """
 
-    dataset: GPTDatasetConfig | DatasetConfig | None = None
+    dataset: GPTDatasetConfig | CustomDatasetConfig | None = None
     """Core GPT/FIM/SFT/Varlen settings, or a dataset-only custom source-builder config."""
 
     dataloader: DataloaderConfig = field(default_factory=DataloaderConfig)
@@ -307,7 +307,7 @@ class DataConfig:
         sample.
         """
         self.dataloader.validate()
-        if isinstance(self.dataset, DatasetConfig):
+        if isinstance(self.dataset, CustomDatasetConfig):
             self.dataset.validate()
             if self.dataset_type is not None:
                 raise ValueError(
@@ -354,7 +354,7 @@ class DataConfig:
     def finalize(self) -> None:
         """Apply the loader defaults and commit the resolved dataset class (idempotent)."""
         self.dataloader.finalize()
-        if isinstance(self.dataset, DatasetConfig):
+        if isinstance(self.dataset, CustomDatasetConfig):
             self.dataset.finalize()
         elif self.dataset is not None:
             self.dataset_type = resolve_dataset_class(self.dataset, self.dataset_type)
@@ -371,7 +371,7 @@ class DataConfig:
             return
         if tokenizer is None:
             raise ValueError("bind_tokenizer() needs a tokenizer.")
-        if isinstance(self.dataset, DatasetConfig):
+        if isinstance(self.dataset, CustomDatasetConfig):
             if self._tokenizer is not None and self._tokenizer is not tokenizer:
                 raise RuntimeError("cfg.data is already bound to another tokenizer.")
             self._tokenizer = tokenizer
@@ -407,7 +407,7 @@ class DataConfig:
         committed); None for a loader-only section."""
         if self.dataset is None:
             return None
-        if isinstance(self.dataset, DatasetConfig):
+        if isinstance(self.dataset, CustomDatasetConfig):
             return "sft" if self.dataset.is_sft else "custom"
         family, _mock = dataset_family_from_type(
             resolve_dataset_class(self.dataset, self.dataset_type)
@@ -426,7 +426,7 @@ class DataConfig:
         than the source receive the batch by broadcast and the middle pipeline stages build only the
         packed metadata, so neither can find out from a sample. False for a loader-only section."""
         dataset = self.dataset
-        if isinstance(dataset, DatasetConfig):
+        if isinstance(dataset, CustomDatasetConfig):
             return dataset.has_cu_seqlens
         return dataset is not None and (self.is_sft() or bool(dataset.inter_document_masking))
 
@@ -434,13 +434,13 @@ class DataConfig:
         """``get_batch``'s formula: inter-document masking balances the context-parallel split per
         sequence, SFT does not. False for a loader-only section."""
         dataset = self.dataset
-        if isinstance(dataset, DatasetConfig):
+        if isinstance(dataset, CustomDatasetConfig):
             return False
         return dataset is not None and bool(dataset.inter_document_masking) and not self.is_sft()
 
     def creates_attention_mask(self) -> bool:
         """Whether this dataset emits the explicit attention-mask tensor for TP broadcast."""
-        if isinstance(self.dataset, DatasetConfig):
+        if isinstance(self.dataset, CustomDatasetConfig):
             return self.dataset.creates_attention_mask
         return self._family() in ("gpt", "fim") and self.dataset.create_attention_mask
 
@@ -450,7 +450,7 @@ class DataConfig:
         (the identity collate). ``False`` for every other family and for a loader-only section:
         SFT samples are packed (``is_packed_sequence``) but fixed-width, and go through the
         default collate."""
-        if isinstance(self.dataset, DatasetConfig):
+        if isinstance(self.dataset, CustomDatasetConfig):
             return self.dataset.yields_unpacked_samples
         return self._family() == "varlen" and not bool(self.dataset.varlen_sbhd_validation)
 

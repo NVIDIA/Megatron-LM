@@ -14,7 +14,7 @@ from torch.utils.data import Dataset
 
 from megatron.core import mpu
 from megatron.core.datasets.utils import Split
-from megatron.training.datasets.base import DatasetConfig
+from megatron.training.datasets.base import CustomDatasetConfig
 from megatron.training.dist_signal_handler import DistributedSignalHandler
 from megatron.training.global_vars import get_run_config
 
@@ -116,7 +116,7 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     # yields_unpacked_samples) and for the dynamic-CP and packing-scheduler paths. SFT samples
     # are packed but fixed-width and take the default collate. The model-owned half comes from
     # the model section.
-    if isinstance(cfg.data.dataset, DatasetConfig):
+    if isinstance(cfg.data.dataset, CustomDatasetConfig):
         extra_kwargs = {"collate_fn": partial(cfg.data.dataset.collate_batch, dataset)}
     elif (
         cfg.data.yields_unpacked_samples()

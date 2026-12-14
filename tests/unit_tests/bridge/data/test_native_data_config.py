@@ -124,16 +124,25 @@ else:
     )
 
 
-def test_sft_recipe_edits_validate_without_mutation_and_roundtrip():
+@pytest.mark.parametrize("context_parallel_size", [1, 2])
+def test_sft_recipe_edits_validate_without_mutation_and_roundtrip(context_parallel_size):
     cfg = _sft_common()
     cfg.model = GPTModelConfig(
-        transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
+        transformer=TransformerConfig(
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            context_parallel_size=context_parallel_size,
+        ),
         vocab_size=128,
         seq_length=256,
     )
     cfg.tokenizer = TokenizerConfig(tokenizer_type="NullTokenizer", vocab_size=128)
     cfg.data.dataset.seq_length = 64
     cfg.data.dataset.offline_packing_specs.packed_sequence_size = 128
+    cfg.data.dataset.offline_packing_specs.pad_seq_to_mult = 3
+    cfg.data.dataset.in_batch_packing_pad_to_multiple_of = 3
+    cfg.data.dataset.global_batch_packing_pad_to_multiple_of = 3
     cfg.data.dataloader.num_workers = 0
     cfg.data.dataloader.persistent_workers = True
     before = deepcopy(cfg.to_dict())
@@ -145,6 +154,10 @@ def test_sft_recipe_edits_validate_without_mutation_and_roundtrip():
     assert isinstance(restored.data.dataset, GPTSFTDatasetConfig)
     assert type(restored.data.dataloader) is DataloaderConfig
     assert restored.data.dataset.sequence_length == 64
+    alignment = 3 if context_parallel_size == 1 else 12
+    assert restored.data.dataset.offline_packing_specs.pad_seq_to_mult == alignment
+    assert restored.data.dataset.in_batch_packing_pad_to_multiple_of == alignment
+    assert restored.data.dataset.global_batch_packing_pad_to_multiple_of == alignment
     assert get_training_data_sequence_length(restored) == 128
     assert restored.model.transformer.max_seq_length_per_sample == 128
     assert not restored.data.dataloader.persistent_workers
@@ -319,6 +332,8 @@ def test_explicit_packed_alignment_is_not_rewritten(tmp_path):
     specs = cfg.data.dataset.offline_packing_specs
     specs.packed_train_data_path = str(path)
     specs.pad_seq_to_mult = 1
+    cfg.data.dataset.finalize_alignment(4)
+    assert specs.pad_seq_to_mult == 1
     with pytest.raises(ValueError, match="Explicit packed artifacts"):
         cfg.validate()
     assert specs.pad_seq_to_mult == 1

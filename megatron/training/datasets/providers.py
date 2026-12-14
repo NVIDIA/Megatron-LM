@@ -97,9 +97,9 @@ def build_gpt_datasets(
     if built_on_rank is None:
         built_on_rank = is_dataset_built_on_rank
     from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.training.datasets.base import DatasetBuildContext, DatasetConfig
+    from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
 
-    if isinstance(data_config.dataset, DatasetConfig):
+    if isinstance(data_config.dataset, CustomDatasetConfig):
         if data_config._tokenizer is None:
             raise RuntimeError("Bind the run tokenizer before building SFT datasets.")
         # Source materialization contains collectives: every rank must enter the builder.

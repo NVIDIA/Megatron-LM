@@ -39,7 +39,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
-from megatron.bridge.data.base import DatasetBuildContext, DatasetConfig
+from megatron.bridge.data.base import DatasetBuildContext, SFTDatasetConfig
 from megatron.bridge.data.packing.algorithms import first_fit_decreasing
 from megatron.bridge.data.packing.config import PackedSequenceSpecs
 from megatron.bridge.data.packing.global_batch import (
@@ -55,7 +55,7 @@ OFFLINE_PACKING_CHUNK_SIZE = 4 * LENGTH_BLOCK_SIZE
 
 
 @dataclass(kw_only=True)
-class MockGPTSFTDatasetConfig(DatasetConfig):
+class MockGPTSFTDatasetConfig(SFTDatasetConfig):
     """Synthetic variable-length text SFT samples for global-batch packing.
 
     Args:

@@ -4,6 +4,11 @@ Put dataset settings in `cfg.data.dataset` and loader settings in MLM's native
 `cfg.data.dataloader`. These builders do not require a separate Megatron Bridge
 installation or change the existing GPT/SFT/Varlen config hierarchy.
 
+These builders implement `megatron.training.datasets.base.CustomDatasetConfig`,
+which you can also implement for your own data pipeline. Training supplies the
+required CP/SP alignment; each implementation validates existing artifacts and
+finalizes its own preparation settings. Bridge-specific packing stays in this package.
+
 - `GPTSFTDatasetConfig` reads local JSONL or Hugging Face text/chat data and can
   prepare offline packed Parquet. Use the native `single` or `cyclic` loader.
   `megatron.bridge.models.common.recipes.common._sft_common()` provides an editable SQuAD

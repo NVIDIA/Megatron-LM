@@ -26,7 +26,7 @@ from transformers import AutoProcessor
 
 from megatron.bridge.data.base import (
     DatasetBuildContext,
-    DatasetConfig,
+    SFTDatasetConfig,
     validate_declarative_mapping,
 )
 from megatron.bridge.utils.common import is_safe_repo
@@ -127,7 +127,7 @@ class HFEnergonTaskEncoderConfig(EnergonTaskEncoderConfig):
 
 
 @dataclass(kw_only=True)
-class EnergonDatasetConfig(DatasetConfig):
+class EnergonDatasetConfig(SFTDatasetConfig):
     """Serializable configuration for an Energon-backed multimodal dataset."""
 
     path: str | None = None

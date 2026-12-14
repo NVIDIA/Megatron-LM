@@ -23,11 +23,13 @@ class DatasetBuildContext:
     micro_batch_size: int | None = None
 
 
-class DatasetConfig(ABC):
-    """Dataset settings and capabilities, separate from the native DataloaderConfig.
+class CustomDatasetConfig(ABC):
+    """Extension interface for datasets outside the indexed GPT dataset builder.
 
     Implementations own source preparation and collation. The data container owns
     loader compatibility checks; the run container owns model/data consistency.
+    Implementations may live in Bridge or in user packages; loader settings remain
+    in the training DataloaderConfig.
     """
 
     allowed_dataloader_types = ("single", "cyclic", "external")
@@ -53,6 +55,20 @@ class DatasetConfig(ABC):
 
     def finalize(self) -> None:
         """Resolve dataset-local defaults after recipe overrides."""
+
+    def validate_alignment(self, required_multiple: int) -> None:
+        """Check prepared data against the run's CP/SP alignment without mutation.
+
+        Training supplies the required token multiple. Implementations that own
+        prepacked artifacts must check their padding here, before datasets are built.
+        """
+
+    def finalize_alignment(self, required_multiple: int) -> None:
+        """Resolve dataset-local padding for the run's CP/SP token multiple.
+
+        Called during run finalization before dataset.finalize(). Only adjust
+        preparation settings; do not build data or rewrite existing artifacts.
+        """
 
     def collate_batch(self, dataset: Any, samples: list) -> Any:
         """Collate using the dataset's runtime collator."""

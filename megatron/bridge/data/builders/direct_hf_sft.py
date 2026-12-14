@@ -28,7 +28,7 @@ from transformers import AutoProcessor, AutoTokenizer
 
 from megatron.bridge.data.base import (
     DatasetBuildContext,
-    DatasetConfig,
+    SFTDatasetConfig,
     validate_declarative_mapping,
 )
 from megatron.bridge.data.collators.sft import (
@@ -72,7 +72,7 @@ _DEEPSEEK_V4_ASSISTANT_TOKEN_ID = 128804
 
 
 @dataclass(kw_only=True)
-class DirectHFSFTDatasetConfig(DatasetConfig):
+class DirectHFSFTDatasetConfig(SFTDatasetConfig):
     """Serializable configuration for direct Hugging Face SFT datasets.
 
     Chat preprocessing is the compatibility default for multimodal and

@@ -24,7 +24,7 @@ import numpy
 from PIL import Image
 from transformers import AutoProcessor
 
-from megatron.bridge.data.base import DatasetBuildContext, DatasetConfig
+from megatron.bridge.data.base import DatasetBuildContext, SFTDatasetConfig
 from megatron.bridge.data.datasets.direct_sft import DirectSFTDataset
 from megatron.bridge.utils.common import is_safe_repo
 
@@ -42,7 +42,7 @@ _MOCK_RESPONSE_VOCABULARY = (
 
 
 @dataclass(kw_only=True)
-class MockVLMSFTDatasetConfig(DatasetConfig):
+class MockVLMSFTDatasetConfig(SFTDatasetConfig):
     """Serializable settings for synthetic conversation-style VLM data."""
 
     trust_remote_code: bool | None = None

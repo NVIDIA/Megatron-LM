@@ -63,7 +63,7 @@ from megatron.training.config.utils import (
     serialize_value,
 )
 from megatron.training.config.yaml_utils import safe_yaml_representers
-from megatron.training.datasets.base import DatasetConfig
+from megatron.training.datasets.base import CustomDatasetConfig
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import (
@@ -883,7 +883,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         if dataset is None:
             return
         execution_bound = self.model.transformer.max_seq_length_per_sample
-        if isinstance(dataset, DatasetConfig):
+        if isinstance(dataset, CustomDatasetConfig):
             width = dataset.output_sequence_length
             if self.data.dataloader.dataloader_type == "external":
                 if self.validation.full_validation:
@@ -922,22 +922,13 @@ class PretrainConfigContainer(ConfigContainerBase):
                 and not self.data.yields_unpacked_samples()
             ):
                 raise ValueError(
-                    "A sequence_packing_scheduler requires unpacked SFT samples; "
-                    "enable dataset.enable_global_batch_packing."
+                    "A sequence_packing_scheduler requires a dataset that yields unpacked samples."
                 )
             cp = transformer.context_parallel_size
             tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
             pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
             alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
-            specs = getattr(dataset, "offline_packing_specs", None)
-            if specs is not None and (
-                specs.packed_train_data_path is not None or specs.packed_val_data_path is not None
-            ):
-                if (specs.pad_seq_to_mult or 1) % alignment:
-                    raise ValueError(
-                        "Explicit packed artifacts must already satisfy CP/SP padding alignment; "
-                        "rebuild them with a compatible offline_packing_specs.pad_seq_to_mult."
-                    )
+            dataset.validate_alignment(alignment)
             if not self.data.yields_unpacked_samples() and width % alignment:
                 raise ValueError("The dataset output width must satisfy CP/SP padding alignment.")
             return
@@ -1130,7 +1121,7 @@ class PretrainConfigContainer(ConfigContainerBase):
         dataset = self.data.dataset
         transformer = self.model.transformer
         data_parallel_size = None
-        if dataset is not None and not isinstance(dataset, DatasetConfig):
+        if dataset is not None and not isinstance(dataset, CustomDatasetConfig):
             # The world size is known here: data_parallel_size gets the agreement check the other
             # fields got at validation, before anything is written.
             data_parallel_size = self.get_data_parallel_size()
@@ -1304,24 +1295,15 @@ class PretrainConfigContainer(ConfigContainerBase):
                 iteration for iteration in skipped if iteration not in self.train.iterations_to_skip
             ]
         self.scheduler.finalize_scheduler_config(self.optimizer.weight_decay)
-        if isinstance(dataset, DatasetConfig):
+        if isinstance(dataset, CustomDatasetConfig):
             if transformer.max_seq_length_per_sample is None:
                 transformer.max_seq_length_per_sample = dataset.output_sequence_length
-            # Match Bridge's per-document padding for CP and sequence parallelism.
+            # Dataset implementations own how the run's CP/SP alignment is applied.
             cp = transformer.context_parallel_size
             tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
             pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
             alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)
-            for name in (
-                "in_batch_packing_pad_to_multiple_of", "global_batch_packing_pad_to_multiple_of"
-            ):
-                if hasattr(dataset, name):
-                    setattr(dataset, name, math.lcm(getattr(dataset, name), alignment))
-            specs = getattr(dataset, "offline_packing_specs", None)
-            if specs is not None and (
-                specs.packed_train_data_path is None and specs.packed_val_data_path is None
-            ):
-                specs.pad_seq_to_mult = math.lcm(specs.pad_seq_to_mult or 1, alignment)
+            dataset.finalize_alignment(alignment)
         elif dataset is not None:
             # Fields other sections own (CONTAINER_WRITTEN_FIELDS): the validation flags
             # from the validation config, the layout from the required model config.

@@ -16,15 +16,15 @@
 
 """Shared dataset configuration and runtime build contracts."""
 
+import math
 from abc import abstractmethod
 from pathlib import Path
 from typing import Any
 
-from megatron.training.datasets.base import DatasetBuildContext
-from megatron.training.datasets.base import DatasetConfig as NativeDatasetConfig
+from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
 
 
-class DatasetConfig(NativeDatasetConfig):
+class SFTDatasetConfig(CustomDatasetConfig):
     """Shared dataset capabilities for Bridge's SFT builders; no loader settings."""
 
     is_sft = True
@@ -33,6 +33,31 @@ class DatasetConfig(NativeDatasetConfig):
         """Check the common length bound without changing settings."""
         if self.sequence_length <= 0:
             raise ValueError("sequence_length must be positive.")
+
+    def validate_alignment(self, required_multiple: int) -> None:
+        """Check explicit packed artifacts without changing their recorded alignment."""
+        specs = getattr(self, "offline_packing_specs", None)
+        if specs is not None and (
+            specs.packed_train_data_path is not None or specs.packed_val_data_path is not None
+        ):
+            if (specs.pad_seq_to_mult or 1) % required_multiple:
+                raise ValueError(
+                    "Explicit packed artifacts must already satisfy CP/SP padding alignment; "
+                    "rebuild them with a compatible offline_packing_specs.pad_seq_to_mult."
+                )
+
+    def finalize_alignment(self, required_multiple: int) -> None:
+        """Align Bridge's per-document padding without rewriting explicit packed artifacts."""
+        for name in (
+            "in_batch_packing_pad_to_multiple_of", "global_batch_packing_pad_to_multiple_of"
+        ):
+            if hasattr(self, name):
+                setattr(self, name, math.lcm(getattr(self, name), required_multiple))
+        specs = getattr(self, "offline_packing_specs", None)
+        if specs is not None and (
+            specs.packed_train_data_path is None and specs.packed_val_data_path is None
+        ):
+            specs.pad_seq_to_mult = math.lcm(specs.pad_seq_to_mult or 1, required_multiple)
 
     @property
     def sequence_length(self) -> int:
@@ -97,7 +122,7 @@ class DatasetConfig(NativeDatasetConfig):
         return batch
 
 
-class DatasetProvider(DatasetConfig):
+class DatasetProvider(SFTDatasetConfig):
     """Deprecated custom-provider name; implement build_datasets directly."""
 
     @abstractmethod

@@ -33,7 +33,7 @@ import torch
 
 from megatron.bridge.data.base import (
     DatasetBuildContext,
-    DatasetConfig,
+    SFTDatasetConfig,
     validate_declarative_mapping,
 )
 from megatron.bridge.data.conversation_processing import get_processor_tokenizer
@@ -254,7 +254,7 @@ def _packing_fingerprint(
 
 
 @dataclass(kw_only=True)
-class GPTSFTDatasetConfig(DatasetConfig):
+class GPTSFTDatasetConfig(SFTDatasetConfig):
     """Serializable configuration for text-only ``GPTSFTDataset`` construction.
 
     Exactly one source is required: ``dataset_root`` selects existing local
