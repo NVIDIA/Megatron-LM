@@ -84,6 +84,9 @@ class SamplingParams:
         Sets return_prompt_top_n_logprobs based on skip_prompt_log_probs and top_n_logprobs:
         - return_prompt_top_n_logprobs = not skip_prompt_log_probs and top_n_logprobs > 0
         """
+        self._validate_and_normalize()
+
+    def _validate_and_normalize(self):
         if self.stop_token_ids is not None:
             if not isinstance(self.stop_token_ids, list) or any(
                 isinstance(token, bool) or not isinstance(token, int) or token < 0
@@ -169,11 +172,7 @@ class SamplingParams:
         for key, value in attribute_value_pair.items():
             setattr(self, key, value)
 
-        # Synchronize fields after setting attributes
-        self._validate_seed()
-        self._normalize_filters()
-        self._sync_prompt_logprobs_fields()
-        self._validate_streaming_interval()
+        self._validate_and_normalize()
 
     def serialize(self) -> dict:
         """Return a dictionary that is msgpack-serializable."""
