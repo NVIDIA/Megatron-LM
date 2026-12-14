@@ -949,7 +949,9 @@ class TestDeepSeekV4ExportWeightDtype:
 
         assert out is converted  # returned unchanged; generic path casts the dtype
 
-    @pytest.mark.parametrize("weight_dtype", ["source", "megatron", torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize(
+        "weight_dtype", ["source", "megatron", torch.bfloat16, torch.float16, torch.float32]
+    )
     def test_generic_export_dtype_policy(self, weight_dtype):
         weights = {
             "layers.0.ffn.experts.0.w2.weight": torch.tensor([[0.25]], dtype=torch.bfloat16),

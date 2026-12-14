@@ -112,12 +112,18 @@ ExportWeightDtype = torch.dtype | Literal["source", "megatron"]
 
 
 def validate_export_weight_dtype(weight_dtype: ExportWeightDtype) -> None:
-    """Validate the source-codec, native-dtype, or explicit-cast export policy."""
-    if isinstance(weight_dtype, torch.dtype):
+    """Validate an export mode or an explicit BF16, FP16, or FP32 cast."""
+    if isinstance(weight_dtype, torch.dtype) and weight_dtype in (
+        torch.bfloat16,
+        torch.float16,
+        torch.float32,
+    ):
         return
     if isinstance(weight_dtype, str) and weight_dtype in ("source", "megatron"):
         return
-    raise ValueError("weight_dtype must be 'source', 'megatron', or a torch.dtype")
+    raise ValueError(
+        "weight_dtype must be 'source', 'megatron', torch.bfloat16, torch.float16, or torch.float32"
+    )
 
 
 def _named_conversion_parameters(

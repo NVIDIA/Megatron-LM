@@ -206,7 +206,10 @@ class TestPreservedExportDtype:
     @pytest.mark.parametrize(
         "method", ["save_hf_pretrained", "save_hf_weights", "export_hf_weights"]
     )
-    @pytest.mark.parametrize("weight_dtype", [None, "invalid"])
+    @pytest.mark.parametrize(
+        "weight_dtype",
+        [None, "invalid", torch.float8_e4m3fn, torch.int64, torch.float64, torch.complex64],
+    )
     def test_invalid_export_dtype_rejected_before_writing(self, tmp_path, method, weight_dtype):
         bridge = object.__new__(AutoBridge)
         output = tmp_path / "output"
