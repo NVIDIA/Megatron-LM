@@ -6,7 +6,7 @@ installation or change the existing GPT/SFT/Varlen config hierarchy.
 
 - `GPTSFTDatasetConfig` reads local JSONL or Hugging Face text/chat data and can
   prepare offline packed Parquet. Use the native `single` or `cyclic` loader.
-  `megatron.training.recipes.sft._sft_common()` provides an editable SQuAD
+  `megatron.bridge.models.common.recipes.common._sft_common()` provides an editable SQuAD
   template; supply your model and tokenizer.
 - `DirectHFSFTDatasetConfig` reads Hugging Face SFT data directly, including
   multimodal conversations with an application-provided collator.

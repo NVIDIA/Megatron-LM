@@ -15,6 +15,7 @@ from megatron.bridge.data.base import DatasetBuildContext
 from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig, build_gpt_sft_split
 from megatron.bridge.data.builders.mock_gpt_sft import MockGPTSFTDatasetConfig
 from megatron.bridge.data.packing.parquet import write_packed_parquet
+from megatron.bridge.models.common.recipes.common import _sft_common
 from megatron.core.datasets.utils import Split
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
@@ -28,7 +29,6 @@ from megatron.training.datasets import data_samplers
 from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import GPTModelConfig
-from megatron.training.recipes.sft import _sft_common
 
 
 @pytest.mark.parametrize(
@@ -74,16 +74,7 @@ class BlockConversionModels(importlib.abc.MetaPathFinder):
         if fullname == "megatron.bridge.models":
             raise RuntimeError("conversion models requested")
 
-class BlockOptionalDatasets(importlib.abc.MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "datasets":
-            raise ModuleNotFoundError("No module named 'datasets'")
-
-optional_datasets = BlockOptionalDatasets()
-sys.meta_path.insert(0, optional_datasets)
 sys.meta_path.insert(0, BlockConversionModels())
-from megatron.training.recipes.sft import _sft_common
-sys.meta_path.remove(optional_datasets)
 from megatron.bridge.data import EnergonDatasetConfig
 
 assert "megatron.bridge.models" not in sys.modules
