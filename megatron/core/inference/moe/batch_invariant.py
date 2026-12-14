@@ -18,6 +18,7 @@ from megatron.core.inference.quantization.mxfp8_quantize import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_COL_BLOCK,
     MXFP8_SCALE_ROW_BLOCK,
+    _mxfp8_dequant_exponent,
 )
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor, ensure_mxfp8_scale_dtype
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
@@ -368,7 +369,7 @@ def _squared_relu_with_probs_quantize_kernel(
             x_grouped = tl.reshape(x, [BLOCK_GROUPS, 32])
             max_vals = tl.max(tl.abs(x_grouped), axis=1)
             dequant_scale = max_vals / 448.0
-            dequant_exp = (dequant_scale.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+            dequant_exp = _mxfp8_dequant_exponent(dequant_scale)
             dequant_rounded = dequant_exp.to(tl.float32, bitcast=True)
             quant_scale = tl.where(dequant_rounded == 0, 0.0, 1.0 / dequant_rounded)
             quantized = tl.reshape(x_grouped * quant_scale[:, None], [BLOCK_K])

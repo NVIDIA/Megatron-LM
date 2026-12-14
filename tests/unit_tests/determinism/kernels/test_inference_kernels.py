@@ -468,6 +468,7 @@ def test_mxfp8_quantize_rows_replays():
     seeded()
     rows, K, n_rows = 16384, 2688, 4992  # 39 full 128-row scale tiles
     x = torch.randn(rows, K, device="cuda", dtype=torch.bfloat16)
+    x[0, :32] = float("nan")  # Replay an E8M0 NaN group alongside finite groups.
     n_rows_t = _dev_scalar(n_rows)
     n_scale_bytes = n_rows // 128 * ((K // 32 + 3) // 4) * 512
 

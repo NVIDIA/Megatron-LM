@@ -41,6 +41,16 @@ def _ceil_div(a, b):
 
 
 @triton.jit
+def _mxfp8_dequant_exponent(dequant_scale):
+    """Round the nonnegative FP32 scale up to a power of two, as FP32 bits."""
+    bits = dequant_scale.to(tl.uint32, bitcast=True)
+    # A nonzero mantissa carries into the next exponent. For NaN that carry
+    # would wrap the all-ones exponent to zero, losing the E8M0 NaN code.
+    rounded = (bits + 0x007FFFFF) & 0x7F800000
+    return tl.where((bits & 0x7F800000) == 0x7F800000, 0x7F800000, rounded)
+
+
+@triton.jit
 def _mxfp8_quant_swizzle_row(
     row,
     out_ptr,
@@ -70,11 +80,7 @@ def _mxfp8_quant_swizzle_row(
     # 448 is the max representable value in FP8 e4m3.
     # dequant_scale = min scale s.t. max_val / scale <= 448.
     dequant_scale = max_vals / 448.0
-    # Round up to next power of 2 via integer bit manipulation:
-    # Adding 0x007FFFFF (mantissa mask) before masking with 0x7F800000
-    # (exponent-only mask) bumps the exponent if any mantissa bits are set.
-    # Result: 2^ceil(log2(max/448)) as a uint32-encoded float.
-    dequant_exp = (dequant_scale.to(tl.uint32, bitcast=True) + 0x007FFFFF) & 0x7F800000
+    dequant_exp = _mxfp8_dequant_exponent(dequant_scale)
     # Reinterpret uint32 back as float32 — now a power-of-2 dequantization scale.
     dequant_rounded = dequant_exp.to(tl.float32, bitcast=True)
     # Quantization scale is the reciprocal; guard against div-by-zero for all-zero groups.

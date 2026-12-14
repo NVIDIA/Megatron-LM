@@ -135,6 +135,44 @@ def ref_swizzle(input_matrix) -> torch.Tensor:
 
 class TestMxfp8Quantize:
 
+    @pytest.mark.parametrize("api", ["standalone", "rows", "permute", "weighted_relu"])
+    def test_all_nan_group_scale(self, api):
+        """E8M0 reserves 0xFF for NaN. Zero and finite neighbors keep their scales."""
+        from megatron.core.inference.moe.batch_invariant import (
+            squared_relu_with_probs_quantize_mxfp8,
+        )
+        from megatron.core.inference.moe.permute import permute_and_quantize_mxfp8
+        from megatron.core.inference.quantization.mxfp8_quantize import mxfp8_quantize_rows
+
+        rows = 128
+        x = torch.ones(rows, 128, device="cuda", dtype=torch.bfloat16)
+        x[:, 32:64] = 0
+        x[:, 64:96] = 2
+        if api == "weighted_relu":
+            probs = torch.ones(rows, device="cuda")
+            probs[::2] = float("nan")
+            perm = torch.arange(rows, device="cuda", dtype=torch.int32)
+            scale = squared_relu_with_probs_quantize_mxfp8(x, perm, _vt(rows), probs).scale
+            reference = (x.float().square() * probs[:, None]).bfloat16()
+        else:
+            x[:, :32] = float("nan")
+            reference = x
+            if api == "standalone":
+                _, scale = mxfp8_quantize(x)
+            elif api == "rows":
+                _, scale = mxfp8_quantize_rows(x, _vt(rows))
+            else:
+                probs = torch.ones(rows, 1, device="cuda")
+                routing = torch.zeros(rows, 1, device="cuda", dtype=torch.long)
+                quantized, _, _, _ = permute_and_quantize_mxfp8(
+                    x, probs, routing, 0, 1, _vt(rows), alignment=128
+                )
+                scale = quantized.scale
+
+        expected, _ = ref_to_mxfp(reference)
+        expected_bytes = ref_swizzle(expected).view(torch.uint8)
+        assert torch.equal(scale.view(torch.uint8)[: expected_bytes.numel()], expected_bytes)
+
     @staticmethod
     def _make_layout_input(layout, dtype):
         if layout == "transpose":
