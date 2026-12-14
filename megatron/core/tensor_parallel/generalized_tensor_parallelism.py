@@ -34,6 +34,7 @@ from enum import Enum
 from typing import Callable, Dict, Iterable, List, NamedTuple, Optional
 
 import torch
+import torch.nn.functional as F
 from packaging.version import Version
 
 from megatron.core.activation_policy.recompute.checkpointing import is_activation_recomputing
@@ -711,9 +712,11 @@ def tag_gtp_params_with_names(model):
     for name, param in model.named_parameters():
         if is_gtp_param(param):
             param._debug_name = name
-            # output_layer ONLY: the one GTP weight taking several backwards that also runs
-            # mcore's linear backward. TE-backed weights never consume the flag.
-            param._wgrad_accum_enabled = accum_ok and name.endswith("output_layer.weight")
+            # output_layer and word_embeddings: the GTP weights taking several backwards via
+            # mcore's linear or GTPEmbeddingLookup backward. TE-backed weights never consume it.
+            param._wgrad_accum_enabled = accum_ok and (
+                name.endswith("output_layer.weight") or name.endswith("word_embeddings.weight")
+            )
 
 
 def configure_gtp_remat_from_recipe(
@@ -2034,12 +2037,15 @@ class GTPShardedParam(torch.nn.Parameter):
         return result if self.is_routed_expert else result[0]
 
     def _residency_enabled(self) -> bool:
-        """Prefetch plans and residency apply: an eager (ungraphed) chain outside capture that the
-        fence has reached (it sets both directions' plans, so the forward one stands for both).
+        """Prefetch plans and residency apply to an eager (ungraphed) chain outside capture, or to
+        a full-iteration CUDA graph (where the whole step and its fence run in one fixed-order
+        capture), once the fence has set the plans (both directions share the forward marker).
         Residency trusts the fence to clear the stamps before any shard changes, so a loop that
         never calls it keeps the default plan and re-gathers.
         """
-        if _chain_is_graphed(self.chain_id) or torch.cuda.is_current_stream_capturing():
+        if not _FULL_ITERATION and (
+            _chain_is_graphed(self.chain_id) or torch.cuda.is_current_stream_capturing()
+        ):
             return False
         chain = GTPShardedParam._chain_state.get(self.chain_id)
         return chain is not None and chain["fwd"].consumes is not None
@@ -2069,8 +2075,8 @@ class GTPShardedParam(torch.nn.Parameter):
         return self._prefetch_handle is not None or getattr(self, "_already_ag_drained", False)
 
     def _prefetch_unless_resident(self, fwd: bool, consumer, nvtx_label=None) -> None:
-        """Prefetch this weight on an eager chain, unless its buffers already hold it or
-        ``consumer`` is reading one of them (its GEMM is not queued yet).
+        """Prefetch this weight on a residency-enabled chain, unless its buffers already hold it
+        or ``consumer`` is reading one of them (its GEMM is not queued yet).
         """
         stamp = get_global_GTP_cache().stamp_of(self, fwd)
         if _holds_gather(stamp, self, fwd) or (stamp is not None and stamp.param is consumer):
@@ -2126,7 +2132,13 @@ class GTPShardedParam(torch.nn.Parameter):
         else:
             # Intra-graph or eager consume: drain inline.
             self._wait_param_gather()
-        self.ag_event.wait()
+        stamp = (
+            get_global_GTP_cache().stamp_of(self, fwd)
+            if self._residency_enabled() and fwd is not None
+            else None
+        )
+        if stamp is None or stamp.is_async:
+            self.ag_event.wait()
 
         # Retrieve prefetched results from cache
         result = []
@@ -2177,7 +2189,9 @@ class GTPShardedParam(torch.nn.Parameter):
         if self._prefetch_handle is not None:
             self._wait_param_gather()
         self._already_ag_drained = True
-        self.ag_event.wait()
+        stamp = get_global_GTP_cache().stamp_of(self, fwd) if self._residency_enabled() else None
+        if stamp is None or stamp.is_async:
+            self.ag_event.wait()
 
         cache = get_global_GTP_cache()
         result = [cache.get(w._ag_ticket_fwd if fwd else w._ag_ticket_bwd) for w in self._weights]
@@ -3008,7 +3022,9 @@ class GTPShardedParam(torch.nn.Parameter):
         return getattr(self, "_gtp_graph_wgrad_ring_slot", None) is None
 
     def record_wgrad_forward(self) -> None:
-        """Track output-head uses for reduction within the current accumulation window."""
+        """Track repeated forward uses (e.g. output_layer, word_embeddings) for the current
+        accumulation window.
+        """
         if self._can_accumulate_wgrad():
             self._wgrad_accum_window.record_forward(grad_enabled=torch.is_grad_enabled())
             _GTP_PENDING_WGRAD_ACCUM.add(self)
@@ -3088,10 +3104,15 @@ class _TicketSlot:
 
 
 class _GatherStamp(NamedTuple):
-    """What a gather buffer holds: ``param``'s gather in ``direction`` (None: both, BF16)."""
+    """What a gather buffer holds: ``param``'s gather in ``direction`` (None: both, BF16).
+
+    ``is_async`` is True when the gather was queued on the AG side stream (consumers must wait on
+    ``ag_event``) and False when it ran synchronously on the current stream.
+    """
 
     param: "GTPShardedParam"
     direction: Optional[bool]
+    is_async: bool = True
 
 
 def _holds_gather(stamp: Optional[_GatherStamp], param, fwd: bool) -> bool:
@@ -3106,7 +3127,7 @@ class GTPWeightCache:
     - get(ticket) → buffer: return the buffer, lazily (re)allocating from pool or fresh.
     - release(ticket): return the buffer to the pool; ticket stays valid.
     - clear(): drop all buffers/pools; tickets stay valid, next get() allocates fresh.
-    - stamp / stamp_of: residency, which gather each eager AG buffer holds (cleared by
+    - stamp / stamp_of: residency, which gather each AG buffer holds (cleared by
       clear_residency at the fence, before the shards change).
     """
 
@@ -3272,13 +3293,14 @@ class GTPWeightCache:
     # another group's exactly when the anchors' buffers are: the anchor's stamp stands for all.
     def stamp(self, buffer, param, direction, ordered: bool) -> None:
         """Record that ``buffer`` now holds ``param``'s gather (``direction`` None: both).
-        Unless ``ordered`` (async: queued behind the previous gather on the chain's AG stream),
-        first wait for the previous holder's in-flight gather.
+        ``ordered`` is True for async gathers on the AG side stream and False for synchronous
+        gathers on the current stream; for the latter, first wait if the previous holder's
+        gather was async.
         """
         previous = self._stamps.get(id(buffer))
-        if not ordered and previous is not None:
+        if not ordered and previous is not None and previous.is_async:
             previous.param.ag_event.wait()
-        self._stamps[id(buffer)] = _GatherStamp(param, direction)
+        self._stamps[id(buffer)] = _GatherStamp(param, direction, is_async=ordered)
 
     def _slot(self, param, fwd: bool) -> Optional[_TicketSlot]:
         return self._slots.get(param._ag_ticket_fwd if fwd else param._ag_ticket_bwd)
@@ -3498,10 +3520,44 @@ class GTPEmbeddingWeight(torch.autograd.Function):
             and main_grad.dtype == torch.float32
             and grad_output.dtype in (torch.float16, torch.bfloat16)
         ):
-            grad_output = _wgrad_pool_get(
-                tuple(grad_output.shape), torch.float32, grad_output.device
-            ).copy_(grad_output)
+            grad_output = weight.get_wgrad_tensor().copy_(grad_output)
         return weight.wgrad_reduce_scatter(grad_output)
+
+
+class GTPEmbeddingLookup(torch.autograd.Function):
+    """All-gather the embedding weight, perform the lookup, and accumulate its gradient directly
+    into the GTP wgrad buffer (symmetric RS send slot / accumulation buffer).
+    """
+
+    @staticmethod
+    def forward(ctx, ids, sharded_weight):
+        """All-gather the full embedding weight across the GTP group and run the lookup."""
+        weight = sharded_weight.all_gather_and_prefetch(fwd=True)
+        ctx.save_for_backward(ids, sharded_weight)
+        return F.embedding(ids, weight)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Accumulate the sparse embedding gradient into the GTP wgrad buffer and reduce-scatter."""
+        from megatron.core.fusions.fused_embedding_wgrad import (
+            accumulate_embedding_wgrad,
+            can_accumulate_embedding_wgrad,
+        )
+
+        ids, sharded_weight = ctx.saved_tensors
+        wgrad_buf = sharded_weight.get_wgrad_tensor()
+        accum = sharded_weight.record_wgrad_consume(wgrad_buf)
+        if not accum:
+            wgrad_buf.zero_()
+        if can_accumulate_embedding_wgrad(ids, grad_output, wgrad_buf):
+            accumulate_embedding_wgrad(ids, grad_output, wgrad_buf)
+        else:
+            wgrad_buf.add_(
+                torch.ops.aten.embedding_dense_backward(
+                    grad_output, ids, wgrad_buf.shape[0], -1, False
+                )
+            )
+        return None, sharded_weight.wgrad_reduce_scatter(wgrad_buf)
 
 
 def reset_gtp_state():
