@@ -3,6 +3,7 @@
 import asyncio
 import warnings
 from collections import OrderedDict
+from copy import copy
 from typing import AsyncGenerator, Dict, List, Optional, Union
 
 import torch
@@ -237,20 +238,15 @@ class StaticInferenceEngine(AbstractEngine):
 
         if common_inference_params:
             sampling_params = common_inference_params
-        if prompts:
-            if add_BOS:
-                sampling_params.add_BOS = True
-            requests = self.dynamic_engine.generate(
-                prompts=prompts, sampling_params=sampling_params
-            )
-        elif inference_requests:
+        if not prompts and inference_requests:
             prompts = [request.prompt for request in inference_requests]
             sampling_params = inference_requests[0].sampling_params
-            if add_BOS:
-                sampling_params.add_BOS = True
-            requests = self.dynamic_engine.generate(
-                prompts=prompts, sampling_params=sampling_params
+        if add_BOS:
+            sampling_params = (
+                copy(sampling_params) if sampling_params is not None else SamplingParams()
             )
+            sampling_params.add_BOS = True
+        requests = self.dynamic_engine.generate(prompts=prompts, sampling_params=sampling_params)
 
         return [request.finalize_text(self.controller.tokenizer) for request in requests]
 
@@ -294,7 +290,10 @@ class StaticInferenceEngine(AbstractEngine):
                 prompt = prompts[i]
                 encoder_prompt = encoder_prompts[i] if encoder_prompts is not None else None
                 request_id = self.add_request(
-                    prompt=prompt, encoder_prompt=encoder_prompt, sampling_params=sampling_params
+                    prompt=prompt,
+                    add_BOS=add_BOS,
+                    encoder_prompt=encoder_prompt,
+                    sampling_params=sampling_params,
                 )
                 request_ids.append(request_id)
         else:
