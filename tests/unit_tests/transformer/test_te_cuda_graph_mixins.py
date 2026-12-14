@@ -120,7 +120,7 @@ def test_te_cuda_graph_mixin_dispatch(monkeypatch, backend):
     assert events == ["eager"]
 
 
-@pytest.mark.parametrize("failure", [None, "graph", "after"])
+@pytest.mark.parametrize("failure", [None, "graph", "register", "after"])
 def test_te_cuda_graph_mixin_hooks(monkeypatch, failure):
     """Adapters can customize capture and replay while sharing offload ordering and cleanup."""
     events = []
@@ -140,6 +140,7 @@ def test_te_cuda_graph_mixin_hooks(monkeypatch, failure):
         backward_record=backward_record,
         forward_record=lambda: record("forward"),
         enter_replay=lambda: record("enter"),
+        register_non_releasable_outputs=lambda owner, outputs: record("register"),
         flush_delayed_groups=lambda: record("flush"),
         exit_replay=lambda: record("exit"),
     )
@@ -180,7 +181,7 @@ def test_te_cuda_graph_mixin_hooks(monkeypatch, failure):
     module.te_cuda_graphs = [graph]
     monkeypatch.setattr(cuda_graphs, "_IS_GRAPH_CAPTURING", False)
     events.clear()
-    order = ["before", "enter", "graph", "flush", "after", "exit"]
+    order = ["before", "enter", "graph", "register", "flush", "after", "exit"]
     if failure:
         with pytest.raises(RuntimeError, match=failure):
             module(torch.tensor(3.0))

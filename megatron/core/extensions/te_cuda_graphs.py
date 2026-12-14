@@ -108,10 +108,6 @@ class TECudaGraphOffloadingInterface:
         """Mark CUDA-graph static outputs owned by ``owner`` as non-releasable."""
         self._manager.register_non_releasable_outputs(owner, outputs)
 
-    def unregister_non_releasable_outputs(self, owner) -> None:
-        """Clear non-releasable output protection previously registered for ``owner``."""
-        self._manager.unregister_non_releasable_outputs(owner)
-
 
 class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
     """Synchronize TE CUDA graph backward with activation reloads.

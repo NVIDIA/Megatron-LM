@@ -18,6 +18,7 @@ from megatron.core.transformer.moe.megakernel.mok import backend as mok_backend
 from megatron.core.transformer.moe.megakernel.mok import runtime as mok_runtime
 from megatron.core.transformer.moe.megakernel.mok import weights as mok_weights
 from megatron.core.transformer.transformer_layer import TransformerLayer
+from megatron.core.transformer.transformer_layer_mixins import TECudaGraphTransformerLayerMixin
 
 
 @pytest.mark.parametrize("recompute", [False, True])
@@ -516,18 +517,16 @@ def test_te_cuda_graph_replay_refreshes_after_manual_hooks_and_before_the_graph(
 
 def _graph_layer(is_moe_layer, megakernel, cuda_graph_modules, **attributes):
     """A TransformerLayer stand-in exposing the attributes its CUDA-graph megakernel hooks read."""
-    layer = SimpleNamespace(
-        is_moe_layer=is_moe_layer,
-        mlp=(
-            SimpleNamespace(megakernel_experts=megakernel)
-            if megakernel is not None
-            else SimpleNamespace()
-        ),
-        config=SimpleNamespace(cuda_graph_modules=cuda_graph_modules),
-        **attributes,
+    layer = TECudaGraphTransformerLayerMixin.__new__(TECudaGraphTransformerLayerMixin)
+    layer.is_moe_layer = is_moe_layer
+    layer.mlp = (
+        SimpleNamespace(megakernel_experts=megakernel)
+        if megakernel is not None
+        else SimpleNamespace()
     )
-    for name in ("_cuda_graph_megakernel", "_after_te_cuda_graphs_deleted"):
-        setattr(layer, name, MethodType(getattr(TransformerLayer, name), layer))
+    layer.config = SimpleNamespace(cuda_graph_modules=cuda_graph_modules)
+    for name, value in attributes.items():
+        setattr(layer, name, value)
     return layer
 
 
@@ -579,7 +578,7 @@ def test_cuda_graphs_deleted_hooks_default_to_noop():
             return hidden_states
 
     assert _Backend().cuda_graphs_deleted() is None
-    assert TECudaGraphMixin._after_te_cuda_graphs_deleted(SimpleNamespace()) is None
+    assert TECudaGraphMixin._after_te_cuda_graphs_deleted(torch.nn.Module()) is None
 
 
 def _split_module(*, use_mxfp8_weights):
