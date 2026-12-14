@@ -74,22 +74,29 @@ class FsdpModule:
         schedule_policy: SchedulePolicy = SchedulePolicy(),
         use_symmetric_memory: bool = False,
         shard_layout: ShardLayout = ShardLayout.PADDED,
+        isolate_large_bf16_param_bytes: int | None = None,
     ) -> None:
         """Initialize FSDP runtime state on an already-constructed module.
 
         Args:
             shard_layout: Padded or unpadded rank segments for every parameter group.
                 See ``fully_shard``.
+            isolate_large_bf16_param_bytes: See ``fully_shard``.
         """
         self._context = context
         self._partial_grad_preallocated = torch.cuda.Event()
         self._phase = Phase.RESTING
         self._schedule_policy = schedule_policy
         owned_parameters = _collect_owned_parameters(self)
+        if isolate_large_bf16_param_bytes is not None and isolate_large_bf16_param_bytes <= 0:
+            raise ValueError(
+                "isolate_large_bf16_param_bytes must be positive, "
+                f"got {isolate_large_bf16_param_bytes}."
+            )
         if grad_scale <= 0:
             raise ValueError(f"grad_scale must be positive, got {grad_scale}.")
         parameter_groups = []
-        for group_parameters in _group_parameters(owned_parameters):
+        for group_parameters in _group_parameters(owned_parameters, isolate_large_bf16_param_bytes):
             first_parameter = next(iter(group_parameters.values()))
             group_dtype = effective_dtype(first_parameter)
             parameter_groups.append(
@@ -664,12 +671,44 @@ def _collect_owned_parameters(root_module: nn.Module) -> dict[str, nn.Parameter]
     return parameters
 
 
-def _group_parameters(parameters: dict[str, nn.Parameter]) -> list[dict[str, nn.Parameter]]:
+def _group_parameters(
+    parameters: dict[str, nn.Parameter], isolate_large_bf16_param_bytes: int | None = None
+) -> list[dict[str, nn.Parameter]]:
+    """Group parameters by effective dtype and ``requires_grad``.
+
+    If ``isolate_large_bf16_param_bytes`` is set, each trainable BF16 group that
+    contains a parameter of at least that many bytes is split in two: the first such
+    parameter (with all of its aliases) and everything else. Groups stay in
+    first-occurrence order.
+    """
     grouped: dict[tuple[torch.dtype, bool], dict[str, nn.Parameter]] = {}
     for name, parameter in parameters.items():
         key = (effective_dtype(parameter), parameter.requires_grad)
         grouped.setdefault(key, {})[name] = parameter
-    return [grouped[key] for key in grouped]
+    if isolate_large_bf16_param_bytes is None:
+        return [grouped[key] for key in grouped]
+    result = []
+    for (dtype, requires_grad), group in grouped.items():
+        large_parameter = next(
+            (
+                parameter
+                for parameter in group.values()
+                if parameter.numel() * parameter.element_size() >= isolate_large_bf16_param_bytes
+            ),
+            None,
+        )
+        if dtype != torch.bfloat16 or not requires_grad or large_parameter is None:
+            result.append(group)
+            continue
+        isolated = {name: p for name, p in group.items() if p is large_parameter}
+        remainder = {name: p for name, p in group.items() if p is not large_parameter}
+        if not remainder:
+            result.append(group)
+        elif next(iter(group.values())) is large_parameter:
+            result.extend([isolated, remainder])
+        else:
+            result.extend([remainder, isolated])
+    return result
 
 
 def _specialize_placements(

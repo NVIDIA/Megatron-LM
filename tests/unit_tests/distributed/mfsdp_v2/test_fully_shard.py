@@ -268,6 +268,77 @@ def test_fully_shard_sgd_losses_match_baseline(
     )
 
 
+def test_isolate_large_bf16_param_losses_match_ungrouped(distributed_setup):
+    """Isolating a large BF16 parameter in its own group should not change training."""
+    rank = distributed_setup.rank
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size < 2:
+        pytest.skip("This test requires at least 2 ranks.")
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    placements = _default_placements()
+    torch.manual_seed(1234)
+    reference = TinyModel().to(device=device, dtype=torch.bfloat16)
+    isolated = TinyModel().to(device=device, dtype=torch.bfloat16)
+    isolated.load_state_dict(reference.state_dict())
+    # fc1.weight is 16 * 8 * 2 = 256 bytes; every other BF16 parameter is smaller.
+    large_parameter_bytes = 256
+
+    with fully_shard_context(FsdpContext(device=device)) as reference_context:
+        fully_shard(reference, mesh=mesh, placements=placements)
+    with fully_shard_context(FsdpContext(device=device)) as isolated_context:
+        fully_shard(
+            isolated,
+            mesh=mesh,
+            placements=placements,
+            isolate_large_bf16_param_bytes=large_parameter_bytes,
+        )
+    reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.05)
+    isolated_optimizer = torch.optim.SGD(isolated.parameters(), lr=0.05)
+    fully_shard_optimizer(reference_optimizer)
+    fully_shard_optimizer(isolated_optimizer)
+
+    torch.manual_seed(5678 + rank)
+    x = torch.randn(2, 8, device=device, dtype=torch.bfloat16)
+    target = torch.randn(2, 4, device=device, dtype=torch.bfloat16)
+
+    def train(model, optimizer, context) -> torch.Tensor:
+        losses = []
+        for _ in range(5):
+            optimizer.zero_grad()
+            with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER_AND_WAIT):
+                loss = torch.nn.functional.mse_loss(model(x), target)
+                losses.append(loss.detach())
+                loss.backward()
+            optimizer.step()
+        return torch.stack(losses)
+
+    torch.testing.assert_close(
+        train(isolated, isolated_optimizer, isolated_context),
+        train(reference, reference_optimizer, reference_context),
+        msg="Isolating the large BF16 parameter changed the training losses.",
+    )
+
+
+@pytest.mark.parametrize("isolate_large_bf16_param_bytes", [0, -1])
+def test_isolate_large_bf16_param_rejects_non_positive_size(
+    distributed_setup, isolate_large_bf16_param_bytes
+):
+    """The isolation threshold must be a positive byte count."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    placements = _default_placements()
+    with fully_shard_context(FsdpContext(device=device)):
+        with pytest.raises(ValueError, match="isolate_large_bf16_param_bytes must be positive"):
+            fully_shard(
+                TinyModel().to(device=device, dtype=torch.bfloat16),
+                mesh=mesh,
+                placements=placements,
+                isolate_large_bf16_param_bytes=isolate_large_bf16_param_bytes,
+            )
+
+
 def test_shared_mtp_backward_matches_baseline(distributed_setup):
     """Shared-layer MTP should match unsharded training over multiple SGD steps."""
     rank = distributed_setup.rank

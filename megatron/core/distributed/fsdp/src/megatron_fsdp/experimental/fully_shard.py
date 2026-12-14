@@ -95,6 +95,7 @@ def fully_shard(
     grad_scale: float = 1.0,
     schedule_policy: SchedulePolicy = SchedulePolicy(),
     shard_layout: ShardLayout = ShardLayout.PADDED,
+    isolate_large_bf16_param_bytes: int | None = None,
 ) -> None:
     """Apply FSDP to a module in place.
 
@@ -129,6 +130,12 @@ def fully_shard(
             ``ShardLayout.PADDED`` (default) pads every group to equal shards;
             ``ShardLayout.UNPADDED`` packs each group without padding and splits it at row
             boundaries (32-row block boundaries for MXFP8) into generally unequal shards.
+        isolate_large_bf16_param_bytes: If set, each trainable BF16 parameter group holding a
+            parameter of at least this many bytes is split in two: the first such parameter
+            (with its aliases) in its own group and all other parameters in another. Each
+            group packs and reduces its gradients separately, which lowers the size of the
+            largest packing buffer. Changing the grouping can change floating-point
+            reduction order. Defaults to ``None`` (one group per dtype).
     """
     if isinstance(module, FsdpModule):
         raise ValueError("This module is already managed by FSDP.")
@@ -160,6 +167,7 @@ def fully_shard(
             schedule_policy=schedule_policy,
             use_symmetric_memory=context.use_symmetric_memory,
             shard_layout=shard_layout,
+            isolate_large_bf16_param_bytes=isolate_large_bf16_param_bytes,
         )
     except Exception:
         module.__class__ = original_cls
