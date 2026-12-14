@@ -175,7 +175,10 @@ def test_dynamic_context_parallelism_fails_before_allocation() -> None:
             model_config.finalize()
 
 
-@pytest.mark.parametrize("field", ["attention_cp_layout", "linear_cp_layout"])
+@pytest.mark.parametrize(
+    "field",
+    ["attention_cp_layout", "linear_cp_layout", "linear_attention_cp_layout", "global_cp_layout"],
+)
 def test_contiguous_context_parallel_layouts_fail_before_allocation(field: str) -> None:
     """The model selects each CP rank's tokens in the zigzag split."""
     model_config = MuseGlimmerBridge().hf_config_to_model_config(_tiny_hf_config())
