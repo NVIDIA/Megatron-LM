@@ -3384,6 +3384,7 @@ def train_step(
                 sequence_length,
                 engram_pg_collection.pp,
                 engram_pg_collection.tp,
+                full_iteration=cfg.model.transformer.cuda_graph_impl == "full_iteration",
             )
 
         # Forward pass.
@@ -5745,6 +5746,7 @@ def evaluate(
                     sequence_length,
                     eval_pgc.pp,
                     eval_pgc.tp,
+                    full_iteration=cfg.model.transformer.cuda_graph_impl == "full_iteration",
                 )
 
             ft_integration.on_eval_step_start()

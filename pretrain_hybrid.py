@@ -193,6 +193,12 @@ def get_batch(
     # Dynamic CP always uses the sequence-packing path above.
     assert not cfg.model.transformer.dynamic_context_parallel
     engram_enabled = getattr(cfg.model.transformer, "engram_enabled", False)
+    full_graph_engram = engram_enabled and cfg.model.transformer.cuda_graph_impl == "full_iteration"
+    if full_graph_engram and has_cu_seqlens:
+        raise ValueError("Full-iteration Engram CUDA graphs require unpacked token rows.")
+    # Every stage has a static batch, including ranks whose only entry is the token
+    # row broadcast before the pipeline schedule. The graph loader refreshes it on replay.
+    graph_batch = next(data_iterator) if full_graph_engram else None
 
     if (
         not is_first_or_last_pipeline_stage(vp_stage)
@@ -212,14 +218,18 @@ def get_batch(
         # nothing to read, broadcast or flatten: only split the row over CP. The batch has no
         # cu_seqlens, so the split needs no row width, and the stage never looks at the dataset.
         batch = dict.fromkeys(BATCH_KEYS)
-        batch["tokens"] = _engram_tokens(data_iterator, None)
+        batch["tokens"] = (
+            graph_batch["tokens"]
+            if graph_batch is not None
+            else _engram_tokens(data_iterator, None)
+        )
         return _split_batch_over_cp(batch, cfg, None)
 
     # The dataset's row width (the derived pack width for SFT).
     seq_length = get_dataset_input_length(cfg.data.dataset)
     batch = {}
     if tp_rank == 0:
-        batch = next(data_iterator).copy()
+        batch = (graph_batch if graph_batch is not None else next(data_iterator)).copy()
         for key in BATCH_KEYS:
             batch[key] = (
                 batch[key].cuda(non_blocking=True)
@@ -249,7 +259,10 @@ def get_batch(
         is_pipeline_last_stage=mpu.is_pipeline_last_stage(),
     )
 
-    if engram_enabled:
+    if graph_batch is not None:
+        # TP batch preparation drops tokens on the last stage; Engram still needs them there.
+        batch["tokens"] = graph_batch["tokens"]
+    elif engram_enabled:
         # Before flattening: flatten_batch_for_packed_sequences reshapes tokens together with
         # labels and merges cu_seqlens, so substituting afterwards would restore the unflattened
         # shape and silently misalign tokens against labels.

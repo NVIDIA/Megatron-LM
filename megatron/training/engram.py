@@ -84,6 +84,10 @@ def _validate_packed_sequence_args(args: Any) -> bool:
         getattr(args, "use_varlen_dataset", False)
         and not getattr(args, "varlen_sbhd_validation", False)
     )
+    if getattr(args, "cuda_graph_impl", None) == "full_iteration" and getattr(
+        args, "dataloader_inter_document_masking", False
+    ):
+        raise ValueError("Full-iteration Engram CUDA graphs require unpacked token rows.")
     if getattr(args, "dynamic_context_parallel", False):
         raise ValueError(_DYNAMIC_CONTEXT_PARALLEL_UNSUPPORTED)
     if getattr(args, "sequence_packing_scheduler", None) is not None:
@@ -194,6 +198,11 @@ def validate_engram_training_config(
     )
     _validate_packed_sequences(transformer_config, packed_sequences, memory_layers)
     _validate_unsupported_features(transformer_config, use_fsdp)
+    if transformer_config.cuda_graph_impl == "full_iteration":
+        if packed_sequences:
+            raise ValueError("Full-iteration Engram CUDA graphs require unpacked token rows.")
+        if transformer_config.cuda_graph_warmup_steps < 1:
+            raise ValueError("Full-iteration Engram CUDA graphs require at least one warmup step.")
 
 
 def _memory_layer_cp_layouts(
@@ -316,18 +325,11 @@ def _validate_unsupported_features(transformer_config: Any, use_fsdp: bool) -> N
     # Activation recomputation is supported: the recompute path passes input_ids to the
     # Engram layers it replays, and the Engram collectives stay rank-symmetric under
     # replay because every rank in the EP/TP group recomputes the same layer block.
-    # CUDA graphs: the Engram lookup's hashed gather and all-to-all have data-dependent
-    # shapes, so no capture scope may contain an Engram layer. Transformer Engine capture
-    # restricted to the MoE scopes meets that: is_graphable_for_scope then captures only
-    # layers whose MLP is a MoE layer, and apply_engram_to_hybrid_stack_spec rejects
-    # Engram on MoE layers under this capture mode. Every other scope, whole-layer capture
-    # and the 'local' and 'full_iteration' implementations can capture an Engram layer.
-    if transformer_config.cuda_graph_impl not in ("none", "transformer_engine"):
+    # Full-iteration capture selects a fixed-capacity lookup; layer-wise capture retains
+    # the eager lookup and can only cover scopes that exclude it.
+    if transformer_config.cuda_graph_impl not in ("none", "transformer_engine", "full_iteration"):
         raise ValueError(
-            "Engram does not yet support cuda_graph_impl="
-            f"{transformer_config.cuda_graph_impl!r}: whole-layer and full-iteration "
-            "capture take the Engram lookup with them, and its hashed gather and "
-            "all-to-all have data-dependent shapes."
+            f"Engram does not support cuda_graph_impl={transformer_config.cuda_graph_impl!r}."
         )
     if transformer_config.cuda_graph_impl == "transformer_engine":
         modules, _, _ = normalize_cuda_graph_modules(transformer_config.cuda_graph_modules)
