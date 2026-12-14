@@ -314,6 +314,40 @@ def test_nixl_registered_buffers_share_agent_and_peer_cache(monkeypatch):
     assert agent.deregistrations == [("reg", 1), ("reg", 2)]
 
 
+def test_nixl_rejects_registration_after_metadata_export(monkeypatch):
+    """A peer loads an agent's metadata once, so it must cover every registered buffer."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    class FakeAgent:
+        def __init__(self, name, config):
+            self.registrations = []
+
+        def get_agent_metadata(self):
+            return f"registrations={len(self.registrations)}".encode()
+
+        def register_memory(self, tensor):
+            self.registrations.append(tensor)
+            return len(self.registrations)
+
+    monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
+    monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
+
+    kv = nixl_mod.NixlTransferBackend(
+        "prefill", torch.zeros(2, 3, 5, dtype=torch.float32), expected_num_blocks=3
+    )
+    kv.export_meta()
+
+    with pytest.raises(RuntimeError, match="already exported its metadata"):
+        kv.new_registered_buffer(
+            agent_name="prefill-dsa",
+            memory_buffer=torch.zeros(1, 3, 5, dtype=torch.float32),
+            expected_num_blocks=3,
+        )
+    assert len(kv._agent.registrations) == 1
+    assert kv._agent_context.ref_count == 1
+
+
 def test_nixl_begin_pull_blocks_uses_remote_metadata_with_fake_agent(monkeypatch):
     from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
 

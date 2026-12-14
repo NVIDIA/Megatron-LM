@@ -17,6 +17,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import Tensor
+from torch.distributed import ProcessGroup
 
 from megatron.core.utils import get_pg_rank, get_pg_size
 
@@ -201,7 +202,7 @@ def build_ngram_hashes(
 
 
 def slice_hashes_for_sequence_parallel(
-    hash_ids: Tensor, local_sequence_length: int, tp_group
+    hash_ids: Tensor, local_sequence_length: int, tp_group: ProcessGroup | None
 ) -> Tensor:
     """Select the contiguous SP interval after hashes were computed globally."""
     full_sequence_length = hash_ids.shape[1]

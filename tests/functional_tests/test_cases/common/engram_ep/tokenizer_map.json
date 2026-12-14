@@ -1,0 +1,13 @@
+{
+  "format": "megatron-engram-token-map",
+  "version": 1,
+  "source_vocab_size": 16,
+  "compressed_vocab_size": 16,
+  "pad_token_id": 0,
+  "compressed_pad_token_id": 0,
+  "max_ngram_order": 3,
+  "hash_seed": 0,
+  "layer_ids": [1],
+  "layer_multipliers": {"1": [13, 17, 19]},
+  "remap": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+}
