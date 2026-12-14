@@ -96,8 +96,13 @@ def get_grad_norm_fp32(
 
     # Calculate norm.
     if norm_type == inf:
-        total_norm = max((grad.abs().max() for grad in grads_for_norm), default=torch.tensor(0.0))
-        total_norm_cuda = torch.tensor([float(total_norm)], dtype=torch.float, device='cuda')
+        # An empty local shard contributes zero, but its rank must still participate
+        # in the reductions. Reduce on device so a later NaN cannot be lost to Python max.
+        maxima = [grad.detach().abs().amax().float() for grad in grads_for_norm if grad.numel()]
+        if maxima:
+            total_norm_cuda = torch.stack(maxima).amax().reshape(1).to(device='cuda')
+        else:
+            total_norm_cuda = torch.zeros(1, dtype=torch.float, device='cuda')
         # Take max across all data-parallel GPUs if using FSDP and then all model-parallel GPUs.
         if data_parallel_group:
             torch.distributed.all_reduce(

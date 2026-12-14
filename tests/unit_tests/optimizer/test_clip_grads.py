@@ -1,9 +1,11 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import math
+
 import torch
 
 from megatron.core import parallel_state
-from megatron.core.optimizer.clip_grads import count_zeros_fp32
+from megatron.core.optimizer.clip_grads import count_zeros_fp32, get_grad_norm_fp32
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -59,3 +61,30 @@ class TestCountZerosFp32GtpPadding:
         )
 
         assert num_zeros == grad.numel() - 1
+
+
+class TestGradInfinityNorm:
+    def setup_method(self):
+        Utils.initialize_model_parallel()
+
+    def teardown_method(self):
+        Utils.destroy_model_parallel()
+
+    def test_empty_local_shards_participate_in_global_max(self):
+        grads = [torch.empty(0, 3, device='cuda')]
+        if torch.distributed.get_rank() == 0:
+            grads.append(torch.tensor([-7.5, 3.0], device='cuda', dtype=torch.bfloat16))
+        assert get_grad_norm_fp32(grads, norm_type=math.inf) == 7.5
+
+    def test_all_shards_empty(self):
+        assert get_grad_norm_fp32(torch.empty(0, device='cuda'), norm_type=math.inf) == 0.0
+        assert get_grad_norm_fp32([], norm_type=math.inf) == 0.0
+
+    def test_local_max_preserves_later_nan(self):
+        grads = [torch.ones(2, device='cuda'), torch.full((1,), math.nan, device='cuda')]
+        norm = get_grad_norm_fp32(
+            grads,
+            norm_type=math.inf,
+            grad_stats_parallel_group=parallel_state.get_model_parallel_group(),
+        )
+        assert math.isnan(norm)
