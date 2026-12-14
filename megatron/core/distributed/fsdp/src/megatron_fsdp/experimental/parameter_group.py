@@ -17,6 +17,7 @@
 from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
 from weakref import ReferenceType, ref
 
 import torch
@@ -35,7 +36,10 @@ from .module_utils import copy_parameter_attributes, get_parameter_owner
 from .phase import Phase
 from .placement import BlockAtomic, RowAtomic, ShardLayout, TensorAtomic
 
-if HAVE_TE:
+# HAVE_TE is a runtime flag, so mypy considers both branches and rejects their
+# different class definitions and function signatures. TYPE_CHECKING selects
+# the quantized definitions for mypy; the no-TE fallback remains unchecked.
+if TYPE_CHECKING or HAVE_TE:
     from .quantized_dbuffer import QuantizedDBuffer, effective_dtype, update_mxfp8_tensor
 else:
     QuantizedDBuffer = DBuffer
@@ -502,11 +506,15 @@ class FsdpParameterGroup:
             return
 
         if self._model_weight_is_stale:
+            # post_optimizer_model_weight and model_weight always have the same
+            # concrete type (DBuffer or QuantizedDBuffer). Mypy does not track this
+            # relationship across union-typed attributes, hence the arg-type ignore.
             self.post_optimizer_model_weight.redistribute(
-                self.model_weight.placements, out=self.model_weight
+                self.model_weight.placements, out=self.model_weight  # type: ignore[arg-type]
             )
             self._model_weight_is_stale = False
 
+        ready_phases: tuple[Phase, ...]
         if self._unsharded_model_weight.is_alias_of(self.model_weight):
             ready_phases = (Phase.FORWARD, Phase.BACKWARD)
         elif isinstance(self._unsharded_model_weight, DBuffer):
@@ -562,6 +570,7 @@ class FsdpParameterGroup:
         compute weights ignore them and gather their whole buffer.
         """
         unsharded_model_weight = self._unsharded_model_weight
+        buffers: tuple[DBuffer, ...]
         if isinstance(unsharded_model_weight, DBuffer):
             buffers = (unsharded_model_weight,)
         else:
@@ -579,11 +588,12 @@ class FsdpParameterGroup:
             tuple(buffer.local_buffer for buffer in buffers)
         ):
             if isinstance(unsharded_model_weight, DBuffer):
-                self.model_weight.redistribute(
+                # Sharded and unsharded compute weights share a representation.
+                cast(DBuffer, self.model_weight).redistribute(
                     unsharded_model_weight.placements, out=unsharded_model_weight
                 )
             else:
-                self.model_weight.redistribute(
+                cast(QuantizedDBuffer, self.model_weight).redistribute(
                     unsharded_model_weight.placements,
                     out=unsharded_model_weight,
                     rowwise=rowwise,
@@ -676,7 +686,7 @@ class FsdpParameterGroup:
                 # main_grad holds the scaled sum after each accumulation. Undo the scale
                 # before TE adds raw gradients, then rescale in accumulate_local_gradients().
                 # Scaling only on the last microbatch would require keeping main_grad
-                # unscaled across earlier SKIP_OUTER microbatches.
+                # unscaled across earlier REDUCE_INNER_ONLY microbatches.
                 buffer.local_buffer.div_(self.grad_scale)
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)

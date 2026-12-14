@@ -28,20 +28,20 @@ from transformers.models.exaone4_5.configuration_exaone4_5 import (
     Exaone4_5_VisionConfig,
 )
 
+from megatron.bridge.conversion.model_bridge import get_model_bridge
+from megatron.bridge.conversion.param_mapping import AutoMapping
 from megatron.bridge.models import AutoBridge
 from megatron.bridge.models.common.te_layers import TERowParallelLinearLayerNorm
-from megatron.bridge.models.conversion.model_bridge import get_model_bridge
-from megatron.bridge.models.conversion.param_mapping import AutoMapping
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.exaone45_layer_spec import (
+from megatron.bridge.models.exaone.exaone45.modeling.exaone45_layer_spec import (
     exaone_45_mtp_block_spec,
     exaone_45_transformer_layer_spec,
 )
-from megatron.bridge.models.exaone.exaone45.modeling_exaone45.transformer_config import (
+from megatron.bridge.models.exaone.exaone45.modeling.transformer_config import (
     get_vision_model_config,
 )
-from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.core.transformer import TransformerLayer
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.transformer_block import TransformerBlockSubmodules
@@ -173,7 +173,7 @@ def _mapping_names(bridge: Exaone45Bridge) -> set[str]:
 
 def _write_run_config(model_config: Exaone45ModelConfig, path) -> None:
     """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
     from megatron.training.config import (
         CheckpointConfig,
         InferenceConfigContainer,
@@ -192,7 +192,7 @@ def _exported_config(
     model_config: Exaone45ModelConfig, reference: Exaone4_5_Config, tmp_path
 ) -> dict:
     """The HF config the CLI export synthesizes for ``model_config`` against ``reference``."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
 
     checkpoint, hf_path = tmp_path / "checkpoint", tmp_path / "hf"
     checkpoint.mkdir()
@@ -397,7 +397,7 @@ class TestExaone45ModelConfig:
         assert tuple(restored.window_size) == model_config.window_size
 
     def test_run_config_reloads_the_model_config(self, tmp_path):
-        from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+        from megatron.bridge.conversion import checkpoint as checkpoint_module
 
         model_config = Exaone45Bridge().hf_config_to_model_config(_hf_config())
         _write_run_config(model_config, tmp_path)

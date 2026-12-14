@@ -404,7 +404,7 @@ def validate_sharding_integrity(
 
 
 def _validate_sharding_for_key(
-    rank_sharding: List[Tuple[int, ShardedTensor]]
+    rank_sharding: List[Tuple[int, ShardedTensor]],
 ) -> List[CheckpointingException]:
     some_rank_shard = rank_sharding[0][1]
     global_shape = some_rank_shard.global_shape
@@ -552,8 +552,18 @@ def _verify_integrity_manifest_impl(checkpoint_dir: str) -> None:
             'The checkpoint must be saved with integrity verification enabled '
             '(save_integrity=True) before it can be verified on load.'
         )
-    with maybe_msc.open(integrity_path) as f:
-        manifest_data = json.load(f)
+    try:
+        with maybe_msc.open(integrity_path) as f:
+            manifest_data = json.load(f)
+    except Exception as exc:  # storage backends may raise non-OSError exceptions
+        raise CheckpointingException(
+            f'Failed to read integrity manifest at {integrity_path}: {exc!r}'
+        ) from exc
+
+    if not isinstance(manifest_data, dict):
+        raise CheckpointingException(
+            f'Malformed integrity manifest at {integrity_path}: expected a JSON object.'
+        )
 
     algorithm = manifest_data.get('algorithm', _HASH_ALGORITHM)
     if algorithm != _HASH_ALGORITHM:
@@ -562,7 +572,15 @@ def _verify_integrity_manifest_impl(checkpoint_dir: str) -> None:
             f'Expected: {_HASH_ALGORITHM!r}.'
         )
 
-    manifest: Dict[str, str] = manifest_data['files']
+    manifest = manifest_data.get('files')
+    if not isinstance(manifest, dict):
+        raise CheckpointingException(
+            f"Malformed integrity manifest at {integrity_path}: missing or invalid 'files' entry."
+        )
+    if not all(isinstance(k, str) and isinstance(v, str) for k, v in manifest.items()):
+        raise CheckpointingException(
+            f"Malformed integrity manifest at {integrity_path}: 'files' must map str to str."
+        )
     mismatches = []
 
     for filename, expected_hash in manifest.items():
@@ -602,8 +620,9 @@ def verify_integrity_manifest(checkpoint_dir: str) -> None:
         if torch.distributed.get_rank() == 0:
             try:
                 _verify_integrity_manifest_impl(checkpoint_dir)
-            except CheckpointingException as exc:
-                error_payload = [str(exc)]
+            except Exception as exc:  # always reach the broadcast, or other ranks hang
+                logger.exception("Integrity manifest verification failed on rank 0")
+                error_payload = [str(exc) if isinstance(exc, CheckpointingException) else repr(exc)]
         torch.distributed.broadcast_object_list(error_payload, src=0)
         if error_payload[0] is not None:
             raise CheckpointingException(error_payload[0])

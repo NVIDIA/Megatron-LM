@@ -3,6 +3,7 @@
 """Cache ownership and capacity tests for disaggregated state handoff."""
 
 import asyncio
+import base64
 from collections import deque
 from functools import partial
 from types import SimpleNamespace
@@ -128,6 +129,7 @@ class _KvAllocator:
     def register_kv_block_hashes(self, block_ids, block_hashes, parent_hashes=None):
         self.registry.kv_hash_to_block_id.update(zip(block_hashes, block_ids))
         self.registered_parent_hashes.extend(parent_hashes or [])
+        return list(block_ids)
 
     def update_timestamps(self, block_ids):
         return None
@@ -586,6 +588,76 @@ def test_handoff_roles_use_live_ssm_buffers_and_decode_rejects_durable_cache(
     assert_ssm_layouts()
 
 
+def test_setup_exports_nixl_metadata_covering_every_registered_buffer(monkeypatch):
+    """The KV, DSA index-key and SSM buffers share one NIXL agent. A peer loads that agent
+    once, from whichever descriptor it reads first, so every descriptor must carry the
+    agent metadata of all four registrations."""
+    from megatron.core.inference.disaggregation.transfer_backends import nixl as nixl_mod
+
+    class FakeAgent:
+        def __init__(self, name, config):
+            self.registrations = []
+
+        def get_agent_metadata(self):
+            return f"registrations={len(self.registrations)}".encode()
+
+        def register_memory(self, tensor):
+            self.registrations.append(tensor)
+            return len(self.registrations)
+
+    monkeypatch.setattr(nixl_mod, "_HAVE_NIXL", True)
+    monkeypatch.setattr(nixl_mod, "nixl_agent", FakeAgent)
+    monkeypatch.setattr(nixl_mod, "nixl_agent_config", lambda **_: object())
+
+    engine = object.__new__(InferenceStateHandoffMixin)
+    engine._initialize_disaggregation_state()
+    engine.context = SimpleNamespace(
+        config=SimpleNamespace(kv_transport_backend="nixl", cuda_graph_all_prefills=False),
+        kv_cache_management_mode=KVCacheManagementMode.PERSIST,
+        moe_enable_routing_replay=False,
+        cache_dsa_indexer_keys=True,
+        # [L, blocks, tokens, index-key dim]
+        dsa_memory_buffer=torch.zeros(1, 8, 4, 3),
+        num_speculative_tokens=0,
+        kv_block_allocator=SimpleNamespace(
+            enable_prefix_caching=True, enable_handoff_pinning=False, pool_size=8
+        ),
+        memory_buffer=torch.zeros(2, 1, 8, 4, 1, 1),
+        is_hybrid_model=True,
+        num_attention_layers=1,
+        num_mamba_layers=1,
+        num_attention_heads_per_partition=1,
+        hidden_size_per_attention_head=1,
+        block_size_tokens=4,
+        max_requests=8,
+        mamba_slot_allocator=object(),
+        mamba_conv_states=torch.zeros(1, 9, 18, 3),
+        mamba_ssm_states=torch.zeros(1, 9, 2, 4, 5),
+    )
+    model_config = SimpleNamespace(
+        num_query_groups=1, num_attention_heads=1, mamba_num_heads=2, mamba_num_groups=1
+    )
+    engine.controller = SimpleNamespace(
+        inference_wrapped_model=SimpleNamespace(model=SimpleNamespace(config=model_config))
+    )
+    engine.pg_collection = SimpleNamespace(tp=None, pp=None, mp=None)
+
+    handoff_module = "megatron.core.inference.disaggregation.inference_state_handoff"
+    with (
+        mock.patch(f"{handoff_module}.get_pg_size", return_value=1),
+        mock.patch(f"{handoff_module}.get_pg_rank", return_value=0),
+    ):
+        engine.setup_kv_transfer("prefill")
+
+    kv_meta = engine._pp_kv_peer_metas[0]
+    descriptors = [kv_meta, kv_meta["dsa"], *engine._pp_ssm_peer_metas[0].values()]
+    assert len(descriptors) == 4
+    assert {meta["agent_name"] for meta in descriptors} == {kv_meta["agent_name"]}
+    assert {base64.b64decode(meta["agent_metadata_b64"]) for meta in descriptors} == {
+        b"registrations=4"
+    }
+
+
 def test_setup_counts_no_kv_layer_for_a_stage_with_only_a_placeholder_plane():
     """Stage 1 of the hybrid pattern `*|-` holds no KV-cache layer but keeps one placeholder
     plane. It must advertise one global KV layer and an empty local range, so a PP=1 peer, which
@@ -664,12 +736,12 @@ def test_handoff_salt_is_used_for_lookup_and_retained_after_import(handoff_loop)
         7,
         prompt,
         SamplingParams(num_tokens_to_generate=3),
-        {"resume_tokens": [99], "block_hash_salt": "weights-v2"},
+        {"resume_tokens": [99], "block_hash_salt": [[0, "weights-v2"]]},
         [100],
     )
     pending = engine._pending_kv_imports[0]
     assert pending.hashes == compute_block_hashes_batched(
-        torch.tensor(prompt), 4, cache_salt="weights-v2"
+        torch.tensor(prompt), 4, cache_salt={0: "weights-v2"}
     )
     assert pending.cached_prefix_block_count == 0
     # Other evicted requests may still be waiting when an import completes.
@@ -679,16 +751,16 @@ def test_handoff_salt_is_used_for_lookup_and_retained_after_import(handoff_loop)
     ):
         engine._finalize_kv_handoff_import(pending)
     request = engine.get_request(7)
-    assert request.block_hash_salt == "weights-v2"
+    assert request.block_hash_salt == {0: "weights-v2"}
     assert list(engine.waiting_request_ids) == [8]
     request.block_size_tokens = 4
     request.enable_prefix_caching = True
     request.generated_tokens.extend([98, 97, 96])
     record = DynamicInferenceRequestRecord.from_request(request)
     record.checkpoint()
-    assert record[-1].block_hash_salt == "weights-v2"
+    assert record[-1].block_hash_salt == {0: "weights-v2"}
     assert record[-1].precomputed_block_hashes == compute_block_hashes_batched(
-        torch.tensor([*prompt, 99, 98, 97, 96]), 4, cache_salt="weights-v2"
+        torch.tensor([*prompt, 99, 98, 97, 96]), 4, cache_salt={0: "weights-v2"}
     )
     _drain_loop(handoff_loop)
 
@@ -1595,7 +1667,7 @@ def test_handoff_metadata_batches_completed_requests_across_pipeline(monkeypatch
         SimpleNamespace(
             request_id=7,
             prompt_tokens=torch.arange(8),
-            block_hash_salt="weights-v2",
+            block_hash_salt={0: "weights-v2"},
             sampling_params=SamplingParams(
                 do_kv_handoff=True, return_log_probs=True, skip_prompt_log_probs=True
             ),
@@ -1631,7 +1703,7 @@ def test_handoff_metadata_batches_completed_requests_across_pipeline(monkeypatch
         "block_ids": [10, 11],
         "kv_meta": {
             "resume_tokens": [71],
-            "block_hash_salt": "weights-v2",
+            "block_hash_salt": [(0, "weights-v2")],
             "resume_log_probs": [-0.1],
             "pp_metas": [
                 {"tp_metas": {"global_rank": 0}, "block_ids": [10, 11]},
@@ -1639,6 +1711,9 @@ def test_handoff_metadata_batches_completed_requests_across_pipeline(monkeypatch
             ],
         },
     }
+    assert msgpack.unpackb(
+        msgpack.packb(requests[0].disaggregated_params, use_bin_type=True), raw=False
+    )["kv_meta"]["block_hash_salt"] == [[0, "weights-v2"]]
     assert "resume_log_probs" not in requests[1].disaggregated_params["kv_meta"]
     assert requests[1].disaggregated_params["kv_meta"]["pp_metas"][1]["block_ids"] == [12, 13, 14]
 
@@ -2019,6 +2094,161 @@ def test_fully_cached_handoff_skips_kv_but_imports_ssm(handoff_loop, is_push, hy
         engine._notify_kv_transfer_ready.assert_not_called()
 
 
+def _dsa_meta(agent, dtype="bf16"):
+    return {
+        "agent": agent,
+        "index_key_dtype": dtype,
+        "head_dim": 128,
+        "tokens_per_block": 4,
+        "element_size": 2,
+    }
+
+
+def test_dsa_push_sends_index_keys_after_kv_for_uncached_blocks():
+    engine = object.__new__(InferenceStateHandoffMixin)
+    engine._initialize_disaggregation_state()
+    engine._kv_transfer_agent = mock.Mock()
+    engine._dsa_transfer_agent = mock.Mock()
+    engine._dsa_local_meta = _dsa_meta("prefill-dsa")
+    engine._pinned_handoff_blocks[7] = [20, 21, 22]
+    decode_metas = [
+        {"agent": "decode-kv-0", "dsa": _dsa_meta("decode-dsa-0")},
+        {"agent": "decode-kv-1", "dsa": _dsa_meta("decode-dsa-1")},
+    ]
+    kv_plan, dsa_plan = object(), object()
+    engine._kv_transfer_agent.prepare_push_blocks.return_value = kv_plan
+    engine._dsa_transfer_agent.prepare_push_blocks.return_value = dsa_plan
+
+    engine.push_handoff_kv(7, decode_metas, cached_prefix_blocks=1)
+
+    engine._kv_transfer_agent.prepare_push_blocks.assert_called_once_with(
+        {"tp_metas": decode_metas}, [21, 22]
+    )
+    engine._dsa_transfer_agent.prepare_push_blocks.assert_called_once_with(
+        {"tp_metas": [_dsa_meta("decode-dsa-0"), _dsa_meta("decode-dsa-1")]}, [21, 22]
+    )
+    # The decode posts its receives in the same order inside one NCCL batch.
+    engine._kv_transfer_agent.start_prepared.assert_called_once_with([kv_plan, dsa_plan])
+
+
+@pytest.mark.parametrize("is_push", [False, True], ids=["pull", "push"])
+@pytest.mark.parametrize("dtype", ["bf16"])
+def test_dsa_handoff_imports_index_keys_for_uncached_blocks(handoff_loop, is_push, dtype):
+    engine = _HandoffHarness(handoff_loop)
+    engine._kv_transfer_agent.is_push = is_push
+    engine._dsa_transfer_agent = _TransferAgent()
+    engine._dsa_local_meta = _dsa_meta("decode-dsa", dtype)
+    engine._notify_kv_transfer_ready = mock.Mock()
+    prompt = [5] * 12
+    hashes = compute_block_hashes_batched(torch.tensor(prompt), engine.context.block_size_tokens)
+    # The cached prefix block already holds its index keys; only the suffix is imported.
+    engine.context.kv_block_allocator.registry.kv_hash_to_block_id[hashes[0]] = 4
+
+    stage = lambda rank: {"agent": f"kv-{rank}", "dsa": _dsa_meta(f"dsa-{rank}", dtype)}
+    meta = {
+        "request_id": 11,
+        "resume_tokens": [99],
+        "pp_metas": [
+            {"tp_metas": [stage(0), stage(1)], "block_ids": [100, 101, 102]},
+            {"tp_metas": [stage(2), stage(3)], "block_ids": [200, 201, 202]},
+        ],
+    }
+    engine.add_request_with_kv_handoff(
+        11, prompt, SamplingParams(num_tokens_to_generate=2), meta, [100, 101, 102]
+    )
+    _drain_loop(handoff_loop)
+
+    pending = engine._pending_kv_imports[0]
+    assert pending.local_blocks == [4, 10, 11]
+    assert pending.local_error is None
+    ((kv_meta, kv_src, kv_dst),) = engine._kv_transfer_agent.calls
+    ((dsa_meta, dsa_src, dsa_dst),) = engine._dsa_transfer_agent.calls
+    assert (dsa_src, dsa_dst) == (kv_src, kv_dst) == ([101, 102], [10, 11])
+    assert [entry["block_ids"] for entry in dsa_meta["pp_metas"]] == [[101, 102], [201, 202]]
+    assert [[rank["agent"] for rank in entry["tp_metas"]] for entry in dsa_meta["pp_metas"]] == [
+        ["dsa-0", "dsa-1"],
+        ["dsa-2", "dsa-3"],
+    ]
+    assert kv_meta["pp_metas"][0]["tp_metas"][0]["agent"] == "kv-0"
+    if is_push:
+        assert pending.dsa_handle is None  # Batched into the KV receive.
+        engine._notify_kv_transfer_ready.assert_called_once_with(11, 1)
+    else:
+        assert pending.dsa_handle is not None
+        assert pending.dsa_handle in engine._pending_transfer_handles(pending)
+
+
+def test_dsa_handoff_rejects_mismatched_index_key_cache(handoff_loop):
+    engine = _HandoffHarness(handoff_loop)
+    engine._dsa_transfer_agent = _TransferAgent()
+    engine._dsa_local_meta = dict(_dsa_meta("decode-dsa"), head_dim=64)
+    meta = {"request_id": 12, "resume_tokens": [99], "dsa": _dsa_meta("prefill-dsa")}
+    with pytest.raises(ValueError, match="head_dim: peer=128 local=64"):
+        engine.add_request_with_kv_handoff(
+            12, [6] * 8, SamplingParams(num_tokens_to_generate=2), meta, [100, 101]
+        )
+    assert not engine._pending_kv_imports and not engine._pending_handoff_hash_owners
+    assert not engine._kv_transfer_agent.calls and not engine._dsa_transfer_agent.calls
+
+
+@pytest.mark.parametrize("layout", ["flat", "tp", "pp"])
+@pytest.mark.parametrize(
+    "decode_has_dsa",
+    [False, True],
+    ids=["dsa-prefill-to-plain-decode", "plain-prefill-to-dsa-decode"],
+)
+def test_dsa_mismatch_is_rejected_before_transfer_ready(handoff_loop, layout, decode_has_dsa):
+    """A decode whose DSA transfer setup does not match the handoff must reject it before it
+    reserves anything or sends KV_TRANSFER_READY. Otherwise the prefill fails its push after
+    the decode posted its receives, and the decode blocks in the NCCL rendezvous."""
+    engine = _HandoffHarness(handoff_loop)
+    engine._kv_transfer_agent.is_push = True
+    engine._notify_kv_transfer_ready = mock.Mock()
+    if decode_has_dsa:
+        engine._dsa_transfer_agent = _TransferAgent()
+        engine._dsa_local_meta = _dsa_meta("decode-dsa")
+
+    def rank(r, dsa):
+        return {"agent": f"kv-{r}", **({"dsa": _dsa_meta(f"dsa-{r}")} if dsa else {})}
+
+    def handoff_meta(dsa):
+        meta = {
+            "flat": rank(0, dsa),
+            "tp": {"tp_metas": [rank(0, dsa), rank(1, dsa)]},
+            "pp": {
+                "pp_metas": [
+                    {"tp_metas": [rank(0, dsa)], "block_ids": [100, 101]},
+                    {"tp_metas": [rank(1, dsa)], "block_ids": [200, 201]},
+                ]
+            },
+        }[layout]
+        return {**meta, "resume_tokens": [99]}
+
+    error = (
+        "DSA decode received a handoff without DSA index-key metadata"
+        if decode_has_dsa
+        else "Non-DSA decode received DSA index-key metadata from a DSA prefill"
+    )
+    params = SamplingParams(num_tokens_to_generate=2)
+    with pytest.raises(RuntimeError, match=error):
+        engine.add_request_with_kv_handoff(
+            12, [6] * 8, params, handoff_meta(not decode_has_dsa), [100, 101]
+        )
+    engine._notify_kv_transfer_ready.assert_not_called()
+    assert not engine._kv_transfer_agent.calls
+    assert not engine._pending_kv_imports and not engine._deferred_kv_handoffs
+    assert not engine._pending_handoff_hash_owners
+    assert engine.context.kv_block_allocator.next_block == 10
+
+    # Nothing was reserved, so a matching handoff is admitted as usual.
+    engine.add_request_with_kv_handoff(
+        13, [6] * 8, params, handoff_meta(decode_has_dsa), [100, 101]
+    )
+    _drain_loop(handoff_loop)
+    assert engine._pending_kv_imports[0].local_error is None
+    engine._notify_kv_transfer_ready.assert_called_once_with(13, 0)
+
+
 def test_decode_role_rejects_prompt_scheduling(handoff_loop):
     engine = _HandoffHarness(handoff_loop)
     engine._kv_transfer_role = "decode"
@@ -2054,7 +2284,7 @@ def test_decode_role_rejects_prompt_scheduling(handoff_loop):
             "requires kv_cache_management_mode='persist'",
         ),
         (KVCacheManagementMode.PERSIST, True, False, "does not support MoE routing replay"),
-        (KVCacheManagementMode.PERSIST, False, True, "does not support DSA models"),
+        (KVCacheManagementMode.PERSIST, False, True, "does not support DSA models with MTP"),
     ],
 )
 @pytest.mark.parametrize("role", ["prefill", "decode"])
@@ -2067,11 +2297,179 @@ def test_transfer_rejects_unsupported_cache_state(mode, routing_replay, dsa, err
         kv_cache_management_mode=mode,
         moe_enable_routing_replay=routing_replay,
         cache_dsa_indexer_keys=dsa,
+        num_speculative_tokens=1 if dsa else 0,  # DSA itself is supported; DSA + MTP is not.
     )
     with pytest.raises(ValueError, match=error):
         engine.setup_kv_transfer(role)
     assert engine._kv_transfer_agent is None
     assert engine._kv_transfer_role is None
+
+
+def _mtp_import_harness(handoff_loop):
+    engine = _HandoffHarness(handoff_loop)
+    context = engine.context
+    context.enable_prefix_caching = True
+    context.batch_invariant_mode = False
+    context.prefix_cache_lru_clock = 0
+    context.enable_mtp_kv_cache = True
+    context.kv_block_allocator = KVBlockAllocator(
+        context,
+        pool_size=32,
+        paused_limit=0,
+        pc_state=PrefixCacheBlockState(32, PrefixCachingEvictionPolicy.LRU),
+        prefix_cache_registry=context.prefix_cache_registry,
+    )
+    return engine
+
+
+def _import_and_finalize(engine, handoff_loop, request_id, prompt, src_blocks):
+    engine.add_request_with_kv_handoff(
+        request_id,
+        prompt,
+        SamplingParams(num_tokens_to_generate=2),
+        {"request_id": request_id, "resume_tokens": [99]},
+        src_blocks,
+    )
+    _drain_loop(handoff_loop)
+    pending = engine._pending_kv_imports.pop()
+    assert pending.local_error is None
+    # Finalizing hands the blocks to the admitted request; keep the import's view of them.
+    imported = SimpleNamespace(
+        cached_prefix_block_count=pending.cached_prefix_block_count,
+        shared_block_count=getattr(pending, "shared_block_count", None),
+        local_blocks=list(pending.local_blocks),
+        hashes=list(pending.hashes),
+    )
+    with mock.patch(
+        "megatron.core.inference.disaggregation.inference_state_handoff.admit_prefilled_decode"
+    ):
+        engine._finalize_kv_handoff_import(pending)
+    return imported
+
+
+def test_mtp_handoff_reuses_cached_blocks_only_with_matching_draft_slot(handoff_loop):
+    """With the MTP KV cache a block's final draft slot pairs its last token with the token after
+    the block. The decode reuses a cached block for an import only while that token matches, as
+    local prefix matching does; a declined block's imported copy and its suffix stay private."""
+    engine = _mtp_import_harness(handoff_loop)
+    allocator = engine.context.kv_block_allocator
+    next_token = allocator.pc_state.block_mtp_next_token
+    registry = engine.context.prefix_cache_registry.kv_hash_to_block_id
+    # Block size 4: two full blocks and a partial one.
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    assert first.cached_prefix_block_count == 0
+    blocks = first.local_blocks
+    # Imported blocks record their draft slot's token, as a local prefill does.
+    assert next_token[blocks[0]] == 5 and next_token[blocks[1]] == 9
+    # Nothing was declined (no limit): every hashed block is registered.
+    assert first.shared_block_count is None
+    assert [registry[h] for h in first.hashes] == blocks[:2]
+
+    # Same two full blocks, then another token: block 1's draft slot does not match.
+    calls = len(engine._kv_transfer_agent.calls)
+    second = _import_and_finalize(engine, handoff_loop, 8, [*range(1, 9), 42], [200, 201, 202])
+    assert second.cached_prefix_block_count == 1 and second.local_blocks[0] == blocks[0]
+    assert second.shared_block_count == 1
+    ((_, src, dst),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [201, 202] and dst == second.local_blocks[1:]
+    # Only the shared prefix is registered to this import's blocks.
+    assert [registry.get(h) for h in second.hashes] == [blocks[0], blocks[1]]
+    assert second.local_blocks[1] not in registry.values()
+    # The private copy does not replace the producer's block, and later chunks stay private.
+    assert registry[second.hashes[1]] == blocks[1]
+    assert next_token[second.local_blocks[1]] == -1
+    assert engine.get_request(8).mtp_private_suffix_start == 1
+    assert not engine._pending_handoff_hash_owners
+
+    # A prompt that continues like the producer's reuses both blocks.
+    calls = len(engine._kv_transfer_agent.calls)
+    third = _import_and_finalize(engine, handoff_loop, 9, list(range(1, 11)), [300, 301, 302])
+    assert third.cached_prefix_block_count == 2 and third.local_blocks[:2] == blocks[:2]
+    ((_, src, _),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [302]
+    assert engine.get_request(9).mtp_private_suffix_start is None
+
+    # A prompt ending on block 1's boundary has no token after it: block 1 is declined.
+    fourth = _import_and_finalize(engine, handoff_loop, 10, list(range(1, 9)), [400, 401])
+    assert fourth.cached_prefix_block_count == 1 and fourth.shared_block_count == 1
+    assert engine.get_request(10).mtp_private_suffix_start == 1
+
+
+def test_mtp_handoff_keeps_blocks_after_a_declined_block_private(handoff_loop):
+    """Blocks after a declined one are imported but not published: their hash chain runs through
+    a block this request does not share, and a later import of the same prompt must not take them
+    without the declined block either."""
+    engine = _mtp_import_harness(handoff_loop)
+    registry = engine.context.prefix_cache_registry.kv_hash_to_block_id
+    next_token = engine.context.kv_block_allocator.pc_state.block_mtp_next_token
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    # Block 1's draft slot differs (42 vs 9); blocks 2 and 3 are full and new.
+    tokens = [*range(1, 9), 42, 43, 44, 45, 46, 47, 48, 49, 50]
+    calls = len(engine._kv_transfer_agent.calls)
+    second = _import_and_finalize(engine, handoff_loop, 8, tokens, [200, 201, 202, 203, 204])
+    assert second.cached_prefix_block_count == 1 and second.shared_block_count == 1
+    ((_, src, dst),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [201, 202, 203, 204] and dst == second.local_blocks[1:]
+    assert registry[second.hashes[1]] == first.local_blocks[1]
+    for index in (2, 3):
+        assert second.hashes[index] not in registry
+        assert next_token[second.local_blocks[index]] == -1
+    assert engine.get_request(8).mtp_private_suffix_start == 1
+    assert not engine._pending_handoff_hash_owners
+
+    # The same prompt again: the producer's block 1 is still declined, and nothing after it was
+    # published, so every block from 1 on is imported again.
+    calls = len(engine._kv_transfer_agent.calls)
+    third = _import_and_finalize(engine, handoff_loop, 9, tokens, [300, 301, 302, 303, 304])
+    assert third.cached_prefix_block_count == 1
+    ((_, src, _),) = engine._kv_transfer_agent.calls[calls:]
+    assert src == [301, 302, 303, 304]
+
+
+def test_imported_mtp_blocks_are_reusable_by_local_prefix_matching(handoff_loop):
+    """Imported blocks record the token their draft slot pairs with, so the local prefix match
+    (`_mtp_trim_prefix_match`) keeps them for a request that continues the same way and declines
+    them for one that does not, exactly as for blocks a local prefill registered."""
+    engine = _mtp_import_harness(handoff_loop)
+    allocator = engine.context.kv_block_allocator
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    local = SimpleNamespace(
+        enable_mtp_kv_cache=True,
+        block_size_tokens=4,
+        kv_block_allocator=allocator,
+        mtp_metadata=SimpleNamespace(chunk_boundary_req_id=-1),
+    )
+
+    def local_match(prompt):
+        request = SimpleNamespace(
+            request_id=20,
+            prompt_tokens=torch.tensor(prompt),
+            mtp_private_suffix_start=None,
+            num_matched_prefix_blocks=0,
+        )
+        kept, declined, _ = DynamicInferenceContext._mtp_trim_prefix_match(
+            local, request, first.local_blocks[:2], 0
+        )
+        return kept, declined
+
+    assert local_match(list(range(1, 12))) == (first.local_blocks[:2], 0)
+    assert local_match([*range(1, 9), 42, 43]) == (first.local_blocks[:1], 1)
+
+
+def test_handoff_without_mtp_kv_cache_reuses_every_cached_block(handoff_loop):
+    """Without the MTP KV cache blocks carry no draft slot: every cached block is reused."""
+    engine = _mtp_import_harness(handoff_loop)
+    engine.context.enable_mtp_kv_cache = False
+    first = _import_and_finalize(engine, handoff_loop, 7, list(range(1, 10)), [100, 101, 102])
+    assert first.shared_block_count is None
+    registry = engine.context.prefix_cache_registry.kv_hash_to_block_id
+    assert [registry[h] for h in first.hashes] == first.local_blocks[:2]
+    second = _import_and_finalize(engine, handoff_loop, 8, [*range(1, 9), 42], [200, 201, 202])
+    assert second.cached_prefix_block_count == 2 and second.shared_block_count is None
+    assert second.local_blocks[:2] == first.local_blocks[:2]
+    assert engine.get_request(8).mtp_private_suffix_start is None
+    third = _import_and_finalize(engine, handoff_loop, 9, list(range(1, 9)), [300, 301])
+    assert third.cached_prefix_block_count == 2
 
 
 def test_push_handoff_uses_final_pinned_blocks_ssm_slot():

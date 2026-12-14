@@ -24,7 +24,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from megatron.bridge.models.qwen.modeling_qwen4_exp import qsa
+from megatron.bridge.models.qwen.qwen4_exp.modeling import qsa
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.enums import AttnMaskType
 
@@ -96,7 +96,7 @@ def native_qsa_cuda():
     """Actual Core/TE constructors on one tensor-parallel rank, never a synthetic backend."""
     if not torch.cuda.is_available():
         pytest.skip("The native QSA attention comparison needs CUDA.")
-    from megatron.bridge.models.qwen.qwen4_exp_config import Qwen4ExpTransformerConfig
+    from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import Qwen4ExpTransformerConfig
     from megatron.core.models.backends import get_backend_from_config
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed

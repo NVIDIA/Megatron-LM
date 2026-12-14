@@ -24,13 +24,15 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.conversion.utils import conform_config_to_reference
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.conversion.utils import conform_config_to_reference
-from megatron.bridge.models.deepseek.attention import get_deepseek_decoder_block_spec
-from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConfig
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
+    get_deepseek_decoder_block_spec,
+)
 from megatron.bridge.models.sarvam.sarvam_mla_bridge import SarvamMLABridge
-from megatron.bridge.models.transformer_config import MLATransformerConfig
 
 
 def _sarvam_mla_config(**overrides) -> SimpleNamespace:
