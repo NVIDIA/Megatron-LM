@@ -161,13 +161,25 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
 _VOCAB_SIZE = 10
 _HIDDEN_SIZE = 8
 _BATCH_SIZE = 4
+# With 4 data-parallel ranks, the 16-row group splits into 4 rows per rank, so rank 0 holds rows
+# 0-3 of the tied weight on the first stage and none of it on the last.
+_LAYER_ROWS = 6
+
+
+class _TiedWeight(nn.Module):
+    """Holds the tied embedding/output weight, as an embedding or output layer does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(_VOCAB_SIZE, _HIDDEN_SIZE))
 
 
 class _TiedEmbeddingStage(nn.Module):
-    """A pipeline stage holding the tied embedding/output weight after a stage-specific layer.
+    """A first or last pipeline stage holding a copy of the tied embedding/output weight.
 
-    The first and last stages give that layer different row counts, so the tied weight lands at a
-    different offset of each stage's parameter group, and each rank holds different rows of it.
+    Like a GPT model, the first stage starts with the embedding and the last stage ends with the
+    output layer. The tied weight therefore lands at a different offset of each stage's parameter
+    group, and a data-parallel rank holds different rows of it on each stage.
     """
 
     def __init__(self, config: TransformerConfig, first_stage: bool) -> None:
@@ -175,16 +187,20 @@ class _TiedEmbeddingStage(nn.Module):
         self.config = config
         self.pre_process = first_stage
         self.share_embeddings_and_output_weights = True
-        self.neighbor = nn.Linear(_HIDDEN_SIZE, 3 if first_stage else 5, bias=False)
-        self.weight = nn.Parameter(torch.randn(_VOCAB_SIZE, _HIDDEN_SIZE))
+        if first_stage:
+            self.embedding = _TiedWeight()
+            self.layer = nn.Linear(_HIDDEN_SIZE, _LAYER_ROWS, bias=False)
+        else:
+            self.layer = nn.Linear(_HIDDEN_SIZE, _LAYER_ROWS, bias=False)
+            self.output_layer = _TiedWeight()
 
     def shared_embedding_or_output_weight(self) -> nn.Parameter:
-        return self.weight
+        return (self.embedding if self.pre_process else self.output_layer).weight
 
     def forward(self, inputs: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:
         # Weighting the logits gives every row of the tied weight a different gradient.
-        logits = inputs @ self.weight.t()
-        return (logits * coefficients).sum() + self.neighbor(inputs).sum()
+        logits = inputs @ self.shared_embedding_or_output_weight().t()
+        return (logits * coefficients).sum() + self.layer(inputs).sum()
 
 
 def _tied_stage_inputs(first_stage: bool, device: torch.device) -> tuple[torch.Tensor, ...]:
