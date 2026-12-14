@@ -50,7 +50,7 @@ a rank without rows skips it.
 import logging
 import math
 from types import SimpleNamespace
-from typing import NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional, Sequence
 
 import torch
 from packaging.version import Version
@@ -667,7 +667,7 @@ def _lookup_kernel(
         is_local = (lsa_peer >= 0) & (lsa_peer < lsa.nRanks)
         valid = is_local
         if cutlass.const_expr(not local_requests):
-            valid = not is_local
+            valid = (peer < team.nRanks) & (not is_local)
             peer = team.rank
             lsa_peer = lsa.rank
         if valid:
@@ -1083,6 +1083,70 @@ class EngramDeviceTransport:
             )
         return self.exchange_kernels[signature]
 
+    def prepare_exchange(
+        self,
+        source: torch.Tensor,
+        output: torch.Tensor,
+        splits: torch.Tensor,
+        *,
+        remote_only: bool = False,
+    ) -> Callable[[], torch.Tensor]:
+        """Bind a launch that reads GPU splits at replay time and writes into fixed output storage.
+
+        The four columns specify send start/count and receive start/count, in rows. Callers
+        construct matching, in-bounds peer intervals and retain the buffers until the last
+        replay. Preparation and kernel compilation must take place before capture.
+        """
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Prepare Engram graph exchanges before capture")
+        if (
+            not self.published
+            or source.device != self.device
+            or output.device != source.device
+            or splits.device != source.device
+            or splits.dtype != torch.int64
+            or splits.shape != (self.size, 4)
+            or not splits.is_contiguous()
+            or source.ndim < 2
+            or source.dtype != output.dtype
+            or source.shape[1:] != output.shape[1:]
+            or not source.is_contiguous()
+            or not output.is_contiguous()
+        ):
+            raise ValueError("Engram graph exchange needs contiguous fixed buffers on its device")
+        row_bytes = math.prod(source.shape[1:]) * source.element_size()
+        if not 0 < row_bytes <= self.slot_bytes:
+            raise ValueError("Engram workspace cannot hold a complete row per peer/slot")
+        aligned = source.data_ptr() % 4 == output.data_ptr() % 4 == row_bytes % 4 == 0
+        word_dtype = torch.int32 if aligned else torch.uint8
+        # GIN can read registered payloads directly. Plain buffers use the bounded staging
+        # slots. Both paths retain GPU sequence counters across successive graph replays.
+        offset, direct = 0, False
+        if self.has_gin:
+            offset = source.data_ptr() - self.buffer.data_ptr()
+            direct = 0 <= offset and offset + source.nbytes <= self._staging_bytes()
+        kernel = self._exchange_executable(word_dtype, remote_only, direct)
+        arguments = (
+            self.device_view,
+            self.window_view,
+            _rows_tensor(source.view(word_dtype).reshape(-1)),
+            _rows_tensor(output.view(word_dtype).reshape(-1)),
+            from_dlpack(splits),
+            from_dlpack(self.sequence),
+            cutlass.Int64(self.slot_bytes),
+            cutlass.Int64(self.flags_offset),
+            cutlass.Int64(offset if direct else 0),
+            cutlass.Int64(row_bytes // (4 if aligned else 1)),
+        )
+
+        buffers = (source, output, splits)
+
+        def launch():
+            kernel(*arguments, self._stream())
+            return buffers[1]
+
+        return launch
+
     @torch.no_grad()
     def exchange(self, source, plan, *, remote_only=False, output=None):
         """Exchange opaque rows with bounded slots and no host chunk loop.
@@ -1127,32 +1191,19 @@ class EngramDeviceTransport:
             or not output.is_contiguous()
         ):
             raise ValueError("Engram output must match the receive shape and dtype")
-        aligned = source.data_ptr() % 4 == output.data_ptr() % 4 == row_bytes % 4 == 0
-        word_dtype = torch.int32 if aligned else torch.uint8
-        word_bytes = torch.empty((), dtype=word_dtype).element_size()
-        # Keep the executable, bypassing auto-JIT argument processing on every
-        # transfer. Row counts and widths are runtime arguments, not specializations.
-        # Packed replies can occupy the send half of our existing NCCL window. A direct
-        # exchange never writes staging slots and gin.flush completes NIC reads before reuse.
-        offset, direct = 0, False
-        if self.has_gin:
-            offset = source.data_ptr() - self.buffer.data_ptr()
-            staging_bytes = 2 * self.channels * self.stripes * self.slot_bytes
-            direct = 0 <= offset and offset + source.nbytes <= staging_bytes
-        self._exchange_executable(word_dtype, remote_only, direct)(
-            self.device_view,
-            self.window_view,
-            _rows_tensor(source.view(word_dtype).reshape(-1)),
-            _rows_tensor(output.view(word_dtype).reshape(-1)),
-            from_dlpack(plan.splits.contiguous()),
-            from_dlpack(self.sequence),
-            cutlass.Int64(self.slot_bytes),
-            cutlass.Int64(self.flags_offset),
-            cutlass.Int64(offset if direct else 0),
-            cutlass.Int64(row_bytes // word_bytes),
-            self._stream(),
-        )
-        return output
+        return self.prepare_exchange(
+            source, output, plan.splits.contiguous(), remote_only=remote_only
+        )()
+
+    def _staging_bytes(self) -> int:
+        return 2 * self.channels * self.stripes * self.slot_bytes
+
+    def reply_buffer(self, like: torch.Tensor, shape: tuple[int, int]) -> torch.Tensor:
+        """Use registered send storage for the packed reply whenever it fits."""
+        nbytes = math.prod(shape) * like.element_size()
+        if nbytes <= self._staging_bytes():
+            return self.buffer[:nbytes].view(like.dtype).view(shape)
+        return like.new_empty(shape)
 
     @staticmethod
     def _check_vmm(tensor):
@@ -1358,6 +1409,84 @@ class EngramDeviceTransport:
             entry.window.close()
             del self.windows[window_id]
 
+    def check_graph_binding(
+        self, key: object, tables: Sequence[torch.Tensor], shape_matches: bool
+    ) -> None:
+        """Check every rank's binding during eager warmup, and only local metadata in capture."""
+        registered = self.tables.get(key)
+        changed = (
+            not shape_matches
+            or registered is None
+            or registered.description.signatures != _table_signatures(tables)
+        )
+        if torch.cuda.is_current_stream_capturing():
+            # Host collectives and device-to-host reads cannot run in capture. Replay executes
+            # only device work and, like every CUDA Graph, requires its original allocations.
+            failed = [self.rank] if changed else []
+        else:
+            failed = self._failed_ranks(changed)
+        if failed:
+            raise RuntimeError(
+                f"Engram graph lookup shape or table storage changed on row ranks {failed}; "
+                "keep the warmed-up shape and update the bound weights in place"
+            )
+
+    def prepare_gather(
+        self,
+        key: object,
+        metadata: torch.Tensor,
+        ids: torch.Tensor,
+        splits: torch.Tensor,
+        target: torch.Tensor,
+        *,
+        local_requests: bool,
+    ) -> Callable[[], torch.Tensor]:
+        """Bind a direct LSA read or GIN owner gather with a fixed launch capacity."""
+        registered = self.tables[key]
+        tables = registered.device_windows
+        data_bytes = registered.description.row_bytes
+        dtype = torch.int32 if registered.aligned else torch.uint8
+        word_bytes = 4 if registered.aligned else 1
+        tensor_args = (
+            from_dlpack(metadata),
+            _rows_tensor(ids),
+            from_dlpack(splits),
+            _rows_tensor(target.view(dtype).reshape(-1)),
+            cutlass.Int64(ids.shape[0]),
+        )
+        signature = (len(tables), dtype, data_bytes, local_requests)
+        if signature not in self.lookup_kernels:
+            # Auto-JIT tries to extract device IR from host Window objects
+            # nested in tuples (and rejects an empty scale tuple). Compile
+            # with NCCL's type-only arguments, then pass live handles to the
+            # executable. Row counts and table addresses remain dynamic.
+            self.lookup_kernels[signature] = cute.compile(
+                _lookup,
+                make_fake_dev_comm(),
+                tuple(make_fake_window() for _ in tables),
+                (),
+                make_fake_tensor(cutlass.Int64, metadata.shape, metadata.stride()),
+                make_fake_tensor(cutlass.Int64, (cute.sym_int64(),), (1,)),
+                make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1)),
+                make_fake_tensor(
+                    cutlass.Int32 if word_bytes == 4 else cutlass.Uint8, (cute.sym_int64(),), (1,)
+                ),
+                cutlass.Int64(0),
+                data_bytes // word_bytes,
+                0,
+                local_requests,
+                make_fake_stream(),
+            )
+        kernel = self.lookup_kernels[signature]
+        arguments = (self.device_view, registered.device_windows, (), *tensor_args)
+        buffers = (metadata, ids, splits, target)
+
+        def launch():
+            kernel(*arguments, self._stream())
+            return buffers[-1]
+
+        return launch
+
     @torch.no_grad()
     def lookup(self, key, tables, requests, plan, metadata, *, owner_requests=None):
         """Read LSA rows directly and exchange only cross-domain requests/results.
@@ -1381,8 +1510,6 @@ class EngramDeviceTransport:
             raise ValueError("Engram lookup metadata must be [tables, row ranks, 2]")
         requests, metadata = requests.contiguous(), metadata.contiguous()
         data_bytes = registered.description.row_bytes
-        dtype = torch.int32 if registered.aligned else torch.uint8
-        word_bytes = torch.empty((), dtype=dtype).element_size()
         output = torch.empty((rows, data_bytes), dtype=torch.uint8, device=requests.device)
 
         def gather(ids, target, local_requests):
@@ -1391,41 +1518,9 @@ class EngramDeviceTransport:
             # wait-free.
             if not ids.shape[0]:
                 return
-            tensor_args = (
-                from_dlpack(metadata),
-                _rows_tensor(ids),
-                from_dlpack(plan.splits),
-                _rows_tensor(target.view(dtype).reshape(-1)),
-                cutlass.Int64(ids.shape[0]),
-            )
-            signature = (len(tables), dtype, data_bytes, local_requests)
-            if signature not in self.lookup_kernels:
-                # Auto-JIT tries to extract device IR from host Window objects
-                # nested in tuples (and rejects an empty scale tuple). Compile
-                # with NCCL's type-only arguments, then pass live handles to the
-                # executable. Row counts and table addresses remain dynamic.
-                self.lookup_kernels[signature] = cute.compile(
-                    _lookup,
-                    make_fake_dev_comm(),
-                    tuple(make_fake_window() for _ in tables),
-                    (),
-                    make_fake_tensor(cutlass.Int64, metadata.shape, metadata.stride()),
-                    make_fake_tensor(cutlass.Int64, (cute.sym_int64(),), (1,)),
-                    make_fake_tensor(cutlass.Int64, (self.size, 4), (4, 1)),
-                    make_fake_tensor(
-                        cutlass.Int32 if word_bytes == 4 else cutlass.Uint8,
-                        (cute.sym_int64(),),
-                        (1,),
-                    ),
-                    cutlass.Int64(0),
-                    data_bytes // word_bytes,
-                    0,
-                    local_requests,
-                    make_fake_stream(),
-                )
-            self.lookup_kernels[signature](
-                self.device_view, registered.device_windows, (), *tensor_args, self._stream()
-            )
+            self.prepare_gather(
+                key, metadata, ids, plan.splits, target, local_requests=local_requests
+            )()
 
         self.barrier()
         gather(requests, output, True)
@@ -1436,13 +1531,7 @@ class EngramDeviceTransport:
                 requests, plan, remote_only=owner_requests is None, output=owner_requests
             )
             shape = (sum(plan.recv_splits), data_bytes)
-            nbytes = math.prod(shape)
-            staging_bytes = 2 * self.channels * self.stripes * self.slot_bytes
-            packed = (
-                self.buffer[:nbytes].view(shape)
-                if nbytes <= staging_bytes
-                else output.new_empty(shape)
-            )
+            packed = self.reply_buffer(output, shape)
             gather(remote_ids, packed, False)
             self.exchange(packed, plan.reverse(), remote_only=True, output=output)
         # No optimizer may update/rebind this table until every remote reader has

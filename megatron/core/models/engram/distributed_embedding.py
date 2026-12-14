@@ -67,15 +67,16 @@ class _DeterministicEmbedding(torch.autograd.Function):
     """Embedding lookup with sorted, segmented accumulation for repeated-row gradients."""
 
     @staticmethod
-    def forward(ctx, weight: Tensor, row_ids: Tensor) -> Tensor:
+    def forward(ctx, weight: Tensor, row_ids: Tensor, graph_writer) -> Tensor:
         """Gather requested rows and save their IDs for deterministic accumulation."""
         ctx.save_for_backward(row_ids)
         ctx.weight_shape = weight.shape
         ctx.weight_dtype = weight.dtype
+        ctx.graph_writer = graph_writer
         return weight.index_select(0, row_ids)
 
     @staticmethod
-    def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None]:
+    def backward(ctx, grad_output: Tensor) -> tuple[Tensor, None, None]:
         """Sum duplicate-row gradients in sorted order and write each unique row once."""
         message = "engram.embedding.backward"
         nvtx_range_push(message)
@@ -93,12 +94,18 @@ class _DeterministicEmbedding(torch.autograd.Function):
             )
             if row_ids.numel() > 0:
                 order = torch.argsort(row_ids, stable=True)
+                if ctx.graph_writer is not None:
+                    if not ctx.graph_writer(grad_weight, row_ids, order, grad_output.contiguous()):
+                        raise ValueError(
+                            "Engram graph backward requires row-major FP16/BF16/FP32 weights"
+                        )
+                    return grad_weight, None, None
                 sorted_rows = row_ids.index_select(0, order)
                 sorted_grads = grad_output.index_select(0, order).to(accumulation_dtype)
                 unique_rows, counts = torch.unique_consecutive(sorted_rows, return_counts=True)
                 row_grads = torch.segment_reduce(sorted_grads, "sum", lengths=counts)
                 grad_weight.index_copy_(0, unique_rows, row_grads.to(ctx.weight_dtype))
-            return grad_weight, None
+            return grad_weight, None, None
         finally:
             nvtx_range_pop(message)
 
@@ -136,6 +143,7 @@ class EPShardedEmbeddingTable(MegatronModule):
         self.tp_group = tp_group
         self.expt_dp_group = expt_dp_group
         self.deterministic_mode = getattr(config, "deterministic_mode", False)
+        self.graph_row_writer = None
         self.ep_rank = get_pg_rank(ep_group)
         self.ep_size = get_pg_size(ep_group)
         self.row_start, self.row_end = get_contiguous_row_range(
@@ -192,8 +200,8 @@ class EPShardedEmbeddingTable(MegatronModule):
 
     def forward(self, local_row_ids: Tensor) -> Tensor:
         """Look up owner-local row IDs."""
-        if self.deterministic_mode:
-            return _DeterministicEmbedding.apply(self.weight, local_row_ids)
+        if self.deterministic_mode or self.graph_row_writer is not None:
+            return _DeterministicEmbedding.apply(self.weight, local_row_ids, self.graph_row_writer)
         return F.embedding(local_row_ids, self.weight)
 
     def sharded_state_dict(

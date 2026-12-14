@@ -195,6 +195,8 @@ def _startup_transformer_config(**overrides):
         recompute_granularity=None,
         cuda_graph_impl="none",
         cuda_graph_modules=[],
+        cuda_graph_warmup_steps=2,
+        expert_model_parallel_size=1,
         fp8=None,
         fp4=None,
         transformer_impl="transformer_engine",
@@ -356,16 +358,48 @@ def test_transformer_engine_graphs_that_can_capture_engram_are_rejected(
         )
 
 
-@pytest.mark.parametrize("cuda_graph_impl", ["local", "full_iteration"])
-def test_other_cuda_graph_implementations_are_rejected(tmp_path, cuda_graph_impl):
+def test_engram_rejects_local_cuda_graphs(tmp_path):
     config = _startup_engram_config(tmp_path)
-    with pytest.raises(ValueError, match=f"cuda_graph_impl='{cuda_graph_impl}'"):
+    with pytest.raises(ValueError, match="cuda_graph_impl='local'"):
         validate_engram_training_config(
-            config,
-            _startup_transformer_config(
-                cuda_graph_impl=cuda_graph_impl, cuda_graph_modules=[CudaGraphModule.moe]
-            ),
-            16,
+            config, _startup_transformer_config(cuda_graph_impl="local"), 16
+        )
+
+
+@pytest.mark.parametrize(
+    "row_group_size, ep_size, backend",
+    [(None, 1, "nccl"), (None, 2, "nccl"), (1, 1, "nccl"), (2, 1, "nccl"), (2, 1, "symmetric")],
+)
+def test_engram_full_iteration_row_layouts(tmp_path, row_group_size, ep_size, backend):
+    config = _startup_engram_config(tmp_path)
+    config.parallel_size = row_group_size
+    config.communication_backend = backend
+    validate_engram_training_config(
+        config,
+        _startup_transformer_config(
+            cuda_graph_impl="full_iteration", expert_model_parallel_size=ep_size
+        ),
+        16,
+    )
+
+
+@pytest.mark.parametrize(
+    "settings, packed, error",
+    [(dict(cuda_graph_warmup_steps=0), False, "warmup"), ({}, True, "unpacked")],
+)
+def test_engram_full_iteration_rejects_incompatible_hosts(tmp_path, settings, packed, error):
+    with pytest.raises(ValueError, match=error):
+        validate_engram_training_config(
+            _startup_engram_config(tmp_path),
+            _startup_transformer_config(cuda_graph_impl="full_iteration", **settings),
+            packed_sequences=packed,
+        )
+
+
+def test_full_iteration_rejects_variable_document_boundaries():
+    with pytest.raises(ValueError, match="unpacked"):
+        _validate_packed_sequence_args(
+            _packed_args(cuda_graph_impl="full_iteration", dataloader_inter_document_masking=True)
         )
 
 
