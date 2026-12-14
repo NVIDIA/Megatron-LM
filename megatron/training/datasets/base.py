@@ -34,6 +34,8 @@ class CustomDatasetConfig(ABC):
 
     allowed_dataloader_types = ("single", "cyclic", "external")
     requires_drop_last = False
+    required_micro_batch_size: int | None = None
+    """Fixed microbatch size required by the dataset's batch representation, if any."""
     is_sft = False
     has_cu_seqlens = False
     creates_attention_mask = False

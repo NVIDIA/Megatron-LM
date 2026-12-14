@@ -125,7 +125,10 @@ else:
 
 
 @pytest.mark.parametrize("context_parallel_size", [1, 2])
-def test_sft_recipe_edits_validate_without_mutation_and_roundtrip(context_parallel_size):
+@pytest.mark.parametrize("train_mbs,eval_mbs", [(1, None), (2, None), (1, 2)])
+def test_sft_recipe_edits_validate_without_mutation_and_roundtrip(
+    context_parallel_size, train_mbs, eval_mbs
+):
     cfg = _sft_common()
     cfg.model = GPTModelConfig(
         transformer=TransformerConfig(
@@ -145,7 +148,14 @@ def test_sft_recipe_edits_validate_without_mutation_and_roundtrip(context_parall
     cfg.data.dataset.global_batch_packing_pad_to_multiple_of = 3
     cfg.data.dataloader.num_workers = 0
     cfg.data.dataloader.persistent_workers = True
+    cfg.train.micro_batch_size = train_mbs
+    cfg.validation.eval_micro_batch_size = eval_mbs
     before = deepcopy(cfg.to_dict())
+    if train_mbs != 1 or eval_mbs not in (None, 1):
+        with pytest.raises(ValueError, match="micro_batch_size=1"):
+            cfg.validate()
+        assert cfg.to_dict() == before
+        return
     cfg.validate()
     assert cfg.to_dict() == before
 

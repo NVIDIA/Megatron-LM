@@ -29,6 +29,11 @@ class SFTDatasetConfig(CustomDatasetConfig):
 
     is_sft = True
 
+    @property
+    def required_micro_batch_size(self) -> int | None:
+        """Offline-packed rows cannot be merged using their unpadded boundaries."""
+        return 1 if getattr(self, "enable_offline_packing", False) else None
+
     def validate(self) -> None:
         """Check the common length bound without changing settings."""
         if self.sequence_length <= 0:

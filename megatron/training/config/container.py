@@ -884,6 +884,17 @@ class PretrainConfigContainer(ConfigContainerBase):
             return
         execution_bound = self.model.transformer.max_seq_length_per_sample
         if isinstance(dataset, CustomDatasetConfig):
+            required_mbs = dataset.required_micro_batch_size
+            if required_mbs is not None:
+                for name, value in (
+                    ("train.micro_batch_size", self.train.micro_batch_size),
+                    ("validation.eval_micro_batch_size", self.validation.eval_micro_batch_size),
+                ):
+                    if value is not None and value != required_mbs:
+                        raise ValueError(
+                            f"{type(dataset).__name__} requires micro_batch_size={required_mbs}; "
+                            f"got {name}={value}."
+                        )
             width = dataset.output_sequence_length
             if self.data.dataloader.dataloader_type == "external":
                 if self.validation.full_validation:
