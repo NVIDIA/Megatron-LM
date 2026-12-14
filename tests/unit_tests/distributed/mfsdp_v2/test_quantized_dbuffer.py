@@ -145,6 +145,56 @@ def test_quantized_dbuffer_updated_tensor_supports_gemm(distributed_setup):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@requires_mxfp8
+@pytest.mark.parametrize("keep_scale_addresses", [False, True], ids=["new_scales", "kept_scales"])
+def test_update_mxfp8_tensor_refreshes_padded_scales_in_place(
+    distributed_setup, keep_scale_addresses
+):
+    """Captured CUDA graphs read padded scale copies by address across weight updates."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    # 32 x 64 weights need TE's padded scale copies in both directions.
+    shapes = [(32, 64)] * distributed_setup.world_size
+    quantized = QuantizedDBuffer.empty(mesh, [BlockAtomic(32)], shapes, device)
+    main_weight = DBuffer(
+        mesh, [BlockAtomic(32)], quantized.rowwise_data.layout, torch.float32, device
+    )
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3)
+    torch.manual_seed(1234 + distributed_setup.rank)
+    main_weight.local_buffer.normal_()
+    quantized.quantize_(main_weight)
+    tensor_view = quantized.redistribute([Replicate()]).get_tensor_view(0)
+    compute_tensor = tensor_view.detach()
+    update_mxfp8_tensor(tensor_view, compute_tensor, keep_scale_addresses=True)
+    installed = (compute_tensor._rowwise_scale_inv, compute_tensor._columnwise_scale_inv)
+    gathered_scales = (tensor_view._rowwise_scale_inv, tensor_view._columnwise_scale_inv)
+    assert all(a.data_ptr() != b.data_ptr() for a, b in zip(installed, gathered_scales))
+
+    for padded, compact in zip(installed, gathered_scales):
+        rows, cols = compact.shape
+        padded[rows:, :].fill_(127)
+        padded[:rows, cols:].fill_(127)
+
+    main_weight.local_buffer.normal_()
+    quantized.quantize_(main_weight)
+    tensor_view = quantized.redistribute([Replicate()]).get_tensor_view(0)
+    update_mxfp8_tensor(tensor_view, compute_tensor, keep_scale_addresses=keep_scale_addresses)
+    scales = (compute_tensor._rowwise_scale_inv, compute_tensor._columnwise_scale_inv)
+    assert all((scale is old) == keep_scale_addresses for scale, old in zip(scales, installed))
+    for padded, compact in zip(scales, gathered_scales):
+        rows, cols = compact.shape
+        assert not padded[rows:, :].count_nonzero()
+        assert not padded[:rows, cols:].count_nonzero()
+    reference = quantizer(main_weight.redistribute([Replicate()]).get_tensor_view(0))
+    for layout, inner_dim in (("TN", 64), ("NN", 32)):
+        activation = quantizer(torch.randn((64, inner_dim), device=device))
+        actual = general_gemm(compute_tensor, activation, out_dtype=torch.bfloat16, layout=layout)[
+            0
+        ]
+        expected = general_gemm(reference, activation, out_dtype=torch.bfloat16, layout=layout)[0]
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_quantized_dbuffer_redistributes_every_plane(distributed_setup):
     """Redistribution shards into a destination and gathers every plane back."""
     if distributed_setup.world_size < 2:
@@ -423,3 +473,26 @@ def test_quantized_dbuffer_allgathers_every_plane_on_2d_mesh(
             (torch.arange(plane.local_buffer.numel(), device=plane.device) + index) % 251
         ).to(plane.dtype)
         torch.testing.assert_close(plane.local_buffer, expected, rtol=0, atol=0)
+
+    if use_out:
+        # Reuse the gather plans after releasing/reallocating the destination storage.
+        for plane in out.planes:
+            plane.release_storage()
+            plane.reallocate_storage()
+        source.allgather(iter((0, 1)), out=out)
+        for index, plane in enumerate(out.planes):
+            expected = (
+                (torch.arange(plane.local_buffer.numel(), device=plane.device) + index) % 251
+            ).to(plane.dtype)
+            torch.testing.assert_close(plane.local_buffer, expected, rtol=0, atol=0)
+        # A different destination must not reuse views into the first destination.
+        replacement = QuantizedDBuffer.empty(
+            mesh,
+            [Replicate(), Replicate()],
+            [(128, 64), (32, 128)],
+            distributed_setup.device,
+            shard_layout=shard_layout,
+        )
+        source.allgather(iter((0, 1)), out=replacement)
+        for actual, reference in zip(replacement.planes, out.planes):
+            torch.testing.assert_close(actual.local_buffer, reference.local_buffer, rtol=0, atol=0)
