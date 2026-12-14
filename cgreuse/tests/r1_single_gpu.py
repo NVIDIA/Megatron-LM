@@ -272,6 +272,8 @@ def run_load(d, shift, move=False):
     }
     print("R1 " + json.dumps(out), flush=True)
     del junk
+    if equal != len(got) or not param_equal:
+        raise SystemExit("R1: the LOADed replays differ from the saved run")
 
 
 def main():

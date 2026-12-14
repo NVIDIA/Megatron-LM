@@ -320,8 +320,14 @@ def main():
     out["gemm_ms_rounds"] = {k: [round(t, 4) for t in v] for k, v in times.items()}
     out["all_ok"] = all(out["checks"].values())
     print("R0 " + json.dumps(out), flush=True)
+    # Every rank exits with the same status: one rank's failed check fails them all.
+    t = torch.tensor([int(out["all_ok"])], device="cuda")
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    ok = bool(t.item())
     dist.barrier()
     dist.destroy_process_group()
+    if not ok:
+        raise SystemExit("R0: a check failed on some rank")
 
 
 if __name__ == "__main__":

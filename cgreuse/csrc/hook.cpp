@@ -700,7 +700,8 @@ namespace {
 // an audit runs (cgr_audit_start, after SAVE), every address they name that falls in one of the
 // audited ranges (graph memory that a LOAD process fills from the archive or leaves as scratch) is
 // recorded with the operation: eager code that uses such memory shares state with the graph that
-// the archive does not carry. NCCL calls are checked in record() below.
+// the archive does not carry. NCCL calls are checked in audit_nccl() below, by the bytes their
+// buffers span.
 std::atomic<bool> g_audit_on{false};
 std::mutex g_audit_mu;
 std::vector<std::pair<uint64_t, uint64_t>> g_audit_ranges;  // sorted, disjoint [lo, hi)
@@ -742,15 +743,6 @@ void audit_count_locked(int range, uint64_t w, const std::string& op, int arg = 
     h.grid = grid;
   }
   ++h.count;
-}
-
-void audit_words(const uint64_t* w, size_t n, const char* op) {
-  std::lock_guard<std::mutex> lk(g_audit_mu);
-  std::string name(op);
-  for (size_t i = 0; i < n; ++i) {
-    int r = audit_range_locked(w[i]);
-    if (r >= 0) audit_count_locked(r, w[i], name);
-  }
 }
 
 // What the audit saw while it ran: eager kernel launches, copies and memsets. Evidence that it
@@ -1731,6 +1723,33 @@ nccl_result record_unit(CUgraph g, std::vector<cgr_nccl_call>&& calls, bool grou
   return r;
 }
 
+size_t nccl_type_size(int t) {
+  static const size_t sizes[] = {1, 1, 4, 4, 8, 8, 2, 4, 8, 2, 1, 1};
+  return t >= 0 && t < (int)(sizeof sizes / sizeof sizes[0]) ? sizes[t] : 0;
+}
+
+// The audit of an eager NCCL call: every byte its buffers span, a count per rank for the buffers
+// of gathers, scatters and all-to-all.
+void audit_nccl(const cgr_nccl_call& c) {
+  const uint64_t n = c.count * nccl_type_size(c.datatype);
+  uint64_t per_rank = n;
+  if (c.kind == CGR_NCCL_ALL_GATHER || c.kind == CGR_NCCL_REDUCE_SCATTER ||
+      c.kind == CGR_NCCL_ALL_TO_ALL || c.kind == CGR_NCCL_GATHER || c.kind == CGR_NCCL_SCATTER) {
+    typedef nccl_result (*count_fn)(nccl_comm, int*);
+    static auto comm_count = reinterpret_cast<count_fn>(nccl_real("ncclCommCount"));
+    int ranks = 0;
+    if (comm_count(reinterpret_cast<nccl_comm>(c.comm), &ranks) == kNcclSuccess && ranks > 0)
+      per_rank = n * static_cast<uint64_t>(ranks);
+  }
+  const bool all_send = c.kind == CGR_NCCL_REDUCE_SCATTER || c.kind == CGR_NCCL_SCATTER ||
+                        c.kind == CGR_NCCL_ALL_TO_ALL;
+  const bool all_recv = c.kind == CGR_NCCL_ALL_GATHER || c.kind == CGR_NCCL_GATHER ||
+                        c.kind == CGR_NCCL_ALL_TO_ALL;
+  audit_spans({{c.sendbuff, c.sendbuff ? (all_send ? per_rank : n) : 0},
+               {c.recvbuff, c.recvbuff ? (all_recv ? per_rank : n) : 0}},
+              "NCCL");
+}
+
 // Run `launch`, the real call; if its stream is being captured, record it as a unit, or as part
 // of the enclosing group.
 template <typename F>
@@ -1739,10 +1758,7 @@ nccl_result record(cgr_nccl_call c, void* stream, F&& launch) {
   if (t_issuing) return launch();
   CUgraph g = capture_graph(stream);
   if (!g) {
-    if (g_audit_on.load(std::memory_order_relaxed)) {
-      uint64_t w[2] = {c.sendbuff, c.recvbuff};
-      audit_words(w, 2, "NCCL");
-    }
+    if (g_audit_on.load(std::memory_order_relaxed)) audit_nccl(c);
     return launch();
   }
   {
@@ -1765,11 +1781,6 @@ nccl_result record(cgr_nccl_call c, void* stream, F&& launch) {
     return launch();  // enqueued; the nodes appear at the outermost ncclGroupEnd
   }
   return record_unit(g, {c}, false, CGR_NCCL_UNIT_OK, launch);
-}
-
-size_t nccl_type_size(int t) {
-  static const size_t sizes[] = {1, 1, 4, 4, 8, 8, 2, 4, 8, 2, 1, 1};
-  return t >= 0 && t < (int)(sizeof sizes / sizeof sizes[0]) ? sizes[t] : 0;
 }
 
 }  // namespace

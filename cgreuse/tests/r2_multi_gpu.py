@@ -374,6 +374,7 @@ def run_load(d):
         ),
         flush=True,
     )
+    return equal == len(got) and state_equal
 
 
 def main():
@@ -384,12 +385,19 @@ def main():
     torch.use_deterministic_algorithms(True)
     setup()
     os.makedirs(a.dir, exist_ok=True)
+    ok = True
     if a.role == "save":
         run_save(a.dir)
     else:
-        run_load(a.dir)
+        ok = run_load(a.dir)
+    # Every rank exits with the same status: one rank's differing replay fails them all.
+    t = torch.tensor([int(ok)], device="cuda")
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    ok = bool(t.item())
     dist.barrier()
     dist.destroy_process_group()
+    if not ok:
+        raise SystemExit("R2: the LOADed replays differ from the saved run on some rank")
 
 
 if __name__ == "__main__":

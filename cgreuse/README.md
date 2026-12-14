@@ -77,11 +77,18 @@ The Python API (`python/cgreuse/__init__.py`):
 
 - `save(...)` writes a captured `torch.cuda.CUDAGraph(keep_graph=True)` with the memory it names,
   its NCCL calls and its RNG records (`capture_rng()`, taken inside the capture) into an archive
-  directory.
+  directory. It refuses a graph that registered a generator besides those given to it
+  (`generators`, by default the default CUDA generator): LOAD advances only those, so the other
+  one's random numbers would repeat at every replay.
 - `check(...)` checks an archive against this process without mapping anything, and `load(...)`
   maps the archive's memory and rebuilds the graph; the result replays like the captured graph.
-- `other_generators(...)` lists the generators a captured graph registered besides the given
-  ones; LOAD advances only those that `capture_rng()` recorded.
+  As a test, `load(..., poison=0xff)` fills the memory it maps without contents with that byte
+  instead of zeros (the blocks SAVE took as scratch get 0xff anyway; `poison=0` makes them zero).
+  A deterministic LOAD that stays bit for bit equal to native shows that its steps read none of it
+  before writing it. 0xff is NaN in bf16, fp16, fp32 and the FP8 formats, but not in FP4 E2M1
+  (-6.0) or in integers.
+- `other_generators(...)` counts the generators a captured graph registered besides the given
+  ones.
 - `audit_start()` / `audit_stop()`: the eager-access audit (below).
 
 ## Environment
@@ -91,7 +98,6 @@ The Python API (`python/cgreuse/__init__.py`):
 | `CGREUSE_WINDOW` | 0 or 1: the window this process allocates in. A program can choose it itself before its first device allocation (`hook.choose_window()`); a set variable wins. |
 | `CGREUSE_EXT_DIR` | the extension's build directory, in a source tree (an installed package has its own extension) |
 | `CGREUSE_AUDIT=1` | after SAVE, the hook watches eager kernels, copies, memsets and NCCL calls for access to graph memory that a LOAD process would not restore (the eager-access audit) |
-| `CGREUSE_POISON=0xff` | a test: LOAD fills the memory it maps without contents (and the local library memory it does not restore) with this byte instead of zeros; the blocks SAVE took as scratch get 0xff without it, and `CGREUSE_POISON=0` makes them zero. A deterministic LOAD that stays bit for bit equal to native shows that its steps read none of it before writing it. 0xff is NaN in bf16, fp16, fp32 and the FP8 formats, but not in FP4 E2M1 (-6.0) or in integers. |
 | `CGREUSE_NCCL_TUNER=0` | the hook does not offer itself as NCCL's tuner plugin; NCCL's choices are then not noted |
 | `CGREUSE_NCCL_ENFORCE=0` | LOAD does not make NCCL pick the saved choices; it still reports where they differ |
 | `CGREUSE_NCCL_TEST_PERTURB=1` | a test: NCCL would pick its second-best algorithm and protocol for every collective |
@@ -165,8 +171,8 @@ Archive version 6: the graph file in `codec.py`'s format; windows of 8 TiB at 0x
   content, a live block over 256 MiB (`SCRATCH_BLOCK`) is assumed to be one, and SAVE's log
   reports the total as "assumed scratch". LOAD fills both kinds with 0xff, NaN in the float
   formats, so that a mistake shows in the first step; in FP4 or integer data it does not. Check a
-  new configuration once with `CGREUSE_POISON=0xff`, in deterministic mode against native: this
-  is evidence for the steps it runs, not a proof.
+  new configuration once with `load(..., poison=0xff)`, in deterministic mode against native:
+  this is evidence for the steps it runs, not a proof.
 - SAVE's other limits are module constants in `python/cgreuse/__init__.py`: `CONTENT_MAX` (1 GiB
   saved by content per allocation), `DERIVED_MAX` (64 MiB per derived storage), and LOAD's
   `MEMORY_MARGIN` (1 GiB of device memory left free).
@@ -208,15 +214,16 @@ Without a GPU (Megatron-LM's unit suite runs both, `tests/unit_tests/test_cgreus
     python tests/files_test.py      # owner and permission checks of the archive's files
 
 On GPUs, with a hook built from this tree preloaded (`LD_PRELOAD=<dir>/libcgreuse_hook.so`) and
-`PYTHONPATH=python`:
+`PYTHONPATH=python`; each test but the expandable-segments probe fails (a nonzero exit, on every
+rank) when a check does not hold:
 
 | test | GPUs | what it checks |
 |---|---|---|
 | `torchrun --nproc_per_node=1 tests/r0_alias.py` | 1+ | one physical allocation used through two virtual ranges, bit for bit (no hook needed) |
 | `CGREUSE_WINDOW=0 python tests/r1_single_gpu.py save <dir>`, then `CGREUSE_WINDOW=1 python tests/r1_single_gpu.py load <dir> [--shift]` | 1 | a training step SAVEd in one process and LOADed in another, bit for bit (run it with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` too) |
 | `CGREUSE_WINDOW=0 torchrun --nproc_per_node=4 tests/r2_multi_gpu.py save <dir>`, then with `CGREUSE_WINDOW=1 ... load <dir>` | 4 | tensor, data and expert parallelism: NCCL calls issued again at LOAD, with NCCL's choices enforced |
-| `CGREUSE_WINDOW=0 CGREUSE_AUDIT=1 python tests/audit_probe.py` | 1 | the audit sees PyTorch's kernels, copies and cuBLAS |
+| `CGREUSE_WINDOW=0 CGREUSE_AUDIT=1 python tests/audit_probe.py` | 1 | the audit sees PyTorch's kernels, copies, cuBLAS and NCCL calls (every byte of their buffers) |
 | `python tests/stale_test.py` | 0 | the hook's stale-word rules agree with `stale.py` |
-| `python tests/expandable_probe.py` | 1 | what PyTorch's expandable segments reserve and map on this stack |
-| `python tests/rng_test.py` | 1 | LOAD advances only the generators the graph was saved with |
+| `python tests/expandable_probe.py` | 1 | what PyTorch's expandable segments reserve and map on this stack (a report) |
+| `python tests/rng_test.py` | 1 | LOAD advances only the generators the graph was saved with, and SAVE refuses a graph that registered another one |
 | `python tests/foreign_test.py build`, then `save <dir>` and `load <dir>` | 1 | a module global that a captured kernel reads, which the LOAD process does not set |

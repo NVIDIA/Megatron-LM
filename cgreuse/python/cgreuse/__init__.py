@@ -4,7 +4,7 @@
 
 SAVE, in the process that captured the graph (allocating in window w):
     rng = cgreuse.capture_rng(generators, stream)   # at the end of the capture, still inside it
-    cgreuse.save(path, graph, state=..., io=..., pool=..., rng=rng)
+    cgreuse.save(path, graph, state=..., io=..., pool=..., rng=rng, generators=generators)
 LOAD, in a process allocating in the other window:
     g = cgreuse.load(path, state=...)
     g.tensor("x").copy_(batch); g.replay(); g.tensor("loss")
@@ -404,13 +404,31 @@ def other_generators(graph, generators) -> int:
     `generators` ({name: torch.Generator}): PyTorch registers the default one and those the caller
     registers, and from 2.14 on every generator the captured kernels draw from. LOAD advances only
     the generators capture_rng() recorded, so a graph with another one would draw the same random
-    numbers at every replay: SAVE must refuse it."""
+    numbers at every replay: save() refuses it."""
     return int(ext().other_generator_states(graph, list(generators.values())))
+
+
+def _generators(generators) -> dict:
+    """{name: torch.Generator}: `generators`, by default the default CUDA generator as "default"."""
+    if generators is None:
+        return {"default": torch.cuda.default_generators[torch.cuda.current_device()]}
+    return dict(generators)
 
 
 # ---------------------------------------------------------------- SAVE
 def save(
-    path, graph, *, state, io, pool, rng=(), binaries=None, derived=(), others=None, workspaces=None
+    path,
+    graph,
+    *,
+    state,
+    io,
+    pool,
+    rng=(),
+    generators=None,
+    binaries=None,
+    derived=(),
+    others=None,
+    workspaces=None,
 ):
     """Write `graph` (a torch.cuda.CUDAGraph captured with keep_graph=True) to the new directory
     `path`, and return a summary.
@@ -424,6 +442,10 @@ def save(
     io: name -> tensor read or written around replays (inputs, outputs); LOAD's tensor(name).
     pool: bases of the allocations made while capturing (scratch: LOAD maps them without content).
     rng: capture_rng()'s records.
+    generators: name -> torch.Generator, those given to capture_rng() (default: the default CUDA
+        generator, as "default"). A graph that registered another generator is refused before
+        anything is written: LOAD advances only these, so the other one's random numbers would
+        repeat at every replay.
     workspaces: name -> tensor or storage that its owner declares a workspace: every replay writes
         it before reading it (Megatron-FSDP's parameter buckets, which each use fills with an
         all-gather). Its blocks are not saved, whatever their size, and LOAD fills them with 0xff,
@@ -434,6 +456,17 @@ def save(
         too (those up to DERIVED_MAX), so that LOAD can restore the ones the caller decides are
         caches warmup built (load(restore=...)).
     """
+    rng = list(rng)
+    generators = _generators(generators)
+    unnamed = sorted({r["name"] for r in rng} - set(generators))
+    if unnamed:
+        raise ValueError(f"cgreuse: RNG records of generators not in `generators`: {unnamed}")
+    other = other_generators(graph, generators)
+    if other:
+        raise RuntimeError(
+            f"cgreuse: the graph registered {other} generators besides {sorted(generators)}; LOAD "
+            "would not advance them, so their random numbers would repeat at every replay"
+        )
     hook.require()
     if hook.other_window_mappings():
         # Moved state of a LOAD lives in the other window: a new graph would name both windows,
@@ -456,7 +489,6 @@ def save(
     words = _GraphWords(nodes, *hook.window_range(w), mem)
     copies, outside_window = words.copy_outside(mem.copy_base)  # changes kernel arguments
     outside_window.update(words.peer_report(mem))
-    rng = list(rng)
     io_rec = mem.add_graph_memory(words, io, rng, pool)
     state_rec = mem.add_state(state, others, workspaces)
     _refuse_other_devices(mem, words)
@@ -1513,8 +1545,7 @@ def load(path, *, state, generators=None, verify=False, force_move=False, restor
     if problems:
         raise RuntimeError("cgreuse: " + "; ".join(problems))
     files = meta["files"]
-    if generators is None:
-        generators = {"default": torch.cuda.default_generators[torch.cuda.current_device()]}
+    generators = _generators(generators)
 
     t1 = time.perf_counter()
     plan = _placement(meta, live, force_move)

@@ -1,15 +1,17 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """The generators a captured graph draws from: LOAD advances only those capture_rng() recorded, so
-SAVE must refuse a graph that registered another one (cgreuse.other_generators). PyTorch registers
-the default generator at the capture's start and those the caller registers; from 2.14 on, every
-generator the captured kernels draw from, as they draw. One GPU, the runtime extension only:
+SAVE refuses a graph that registered another one (cgreuse.other_generators), before it needs the
+hook or writes anything. PyTorch registers the default generator at the capture's start and those
+the caller registers; from 2.14 on, every generator the captured kernels draw from, as they draw.
+One GPU, the runtime extension only:
 
   CGREUSE_EXT_DIR=<dir> python rng_test.py
 """
 
 import os
 import sys
+import tempfile
 
 import torch
 
@@ -59,6 +61,18 @@ def main():
     named = cgreuse.other_generators(graph, {"default": default, "extra": extra})
     print(f"a second generator: {other} other generators, {named} once it is named too")
     assert other == 1 and named == 0
+
+    # SAVE of that graph with the default generator's records only (the extra one's omitted):
+    # refused, with nothing written.
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "archive")
+        try:
+            cgreuse.save(path, graph, state={}, io={}, pool=[], rng=records)
+        except RuntimeError as e:
+            print(f"SAVE refused: {e}")
+        else:
+            raise AssertionError("SAVE accepted a graph with a generator LOAD would not advance")
+        assert not os.path.exists(path)
     print("rng: all checks passed")
 
 
