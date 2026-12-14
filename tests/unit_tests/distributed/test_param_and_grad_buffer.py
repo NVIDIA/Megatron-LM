@@ -1741,56 +1741,44 @@ def test_fp32_accum_reduce_scatter_does_not_poison_other_ddp_instances():
 
         expected_avg = float(world_size + 1) / 2.0
 
-        # 1) First DDP uses reduce_scatter_with_fp32_accumulation=True.
-        ddp_fp32_rs = DistributedDataParallel(
-            config=tf_cfg,
-            ddp_config=DistributedDataParallelConfig(
-                grad_reduce_in_fp32=False,
-                overlap_grad_reduce=True,
-                use_distributed_optimizer=True,
-                reduce_scatter_with_fp32_accumulation=True,
-            ),
-            module=_SingleParamModel(),
-            pg_collection=pg,
-        )
-        ddp_fp32_rs.buffers[0].grad_data.fill_(float(rank + 1))
-        ddp_fp32_rs.start_grad_sync()
-        ddp_fp32_rs.finish_grad_sync()
-        shard_len = ddp_fp32_rs.buffers[0].grad_data.numel() // world_size
-        shard1 = ddp_fp32_rs.buffers[0].grad_data[rank * shard_len : (rank + 1) * shard_len]
-        torch.testing.assert_close(
-            shard1.float(), torch.full_like(shard1.float(), expected_avg), rtol=1e-2, atol=1e-2
-        )
-
-        # 2) Subsequent DDPs with reduce_scatter_with_fp32_accumulation=False (both SUM and AVG).
-        for avg_in_coll in (False, True):
-            ddp_std = DistributedDataParallel(
+        # Replay the repaired dispatch first, then both standard collective modes.
+        # Each input is exactly representable and varies across ranks and shard positions.
+        for fp32_accum, avg_in_coll in ((True, False), (False, False), (False, True)):
+            ddp = DistributedDataParallel(
                 config=tf_cfg,
                 ddp_config=DistributedDataParallelConfig(
                     grad_reduce_in_fp32=False,
                     overlap_grad_reduce=True,
                     use_distributed_optimizer=True,
-                    reduce_scatter_with_fp32_accumulation=False,
+                    reduce_scatter_with_fp32_accumulation=fp32_accum,
                     average_in_collective=avg_in_coll,
                 ),
                 module=_SingleParamModel(),
                 pg_collection=pg,
             )
-            ddp_std.buffers[0].grad_data.fill_(float(rank + 1))
-            ddp_std.start_grad_sync()
-            ddp_std.finish_grad_sync()
-            shard2 = ddp_std.buffers[0].grad_data[rank * shard_len : (rank + 1) * shard_len]
-            torch.testing.assert_close(
-                shard2.float(), torch.full_like(shard2.float(), expected_avg), rtol=2e-2, atol=2e-2
-            )
+            data = ddp.buffers[0].grad_data
+            pattern = torch.arange(data.numel(), device=data.device) % 13
+            local_grad = (pattern + rank + 1).to(data.dtype)
+            expected = (pattern.chunk(world_size)[rank] + expected_avg).to(data.dtype)
+
+            def reduce_once():
+                ddp.zero_grad_buffer()
+                data.copy_(local_grad)
+                ddp.start_grad_sync()
+                ddp.finish_grad_sync()
+                return data.chunk(world_size)[rank].clone()
+
+            first = reduce_once()
+            torch.testing.assert_close(first, expected, rtol=0, atol=0)
+            assert torch.equal(first.view(torch.uint8), reduce_once().view(torch.uint8))
     finally:
         Utils.destroy_model_parallel()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_fp32_accum_reduce_scatter_disable_bucketing_mixed_dtypes():
-    """disable_bucketing=True with mixed-dtype buffers and reduce_scatter_with_fp32_accumulation
-    must keep singleton bucket groups so start_grad_sync does not fail."""
+@pytest.mark.parametrize("shared_embedding", [False, True])
+def test_fp32_accum_reduce_scatter_disable_bucketing(shared_embedding):
+    """Both mixed dtypes and a shared embedding in a single buffer need singleton groups."""
     Utils.initialize_model_parallel()
     try:
         pg = ProcessGroupCollection.use_mpu_process_groups()
@@ -1804,15 +1792,15 @@ def test_fp32_accum_reduce_scatter_disable_bucketing_mixed_dtypes():
             params_dtype=torch.bfloat16,
         )
 
-        class _MixedDtypeModel(torch.nn.Module):
+        class _TwoBucketModel(torch.nn.Module):
             def __init__(self):
                 super().__init__()
                 self.w_bf16 = torch.nn.Parameter(
                     torch.ones(1024, dtype=torch.bfloat16, device="cuda")
                 )
-                self.w_fp32 = torch.nn.Parameter(
-                    torch.ones(1024, dtype=torch.float32, device="cuda")
-                )
+                dtype = torch.bfloat16 if shared_embedding else torch.float32
+                self.other = torch.nn.Parameter(torch.ones(1024, dtype=dtype, device="cuda"))
+                self.other.shared_embedding = shared_embedding
 
         ddp_model = DistributedDataParallel(
             config=tf_cfg,
@@ -1822,10 +1810,11 @@ def test_fp32_accum_reduce_scatter_disable_bucketing_mixed_dtypes():
                 use_distributed_optimizer=True,
                 reduce_scatter_with_fp32_accumulation=True,
             ),
-            module=_MixedDtypeModel(),
+            module=_TwoBucketModel(),
             disable_bucketing=True,
             pg_collection=pg,
         )
+        assert len(ddp_model.buffers) == (1 if shared_embedding else 2)
         assert len(ddp_model.bucket_groups) == 2
         assert all(len(bg.buckets) == 1 for bg in ddp_model.bucket_groups)
 
@@ -1835,12 +1824,9 @@ def test_fp32_accum_reduce_scatter_disable_bucketing_mixed_dtypes():
         ddp_model.finish_grad_sync()
 
         expected_avg = float(world_size + 1) / 2.0
-        for buf in ddp_model.buffers:
-            shard_len = buf.grad_data.numel() // world_size
-            shard = buf.grad_data[rank * shard_len : (rank + 1) * shard_len]
-            torch.testing.assert_close(
-                shard.float(), torch.full_like(shard.float(), expected_avg), rtol=1e-2, atol=1e-2
-            )
+        for group in ddp_model.bucket_groups:
+            shard = group.buckets[0].grad_data.chunk(world_size)[rank]
+            torch.testing.assert_close(shard, torch.full_like(shard, expected_avg), rtol=0, atol=0)
     finally:
         Utils.destroy_model_parallel()
 
