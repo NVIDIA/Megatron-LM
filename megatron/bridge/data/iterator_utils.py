@@ -16,6 +16,7 @@
 
 """Iterator utilities for handling virtual pipeline parallelism."""
 
+from itertools import tee
 from typing import Iterator, TypeVar
 
 DataT = TypeVar("DataT")
@@ -31,7 +32,8 @@ def make_data_iterator_list(
     iterator per model chunk. Each model chunk independently gets data from its data
     iterator, so we need to interact with the data iterator multiple times for each
     microbatch step. Instead of incorporating this logic into the data loader, we lazily
-    cache the source iterator by microbatch index and expose one cache view per model chunk.
+    share the source iterator using ``itertools.tee``. Its buffer retains batches
+    needed by lagging chunks, not the entire training history.
 
     Args:
         model: List of model chunks (when virtual PP is used) or single-element list
@@ -56,39 +58,4 @@ def make_data_iterator_list(
     if not isinstance(model, list) or len(model) <= 1 or isinstance(data_iterator, list):
         return data_iterator
 
-    class SharedCache:
-        """Shared lazy cache over an iterator.
-
-        Any model chunk may be scheduled first. Fetching by index fills the cache
-        up to that position, so all chunk iterators see the same microbatch
-        sequence without assuming chunk 0 advances first.
-        """
-
-        def __init__(self, iterator: Iterator[DataT]):
-            self.iterator = iterator
-            self.cache: list[DataT] = []
-
-        def get(self, index: int) -> DataT:
-            """Return the cached value at index, reading the source iterator if needed."""
-            while len(self.cache) <= index:
-                self.cache.append(next(self.iterator))
-            return self.cache[index]
-
-    class CacheView:
-        """Per-model-chunk iterator view into a shared cache."""
-
-        def __init__(self, cache: SharedCache):
-            self.cache = cache
-            self.index = 0
-
-        def __iter__(self) -> Iterator[DataT]:
-            return self
-
-        def __next__(self) -> DataT:
-            """Return the next value for this chunk from the shared cache."""
-            val = self.cache.get(self.index)
-            self.index += 1
-            return val
-
-    shared_cache = SharedCache(data_iterator)
-    return [CacheView(shared_cache) for _ in model]
+    return list(tee(data_iterator, len(model)))

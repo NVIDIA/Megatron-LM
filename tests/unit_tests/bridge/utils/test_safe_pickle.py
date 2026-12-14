@@ -39,6 +39,7 @@ from megatron.bridge.utils.safe_pickle import (
     safe_pickle_load,
     safe_pickle_loads,
     safe_torch_tensor_pickle_loads,
+    safe_webdataset_basic_handler,
 )
 from megatron.energon.epathlib import EPath
 from megatron.energon.savable_loader import SavableDataLoaderState
@@ -248,7 +249,8 @@ class TestSafePickleRejectsUnsafe:
         with pytest.raises(pickle.UnpicklingError, match="Restricted unpickler refused"):
             safe_pickle_loads(data)
 
-    def test_rejects_application_codec_for_legacy_bytes(self):
+    @pytest.mark.parametrize("format", ["pickle", "numpy", "energon"])
+    def test_rejects_application_codec_for_legacy_bytes(self, format):
         """Legacy bytes reconstruction cannot select an application codec hook."""
         hook_called = False
 
@@ -267,10 +269,22 @@ class TestSafePickleRejectsUnsafe:
             def __reduce__(self):
                 return codecs.encode, ("attacker selected", "applicationcodec")
 
+        if format == "numpy":
+            data = _make_npy_bytes(np.array([Payload()], dtype=object))
+            load = lambda: safe_webdataset_basic_handler("npy", data)
+        elif format == "energon":
+            data = io.BytesIO()
+            torch.save({"payload": Payload()}, data)
+            data.seek(0)
+            load = lambda: energon_torch_load(data)
+        else:
+            data = pickle.dumps(Payload())
+            load = lambda: safe_pickle_loads(data)
+
         codecs.register(search)
         try:
             with pytest.raises(pickle.UnpicklingError, match="invalid legacy bytes payload"):
-                safe_pickle_loads(pickle.dumps(Payload()))
+                load()
         finally:
             codecs.unregister(search)
 

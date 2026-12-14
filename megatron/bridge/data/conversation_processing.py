@@ -439,10 +439,18 @@ def get_processor_tokenizer(processor: Any) -> Any:
 
 
 def _chat_template_owners(processor: Any, tokenizer: Any) -> tuple[Any, Any]:
-    """Keep a Megatron wrapper's metadata-selected template authoritative."""
+    """Honor wrapper metadata and processor-owned templates absent from the tokenizer."""
     template = _get_explicit_attribute(processor, "chat_template")
     if isinstance(processor, MegatronTokenizerBase) and isinstance(template, str) and template:
         return processor, processor
+    tokenizer_template = _get_explicit_attribute(tokenizer, "chat_template")
+    if (
+        isinstance(template, (str, Mapping))
+        and template
+        and not tokenizer_template
+        and callable(_get_explicit_attribute(processor, "apply_chat_template"))
+    ):
+        return processor, tokenizer
     return tokenizer, processor
 
 
@@ -1422,6 +1430,9 @@ def _get_chat_template(*objects: Any, tools: Any = None) -> str | None:
             resolve = _get_explicit_attribute(obj, "get_chat_template")
             if callable(resolve):
                 template = resolve(tools=tools)
+            else:
+                # HF processors select "default", without tokenizer tool-use routing.
+                template = template.get("default")
         if isinstance(template, str) and template:
             return template
     return None

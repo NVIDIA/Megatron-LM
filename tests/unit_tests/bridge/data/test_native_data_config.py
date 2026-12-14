@@ -5,6 +5,7 @@
 import json
 import subprocess
 import sys
+import weakref
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ import torch
 from megatron.bridge.data.base import DatasetBuildContext
 from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig, build_gpt_sft_split
 from megatron.bridge.data.builders.mock_gpt_sft import MockGPTSFTDatasetConfig
+from megatron.bridge.data.iterator_utils import make_data_iterator_list
 from megatron.bridge.data.packing.parquet import write_packed_parquet
 from megatron.bridge.models.common.recipes.common import _sft_common
 from megatron.core.datasets.utils import Split
@@ -29,6 +31,36 @@ from megatron.training.datasets import data_samplers
 from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import GPTModelConfig
+
+
+def test_virtual_pipeline_iterators_release_consumed_batches():
+    class Batch:
+        pass
+
+    references = []
+
+    def source():
+        for _ in range(1280):
+            batch = Batch()
+            references.append(weakref.ref(batch))
+            yield batch
+
+    views = make_data_iterator_list([None] * 3, source())
+    for block in range(10):
+        leader = (block + 1) % 3
+        batches = [next(views[leader]) for _ in range(128)]
+        for index, view in enumerate(views):
+            assert iter(view) is view
+            if index != leader:
+                for batch in batches:
+                    assert next(view) is batch
+        del batches, batch
+    assert len(references) == 1280
+    # tee may retain a small internal block, but not the consumed training history.
+    assert all(reference() is None for reference in references[:-128])
+    for view in views:
+        with pytest.raises(StopIteration):
+            next(view)
 
 
 @pytest.mark.parametrize(

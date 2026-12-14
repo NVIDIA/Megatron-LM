@@ -349,12 +349,12 @@ class _NumpyRestrictedUnpickler(pickle.Unpickler):
             "numpy.core.multiarray": frozenset({"_reconstruct", "scalar"}),
             # numpy ≥ 2.0 moved internals under ``numpy._core``
             "numpy._core.multiarray": frozenset({"_reconstruct", "scalar"}),
-            # _codecs.encode is used by NumPy to encode raw array bytes into the pickle stream
-            "_codecs": frozenset({"encode"}),
         }
     )
 
     def find_class(self, module: str, name: str) -> object:
+        if module == "_codecs" and name == "encode":
+            return _restore_legacy_bytes
         if module in self._SAFE_MODULES and name in self._SAFE_MODULES[module]:
             return super().find_class(module, name)
         raise pickle.UnpicklingError(
@@ -391,6 +391,8 @@ class _EnergonUnpickler(_NumpyRestrictedUnpickler):
     )
 
     def find_class(self, module: str, name: str) -> object:
+        if module == "_codecs" and name == "encode":
+            return _restore_legacy_bytes
         if module == "__builtin__":
             module = "builtins"
         if module in self._SAFE_MODULES and name in self._SAFE_MODULES[module]:

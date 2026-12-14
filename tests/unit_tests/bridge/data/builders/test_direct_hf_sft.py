@@ -22,10 +22,12 @@ from megatron.training.datasets import data_samplers
 from megatron.training.datasets.providers import build_gpt_datasets
 
 
-@pytest.mark.parametrize("template_kind", ["metadata", "metadata_override", "named"])
+@pytest.mark.parametrize(
+    "template_kind", ["metadata", "metadata_override", "named", "processor", "processor_named"]
+)
 def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_kind):
     from tokenizers import Tokenizer, models, pre_tokenizers
-    from transformers import PreTrainedTokenizerFast
+    from transformers import CLIPImageProcessor, LlavaProcessor, PreTrainedTokenizerFast
 
     from megatron.bridge.data.base import DatasetBuildContext
     from megatron.bridge.data.conversation_processing import (
@@ -58,6 +60,16 @@ def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_k
     if template_kind != "named":
         metadata["chat_template"] = template
     wrapper = MegatronTokenizerText(str(tokenizer_path), metadata)
+    if template_kind.startswith("processor"):
+        wrapper = LlavaProcessor(
+            image_processor=CLIPImageProcessor(),
+            tokenizer=raw,
+            chat_template=(
+                {"default": template, "tool_use": tool_template}
+                if template_kind == "processor_named"
+                else template
+            ),
+        )
     conversation = [
         {"role": "user", "content": "hello"},
         {"role": "assistant", "content": "answer"},
