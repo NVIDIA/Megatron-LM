@@ -173,20 +173,11 @@ def test_lookups_of_two_layers_can_precede_both_fusions(tmp_path, variant, kerne
     tokens, hidden = _inputs()
     hidden.requires_grad_(True)
 
-    def gradients(output):
-        weights = torch.linspace(-1.0, 1.0, output.numel(), dtype=output.dtype).view_as(output)
-        (output * weights).sum().backward()
-        parameters = [*first.parameters(), *second.parameters()]
-        collected = [hidden.grad.clone()] + [parameter.grad.clone() for parameter in parameters]
-        hidden.grad = None
-        first.zero_grad()
-        second.zero_grad()
-        return collected
-
+    modules = torch.nn.ModuleList([first, second])
     layer_by_layer = second(
         first(hidden, tokens, add_to_hidden_states=True), tokens, add_to_hidden_states=True
     )
-    expected = gradients(layer_by_layer)
+    expected = _gradients(modules, layer_by_layer, hidden)
 
     first_result, second_result = first.lookup(tokens), second.lookup(tokens)
     ahead = second(
@@ -195,7 +186,7 @@ def test_lookups_of_two_layers_can_precede_both_fusions(tmp_path, variant, kerne
         lookup=second_result,
     )
     assert torch.equal(ahead, layer_by_layer)
-    for actual, wanted in zip(gradients(ahead), expected):
+    for actual, wanted in zip(_gradients(modules, ahead, hidden), expected, strict=True):
         assert torch.equal(actual, wanted)
 
 

@@ -186,10 +186,8 @@ def validate_engram_training_config(
     if expected_tokenizer_vocab_size is not None:
         config.validate_vocabulary(expected_tokenizer_vocab_size)
     memory_layers = {}
-    if transformer_config.context_parallel_size > 1 and (
-        sequence_length is not None or packed_sequences
-    ):
-        memory_layers = _memory_layer_cp_layouts(config, transformer_config, hybrid_layer_pattern)
+    if (packed_sequences or sequence_length is not None) and hybrid_layer_pattern:
+        memory_layers = _legacy_cp_layouts(config, transformer_config, hybrid_layer_pattern)
     config.validate_parallelism(
         transformer_config, sequence_length, packed_sequences, set(memory_layers)
     )
@@ -202,16 +200,14 @@ def validate_engram_training_config(
             raise ValueError("Full-iteration Engram CUDA graphs require at least one warmup step.")
 
 
-def _memory_layer_cp_layouts(
-    config: EngramConfig, transformer_config: Any, hybrid_layer_pattern: str | None
+def _legacy_cp_layouts(
+    config: EngramConfig, transformer_config: Any, hybrid_layer_pattern: str
 ) -> dict[str, list[int]]:
-    """Return the memory layers by the context-parallel layout they run in.
-
-    The pattern gives the type of every layer, and the type gives the layout
-    (cp_layout.cp_layout_of_layer_type). Without a pattern the result is empty, as it is
-    for a layer the pattern does not describe, which the layer specs reject later.
-    """
-    if hybrid_layer_pattern is None:
+    """Only hosts without a global residual layout need per-layer inference."""
+    if (
+        getattr(transformer_config, "global_cp_layout", None) is not None
+        or transformer_config.context_parallel_size == 1
+    ):
         return {}
     layer_types = hybrid_layer_types(hybrid_layer_pattern)
     layer_ids_by_layout: dict[str, list[int]] = {}
@@ -232,11 +228,7 @@ def _validate_packed_sequences(
     if not packed_sequences:
         return
     if transformer_config.context_parallel_size > 1 and stack_mixes_cp_layouts(transformer_config):
-        # A stack that runs its attention layers and its other layers in different layouts
-        # gives a zigzag layer a packed row in the padded per-sequence zigzag, which Engram
-        # does not follow. Engram.lookup raises on such a row, but only on the ranks that
-        # own the layer, so reject the placement here, on every rank and before any table
-        # exists.
+        # Legacy mixed stacks pad zigzag sequences in a layout the lookup cannot consume.
         zigzag_layer_ids = memory_layers.get(ZIGZAG_CP_LAYOUT)
         if zigzag_layer_ids:
             raise ValueError(
@@ -246,11 +238,6 @@ def _validate_packed_sequences(
                 "per-sequence zigzag, which Engram does not follow; place the memory on "
                 "layers that run in the contiguous layout, or use one layout for the stack."
             )
-    # Context parallelism with packed rows is supported: packed rows zigzag per document,
-    # and the convolution restores that layout from cu_seqlens before convolving (verified
-    # at module level to 5.6e-17 against the un-sharded result at CP2 and CP4). The CP data
-    # path partitions unpadded packs by cu_seqlens when cu_seqlens_padded is None. In the
-    # contiguous layout a packed row is split like an unpacked one.
     if transformer_config.pipeline_model_parallel_size > 1:
         # Pipeline activations use the fixed sequence-capacity shape, so packed rows must
         # be padded to the capacity on every stage; the prefetched tokens are zero-padded

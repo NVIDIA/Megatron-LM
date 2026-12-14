@@ -14,7 +14,11 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.models.engram import symmetric_lookup
-from megatron.core.models.engram.config import TOKENIZER_MAP_FORMAT, TOKENIZER_MAP_VERSION
+from megatron.core.models.engram.config import (
+    TOKENIZER_MAP_FORMAT,
+    TOKENIZER_MAP_VERSION,
+    EngramConfig,
+)
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 
@@ -145,3 +149,22 @@ def closing_symmetric_transports():
             dist.all_reduce(flag, op=dist.ReduceOp.MIN)
             clean = bool(flag.item())
         symmetric_lookup.close_engram_transports(clean=clean)
+
+
+def make_table_config(parallel_size=None, communication_backend=None, **overrides):
+    """Small tables using raw token IDs, without a tokenizer artifact."""
+    return EngramConfig(
+        global_vocab_sizes=(11, 11),
+        layer_ids=(1,),
+        max_ngram_order=3,
+        num_hash_heads=1,
+        memory_dim=4,
+        kernel_size=4,
+        hash_seed=0,
+        boundary_token_id=0,
+        variant="qwen",
+        unigram_vocab_size=32,
+        parallel_size=parallel_size,
+        communication_backend=communication_backend,
+        **overrides,
+    )

@@ -69,7 +69,7 @@ class EngramVariant:
     """
 
     name: str
-    fusion: str
+    fusion: str = GATED_CONV_FUSION
     build_multipliers: Callable[[int, int, int, int], tuple[int, ...]] | None = None
     shared_vocab_base: bool = False
     resets_windows_at_boundary_token: bool = False

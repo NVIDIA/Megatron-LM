@@ -528,11 +528,8 @@ class EngramConfig:
     def _validate_sharded_layout(self, transformer_config: Any) -> None:
         """Reject the parallel layouts that parallel_size cannot shard the tables in.
 
-        The tables are sharded over dp_cp, which holds the expert-parallel grid of a pipeline
-        stage only without tensor, expert-tensor and GTP sharding. Under expert TP, the row
-        groups would also give distinct rows to ranks of different expert-TP ranks, which the
-        gradient and parameter norms skip: they count the tables (``allreduce=False``) on
-        expert-TP rank 0 only.
+        Row sharding over dp_cp assumes that its ranks cover a full pipeline stage.
+        It currently excludes tensor, expert-tensor and GTP sharding.
         """
         tensor_parallel_size = transformer_config.tensor_model_parallel_size
         sizes = {

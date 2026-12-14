@@ -77,7 +77,7 @@ from megatron.core.utils import (
     nvtx_range_push,
 )
 
-from .distributed_embedding import EPShardedMultiTableEmbedding
+from .distributed_embedding import EPShardedMultiTableEmbedding, group_row_requests
 from .mxfp8 import decode_rows, rowwise_storage
 
 logger = logging.getLogger(__name__)
@@ -458,33 +458,12 @@ def prepare_table_windows(
 
 
 def route_unique_rows(embedding: EPShardedMultiTableEmbedding, rows: Tensor, table_ids: Tensor):
-    """Owner-sorted requests and per-(owner, table) counts for deduplicated global rows.
-
-    Uses the balanced contiguous partition of PR 8225's ``EPShardedMultiTableEmbedding``: ranks
-    below ``remainder`` own ``base + 1`` rows of a table and the rest own ``base``, so the owner
-    of a global row follows in closed form.
-
-    Returns ``(requests, order, send_counts)``: ``[U, 2]`` int64 (table, owner-local row)
-    grouped by owner, the owner order of the input rows, and ``[N, T]`` int64 counts.
-    """
-    base = embedding.table_row_base.index_select(0, table_ids)
-    remainder = embedding.table_row_remainder.index_select(0, table_ids)
-    large_region_end = (base + 1) * remainder
-    owners = torch.where(
-        rows < large_region_end,
-        rows // (base + 1),
-        remainder + (rows - large_region_end) // base.clamp_min(1),
-    )
-    local_rows = rows - (owners * base + torch.minimum(owners, remainder))
-    order = torch.argsort(owners, stable=True)
-    sorted_owners = owners.index_select(0, order)
-    requests = torch.stack(
-        (table_ids.index_select(0, order), local_rows.index_select(0, order)), dim=-1
-    )
+    """Route deduplicated rows and count requests per owner and table."""
+    requests, order, buckets = group_row_requests(embedding, rows, table_ids)
     num_tables = len(embedding.tables)
-    send_counts = torch.bincount(
-        sorted_owners * num_tables + requests[:, 0], minlength=embedding.ep_size * num_tables
-    ).view(embedding.ep_size, num_tables)
+    send_counts = torch.bincount(buckets, minlength=embedding.ep_size * num_tables).view(
+        embedding.ep_size, num_tables
+    )
     return requests, order, send_counts
 
 
