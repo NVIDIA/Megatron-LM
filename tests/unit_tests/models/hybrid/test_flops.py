@@ -47,6 +47,8 @@ def _stack(config, layers):
 
 
 def _model(config, layers, *, mtp=None, post_process=True):
+    output_layer = torch.nn.Linear(config.hidden_size, 32, bias=False, device="meta")
+    output_layer.output_size = 32
     return _bare(
         HybridModel,
         config,
@@ -56,7 +58,7 @@ def _model(config, layers, *, mtp=None, post_process=True):
         post_process=post_process,
         vocab_size=32,
         share_embeddings_and_output_weights=False,
-        output_layer=torch.nn.Linear(config.hidden_size, 32, bias=False, device="meta"),
+        output_layer=output_layer,
     )
 
 
@@ -287,3 +289,24 @@ def test_missing_layer_hook_fails_explicitly():
     model = _model(config, [_bare(MegatronModule, config)])
     with pytest.raises(NotImplementedError):
         model.estimate_flops(**BATCH_STATS)
+
+
+@pytest.mark.parametrize(
+    "include_backward,trainable,matmuls", [(False, True, 1), (True, True, 3), (True, False, 2)]
+)
+@pytest.mark.parametrize("num_output_tokens", [None, 1])
+def test_head_flops_uses_projection_width(include_backward, trainable, matmuls, num_output_tokens):
+    config = _config()
+    model = _model(config, [])
+    model.vocab_size = 40
+    model.output_layer.output_size = 24
+    model.output_layer.weight = torch.nn.Parameter(
+        torch.empty(24, config.hidden_size, device="meta"), requires_grad=trainable
+    )
+    rows = 7 if num_output_tokens is None else num_output_tokens
+    assert (
+        model.estimate_flops(
+            **BATCH_STATS, include_backward=include_backward, num_output_tokens=num_output_tokens
+        )
+        == 2 * rows * 16 * 24 * matmuls
+    )

@@ -696,7 +696,7 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                     projected_rows += (
                         total_real_tokens_in_batch * self.config.mtp_num_layers * student_matmuls
                     )
-            flops += 2 * projected_rows * self.config.hidden_size * self.vocab_size
+            flops += 2 * projected_rows * self.config.hidden_size * self.output_layer.output_size
         return flops
 
     def set_input_tensor(self, input_tensor: Tensor) -> None:

@@ -1387,6 +1387,14 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
             expect_dim0_size = _get_mapping_shape(target_param)[0]
             if not isinstance(target_param, DTensor):
                 expect_dim0_size *= self.tp_size
+            if (
+                self.tp_size == 1
+                and not isinstance(target_param, DTensor)
+                and actual_dim0_size > expect_dim0_size
+            ):
+                # Preserve the full source for ordinary parameters so the loader can reject or skip
+                # mismatched parameters through allowed_mismatched_params.
+                return hf_weights
             if actual_dim0_size != expect_dim0_size:
                 # Only vocabulary tensors may be zero-padded, including under a wrapper
                 # prefix such as a VLM's ``language_model.``.

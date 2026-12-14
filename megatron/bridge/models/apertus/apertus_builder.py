@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Apertus output vocabulary and rotary embeddings on the shared Hybrid lifecycle."""
 
+from functools import partial
 from typing import TYPE_CHECKING
 
 from megatron.bridge.models.common.hybrid import BridgeHybridModelBuilder
@@ -10,6 +11,8 @@ from megatron.core.models.hybrid.hybrid_layer_allocation import MTPSplit, Symbol
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
+from megatron.core.transformer.mlp import MLP
+from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.training.vocab_utils import calculate_padded_vocab_size
 
 if TYPE_CHECKING:
@@ -37,6 +40,19 @@ class ApertusModelBuilder(BridgeHybridModelBuilder):
 
     _model_config: "ApertusModelConfig"
 
+    def _resolve_hybrid_stack_spec(self) -> ModuleSpec:
+        """Reject a stock MLP, which cannot own the learned xIELU state."""
+        spec = super()._resolve_hybrid_stack_spec()
+        mlp = spec.submodules.mlp_layer.submodules.mlp
+        factory = mlp.func if isinstance(mlp, partial) else mlp
+        if (isinstance(mlp, ModuleSpec) and mlp.module is MLP) or getattr(
+            factory, "__self__", None
+        ) is MLP:
+            raise ValueError(
+                "Apertus xIELU requires a stateful MLP; use apertus_hybrid_stack_spec."
+            )
+        return spec
+
     def build_model(
         self,
         pg_collection: ProcessGroupCollection,
@@ -59,6 +75,7 @@ class ApertusModelBuilder(BridgeHybridModelBuilder):
             padded_vocab_size = model_config.vocab_size
 
         output_vocab_size = model_config.output_vocab_size
+        unequal_vocab = output_vocab_size not in (None, model_config.vocab_size)
         if output_vocab_size is not None:
             if output_vocab_size < 1:
                 raise ValueError("output_vocab_size must be positive.")
@@ -84,7 +101,7 @@ class ApertusModelBuilder(BridgeHybridModelBuilder):
             raise ValueError("Separate output vocabulary widths are not supported with MTP.")
 
         model = super().build_model(pg_collection, pre_process, post_process, vp_stage)
-        if replace_output_head:
+        if unequal_vocab:
             # Install on every PP stage, including stages without an output head.
             # TODO: Remove this guard once generation supports separate output widths.
             model.register_forward_pre_hook(_reject_unequal_vocab_generation, with_kwargs=True)

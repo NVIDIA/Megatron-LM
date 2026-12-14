@@ -132,6 +132,7 @@ class XIELU(torch.nn.Module):
 
         The extension uses atomic scalar-gradient reductions, so deterministic
         execution uses PyTorch. Compilation also uses PyTorch, as in Transformers.
+        CUDA graph capture uses tensors so replay observes in-place buffer loads.
         """
         supported = (
             x.is_cuda
@@ -146,6 +147,7 @@ class XIELU(torch.nn.Module):
             and not self._deterministic
             and not torch.are_deterministic_algorithms_enabled()
             and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
         )
         if not supported or not _cuda_kernel_available():
             return xielu(x, self.alpha_p, self.alpha_n, self.beta, self.eps)
@@ -156,8 +158,6 @@ class XIELU(torch.nn.Module):
             return xielu(x, self.alpha_p, self.alpha_n, self.beta, self.eps)
         key = (id(self.beta), self.beta._version, id(self.eps), self.eps._version)
         if self._scalar_cache is None or self._scalar_cache[0] != key:
-            if torch.cuda.is_current_stream_capturing():
-                return xielu(x, self.alpha_p, self.alpha_n, self.beta, self.eps)
             self._scalar_cache = (key, self.beta.item(), self.eps.item())
         _, beta, eps = self._scalar_cache
         shape = x.shape

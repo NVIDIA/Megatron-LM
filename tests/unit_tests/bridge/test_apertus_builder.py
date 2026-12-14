@@ -9,7 +9,11 @@ import pytest
 import torch
 
 from megatron.bridge.models.apertus.apertus_builder import ApertusModelBuilder
-from megatron.bridge.models.apertus.model_config import ApertusModelConfig
+from megatron.bridge.models.apertus.model_config import (
+    ApertusModelConfig,
+    apertus_hybrid_stack_spec,
+)
+from megatron.bridge.models.apertus.modeling.mlp import ApertusMLP
 from megatron.bridge.models.apertus.modeling.xielu import xielu
 from megatron.bridge.models.common.hybrid import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
@@ -61,7 +65,7 @@ class TestApertusBuilder:
 
         config = _make_model_config(
             transformer=dict(rmsnorm_impl="liger", normalization="RMSNorm"),
-            hybrid_stack_spec=hybrid_stack_spec if explicit_spec else None,
+            **({"hybrid_stack_spec": apertus_hybrid_stack_spec()} if explicit_spec else {}),
         )
         ApertusModelBuilder(config).build_model(Mock(), pre_process=True, post_process=True)
         resolved = mock_model.call_args.kwargs["hybrid_stack_spec"]
@@ -157,9 +161,12 @@ class _ForwardProbe(torch.nn.Module):
         return torch.zeros(1, 1, 24)
 
 
-def _build_forward_probe(post_process, output_vocab_size=24):
+def _build_forward_probe(post_process, output_vocab_size=24, should_pad_vocab=False):
     config = _make_model_config(
-        vocab_size=40, output_vocab_size=output_vocab_size, should_pad_vocab=False
+        vocab_size=40,
+        output_vocab_size=output_vocab_size,
+        should_pad_vocab=should_pad_vocab,
+        make_vocab_size_divisible_by=8,
     )
     model = _ForwardProbe(config, post_process)
     with (
@@ -175,10 +182,13 @@ def _build_forward_probe(post_process, output_vocab_size=24):
         return ApertusModelBuilder(config).build_model(Mock(), post_process=post_process)
 
 
+@pytest.mark.parametrize("output_vocab_size,should_pad_vocab", [(24, False), (37, True)])
 @pytest.mark.parametrize("post_process", [False, True])
 @pytest.mark.parametrize("context_form", ["keyword", "positional", "deprecated", "mode"])
-def test_unequal_vocab_generation_rejected_on_every_stage(post_process, context_form):
-    model = _build_forward_probe(post_process)
+def test_unequal_vocab_generation_rejected_on_every_stage(
+    post_process, context_form, output_vocab_size, should_pad_vocab
+):
+    model = _build_forward_probe(post_process, output_vocab_size, should_pad_vocab)
     args, kwargs = (None, None, None), {}
     if context_form == "keyword":
         kwargs["inference_context"] = object()
@@ -235,3 +245,38 @@ def test_controller_rejects_unequal_vocab_before_logits_broadcast(post_process):
             controller._dynamic_step_forward_logits(tokens, tokens)
     assert model.forward_calls == 0
     broadcast.assert_not_called()
+
+
+@pytest.mark.parametrize("activation", [xielu, "xielu"])
+def test_direct_config_uses_stateful_mlp_after_finalize_and_round_trip(activation):
+    config = _make_model_config(transformer=dict(activation_func=activation))
+    for config in (config, ApertusModelConfig.from_dict(config.as_dict())):
+        config.finalize()
+        config.finalize()
+        assert config.activation_func is xielu
+        spec = ApertusModelBuilder(config)._resolve_hybrid_stack_spec()
+        assert spec.submodules.mlp_layer.submodules.mlp.func.__self__ is ApertusMLP
+
+
+@pytest.mark.parametrize("spec", [None, hybrid_stack_spec, lambda: hybrid_stack_spec])
+def test_stock_mlp_spec_rejected(spec):
+    config = _make_model_config(hybrid_stack_spec=spec)
+    config.finalize()
+    with pytest.raises(ValueError, match="xIELU requires a stateful MLP"):
+        ApertusModelBuilder(config)._resolve_hybrid_stack_spec()
+
+
+@pytest.mark.parametrize(
+    "mtp",
+    [
+        dict(mtp_num_layers=1, mtp_hybrid_override_pattern="*-"),
+        dict(mtp_num_layers=1),
+        dict(mtp_hybrid_override_pattern="*-", mtp_use_repeated_layer=True),
+    ],
+)
+def test_separate_mtp_settings_rejected_before_pattern_mutation(mtp):
+    config = _make_model_config(transformer=mtp)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="does not support MTP"):
+            config.finalize()
+        assert config.hybrid_layer_pattern == "*-*-"

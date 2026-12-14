@@ -73,6 +73,8 @@ def full_precision_gemm(monkeypatch, dtype, request, tmp_path):
         visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
         gpu = visible_devices.split(",")[device] if visible_devices else str(device)
         env = dict(os.environ)
+        # The parent already selected this exact case; do not shard it a second time.
+        env.pop("UNIT_TEST_SHARD", None)
         env.update(
             NVIDIA_TF32_OVERRIDE="0", TORCH_ALLOW_TF32_CUBLAS_OVERRIDE="0", CUDA_VISIBLE_DEVICES=gpu
         )
@@ -186,7 +188,8 @@ def test_xielu_tp_gradient_sum_and_checkpoint(tmp_path):
         _allreduce_non_tensor_model_parallel_grads,
     )
 
-    if not torch.distributed.is_initialized():
+    owns_default_group = not torch.distributed.is_initialized()
+    if owns_default_group:
         torch.distributed.init_process_group(backend="gloo")
     group = torch.distributed.new_group(backend="gloo")
     try:
@@ -237,6 +240,8 @@ def test_xielu_tp_gradient_sum_and_checkpoint(tmp_path):
             torch.distributed.destroy_process_group(dp_group)
     finally:
         torch.distributed.destroy_process_group(group)
+        if owns_default_group:
+            torch.distributed.destroy_process_group()
 
 
 def test_separate_output_width_trims_weights_and_scales():
@@ -656,6 +661,16 @@ def test_apertus15_text_projection_native_export(
     native_config = native.get_model_config()
     assert native_config.vocab_size == 40 and native_config.output_vocab_size == 24
     assert set(native.hf_pretrained.state) == set(source.state_dict())
+    assert native.text_only and native_config.hf_model_text_only
+    # A native text source must also project a later composite replacement.
+    with torch.no_grad():
+        for parameter in models[0].parameters():
+            parameter.zero_()
+    native.load_hf_weights(models, hf_path=tmp_path)
+    exported = dict(native.export_hf_weights(models, cpu=True, show_progress=False))
+    assert set(exported) == set(source.state_dict())
+    for name, value in source.state_dict().items():
+        torch.testing.assert_close(exported[name], value, rtol=0, atol=0, msg=name)
 
 
 @pytest.mark.parametrize("family", ["apertus", "apertus1p5"])

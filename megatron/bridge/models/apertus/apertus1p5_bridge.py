@@ -19,6 +19,7 @@ class Apertus1p5TextBridge(ApertusBridge):
 
     def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
         """Keep an already-native text checkpoint's config and weights unchanged."""
+        hf_pretrained._text_only = True
         return hf_pretrained
 
     @classmethod

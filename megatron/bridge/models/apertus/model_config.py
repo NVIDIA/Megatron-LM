@@ -2,9 +2,9 @@
 """Dense Apertus attention/MLP composition using an Apertus-specific Hybrid builder."""
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
-from typing import ClassVar
+from typing import Callable, ClassVar
 
 from megatron.bridge.models.apertus.modeling.mlp import ApertusMLP
 from megatron.bridge.models.apertus.modeling.xielu import xielu
@@ -40,6 +40,13 @@ class ApertusModelConfig(BridgeHybridModelConfig):
 
     builder: ClassVar[str] = "megatron.bridge.models.apertus.apertus_builder.ApertusModelBuilder"
 
+    hybrid_stack_spec: (
+        ModuleSpec
+        | Callable[[], ModuleSpec]
+        | Callable[[BridgeHybridModelConfig], ModuleSpec]
+        | None
+    ) = field(default_factory=lambda: apertus_hybrid_stack_spec)
+
     rope_scaling: bool = False
     """Apply Apertus llama3 rotary frequency scaling."""
     rope_scaling_factor: float = 8.0
@@ -52,12 +59,12 @@ class ApertusModelConfig(BridgeHybridModelConfig):
 
     def finalize(self) -> None:
         """Validate the dense pattern and derive equal pipeline segments when omitted."""
+        if self.mtp_num_layers or self.mtp_hybrid_override_pattern or self.mtp_use_repeated_layer:
+            raise ValueError("Apertus does not support MTP.")
         pattern = self.hybrid_layer_pattern or ""
         flat = pattern.replace("|", "")
         if not flat or flat != "*-" * (len(flat) // 2):
             raise ValueError("Apertus requires a dense '*-' pattern without MTP.")
-        if self.activation_func is not xielu or self.gated_linear_unit:
-            raise ValueError("Apertus requires non-gated xIELU.")
         if self.virtual_pipeline_model_parallel_size is not None:
             raise ValueError("The standard Apertus Hybrid builder does not support VPP.")
         if self.pipeline_model_parallel_layout is not None:
@@ -79,3 +86,5 @@ class ApertusModelConfig(BridgeHybridModelConfig):
                 raise ValueError("Apertus blocks must divide evenly across pipeline stages.")
             self.hybrid_layer_pattern = "|".join(["*-" * (len(flat) // (2 * pp_size))] * pp_size)
         super().finalize()
+        if self.activation_func is not xielu or self.gated_linear_unit:
+            raise ValueError("Apertus requires non-gated xIELU.")

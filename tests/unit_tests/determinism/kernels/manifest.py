@@ -114,7 +114,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=("megatron/bridge/models/apertus/modeling/xielu.py",),
         tests=(K + "test_apertus_xielu.py",),
         kind="dispatch",
-        notes="Optional xielu CUDA extension uses atomic parameter gradients; deterministic mode selects eager PyTorch.",
+        notes="Optional xielu CUDA extension uses atomic parameter gradients; deterministic mode and graph capture select eager PyTorch. Graph replay covers in-place buffer reloads.",
     ),
     KernelEntry(
         name="mtp_kl_loss",
