@@ -70,7 +70,7 @@ are known open gaps.
 | Packed sequence (`thd`) in gated-delta-net | assertion in `megatron/core/ssm/gated_delta_net.py` | No deterministic packed-sequence SSM path exists yet. |
 | Pre-GDR fusion (`--gdn-pre-gated-delta-rule-fusion`) | rejected by `GatedDeltaNet._setup_variant_attrs` | Uses atomic parameter-gradient reductions and timing-based Triton autotuning. |
 | Post-GDR fusion (`--gdn-gated-output-norm-fusion`) | rejected on every fused forward by `validate_gated_norm` | The supported configuration requires `deterministic_mode=False`; preserve the unfused path for deterministic mode. |
-| Cross-allocation floating-point collectives (TP all-reduce, DP grad reduce-scatter) | open gap | `NCCL_ALGO=Ring` pins the algorithm but not the physical ring an allocation receives. The environment variable alone does not guarantee bit-exactness across *different* allocations for these reductions. Runs repeated within one allocation, or on allocations with identical topology, remain bit-exact. |
+| Cross-allocation floating-point collectives (TP all-reduce, DP grad reduce-scatter) | open gap | `NCCL_ALGO=Ring` pins the algorithm but not the physical ring an allocation receives. The environment variable alone does not guarantee bit-exactness across *different* allocations for these reductions. Runs repeated within one allocation, or on allocations with identical topology, remain bit-exact. The gradient-norm reduction is closed: with `--deterministic-mode` it gathers the per-rank partials and adds them in a fixed order (`all_reduce_sum_fixed_order` in `megatron/core/optimizer/clip_grads.py`), so the norm and the clip factor do not depend on the node placement. |
 
 ## Performance Notes
 

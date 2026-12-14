@@ -313,6 +313,15 @@ def copy_optimizer_param_metadata(destination: torch.Tensor, source: torch.Tenso
         destination.is_word_embedding_parameter = source.is_word_embedding_parameter
 
 
+def _deterministic_grad_norm(optimizer) -> bool:
+    """Whether ``optimizer`` reduces gradient norms in a fixed order instead of with NCCL.
+
+    Reads ``OptimizerConfig.deterministic_mode``. A ``ChainedOptimizer`` with no children
+    has ``config=None`` and uses the NCCL order.
+    """
+    return bool(getattr(getattr(optimizer, 'config', None), 'deterministic_mode', False))
+
+
 class MegatronOptimizer(ABC):
     """
     Base class for all Megatron optimizers.
@@ -514,10 +523,14 @@ class MegatronOptimizer(ABC):
         non_indexer_grads = self._filter_grads_for_norm(non_indexer_params)
         grad_stats_parallel_group = self.get_grad_stats_parallel_group()
         indexer_grad_norm = get_grad_norm_fp32(
-            indexer_grads, grad_stats_parallel_group=grad_stats_parallel_group
+            indexer_grads,
+            grad_stats_parallel_group=grad_stats_parallel_group,
+            deterministic=_deterministic_grad_norm(self),
         )
         non_indexer_grad_norm = get_grad_norm_fp32(
-            non_indexer_grads, grad_stats_parallel_group=grad_stats_parallel_group
+            non_indexer_grads,
+            grad_stats_parallel_group=grad_stats_parallel_group,
+            deterministic=_deterministic_grad_norm(self),
         )
         return indexer_grad_norm, non_indexer_grad_norm
 
@@ -560,7 +573,9 @@ class MegatronOptimizer(ABC):
         """Return the gradient norm as a float or a single-element device tensor."""
         grads_for_norm = self.get_grads_for_grad_norm()
         total_norm = get_grad_norm_fp32(
-            grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+            grads_for_norm,
+            grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+            deterministic=_deterministic_grad_norm(self),
         )
         return total_norm
 
@@ -572,7 +587,9 @@ class MegatronOptimizer(ABC):
             if self.has_grad_norm_group(grad_norm_group):
                 grouped_grads = self.get_grads_for_grad_norm(grad_norm_group)
                 group_grad_norm = get_grad_norm_fp32(
-                    grouped_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                    grouped_grads,
+                    grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                    deterministic=_deterministic_grad_norm(self),
                 )
                 self.grad_norms_by_group[grad_norm_group] = group_grad_norm
         return self.grad_norms_by_group
@@ -2246,7 +2263,9 @@ class ChainedOptimizer(MegatronOptimizer):
             for optimizer in self.chained_optimizers:
                 grads_for_norm += optimizer.get_grads_for_grad_norm()
             grad_norm = get_grad_norm_fp32(
-                grads_for_norm, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                grads_for_norm,
+                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                deterministic=_deterministic_grad_norm(self),
             )
         else:
             grad_norms = [
@@ -2279,10 +2298,14 @@ class ChainedOptimizer(MegatronOptimizer):
                 indexer_grads += optimizer._filter_grads_for_norm(child_indexer_params)
                 non_indexer_grads += optimizer._filter_grads_for_norm(child_non_indexer_params)
             indexer_grad_norm = get_grad_norm_fp32(
-                indexer_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                indexer_grads,
+                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                deterministic=_deterministic_grad_norm(self),
             )
             non_indexer_grad_norm = get_grad_norm_fp32(
-                non_indexer_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                non_indexer_grads,
+                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                deterministic=_deterministic_grad_norm(self),
             )
         else:
             indexer_norm_sq = 0.0
@@ -2350,7 +2373,9 @@ class ChainedOptimizer(MegatronOptimizer):
             for optimizer in self.chained_optimizers:
                 grouped_grads += optimizer.get_grads_for_grad_norm(grad_norm_group)
             return get_grad_norm_fp32(
-                grouped_grads, grad_stats_parallel_group=self.get_grad_stats_parallel_group()
+                grouped_grads,
+                grad_stats_parallel_group=self.get_grad_stats_parallel_group(),
+                deterministic=_deterministic_grad_norm(self),
             )
         else:
             group_norms = []
@@ -2359,6 +2384,7 @@ class ChainedOptimizer(MegatronOptimizer):
                 norm = get_grad_norm_fp32(
                     grouped_grads,
                     grad_stats_parallel_group=optimizer.get_grad_stats_parallel_group(),
+                    deterministic=_deterministic_grad_norm(self),
                 )
                 group_norms.append(norm if norm else 0.0)
             return math.sqrt(sum([x**2 for x in group_norms]))

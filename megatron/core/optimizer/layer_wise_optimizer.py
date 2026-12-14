@@ -32,6 +32,7 @@ from .optimizer import (
     Float16OptimizerWithFloat16Params,
     FP32Optimizer,
     MegatronOptimizer,
+    _deterministic_grad_norm,
     _get_param_grad_norm_group,
     _validate_grad_norm_group,
 )
@@ -1309,7 +1310,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         for optimizer in self.chained_optimizers:
             grads_for_norm += optimizer.get_grads_for_grad_norm()
         grad_norm = get_grad_norm_fp32(
-            grads_for_norm, grad_stats_parallel_group=self.grad_stats_parallel_group
+            grads_for_norm,
+            grad_stats_parallel_group=self.grad_stats_parallel_group,
+            deterministic=_deterministic_grad_norm(self),
         )
         return grad_norm
 
@@ -1346,7 +1349,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         for optimizer in self.chained_optimizers:
             grads_for_norm += optimizer.get_grads_for_grad_norm(grad_norm_group)
         grad_norm = get_grad_norm_fp32(
-            grads_for_norm, grad_stats_parallel_group=self.grad_stats_parallel_group
+            grads_for_norm,
+            grad_stats_parallel_group=self.grad_stats_parallel_group,
+            deterministic=_deterministic_grad_norm(self),
         )
         return grad_norm
 
