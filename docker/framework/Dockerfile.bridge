@@ -37,9 +37,18 @@ WORKDIR /opt/Megatron-LM
 # Sync the selected root lock's Bridge and standalone runtime dependencies.
 # training is the current name of the standalone project's deprecated mlm extra.
 # Keep the test group for nemo-run and torchx, without pruning the base runtime.
-RUN uv sync --locked --no-default-groups --extra bridge \
+# torch-memory-saver in inference builds CUDA-suffixed extensions.
+RUN TMS_CUDA_MAJOR="$("${CUDA_HOME:-/usr/local/cuda}"/bin/nvcc --version | sed -n 's/.*release \([0-9][0-9]*\).*/\1/p' | sed -n '1p')" && \
+    test -n "$TMS_CUDA_MAJOR" && \
+    export TMS_CUDA_MAJOR && \
+    BASE_RUNTIME_UV_ARGS=() && \
+    if [ "${MBRIDGE_PRESERVE_BASE_RUNTIME:-False}" = "True" ]; then \
+        BASE_RUNTIME_UV_ARGS=(--no-install-package nvidia-cudnn-frontend \
+            --no-install-package transformer-engine --no-install-package transformer-engine-torch); \
+    fi && \
+    uv sync --locked --no-default-groups --extra bridge \
         --extra dev --extra inference --extra training --extra te \
-        --group test --inexact && \
+        --group test --inexact "${BASE_RUNTIME_UV_ARGS[@]}" && \
     python -c 'import nemo_run; from torchx.specs.api import AppState' && \
     python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json
 # The selected lock can supply NumPy 2.5 while the inherited Numba only supports <2.5.

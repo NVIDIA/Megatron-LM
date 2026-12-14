@@ -86,6 +86,22 @@ class ContextTests(unittest.TestCase):
             "--extra dev --extra inference --extra training --extra te --group test --inexact",
             " ".join(" ".join(instructions(FRAMEWORK / "Dockerfile.bridge")).split()),
         )
+        sync = next(
+            line
+            for line in instructions(FRAMEWORK / "Dockerfile.bridge")
+            if "uv sync --locked" in line
+        )
+        self.assertIn('"${CUDA_HOME:-/usr/local/cuda}"/bin/nvcc --version', sync)
+        self.assertLess(sync.index('test -n "$TMS_CUDA_MAJOR"'), sync.index("uv sync --locked"))
+        self.assertLess(sync.index("export TMS_CUDA_MAJOR"), sync.index("uv sync --locked"))
+        self.assertIn('if [ "${MBRIDGE_PRESERVE_BASE_RUNTIME:-False}" = "True" ]; then', sync)
+        self.assertIn("BASE_RUNTIME_UV_ARGS=()", sync)
+        self.assertIn(
+            "--no-install-package nvidia-cudnn-frontend "
+            "--no-install-package transformer-engine --no-install-package transformer-engine-torch",
+            " ".join(sync.split()),
+        )
+        self.assertIn('--group test --inexact "${BASE_RUNTIME_UV_ARGS[@]}"', sync)
         self.assertNotIn("--recursive", bridge)
         self.assertNotIn("PYTHONPATH=", bridge)
         self.assertIn("com.nvidia.mcore.revision", bridge)

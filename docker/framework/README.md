@@ -22,6 +22,10 @@ docker build -f docker/framework/Dockerfile.bridge \
 extras. These include the MCore runtime dependencies that standalone Bridge
 requests, such as Energon from `dev`. `training` is the current name of the
 standalone project's deprecated `mlm` extra.
+The sync derives `TMS_CUDA_MAJOR` from the image's `nvcc` before building
+`torch-memory-saver`. With `MBRIDGE_PRESERVE_BASE_RUNTIME=True`, it excludes
+`nvidia-cudnn-frontend`, `transformer-engine` and `transformer-engine-torch`
+from installation, then checks the inherited runtime package identities.
 
 It also installs that lock's `test` group because MLM currently declares the
 conversion launcher's `nemo-run` dependency there; `torchx` is part of its locked
