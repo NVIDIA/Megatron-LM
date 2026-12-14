@@ -166,14 +166,6 @@ _BATCH_SIZE = 4
 _LAYER_ROWS = 6
 
 
-class _TiedWeight(nn.Module):
-    """Holds the tied embedding/output weight, as an embedding or output layer does."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.randn(_VOCAB_SIZE, _HIDDEN_SIZE))
-
-
 class _TiedEmbeddingStage(nn.Module):
     """A first or last pipeline stage holding a copy of the tied embedding/output weight.
 
@@ -188,26 +180,37 @@ class _TiedEmbeddingStage(nn.Module):
         self.pre_process = first_stage
         self.share_embeddings_and_output_weights = True
         if first_stage:
-            self.embedding = _TiedWeight()
+            self.embedding = nn.Embedding(_VOCAB_SIZE, _HIDDEN_SIZE)
             self.layer = nn.Linear(_HIDDEN_SIZE, _LAYER_ROWS, bias=False)
         else:
             self.layer = nn.Linear(_HIDDEN_SIZE, _LAYER_ROWS, bias=False)
-            self.output_layer = _TiedWeight()
+            self.output_layer = nn.Linear(_HIDDEN_SIZE, _VOCAB_SIZE, bias=False)
 
     def shared_embedding_or_output_weight(self) -> nn.Parameter:
         return (self.embedding if self.pre_process else self.output_layer).weight
 
     def forward(self, inputs: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:
-        # Weighting the logits gives every row of the tied weight a different gradient.
-        logits = inputs @ self.shared_embedding_or_output_weight().t()
-        return (logits * coefficients).sum() + self.layer(inputs).sum()
+        # Weighting the outputs gives every row of the tied weight a different gradient. The layer
+        # is there only to shift the tied weight within the parameter group, so on the first stage
+        # it reads the coefficients rather than adding to the embedding gradient.
+        if self.pre_process:
+            return (self.embedding(inputs) * coefficients).sum() + self.layer(coefficients).sum()
+        return (self.output_layer(inputs) * coefficients).sum() + self.layer(inputs).sum()
 
 
 def _tied_stage_inputs(first_stage: bool, device: torch.device) -> tuple[torch.Tensor, ...]:
-    """Inputs for one stage, the same on every data-parallel rank."""
+    """Inputs for one stage, the same on every data-parallel rank.
+
+    The first stage takes token ids and weights the embeddings; the last stage takes hidden
+    states and weights the logits.
+    """
     generator = torch.Generator().manual_seed(0 if first_stage else 1)
-    inputs = torch.randn(_BATCH_SIZE, _HIDDEN_SIZE, generator=generator)
-    coefficients = torch.randn(_BATCH_SIZE, _VOCAB_SIZE, generator=generator)
+    if first_stage:
+        inputs = torch.randint(_VOCAB_SIZE, (_BATCH_SIZE,), generator=generator)
+        coefficients = torch.randn(_BATCH_SIZE, _HIDDEN_SIZE, generator=generator)
+    else:
+        inputs = torch.randn(_BATCH_SIZE, _HIDDEN_SIZE, generator=generator)
+        coefficients = torch.randn(_BATCH_SIZE, _VOCAB_SIZE, generator=generator)
     return inputs.to(device), coefficients.to(device)
 
 
@@ -236,11 +239,13 @@ def test_tied_embedding_gradients_sum_across_stages(distributed_setup, process_g
         model(*_tied_stage_inputs(first_stage, device)).backward()
     finalize_model_grads([model], pg_collection=process_group_collection)
 
-    # d/dW sum((x @ W.T) * c) = c.T @ x. Every data-parallel rank sees the same inputs, so
-    # averaging over them leaves each stage's dense gradient, and the stages' gradients sum.
+    # The embedding gradient adds each token's coefficients to its row, and the output layer's
+    # is c.T @ x. Every data-parallel rank sees the same inputs, so averaging over them leaves
+    # each stage's dense gradient, and the stages' gradients sum.
+    token_ids, embedding_coefficients = _tied_stage_inputs(True, device)
+    hidden, logit_coefficients = _tied_stage_inputs(False, device)
     expected = torch.zeros(_VOCAB_SIZE, _HIDDEN_SIZE, device=device)
-    for stage_is_first in (True, False):
-        inputs, coefficients = _tied_stage_inputs(stage_is_first, device)
-        expected += coefficients.t() @ inputs
+    expected.index_add_(0, token_ids, embedding_coefficients)
+    expected += logit_coefficients.t() @ hidden
     weight = model.module.shared_embedding_or_output_weight()
     torch.testing.assert_close(gradient_to_full_tensor(weight), expected)
