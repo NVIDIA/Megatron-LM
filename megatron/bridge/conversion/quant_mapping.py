@@ -313,6 +313,19 @@ def _has_skipped_qkv_path_segment(path: str) -> bool:
     return any(segment in _SKIPPED_QKV_PATH_SEGMENTS for segment in path.split("."))
 
 
+# MLA's key/value up-projection in Megatron and HF names.
+_MLA_KV_UP = (".self_attention.linear_kv_up_proj.weight", ".kv_b_proj.weight")
+
+
+def is_mla_kv_up_mapping(mapping: MegatronParamMapping) -> bool:
+    """Whether ``mapping`` is MLA's key/value up-projection, which owns the K/V-cache state."""
+    return (
+        isinstance(mapping.hf_param, str)
+        and mapping.megatron_param.endswith(_MLA_KV_UP[0])
+        and mapping.hf_param.endswith(_MLA_KV_UP[1])
+    )
+
+
 def _derive_qkv_megatron_parent(megatron_param: str) -> str | None:
     suffix = ".self_attention.linear_qkv.weight"
     if not megatron_param.endswith(suffix):
@@ -336,22 +349,29 @@ def _derive_qkv_hf_parent(hf_params: dict[str, str]) -> str | None:
 
 
 def derive_kv_bmm_amax_map(mappings: list[MegatronParamMapping]) -> list[MegatronParamMapping]:
-    """Derive K/V BMM quantizer amax mappings from eligible fused-QKV mappings."""
+    """Derive K/V BMM quantizer amax mappings from fused-QKV and MLA key/value up-projections."""
     derived_mappings = []
 
     for mapping in mappings:
-        if not isinstance(mapping, (QKVGMapping, QKVMapping)):
-            continue
-        if mapping.allow_hf_name_mismatch:
-            # Shared/tied-KV bridges may intentionally omit an HF projection.
+        if isinstance(mapping, (QKVGMapping, QKVMapping)):
+            if mapping.allow_hf_name_mismatch:
+                # Shared/tied-KV bridges may intentionally omit an HF projection.
+                continue
+            hf_paths = list(mapping.hf_param.values())
+            megatron_parent = _derive_qkv_megatron_parent(mapping.megatron_param)
+            hf_parent = _derive_qkv_hf_parent(mapping.hf_param)
+        elif is_mla_kv_up_mapping(mapping):
+            hf_paths = [mapping.hf_param]
+            megatron_parent = (
+                mapping.megatron_param.removesuffix(".linear_kv_up_proj.weight") + ".core_attention"
+            )
+            hf_parent = mapping.hf_param.removesuffix(_MLA_KV_UP[1])
+        else:
             continue
         if _has_skipped_qkv_path_segment(mapping.megatron_param):
             continue
-        if any(_has_skipped_qkv_path_segment(path) for path in mapping.hf_param.values()):
+        if any(_has_skipped_qkv_path_segment(path) for path in hf_paths):
             continue
-
-        megatron_parent = _derive_qkv_megatron_parent(mapping.megatron_param)
-        hf_parent = _derive_qkv_hf_parent(mapping.hf_param)
         if megatron_parent is None or hf_parent is None:
             continue
 

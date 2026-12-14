@@ -25,7 +25,7 @@ import re
 import subprocess
 import sys
 import traceback
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from copy import deepcopy
 from pathlib import Path
 from typing import NamedTuple
@@ -377,8 +377,16 @@ def _load(path: Path) -> tuple[dict[str, torch.Tensor], dict]:
 
 
 # ModelOpt's HF-side exporter attaches KV-cache scales to k_proj / v_proj, Megatron's export to the
-# attention; vLLM reads both names.
+# attention. vLLM reads both, but for MLA (kv_b_proj) only ModelOpt's names, which Megatron then
+# uses too.
 _KV_SCALE = re.compile(r"\.([kv])_proj\.\1_scale$")
+
+
+def _kv_scale_name(name: str, names: Collection[str]) -> str:
+    match = _KV_SCALE.search(name)
+    if match is None or f"{name[: match.start()]}.kv_b_proj.weight" in names:
+        return name
+    return f"{name[: match.start()]}.{match.group(1)}_scale"
 
 
 def _bits(tensor: torch.Tensor) -> torch.Tensor:
@@ -531,11 +539,14 @@ EXCLUDED = {
     # As above; and projections fused into one Megatron GEMM (q/k/v, in_proj_qkv / in_proj_z) share
     # its FP8 weight scale, while ModelOpt's HF exporter gives FP8 projections their own.
     ("qwen3_5_moe", "mixed_kv"): rf"\.self_attn\.[qkv]_proj\.weight(_scale)?$|{_GDN_IN_PROJ}",
+    # Megatron gives MLA's down-projections, which deployments fuse, one FP8 weight scale.
+    ("deepseek_v3", "mixed_kv"): r"\.self_attn\.(q_a_proj|kv_a_proj_with_mqa)\.weight(_scale)?$",
 }
 # FP8 projections sharing one Megatron weight scale: their projections, and whether the fused range
 # also covers rows exported unquantized (GatedDeltaNet's in_proj_b / in_proj_a).
 _FUSED_FP8 = (
     (re.compile(r"(.*\.self_attn)\.[qkv]_proj\.weight_scale$"), False),
+    (re.compile(r"(.*\.self_attn)\.(q_a_proj|kv_a_proj_with_mqa)\.weight_scale$"), False),
     (re.compile(r"(.*\.linear_attn)\.in_proj_(qkv|z)\.weight_scale$"), True),
 )
 
@@ -579,7 +590,7 @@ def _compare(export: Path, baseline: Path, excluded: str | None) -> list[str]:
     )
     if quantization != expected_quantization:
         return list(_config_differences(quantization, expected_quantization))
-    expected = {_KV_SCALE.sub(r".\1_scale", name): tensor for name, tensor in expected.items()}
+    expected = {_kv_scale_name(name, expected): tensor for name, tensor in expected.items()}
     if weights.keys() != expected.keys():
         return [
             f"Only in Megatron's export: {sorted(weights.keys() - expected.keys())}",
@@ -631,6 +642,9 @@ CASES = [
     Case("nemotron_h", "nvfp4", _TP2_EP2),
     # FP8 gated attention and GatedDeltaNet with an FP8 KV cache, and NVFP4 MLPs.
     Case("qwen3_5_moe", "mixed_kv", _TP2_EP2),
+    # FP8 MLA with an FP8 KV cache, with and without a query LoRA.
+    Case("deepseek_v3", "mixed_kv", _TP2_EP2),
+    Case("deepseek_v3_no_q_lora", "mixed_kv", _TP2),
     Case("deepseek_v3", "nvfp4", _PP2),
     Case("nemotron_h", "nvfp4", _PP2),
     Case("qwen3_5_moe", "nvfp4", _PP2),

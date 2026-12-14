@@ -167,6 +167,25 @@ class TestMegatronMappingRegistry:
         assert mapping.hf_param["k"] == "model.layers.5.self_attn.k_proj.weight"
         assert mapping.hf_param["v"] == "model.layers.5.self_attn.v_proj.weight"
 
+    def test_mla_kv_cache_ranges_map_through_kv_up_projection(self):
+        """MLA's K/V-cache ranges get HF names from its key/value up-projection, except in MTP."""
+        mtp = "mtp.layers.0.mtp_model_layer"
+        registry = MegatronMappingRegistry(
+            AutoMapping(
+                megatron_param="decoder.layers.*.self_attention.linear_kv_up_proj.weight",
+                hf_param="model.layers.*.self_attn.kv_b_proj.weight",
+            ),
+            AutoMapping(
+                megatron_param=f"{mtp}.self_attention.linear_kv_up_proj.weight",
+                hf_param="model.layers.2.self_attn.kv_b_proj.weight",
+            ),
+        )
+        for axis in "kv":
+            quantizer = f"self_attention.core_attention.{axis}_bmm_quantizer._amax"
+            mapping = registry.megatron_to_hf_lookup(f"decoder.layers.3.{quantizer}")
+            assert mapping.hf_param == f"model.layers.3.self_attn.{axis}_bmm_quantizer._amax"
+            assert registry.megatron_to_hf_lookup(f"{mtp}.{quantizer}") is None
+
     def test_megatron_to_hf_lookup_no_match(self, mapping_registry):
         """Test querying a non-existent parameter name."""
         mapping = mapping_registry.megatron_to_hf_lookup("non.existent.weight")

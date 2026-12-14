@@ -26,7 +26,7 @@ from typing import Any
 import torch
 
 from megatron.bridge.conversion.model_bridge import HFWeightTuple, WeightConversionTask
-from megatron.bridge.conversion.quant_mapping import derive_kv_bmm_amax_map
+from megatron.bridge.conversion.quant_mapping import derive_kv_bmm_amax_map, is_mla_kv_up_mapping
 from megatron.bridge.conversion.utils import get_module_and_param_from_name
 
 
@@ -158,10 +158,13 @@ class _KVExportHook:
         q_scale = (
             shards[0][0] if len(shards) == 1 else torch.stack([shard[0] for shard in shards]).amax()
         )
+        # vLLM loads MLA's K/V scales only under the k_proj / v_proj names of ModelOpt's exporter.
+        mla = is_mla_kv_up_mapping(mapping)
         for name, value in zip(("q", "k", "v"), (q_scale, values[1], values[2]), strict=True):
             if name == "q" and self.checkpoint and not self.spec[1]:
                 continue
-            yield HFWeightTuple(f"{self.hf_parent}.{name}_scale", value.clone())
+            parent = f"{self.hf_parent}.{name}_proj" if mla and name != "q" else self.hf_parent
+            yield HFWeightTuple(f"{parent}.{name}_scale", value.clone())
 
 
 def _local_kv_hooks(
@@ -193,7 +196,8 @@ def _local_kv_hooks(
         mappings = derive_kv_bmm_amax_map([task.mapping])
         if not mappings or task.megatron_module is None:
             continue
-        local_parent = task.param_name.removesuffix(".linear_qkv.weight") + ".core_attention"
+        # The owning projection (linear_qkv or MLA's linear_kv_up_proj) sits beside core_attention.
+        local_parent = task.param_name.rsplit(".", 2)[0] + ".core_attention"
         _, attention = get_module_and_param_from_name(model, local_parent, task.vp_stage)
         if id(attention) not in attention_with_quantizers:
             continue
@@ -205,7 +209,7 @@ def _local_kv_hooks(
     for module_id, name in quantized_attention.items():
         if module_id not in mapped_attention_ids:
             raise NotImplementedError(
-                f"No supported QKV conversion owns the attention quantizers at {name}"
+                f"No supported QKV or MLA conversion owns the attention quantizers at {name}"
             )
     return hooks
 
