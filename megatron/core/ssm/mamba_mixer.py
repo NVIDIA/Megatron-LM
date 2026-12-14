@@ -713,7 +713,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             A_log_cp1=self.A_log,
             D_cp1=self.D,
             D_has_hdim=self.D_has_hdim,
-            sequence_is_contiguous=self.config.linear_cp_layout == "contiguous",
+            sequence_is_contiguous=self.config.linear_attention_cp_layout == "contiguous",
         )
         self.tp_group = pg_collection.tp
 
@@ -1739,6 +1739,16 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         Gated Delta Product answers 64 regardless of its `chunk_size`.
         """
         return self.chunk_size
+
+    def backward_dw(self):
+        """Compute weight gradients for the linear layers wrapped by this mixer.
+
+        Mirrors ``GatedDeltaNet.backward_dw``. The selective-scan kernel is a
+        single autograd function whose wgrad runs in the regular backward pass,
+        so only the input/output projections need delayed wgrad here.
+        """
+        self.in_proj.backward_dw()
+        self.out_proj.backward_dw()
 
     def _get_states_from_cache(self, inference_context, batch_size, *, inference_params=None):
         """Initializes or retrieves the SSM state tensors from the cache.

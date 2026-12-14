@@ -15,8 +15,11 @@ The layout is the standard one, so the helpers deliberately mirror
 
 from __future__ import annotations
 
+from typing import Any
+
 import torch
 from torch import Tensor
+from torch.distributed import ProcessGroup
 
 from megatron.core.utils import get_pg_rank, get_pg_size
 
@@ -25,7 +28,7 @@ class _DifferentiableCPAllGather(torch.autograd.Function):
     """All-gather along the sequence dimension whose backward scatters the gradient back."""
 
     @staticmethod
-    def forward(ctx, tensor: Tensor, group, sequence_dim: int):
+    def forward(ctx: Any, tensor: Tensor, group: ProcessGroup, sequence_dim: int) -> Tensor:
         """All-gather ``tensor`` along ``sequence_dim`` over the CP group."""
         ctx.group = group
         ctx.sequence_dim = sequence_dim
@@ -36,7 +39,7 @@ class _DifferentiableCPAllGather(torch.autograd.Function):
         return torch.cat(gathered, dim=sequence_dim)
 
     @staticmethod
-    def backward(ctx, grad_output: Tensor):
+    def backward(ctx: Any, grad_output: Tensor) -> tuple[Tensor, None, None]:
         """Reduce-scatter the gradient back to this rank's sequence chunk."""
         # Reduce-scatter, not just "take my slice". Every rank convolves the gathered
         # sequence, so every rank produces gradient for *other* ranks' positions -- the
@@ -58,12 +61,12 @@ def restore_zigzag(tensor: Tensor, cp_size: int, sequence_dim: int) -> Tensor:
     if cp_size == 1:
         return tensor
     per_rank = tensor.chunk(cp_size, dim=sequence_dim)
-    chunks: list[Tensor | None] = [None] * (2 * cp_size)
-    for rank, shard in enumerate(per_rank):
+    first_chunks, second_chunks = [], []
+    for shard in per_rank:
         first, second = shard.chunk(2, dim=sequence_dim)
-        chunks[rank] = first
-        chunks[2 * cp_size - rank - 1] = second
-    return torch.cat(chunks, dim=sequence_dim)
+        first_chunks.append(first)
+        second_chunks.append(second)
+    return torch.cat(first_chunks + second_chunks[::-1], dim=sequence_dim)
 
 
 def select_zigzag(tensor: Tensor, cp_size: int, cp_rank: int, sequence_dim: int) -> Tensor:
@@ -104,7 +107,9 @@ def thd_partition_index(cu_seqlens: Tensor, cp_size: int, cp_rank: int) -> Tenso
     return torch.cat(spans)
 
 
-def gather_sequence_thd(tensor: Tensor, group, cu_seqlens: Tensor, total_length: int) -> Tensor:
+def gather_sequence_thd(
+    tensor: Tensor, group: ProcessGroup | None, cu_seqlens: Tensor, total_length: int
+) -> Tensor:
     """Restore the packed row's global order from this rank's per-document zigzag shards."""
     cp_size = get_pg_size(group)
     if cp_size == 1:
@@ -115,7 +120,7 @@ def gather_sequence_thd(tensor: Tensor, group, cu_seqlens: Tensor, total_length:
     return restored.index_copy(0, index, gathered)
 
 
-def scatter_sequence_thd(tensor: Tensor, group, cu_seqlens: Tensor) -> Tensor:
+def scatter_sequence_thd(tensor: Tensor, group: ProcessGroup | None, cu_seqlens: Tensor) -> Tensor:
     """Take this rank's per-document zigzag positions out of a globally ordered packed row."""
     cp_size = get_pg_size(group)
     if cp_size == 1:
