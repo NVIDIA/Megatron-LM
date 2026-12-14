@@ -3297,7 +3297,7 @@ def train_step(
             full_cg_captured = FullCudaGraphWrapper.cuda_graph.get(
                 "training"
             ) is not None or FullCudaGraphWrapper.restore_persisted_graph(
-                "training", model=model, optimizer=optimizer
+                "training", get_num_microbatches(), model=model, optimizer=optimizer
             )
             if forward_pre_hook_enabled or full_cg_captured:
                 for optim_instance in mxfp8_overlap_optimizers:

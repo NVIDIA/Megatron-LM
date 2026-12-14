@@ -3,9 +3,9 @@
 """Persistence (SAVE/LOAD) of full-iteration CUDA graphs on cgreuse.
 
 SAVE: the job warms up and captures as usual, with PyTorch's own capture. At the end of the
-capture, the RNG records of every generator the graph registered are taken (where the kernels read
-the seed and the offset, and how far a replay moves the offset). Right after it, each rank writes
-its graph with the memory the graph names:
+capture, the RNG records of the generators Megatron registers with the graph are taken (where the
+kernels read the seed and the offset, and how far a replay moves the offset). Right after it, each
+rank writes its graph with the memory the graph names, and the number of microbatches it runs:
 
 * Megatron's state, by name: every device storage reachable from the model, its config, the
   optimizer and MoE's aux-loss scaler (``named_tensor_storages``);
@@ -28,8 +28,9 @@ pool (the optimizer's gradient conversion) gets a pool of its own, in SAVE as in
 
 Refused: a graph that draws random numbers from a generator Megatron does not name (SAVE fails
 and the job trains on; LOAD advances only the named generators), result checks LOAD could not
-rebuild (SAVE fails), and configurations whose memory the runtime does not rebuild (_unsupported:
-NCCL user buffers and symmetric memory, DeepEP v2, NCCL EP, the MoE megakernel; persistence off).
+rebuild (SAVE fails), an archive captured with another number of microbatches than the step runs
+(LOAD refused), and configurations whose memory the runtime does not rebuild (_unsupported: NCCL
+user buffers and symmetric memory, DeepEP v2, NCCL EP, the MoE megakernel; persistence off).
 
 Enable with ``--cuda-graph-persist-mode save|load|auto --cuda-graph-archive-dir DIR``, the
 ``cgreuse`` package's ``libcgreuse_hook.so`` preloaded (``LD_PRELOAD``; cgreuse/README.md). Before
@@ -203,6 +204,7 @@ class CgreusePersistence:
         self.strict = bool(getattr(args, "cuda_graph_persist_strict", False))
         self.deterministic = bool(getattr(args, "deterministic_mode", False))
         self._arg_fields = select_fingerprint_fields(vars(args)) if args is not None else {}
+        self._microbatches = {}  # stage -> the number of microbatches its calls run
         self._roots = {}
         self._entry = {}  # stage -> what SAVE noted at its entry, before warmup (_StageEntry)
         self._pending = {}  # stage -> (dir, meta, {name: (digest before, at SAVE)}, samples, state)
@@ -321,7 +323,8 @@ class CgreusePersistence:
                 os.remove(os.path.join(self.stage_dir(stage), MARKER))
 
     def fingerprint_fields(self) -> dict:
-        """What decides whether an archive matches this job: arguments, environment, runtime."""
+        """What decides whether an archive matches this job: arguments, software versions, GPU
+        and code (env_info()), runtime. Environment variables are not part of it."""
         fields = dict(self._arg_fields)
         fields.update(env_info())
         fields["runtime"] = "cgreuse"
@@ -330,6 +333,13 @@ class CgreusePersistence:
     def set_named_roots(self, **roots):
         """Objects that own state the graph uses (model chunks, optimizer), by name."""
         self._roots.update({k: v for k, v in roots.items() if v is not None})
+
+    def set_microbatches(self, stage: str, num_microbatches: int):
+        """The number of microbatches this call of `stage` runs. A graph reads the static buffers
+        of as many microbatches as it was captured with, so SAVE records the number and LOAD
+        refuses an archive of another one (with a batch size ramp-up, a job that resumes at
+        another number captures anew, as a native one does)."""
+        self._microbatches[stage] = int(num_microbatches)
 
     def _chunks(self) -> list:
         """The model chunks."""
@@ -477,19 +487,19 @@ class CgreusePersistence:
         t0 = time.perf_counter()
         self._dirs[stage] = self._published(stage)  # a collective
         why = self._earlier_load_failed(stage)  # a collective of its own
-        meta = None
+        meta, n_calls = None, 0
         if why is None:
+            # Nothing that reads the archive may raise past here: a rank that left before the
+            # agreement below would strand the others in it.
             try:
                 adir, meta = self._read_meta(stage)
                 why = self._archive_problem(stage, adir, meta)
+                n_calls = len((meta.get("eager_init") or {}).get("calls") or [])
             except FileNotFoundError as e:
                 why = str(e)
-            except (
-                Exception
-            ) as e:  # noqa: BLE001 - a damaged archive: a refusal, agreed by all ranks
+            except Exception as e:  # noqa: BLE001 - a damaged archive is a refusal
                 why = f"the archive could not be checked: {e!r}"[:400]
         ok = why is None
-        n_calls = len(((meta or {}).get("eager_init") or {}).get("calls") or [])
         dist = torch.distributed
         if dist.is_available() and dist.is_initialized():
             t = torch.tensor([1 if ok else 0, n_calls, -n_calls], dtype=torch.int64, device="cuda")
@@ -514,21 +524,27 @@ class CgreusePersistence:
         adir = self.stage_dir(stage)
         cgreuse.owned_dir(self.archive)
         cgreuse.owned_dir(os.path.dirname(adir))
-        return adir, json.loads(cgreuse.read_owned(os.path.join(adir, "meta.json")))
+        meta = json.loads(cgreuse.read_owned(os.path.join(adir, "meta.json")))
+        if not isinstance(meta, dict):
+            raise ValueError(f"meta.json holds a {type(meta).__name__}, not an object")
+        return adir, meta
 
     def _archive_problem(self, stage: str, adir: str, meta: dict) -> Optional[str]:
         """The first reason this process must not LOAD the archive `adir` of `stage`, or None:
-        the configuration matches (fingerprint), the library recipe was recorded without errors
-        and calls only declared constructors, its library memory's files are whole, every path
-        the journal writes to or refers to exists here, NCCL's choices can be made, and the
-        runtime's own checks pass (state, files, memory). Keeps the journal and the library files
-        for LOAD."""
+        the configuration matches (fingerprint), so does the number of microbatches, the library
+        recipe was recorded without errors and calls only declared constructors, its library
+        memory's files are whole, every path the journal writes to or refers to exists here,
+        NCCL's choices can be made, and the runtime's own checks pass (state, files, memory).
+        Keeps the journal and the library files for LOAD."""
         import cgreuse
         from megatron.core.full_cuda_graph_journal import Applier
 
         diffs = fingerprint_matches(meta["fingerprint"], self.fingerprint_fields())
         if diffs:
             return "the configuration differs: " + "; ".join(diffs[:6])
+        captured, now = meta.get("num_microbatches"), self._microbatches.get(stage)
+        if captured != now:
+            return f"the graph was captured with {captured} microbatches, this step runs {now}"
         try:
             for rec in meta.get("validations", []):
                 _validation_from(rec, None, get_rerun_state_machine())
@@ -1175,7 +1191,7 @@ class CgreusePersistence:
     def capture_context(self, cuda_graph, stream, pool, capture_error_mode="thread_local"):
         """torch.cuda.graph, plus what SAVE needs from the capture: the allocations it made (the
         graph's pool) and, before it ends, the RNG records of the registered generators."""
-        from cgreuse import capture_rng, hook, other_generators
+        from cgreuse import capture_rng, hook
 
         saving = self.mode == "save"
         torch.cuda.synchronize()
@@ -1190,13 +1206,7 @@ class CgreusePersistence:
                 rng = capture_rng(named_generator_states(), stream)
         if saving:
             pool_bases = [b for b, _ in hook.allocations() if b not in before]
-            # Generators the graph registered that are not Megatron's (PyTorch 2.14 registers every
-            # generator a captured kernel draws from): LOAD would not advance them.
-            try:
-                other = other_generators(cuda_graph, named_generator_states())
-            except Exception as e:  # noqa: BLE001 - SAVE fails on it, training goes on
-                other = repr(e)
-            self._captures[id(cuda_graph)] = {"pool": pool_bases, "rng": rng, "other_rng": other}
+            self._captures[id(cuda_graph)] = {"pool": pool_bases, "rng": rng}
 
     def save(
         self, stage: str, cuda_graph, result, static_buffers, generator_states: dict, validations=()
@@ -1254,11 +1264,6 @@ class CgreusePersistence:
         once the derived state's samples are taken); then the samples and the audit begin."""
         import cgreuse
 
-        if cap["other_rng"]:
-            raise PersistError(
-                f"the graph draws random numbers from generators that LOAD would not advance (the "
-                f"graph registered {cap['other_rng']} besides {sorted(generator_states)})"
-            )
         checks = _validation_records(validations, get_rerun_state_machine())  # before any file
         adir = self.stage_dir(stage)
         cgreuse.make_dirs(os.path.join(adir, "library"))
@@ -1317,6 +1322,7 @@ class CgreusePersistence:
             io=io,
             pool=cap["pool"],
             rng=cap["rng"],
+            generators=generator_states,  # SAVE refuses a graph that registered another one
             binaries=os.path.join(self.archive, "binaries"),
             derived=derived,
             others=others,
@@ -1335,6 +1341,7 @@ class CgreusePersistence:
             "fingerprint": self.fingerprint_fields(),
             "result": res_schema,
             "static_buffers": sb_schema,
+            "num_microbatches": self._microbatches.get(stage),
             "generators": sorted(generator_states),
             "validations": checks,
             "warmup_made_storages": warmup_made,

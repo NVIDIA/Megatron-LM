@@ -269,7 +269,7 @@ class FullCudaGraphWrapper:
         FullCudaGraphWrapper._latest = self
 
     @classmethod
-    def restore_persisted_graph(cls, stage='training', model=None, optimizer=None):
+    def restore_persisted_graph(cls, stage, num_microbatches, model=None, optimizer=None):
         """Restore a persisted graph now rather than at the stage's first wrapper call.
 
         For a training step that branches on whether the graph exists before it calls the
@@ -281,6 +281,7 @@ class FullCudaGraphWrapper:
 
         Args:
             stage: 'training' or 'validation'.
+            num_microbatches: The number of microbatches the step runs.
             model: The model chunks, which own the state the graph uses.
             optimizer: The optimizer, which owns the rest of that state.
 
@@ -291,7 +292,7 @@ class FullCudaGraphWrapper:
         if persist is None or persist.mode != 'load' or cls._latest is None:
             return False
         if cls.cuda_graph.get(stage) is None:
-            cls._latest._persist_stage_entry(stage, model, optimizer)
+            cls._latest._persist_stage_entry(stage, num_microbatches, model, optimizer)
         return cls.cuda_graph.get(stage) is not None
 
     def data_read(self, data_iterator, model, training, num_microbatches):
@@ -348,7 +349,7 @@ class FullCudaGraphWrapper:
         training_str = 'training' if training else 'validation'
         # Graph persistence, before data_read(): a LOAD installs the static input buffers at
         # their archived addresses, and data_read() fills them.
-        persist = self._persist_stage_entry(training_str, model)
+        persist = self._persist_stage_entry(training_str, num_microbatches, model)
         if persist is not None and persist.mode == 'save':
             persist.audit_tick(training_str)  # SAVE's eager-access audit counts iterations
 
@@ -428,11 +429,12 @@ class FullCudaGraphWrapper:
         get_rerun_state_machine().run_deferred_validations(training_str)
         return FullCudaGraphWrapper.result[training_str]
 
-    def _persist_stage_entry(self, stage, model=None, optimizer=None):
+    def _persist_stage_entry(self, stage, num_microbatches, model=None, optimizer=None):
         """The persistence step at the start of every call of ``stage``.
 
         In LOAD mode it also restores the stage's archived graph, its result, static input
-        buffers and deferred validations, and skips the stage's warmup and capture.
+        buffers and deferred validations, and skips the stage's warmup and capture. An archive
+        captured with another number of microbatches (a batch size ramp-up) is not restored.
 
         Returns:
             The persistence object, or None when persistence is off (also when a check turned
@@ -442,6 +444,7 @@ class FullCudaGraphWrapper:
         if persist is None:
             return None
         persist.set_named_roots(model=model, optimizer=optimizer)
+        persist.set_microbatches(stage, num_microbatches)
         # LOAD: the library constructors that warmup ran (HybridEP's buffers) run again before
         # the stage entry, so that their memory is where the graph names it.
         persist.apply_eager_init(stage)

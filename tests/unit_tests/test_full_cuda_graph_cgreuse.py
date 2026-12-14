@@ -3,8 +3,9 @@
 """CPU-only tests for the cgreuse backend of full-iteration CUDA graph persistence
 (megatron/core/full_cuda_graph_cgreuse.py): the first-step check, the sweep of what jobs leave in an
 archive directory, the workspaces it declares (Megatron-FSDP's parameter buckets), the
-configurations it refuses, the result checks it carries from SAVE to LOAD, the generators it
-refuses, and what the journal leaves out. No GPU, hook or process group is needed."""
+configurations it refuses, the result checks it carries from SAVE to LOAD, the archives it refuses
+before LOAD (another number of microbatches, a damaged meta.json), and what the journal leaves
+out. No GPU, hook or process group is needed."""
 
 import json
 import math
@@ -306,12 +307,27 @@ def test_result_checks_that_load_could_not_rebuild_fail_the_save():
         )
 
 
-def test_save_refuses_generators_load_would_not_advance(tmp_path):
+def test_load_refuses_another_number_of_microbatches(tmp_path):
+    # A batch size ramp-up: the graph was captured with one microbatch, the resumed step runs two.
     p = _backend(tmp_path / "archive")
-    cap = {"pool": [], "rng": [], "other_rng": 1}
-    with pytest.raises(B.PersistError, match="random numbers"):
-        p._write_archive("training", None, cap, None, [], {"default": None}, [])
-    assert not (tmp_path / "archive").exists()  # refused before anything is written
+    p.set_microbatches("training", 2)
+    meta = {"fingerprint": p.fingerprint_fields(), "num_microbatches": 1}
+    why = p._archive_problem("training", str(tmp_path), meta)
+    assert why == "the graph was captured with 1 microbatches, this step runs 2"
+
+
+def test_damaged_meta_is_a_refusal_not_an_error(tmp_path):
+    # Every rank must reach the preflight's agreement, also one whose meta.json is not an object.
+    archive = tmp_path / "archive"
+    rank = archive / "training.job-0123456789ab" / "rank0"
+    rank.mkdir(parents=True)
+    (rank / "meta.json").write_text("[1]")
+    for path, mode in ((archive, 0o700), (rank.parent, 0o700), (rank, 0o700)):
+        os.chmod(path, mode)  # the user's own, whatever the umask
+    os.chmod(rank / "meta.json", 0o600)
+    os.symlink("training.job-0123456789ab", archive / "training")  # the published archive
+    why, _ = _backend(archive)._preflight("training")
+    assert why.startswith("the archive could not be checked") and "not an object" in why
 
 
 def test_journal_leaves_rotary_embedding_caches_out(monkeypatch):

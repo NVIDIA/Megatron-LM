@@ -64,11 +64,18 @@ interposes CUDA driver and NCCL functions, which a library loaded later cannot d
 ## When an archive matches
 
 An archive matches a job when its fingerprint matches: the arguments that shape the graph, the
-software versions and environment variables that change kernels or communication, and a digest of
-the source code (`megatron/core`, `megatron/training`, the entry script and `cgreuse`). Before LOAD
-maps anything, every rank checks the archive's state by name and size, every file by size and
-CRC-32, and the memory it will map; all ranks agree on the result. A mismatch or a failed check is a refusal: the job warms up and
-captures as usual (and with `auto`, saves a new archive).
+software versions (PyTorch, CUDA, NCCL, Transformer Engine, Megatron Core, Python), the GPU, and a
+digest of the source code (`megatron/core`, `megatron/training`, the entry script and `cgreuse`).
+The step must also run as many microbatches as the graph was captured with: with a batch size
+ramp-up, a job that resumes at another number warms up and captures anew, as a native job does.
+Environment variables are not part of the fingerprint. The graph's NCCL calls make the choices
+recorded at SAVE, but for other variables that select kernels or communication (for example
+Transformer Engine's `NVTE_*` switches), give jobs that set them differently archive directories
+of their own.
+
+Before LOAD maps anything, every rank checks the archive's state by name and size, every file by
+size and CRC-32, and the memory it will map; all ranks agree on the result. A mismatch or a failed
+check is a refusal: the job warms up and captures as usual (and with `auto`, saves a new archive).
 
 Python state that warmup creates and that the program uses afterwards (for example the trackers
 that logging reads, MoE metrics, the paged stash's state) is recorded at SAVE in a journal and
