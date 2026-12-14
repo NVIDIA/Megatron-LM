@@ -850,7 +850,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_optimizer_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
+            "tests/unit_tests/distributed/test_parameter_domains.py",
             "tests/unit_tests/distributed/mfsdp_v2/test_mcore_muon.py",
+            "tests/unit_tests/test_layer_wise_expert_distopt.py",
         ),
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
@@ -858,7 +860,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "logging) launch the same multi_tensor kernels through multi_tensor_applier. The opt-in "
         "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
         "test_optimizer_kernels.py. "
-        "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
+        "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies. "
+        "test_layer_wise_expert_distopt steps an expert-parallel Adam table through the "
+        "distributed optimizer it gets beside the layer-wise one and checks that the table's "
+        "expert-DP replicas hold identical values afterwards. "
+        "test_parameter_domains trains a table of an extra parameter domain through its own "
+        "distributed optimizer bit for bit against the same table held as a dense parameter, and "
+        "checks the params norm over domains against the dense reference.",
     ),
     KernelEntry(
         name="param_norm_constraints",
@@ -888,6 +896,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/distributed/test_gradient_scaling.py",
             "tests/unit_tests/rl/test_rl_utils.py",
             "tests/unit_tests/test_layer_wise_optimizer.py",
+            "tests/unit_tests/distributed/test_parameter_domains.py",
         ),
         kind="external-lib",
         notes="NCCL reduce-scatter / all-gather; covered by the FSDP/DP cells of the model-level suite. "
@@ -897,7 +906,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replay, including changing factors and low-precision gradient buffers. The LayerWise "
         "all-reduce grad collective (all-reduced LayerWise buckets next to reduce-scattered "
         "DistOpt buckets, uneven whole-param gathers with overlap) is replayed bit-exactly over "
-        "three training steps.",
+        "three training steps. "
+        "test_parameter_domains reduces the buffers of an extra parameter domain over its "
+        "replica group exactly, by all-reduce and reduce-scatter, overlapped or not, including "
+        "single-rank replica groups, whose collectives are skipped.",
     ),
     KernelEntry(
         name="nccl_allocator",
@@ -1389,6 +1401,52 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Tensor-based packed layout, index sanitation and compiled KL. "
         "Numerical CP parity and strict attention/indexer replay are covered by "
         "test_dsv4_packed_cp.py; see the separate packed deterministic dispatch entry.",
+    ),
+    KernelEntry(
+        name="engram_embedding",
+        sources=("megatron/core/models/engram/distributed_embedding.py",),
+        tests=(
+            K + "test_engram_kernels.py",
+            "tests/unit_tests/models/engram/test_engram_numerics.py",
+            "tests/unit_tests/models/engram/test_ownership_and_optimizer.py",
+            "tests/unit_tests/models/engram/test_distributed_lookup.py",
+        ),
+        kind="torch-op",
+        notes="EP row owners sum gradients for repeated token IDs. The kernel tests replay both "
+        "a local lookup and a two-rank lookup bit-exactly under GPU stream contention. "
+        "The numerical test compares outputs and gradients with an independent reference."
+        " The ownership checks verify exact repeated-row sums."
+        " The multi-rank checks compare owner gradients and an Adam step with a full table.",
+    ),
+    KernelEntry(
+        name="engram_nccl_graph_lookup",
+        sources=("megatron/core/models/engram/nccl_graph_lookup.py",),
+        tests=("tests/unit_tests/models/engram/test_nccl_graph_lookup.py",),
+        kind="torch-op",
+        notes="Fixed-size NCCL exchanges and sorted FP32 duplicate-row accumulation replay "
+        "changing requests and compare owner gradients and optimizer updates to unsharded tables.",
+    ),
+    KernelEntry(
+        name="engram_symmetric_lookup",
+        sources=(
+            "megatron/core/models/engram/graph_lookup.py",
+            "megatron/core/models/engram/symmetric_lookup.py",
+            "megatron/core/ops/engram.py",
+            "megatron/core/ops/engram_row_accumulation.py",
+        ),
+        tests=(
+            K + "test_engram_transport.py",
+            "tests/unit_tests/models/engram/test_symmetric_lookup.py",
+            "tests/unit_tests/ops/test_engram.py",
+        ),
+        kind="triton",
+        notes=(
+            "Sorted-segment FP32 Triton row accumulation without atomics; integer bincount "
+            "counts; the CuTe/NCCL exchange and lookup only copy bytes; replayed bit-exactly "
+            "under contention. Alternating slots retain peer credits across exchanges; the "
+            "GIN backward reuses the forward owner row order. Fixed-capacity CUDA Graph replay "
+            "checks changing owner routes, repeated-row gradients and in-place weight updates."
+        ),
     ),
     KernelEntry(
         name="dsa_dispatch",
