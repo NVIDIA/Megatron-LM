@@ -80,8 +80,8 @@ It reads whole tables or row shards, including Qwen3.8-Flash-Next's 128
 `ngram_embedding.shard_N.weight` tensors, in numerical shard order. Only the tail rows
 used for divisibility padding are dropped. Conversion holds the output for one layer in
 host memory (about 95.4 GiB of BF16 table weights for Qwen3.8-Flash-Next) and reads
-one source shard at a time. Load a bundle into an initialized module with
-`load_bundle_into_engram`.
+one source shard at a time. Pass the bundle path to `load_bundle_into_engram` before
+building the optimizer. It checks the hash settings and reads this rank's rows via mmap.
 
 ## Configuration
 
@@ -189,7 +189,8 @@ The tables' optimizer state follows the checkpoint format:
   positions. The short convolution takes its left context from the neighboring ranks, so the
   rows of a memory layer must be long enough to hold that context: in one zigzag chunk of an
   unpacked row.
-- Packed sequences (THD) are supported through the `--sft` path. Under context parallelism a
+- Packed sequences (THD) on the `--sft` path reset n-gram windows at document boundaries. The paper and Qwen
+  variants convolve across these boundaries. Under context parallelism a
   packed row is split per document. With pipeline parallelism packed rows require
   `--pad-packed-seq-alignment max` and `--max-seqlen-per-dp-cp-rank` equal to the packed row
   width (`--max-seq-length-per-sample` when it is set, `--seq-length` otherwise).
