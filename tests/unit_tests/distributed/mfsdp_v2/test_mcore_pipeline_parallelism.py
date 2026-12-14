@@ -31,7 +31,7 @@ def process_group_collection(distributed_setup):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="Requires at least 4 CUDA devices.")
-def test_tied_embedding_gradients_match_unpipelined_model(process_group_collection):
+def test_tied_embedding_gradients_allreduced(process_group_collection):
     """Pipelined training gives the tied embedding the same gradient as an unpipelined model.
 
     The first stage's root parameter group starts with the word embedding, but the last stage's
@@ -68,7 +68,7 @@ def test_tied_embedding_gradients_match_unpipelined_model(process_group_collecti
         share_embeddings_and_output_weights=True,
         pg_collection=reference_pg_collection,
     ).cuda()
-    stage = HybridModel(
+    pp_model = HybridModel(
         config=config,
         hybrid_stack_spec=hybrid_stack_spec,
         vocab_size=vocab_size,
@@ -80,31 +80,32 @@ def test_tied_embedding_gradients_match_unpipelined_model(process_group_collecti
         share_embeddings_and_output_weights=True,
         pg_collection=pg_collection,
     ).cuda()
-    # Start each stage from the reference's weights. The first stage holds the embedding and
-    # layers 0-1; the last stage holds layers 2-3, the final norm and its copy of the tied weight.
+    # Start this rank's stage from the reference's weights. The first stage holds the embedding
+    # and layers 0-1; the last stage holds layers 2-3, the final norm and its copy of the tied
+    # weight.
     reference_layers = reference.decoder.layers[:2] if first_stage else reference.decoder.layers[2:]
-    for stage_layer, reference_layer in zip(stage.decoder.layers, reference_layers, strict=True):
-        stage_layer.load_state_dict(reference_layer.state_dict())
+    for pp_layer, reference_layer in zip(pp_model.decoder.layers, reference_layers, strict=True):
+        pp_layer.load_state_dict(reference_layer.state_dict())
     if first_stage:
-        stage.embedding.load_state_dict(reference.embedding.state_dict())
+        pp_model.embedding.load_state_dict(reference.embedding.state_dict())
     else:
-        stage.decoder.final_norm.load_state_dict(reference.decoder.final_norm.state_dict())
+        pp_model.decoder.final_norm.load_state_dict(reference.decoder.final_norm.state_dict())
         with torch.no_grad():
-            stage.output_layer.weight.copy_(reference.shared_embedding_or_output_weight())
+            pp_model.output_layer.weight.copy_(reference.shared_embedding_or_output_weight())
 
-    model = FullyShardedDataParallel(
+    pp_fsdp_model = FullyShardedDataParallel(
         config=config,
         ddp_config=DistributedDataParallelConfig(
             use_megatron_fsdp=True,
             megatron_fsdp_version=2,
             data_parallel_sharding_strategy="optim_grads_params",
         ),
-        module=stage,
+        module=pp_model,
         pg_collection=pg_collection,
     )
     # As the training loop does, defer the outer reduction to the last microbatch and finish
     # gradient synchronization through finalize_model_grads.
-    config.no_sync_func = model.no_sync
+    config.no_sync_func = pp_fsdp_model.no_sync
     config.finalize_model_grads_func = finalize_model_grads
 
     # Each data-parallel rank trains on its own microbatches, as in real training.
@@ -141,7 +142,7 @@ def test_tied_embedding_gradients_match_unpipelined_model(process_group_collecti
     get_forward_backward_func()(
         forward_step_func=forward_step,
         data_iterator=iter(make_microbatches(pg_collection.dp.rank())),
-        model=[model],
+        model=[pp_fsdp_model],
         num_microbatches=num_microbatches,
         seq_length=sequence_length,
         micro_batch_size=micro_batch_size,
@@ -161,7 +162,7 @@ def test_tied_embedding_gradients_match_unpipelined_model(process_group_collecti
             ).mean()
             (loss / (num_microbatches * data_parallel_size)).backward()
 
-    weight = model.module.shared_embedding_or_output_weight()
+    weight = pp_fsdp_model.module.shared_embedding_or_output_weight()
     torch.testing.assert_close(
         gradient_to_full_tensor(weight), reference.shared_embedding_or_output_weight().grad
     )
