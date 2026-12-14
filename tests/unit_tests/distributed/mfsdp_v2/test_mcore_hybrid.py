@@ -228,6 +228,129 @@ def test_hybrid_per_token_loss_matches_zero3_reference(
     torch.testing.assert_close(actual, reference, rtol=1e-2, atol=0)
 
 
+@pytest.mark.parametrize("outer_strategy", ["no_shard", "optim"], ids=["hsdp", "hfsdp"])
+def test_moe_hybrid_per_token_loss_matches_zero3_reference(model_parallel_cleanup, outer_strategy):
+    """Per-token loss scales expert gradients by the whole hybrid expert mesh."""
+    ep_size = 2
+    outer_size = 2
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size % (outer_size * ep_size):
+        pytest.skip("MoE + hybrid needs a world size divisible by EP * outer DP size.")
+
+    def _run(current_outer_size, current_outer_strategy):
+        Utils.initialize_model_parallel(
+            1,
+            1,
+            expert_model_parallel_size=ep_size,
+            num_distributed_optimizer_instances=current_outer_size,
+            expert_num_distributed_optimizer_instances=current_outer_size,
+        )
+        process_group_collection = ProcessGroupCollection.use_mpu_process_groups()
+        torch.manual_seed(123)
+        model_parallel_cuda_manual_seed(1234)
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_moe_experts=4,
+            expert_model_parallel_size=ep_size,
+            moe_layer_freq=[0, 1],
+            moe_token_dispatcher_type="alltoall",
+            moe_router_topk=2,
+            moe_grouped_gemm=True,
+            moe_ffn_hidden_size=128,
+            add_bias_linear=False,
+            use_cpu_initialization=True,
+            params_dtype=torch.float32,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            gradient_accumulation_fusion=False,
+            attention_backend=AttnBackend.unfused,
+            calculate_per_token_loss=True,
+        )
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=DistributedDataParallelConfig(
+                use_megatron_fsdp=True,
+                megatron_fsdp_version=2,
+                use_distributed_optimizer=False,
+                data_parallel_sharding_strategy="optim_grads",
+                expert_data_parallel_sharding_strategy="optim_grads_params",
+                num_distributed_optimizer_instances=current_outer_size,
+                expert_num_distributed_optimizer_instances=current_outer_size,
+                outer_dp_sharding_strategy=current_outer_strategy,
+                expert_outer_dp_sharding_strategy=current_outer_strategy,
+            ),
+            module=HybridModel(
+                config=config,
+                hybrid_stack_spec=hybrid_stack_spec,
+                vocab_size=128,
+                max_sequence_length=8,
+                hybrid_layer_pattern="*E",
+                pg_collection=process_group_collection,
+            ).cuda(),
+            pg_collection=process_group_collection,
+        )
+        optimizer = get_megatron_optimizer(
+            OptimizerConfig(
+                optimizer="sgd",
+                lr=1.0e-3,
+                weight_decay=0.0,
+                use_distributed_optimizer=False,
+                clip_grad=0.0,
+                muon_split_qkv=False,
+            ),
+            [model],
+        )
+
+        rank = torch.distributed.get_rank()
+        base = torch.arange(16, device="cuda").view(2, 8)
+        position_ids = torch.arange(8, device="cuda").repeat(2, 1)
+        expert_grad_norm = None
+        losses = []
+        for step in range(3):
+            optimizer.zero_grad(set_to_none=True)
+            batch_iterator = iter(
+                (base + rank * 7 + step * 13 + index * 19) % 128 for index in range(2)
+            )
+
+            def forward(it=batch_iterator):
+                output = model(input_ids=next(it), position_ids=position_ids, attention_mask=None)
+                return torch.nn.functional.mse_loss(
+                    output.float(), torch.zeros_like(output, dtype=torch.float32)
+                )
+
+            step_losses = run_forward_backward_on_microbatches(model, forward, num_microbatches=2)
+            if step == 0:
+                sq_norm = torch.zeros((), device="cuda", dtype=torch.float32)
+                seen_expert = False
+                for name, parameter in model.named_parameters():
+                    if "experts" in name and parameter.grad is not None:
+                        seen_expert = True
+                        sq_norm += parameter.grad.to_local().float().pow(2).sum()
+                assert seen_expert
+                reduce_group = (
+                    process_group_collection.intra_expt_dp
+                    if current_outer_size > 1 and current_outer_strategy == "no_shard"
+                    else process_group_collection.expt_dp
+                )
+                torch.distributed.all_reduce(sq_norm, group=reduce_group)
+                expert_grad_norm = sq_norm.sqrt()
+            success, _, _ = optimizer.step()
+            assert success
+            losses.append(torch.stack(step_losses).float().mean())
+        del model, optimizer
+        destroy_model_parallel()
+        return torch.stack(losses), expert_grad_norm
+
+    ref_losses, ref_expert_grad_norm = _run(1, "no_shard")
+    actual_losses, actual_expert_grad_norm = _run(outer_size, outer_strategy)
+    assert torch.isfinite(ref_losses).all()
+    assert ref_expert_grad_norm > 0
+    torch.testing.assert_close(actual_expert_grad_norm, ref_expert_grad_norm, rtol=1e-3, atol=0)
+    torch.testing.assert_close(actual_losses, ref_losses, rtol=1e-3, atol=0)
+
+
 @pytest.mark.parametrize("optimizer_name", ["sgd", "muon"])
 @pytest.mark.parametrize("ep_size", [1, 2])
 @pytest.mark.parametrize("dense_outer_strategy", ["optim", "no_shard"])
