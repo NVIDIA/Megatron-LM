@@ -2469,9 +2469,7 @@ class TestRLUtils:
         tokenizer = MockTokenizer()
         single = make_token_rollout([[5, 7, tokenizer.eod]], None, [[False, True, True]])
         multi = make_token_rollout(
-            [[5, 7], [5, 7, 8, tokenizer.eod]],
-            None,
-            [[False, True], [False, False, True, True]],
+            [[5, 7], [5, 7, 8, tokenizer.eod]], None, [[False, True], [False, False, True, True]]
         )
         assert rl_utils._is_collapsible_rollout(single) is True
         assert rl_utils._is_collapsible_rollout(multi) is False
@@ -2531,10 +2529,7 @@ class TestRLUtils:
             *, packing_context, trajs_batch_size, seq_length, dtype, **kwargs
         ):
             out = torch.full((trajs_batch_size, seq_length - 1), -3.0, dtype=torch.bfloat16)
-            reported_map = {
-                0: ([0.0, -0.4], [3, 4]),
-                1: ([-0.2, -0.6], [3, 4]),
-            }
+            reported_map = {0: ([0.0, -0.4], [3, 4]), 1: ([-0.2, -0.6], [3, 4])}
             for b_idx, seq_ids in enumerate(packing_context.packing_info.bin_seq_indices):
                 for pos_in_bin, s_id in enumerate(seq_ids):
                     start = packing_context.packing_info.seq_starts[b_idx][pos_in_bin]

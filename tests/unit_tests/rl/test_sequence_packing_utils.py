@@ -784,9 +784,7 @@ def test_pack_inference_logprobs_respects_reported_lengths_after_zero_padding():
 
     # Backfill unreported slots in fp32 and check exact GRPO loss & gradient parity vs unpacked.
     backfilled = torch.where(
-        filled_mask,
-        packed,
-        old_logprobs.to(device=packed.device, dtype=packed.dtype),
+        filled_mask, packed, old_logprobs.to(device=packed.device, dtype=packed.dtype)
     )
     assert backfilled.dtype == torch.float32
 
@@ -865,10 +863,7 @@ def test_pack_all_trajectories_gathers_inference_logprob_lengths_with_all_pad_ra
     tokenizer = MockTokenizer()
     bin_size = 16
     rank0_trajs = torch.tensor(
-        [
-            [1, 10, 11, 12, 13, 2] + [tokenizer.pad] * 10,
-            [1, 20, 21, 22, 2] + [tokenizer.pad] * 11,
-        ],
+        [[1, 10, 11, 12, 13, 2] + [tokenizer.pad] * 10, [1, 20, 21, 22, 2] + [tokenizer.pad] * 11],
         dtype=torch.long,
     )
     rank1_trajs = torch.full((2, bin_size), tokenizer.pad, dtype=torch.long)
@@ -897,6 +892,7 @@ def test_pack_all_trajectories_gathers_inference_logprob_lengths_with_all_pad_ra
     def fake_all_gather(output_list, tensor, group=None):
         nonlocal gather_calls
         r0, r1 = peers[(tuple(tensor.shape), tensor.dtype)]
+        torch.testing.assert_close(tensor, (r0, r1)[dp_rank].to(tensor.device))
         output_list[0].copy_(r0.to(tensor.device))
         output_list[1].copy_(r1.to(tensor.device))
         gather_calls += 1
