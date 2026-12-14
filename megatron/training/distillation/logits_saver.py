@@ -49,13 +49,14 @@ from megatron.core import parallel_state
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.msc_utils import MultiStorageClientFeature
 from megatron.core.num_microbatches_calculator import get_num_microbatches
-from megatron.training import get_args, get_tensorboard_writer
+from megatron.training import get_tensorboard_writer
 from megatron.training.distillation.utils import (
     CACHED_LOGITS_INDEX_SENTINEL,
     CACHED_LOGITS_LOGPROB_SENTINEL,
     LOGPROBS_FORMAT_VERSION,
     LOGPROBS_TAR_MEMBER_SUFFIX,
     META_TAR_MEMBER,
+    PackedLogitsLayout,
     batched_tar_prefix,
     compute_dataset_hash,
     get_consumed_train_samples,
@@ -69,9 +70,11 @@ from megatron.training.distillation.utils import (
     storage_glob_with_caching,
     storage_makedirs,
     storage_move,
+    uses_logical_idm_cache,
     v2_batched_tar_filename,
     v2_pack_indices,
 )
+from megatron.training.global_vars import get_run_config
 from megatron.training.utils import print_rank_last
 
 logger = logging.getLogger(__name__)
@@ -197,6 +200,7 @@ class LogitsSaverHooks:
         p: Optional[float] = None,
         min_k: int = 1,
         save_dtype: str = 'fp16',
+        cp_layout: str = 'zigzag',
     ):
         assert k > 0, "Number of top log-probabilities to save must be positive"
         assert save_dir is not None, "Save directory must be provided"
@@ -216,6 +220,8 @@ class LogitsSaverHooks:
             )
 
         self.save_dir = save_dir
+        self.cp_layout = cp_layout
+        self._logical_idm_cache = uses_logical_idm_cache(get_run_config())
         self.k = k
         self.p = p
         self.min_k = min_k
@@ -233,14 +239,16 @@ class LogitsSaverHooks:
         self._cp_dst_rank_global = dist.get_global_rank(self.cp_group, 0)
 
         # Track number of MTP outputs to ignore
-        args = get_args()
-        self._mtp_num_layers = args.mtp_num_layers or 0
+        cfg = get_run_config()
+        self._micro_batch_size = int(cfg.train.micro_batch_size)
+        self._freeze_all_layers = cfg.train.freeze_all_layers
+        self._mtp_num_layers = cfg.model.transformer.mtp_num_layers or 0
         self._curr_mtp_passes = 0
 
         # Dataset-identity hash + serialised metadata, written as the
         # first member of every batched tar so the student loader can
         # verify alignment per-tar without an extra tarfile.open.
-        self.dataset_hash, self._dataset_identifiers = compute_dataset_hash()
+        self.dataset_hash, self._dataset_identifiers = compute_dataset_hash(cfg)
         self.metadata_dict: Dict[str, Any] = {
             "hash": self.dataset_hash,
             "identifiers": self._dataset_identifiers,
@@ -252,9 +260,9 @@ class LogitsSaverHooks:
                 # Recorded so the loader can build a LogprobsReshardPlan and
                 # support changing MBS / DP / GBS at student-side load time.
                 "format_version": LOGPROBS_FORMAT_VERSION,
-                "mbs_save": int(args.micro_batch_size),
+                "mbs_save": self._micro_batch_size,
                 "dp_size_save": int(self.dp_size),
-                "gbs_save": int(args.global_batch_size),
+                "gbs_save": int(cfg.train.global_batch_size),
                 # Recorded so the loader can tell whether this tar was
                 # written by a CP-aware (cu_seqlens-persisting) saver.
                 "cp_size_save": int(self.cp_size),
@@ -270,7 +278,7 @@ class LogitsSaverHooks:
         # Surface the resulting load-time CP constraint up front rather than
         # only when a student's TeacherTarDataset construction later raises
         # or warns about it (see the cp_size_save checks there).
-        if is_packed_sequence_run() and self.cp_size > 1:
+        if is_packed_sequence_run(cfg.data) and self.cp_size > 1 and not self._logical_idm_cache:
             print_rank_last(
                 f"Cached-logits saver: writing packed (--sft) sequences with "
                 f"context-parallel size {self.cp_size}. Document padding is "
@@ -288,6 +296,8 @@ class LogitsSaverHooks:
         # just before the forward pass that _forward_hook fires on.
         self._accumulated_cu_seqlens: List[Optional[torch.Tensor]] = []
         self._pending_cu_seqlens: Optional[torch.Tensor] = None
+        self._pending_packed_layout: Optional[PackedLogitsLayout] = None
+        self._accumulated_packed_layouts: List[Optional[PackedLogitsLayout]] = []
         self._hook_handles: List[Any] = []
         self._loss_overrides: List[Tuple[torch.nn.Module, Any]] = []
 
@@ -322,7 +332,9 @@ class LogitsSaverHooks:
         global _ACTIVE_LOGITS_SAVER
         _ACTIVE_LOGITS_SAVER = self
 
-    def set_current_cu_seqlens(self, cu_seqlens_padded: Optional[torch.Tensor]) -> None:
+    def set_current_cu_seqlens(
+        self, cu_seqlens_padded: Optional[torch.Tensor], *, packed_layout=None
+    ) -> None:
         """Record the document boundaries for the microbatch about to run.
 
         Call this from ``forward_step``, immediately before invoking the
@@ -335,6 +347,7 @@ class LogitsSaverHooks:
         invocation and not needed again until the following microbatch.
         """
         self._pending_cu_seqlens = cu_seqlens_padded
+        self._pending_packed_layout = packed_layout
 
     def _forward_hook(
         self,
@@ -361,11 +374,15 @@ class LogitsSaverHooks:
             if result is not None:
                 self._accumulated_results.append(result)
                 self._accumulated_cu_seqlens.append(self._pending_cu_seqlens)
+                self._accumulated_packed_layouts.append(self._pending_packed_layout)
+            self._pending_cu_seqlens = None
+            self._pending_packed_layout = None
 
             if len(self._accumulated_results) == get_num_microbatches():
                 self._save_accumulated_log_probs()
                 self._accumulated_results.clear()
                 self._accumulated_cu_seqlens.clear()
+                self._accumulated_packed_layouts.clear()
 
             self._curr_mtp_passes = 0
         else:
@@ -382,7 +399,7 @@ class LogitsSaverHooks:
         """
         fwd_handle = model.output_layer.register_forward_hook(self._forward_hook)
         self._hook_handles.append(fwd_handle)
-        if get_args().freeze_all_layers:
+        if self._freeze_all_layers:
             self._override_language_model_loss(model)
 
     def _override_language_model_loss(self, model: LanguageModule) -> None:
@@ -402,6 +419,9 @@ class LogitsSaverHooks:
         for model_chunk, original_loss in self._loss_overrides:
             model_chunk.compute_language_model_loss = original_loss
         self._loss_overrides.clear()
+        self._pending_cu_seqlens = None
+        self._pending_packed_layout = None
+        self._accumulated_packed_layouts.clear()
 
     def _save_accumulated_log_probs(self) -> None:
         """Move accumulated top-K results to CPU and save to disk.
@@ -428,13 +448,22 @@ class LogitsSaverHooks:
         all_cu_seqlens = []
         any_cu_seqlens = False
 
-        for (values, indices), cu_seqlens in zip(
-            self._accumulated_results, self._accumulated_cu_seqlens
+        for (values, indices), cu_seqlens, packed_layout in zip(
+            self._accumulated_results,
+            self._accumulated_cu_seqlens,
+            self._accumulated_packed_layouts,
+            strict=True,
         ):
-            gathered = self._gather_full_cp_microbatch(values, indices, cu_seqlens)
+            if self._logical_idm_cache and packed_layout is None:
+                raise ValueError("Cached IDM saver requires the current producer's source mapping")
+            gathered = self._gather_full_cp_microbatch(
+                values, indices, cu_seqlens, packed_layout=packed_layout
+            )
             if gathered is None:
                 continue
             full_values, full_indices = gathered
+            if packed_layout is not None:
+                cu_seqlens = packed_layout.sample_boundaries()
             all_values.append(full_values.cpu())
             all_indices.append(full_indices.cpu())
             if cu_seqlens is not None:
@@ -559,6 +588,8 @@ class LogitsSaverHooks:
         values: torch.Tensor,
         indices: torch.Tensor,
         cu_seqlens: Optional[torch.Tensor] = None,
+        *,
+        packed_layout: Optional[PackedLogitsLayout] = None,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """Gather CP-local top-K tensors and reconstruct full sequence order on CP rank 0.
 
@@ -575,6 +606,8 @@ class LogitsSaverHooks:
         single whole-sequence zigzag.
         """
         if self.cp_size == 1:
+            if packed_layout is not None:
+                return packed_layout.restore([values]), packed_layout.restore([indices])
             return values, indices
 
         if self.cp_rank == 0:
@@ -590,9 +623,18 @@ class LogitsSaverHooks:
         if self.cp_rank != 0:
             return None
 
+        if packed_layout is not None:
+            return (
+                packed_layout.restore(values_gather_list),
+                packed_layout.restore(indices_gather_list),
+            )
         return (
-            reassemble_cp_sequence(values_gather_list, cu_seqlens=cu_seqlens),
-            reassemble_cp_sequence(indices_gather_list, cu_seqlens=cu_seqlens),
+            reassemble_cp_sequence(
+                values_gather_list, cu_seqlens=cu_seqlens, cp_layout=self.cp_layout
+            ),
+            reassemble_cp_sequence(
+                indices_gather_list, cu_seqlens=cu_seqlens, cp_layout=self.cp_layout
+            ),
         )
 
     def _compute_global_topk(
@@ -759,7 +801,7 @@ class LogitsSaverHooks:
 
         Keyed by the global sample range ``(start_sample, end_sample)``
         this iteration covers, rather than the training-iteration number.
-        ``training.py`` only updates ``args.consumed_train_samples`` after
+        ``training.py`` only updates ``TrainState.consumed_train_samples`` after
         ``train_step()`` returns, so at this point (inside the forward
         hook, within ``train_step``) it still holds exactly the sample
         count *before* this iteration's batch -- ``start_sample``, for
@@ -776,7 +818,7 @@ class LogitsSaverHooks:
         }, buffer)
         data = buffer.getvalue()
         start_sample = get_consumed_train_samples()
-        end_sample = start_sample + get_num_microbatches() * self.dp_size * get_args().micro_batch_size
+        end_sample = start_sample + get_num_microbatches() * self.dp_size * self._micro_batch_size
         self._pending_writes[(start_sample, end_sample)] = data
 
     # ------------------------------------------------------------------
