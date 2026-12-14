@@ -37,7 +37,6 @@ import torch
 from megatron.core.dist_checkpointing import load, save
 from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.distributed import DistributedDataParallelConfig
-from megatron.core.models.engram.config import EngramConfig
 from megatron.core.models.engram.distributed_embedding import EPShardedMultiTableEmbedding
 from megatron.core.models.engram.symmetric_lookup import (
     initialize_engram_transports,
@@ -64,7 +63,11 @@ from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import get_pg_rank, get_pg_size
 from tests.unit_tests.test_utilities import Utils
 
-from ._test_utils import closing_symmetric_transports, symmetric_transport_or_skip
+from ._test_utils import (
+    closing_symmetric_transports,
+    make_table_config,
+    symmetric_transport_or_skip,
+)
 
 WORLD_SIZE = 4
 EP_SIZE = 2
@@ -98,28 +101,10 @@ def model_parallel(request):
     Utils.destroy_model_parallel()
 
 
-def _engram_config(parallel_size=None, communication_backend="nccl"):
-    """Small tables using raw token IDs, without a tokenizer artifact."""
-    return EngramConfig(
-        global_vocab_sizes=(11, 11),
-        layer_ids=(1,),
-        max_ngram_order=3,
-        num_hash_heads=1,
-        memory_dim=4,
-        kernel_size=4,
-        hash_seed=0,
-        boundary_token_id=0,
-        variant="qwen",
-        unigram_vocab_size=32,
-        parallel_size=parallel_size,
-        communication_backend=communication_backend,
-    )
-
-
 def _pg_collection(parallel_size, backend="nccl"):
     """The MPU groups, with the Engram groups set up on every rank as the model builder does."""
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    initialize_engram_parallel_state(pg_collection, _engram_config(parallel_size, backend))
+    initialize_engram_parallel_state(pg_collection, make_table_config(parallel_size, backend))
     return pg_collection
 
 
@@ -140,7 +125,7 @@ class _TableModel(torch.nn.Module):
             sequence_parallel=False,
             deterministic_mode=False,
         )
-        engram_config = _engram_config(parallel_size, backend)
+        engram_config = make_table_config(parallel_size, backend)
         row_group, replica_group, domain = resolve_engram_groups(pg_collection, engram_config)
         make_lookup = select_engram_lookup(engram_config, row_group)
         self.embedding = EPShardedMultiTableEmbedding(
@@ -208,7 +193,7 @@ def _build(
         pg_collection=pg_collection,
     )[0]
     # Once DDP holds the tables in its buffers, as the model builder does; a no-op for NCCL.
-    initialize_engram_transports([model], pg_collection, _engram_config(parallel_size, backend))
+    initialize_engram_transports([model], pg_collection, make_table_config(parallel_size, backend))
     config = OptimizerConfig(
         optimizer=recipe,
         lr=LR,
