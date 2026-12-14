@@ -5,7 +5,7 @@ import logging
 import math
 import warnings
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -30,7 +30,7 @@ from megatron.core.inference.inference_request import (
     ResumedGeneration,
     Status,
 )
-from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.inference.sampling_params import SamplingParams, is_no_op_top_k
 from megatron.core.utils import internal_api, nvtx_range_pop, nvtx_range_push
 
 logger = logging.getLogger(__name__)
@@ -45,31 +45,26 @@ logger.setLevel(logging.INFO)
 _PROMPT_PREPARATION_ERROR_FIELD = "_request_prompt_preparation_error"
 
 
-def _weight_scoped_salt(weight_epoch: int, media_cache_key: Optional[str]) -> Optional[str]:
-    """Scope a request's block hashes to the weight generation that will serve it.
+def _weight_scoped_salt(
+    weight_epoch: int, block_salt_index: Optional[dict[int, str]]
+) -> Optional[dict[int, str]]:
+    """Prevent prefix-cache reuse across weight refits.
 
-    Under KVCacheManagementMode.PERSIST the prefix cache survives a refit:
-    reinitialize_inference_state_buffers() only resets metadata on the RECOMPUTE
-    path, so the KV and Mamba hash tables outlive suspend/resume and a request
-    admitted afterwards can match blocks whose KV the previous weights computed.
-    Staleness is then bounded only by eviction pressure, since the engine-side
-    allocator has no TTL.
-
-    Mixing the weight generation into the salt makes chains from different
-    generations disjoint, so stale blocks become unmatchable rather than being
-    freed -- nothing is mutated at refit time, leaving live requests, chunked
-    prefill and pending Mamba restores untouched.
-
-    Composed with the media key rather than replacing it: multimodal requests
-    still need equal token placeholders backed by different media to stay
-    unmatchable. Epoch 0 returns the media key unchanged, so an engine that never
-    resumes hashes exactly as before.
+    A nonzero weight epoch salts the first block, changing its entire hash chain.
+    Existing media salts are preserved; epoch zero leaves them unchanged.
     """
     if weight_epoch == 0:
-        return media_cache_key
-    if media_cache_key is None:
-        return f"w{weight_epoch}"
-    return f"w{weight_epoch}\x00{media_cache_key}"
+        return block_salt_index
+    if block_salt_index is None:
+        # Salt the weight epoch at the very first block.
+        # All blocks are effectively invalid after refit.
+        return {0: f"weight_epoch_{weight_epoch}"}
+    else:
+        weight_epoch_key = f"weight_epoch_{weight_epoch}"
+        if 0 in block_salt_index:
+            # Merge the weight epoch with the block salt index at position 0.
+            weight_epoch_key += f",{block_salt_index[0]}"
+        return {0: weight_epoch_key, **{k: v for k, v in block_salt_index.items() if k != 0}}
 
 
 @dataclass(kw_only=True)
@@ -385,6 +380,12 @@ class RequestIntakeMixin:
         if not self._resolve_generation_budget(request):
             request.status = Status.FAILED
             request.add_event_error_nontransient(MaxSequenceLengthOverflowError(request_id))
+        # A top_k at or above the vocabulary keeps every token: like top_p >= 1.0 in
+        # SamplingParams, it is the disabled filter. Only the engine knows the vocabulary, and
+        # the samplers apply a top_k only below it.
+        top_k = request.sampling_params.top_k
+        if not is_no_op_top_k(top_k) and top_k >= self.controller.vocab_size:
+            request.sampling_params.top_k = 0
         if request.sampling_params.termination_id is None:
             try:
                 eod = self.controller.tokenizer.eod
@@ -447,7 +448,7 @@ class RequestIntakeMixin:
         video_fps: Optional[List[float]] = None,
         media_tokens_preexpanded: bool = False,
         offload_params: Optional[Dict] = None,
-        media_cache_key: Optional[str] = None,
+        media_hash_keychain: Optional[Tuple[str, ...]] = None,
     ) -> asyncio.Future[DynamicInferenceRequest]:
         """Add request to inference context.
 
@@ -468,7 +469,8 @@ class RequestIntakeMixin:
             sampling_params (Optional[SamplingParams]): Sampling parameters for the request.
             precomputed_block_hashes (Optional[List[int]]): Prefix-cache hashes already
                 computed for the prompt's complete blocks. Values must match
-                ``compute_block_hashes_batched(prompt_tokens, block_size_tokens)``.
+                ``compute_block_hashes_batched`` over the final, media-expanded prompt tokens
+                with the request's ``block_hash_salt``.
             imgs (Optional[Tensor]): Image tensor [num_tiles, C, H, W] or
                 [1, total_patches, patch_features] (or None).
             num_tiles (Optional[Tensor]): Number of tiles per image (1-D tensor, or None).
@@ -484,7 +486,7 @@ class RequestIntakeMixin:
             media_tokens_preexpanded (bool): Whether prompt token IDs already contain
                 one model token per projected media embedding.
             offload_params (Optional[Dict]): Opaque metadata forwarded to the payload stager.
-            media_cache_key (Optional[str]): Media identity computed by the submitting
+            media_hash_keychain (Optional[Tuple[str, ...]]): Media identities computed by the submitting
                 inference client. Direct callers may omit it and let the engine derive
                 an identity from the resolved media tensors.
 
@@ -497,7 +499,7 @@ class RequestIntakeMixin:
             sampling_params = SamplingParams()
 
         input_modalities = ["text"]
-        cached_vision_entry = self._get_cached_vision_entry(media_cache_key)
+        cached_vision_entry = self._get_cached_vision_entry(media_hash_keychain)
         if cached_vision_entry is not None:
             input_modalities.append(cached_vision_entry.modality)
         elif num_frames is not None:
@@ -542,7 +544,7 @@ class RequestIntakeMixin:
             or num_img_embeddings_per_tile != 0
             or imgs_sizes is not None
             or num_frames is not None
-            or media_cache_key is not None
+            or media_hash_keychain is not None
         ):
             nvtx_range = "megatron.inference.multimodal.build_vlm_request"
             nvtx_range_push(nvtx_range)
@@ -562,7 +564,7 @@ class RequestIntakeMixin:
                     video_fps=video_fps,
                     media_tokens_preexpanded=media_tokens_preexpanded,
                     offload_params=offload_params,
-                    media_cache_key=media_cache_key,
+                    media_hash_keychain=media_hash_keychain,
                 )
             finally:
                 nvtx_range_pop(nvtx_range)
@@ -828,8 +830,8 @@ class RequestIntakeMixin:
 
         Walks the captured-CG list (sorted descending by token_count) and returns the largest chunk
         that falls within budget and produces an applicable batch_dim under the engine's matching
-        mode (strict for hybrid models). Callers must explicitly handle the None case rather than
-        scheduling eagerly.
+        mode (strict for hybrid models and speculative decoding). Callers must explicitly handle
+        the None case rather than scheduling eagerly.
         """
         active_tok = self.context.active_token_count
         active_p = self.context.num_prefill_requests
@@ -846,7 +848,9 @@ class RequestIntakeMixin:
                 prefill_req_count=active_p + 1,
                 decode_req_count=active_d,
             )
-            if cg.is_applicable_for_batch_dim(candidate, strict=strict):
+            if cg.is_applicable_for_batch_dim(
+                candidate, strict=strict, num_speculative_tokens=self.context.num_speculative_tokens
+            ):
                 if chunk == max_chunk_tokens:
                     return chunk
                 best_chunk = max(best_chunk or 0, chunk)
@@ -933,6 +937,7 @@ class RequestIntakeMixin:
             cuda_graph_batch_dimensions_list=self.context.cuda_graph_batch_dimensions_list,
             strict=self.context.is_hybrid_model,
             match_ep_token_counts=False,
+            num_speculative_tokens=self.context.num_speculative_tokens,
         )
         return matched is not None
 
