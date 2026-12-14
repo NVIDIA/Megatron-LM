@@ -2,6 +2,9 @@
 
 """Pipeline-parallel MCore model tests for MFSDP v2."""
 
+import copy
+import re
+
 import pytest
 import torch
 
@@ -11,13 +14,11 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataPa
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import gradient_to_full_tensor
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from megatron.core.pipeline_parallel import get_forward_backward_func
+from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.utils import get_attr_wrapped_model
-from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
-    run_forward_backward_on_microbatches,
-)
 from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import destroy_model_parallel
 from tests.unit_tests.test_utilities import Utils
 
@@ -31,15 +32,16 @@ def process_group_collection(distributed_setup):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="Requires at least 4 CUDA devices.")
-def test_tied_embedding_gradients_sum_across_stages(process_group_collection):
-    """Both pipeline stages end up with the sum of the tied embedding's per-stage gradients.
+def test_tied_embedding_gradients_match_unpipelined_model(process_group_collection):
+    """Pipelined training gives the tied embedding the same gradient as an unpipelined model.
 
     The first stage's root parameter group starts with the word embedding, but the last stage's
     starts with the final norm and only then the output layer. The tied weight therefore lands
     at different offsets, so a data-parallel rank holds different rows of it on each stage.
     """
-    first_stage = process_group_collection.pp.rank() == 0
-    sequence_length, batch_size = 16, 2
+    pg_collection = process_group_collection
+    first_stage = pg_collection.pp.rank() == 0
+    vocab_size, sequence_length, micro_batch_size, num_microbatches = 128, 16, 2, 2
     config = TransformerConfig(
         num_layers=4,
         hidden_size=64,
@@ -50,24 +52,52 @@ def test_tied_embedding_gradients_sum_across_stages(process_group_collection):
         hidden_dropout=0.0,
     )
 
-    def build_stage() -> HybridModel:
-        return HybridModel(
-            config=config,
-            hybrid_stack_spec=hybrid_stack_spec,
-            vocab_size=128,
-            max_sequence_length=sequence_length,
-            # An attention and an MLP layer on each of the two stages.
-            hybrid_layer_pattern="*-|*-",
-            pre_process=first_stage,
-            post_process=not first_stage,
-            share_embeddings_and_output_weights=True,
-            pg_collection=process_group_collection,
-        ).cuda()
-
+    # The reference holds all four layers on every rank, with a single tied weight that both the
+    # embedding and the output layer use, so autograd sums the two uses' gradients.
+    reference_config = copy.copy(config)
+    reference_config.pipeline_model_parallel_size = 1
+    reference_pg_collection = copy.copy(pg_collection)
+    reference_pg_collection.pp, _ = torch.distributed.new_subgroups(group_size=1)
+    reference_pg_collection.embd = reference_pg_collection.pp
     model_parallel_cuda_manual_seed(1234)
-    reference = build_stage()
-    stage = build_stage()
-    stage.load_state_dict(reference.state_dict())
+    reference = HybridModel(
+        config=reference_config,
+        hybrid_stack_spec=hybrid_stack_spec,
+        vocab_size=vocab_size,
+        max_sequence_length=sequence_length,
+        hybrid_layer_pattern="*-*-",
+        share_embeddings_and_output_weights=True,
+        pg_collection=reference_pg_collection,
+    ).cuda()
+
+    # Each stage starts from the reference's weights: the first stage holds the embedding and
+    # layers 0-1, and the last stage holds layers 2-3, the final norm and a copy of the embedding
+    # as its output layer.
+    stage = HybridModel(
+        config=config,
+        hybrid_stack_spec=hybrid_stack_spec,
+        vocab_size=vocab_size,
+        max_sequence_length=sequence_length,
+        # An attention and an MLP layer on each of the two stages.
+        hybrid_layer_pattern="*-|*-",
+        pre_process=first_stage,
+        post_process=not first_stage,
+        share_embeddings_and_output_weights=True,
+        pg_collection=pg_collection,
+    ).cuda()
+    reference_state = reference.state_dict()
+    layer_offset = 0 if first_stage else 2
+
+    def reference_key(key: str) -> str:
+        if key == "output_layer.weight":
+            return "embedding.word_embeddings.weight"
+        return re.sub(
+            r"^decoder\.layers\.(\d+)\.",
+            lambda match: f"decoder.layers.{int(match.group(1)) + layer_offset}.",
+            key,
+        )
+
+    stage.load_state_dict({key: reference_state[reference_key(key)] for key in stage.state_dict()})
     model = FullyShardedDataParallel(
         config=config,
         ddp_config=DistributedDataParallelConfig(
@@ -76,34 +106,68 @@ def test_tied_embedding_gradients_sum_across_stages(process_group_collection):
             data_parallel_sharding_strategy="optim_grads_params",
         ),
         module=stage,
-        pg_collection=process_group_collection,
+        pg_collection=pg_collection,
+    )
+    # As the training loop does, defer the outer reduction to the last microbatch and finish
+    # gradient synchronization through finalize_model_grads.
+    config.no_sync_func = model.no_sync
+    config.finalize_model_grads_func = finalize_model_grads
+
+    # Each data-parallel rank trains on its own microbatches, as in real training.
+    def make_microbatches(data_parallel_rank: int) -> list[dict[str, torch.Tensor]]:
+        generator = torch.Generator(device="cuda").manual_seed(data_parallel_rank)
+        microbatches = []
+        for _ in range(num_microbatches):
+            tokens = torch.randint(
+                vocab_size,
+                (micro_batch_size, sequence_length + 1),
+                generator=generator,
+                device="cuda",
+            )
+            microbatches.append({"input_ids": tokens[:, :-1], "labels": tokens[:, 1:]})
+        return microbatches
+
+    position_ids = torch.arange(sequence_length, device="cuda").expand(micro_batch_size, -1)
+
+    def forward_step(data_iterator, model):
+        microbatch = next(data_iterator)
+        output = model(
+            input_ids=microbatch["input_ids"],
+            position_ids=position_ids,
+            attention_mask=None,
+            labels=microbatch["labels"],
+        )
+
+        def loss_func(per_token_loss: torch.Tensor):
+            loss = per_token_loss.mean()
+            return loss, {"loss": loss.detach()}
+
+        return output, loss_func
+
+    get_forward_backward_func()(
+        forward_step_func=forward_step,
+        data_iterator=iter(make_microbatches(pg_collection.dp.rank())),
+        model=[model],
+        num_microbatches=num_microbatches,
+        seq_length=sequence_length,
+        micro_batch_size=micro_batch_size,
+        p2p_communicator=P2PCommunicator(pp_group=pg_collection.pp, config=config),
+        pg_collection=pg_collection,
     )
 
-    # Every rank draws the same data. The last stage takes random hidden states in place of the
-    # first stage's output, and the first stage takes a random gradient in place of the last's.
-    torch.manual_seed(0)
-    input_ids = torch.randint(128, (batch_size, sequence_length), device="cuda")
-    position_ids = torch.arange(sequence_length, device="cuda").expand(batch_size, -1)
-    hidden_states = torch.randn(sequence_length, batch_size, config.hidden_size, device="cuda")
-    output_grad = torch.randn(sequence_length, batch_size, config.hidden_size, device="cuda")
+    # The pipeline averages over microbatches and data-parallel ranks, so the reference does too.
+    data_parallel_size = pg_collection.dp.size()
+    for data_parallel_rank in range(data_parallel_size):
+        for microbatch in make_microbatches(data_parallel_rank):
+            loss = reference(
+                input_ids=microbatch["input_ids"],
+                position_ids=position_ids,
+                attention_mask=None,
+                labels=microbatch["labels"],
+            ).mean()
+            (loss / (num_microbatches * data_parallel_size)).backward()
 
-    def forward_backward(stage: torch.nn.Module) -> torch.Tensor:
-        if first_stage:
-            output = stage(input_ids=input_ids, position_ids=position_ids, attention_mask=None)
-            return (output * output_grad).sum()
-        # As Megatron's pipeline schedules do, feed the input through the innermost model.
-        get_attr_wrapped_model(stage, "set_input_tensor")(hidden_states)
-        return stage(
-            input_ids=input_ids, position_ids=position_ids, attention_mask=None, labels=input_ids
-        ).sum()
-
-    forward_backward(reference).backward()
-    run_forward_backward_on_microbatches(model, lambda: forward_backward(model))
-    finalize_model_grads([model], pg_collection=process_group_collection)
-
-    # Every data-parallel rank saw the same data, so averaging over them leaves each stage's
-    # dense gradient, and the two stages' gradients sum.
-    expected = reference.shared_embedding_or_output_weight().grad
-    torch.distributed.all_reduce(expected, group=process_group_collection.embd)
     weight = model.module.shared_embedding_or_output_weight()
-    torch.testing.assert_close(gradient_to_full_tensor(weight), expected)
+    torch.testing.assert_close(
+        gradient_to_full_tensor(weight), reference.shared_embedding_or_output_weight().grad
+    )
