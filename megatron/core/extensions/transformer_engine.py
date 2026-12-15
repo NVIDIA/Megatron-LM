@@ -4664,6 +4664,22 @@ try:
         caller that drives the same output buffer through several GEMMs gets the sum without a
         separate accumulator. ``out`` must then already hold the running value.
         """
+        if layout == "TN" and not (grad or accumulate):
+            from megatron.core.inference.utils import symmetric_collectives_required
+
+            if symmetric_collectives_required():
+                # TE caches a cuBLAS workspace per device. Concurrent decode and prefill
+                # can overwrite each other's split-K partial sums (e.g. the router and
+                # fp32 LM head). PyTorch uses a separate workspace per CUDA stream.
+                dtype = out_dtype or B.dtype
+                if dtype == torch.float32 and B.dtype in (torch.float16, torch.bfloat16):
+                    result = torch.mm(B, A.t(), out_dtype=dtype, out=out)
+                else:
+                    result = torch.mm(B.to(dtype), A.to(dtype).t(), out=out)
+                if bias is not None:
+                    result.add_(bias.to(dtype))
+                return [result, None, None, None]
+
         kwargs = dict(
             out_dtype=out_dtype,
             quantization_params=None,
