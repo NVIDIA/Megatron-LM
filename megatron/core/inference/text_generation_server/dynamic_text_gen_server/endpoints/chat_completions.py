@@ -6,6 +6,7 @@ import ipaddress
 import json
 import logging
 import socket
+import time
 import traceback
 import urllib.error
 import urllib.parse
@@ -17,7 +18,10 @@ from enum import Enum
 from functools import partial
 from typing import Any, Optional
 
+# Each socket operation of a remote media fetch times out after this long, and the fetch fails if
+# its body has not arrived by then.
 _MEDIA_FETCH_TIMEOUT_S = 5.0
+_MEDIA_FETCH_CHUNK_BYTES = 2**20
 _MEDIA_FETCH_USER_AGENT = "megatron-inference"
 
 from megatron.core.inference.config import MultimodalPromptConfig
@@ -297,7 +301,9 @@ def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) ->
     Supports base64-encoded data URLs (``data:image/...;base64,<b64>``) and
     plain ``http(s)://`` URLs. Data URLs are already bounded by the server's
     request-body limit; remote responses bypass it, so ``max_fetch_bytes``
-    bounds them instead.
+    bounds them instead. A remote fetch fails once it has taken
+    ``_MEDIA_FETCH_TIMEOUT_S`` in all, so a server that sends its body a few
+    bytes at a time cannot hold the fetching thread indefinitely.
     """
     if url.startswith("data:"):
         try:
@@ -306,6 +312,7 @@ def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) ->
             raise ValueError(f"Malformed media data URL: {url[:40]!r}") from exc
         return base64.b64decode(b64_data)
     if url.startswith(("http://", "https://")):
+        deadline = time.monotonic() + _MEDIA_FETCH_TIMEOUT_S
         parsed = urllib.parse.urlparse(url)
         if not parsed.hostname:
             raise ValueError(f"Invalid media URL: {url[:40]!r}")
@@ -325,21 +332,46 @@ def _extract_media_url_bytes(url: str, *, max_fetch_bytes: int | None = None) ->
         ):
             raise ValueError(f"Refusing to fetch media from non-public address: {parsed.hostname}")
         req = urllib.request.Request(url, headers={"User-Agent": _MEDIA_FETCH_USER_AGENT})
+        chunks, size = [], 0
         with _no_redirect_opener.open(req, timeout=_MEDIA_FETCH_TIMEOUT_S) as response:
-            if max_fetch_bytes is None:
-                return response.read()
-            data = response.read(max_fetch_bytes + 1)
-        if len(data) > max_fetch_bytes:
+            # read1 returns after one socket read, so the deadline is checked as the body
+            # arrives. Reading one byte past the limit detects oversize without buffering the rest.
+            while max_fetch_bytes is None or size <= max_fetch_bytes:
+                if time.monotonic() > deadline:
+                    raise ValueError(
+                        f"Media at {parsed.hostname} took longer than "
+                        f"{_MEDIA_FETCH_TIMEOUT_S} s to fetch"
+                    )
+                read_size = _MEDIA_FETCH_CHUNK_BYTES
+                if max_fetch_bytes is not None:
+                    read_size = min(read_size, max_fetch_bytes + 1 - size)
+                chunk = response.read1(read_size)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
+        if max_fetch_bytes is not None and size > max_fetch_bytes:
             raise ValueError(f"Media at {parsed.hostname} exceeds {max_fetch_bytes} byte limit")
-        return data
+        return b"".join(chunks)
     raise ValueError(f"Unsupported media URL scheme: {url[:40]!r}")
+
+
+def _has_media_blocks(messages) -> bool:
+    """True when a message carries a block that _extract_multimodal_from_messages loads."""
+    return any(
+        isinstance(chunk, dict) and chunk.get("type") in {"image_url", "video_url", "input_video"}
+        for message in messages
+        if isinstance(message, dict) and isinstance(message.get("content"), list)
+        for chunk in message["content"]
+    )
 
 
 def _extract_multimodal_from_messages(messages, max_fetch_bytes: int | None = None):
     """Extract media bytes and replace structured blocks with internal slots.
 
     Remote image fetching is blocking, so callers must run this function off
-    the event loop. ``max_fetch_bytes`` bounds each remote media response.
+    the event loop when ``_has_media_blocks(messages)``. ``max_fetch_bytes``
+    bounds each remote media response.
     """
     if not isinstance(messages, list):
         return messages, [], [], []
@@ -1407,15 +1439,21 @@ try:
             return Response("'messages' must be a list", status=400)
         # Extract structured media before template sanitization. Remote image fetches block, so
         # keep this work off the event loop; remote responses bypass Quart's request-body limit,
-        # so apply the same bound to them.
+        # so apply the same bound to them. A request without media blocks has nothing to load and
+        # stays on the loop, so it never queues behind slow fetches for an executor thread.
+        extract = partial(
+            _extract_multimodal_from_messages,
+            messages,
+            current_app.config.get("MAX_CONTENT_LENGTH"),
+        )
         try:
-            messages, image_bytes_list, video_bytes_list, media_slots = await asyncio.to_thread(
-                _extract_multimodal_from_messages,
-                messages,
-                current_app.config.get("MAX_CONTENT_LENGTH"),
-            )
+            if _has_media_blocks(messages):
+                extracted = await asyncio.to_thread(extract)
+            else:
+                extracted = extract()
         except ValueError as error:
             return Response(str(error), status=400)
+        messages, image_bytes_list, video_bytes_list, media_slots = extracted
         multi_modal_data = None
         if image_bytes_list:
             multi_modal_data = {"image": image_bytes_list}

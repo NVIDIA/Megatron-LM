@@ -6,16 +6,21 @@ The HTTP tests reuse the fake inference client and app builder from test_endpoin
 which pins the behavior shared with /v1/completions.
 """
 
+import asyncio
 import base64
 import contextlib
 import copy
+import http.server
 import inspect
 import logging
 import re
 import socket
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
@@ -97,9 +102,10 @@ class _FakeMediaResponse:
     def __exit__(self, *exc):
         return False
 
-    def read(self, size=-1):
+    def read1(self, size):
         self.read_sizes.append(size)
-        return self._data if size is None or size < 0 else self._data[:size]
+        chunk, self._data = self._data[:size], self._data[size:]
+        return chunk
 
 
 _PAYLOAD = b"x" * 64
@@ -115,10 +121,17 @@ _REMOTE_URL = "https://example.com/cat.png"
         pytest.param(
             _image_data_url(_PAYLOAD), 4, None, _PAYLOAD, [], None, id="data-url-ignores-limit"
         ),
+        # The body is read in chunks of at most 1 MiB until the server closes it.
         pytest.param(
-            _REMOTE_URL, None, _PUBLIC_ADDRESS, b"image", [-1], None, id="remote-unbounded"
+            _REMOTE_URL,
+            None,
+            _PUBLIC_ADDRESS,
+            b"image",
+            [2**20, 2**20],
+            None,
+            id="remote-unbounded",
         ),
-        pytest.param(_REMOTE_URL, 5, _PUBLIC_ADDRESS, b"image", [6], None, id="remote-at-limit"),
+        pytest.param(_REMOTE_URL, 5, _PUBLIC_ADDRESS, b"image", [6, 1], None, id="remote-at-limit"),
         # Reading one byte past the limit detects oversize without buffering the rest.
         pytest.param(
             _REMOTE_URL,
@@ -211,6 +224,52 @@ def test_extract_media_url_bytes(
     assert response.read_sizes == expected_read_sizes
 
 
+@contextlib.contextmanager
+def _dripping_media_server(byte_count, interval_s):
+    """Serve a body on 127.0.0.1 one byte every ``interval_s``, each inside the socket timeout."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            try:
+                for _ in range(byte_count):
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                    time.sleep(interval_s)
+            except OSError:
+                pass  # The client hung up.
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}/drip.png"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_media_fetch_fails_at_its_deadline(monkeypatch):
+    """Each byte of a dripped body arrives inside the socket timeout; the fetch must still end."""
+    monkeypatch.setattr(chat_completions_module, "_MEDIA_FETCH_TIMEOUT_S", 1.0)
+    # The SSRF guard refuses loopback; let it pass, and reach the server directly, never by proxy.
+    monkeypatch.setattr(
+        chat_completions_module.socket, "gethostbyname", lambda host: _PUBLIC_ADDRESS
+    )
+    monkeypatch.setenv("no_proxy", "*")
+
+    with _dripping_media_server(byte_count=100, interval_s=0.05) as url:  # a 5 s drip
+        start = time.monotonic()
+        with pytest.raises(ValueError, match="took longer than 1.0 s to fetch"):
+            _extract_media_url_bytes(url)
+        elapsed = time.monotonic() - start
+
+    assert elapsed < 2.0  # The read in flight at the deadline ends with the next byte.
+
+
 @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
 def test_media_fetch_refuses_redirects(code):
     request = urllib.request.Request("https://example.com/a.png")
@@ -255,6 +314,33 @@ async def test_chat_endpoint_bounds_remote_media_by_max_content_length():
 
     assert response.status_code == 400
     assert extract.call_args.args[1] == 2**30
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content", ["hello", [{"type": "text", "text": "hello"}]], ids=["string", "text-parts"]
+)
+async def test_chat_without_media_does_not_wait_for_media_fetches(content):
+    """Slow remote media fetches can fill the loop's default executor; text must not wait on it."""
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    release = threading.Event()
+    slow_fetch = loop.run_in_executor(None, release.wait)  # holds the only worker
+    body = {"messages": [{"role": "user", "content": content}]}
+    try:
+        # The server renders templates on its own executor.
+        with ThreadPoolExecutor(max_workers=1) as tokenize_executor:
+            app = build_app(CHAT_PATH, ReplyingClient(), tokenize_executor=tokenize_executor)
+            request = asyncio.ensure_future(app.test_client().post(CHAT_PATH, json=body))
+            done, _ = await asyncio.wait([request], timeout=5)
+            release.set()  # Lets a request that queued behind the slow fetch finish.
+            response = await request
+    finally:
+        release.set()
+        await slow_fetch
+
+    assert done, "a chat request without media waited for the slow fetch's executor thread"
+    assert response.status_code == 200, await response.get_data(as_text=True)
 
 
 # --- multimodal message extraction --------------------------------------------
