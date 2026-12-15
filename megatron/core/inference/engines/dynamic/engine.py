@@ -1013,7 +1013,8 @@ class DynamicInferenceEngine(
             # was encoded without the weights, and the capture cleared its context entries,
             # so it is re-encoded even when stale embeddings are allowed.
             self._invalidate_vision_state(ignore_allow_stale=self._deferred_cuda_graph_capture)
-            self._deferred_cuda_graph_capture = False
+            if self._deferred_cuda_graph_capture:
+                self._deferred_cuda_graph_capture = False
 
             # Request records outlive the context buffers. Refresh every stale
             # VLM record, including PERSIST/OFFLOAD requests that need not be
