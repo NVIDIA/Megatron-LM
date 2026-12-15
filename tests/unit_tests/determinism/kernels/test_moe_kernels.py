@@ -1206,6 +1206,34 @@ class TestMoEModules:
             what=f"TopKRouter[{balancing}, hash={hash_routing}]",
         )
 
+    def test_global_aux_loss_counter_replay(self):
+        """Replay a BF16 microbatch past the last consecutive BF16 integer."""
+        self._init()
+        seeded()
+        config = _moe_config(moe_router_load_balancing_type="global_aux_loss")
+        router = (
+            TopKRouter(config, pg_collection=ProcessGroupCollection.use_mpu_process_groups())
+            .cuda()
+            .bfloat16()
+        )
+        router.set_layer_number(1)
+        hidden = torch.randn(64, 1, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+
+        def run(x):
+            router.ga_steps.fill_(256)
+            router.global_tokens_per_expert.fill_(65536)
+            probs, routes = router(x)
+            return probs, routes, router.ga_steps, router.global_tokens_per_expert
+
+        outputs, grads = assert_replays_bit_exact(
+            run, (hidden,), replays=3, contention=True, what="global auxiliary loss counters"
+        )
+        assert outputs["out[2]"].item() == 257
+        counts = outputs["out[1]"].sum(dim=0).float()
+        torch.distributed.all_reduce(counts, group=router.tp_dp_cp_group)
+        assert torch.equal(outputs["out[3]"], 65536 + counts)
+        assert torch.isfinite(grads["in[0]"]).all()
+
     @pytest.mark.single_rank
     def test_inference_topk1_router_preserves_route_axis(self):
         from megatron.core.inference.utils import InferenceMode
