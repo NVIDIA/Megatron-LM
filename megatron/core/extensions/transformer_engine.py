@@ -4177,19 +4177,6 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             ):
                 return MLP.forward(self, hidden_states, **kwargs)
 
-            # This path picks its own recipe below and bypasses the linear wrappers, so it
-            # cannot apply a quant_recipe precision override.
-            if (
-                _get_fused_linears_quant_recipe(
-                    self.linear_fc1, self.linear_fc2, self.__class__.__name__
-                )
-                is not None
-            ):
-                raise ValueError(
-                    f"{self.__class__.__name__} does not support a quant_recipe precision "
-                    "override on linear_fc1/linear_fc2; use TEFusedMLP or the unfused MLP."
-                )
-
             orig_shape = hidden_states.shape
             hidden_size = hidden_states.size(-1)
             hidden_states_2d = hidden_states.view(-1, hidden_size)
