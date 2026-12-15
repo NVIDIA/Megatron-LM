@@ -449,6 +449,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_tensor_parallel_kernels.py",
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
+            "tests/unit_tests/tensor_parallel/test_gather_last_dim_into.py",
         ),
         kind="torch-op",
         notes="VocabParallelEmbedding (weight[idx] deterministic branch vs F.embedding, and the main_grad "
@@ -480,6 +481,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             C + "test_gpt_model.py",
             K + "test_csa_packed_kernels.py",
             K + "test_ordered_reduce_kernels.py",
+            "tests/unit_tests/tensor_parallel/test_gather_last_dim_into.py",
         ),
         kind="external-lib",
         notes="NCCL floating-point reductions pinned by NCCL_ALGO=Ring; covered by the TP/EP/FSDP cells of the model-level suite. "
@@ -1363,11 +1365,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="inference_tp_layers",
         sources=("megatron/core/tensor_parallel/inference_layers.py",),
+        tests=("tests/unit_tests/tensor_parallel/test_gather_last_dim_into.py",),
         kind="dispatch",
         training_path=False,
-        exempt_reason="Inference-only TP layers composing tex.rmsnorm_fwd (the TE norm kernel is "
+        notes="Inference-only TP layers composing tex.rmsnorm_fwd (the TE norm kernel is "
         "replayed in test_te_wrappers.py), FlashInfer MXFP8 GEMM (Blackwell only) and TE "
-        "gather / reduce-scatter collectives.",
+        "gather / reduce-scatter collectives. The vocab-parallel output all-gather into a "
+        "destination tensor (multimem and NCCL) is replayed eager and from a CUDA graph in "
+        "test_gather_last_dim_into.py.",
     ),
     KernelEntry(
         name="te_tp_collectives",

@@ -29,6 +29,8 @@ from megatron.core.ops.collectives.ordered_reduce import (
 from megatron.core.ops.linear.ordered import row_parallel_shard_partials
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.tensor_parallel.mappings import (
+    copy_first_dim_gather_to_last_dim,
+    gather_along_last_dim_into,
     gather_from_tensor_model_parallel_region,
     reduce_scatter_to_sequence_parallel_region,
 )
@@ -619,6 +621,7 @@ def inference_all_gather_from_tensor_model_parallel_region(
     tp_group: torch.distributed.ProcessGroup,
     config: TransformerConfig,
     barrier_before: bool = False,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """NVLS-optimized all-gather along the last dimension, with NCCL fallback.
 
@@ -633,10 +636,16 @@ def inference_all_gather_from_tensor_model_parallel_region(
     ``barrier_before`` is forwarded to `multimem_all_gather`: pass ``True`` when
     this all-gather directly follows another all-gather on the shared symmetric
     buffer so it barriers before overwriting the previous contents.
+
+    ``out``, if given, receives the gathered result instead of a new tensor: shape
+    ``[..., tp_size * x.size(-1)]`` with unit stride in the last dimension, any dtype (cast as
+    by ``Tensor.copy_``). The rank-major gather is then copied into it once (see
+    `copy_first_dim_gather_to_last_dim`), with no concatenated intermediate, and ``out`` is
+    returned. Bit-identical to ``out.copy_(<result without out>)``.
     """
     tp_size = dist.get_world_size(tp_group)
     if tp_size == 1:
-        return x
+        return x if out is None else out.copy_(x)
 
     triton_nvls_kernels_allowed = not getattr(
         config, 'inference_disable_triton_nvls_kernels', False
@@ -655,9 +664,13 @@ def inference_all_gather_from_tensor_model_parallel_region(
                 symm_mem_buffer["handle"],
                 barrier_before=barrier_before,
             )
+            if out is not None:
+                return copy_first_dim_gather_to_last_dim(symm_mem_buffer["tensor"], tp_size, out)
             tensor_list = symm_mem_buffer["tensor"].chunk(tp_size, dim=0)
             return torch.cat(tensor_list, dim=-1).contiguous()
 
+    if out is not None:
+        return gather_along_last_dim_into(x, out, tp_group)
     return gather_from_tensor_model_parallel_region(x, group=tp_group)
 
 

@@ -39,6 +39,7 @@ from ..dist_checkpointing.mapping import ShardedStateDict
 from ..transformer.utils import make_sharded_tensors_for_checkpoint
 from .mappings import (
     copy_to_tensor_model_parallel_region,
+    gather_along_last_dim_into,
     gather_from_sequence_parallel_region,
     gather_from_tensor_model_parallel_region,
     reduce_from_tensor_model_parallel_region,
@@ -1354,6 +1355,7 @@ class ColumnParallelLinear(torch.nn.Module):
         runtime_gather_output: Optional[bool] = None,
         inference_tp_ag_barrier: bool = False,
         output_dtype: Optional[torch.dtype] = None,
+        gather_output_into: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward of ColumnParallelLinear
 
@@ -1372,6 +1374,9 @@ class ColumnParallelLinear(torch.nn.Module):
                 (``megatron.core.inference.communication.torch_symm_triton.collectives``).
             output_dtype (torch.dtype, optional): GEMM output dtype for this call.
                 Default None means the `output_dtype` arg in the constructor will be used.
+            gather_output_into (torch.Tensor, optional): Inference only (no autograd). When the
+                output is gathered, write it into this tensor instead of a new one and return
+                it; see `gather_tensor_parallel_output`. Must be None when not gathering.
 
         Returns:
             - output
@@ -1456,15 +1461,19 @@ class ColumnParallelLinear(torch.nn.Module):
 
         if gather_output:
             output = self.gather_tensor_parallel_output(
-                output_parallel, barrier_before=inference_tp_ag_barrier
+                output_parallel, barrier_before=inference_tp_ag_barrier, out=gather_output_into
             )
         else:
+            assert gather_output_into is None, "gather_output_into requires a gathered output"
             output = output_parallel
         output_bias = self.bias if self.skip_bias_add else None
         return output, output_bias
 
     def gather_tensor_parallel_output(
-        self, output_parallel: torch.Tensor, barrier_before: bool = False
+        self,
+        output_parallel: torch.Tensor,
+        barrier_before: bool = False,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """All-gather a partitioned output along the last dimension.
 
@@ -1473,17 +1482,24 @@ class ColumnParallelLinear(torch.nn.Module):
             barrier_before: Barrier before the inference-optimized all-gather overwrites the
                 shared symmetric buffer. Set it when this gather directly follows another
                 all-gather on that buffer. Ignored by the default NCCL all-gather.
+            out: Inference only (no autograd). Destination of the gathered output, shape
+                [..., output_size] with unit stride in the last dimension, any dtype (cast as
+                by ``Tensor.copy_``). The rank-major all-gather result is copied into it once,
+                with no concatenated intermediate; bit-identical to ``out.copy_(<gathered>)``.
 
         Returns:
-            The gathered output, [..., output_size].
+            The gathered output, [..., output_size] (``out`` when given).
         """
         if self.use_inference_optimized_all_gather and InferenceMode.is_active():
             # Deferred to avoid circular import: inference_layers → TE → layers.
             from .inference_layers import inference_all_gather_from_tensor_model_parallel_region
 
             return inference_all_gather_from_tensor_model_parallel_region(
-                output_parallel, self.tp_group, self.config, barrier_before=barrier_before
+                output_parallel, self.tp_group, self.config, barrier_before=barrier_before, out=out
             )
+        if out is not None:
+            assert not torch.is_grad_enabled(), "gather into `out` is inference-only"
+            return gather_along_last_dim_into(output_parallel, out, self.tp_group)
         return gather_from_tensor_model_parallel_region(output_parallel, group=self.tp_group)
 
     def backward_dw(self) -> None:

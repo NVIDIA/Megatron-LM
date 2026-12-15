@@ -954,24 +954,37 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
 
         # Inference consumes logits in fp32: emit them so when the head can, upcast otherwise.
         emit_fp32 = in_inference_mode and self.lm_head_can_emit_fp32
+        # Dynamic inference under CUDA graphs: the logits live in the controller's persistent
+        # buffer, and the model returns a view of it, so no graph pins its own copy. The head
+        # gathers the vocab-parallel logits straight into it when it can.
+        logits_into = (
+            self._inference_logits_destination(
+                inference_context, hidden_states, runtime_gather_output, emit_fp32
+            )
+            if in_inference_mode
+            else None
+        )
         logits, _ = self.output_layer(
             hidden_states,
             weight=output_weight,
             runtime_gather_output=runtime_gather_output,
             output_dtype=torch.float32 if emit_fp32 else None,
+            gather_output_into=logits_into,
         )
-
-        # Apply MuP output scaling to logits
-        logits = self._scale_logits(logits)
-        if in_inference_mode:
-            logits = logits.float()
-        # Dynamic inference under CUDA graphs: write the logits into the controller's
-        # persistent buffer and return a view of it, so no graph pins its own copy.
-        logits_buffer = getattr(inference_context, "logits_output_buffer", None)
-        if logits_buffer is not None:
-            buffer_rows = logits_buffer[0, : logits.shape[0]]
-            buffer_rows.copy_(logits.squeeze(1))
-            logits = buffer_rows.unsqueeze(1)
+        if logits_into is not None:
+            # MuP output scaling, in place: the head emitted the buffer's dtype.
+            if self._scales_logits():
+                logits.mul_(self.config.mup_output_mult)
+        else:
+            # Apply MuP output scaling to logits
+            logits = self._scale_logits(logits)
+            if in_inference_mode:
+                logits = logits.float()
+            logits_buffer = getattr(inference_context, "logits_output_buffer", None)
+            if logits_buffer is not None:
+                buffer_rows = logits_buffer[0, : logits.shape[0]]
+                buffer_rows.copy_(logits.squeeze(1))
+                logits = buffer_rows.unsqueeze(1)
         gather_output = (
             self.output_layer.gather_output
             if runtime_gather_output is None

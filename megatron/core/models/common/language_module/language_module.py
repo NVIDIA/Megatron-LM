@@ -23,6 +23,7 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
+from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.transformer.cuda_graphs import CudaGraphManager
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.multi_token_prediction import tie_word_embeddings_state_dict
@@ -437,6 +438,52 @@ class LanguageModule(MegatronModule):
         if self.config.mup_output_mult != 1.0:
             return logits * self.config.mup_output_mult
         return logits
+
+    def _inference_logits_destination(
+        self,
+        inference_context,
+        hidden_states: Tensor,
+        runtime_gather_output: Optional[bool],
+        emit_fp32: bool,
+    ) -> Optional[Tensor]:
+        """Rows of the controller's persistent logits buffer for the LM head to gather into.
+
+        Under CUDA graphs the dynamic-inference controller keeps the logits in a persistent
+        buffer (``inference_context.logits_output_buffer``). Rather than concatenating the
+        vocab-parallel all-gather into a new tensor and copying that into the buffer, the head
+        can write the gathered logits straight into the buffer rows (see
+        `ColumnParallelLinear.gather_tensor_parallel_output`), saving a full copy of the logits.
+
+        Returns the ``[rows, 1, vocab]`` destination view, or None to keep the out-of-place path:
+        no buffer, an output that is not gathered, an LM head other than `ColumnParallelLinear`'s
+        forward, a batch dimension other than 1, or MuP scaling of logits that the head does
+        not emit in the buffer's dtype (the scaling then runs in place on the buffer, which
+        is bit-identical to scaling out of place only in the same dtype).
+        """
+        logits_buffer = getattr(inference_context, "logits_output_buffer", None)
+        if logits_buffer is None or hidden_states.shape[1] != 1:
+            return None
+        gather_output = (
+            self.output_layer.gather_output
+            if runtime_gather_output is None
+            else runtime_gather_output
+        )
+        if not (
+            gather_output
+            and isinstance(self.output_layer, ColumnParallelLinear)
+            and type(self.output_layer).forward is ColumnParallelLinear.forward
+        ):
+            return None
+        if self._scales_logits() and not (emit_fp32 and logits_buffer.dtype == torch.float32):
+            return None
+        rows = hidden_states.shape[0]
+        if self.output_layer.sequence_parallel:
+            rows *= get_pg_size(self.output_layer.tp_group)
+        return logits_buffer[0, :rows].unsqueeze(1)
+
+    def _scales_logits(self) -> bool:
+        """Whether `_scale_logits` changes the logits (MuP output scaling)."""
+        return self.config.use_mup and self.config.mup_output_mult != 1.0
 
     def shared_embedding_or_output_weight(self) -> Tensor:
         """Gets the embedding weight or output logit weights when share embedding and output weights set to True

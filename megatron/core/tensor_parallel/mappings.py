@@ -105,6 +105,49 @@ def _gather_along_last_dim(input_, group):
     return output
 
 
+def copy_first_dim_gather_to_last_dim(
+    gathered: torch.Tensor, world_size: int, out: torch.Tensor
+) -> torch.Tensor:
+    """Write a rank-major first-dimension all-gather into ``out`` as a last-dimension gather.
+
+    ``gathered`` holds the ``world_size`` ranks' ``[S, ..., n]`` tensors stacked along dim 0;
+    ``out`` (shape ``[S, ..., world_size * n]``, unit stride in the last dimension, any dtype)
+    receives ``torch.cat(gathered.chunk(world_size, dim=0), dim=-1)`` cast as by
+    ``Tensor.copy_``, bit for bit, in a single copy with no intermediate tensor.
+
+    Returns:
+        ``out``.
+    """
+    if out.dtype == gathered.dtype and out.is_contiguous():
+        # The concatenation kernel writing in place: much faster than the strided copy below.
+        return torch.cat(gathered.chunk(world_size, dim=0), dim=-1, out=out)
+    rank_major = gathered.unflatten(0, (world_size, -1)).movedim(0, -2)
+    out.unflatten(-1, (world_size, -1)).copy_(rank_major)
+    return out
+
+
+def gather_along_last_dim_into(
+    input_: torch.Tensor, out: torch.Tensor, group: torch.distributed.ProcessGroup
+) -> torch.Tensor:
+    """All-gather ``input_`` along the last dimension straight into ``out`` (no autograd).
+
+    Same result as ``out.copy_(_gather_along_last_dim(input_, group))``, bit for bit, but the
+    rank-major all-gather result is copied once into ``out`` instead of being concatenated
+    into a new tensor first.
+
+    Returns:
+        ``out``.
+    """
+    world_size = group.size()
+    if world_size == 1:
+        return out.copy_(input_)
+    dim_size = list(input_.size())
+    dim_size[0] = dim_size[0] * world_size
+    gathered = torch.empty(dim_size, dtype=input_.dtype, device=torch.cuda.current_device())
+    dist_all_gather_func(gathered, input_.contiguous(), group=group)
+    return copy_first_dim_gather_to_last_dim(gathered, world_size, out)
+
+
 def _reduce_scatter_along_last_dim(input_, group):
     """Reduce-scatter tensors on the last dimension."""
 
