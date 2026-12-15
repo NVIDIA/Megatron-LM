@@ -9206,7 +9206,7 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
 
         env.engine.add_request(
             request_id=0,
-            prompt=torch.zeros(prompt_length, dtype=torch.int64, device='cuda'),
+            prompt=torch.zeros(prompt_length, dtype=torch.int64, device="cuda"),
             sampling_params=SamplingParams(
                 num_tokens_to_generate=num_tokens_to_generate,
                 termination_id=test_config.vocab_size - 1,  # Won't trigger naturally
