@@ -334,12 +334,23 @@ class TestOrderedReduceKernels:
 
     @_requires_tp(2)
     @pytest.mark.parametrize("sequence_parallel", [False, True], ids=["all_reduce", "rs"])
-    def test_tp_shard_row_linear_replays_fwd_bwd(self, sequence_parallel):
+    @pytest.mark.parametrize("without_multicast", [False, True])
+    def test_tp_shard_row_linear_replays_fwd_bwd(
+        self, sequence_parallel, without_multicast, monkeypatch
+    ):
         """Several shards per rank: shard forward plus the stock row-parallel backward."""
         group = self._init(2)
         seeded()
         x = _mixed_magnitudes((TOKENS, 2, K // 2), 6 + group.rank()).requires_grad_(True)
         w = (torch.randn(HIDDEN, K // 2, device="cuda") * 0.02).bfloat16().requires_grad_(True)
+        # The ordered kernel reads peer pointers. Exercise the same replay
+        # when PyTorch has allocated symmetric memory without a multicast map.
+        if without_multicast:
+            key, size_mb = orl._training_buffer_spec(
+                group, 2 * TOKENS * 2 * HIDDEN * x.element_size()
+            )
+            buf = SymmetricMemoryManager.get_buffer(key, process_group=group, size_mb=size_mb)
+            monkeypatch.setattr(buf, "_multicast_missing", True)
         assert_replays_bit_exact(
             lambda x, w: orl.tp_shard_row_linear(x, w, group, 2, sequence_parallel),
             (x, w),

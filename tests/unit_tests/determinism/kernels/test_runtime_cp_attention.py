@@ -760,3 +760,26 @@ def test_mla_decode_step_without_absorbed_kernel_replays():
         assert torch.isfinite(out[0]["out"]).all()
     finally:
         Utils.destroy_model_parallel()
+
+
+@torch.no_grad()
+def test_symmetric_qkv_gather_replays(symmetric_inference_tp):
+    """The replicated KV path gathers QKV along the last axis after a shared-buffer gather."""
+    from types import SimpleNamespace
+
+    from megatron.core.tensor_parallel.inference_layers import (
+        inference_all_gather_from_tensor_model_parallel_region,
+        symmetric_gather_from_sequence_parallel_region,
+    )
+
+    group = symmetric_inference_tp
+    x = torch.arange(256, device="cuda", dtype=torch.bfloat16)[:, None, None]
+    x = x.expand(256, 1, 256).contiguous()
+    expected = torch.cat((x, -x), dim=-1)
+    qkv = x if group.rank() == 0 else -x
+    for _ in range(3):
+        symmetric_gather_from_sequence_parallel_region(x, group)
+        actual = inference_all_gather_from_tensor_model_parallel_region(
+            qkv, group, SimpleNamespace(), barrier_before=True
+        )
+        assert torch.equal(actual, expected)
