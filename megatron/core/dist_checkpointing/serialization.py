@@ -128,7 +128,7 @@ def load(
 
     verify_checkpoint(checkpoint_dir)
     if verify_integrity:
-        verify_integrity_manifest(checkpoint_dir)
+        verify_integrity_manifest(checkpoint_dir, process_group=process_group)
     if sharded_strategy is None:
         sharded_strategy = TorchDistLoadShardedStrategy()
 
@@ -191,6 +191,7 @@ def load(
         local_metadata,
         global_metadata,
         ckpt_sharded_metadata,
+        process_group=process_group,
     )
 
     loaded_state_dict = sharded_strategy.load(sharded_state_dict, checkpoint_dir)
