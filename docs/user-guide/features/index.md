@@ -12,6 +12,7 @@
 Guides for Megatron Core training and inference features.
 
 - [CUDA Graph](cuda_graph.md)
+- [Persisted Full-Iteration CUDA Graphs](cuda_graph_persistence.md)
 - [Fine-Grained Activation Offloading](fine_grained_activation_offloading.md)
 - [Low-Precision Training Guide](low_precision_training.md)
 - [Mixture of Experts](moe.md)

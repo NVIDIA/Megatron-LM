@@ -283,6 +283,9 @@ navigation:
               - page: "CUDA Graph"
                 path: ./user-guide/features/cuda_graph.md
                 slug: cuda-graph
+              - page: "Persisted Full-Iteration CUDA Graphs"
+                path: ./user-guide/features/cuda_graph_persistence.md
+                slug: cuda-graph-persistence
               - page: "Low-Precision Training Guide"
                 path: ./user-guide/features/low_precision_training.md
                 slug: low-precision-training

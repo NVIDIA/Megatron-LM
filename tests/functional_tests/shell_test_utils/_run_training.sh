@@ -71,17 +71,21 @@ cat $TRAINING_PARAMS_PATH | envsubst "$(env | cut -d= -f1 | sed -e 's/^/$/')" >$
 TRAINING_PARAMS_PATH="$TRAINING_PARAMS_PATH.tmp"
 set -x
 
-# Pull env vars to export
+# Pull env vars to export: ENV_VARS, then this run's own (ENV_VARS_<RUN_NUMBER>), if the params
+# file has them
 set +x
-ENV_VARS=$(/usr/local/bin/yq '... comments="" | .ENV_VARS | to_entries | .[] | [.key + "=" + .value] | join(" ")' "$TRAINING_PARAMS_PATH")
-while IFS= read -r ARGUMENT; do
-    KEY=$(echo $ARGUMENT | cut -f1 -d=)
+for ENV_KEY in ENV_VARS "ENV_VARS_$RUN_NUMBER"; do
+    ENV_VARS=$(/usr/local/bin/yq 'explode(.) | ... comments="" | .'"$ENV_KEY"' // {} | to_entries | .[] | [.key + "=" + .value] | join(" ")' "$TRAINING_PARAMS_PATH")
+    while IFS= read -r ARGUMENT; do
+        [[ -n "$ARGUMENT" ]] || continue
+        KEY=$(echo $ARGUMENT | cut -f1 -d=)
 
-    KEY_LENGTH=${#KEY}
-    VALUE="${ARGUMENT:$KEY_LENGTH+1}"
+        KEY_LENGTH=${#KEY}
+        VALUE="${ARGUMENT:$KEY_LENGTH+1}"
 
-    export_env_assignment "$KEY" "$VALUE"
-done <<<"$ENV_VARS"
+        export_env_assignment "$KEY" "$VALUE"
+    done <<<"$ENV_VARS"
+done
 set -x
 
 # --deterministic-mode needs TRITON_CACHE_DIR on a path shared by all ranks when
@@ -126,7 +130,8 @@ if [[ "$IS_NEMO_TEST" == "true" ]]; then
 else
     # If this is a second run (of checkpoint-resume), we might want to use a
     # different model configuration than during first time. So if key `MODEL_ARGS_2`
-    # exists we use it, otherwise we use the same as for the first run.
+    # exists we use it, otherwise we use the same as for the first run. (The run's
+    # environment can differ the same way: `ENV_VARS_2`, above.)
     if [[ $RUN_NUMBER -gt 1 && $(/usr/local/bin/yq 'has("MODEL_ARGS_'$RUN_NUMBER'")' "$TRAINING_PARAMS_PATH") == true ]]; then
         export KEY="MODEL_ARGS_$RUN_NUMBER"
     else

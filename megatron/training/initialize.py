@@ -437,6 +437,12 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
     if model_config is None:
         # Direct inference/bootstrap callers have not constructed a training model config.
         model_config = cfg.model.transformer if isinstance(cfg, PretrainConfigContainer) else args
+    if args is None and getattr(model_config, 'cuda_graph_persist_mode', 'none') != 'none':
+        # Persistence reads Megatron's argument namespace (its fingerprint is the arguments).
+        raise RuntimeError(
+            'cuda_graph_persist_mode needs the argument-based entry point (pretrain with parsed '
+            'arguments): the config-only one does not run graph persistence'
+        )
 
     device_count = torch.cuda.device_count()
     if torch.distributed.is_initialized():
@@ -458,6 +464,12 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 _bind_to_device_numa_node(device_index, safe_get_rank())
             torch.cuda.set_device(device_index)
             device_id = torch.device(f'cuda:{device_index}')
+            # Full-iteration CUDA graph persistence: before the first device allocation (NCCL's
+            # init below), the window of addresses this process allocates in.
+            if getattr(args, 'cuda_graph_persist_mode', 'none') != 'none':
+                from megatron.core.full_cuda_graph_persist import init_persistence
+
+                init_persistence(args).early_init()
         else:
             device_id = None
 
@@ -594,6 +606,13 @@ def _initialize_distributed(get_embedding_ranks, get_position_embedding_ranks, s
                 f"> initialized pipeline model parallel with size "
                 f"{mpu.get_pipeline_model_parallel_world_size()}"
             )
+            # Full-iteration CUDA graph persistence, once the process groups exist: the checks
+            # that all ranks agree on (the hook and the archive directory), also where
+            # early_init() turned persistence off.
+            if getattr(args, 'cuda_graph_persist_mode', 'none') != 'none':
+                from megatron.core.full_cuda_graph_persist import init_persistence
+
+                init_persistence(args).after_comm_init()
             return pg_collection
 
 
