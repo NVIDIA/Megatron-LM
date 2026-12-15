@@ -429,6 +429,55 @@ def test_contiguous_optimizer_does_not_add_new_tp_resharding_restriction():
     validate_glu_optimizer_layout(checkpoint, _args(tp=2, etp=2), loading_optimizer=True)
 
 
+def _sequential(args, how):
+    """SequentialMLP experts: contiguous FC1 rows whatever the routed interleave setting."""
+    if how == "no-grouped-gemm":
+        args.moe_grouped_gemm = False
+    else:
+        args.transformer_impl = "local"
+    return args
+
+
+@pytest.mark.parametrize("how", ["no-grouped-gemm", "local-impl"])
+@pytest.mark.parametrize("sequential_side", ["source", "target"])
+def test_switch_between_grouped_and_sequential_experts_rejects_interleaved_optimizer(
+    how, sequential_side
+):
+    # The experts share checkpoint keys, but only grouped experts interleave their FC1 rows.
+    source, target = _args(routed=2), _args(routed=2)
+    _sequential(source if sequential_side == "source" else target, how)
+    checkpoint = {"args": source, "optimizer": {}}
+
+    with pytest.raises(ValueError):
+        validate_glu_optimizer_layout(checkpoint, target, loading_optimizer=True)
+    validate_glu_optimizer_layout(checkpoint, target, loading_optimizer=False)
+
+
+@pytest.mark.parametrize("how", ["no-grouped-gemm", "local-impl"])
+def test_sequential_experts_ignore_inactive_interleave_setting(how):
+    sequential = _sequential(_args(routed=2), how)
+    for source, target in (
+        (sequential, _sequential(_args(), how)),
+        (sequential, _args()),
+        (_args(), sequential),
+    ):
+        validate_glu_optimizer_layout({"args": source}, target, loading_optimizer=True)
+    validate_glu_checkpoint_backend(sequential, ckpt_format="fsdp_dtensor")
+    # SequentialMLP's local_experts keys are never converted.
+    weight = _canonical((8, 3))
+    key = "decoder.layers.0.mlp.experts.local_experts.0.linear_fc1.weight"
+    assert prepare_glu_checkpoint_for_load({"model": {key: weight}}, sequential)["model"][key] is (
+        weight
+    )
+
+
+def test_bridge_config_records_sequential_experts():
+    source = {"cfg": {"model": dict(vars(_args(routed=2)), moe_grouped_gemm=False)}}
+    validate_glu_optimizer_layout(source, _args(), loading_optimizer=True)
+    with pytest.raises(ValueError):
+        validate_glu_optimizer_layout(source, _args(routed=2), loading_optimizer=True)
+
+
 @pytest.mark.parametrize("config_format", ["args-dict", "bridge-dict", "bridge-namespace"])
 def test_existing_checkpoint_config_describes_optimizer_only(config_format):
     source = _args(routed=2, shared=4)

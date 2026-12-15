@@ -40,8 +40,14 @@ def _interleave_sizes(config):
     )
     if not gated_linear_unit:
         return {"routed": None, "shared": None}
+    # Only grouped experts interleave; SequentialMLP shares their checkpoint keys but not the rows.
+    grouped_experts = _config_value(config, 'moe_grouped_gemm', True) and (
+        _config_value(config, 'transformer_impl') != 'local'
+    )
     sizes = {
-        'routed': _config_value(config, 'moe_mlp_glu_interleave_size'),
+        'routed': (
+            _config_value(config, 'moe_mlp_glu_interleave_size') if grouped_experts else None
+        ),
         'shared': (
             _config_value(config, 'moe_shared_expert_glu_interleave_size')
             if _config_value(config, 'use_grouped_gemm_for_shared_expert', False)
