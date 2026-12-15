@@ -694,6 +694,56 @@ class TestTEFusedMLPWithGroupedLinearSpec:
         assert mlp.forward(hidden_states, test_kwarg=True) == ("output", "bias")
         assert calls == {"hidden_states": hidden_states, "kwargs": {"test_kwarg": True}}
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.internal
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.parametrize("glu_interleave_size", [None, 32])
+    def test_hf_gate_and_up_weights_load_and_export_through_the_gated_mapping(
+        self, glu_interleave_size
+    ):
+        from megatron.bridge.conversion.param_mapping import GatedMLPMapping
+
+        config = _make_config(
+            hidden_size=256,
+            ffn_hidden_size=512,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            use_cpu_initialization=False,
+            use_grouped_gemm_for_dense_mlp=True,
+            use_transformer_engine_op_fuser=True,
+            mlp_glu_interleave_size=glu_interleave_size,
+        )
+        mapping = GatedMLPMapping(
+            "decoder.layers.0.mlp.linear_fc1.weight",
+            gate="model.layers.0.mlp.gate_proj.weight",
+            up="model.layers.0.mlp.up_proj.weight",
+        )
+        hf = {
+            name: torch.randn(512, 256, device="cuda", dtype=torch.bfloat16) * 0.05
+            for name in ("gate", "up")
+        }
+        down = torch.randn(256, 512, device="cuda", dtype=torch.bfloat16) * 0.05
+
+        def rel(actual, expected):
+            return ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+
+        hidden = torch.randn((2, 128, config.hidden_size), device="cuda", dtype=torch.bfloat16)
+        outputs = {}
+        with torch.no_grad():
+            for cls in (TEFusedMLP, TEFusedMLPWithGroupedLinear):
+                mlp = cls(config, _make_submodules()).cuda()
+                mlp.linear_fc1.weight.copy_(mapping.hf_to_megatron(hf, mlp.linear_fc1))
+                mlp.linear_fc2.weight.copy_(down)
+                outputs[cls] = mlp(hidden)[0]
+                exported = mapping.megatron_to_hf(mlp.linear_fc1.weight, mlp.linear_fc1)
+                for name in ("gate", "up"):
+                    torch.testing.assert_close(
+                        exported[mapping.hf_param[name]], hf[name], rtol=0, atol=0
+                    )
+        assert mlp.linear_fc1.glu_interleave_size == glu_interleave_size
+        # Both MLPs compute the HF MLP in BF16, whatever FC1 layout the grouped one stores.
+        assert rel(outputs[TEFusedMLPWithGroupedLinear], outputs[TEFusedMLP]) < 2e-2
+
     def test_norm_seq_not_registered_as_submodule(self):
         # _norm_seq must be stored in a tuple (not directly as nn.Module) to avoid
         # PyTorch registering it as a submodule, which would duplicate norm weights
