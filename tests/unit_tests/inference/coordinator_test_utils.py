@@ -56,6 +56,9 @@ def make_coordinator_direct(
     """
     coordinator = object.__new__(DataParallelInferenceCoordinator)
     coordinator.request_id_to_rank = {}
+    coordinator._kv_handoff_request_ids = set()
+    coordinator._pending_kv_handoff_aborts = set()
+    coordinator._unconfirmed_kv_handoff_ranks = {}
     coordinator.request_id_to_sampling_params = {}
     coordinator.handoff_ownership = HandoffOwnership()
     coordinator.tokenizer = tokenizer
