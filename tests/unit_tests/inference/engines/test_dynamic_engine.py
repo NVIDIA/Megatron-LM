@@ -104,6 +104,7 @@ from megatron.core.models.multimodal.llava_model import LLaVAModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.gated_delta_net import HAVE_FLA
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.tokenizers.text.libraries.bytelevel_tokenizer import ByteLevelTokenizer
 from megatron.core.transformer.cuda_graphs import delete_cuda_graphs
 from megatron.core.transformer.enums import AttnBackend, CudaGraphModule, InferenceCudaGraphScope
 from megatron.core.transformer.mlp import MLPSubmodules
@@ -5143,6 +5144,162 @@ def test_stop_word_character_split_across_tokens(keep_stop):
 
     assert hits == [False, False, True]
     assert request.generated_tokens == ([0, 1, 2] if keep_stop else [0])
+
+
+def _huggingface_tokenizer(decoder):
+    """A Hugging Face fast tokenizer as Megatron wraps it, with the given decoder.
+
+    With ``"byte-level"``, its tokens are single bytes, as in a byte-level BPE vocabulary.
+    Otherwise its vocabulary is the words ``hello`` (id 1) and ``world`` (id 2), the latter
+    spelled ``▁world`` for the Llama 2 style ``"metaspace"`` decoder.
+    """
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    if decoder == "byte-level":
+        alphabet = pre_tokenizers.ByteLevel.alphabet()
+        backend = Tokenizer(models.BPE({token: i for i, token in enumerate(alphabet)}, []))
+        backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+        backend.decoder = decoders.ByteLevel()
+    else:
+        world = "▁world" if decoder == "metaspace" else "world"
+        backend = Tokenizer(models.WordLevel({"[UNK]": 0, "hello": 1, world: 2}, "[UNK]"))
+        backend.decoder = decoders.Metaspace() if decoder == "metaspace" else decoders.WordPiece()
+    huggingface_tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+    return types.SimpleNamespace(
+        _tokenizer=types.SimpleNamespace(
+            tokenizer=huggingface_tokenizer, include_special_tokens=True
+        ),
+        detokenize=huggingface_tokenizer.decode,
+    )
+
+
+def _stop_word_request(request_id, stop_words, **sampling_kwargs):
+    """A request with stop words and no other way to finish early, and its record."""
+    request = DynamicInferenceRequest(
+        request_id=request_id,
+        prompt_tokens=torch.tensor([1], dtype=torch.int64),
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=64, termination_id=-1, stop_words=stop_words, **sampling_kwargs
+        ),
+    )
+    return request, DynamicInferenceRequestRecord.from_request(request)
+
+
+@pytest.mark.parametrize("decoder", ["metaspace", "wordpiece"])
+def test_stop_word_matches_first_token_as_read_after_prompt(decoder):
+    """A stop word matches the first generated token as the response reads it after the prompt.
+
+    These decoders read a text's first word without the space they put before it elsewhere:
+    the generated token reads "world" alone, but " world" after the prompt "hello", and the
+    HTTP response returns " world".
+    """
+    from megatron.core.inference.text_generation_server.dynamic_text_gen_server.incremental_detokenizer import (  # pylint: disable=line-too-long
+        detokenize_generated_tokens,
+    )
+
+    tokenizer = _huggingface_tokenizer(decoder)
+    assert detokenize_generated_tokens(tokenizer, [1], [2]) == " world"
+    engine = _stop_word_engine(detokenize=tokenizer.detokenize)
+    request, record = _stop_word_request(9, [" world"])
+
+    request.generated_tokens.append(2)
+    hit, _, _ = engine._check_stop_words_for_request_post_append(
+        request, record=record, num_new_tokens=1
+    )
+
+    assert hit, "the stop word did not match the first generated token"
+    assert request.generated_tokens == []
+
+
+def _skipped_special_token_output(num_special_tokens=20):
+    """A tokenizer, and output "xab" with skipped special tokens between "a" and "b"."""
+    tokenizer = _huggingface_tokenizer("byte-level")
+    huggingface_tokenizer = tokenizer._tokenizer.tokenizer
+    huggingface_tokenizer.add_special_tokens({"additional_special_tokens": ["<extra>"]})
+    special = huggingface_tokenizer.convert_tokens_to_ids("<extra>")
+    x, a, b = huggingface_tokenizer.encode("xab", add_special_tokens=False)
+    tokens = [x, a] + [special] * num_special_tokens + [b]
+    assert huggingface_tokenizer.decode(tokens, skip_special_tokens=True) == "xab"
+    return tokenizer, tokens
+
+
+def test_stop_word_matches_across_skipped_special_tokens():
+    """A stop word matches its text across any number of tokens that decode to nothing.
+
+    Twenty special tokens, which decoding skips, come between the stop word's two characters.
+    """
+    tokenizer, tokens = _skipped_special_token_output()
+    engine = _stop_word_engine(detokenize=tokenizer.detokenize)
+    request, record = _stop_word_request(11, ["ab"])
+
+    hits = []
+    for token in tokens:
+        request.generated_tokens.append(token)
+        hit, _, _ = engine._check_stop_words_for_request_post_append(
+            request, record=record, num_new_tokens=1
+        )
+        hits.append(hit)
+        if hit:
+            break
+
+    assert hits == [False] * (len(tokens) - 1) + [True]
+    assert request.generated_tokens == tokens[:1]
+
+
+def test_streaming_withholds_stop_word_start_across_skipped_special_tokens():
+    """A stream does not send a stop word's first character while skipped tokens follow it.
+
+    Until "b" arrives, the text "xa" ends in the start of the stop word "ab", however many
+    skipped special tokens follow "a".
+    """
+    tokenizer, tokens = _skipped_special_token_output()
+    engine = _stop_word_engine(detokenize=tokenizer.detokenize)
+    engine._partial_emit_lengths = {}
+    engine.socket_for_receiving_requests = mock.Mock()
+    request, record = _stop_word_request(12, ["ab"], streaming=True, streaming_interval=1)
+    engine.requests = {12: RequestEntry(record=record, future=None)}
+
+    streamed = {}
+    for token in tokens[:-1]:
+        request.generated_tokens.append(token)
+        _collect_streamed_partials(engine, streamed)
+
+    sent = streamed.get(12, {"tokens": []})["tokens"]
+    assert sent == tokens[:1], f"the stream sent tokens a stop word may still remove: {sent}"
+
+
+def test_stop_word_strip_removes_first_byte_that_decoding_hides():
+    """A stripped stop word removes the token with its first byte, though decoding hides it.
+
+    Megatron's byte-level tokenizer decodes an incomplete UTF-8 character to nothing, so the
+    tokens of "a" and of the first byte of "é" decode to "a" alone. The stop word "é" begins
+    in the second token, so only the first remains, and a stream never sends the second.
+    """
+    tokenizer = ByteLevelTokenizer()
+    tokens = list("aé".encode("utf-8"))
+    assert tokens == [97, 195, 169]
+    engine = _stop_word_engine(detokenize=tokenizer.ids_to_text)
+    engine._partial_emit_lengths = {}
+    engine.socket_for_receiving_requests = mock.Mock()
+    request, record = _stop_word_request(14, ["é"], streaming=True, streaming_interval=1)
+    engine.requests = {14: RequestEntry(record=record, future=None)}
+
+    streamed = {}
+    hit = False
+    for token in tokens:
+        request.generated_tokens.append(token)
+        hit, _, _ = engine._check_stop_words_for_request_post_append(
+            request, record=record, num_new_tokens=1
+        )
+        _collect_streamed_partials(engine, streamed)
+        if hit:
+            break
+
+    assert hit, "the stop word never matched the generated text"
+    assert request.generated_tokens == [97]
+    sent = streamed.get(14, {"tokens": []})["tokens"]
+    assert sent == request.generated_tokens[: len(sent)], f"the stream sent {sent}"
 
 
 @pytest.mark.parametrize("in_running_loop", [True, False], ids=["running-loop", "no-loop"])

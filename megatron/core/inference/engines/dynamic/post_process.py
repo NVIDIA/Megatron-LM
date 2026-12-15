@@ -123,36 +123,64 @@ class StepPostProcessingMixin:
                 break
         return tokens[: max(0, len(tokens) - skip)]
 
-    def _stop_word_text(self, tokens: List[int]) -> str:
-        """Decode generated tokens for stop-word matching, as their result text is decoded."""
-        return detokenize_tokens(self.controller.tokenizer, tokens, remove_EOD=False)
+    def _stop_word_text(self, tokens: List[int], first: bool = False) -> str:
+        """Decode generated tokens for stop-word matching, as their result text is decoded.
+
+        Args:
+            tokens: The tokens to decode.
+            first: Whether ``tokens`` begin at the first generated token. A response reads
+                that token after the prompt, but some decoders read a text's first token
+                differently: Llama 2 style (Metaspace) drops the space it starts with, and
+                WordPiece puts no space before it. So such tokens are decoded after a copy
+                of the first one, whose own text is then removed.
+
+        Returns:
+            The decoded text.
+        """
+        tokenizer = self.controller.tokenizer
+        lead = detokenize_tokens(tokenizer, tokens[:1], remove_EOD=False) if first else ""
+        if lead:
+            text = detokenize_tokens(tokenizer, tokens[:1] + tokens, remove_EOD=False)
+            if text.startswith(lead):
+                return text[len(lead) :]
+        return detokenize_tokens(tokenizer, tokens, remove_EOD=False)
 
     def _stop_word_history(
-        self, max_stop_length: int, segments: List[DynamicInferenceRequest], skip: int = 0
-    ) -> Tuple[List[int], str]:
+        self,
+        max_stop_length: int,
+        segments: List[DynamicInferenceRequest],
+        skip: int = 0,
+        bounded: bool = True,
+    ) -> Tuple[List[int], str, bool, bool]:
         """Return the latest generated tokens whose text can hold a stop word, and that text.
 
         Args:
             max_stop_length: Length in characters of the longest stop word.
             segments: The request's checkpoint segments, oldest first.
             skip: Number of trailing generated tokens to leave out.
+            bounded: Read at most `_STOP_WORD_MAX_TOKENS_PER_CHAR` tokens per character
+                needed. That is enough unless tokens that decode to nothing, such as
+                skipped special tokens, fill them.
 
         Returns:
-            The tokens, oldest first, and their decoded text.
+            The tokens, oldest first; their decoded text; whether they begin at the first
+            generated token; and whether they do or their text holds the characters a stop
+            word needs. Bounded, neither may hold when tokens that decode to nothing fill
+            the tokens read.
         """
         # Hold a stop word's first characters past any garbled leading ones.
         needed_chars = max_stop_length - 1 + _STOP_WORD_GARBLED_PREFIX_CHARS
+        max_count = _STOP_WORD_MAX_TOKENS_PER_CHAR * needed_chars if bounded else None
+        available = sum(len(segment.generated_tokens) for segment in segments) - skip
         count = needed_chars
         while True:
             tokens = self._generated_token_suffix(segments, count, skip)
-            text = self._stop_word_text(tokens)
-            if (
-                len(tokens) < count
-                or len(text.rstrip("\ufffd")) >= needed_chars
-                or count >= _STOP_WORD_MAX_TOKENS_PER_CHAR * needed_chars
-            ):
-                return tokens, text
-            count = min(2 * count, _STOP_WORD_MAX_TOKENS_PER_CHAR * needed_chars)
+            first = len(tokens) == available
+            text = self._stop_word_text(tokens, first)
+            complete = first or len(text.rstrip("\ufffd")) >= needed_chars
+            if complete or count == max_count:
+                return tokens, text, first, complete
+            count = 2 * count if max_count is None else min(2 * count, max_count)
 
     def _find_stop_word_match(
         self,
@@ -184,11 +212,23 @@ class StepPostProcessingMixin:
         stop_words = [word for word in stop_words or () if word]
         if not stop_words or not step_tokens:
             return None
-        history, history_text = self._stop_word_history(
-            max(map(len, stop_words)), segments, num_appended
+        max_stop_length = max(map(len, stop_words))
+        history, history_text, first, complete = self._stop_word_history(
+            max_stop_length, segments, num_appended
         )
         window = history + list(step_tokens)
-        text = self._stop_word_text(window)
+        text = self._stop_word_text(window, first)
+        if text == history_text:
+            # The step adds no text (as skipped special tokens add none): no stop word ends in it.
+            return None
+        if not complete:
+            # Tokens that decode to nothing fill the bounded history, and a stop word may begin
+            # before them: read back to enough text.
+            history, history_text, first, _ = self._stop_word_history(
+                max_stop_length, segments, num_appended, bounded=False
+            )
+            window = history + list(step_tokens)
+            text = self._stop_word_text(window, first)
         # A trailing replacement character may be a split character that a later token
         # completes, so only the text before it is final.
         final_text = text.rstrip("\ufffd")
@@ -214,11 +254,24 @@ class StepPostProcessingMixin:
         first_step_index = len(history)
         end_index = len(window) - 1
         for index in range(first_step_index, len(window) - 1):
-            if len(self._stop_word_text(window[: index + 1]).rstrip("\ufffd")) >= end:
+            if len(self._stop_word_text(window[: index + 1], first).rstrip("\ufffd")) >= end:
                 end_index = index
                 break
         start_index = end_index
-        while start_index > 0 and len(self._stop_word_text(window[:start_index])) > start:
+        while start_index > 0 and len(self._stop_word_text(window[:start_index], first)) > start:
+            start_index -= 1
+        # A decoder that drops an incomplete character (or trailing whitespace) hides the stop
+        # word's first bytes from the shorter prefix. A token before it that adds no text there,
+        # but without which the stop word's text changes, holds them.
+        tail = self._stop_word_text(window[: end_index + 1], first)[start:]
+        prefix_text = self._stop_word_text(window[:start_index], first)
+        while (
+            start_index > 0
+            and self._stop_word_text(window[: start_index - 1], first) == prefix_text
+            and not self._stop_word_text(
+                window[: start_index - 1] + window[start_index : end_index + 1], first
+            ).endswith(tail)
+        ):
             start_index -= 1
         return end_index - first_step_index, end_index - start_index + 1
 
@@ -227,7 +280,8 @@ class StepPostProcessingMixin:
 
         A stop word removed from the output takes the tokens from the one in which it
         begins. One that later tokens complete can begin only where the generated text ends
-        in a proper prefix of a stop word, or in a split character.
+        in a proper prefix of a stop word, or in a split character, which a decoder shows as
+        a replacement character or not at all.
 
         Args:
             segments: The request's checkpoint segments, oldest first.
@@ -239,7 +293,11 @@ class StepPostProcessingMixin:
         stop_words = [word for word in getattr(sampling_params, "stop_words", None) or () if word]
         if not stop_words or getattr(sampling_params, "detokenize_stop_sequence", False):
             return 0
-        window, text = self._stop_word_history(max(map(len, stop_words)), segments)
+        window, text, first, complete = self._stop_word_history(max(map(len, stop_words)), segments)
+        if not complete:
+            # Tokens that decode to nothing fill the window, and a stop word may begin before
+            # them: send nothing until text follows them.
+            return sum(len(segment.generated_tokens) for segment in segments)
         final_text = text.rstrip("\ufffd")
         prefix_length = 0
         for word in stop_words:
@@ -249,9 +307,24 @@ class StepPostProcessingMixin:
                     break
         hold_from = len(final_text) - prefix_length
         if hold_from == len(text):
-            return 0
+            # A decoder that drops an incomplete character (or trailing whitespace) shows no
+            # sign of it in the text: hold the trailing tokens that decode to nothing alone,
+            # if they add no text.
+            start_index = len(window)
+            while start_index > 0 and not detokenize_tokens(
+                self.controller.tokenizer, window[start_index - 1 : start_index], remove_EOD=False
+            ):
+                start_index -= 1
+            if (
+                start_index == len(window)
+                or self._stop_word_text(window[:start_index], first) != text
+            ):
+                return 0
+            return len(window) - start_index
         start_index = len(window) - 1
-        while start_index > 0 and len(self._stop_word_text(window[:start_index])) > hold_from:
+        while (
+            start_index > 0 and len(self._stop_word_text(window[:start_index], first)) > hold_from
+        ):
             start_index -= 1
         return len(window) - start_index
 
