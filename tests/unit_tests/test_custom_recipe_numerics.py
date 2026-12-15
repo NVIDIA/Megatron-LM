@@ -82,6 +82,19 @@ def nvfp4_test_factory(role):
     )
 
 
+def _native_quantization_alignment(precision):
+    """Return the grouped-operation padding TE applies for the matching native recipe."""
+    from transformer_engine.common import recipe
+    from transformer_engine.pytorch.quantization import get_align_size_for_quantization
+
+    native_recipe = {
+        "mxfp8": recipe.MXFP8BlockScaling,
+        "blockwise": recipe.Float8BlockScaling,
+        "nvfp4": recipe.NVFP4BlockScaling,
+    }[precision]()
+    return get_align_size_for_quantization(native_recipe)
+
+
 def _make_block(precision, path, checkpoint, custom, routing):
     moe = path != "dense"
     quant_kwargs = (
@@ -125,6 +138,14 @@ def _make_block(precision, path, checkpoint, custom, routing):
         recompute_num_layers=1 if checkpoint else None,
         **quant_kwargs,
     )
+    if custom:
+        # CustomRecipe pads grouped expert segments to a conservative 128 by default, while
+        # native recipes pad to their format's requirement (FP8 block scaling 16, MXFP8 32).
+        # Padding sets the GEMM shapes and which tokens share a 1D scaling block, so match
+        # the native padding before building the block: parity must compare equal layouts.
+        get_te_quantization_recipe(config).quantization_alignment = _native_quantization_alignment(
+            precision
+        )
     if custom and path == "cutedsl":
         get_te_quantization_recipe(config).enable_cutedsl_fused_grouped_mlp = True
     block = TransformerBlock(

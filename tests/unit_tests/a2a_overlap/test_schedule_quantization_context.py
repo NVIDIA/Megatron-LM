@@ -66,7 +66,7 @@ def test_hybrid_schedule_runs_without_a_transformer_context_hook():
 
 
 def test_transformer_layer_uses_fp4_context():
-    config = SimpleNamespace(fp8=None, fp8_recipe=Fp8Recipe.delayed, fp4="e2m1")
+    config = SimpleNamespace(fp8=None, fp8_recipe=Fp8Recipe.delayed, fp4="e2m1", custom_recipe=None)
     layer = TransformerLayer.__new__(TransformerLayer)
     torch.nn.Module.__init__(layer)
     layer.config = config
@@ -79,11 +79,13 @@ def test_transformer_layer_uses_fp4_context():
         context = layer.get_inner_quantization_context()
 
     assert context is expected_context
-    get_fp4_context.assert_called_once_with(config, 2)
+    get_fp4_context.assert_called_once_with(config, 2, False)
 
 
 def test_transformer_layer_uses_fp8_context():
-    config = SimpleNamespace(fp8="e4m3", fp8_recipe=Fp8Recipe.tensorwise, fp4=None)
+    config = SimpleNamespace(
+        fp8="e4m3", fp8_recipe=Fp8Recipe.tensorwise, fp4=None, custom_recipe=None
+    )
     layer = TransformerLayer.__new__(TransformerLayer)
     torch.nn.Module.__init__(layer)
     layer.config = config
@@ -96,11 +98,13 @@ def test_transformer_layer_uses_fp8_context():
         context = layer.get_inner_quantization_context()
 
     assert context is expected_context
-    get_fp8_context.assert_called_once_with(config, 2)
+    get_fp8_context.assert_called_once_with(config, 2, False)
 
 
 def test_mtp_layer_uses_global_fp8_context():
-    config = SimpleNamespace(fp8="e4m3", fp8_recipe=Fp8Recipe.tensorwise, fp4=None)
+    config = SimpleNamespace(
+        fp8="e4m3", fp8_recipe=Fp8Recipe.tensorwise, fp4=None, custom_recipe=None
+    )
     layer = MultiTokenPredictionLayer.__new__(MultiTokenPredictionLayer)
     torch.nn.Module.__init__(layer)
     layer.config = config
@@ -108,28 +112,27 @@ def test_mtp_layer_uses_global_fp8_context():
     expected_context = nullcontext()
 
     with patch(
-        "megatron.core.transformer.multi_token_prediction.get_fp8_context",
-        return_value=expected_context,
+        "megatron.core.fp8_utils.get_fp8_context", return_value=expected_context
     ) as get_fp8_context:
         context = layer.get_inner_quantization_context()
 
     assert context is expected_context
-    get_fp8_context.assert_called_once_with(config)
+    # MTP layer numbers are depth-local, so the global context (layer -1) is used.
+    get_fp8_context.assert_called_once_with(config, -1, False)
 
 
 def test_mtp_layer_uses_fp4_context():
-    config = SimpleNamespace(fp8=None, fp8_recipe=Fp8Recipe.delayed, fp4="e2m1")
+    config = SimpleNamespace(fp8=None, fp8_recipe=Fp8Recipe.delayed, fp4="e2m1", custom_recipe=None)
     layer = MultiTokenPredictionLayer.__new__(MultiTokenPredictionLayer)
     torch.nn.Module.__init__(layer)
     layer.config = config
     expected_context = nullcontext()
 
     with patch(
-        "megatron.core.transformer.multi_token_prediction.get_fp4_context",
-        return_value=expected_context,
+        "megatron.core.fp4_utils.get_fp4_context", return_value=expected_context
     ) as get_fp4_context:
         context = layer.get_inner_quantization_context()
 
     assert context is expected_context
-    # MTP layer numbers are depth-local, so no decoder layer index is passed.
-    get_fp4_context.assert_called_once_with(config)
+    # MTP layer numbers are depth-local, so the global context (layer -1) is used.
+    get_fp4_context.assert_called_once_with(config, -1, False)

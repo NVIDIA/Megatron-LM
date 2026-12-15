@@ -775,8 +775,6 @@ class HybridStack(MegatronModule):
                     padding_mask=padding_mask,
                     use_inner_quantization_context=use_inner_quantization_context,
                     input_ids=input_ids,
-                    padding_mask_by_layout=padding_mask_by_layout,
-                    cp_layout_state=cp_layout_state,
                     packed_sequence_cp_metadata=packed_sequence_cp_metadata,
                 )
             else:

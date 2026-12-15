@@ -4,7 +4,6 @@ from typing import List, Optional, Set, Tuple, Union
 
 from torch import Tensor
 
-from megatron.core.context_parallel import ContextParallelLayoutState, CPLayout
 from megatron.core.models.hybrid.layers import utils as hybrid_layer_utils
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.quantization.te_recipe import get_quantization_context

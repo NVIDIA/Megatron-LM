@@ -191,9 +191,10 @@ def test_all_layer_configs_route_to_matching_specs(monkeypatch, layer_pattern, e
     expected_layer_numbers = list(range(6, 6 + len(layer_pattern)))
     assert [kwargs["layer_number"] for _, kwargs in build_calls] == expected_layer_numbers
     assert [layer.layer_number for layer in block.layers] == expected_layer_numbers
-    # Every layer gets its name, so quant_recipe matchers see its submodules.
+    # Every layer gets its global, pipeline-aware name, so quant_recipe matchers see the
+    # same submodule names on every pipeline stage.
     assert [kwargs.get("name") for _, kwargs in build_calls] == [
-        f"decoder.layers.{i}" for i in range(len(layer_pattern))
+        f"decoder.layers.{5 + i}" for i in range(len(layer_pattern))
     ]
 
 
@@ -686,7 +687,7 @@ def test_dsv4_layers_forward_build_context_and_wrap_once(monkeypatch, qk_layerno
             "is_mtp_layer": True,
             "add_layer_offset": False,
             "pp_layer_offset": 7,
-            "name": f"decoder.layers.{index}",
+            "name": f"decoder.layers.{7 + index}",
         }
     assert all(
         wrapped_config is built_config
