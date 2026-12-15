@@ -224,12 +224,20 @@ def set_ideal_affinity_for_current_gpu():
     # Set CPU affinity based on GPU's NUMA node
     pynvml.nvmlInit()
     handle = pynvml.nvmlDeviceGetHandleByUUID("GPU-" + str(uuid.UUID(bytes=device_uuid.bytes)))
-    pynvml.nvmlDeviceSetCpuAffinity(handle)
+    from .cpu_affinity import bind_to_allowed_gpu_cpus
+
+    selected = bind_to_allowed_gpu_cpus(pynvml, handle)
+    if selected is None:
+        logger.warning(
+            "No GPU-local CPUs are permitted by the scheduler; retaining current CPU affinity. "
+            "Activation offloading may use a remote NUMA node."
+        )
+        return
 
     log_single_rank(
         logger,
         logging.WARNING,
-        f"Set CPU affinity for all GPUs for optimal host-device transfer performance",
+        f"Set GPU-local CPU affinity within scheduler allocation: {sorted(selected)}",
     )
 
 

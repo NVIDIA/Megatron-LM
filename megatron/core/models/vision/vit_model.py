@@ -75,10 +75,6 @@ def _dynamic_patch_grid_lists(
     return patch_hw, [height * width for height, width in patch_hw]
 
 
-def _cat_rope(chunks: List[torch.Tensor]) -> torch.Tensor:
-    return torch.cat(chunks, dim=0)
-
-
 class Pixtral2DRotaryEmbedding(nn.Module):
     """
     2D RoPE for Mistral-native Pixtral-family vision encoders.
@@ -127,6 +123,31 @@ class Pixtral2DRotaryEmbedding(nn.Module):
         freqs = angles.repeat_interleave(2, dim=-1)
         return freqs[:, None, None, :]  # (N, 1, 1, head_dim) — mcore rotary_pos_emb format
 
+    def forward_packed(self, patch_hw: List[Tuple[int, int]], device: torch.device) -> torch.Tensor:
+        """Angles for packed images: ``forward(h, w)`` of each image, concatenated.
+
+        Row and column indices are built on the host, so the device work does not
+        scale with the number of images and nothing synchronizes with the device.
+        """
+        # Cache the device copy; module.to() does not move this constant tensor.
+        if self.freqs.device != device:
+            self.freqs = self.freqs.to(device=device)
+        base_freqs = self.freqs
+        grid = torch.tensor(patch_hw, dtype=torch.int64)
+        counts = grid[:, 0] * grid[:, 1]
+        local = torch.arange(int(counts.sum())) - torch.repeat_interleave(
+            torch.cumsum(counts, dim=0) - counts, counts
+        )
+        width = torch.repeat_interleave(grid[:, 1], counts)
+        rows_cols = torch.stack([torch.div(local, width, rounding_mode='floor'), local % width]).to(
+            device=device, dtype=base_freqs.dtype
+        )
+        angles = torch.cat(
+            [rows_cols[0, :, None] * base_freqs[::2], rows_cols[1, :, None] * base_freqs[1::2]],
+            dim=-1,
+        )
+        return angles.repeat_interleave(2, dim=-1)[:, None, None, :]
+
 
 class PixtralLargePatchMerger(nn.Module):
     """Spatial 2×2 patch merger for Pixtral-Large.
@@ -147,10 +168,13 @@ class PixtralLargePatchMerger(nn.Module):
 
     def forward(self, x: torch.Tensor, h_patches: int, w_patches: int) -> torch.Tensor:
         """(B, h_p*w_p, H) → (B, h_p/m*w_p/m, H)."""
+        return self.fold_and_project(self.pre_norm(x), h_patches, w_patches)
+
+    def fold_and_project(self, x: torch.Tensor, h_patches: int, w_patches: int) -> torch.Tensor:
+        """Merge the spatial blocks of already-normalized tokens."""
         m = self.spatial_merge_size
         B, _, H = x.shape
         h_out, w_out = h_patches // m, w_patches // m
-        x = self.pre_norm(x)
         # Match vLLM PatchMerger/unfold order: each 2x2 block is flattened as
         # (hidden, merge_h, merge_w), not patch-major (merge_h, merge_w, hidden).
         x = x.reshape(B, h_out, m, w_out, m, H)
@@ -333,9 +357,7 @@ class ViTModel(MegatronModule):
             # Shape: (N, 1, 1, head_dim//2) — mcore rotary_pos_emb format.
             # RoPE covers patch tokens only; CLS tokens are not rotated.
             if dynamic_resolution:
-                rotary_pos_emb = _cat_rope(
-                    [self.rope(h, w, pixel_values.device) for h, w in patch_hw]
-                )
+                rotary_pos_emb = self.rope.forward_packed(patch_hw, pixel_values.device)
             else:
                 rotary_pos_emb = self.rope(h_patches, w_patches, pixel_values.device)
 
@@ -354,9 +376,14 @@ class ViTModel(MegatronModule):
         #    but the Pixtral-Large config has no CLS tokens so we skip that branch.
         if self.merger is not None:
             if dynamic_resolution:
-                chunks = torch.split(x, seq_lens, dim=1)
+                # The norm is per token, so one call covers every image.
+                chunks = torch.split(self.merger.pre_norm(x), seq_lens, dim=1)
                 x = torch.cat(
-                    [self.merger(chunk, h, w) for chunk, (h, w) in zip(chunks, patch_hw)], dim=1
+                    [
+                        self.merger.fold_and_project(chunk, h, w)
+                        for chunk, (h, w) in zip(chunks, patch_hw)
+                    ],
+                    dim=1,
                 )
             else:
                 x = self.merger(x, h_patches, w_patches)

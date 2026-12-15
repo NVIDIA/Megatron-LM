@@ -130,6 +130,9 @@ def build_pretraining_data_loader(dataset, consumed_samples):
         dataset,
         batch_sampler=batch_sampler,
         num_workers=dataloader_cfg.num_workers,
+        prefetch_factor=(
+            dataloader_cfg.dataloader_prefetch_factor if dataloader_cfg.num_workers > 0 else None
+        ),
         pin_memory=dataloader_cfg.pin_memory,
         persistent_workers=dataloader_cfg.persistent_workers if dataloader_cfg.num_workers > 0 else False,
         worker_init_fn=maybe_worker_init_fn,

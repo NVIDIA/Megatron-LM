@@ -29,6 +29,7 @@ except ModuleNotFoundError:
 
 import torch
 
+from megatron.core.datasets.mmap_reads import read_mapped_tokens, wrap_index
 from megatron.core.datasets.object_storage_utils import S3Config  # pylint: disable=unused-import
 from megatron.core.datasets.object_storage_utils import (
     ObjectStorageConfig,
@@ -332,6 +333,11 @@ class _IndexReader(object):
             t_end = time.time()
             log_single_rank(logger, logging.DEBUG, f"\t> time elapsed: {t_end - t_beg:4f} seconds")
 
+        for name in ('sequence_lengths', 'sequence_pointers', 'document_indices', 'sequence_modes'):
+            value = getattr(self, name)
+            if value is not None:
+                setattr(self, name, wrap_index(value))
+
         log_single_rank(logger, logging.INFO, f"> total number of sequences: {len(self)}")
         log_single_rank(
             logger,
@@ -418,7 +424,9 @@ class _MMapBinReader(_BinReader):
             numpy.ndarray: An array with `count` items and data-type `dtype` constructed from
                 reading bytes from the data file starting at `offset`.
         """
-        return numpy.frombuffer(self._bin_buffer, dtype=dtype, count=count, offset=offset)
+        return read_mapped_tokens(
+            numpy.frombuffer(self._bin_buffer, dtype=dtype, count=count, offset=offset)
+        )
 
     def __del__(self) -> None:
         """Clean up the object."""

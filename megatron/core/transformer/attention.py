@@ -13,6 +13,7 @@ from torch import Tensor
 
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import HAVE_TE
+from megatron.core.fusions.fused_frozen_inference import fused_frozen_inference_applies
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.jit import jit_fuser
@@ -1789,6 +1790,10 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             # absolute positional embedding.
             # otherwise, only relative positional embedding takes effect
             # value_layer = apply_rotary_pos_emb(value_layer, k_pos_emb)
+        if self.config.frozen_inference_fusion and not torch.is_grad_enabled():
+            # The frozen split returns views of the QKV projection. RoPE outputs are
+            # already contiguous, so this copies only what the split used to copy.
+            query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
         nvtx_range_pop(suffix="rotary_pos_emb")
 
         # ==================================
@@ -2305,7 +2310,12 @@ class SelfAttention(Attention):
             if not split_qkv:
                 return mixed_qkv, split_arg_list
 
-            if SplitAlongDim is not None:
+            if self.config.frozen_inference_fusion and fused_frozen_inference_applies(mixed_qkv):
+                # A frozen encoder needs no copies of query and key: fused RoPE reads
+                # them in place. forward_pre_attn_and_core_attn makes any tensor that
+                # is still a view contiguous before the attention kernel.
+                query, key, value = torch.split(mixed_qkv, split_arg_list, dim=3)
+            elif SplitAlongDim is not None:
                 query, key, value = SplitAlongDim(mixed_qkv, 3, split_arg_list)
             else:
                 query, key, value = torch.split(mixed_qkv, split_arg_list, dim=3)

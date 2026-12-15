@@ -403,14 +403,22 @@ class ModelParallelConfig:
        Defaults to False.
     """
 
-    cross_entropy_fusion_impl: Literal['native', 'te', 'liger'] = 'native'
+    cross_entropy_fusion_impl: Literal['native', 'te', 'liger', 'triton'] = 'native'
     """If 'native', MCore based CE loss fusion is used; if 'te', parallel CE from
        Transformer Engine is used; if 'liger', Liger's vocab-parallel CE is used.
        Liger requires the optional ``liger_kernel.megatron.LigerMegatronCrossEntropy``
        export and always allocates an FP32 logits-sized buffer, so with FP32 logits it
        needs one more such buffer than 'native'. It gives tokens labelled -100 zero loss
-       instead of their log-sum-exp (the loss mask removes them either way). Ignored when
+       instead of their log-sum-exp (the loss mask removes them either way). 'triton' uses
+       tiled TP1 cross entropy without a vocabulary-sized FP32 softmax buffer. Ignored when
        cross entropy loss fusion is disabled. Defaults to 'native'.
+    """
+
+    cross_entropy_inplace_backward: bool = False
+    """Reuse privately owned Hybrid/MTP logits for a single Triton loss backward.
+
+    This is opt-in: public loss calls preserve logits unless explicitly given ownership.
+    Logit observers use the ordinary, non-mutating path.
     """
 
     tp_comm_overlap_disable_qkv: bool = False
@@ -691,6 +699,14 @@ class ModelParallelConfig:
 
         if self.autocast_dtype is None:
             self.autocast_dtype = self.params_dtype
+
+        if self.cross_entropy_loss_fusion and self.cross_entropy_fusion_impl == 'triton':
+            if self.tensor_model_parallel_size != 1:
+                raise ValueError("Tiled Triton cross entropy requires TP1")
+        if self.cross_entropy_inplace_backward and not (
+            self.cross_entropy_loss_fusion and self.cross_entropy_fusion_impl == 'triton'
+        ):
+            raise ValueError("Private logits backward requires fused Triton cross entropy")
 
         if self.defer_embedding_wgrad_compute and self.pipeline_model_parallel_size == 1:
             raise ValueError(

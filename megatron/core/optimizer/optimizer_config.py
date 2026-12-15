@@ -407,6 +407,12 @@ class OptimizerConfig:
     (split-QKV Newton-Schulz is not implemented on the layer-sharded path); validate_run
     checks all three. Defaults to "duplicated"."""
 
+    muon_expert_ns_batch_size: int = 1
+    """Bounded duplicated-mode expert NS batching; one keeps native per-matrix updates."""
+
+    muon_ns_cuda_graphs: bool = False
+    """Replay local Muon Newton-Schulz kernels without changing optimizer updates."""
+
     muon_use_syrk: bool = False
     """Use the Triton SYRK kernel for the Gram matrix in Newton-Schulz iteration."""
 

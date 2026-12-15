@@ -36,6 +36,19 @@ def add_encoder_prefetch_args(parser: argparse.ArgumentParser) -> argparse.Argum
         help="Target number of completed encoder-feature batches kept ready.",
     )
     group.add_argument(
+        "--mimo-encoder-prefetch-stream-timer",
+        action="store_true",
+        help="Synchronize only the encoder training stream for interval logging, so logging "
+        "does not wait for background prefetch.",
+    )
+    group.add_argument(
+        "--mimo-encoder-prefetch-prioritize-training-stream",
+        action="store_true",
+        help="Run the encoder ranks' training thread on a high-priority CUDA stream. Prefetch "
+        "keeps the encoder GPU saturated, and collectives on every rank wait for the small "
+        "kernels the encoder training thread launches.",
+    )
+    group.add_argument(
         "--mimo-encoder-prefetch-debug",
         action="store_true",
         help="Log per-batch encoder-prefetch timing and queue diagnostics.",
@@ -45,6 +58,10 @@ def add_encoder_prefetch_args(parser: argparse.ArgumentParser) -> argparse.Argum
 
 def validate_encoder_prefetch_args(args) -> None:
     if not args.mimo_encoder_prefetch:
+        if getattr(args, "mimo_encoder_prefetch_stream_timer", False):
+            raise ValueError("encoder stream timer requires --mimo-encoder-prefetch")
+        if getattr(args, "mimo_encoder_prefetch_prioritize_training_stream", False):
+            raise ValueError("encoder stream priority requires --mimo-encoder-prefetch")
         return
     if not args.freeze_vit:
         raise ValueError("encoder prefetch requires --freeze-vit")

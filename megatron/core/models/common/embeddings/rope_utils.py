@@ -15,6 +15,11 @@ from torch import Tensor
 
 from megatron.core import parallel_state
 from megatron.core._rank_utils import warn_single_rank
+from megatron.core.fusions.fused_frozen_inference import (
+    frozen_rope_tables,
+    fused_frozen_inference_applies,
+    fused_rope_interleaved,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +104,7 @@ def _apply_rotary_pos_emb_bshd(
     inverse: bool = False,
     mla_output_remove_interleaving: bool = False,
     multi_latent_attention: Optional[bool] = None,
+    frozen_inference_fusion: bool = False,
 ) -> Tensor:
     """Apply rotary positional embedding to input tensor T.
 
@@ -144,6 +150,16 @@ def _apply_rotary_pos_emb_bshd(
     sin_ = (torch.sin(freqs) * mscale).to(t.dtype)
     if inverse:
         sin_ = -sin_
+
+    if (
+        frozen_inference_fusion
+        and rotary_interleaved
+        and not mla_rotary_interleaved
+        and t_pass.shape[-1] == 0
+    ):
+        fused = fused_rope_interleaved(t, cos_, sin_)
+        if fused is not None:
+            return fused
 
     t = (t * cos_) + (_rotate_half(t, rotary_interleaved) * sin_)
 
@@ -218,6 +234,7 @@ def _apply_rotary_pos_emb_thd(
     cp_group: torch.distributed.ProcessGroup = None,
     multi_latent_attention: Optional[bool] = None,
     max_seqlen: Optional[int] = None,
+    frozen_inference_fusion: bool = False,
 ) -> Tensor:
     """Apply RoPE for `thd` format using vectorized CUDA operations.
 
@@ -247,6 +264,49 @@ def _apply_rotary_pos_emb_thd(
         raise ValueError("cp_group must be provided for THD format RoPE")
     cp_size = cp_group.size()
     cp_rank = cp_group.rank()
+
+    if (
+        frozen_inference_fusion
+        and rotary_interleaved
+        and not mla_rotary_interleaved
+        and fused_frozen_inference_applies(t)
+        and freqs.shape[-1] == t.shape[-1]
+    ):
+        # Queries and keys of every layer of a frozen encoder share these tables.
+        def tables():
+            packed = _thd_packed_freqs(t, cu_seqlens, freqs, cp_size, cp_rank, max_seqlen)
+            cos_ = (torch.cos(packed) * mscale).to(t.dtype)
+            sin_ = (torch.sin(packed) * mscale).to(t.dtype)
+            return cos_, -sin_ if inverse else sin_
+
+        key = (t.shape[0], t.dtype, mscale, inverse, max_seqlen, cp_size, cp_rank)
+        fused = fused_rope_interleaved(t, *frozen_rope_tables((freqs, cu_seqlens), key, tables))
+        if fused is not None:
+            return fused
+
+    freqs_packed = _thd_packed_freqs(t, cu_seqlens, freqs, cp_size, cp_rank, max_seqlen)
+
+    return _apply_rotary_pos_emb_bshd(
+        t.unsqueeze(1),
+        freqs_packed,
+        rotary_interleaved=rotary_interleaved,
+        mla_rotary_interleaved=mla_rotary_interleaved,
+        mscale=mscale,
+        inverse=inverse,
+        mla_output_remove_interleaving=mla_output_remove_interleaving,
+        frozen_inference_fusion=frozen_inference_fusion,
+    ).squeeze(1)
+
+
+def _thd_packed_freqs(
+    t: Tensor,
+    cu_seqlens: Tensor,
+    freqs: Tensor,
+    cp_size: int,
+    cp_rank: int,
+    max_seqlen: Optional[int],
+) -> Tensor:
+    """Gather each packed token's RoPE frequencies; see ``_apply_rotary_pos_emb_thd``."""
     total_tokens = t.shape[0]
     device = t.device
 
@@ -301,17 +361,7 @@ def _apply_rotary_pos_emb_thd(
     # Padded positions can sit outside the frequency table. Clamp them into
     # range; downstream padding masks exclude those positions from the result.
     freq_pos = freq_pos.clamp(min=0, max=freqs.shape[0] - 1)
-    freqs_packed = freqs[freq_pos]
-
-    return _apply_rotary_pos_emb_bshd(
-        t.unsqueeze(1),
-        freqs_packed,
-        rotary_interleaved=rotary_interleaved,
-        mla_rotary_interleaved=mla_rotary_interleaved,
-        mscale=mscale,
-        inverse=inverse,
-        mla_output_remove_interleaving=mla_output_remove_interleaving,
-    ).squeeze(1)
+    return freqs[freq_pos]
 
 
 def apply_rotary_pos_emb(
@@ -430,6 +480,7 @@ def apply_rotary_pos_emb(
             mscale=mscale,
             inverse=inverse,
             mla_output_remove_interleaving=mla_output_remove_interleaving,
+            frozen_inference_fusion=config.frozen_inference_fusion,
         )
     else:
         return _apply_rotary_pos_emb_thd(
@@ -443,6 +494,7 @@ def apply_rotary_pos_emb(
             inverse=inverse,
             mla_output_remove_interleaving=mla_output_remove_interleaving,
             max_seqlen=max_seqlen,
+            frozen_inference_fusion=config.frozen_inference_fusion,
         )
 
 

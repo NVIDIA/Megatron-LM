@@ -24,6 +24,7 @@ from megatron.core.fusions.fused_bias_geglu import (
 )
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl, weighted_bias_swiglu_impl
+from megatron.core.fusions.fused_frozen_inference import fused_swiglu
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
@@ -372,6 +373,15 @@ class MLP(MegatronModule):
                 else:
 
                     def glu(x):
+                        if (
+                            self.config.frozen_inference_fusion
+                            and self.config.activation_func is F.silu
+                            and self.config.activation_func_clamp_value is None
+                            and self.config.glu_linear_offset == 0.0
+                        ):
+                            fused = fused_swiglu(x)
+                            if fused is not None:
+                                return fused
                         x_glu, x_linear = torch.chunk(x, 2, dim=-1)
                         if (val := self.config.activation_func_clamp_value) is not None:
                             x_glu = x_glu.clamp(min=None, max=val)

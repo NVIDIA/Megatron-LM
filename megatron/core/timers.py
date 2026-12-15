@@ -132,6 +132,21 @@ class Timer(TimerBase):
         # Note that None will default to the global process group
         self._barrier_group = None
         self._start_time = time.time()
+        self._cuda_sync_stream = None
+
+    def set_cuda_sync_stream(self, stream):
+        """Time one stream without draining unrelated background CUDA work.
+
+        The caller must ensure this stream waits for all work being timed.
+        None restores the default device-wide synchronization.
+        """
+        self._cuda_sync_stream = stream
+
+    def _synchronize(self):
+        if self._cuda_sync_stream is None:
+            torch.cuda.synchronize()
+        else:
+            self._cuda_sync_stream.synchronize()
 
     def set_barrier_group(self, barrier_group):
         """Sets barrier group.
@@ -157,7 +172,7 @@ class Timer(TimerBase):
             return
         if barrier:
             torch.distributed.barrier(group=self._barrier_group)
-        torch.cuda.synchronize()
+        self._synchronize()
         self._start_time = time.time()
 
     def stop(self, barrier=False):
@@ -172,7 +187,7 @@ class Timer(TimerBase):
             return
         if barrier:
             torch.distributed.barrier(group=self._barrier_group)
-        torch.cuda.synchronize()
+        self._synchronize()
         elapsed = time.time() - self._start_time
         self._elapsed += elapsed
         self._active_time += elapsed

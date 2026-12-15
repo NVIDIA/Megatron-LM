@@ -77,6 +77,9 @@ class DataloaderConfig:
     num_workers: int = 2
     """Dataloader number of workers."""
 
+    dataloader_prefetch_factor: int = 2
+    """Number of ordered batches prefetched by each DataLoader worker."""
+
     data_sharding: bool = True
     """Shard the dataset per data-parallel rank before shuffling (cyclic sampler only)."""
 
@@ -110,6 +113,11 @@ class DataloaderConfig:
             )
         if self.num_workers < 0:
             raise ValueError(f"num_workers must be non-negative, got {self.num_workers}.")
+        if self.dataloader_prefetch_factor < 1:
+            raise ValueError(
+                "dataloader_prefetch_factor must be positive, got "
+                f"{self.dataloader_prefetch_factor}."
+            )
 
     def finalize(self) -> None:
         """Apply the loader defaults (idempotent): unset type -> 'single', no workers -> no

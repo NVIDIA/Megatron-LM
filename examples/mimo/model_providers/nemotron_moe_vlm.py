@@ -124,6 +124,14 @@ def add_model_provider_args(parser: argparse.ArgumentParser) -> argparse.Argumen
         ),
     )
     provider.add_argument(
+        "--mimo-vision-encoder-frozen-inference-fusion",
+        action="store_true",
+        help=(
+            "Run the frozen vision encoder's interleaved RoPE and SiLU gated linear unit as "
+            "single-pass kernels. Requires --freeze-vit."
+        ),
+    )
+    provider.add_argument(
         "--vision-projection-type",
         type=str,
         choices=(*_VISION_PROJECTION_TYPES, *_VISION_PROJECTION_ALIASES),
@@ -373,6 +381,10 @@ def vision_submodules_spec(
         vision_config.attention_backend = args.mimo_vision_encoder_attention_backend
     if args.mimo_vision_encoder_flash_attention_version is not None:
         vision_config.flash_attention_version = args.mimo_vision_encoder_flash_attention_version
+    if getattr(args, "mimo_vision_encoder_frozen_inference_fusion", False):
+        if not getattr(args, "freeze_vit", False):
+            raise ValueError("vision frozen-inference fusion requires --freeze-vit")
+        vision_config.frozen_inference_fusion = True
     vision_encoder_spec = radio_vision_encoder_spec(args, vision_config, pg_collection)
     projection_input_size = _vision_projection_input_size(args, vision_config)
     input_projections = []
