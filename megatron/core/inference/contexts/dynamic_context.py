@@ -2248,12 +2248,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         num_prefill_requests which is always up-to-date regardless of where we
         are in the step lifecycle.
         """
-        # The MTP commit pass is a varlen forward even on a pure-decode step, so it says so
-        # rather than being inferred from the request counts.
+        # The varlen fused MTP forward is a varlen forward even on a pure-decode step, so it
+        # says so rather than being inferred from the request counts.
         if self.mtp_metadata.is_varlen_forward:
             return False
-        # The graphed commit pass is uniform (num_speculative_tokens rows per request) and is
-        # captured once per request count, so it takes the decode kernel even on a mixed step.
+        # The fixed-shape fused MTP forward is uniform (num_speculative_tokens + 1 rows per
+        # request), so it takes the decode kernel whatever the step's request counts.
         if self.mtp_metadata.is_graphed_commit_forward:
             return True
         if self._using_cuda_graph_this_step:

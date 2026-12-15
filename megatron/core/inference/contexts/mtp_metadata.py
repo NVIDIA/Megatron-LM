@@ -22,10 +22,11 @@ class MTPForwardMode(Enum):
 
     The non-NONE modes differ in query shape, which is what decides the attention kernel:
     a draft depth contributes exactly one token per active request (uniform, so the decode
-    kernel's `q.reshape(num_requests, tokens_per_request, ...)` is valid), while the eager
-    commit pass is roll-by-one over each request's committed span (ragged, so it must go
-    varlen). The CUDA-graphed commit pass gives every request the same `num_speculative_tokens`
-    rows, unused ones writing to the dummy block, so it is uniform and takes the decode kernel.
+    kernel's `q.reshape(num_requests, tokens_per_request, ...)` is valid), while the varlen
+    fused commit + draft-0 forward is roll-by-one over each request's committed span plus its
+    draft-0 row (ragged, so it must go varlen). The fixed-shape fused forward of a decode step
+    gives every request the same `num_speculative_tokens + 1` rows, unused ones writing to the
+    dummy block, so it is uniform and takes the decode kernel (COMMIT_GRAPHED, graphed or not).
     """
 
     NONE = "none"
@@ -130,7 +131,7 @@ class MTPMetadata:
 
     @property
     def is_graphed_commit_forward(self) -> bool:
-        """Whether the current MTP forward is the uniform, CUDA-graphed commit pass."""
+        """Whether the current MTP forward is the uniform, fixed-shape fused forward."""
         return self.forward_mode is MTPForwardMode.COMMIT_GRAPHED
 
     def allocate(self, device: torch.device) -> None:
@@ -335,7 +336,7 @@ class MTPMetadata:
     def begin_commit_graphed(
         self, active_request_count: int, padded_count: int, block_table_src: Optional[Tensor]
     ) -> None:
-        """Stage the block table for a CUDA-graphed commit pass and enter its forward mode.
+        """Stage the block table for a fixed-shape fused forward and enter its forward mode.
 
         Args:
             active_request_count (int): Decode requests whose accepted drafts are refreshed.
@@ -363,7 +364,7 @@ class MTPMetadata:
         base_positions: Tensor,
         num_slots: int,
     ) -> None:
-        """Write the token maps and MHA metadata for a CUDA-graphed commit pass.
+        """Write the token maps and MHA metadata for a fixed-shape fused forward.
 
         Args:
             gpu_view (ContextGPUView): Destination bookkeeping views.
@@ -372,7 +373,7 @@ class MTPMetadata:
                 draft, one past its last committed token.
             num_slots (int): Commit rows per request (`num_speculative_tokens`).
         """
-        assert HAVE_TRITON, "the CUDA-graphed MTP commit pass requires Triton"
+        assert HAVE_TRITON, "the fixed-shape fused MTP forward requires Triton"
         mtp_commit_step_metadata(
             gpu_view=gpu_view,
             accepted_counts=accepted_counts,
@@ -454,11 +455,10 @@ class MTPMetadata:
         )
         return self.kv_lengths[:n]
 
-    def stage_prefill_lengths(self, append_counts: Tensor, pad_tokens: int) -> Tensor:
-        """Stage the MHA lengths for a varlen commit pass, absorbing the padded query rows.
-
-        The commit pass is a fresh causal prefill, so a request's KV length equals its query
-        length and one buffer serves as both.
+    def stage_prefill_lengths(
+        self, append_counts: Tensor, pad_tokens: int, kv_lengths: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        """Stage the MHA lengths for a varlen MTP forward, absorbing the padded query rows.
 
         The hidden is padded to a TP multiple for the sequence-parallel scatter, so attention
         sees `total + pad_tokens` query rows while `append_counts` describes only `total`. Varlen
@@ -468,26 +468,32 @@ class MTPMetadata:
         Args:
             append_counts (Tensor): [P] KV entries each request writes this pass.
             pad_tokens (int): Query rows appended to reach the TP multiple.
+            kv_lengths (Optional[Tensor]): [P] keys each request attends over; None means equal
+                to `append_counts` (a fresh causal prefill).
 
         Returns:
-            (Tensor): Per-request length view, `P` long, or `P + 1` when the pad rows were given
-            their own trailing request.
+            (Tuple[Tensor, Tensor]): Per-request query- and key-length views, `P` long, or
+            `P + 1` when the pad rows were given their own trailing request. A trailing pad
+            request attends over its own `pad_tokens` keys of the dummy block; pad rows absorbed
+            by the last real request extend its key count by as many, which keeps its real
+            rows' causal windows unchanged.
         """
         num_prefill = append_counts.numel()
-        # A spare request slot carries the pad rows in their own trailing request, which attends
-        # solely to itself out of the dummy block. A full batch occupies every slot, so extend
-        # the last real request's run instead: its reads stay inside blocks it already owns,
-        # since this varlen forward reads from the head of each block-table row and the run
-        # grows by at most `tp_size - 1`.
+        # A spare request slot carries the pad rows in their own trailing request. A full batch
+        # occupies every slot, so extend the last real request's run instead.
         use_spare_slot = pad_tokens > 0 and num_prefill < self.max_requests
         num_requests = num_prefill + 1 if use_spare_slot else num_prefill
-        lengths = self.query_lengths[:num_requests]
-        lengths[:num_prefill].copy_(append_counts)
+        query_lengths = self.query_lengths[:num_requests]
+        query_lengths[:num_prefill].copy_(append_counts)
+        keys = self.kv_lengths[:num_requests]
+        keys[:num_prefill].copy_(append_counts if kv_lengths is None else kv_lengths)
         if use_spare_slot:
-            lengths[num_prefill:num_requests].fill_(pad_tokens)
+            query_lengths[num_prefill:num_requests].fill_(pad_tokens)
+            keys[num_prefill:num_requests].fill_(pad_tokens)
         elif pad_tokens > 0:
-            lengths[num_prefill - 1 : num_prefill] += pad_tokens
-        return lengths
+            query_lengths[num_prefill - 1 : num_prefill] += pad_tokens
+            keys[num_prefill - 1 : num_prefill] += pad_tokens
+        return query_lengths, keys
 
     # ------------------------------------------------------------------
     # GPU-view writes. Shared by every MTP forward: the decode and prefill setups differ only
@@ -501,6 +507,7 @@ class MTPMetadata:
         block_table: Tensor,
         padded_token_count: int,
         inherited_blocks: Optional[Tensor] = None,
+        inherited_exempt: Optional[Tensor] = None,
     ) -> None:
         """Write the per-token KV destination maps for one MTP forward.
 
@@ -515,16 +522,19 @@ class MTPMetadata:
                 than computed. Tokens landing in those blocks go to the dummy block: the KV is
                 already correct from the producer, and the block is ref-counted, so writing would
                 corrupt every request sharing it. None disables the redirect.
+            inherited_exempt (Optional[Tensor]): [T] bool, tokens that keep their destination
+                in an inherited block (the draft-0 rows, as the separate draft depth 0 did).
         """
         total = positions.numel()
         block_within = (positions // self.block_size_tokens).to(torch.long)
 
         destinations = block_table[rows, block_within]
         if inherited_blocks is not None:
+            redirect = block_within < inherited_blocks[rows]
+            if inherited_exempt is not None:
+                redirect = redirect & ~inherited_exempt
             destinations = torch.where(
-                block_within < inherited_blocks[rows],
-                torch.full_like(destinations, self.dummy_block_idx),
-                destinations,
+                redirect, torch.full_like(destinations, self.dummy_block_idx), destinations
             )
         gpu_view.token_to_block_idx[:total] = destinations.to(gpu_view.token_to_block_idx.dtype)
         gpu_view.token_to_local_position_within_kv_block[:total] = (

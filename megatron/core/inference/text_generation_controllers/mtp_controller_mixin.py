@@ -17,7 +17,7 @@ the model -- including the chunked-prefill boundary carry, which lives on the co
 
 from dataclasses import dataclass
 from itertools import accumulate
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -42,37 +42,45 @@ from megatron.core.utils import (
 
 @dataclass
 class _CommitSegments:
-    """One request class's contribution to the commit pass, in active-request order.
+    """One request class's contribution to the varlen fused MTP forward, in active-request order.
 
-    The commit pass concatenates the decode and prefill contributions into a single varlen
-    forward, so both are described the same way: one (count, start) pair per request, plus the
-    packed hidden/token rows those counts index into.
+    The varlen fused forward concatenates the decode and prefill contributions into a single
+    varlen forward, so both are described the same way: one (count, start) pair per request,
+    plus the packed hidden/token rows those counts index into. A drafting request's last row is
+    its draft-0 row (its last main hidden paired with the newly sampled token), whose output is
+    the depth-0 draft.
 
     Args:
-        counts (Tensor): [R] tokens each request rewrites this step. May be 0 for a request
-            with nothing to refresh; the entry is still required, because the commit pass's
-            segment count must stay equal to the active request count.
-        starts (Tensor): [R] MTP write position of each request's first rewritten token.
+        counts (Tensor): [R] rows each request writes this step, its draft-0 row included. May be
+            0 for a request with nothing to write; the entry is still required, because the
+            forward's segment count must stay equal to the active request count.
+        starts (Tensor): [R] MTP write position of each request's first row.
         hidden (Tensor): [T, 1, H] packed main hidden states; empty when T == 0.
         tokens (Tensor): [T] next-token ids paired with `hidden`; empty when T == 0.
+        draft (Tensor): [T] bool, the draft-0 rows.
+        drafting (List[bool]): [R] whether each request's last row is its draft-0 row.
     """
 
     counts: Tensor
     starts: Tensor
     hidden: Tensor
     tokens: Tensor
+    draft: Tensor
+    drafting: List[bool]
 
 
 def build_mtp_commit_row_indices(max_requests: int, num_speculative_tokens: int, device) -> Tensor:
-    """Main-forward rows feeding the fixed-shape commit pass, for every request slot.
+    """Main-forward rows feeding the fixed-shape fused MTP forward, for every request slot.
 
-    Request r's slot j reads row r * (num_speculative_tokens + 1) + j (its base token, then its
-    drafts). The layout is row-major, so the rows of the first `padded_count` requests are the
-    buffer's first `padded_count * num_speculative_tokens` entries.
+    The fused forward gives each request `num_speculative_tokens + 1` rows, one per row of its
+    verify forward: request r's slot j reads row r * (num_speculative_tokens + 1) + j (its base
+    token, then its drafts). The layout is row-major, so the rows of the first `padded_count`
+    requests are the buffer's first `padded_count * (num_speculative_tokens + 1)` entries; the
+    flat index of slot j of request r is the main row itself.
     """
-    requests = torch.arange(max_requests, dtype=torch.int64, device=device)
-    slots = torch.arange(num_speculative_tokens, dtype=torch.int64, device=device)
-    return (requests[:, None] * (num_speculative_tokens + 1) + slots[None, :]).reshape(-1)
+    return torch.arange(
+        max_requests * (num_speculative_tokens + 1), dtype=torch.int64, device=device
+    )
 
 
 def moe_runs_before_attention(module: torch.nn.Module) -> bool:
@@ -198,9 +206,9 @@ class MTPControllerMixin:
         self._async_sched_accepted_counts_cpu_ready_event = torch.cuda.Event()
 
     def _max_mtp_commit_graph_request_count(self, context) -> int:
-        """Largest request count a commit-pass CUDA graph is captured for, or 0 if none is.
+        """Largest request count a fused commit + draft-0 CUDA graph is captured for, or 0.
 
-        The engine captures one ("mtp_commit", n) graph per decode-only CUDA-graph batch
+        The engine captures one ("mtp_commit_d0", n) graph per decode-only CUDA-graph batch
         dimension, with n its request count rounded up to a multiple of the TP size under
         sequence parallelism (`DynamicInferenceEngine.create_cuda_graphs`).
         """
@@ -218,87 +226,116 @@ class MTPControllerMixin:
         return max_count
 
     def _alloc_mtp_commit_graph_inputs(self, max_request_count: int) -> None:
-        """Allocate the static inputs shared by every commit-pass CUDA graph.
+        """Allocate the static inputs shared by every fused commit + draft-0 CUDA graph.
 
         A graph captured by the CUDA graph manager keeps the tensors it was captured with as its
-        static inputs, for as long as the graph lives. Every ("mtp_commit", padded_count) capture
-        and replay therefore passes leading slices of these buffers (`_mtp_commit_graph_inputs`),
-        so all commit graphs share one allocation sized for the largest of them, rather than one
-        allocation per captured request count. Graphs replay one at a time on one stream, and
-        each commit pass writes its slice right before its replay. Under sequence parallelism
-        the hidden-state buffer holds this rank's shard of the rows.
+        static inputs, for as long as the graph lives. Every ("mtp_commit_d0", padded_count)
+        capture and replay therefore passes leading slices of these buffers
+        (`_mtp_commit_graph_inputs`), so all of these graphs share one allocation sized for the
+        largest of them, rather than one allocation per captured request count. Graphs replay
+        one at a time on one stream, and each fused forward writes its slice right before its
+        replay. Under sequence parallelism the hidden-state buffer holds this rank's shard of
+        the rows.
 
         Args:
-            max_request_count (int): Largest padded request count of a commit graph; 0
-                allocates nothing.
+            max_request_count (int): Largest padded request count of a fused graph; 0 allocates
+                nothing.
         """
         self._mtp_commit_hidden_buf = None
         self._mtp_commit_token_ids_buf = None
         self._mtp_commit_position_ids_buf = None
+        self._mtp_commit_draft_rows_buf = None
         if max_request_count <= 0:
             return
+        (
+            self._mtp_commit_hidden_buf,
+            self._mtp_commit_token_ids_buf,
+            self._mtp_commit_position_ids_buf,
+            self._mtp_commit_draft_rows_buf,
+        ) = self._new_mtp_commit_inputs(max_request_count)
+
+    def _new_mtp_commit_inputs(self, request_count: int):
+        """Zeroed inputs of a fixed-shape fused forward over `request_count` request slots."""
         device = torch.cuda.current_device()
-        max_rows = max_request_count * self.num_speculative_tokens
-        hidden_rows = max_rows // self._tp_size if self._sp_enabled else max_rows
-        self._mtp_commit_hidden_buf = torch.zeros(
+        rows = request_count * (self.num_speculative_tokens + 1)
+        hidden_rows = rows // self._tp_size if self._sp_enabled else rows
+        hidden = torch.zeros(
             (hidden_rows, 1, self.model_config.hidden_size),
             dtype=self.model_config.params_dtype,
             device=device,
         )
-        self._mtp_commit_token_ids_buf = torch.zeros(
-            (1, max_rows), dtype=torch.int64, device=device
-        )
-        # Positions are unused by the commit pass (its write positions come from the metadata),
-        # so this buffer stays zero.
-        self._mtp_commit_position_ids_buf = torch.zeros(
-            (1, max_rows), dtype=torch.int64, device=device
-        )
+        token_ids = torch.zeros((1, rows), dtype=torch.int64, device=device)
+        # Positions are unused (the write positions come from the metadata), so this stays zero.
+        position_ids = torch.zeros((1, rows), dtype=torch.int64, device=device)
+        # Row of each request's draft-0 row, whose hidden state and logits the forward returns.
+        draft_rows = torch.zeros(request_count, dtype=torch.int64, device=device)
+        return hidden, token_ids, position_ids, draft_rows
 
     def _mtp_commit_graph_inputs(self, padded_count: int):
-        """Static inputs of the ("mtp_commit", padded_count) graph, as slices of shared buffers.
+        """Inputs of the fixed-shape fused forward over `padded_count` request slots.
+
+        Leading slices of the shared static buffers when they are large enough, as every
+        ("mtp_commit_d0", padded_count) graph requires. An eager fixed-shape forward over more
+        request slots than any captured graph gets fresh tensors.
 
         Returns:
-            (hidden_states, next_token_ids, position_ids): views of shape [rows (/ TP under SP), 1,
-            H], [1, rows] and [1, rows], with rows = padded_count * num_speculative_tokens.
+            (hidden_states, next_token_ids, position_ids, draft_rows): views of shape
+            [rows (/ TP under SP), 1, H], [1, rows], [1, rows] and [padded_count], with
+            rows = padded_count * (num_speculative_tokens + 1).
         """
-        rows = padded_count * self.num_speculative_tokens
+        rows = padded_count * (self.num_speculative_tokens + 1)
+        if self._mtp_commit_draft_rows_buf is None or (
+            padded_count > self._mtp_commit_draft_rows_buf.numel()
+        ):
+            return self._new_mtp_commit_inputs(padded_count)
         hidden_rows = rows // self._tp_size if self._sp_enabled else rows
-        assert (
-            self._mtp_commit_hidden_buf is not None
-            and hidden_rows <= self._mtp_commit_hidden_buf.shape[0]
-        ), (
-            f"no commit-graph input buffer for padded_count {padded_count}: buffers hold "
-            f"{0 if self._mtp_commit_hidden_buf is None else self._mtp_commit_hidden_buf.shape[0]}"
-            " hidden rows"
-        )
         return (
             self._mtp_commit_hidden_buf[:hidden_rows],
             self._mtp_commit_token_ids_buf[:, :rows],
             self._mtp_commit_position_ids_buf[:, :rows],
+            self._mtp_commit_draft_rows_buf[:padded_count],
         )
+
+    @staticmethod
+    def _mtp_fused_graph_key(padded_count: int) -> tuple:
+        """CUDA-graph key of the fixed-shape fused commit + draft-0 forward.
+
+        The graph runs `padded_count * (num_speculative_tokens + 1)` rows. `padded_count` is a
+        TP-rounded request count and `max_requests` is a TP multiple, so the rows never exceed
+        `max_requests * (num_speculative_tokens + 1)`, the decode-only token bound the bounded
+        FlashInfer MXFP8 MoE rows are checked against; the request count alone keys the graph.
+        """
+        return ("mtp_commit_d0", padded_count)
+
+    def _mtp_fixed_layout_supported(self) -> bool:
+        """Whether decode steps can run the fixed-shape fused commit + draft-0 forward.
+
+        The fixed layout gives every request `num_speculative_tokens + 1` rows and attends over
+        `start + num_speculative_tokens + 1` keys, which stays inside the positions the draft
+        loop itself writes only when the draft loop runs a depth per speculative token. Its
+        metadata comes from a Triton kernel.
+        """
+        return HAVE_TRITON and self.num_mtp_depths == self.num_speculative_tokens
 
     def _mtp_commit_graph_supported(self) -> bool:
-        """Whether the commit pass can be CUDA-graphed at all for this model.
-
-        The graphed layout gives every request `num_speculative_tokens` rows and attends over
-        `start + num_speculative_tokens` keys, which stays inside the positions the draft loop
-        itself writes only when the draft loop runs a depth per speculative token.
-        """
+        """Whether the fixed-shape fused forward can also be CUDA-graphed."""
         return (
-            HAVE_TRITON
+            self._mtp_fixed_layout_supported()
             and getattr(self.model_config, "cuda_graph_impl", None) == "local"
-            and self.num_mtp_depths == self.num_speculative_tokens
         )
 
-    def _mtp_commit_graphed_this_step(self, context) -> bool:
-        """Whether this step's commit pass replays the fixed-shape CUDA graph.
+    def _mtp_fixed_layout_this_step(self, context) -> bool:
+        """Whether this step's fused MTP forward replays the fixed-shape CUDA graph.
 
-        Requires a graphed, decode-only main step. Under the NVLS dispatcher each rank decides
-        locally (its all-gather-v / reduce-scatter-v accept per-rank token counts); under the NCCL
-        and training dispatchers the EP batch-dimension sync makes every graphed step decode-only
-        on all ranks, so the decision is uniform there. Idle EP ranks evaluate the same decision in
-        `_run_dummy_serial_mtp_forward` and then run `_mtp_dummy_commit_graphed_forward`, which
-        issues the commit pass's MoE collectives with the same token count.
+        Every graphed decode-only step does: the fixed layout's shape depends only on the padded
+        request count, and it needs no host sync. Other steps (with prefill requests, or eager)
+        take the varlen layout. Either way every rank issues exactly one fused forward per step,
+        so the choice is local: EP ranks on different step types still issue the same number of
+        MoE collectives (the NVLS all-gather-v and the eager dispatch accept per-rank row
+        counts, and under the NCCL dispatcher every graphed step is decode-only on all ranks).
+        The graph decision mirrors the main step's via the EP-synced
+        `_mtp_resolved_padded_count` (None iff the main step was eager). Idle EP ranks evaluate
+        the same rule in `_run_dummy_serial_mtp_forward`.
         """
         return (
             self._mtp_resolved_padded_count is not None
@@ -309,11 +346,12 @@ class MTPControllerMixin:
     def _check_mtp_commit_moe_capacity(self, context) -> None:
         """Reject a token-dropping MoE that runs before an MTP attention layer.
 
-        The fixed-shape commit pass also feeds each request's unused slots (rejected drafts)
+        The fixed-shape fused forward also feeds each request's unused slots (rejected drafts)
         through the MTP block. Under an expert capacity limit those rows compete for capacity and
-        can drop accepted rows, which changes the KV of a later MTP attention layer. Dropless
-        MoE, the inference-optimized router (which never drops), a capacity factor of at least
-        num_experts / topk, and the CUDA-graph decode padding (which uses that factor) are safe.
+        can drop the accepted or draft-0 rows, which changes the KV of a later MTP attention
+        layer and the drafts. Dropless MoE, the inference-optimized router (which never drops),
+        a capacity factor of at least num_experts / topk, and the CUDA-graph decode padding
+        (which uses that factor) are safe.
         """
         config = self.model_config
         capacity_factor = getattr(config, "moe_expert_capacity_factor", None)
@@ -333,8 +371,8 @@ class MTPControllerMixin:
                 "MTP inference with the MTP KV cache does not support a token-dropping MoE "
                 f"(moe_expert_capacity_factor={capacity_factor} < num_moe_experts / "
                 f"moe_router_topk = {config.num_moe_experts / config.moe_router_topk:g}) ahead of "
-                "an attention layer in the MTP block: the fixed-shape commit pass's unused rows "
-                "would compete for expert capacity and change the committed draft KV. Use a "
+                "an attention layer in the MTP block: the fixed-shape fused MTP forward's unused "
+                "rows would compete for expert capacity and change the draft KV. Use a "
                 "dropless MoE (unset moe_expert_capacity_factor), a capacity factor of at least "
                 "num_moe_experts / moe_router_topk, or transformer_impl='inference_optimized'."
             )
@@ -344,12 +382,13 @@ class MTPControllerMixin:
 
         Only the model's first MoE layer refreshes the NVLS all-gather-v offsets and per-rank row
         limit, so when that layer is in the base model the MTP forwards reuse the main forward's
-        values, and the fixed-shape commit pass can hold more rows per rank than the main forward
-        (it gives every request `num_speculative_tokens` rows). `max_rows` (before any SP
-        scatter) bounds the commit pass and the draft loop, so the metadata is refreshed once,
-        before the commit pass, and kept for the draft loop; the rows a forward leaves unused in
-        its slot are never read back. The next main forward refreshes it again. The update is a
-        collective over the tp_ep group: every rank calls this exactly once per MTP phase, idle
+        values, and the fused commit + draft-0 forward can hold more rows per rank than the main
+        forward (the fixed layout gives every request `num_speculative_tokens + 1` rows, and the
+        varlen one adds a draft-0 row after a final chunk's seam). `max_rows` (before any SP
+        scatter) bounds the fused forward and the draft loop, so the metadata is refreshed once,
+        before the fused forward, and kept for the draft loop; the rows a forward leaves unused
+        in its slot are never read back. The next main forward refreshes it again. The update is
+        a collective over the tp_ep group: every rank calls this exactly once per MTP phase, idle
         ranks from `_run_dummy_serial_mtp_forward`.
         """
         dispatcher = self._mtp_nvls_metadata_dispatcher(context, unwrapped_model)
@@ -357,7 +396,7 @@ class MTPControllerMixin:
             return
         if self._sp_enabled:
             max_rows = round_up_to_nearest_multiple(max_rows, self._tp_size) // self._tp_size
-        # At least the one row of a dummy commit forward, at most the dispatcher's buffer slot.
+        # At least the one row of a dummy forward, at most the dispatcher's buffer slot.
         dispatcher.update_metadata(
             min(max(max_rows, 1), NVLSAllGatherVDispatcher._per_rank_worst_case_token_count)
         )
@@ -383,20 +422,22 @@ class MTPControllerMixin:
         return self._mtp_nvls_dispatcher
 
     def _mtp_commit_row_indices(self, padded_count: int) -> Tensor:
-        """[padded_count * num_speculative_tokens] main-forward rows feeding the graphed commit.
+        """[padded_count * (num_spec + 1)] main-forward rows feeding the fixed-shape forward.
 
         Request r's slot j reads the main hidden at r * (num_spec + 1) + j (base, then drafts),
-        and pairs it with the input token one row later. The rows of the first `padded_count`
-        requests are a prefix of the buffer built for `max_requests`, so this returns a view.
+        and pairs it with the input token one row later; its draft-0 slot instead reads the last
+        accepted row and the newly sampled token. The rows of the first `padded_count` requests
+        are a prefix of the buffer built for `max_requests`, so this returns a view.
         """
-        num_rows = padded_count * self.num_speculative_tokens
+        num_slots = self.num_speculative_tokens + 1
+        num_rows = padded_count * num_slots
         assert num_rows <= self._mtp_commit_row_indices_buf.numel(), (
             f"padded_count {padded_count} exceeds the request slots the commit rows were "
-            f"built for ({self._mtp_commit_row_indices_buf.numel() // self.num_speculative_tokens})"
+            f"built for ({self._mtp_commit_row_indices_buf.numel() // num_slots})"
         )
         return self._mtp_commit_row_indices_buf[:num_rows]
 
-    def _mtp_commit_pass_graphed(
+    def _mtp_fused_forward_fixed(
         self,
         context,
         unwrapped_model,
@@ -405,24 +446,37 @@ class MTPControllerMixin:
         padded_count: int,
         base_position,
         token_row_indices: Optional[Tensor] = None,
-    ) -> None:
-        """Commit pass for a graphed decode-only step, replayed from a CUDA graph.
+        graphed: bool = True,
+    ) -> Tuple[Tensor, Tensor]:
+        """Fused commit + draft-0 MTP forward of a decode-only step, in the fixed-shape layout.
 
-        Same KV writes as `_mtp_commit_pass` on a decode-only step, given the same
-        `token_row_indices`: request r's accepted drafts are refreshed from the main hiddens at
-        positions `base_r - 1 - a_r ..`. Instead of packing the variable number of refreshed rows,
-        every request gets `num_speculative_tokens` rows whose unused tail writes the dummy block,
-        so the forward's shape depends only on `padded_count`, needs no host sync, and replays the
-        ("mtp_commit", padded_count) graph.
+        One forward of `num_speculative_tokens + 1` rows per request slot (the layout of the
+        verify forward that produced `gathered_hidden`). Request r accepted a_r drafts:
+        - slots j < a_r refresh the accepted drafts' MTP KV at `base_r - 1 - a_r + j` from the
+          main hidden of row j and the input token of row j + 1, as the varlen layout does;
+        - slot a_r writes the depth-0 draft entry at `base_r - 1` from the last accepted main
+          hidden and the newly sampled base token, and its output is the depth-0 draft;
+        - later slots, and every slot of a padding request, write the dummy block.
+        In-batch causal attention lets slot a_r read the rows written before it in the same
+        forward. The forward's shape depends only on `padded_count` and it needs no host sync,
+        so a graphed decode step replays the ("mtp_commit_d0", padded_count) graph. `graphed`
+        False runs the same layout eagerly (tests compare the two).
 
         `token_row_indices` is async scheduling's map from each token row of the survivor-ordered
-        batch to its row in the forward that produced `gathered_hidden` (see `_mtp_commit_pass`);
-        None means the two orders agree. The gather reads through it on the GPU before the
-        replay, so it stays sync-free and leaves the captured shape unchanged.
+        batch to its row in the forward that produced `gathered_hidden` (see
+        `_mtp_fused_forward_varlen`); None means the two orders agree. The gathers read through
+        it on the GPU before the forward, so it stays sync-free and leaves the shape unchanged.
+
+        Returns:
+            (Tensor, Tensor): the draft-0 rows' MTP hidden states ([padded_count, 1, H], this
+            rank's shard under SP) and logits ([padded_count, 1, vocab]).
         """
-        num_slots = self.num_speculative_tokens
+        num_slots = self.num_speculative_tokens + 1
         real_rows = active_request_count * num_slots
         rows = self._mtp_commit_row_indices(padded_count)
+        request = torch.div(rows, num_slots, rounding_mode="floor")
+        accepted = self._accepted_token_counts_per_request[:padded_count].to(torch.int64)
+        draft_slot = (rows - request * num_slots) == accepted[request]
         hidden_rows = rows
         token_rows = rows + 1
         if token_row_indices is not None:
@@ -432,25 +486,36 @@ class MTPControllerMixin:
             last = token_row_indices.shape[0] - 1
             hidden_rows = token_row_indices[hidden_rows.clamp(max=last)]
             token_rows = token_row_indices[token_rows.clamp(max=last)]
-        # Gather straight into the graph's static inputs, so the replay copies nothing.
-        hidden, token_ids, position_ids = self._mtp_commit_graph_inputs(padded_count)
+        # The draft-0 row takes depth 0's inputs: the last accepted main hidden (already in the
+        # pending forward's row order) and the newly sampled base token.
+        last_accepted = self._last_accepted_seq_indices_buf[:padded_count][request]
+        hidden_rows = torch.where(draft_slot, last_accepted, hidden_rows)
+        # Gather straight into the forward's static inputs, so a replay copies nothing.
+        hidden, token_ids, position_ids, draft_rows = self._mtp_commit_graph_inputs(padded_count)
         first_row = 0
         if self._sp_enabled:
             # This rank's shard of the rows, the one `scatter_to_sequence_parallel_region` keeps.
             first_row = get_pg_rank(self.inference_wrapped_model.tp_group) * hidden.shape[0]
             hidden_rows = hidden_rows[first_row : first_row + hidden.shape[0]]
         torch.index_select(
-            gathered_hidden, 0, hidden_rows.clamp(max=gathered_hidden.shape[0] - 1), out=hidden
+            gathered_hidden,
+            0,
+            hidden_rows.clamp(min=0, max=gathered_hidden.shape[0] - 1),
+            out=hidden,
         )
         input_ids = context.gpu_view.token_to_input_ids
-        torch.index_select(
-            input_ids, 0, token_rows.clamp(max=input_ids.shape[0] - 1), out=token_ids[0]
-        )
+        input_tokens = input_ids.index_select(0, token_rows.clamp(max=input_ids.shape[0] - 1))
+        sampled = self._sampled_tokens_cuda[:padded_count][request].to(input_tokens.dtype)
+        token_ids[0].copy_(torch.where(draft_slot, sampled, input_tokens))
         # Rows past the real requests read padding (or clamped) main-forward rows.
         hidden[max(real_rows - first_row, 0) :] = 0
         token_ids[0, real_rows:] = 0
+        # Each request's draft-0 row; padding requests point at their first (dummy) row.
+        first_slots = self._mtp_commit_row_indices_buf[: padded_count * num_slots : num_slots]
+        torch.add(first_slots, accepted.clamp(min=0, max=num_slots - 1), out=draft_rows)
+        draft_rows[active_request_count:] = first_slots[active_request_count:]
 
-        # Same rule as `_mtp_commit_pass`: drop the carried boundary hidden only when no chunked
+        # Same rule as the varlen layout: drop the carried boundary hidden only when no chunked
         # request is in flight. The scheduler can hold a chunked request out of a step while
         # decode requests run, so a decode-only step does not imply no chunk is in flight.
         if context.chunked_prefill_request_id == -1:
@@ -463,49 +528,59 @@ class MTPControllerMixin:
             base_positions=base_position,
             block_table_src=context.request_to_kv_block_ids[active_slice],
         )
-        # Point the real token count at the commit's rows whatever the dispatcher: besides the
+        # Point the real token count at the forward's rows whatever the dispatcher: besides the
         # NVLS routing mask, it bounds the padding rows zeroed ahead of FP8/FP4 GEMMs, which
         # would otherwise carry stale attention output into the projection's amax.
         context.gpu_view.real_token_count.fill_(real_rows)
 
-        unwrapped_model.compute_mtp_single_step(
+        mtp_hidden, mtp_logits = unwrapped_model.compute_mtp_single_step(
             hidden_states=hidden,
             next_token_ids=token_ids,
             # Positions are unused for attention (no RoPE); the write positions come from the
             # metadata.
             position_ids=position_ids,
-            eager=False,
-            cache_key=("mtp_commit", padded_count),
+            eager=not graphed,
+            cache_key=self._mtp_fused_graph_key(padded_count) if graphed else None,
             mtp_inference_context=context,
-            compute_logits=False,
+            draft_rows=draft_rows,
         )
         context.mtp_metadata.end_forward()
+        return mtp_hidden, mtp_logits
 
-    def _mtp_commit_pass(
+    def _mtp_fused_forward_varlen(
         self,
         context,
         unwrapped_model,
         gathered_hidden,
         num_decode_requests: int,
         active_request_count: int,
+        padded_count: int,
         base_position,
+        num_draft_requests: int,
         token_row_indices: Optional[Tensor] = None,
-    ) -> bool:
-        """Refresh every committed position's draft KV from the MAIN hidden (a per-step first pass).
+    ) -> Tuple[Optional[Tensor], Optional[Tensor]]:
+        """Fused commit + draft-0 MTP forward of a step with prefill requests (varlen layout).
 
-        One varlen roll-by-one forward over all active requests' committed tokens, so a committed
-        position p always holds draft KV = f(h_p^main + emb(t_{p+1})) and never a stale
-        chained-draft-hidden value (the cause of depth-increasing acceptance decay). K/V depend
-        only on the input and the write position (MLA's RoPE reads it from the context's token
-        positions; other heads have no RoPE), so only the write positions matter; the output
-        hidden is discarded. `_mtp_decode_commit_segments` and `_mtp_prefill_commit_segments`
-        derive the per-request positions.
+        One varlen roll-by-one forward over every active request's rows: it refreshes every
+        committed position's draft KV from the MAIN hidden, so a committed position p always
+        holds draft KV = f(h_p^main + emb(t_{p+1})) and never a stale chained-draft-hidden value
+        (the cause of depth-increasing acceptance decay), and it appends each drafting request's
+        draft-0 row (its last main hidden with the newly sampled token, at `base_r - 1`) right
+        after its refreshed run, so the draft row's output is the depth-0 draft. K/V depend only
+        on the input and the write position (MLA's RoPE reads it from the context's token
+        positions; other heads have no RoPE). Each request attends causally over its committed
+        keys and its own rows. `_mtp_decode_commit_segments` and `_mtp_prefill_commit_segments`
+        derive the per-request rows and positions.
 
         `token_row_indices` is the async-scheduling map from each token row of the current
         (survivor-ordered) batch to its row in the forward that produced `gathered_hidden`; None
         means the two orders agree.
 
-        Returns True if it issued a forward (caller runs a dummy slot otherwise for EP balance).
+        Returns:
+            (Optional[Tensor], Optional[Tensor]): the draft-0 rows' MTP hidden states
+            ([padded_count, 1, H], this rank's shard under SP) and logits
+            ([padded_count, 1, vocab]); (None, None) when no request has a row this step (a
+            dummy forward then keeps the EP forward count).
         """
         stride = self.num_speculative_tokens + 1
         decode_len = num_decode_requests * stride
@@ -526,7 +601,12 @@ class MTPControllerMixin:
         if active_request_count > num_decode_requests:
             segments.append(
                 self._mtp_prefill_commit_segments(
-                    context, gathered_hidden, decode_len, num_decode_requests, active_request_count
+                    context,
+                    gathered_hidden,
+                    decode_len,
+                    num_decode_requests,
+                    active_request_count,
+                    num_draft_requests,
                 )
             )
 
@@ -538,11 +618,18 @@ class MTPControllerMixin:
         append_counts = torch.cat([s.counts for s in segments]) if segments else None
         total = 0 if append_counts is None else int(append_counts.sum().item())
         if total == 0:
-            # Nothing committed to (re)write this step (e.g. all decode requests accepted 0 drafts
-            # and no prefill). Caller runs a dummy slot so the EP forward count stays matched.
-            return False
+            # Nothing to write this step (only a one-token mid-prompt chunk, with no seam). A
+            # dummy forward keeps the EP forward count.
+            self._mtp_dummy_prefill_forward(context, unwrapped_model)
+            return None, None
+        tp_multiple = self._tp_size if self._sp_enabled else 1
+        assert round_up_to_nearest_multiple(total, tp_multiple) <= context.max_tokens, (
+            f"the fused MTP forward needs {total} rows, more than max_tokens "
+            f"({context.max_tokens}); the chunked-prefill budget reserves one token for the "
+            "draft-0 row of a final continuation chunk"
+        )
 
-        self._mtp_commit_forward(
+        return self._mtp_commit_forward(
             context,
             unwrapped_model,
             # [total, 1, H] and [total], both in decode-first request order.
@@ -550,11 +637,12 @@ class MTPControllerMixin:
             packed_tokens=torch.cat([s.tokens for s in segments]),
             append_counts=append_counts,
             request_start_positions=torch.cat([s.starts for s in segments]),
+            draft=torch.cat([s.draft for s in segments]),
+            drafting=[d for s in segments for d in s.drafting],
             total=total,
             active_request_count=active_request_count,
-            num_decode_requests=num_decode_requests,
+            padded_count=padded_count,
         )
-        return True
 
     def _mtp_decode_commit_segments(
         self,
@@ -565,12 +653,13 @@ class MTPControllerMixin:
         stride: int,
         token_row_indices: Optional[Tensor] = None,
     ) -> _CommitSegments:
-        """Refresh the accepted-draft positions of every decode request from this step's hiddens.
+        """Rows of every decode request: its accepted drafts' refresh, then its draft-0 row.
 
         Request r accepted `a_r` drafts, whose KV was written during the previous step's draft
-        loop from chained draft hiddens. Rewrite the earlier `a_r` of those positions from the
-        main hiddens now that they are committed; the last accepted position is (re)written by
-        decode depth 0, so it is excluded here.
+        loop from chained draft hiddens. Rewrite those positions from the main hiddens now that
+        they are committed, and write the depth-0 draft entry at `base_r - 1` from the last
+        accepted hidden and the newly sampled token: `a_r + 1` consecutive positions starting at
+        `base_r - 1 - a_r`.
         """
         device = gathered_hidden.device
         accepted = (
@@ -578,37 +667,44 @@ class MTPControllerMixin:
             .to(device, non_blocking=True)
             .to(torch.long)
         )
-        # start of each request's refreshed run: (last committed MTP pos) - a_r.
+        counts = accepted + 1
+        # start of each request's run: (last committed MTP pos) - a_r.
         starts = base_position[:num_decode_requests] - 1 - accepted
 
-        # Needed to size the gathers below. When every request accepted zero drafts this is 0 and
-        # the arithmetic falls through to empty index tensors, yielding empty (but correctly
-        # shaped) hidden/token rows -- the (count, start) pairs are still emitted, because the
-        # segment count must stay equal to the active request count.
-        total_a = int(accepted.sum().item())
+        # Needed to size the gathers below.
+        total = int(accepted.sum().item()) + num_decode_requests
 
         # `output_size` is already known on the host, so pass it and skip repeat_interleave's
         # own device sync.
         rows_d = torch.repeat_interleave(
-            torch.arange(num_decode_requests, device=device), accepted, output_size=total_a
+            torch.arange(num_decode_requests, device=device), counts, output_size=total
         )
-        within_d = (
-            torch.arange(total_a, device=device) - (torch.cumsum(accepted, 0) - accepted)[rows_d]
-        )
-        hidden_idx = rows_d * stride + within_d  # base..draft_{a-2} main hiddens
-        token_idx = hidden_idx + 1  # draft_0..draft_{a-1}
+        within_d = torch.arange(total, device=device) - (torch.cumsum(counts, 0) - counts)[rows_d]
+        draft = within_d == accepted[rows_d]
+        hidden_idx = rows_d * stride + within_d  # base..draft_{a-1} main hiddens
+        token_idx = hidden_idx + 1  # draft_0..draft_{a-1}; the draft row's is replaced below
         if token_row_indices is not None:
             # Async compaction reorders the pending forward's logits into survivor order but
             # leaves its hidden states and input tokens in the forward's own row order. Read
             # them through the same row map as verification, or a request moved into a
             # finished request's row would commit that request's hiddens and tokens.
-            hidden_idx = token_row_indices[hidden_idx]
-            token_idx = token_row_indices[token_idx]
+            last = token_row_indices.shape[0] - 1
+            hidden_idx = token_row_indices[hidden_idx.clamp(max=last)]
+            token_idx = token_row_indices[token_idx.clamp(max=last)]
+        input_ids = context.gpu_view.token_to_input_ids
+        hidden_idx = torch.where(draft, self._last_accepted_seq_indices[rows_d], hidden_idx)
+        tokens = torch.where(
+            draft,
+            self._sampled_tokens_cuda[rows_d].to(input_ids.dtype),
+            input_ids[token_idx.clamp(max=input_ids.shape[0] - 1)],
+        )
         return _CommitSegments(
-            counts=accepted,
+            counts=counts,
             starts=starts,
             hidden=gathered_hidden[hidden_idx],
-            tokens=context.gpu_view.token_to_input_ids[token_idx],
+            tokens=tokens,
+            draft=draft,
+            drafting=[True] * num_decode_requests,
         )
 
     def _mtp_prefill_commit_segments(
@@ -618,14 +714,17 @@ class MTPControllerMixin:
         decode_len: int,
         num_decode_requests: int,
         active_request_count: int,
+        num_draft_requests: int,
     ) -> _CommitSegments:
         """Seed each prefill request's prompt positions from main hiddens (roll-by-one).
 
         Entry p is f(h_p, emb(t_{p+1})): its two inputs are one position apart. With `off` =
         `request_kv_length_offsets` and `q` = this chunk's `request_query_lengths`, pairing each
         of the chunk's hiddens with the token after it seeds positions `off .. off+q-2`. The
-        chunk's last hidden is dropped because its partner token is not in this chunk -- the next
-        chunk writes it as a seam, or draft depth 0 does on the final chunk.
+        chunk's last hidden is paired with the newly sampled token instead: that is the
+        request's draft-0 row at `off+q-1`, whose output is the depth-0 draft. A request still
+        mid-prompt (the in-flight chunked request) does not draft, so its last hidden is
+        dropped -- the next chunk writes it as a seam.
 
         SEAM: position `off-1` needs the PREVIOUS chunk's last hidden, so only this chunk can
         write it, and only if that hidden was carried over -- i.e. this same request computed
@@ -638,9 +737,10 @@ class MTPControllerMixin:
         and moves the divergent entry into one the body rows below write. Removing that back-off
         silently breaks this.
 
-        Every request contributes exactly ONE segment (q-1 entries, or q with a seam), so the
-        segment count stays `active_request_count` and the fixed-size MHA buffers never overflow.
-        Also refreshes the carried chunk-boundary hidden for the in-flight chunked request.
+        Every request contributes exactly ONE segment (q-1 body rows, plus a seam row and a
+        draft-0 row where they apply), so the segment count stays `active_request_count` and the
+        fixed-size MHA buffers never overflow. Also refreshes the carried chunk-boundary hidden
+        for the in-flight chunked request.
         """
         device = gathered_hidden.device
         active_slice = slice(context.paused_request_count, context.total_request_count)
@@ -659,12 +759,13 @@ class MTPControllerMixin:
         # q-1 >= 0 body rows and `chunk_start[i]` is the first row of request i's chunk.
         num_prefill = len(q_list)
         chunk_start = [0, *accumulate(q_list[:-1])]  # exclusive cumsum of the chunk lengths
-        counts = torch.tensor([q - 1 for q in q_list], dtype=torch.long, device=device)
-        starts = torch.tensor(off_list, dtype=torch.long, device=device)
+        body_counts = [q - 1 for q in q_list]
+        start_list = list(off_list)
 
         # Body rows: for request i, chunk rows chunk_start[i] .. chunk_start[i]+q_i-2. Built
         # arithmetically (segment row -> global row) rather than by masking, so no
         # `nonzero()`-style device sync is introduced.
+        counts = torch.tensor(body_counts, dtype=torch.long, device=device)
         body_total = total_prompt - num_prefill
         rows = torch.repeat_interleave(
             torch.arange(num_prefill, device=device), counts, output_size=body_total
@@ -699,8 +800,8 @@ class MTPControllerMixin:
                 [hidden[:insert_at], seam_hidden.to(hidden.dtype), hidden[insert_at:]]
             )
             tokens = torch.cat([tokens[:insert_at], seam_token, tokens[insert_at:]])
-            counts[seam] += 1
-            starts[seam] -= 1
+            body_counts[seam] += 1
+            start_list[seam] -= 1
 
         # Carry the in-flight chunk's last hidden so its next chunk can write the seam entry. The
         # recorded position is this chunk's last PROMPT position, which is exactly the seam
@@ -714,7 +815,48 @@ class MTPControllerMixin:
                 position=off_list[i] + q_list[i] - 1,
             )
 
-        return _CommitSegments(counts=counts, starts=starts, hidden=hidden, tokens=tokens)
+        # Draft-0 rows: every prefill request drafts except one still mid-prompt, which is the
+        # last active row (see `_compute_serial_mtp_and_sample_impl`). Each goes right after its
+        # request's rows, at `off + q - 1`, so a request's rows stay one consecutive run. The
+        # layout is built on the host from host-known counts, then moved with one copy each.
+        drafting = [num_decode_requests + i < num_draft_requests for i in range(num_prefill)]
+        draft_counts = [c + int(d) for c, d in zip(body_counts, drafting)]
+        seg_start = [0, *accumulate(draft_counts[:-1])]
+        body_start = [0, *accumulate(body_counts[:-1])]
+        body_counts_cpu = torch.tensor(body_counts, dtype=torch.long)
+        body_rows = torch.arange(sum(body_counts), dtype=torch.long) + torch.repeat_interleave(
+            torch.tensor(seg_start, dtype=torch.long) - torch.tensor(body_start, dtype=torch.long),
+            body_counts_cpu,
+        )
+        draft_requests = [i for i, d in enumerate(drafting) if d]
+        draft_rows = [seg_start[i] + body_counts[i] for i in draft_requests]
+        total = sum(draft_counts)
+        body_rows = body_rows.to(device)
+        draft_rows_gpu = torch.tensor(draft_rows, dtype=torch.long, device=device)
+        draft_requests_gpu = (
+            torch.tensor(draft_requests, dtype=torch.long, device=device) + num_decode_requests
+        )
+        packed_hidden = hidden.new_empty((total, *hidden.shape[1:]))
+        packed_tokens = tokens.new_empty(total)
+        packed_hidden[body_rows] = hidden
+        packed_tokens[body_rows] = tokens
+        packed_hidden[draft_rows_gpu] = gathered_hidden[
+            self._last_accepted_seq_indices[draft_requests_gpu]
+        ].to(hidden.dtype)
+        packed_tokens[draft_rows_gpu] = self._sampled_tokens_cuda[draft_requests_gpu].to(
+            tokens.dtype
+        )
+        draft = torch.zeros(total, dtype=torch.bool, device=device)
+        draft[draft_rows_gpu] = True
+
+        return _CommitSegments(
+            counts=torch.tensor(draft_counts, dtype=torch.long, device=device),
+            starts=torch.tensor(start_list, dtype=torch.long, device=device),
+            hidden=packed_hidden,
+            tokens=packed_tokens,
+            draft=draft,
+            drafting=drafting,
+        )
 
     def _mtp_commit_forward(
         self,
@@ -724,15 +866,17 @@ class MTPControllerMixin:
         packed_tokens: Tensor,
         append_counts: Tensor,
         request_start_positions: Tensor,
+        draft: Tensor,
+        drafting: List[bool],
         total: int,
         active_request_count: int,
-        num_decode_requests: int,
-    ) -> None:
-        """Run the packed commit-pass rows through the MTP layer to populate draft K/V.
+        padded_count: int,
+    ) -> Tuple[Tensor, Tensor]:
+        """Run the packed rows of the varlen fused forward through the MTP layer.
 
         Pads to a TP multiple and scatters for sequence parallelism, publishes the varlen write
-        metadata on the context, and issues the forward. The output hidden is discarded -- only
-        the KV write matters.
+        metadata on the context, and issues the forward. Returns the hidden states and logits of
+        each request's last row (its draft-0 row when it drafts), padded to `padded_count`.
         """
         device = packed_hidden.device
         active_slice = slice(context.paused_request_count, context.total_request_count)
@@ -757,6 +901,10 @@ class MTPControllerMixin:
             padded_request_count=active_request_count,
             request_start_positions=request_start_positions,
             total=total,
+            draft_rows=draft,
+            attention_segments=self._mtp_varlen_attention_segments(
+                context, append_counts, request_start_positions, drafting, padded_total > total
+            ),
         )
         if context._nvls_dispatcher:
             NVLSAllGatherVDispatcher.modify_real_token_count_for_mtp(total)
@@ -769,25 +917,70 @@ class MTPControllerMixin:
             token_ids = F.pad(token_ids, (0, padded_total - total))
             position_ids = F.pad(position_ids, (0, padded_total - total))
 
-        # Run the MTP attention to populate K/V only (output hidden discarded).
-        unwrapped_model.mtp.layers[0].forward_single_position(
+        # Each request's last row; a request with no rows points at row 0 (its output is masked
+        # by the caller), as do the padding request slots.
+        draft_rows = torch.zeros(padded_count, dtype=torch.long, device=device)
+        draft_rows[:active_request_count] = (torch.cumsum(append_counts, 0) - 1).clamp(min=0)
+
+        mtp_hidden, mtp_logits = unwrapped_model.compute_mtp_single_step(
             hidden_states=packed_hidden,
             next_token_ids=token_ids,
             position_ids=position_ids,
-            embedding=unwrapped_model.embedding,
-            inference_context=context,
+            eager=True,
+            cache_key=None,
+            mtp_inference_context=context,
+            draft_rows=draft_rows,
         )
         context.mtp_metadata.end_forward()
+        return mtp_hidden, mtp_logits
+
+    @staticmethod
+    def _mtp_varlen_attention_segments(
+        context, counts: Tensor, starts: Tensor, drafting: List[bool], padded: bool
+    ) -> Tuple[List[int], List[int], List[int]]:
+        """Attention segments of the varlen fused forward: (query lengths, key counts, request).
+
+        Only a drafting request's last row (its draft-0 row) needs its whole history; the other
+        rows only write KV, and their attention output is discarded. A request whose run starts
+        past its first position (a continuation chunk, a prefix-cache hit, a decode request's
+        refreshed run) would otherwise make every row attend over that history: its run is split
+        into the refresh rows, which read just their own run's length of keys, and the draft-0
+        row, which reads all `start + count` keys. A non-drafting request (a mid-prompt chunk)
+        reads its run's length of keys only. Splits are taken in decreasing order of the
+        attention they save, as far as the request slots of the MHA metadata allow (one slot is
+        kept for the trailing pad segment of a TP-padded batch).
+        """
+        counts_l, starts_l = counts.tolist(), starts.tolist()
+        budget = context.max_requests - len(counts_l) - int(padded)
+        candidates = sorted(
+            (
+                r
+                for r, (c, s, d) in enumerate(zip(counts_l, starts_l, drafting))
+                if d and c > 1 and s > 0
+            ),
+            key=lambda r: -(counts_l[r] - 1) * starts_l[r],
+        )
+        split = set(candidates[: max(budget, 0)])
+        seg_q, seg_kv, seg_req = [], [], []
+        for r, (c, s, d) in enumerate(zip(counts_l, starts_l, drafting)):
+            if r in split:
+                seg_q += [c - 1, 1]
+                seg_kv += [c - 1, s + c]
+                seg_req += [r, r]
+            else:
+                seg_q.append(c)
+                seg_kv.append(s + c if d else c)
+                seg_req.append(r)
+        return seg_q, seg_kv, seg_req
 
     def _mtp_dummy_prefill_forward(self, context, unwrapped_model) -> None:
         """Issue one MTP-layer forward with dummy tensors whose KV goes to the dummy block.
 
-        Every rank must run exactly one MTP "prefill-slot" forward per step so the MoE/EP
-        all-to-alls stay balanced when some ranks seed a real prompt and others (idle ranks,
-        or active ranks with no prefill this step) do not. Mirrors the real seed's single eager
-        `forward_single_position` call, and like it runs the attention through the inference
-        context; every row writes and reads only the dummy block, so the requests in the
-        context keep their draft KV.
+        Every rank must run exactly one fused MTP forward per step so the MoE/EP all-to-alls stay
+        balanced when some ranks run a fused forward and others (idle ranks, or a rank with no
+        row to write) do not. Like the real forwards it runs the attention through the inference
+        context; every row writes and reads only the dummy block, so the requests in the context
+        keep their draft KV.
         """
         device = torch.cuda.current_device()
         dtype = self.model_config.params_dtype
@@ -811,30 +1004,38 @@ class MTPControllerMixin:
         )
         context.mtp_metadata.end_forward()
 
-    def _mtp_dummy_commit_graphed_forward(
-        self, context, unwrapped_model, padded_count: int
-    ) -> None:
-        """Replay the ("mtp_commit", padded_count) graph with every row on the dummy block.
+    def _mtp_dummy_fused_forward_fixed(
+        self, context, unwrapped_model, padded_count: int, graphed: bool = True
+    ) -> Tuple[Tensor, Tensor]:
+        """Run the fixed-shape fused forward with every row on the dummy block.
 
-        The EP-dummy counterpart of `_mtp_commit_pass_graphed`, issuing the same MoE collectives
-        with the same token count. Its KV writes and reads touch only the dummy block. CUDA-graph
-        warmup captures the commit graphs through this method, on the same shared static inputs.
+        The EP-dummy counterpart of `_mtp_fused_forward_fixed`, issuing the same MoE collectives
+        with the same token count and, when `graphed`, replaying the same
+        ("mtp_commit_d0", padded_count) graph. Its KV writes and reads touch only the dummy
+        block. CUDA-graph warmup captures the fused graphs through this method, on the same
+        shared static inputs.
+
+        Returns:
+            (Tensor, Tensor): the forward's draft-0 hidden states and logits.
         """
-        hidden, token_ids, position_ids = self._mtp_commit_graph_inputs(padded_count)
-        # A real commit pass may have left its rows in the shared inputs.
+        hidden, token_ids, position_ids, draft_rows = self._mtp_commit_graph_inputs(padded_count)
+        # A real forward may have left its rows in the shared inputs.
         hidden.zero_()
         token_ids.zero_()
+        num_slots = self.num_speculative_tokens + 1
+        draft_rows.copy_(self._mtp_commit_row_indices_buf[: padded_count * num_slots : num_slots])
         context._mtp_setup_commit_graphed(padded_count, padded_count)
-        unwrapped_model.compute_mtp_single_step(
+        mtp_hidden, mtp_logits = unwrapped_model.compute_mtp_single_step(
             hidden_states=hidden,
             next_token_ids=token_ids,
             position_ids=position_ids,
-            eager=False,
-            cache_key=("mtp_commit", padded_count),
+            eager=not graphed,
+            cache_key=self._mtp_fused_graph_key(padded_count) if graphed else None,
             mtp_inference_context=context,
-            compute_logits=False,
+            draft_rows=draft_rows,
         )
         context.mtp_metadata.end_forward()
+        return mtp_hidden, mtp_logits
 
     def _compute_serial_mtp_and_sample(
         self, base_position: Optional[Tensor] = None, token_row_indices: Optional[Tensor] = None
@@ -854,6 +1055,11 @@ class MTPControllerMixin:
         (or the base token for depth 0) rather than stale speculative tokens from
         the previous step.
 
+        With the MTP KV cache, draft depth 0 is fused into the step's commit forward: one MTP
+        forward refreshes the accepted drafts' draft KV and runs depth 0 (see
+        `_mtp_fused_forward_fixed` and `_mtp_fused_forward_varlen`), so a step issues
+        `num_mtp_depths` MTP forwards on every rank.
+
         When sequence parallelism is active, hidden states are kept in SP format
         (scattered along the first dimension) between MTP depths to avoid a
         redundant gather + scatter round-trip per depth.
@@ -863,7 +1069,7 @@ class MTPControllerMixin:
                 for each request. Legacy scheduling derives it from rewound CPU state.
             token_row_indices (Optional[Tensor]): Async scheduling's map from each token row
                 of the survivor-ordered batch to its row in the pending forward, whose hidden
-                states and input tokens the commit pass reads. None when the orders agree.
+                states and input tokens the fused forward reads. None when the orders agree.
         """
         nvtx_range_push("mtp-spec-decoding/serial-mtp-init")
         context = self.inference_wrapped_model.inference_context
@@ -874,9 +1080,9 @@ class MTPControllerMixin:
 
         # On non-last pipeline stages, the model won't have decoder hidden states.
         has_mtp = self._is_last_pp_stage and context.mtp_decoder_hidden_states is not None
+        mtp_kv_cache_on = getattr(context, "enable_mtp_kv_cache", False) and has_mtp
 
         if has_mtp:
-            # Get decoder hidden states at last accepted positions.
             hidden_states = context.mtp_decoder_hidden_states
 
             # Block-scope CUDA graphs write into a persistent max_tokens-sized
@@ -897,10 +1103,6 @@ class MTPControllerMixin:
                 hidden_states = gather_from_sequence_parallel_region(
                     hidden_states, group=self.inference_wrapped_model.tp_group
                 )
-            last_accepted_hidden = hidden_states[self._last_accepted_seq_indices, :, :]
-            # Shape: [active_request_count, 1, hidden_size]
-        else:
-            last_accepted_hidden = None
 
         if base_position is None:
             # Legacy scheduling derives positions from post-rewind CPU state.
@@ -931,23 +1133,45 @@ class MTPControllerMixin:
             padded_count = active_request_count
         pad_count = padded_count - active_request_count
 
-        # Before the draft loop, refresh every committed position's draft KV from the MAIN model
-        # hidden states, so committed KV never carries a stale chained-draft-hidden value (which
-        # would decay acceptance with depth). One forward covers both prefill prompts (seeded
-        # roll-by-one from the prompt) and decode accepted drafts (refreshed). Runs only on the
-        # last PP stage, where the gathered decoder hidden states exist. EP consistency: every
-        # rank runs exactly one commit-pass forward per step (graphed, eager, or the dummy below)
-        # so the MoE collectives stay count-matched.
-        if getattr(context, "enable_mtp_kv_cache", False) and has_mtp:
-            # Rows bound: the fixed-shape commit pass, the packed one (at most the main forward's
-            # tokens) and the draft loop (`padded_count` rows).
+        # A still-prefilling chunked request is mid-prompt, so it must not draft; its chunk KV is
+        # seeded by the fused forward. Dropping it from the draft count makes it a padding row of
+        # the draft loop, leaving `padded_count` and the forward count -- and so EP parity --
+        # unchanged. Condition on it having an ACTIVE ROW, not just on the id being set: under
+        # memory pressure its next chunk may not be admitted and it stays hidden for a step, and
+        # then the last active row is a real decode request whose drafts must not be discarded.
+        chunked_row = context.get_index_of_chunked_prefill_request(safe=True)
+        chunked_is_active = chunked_row >= context.paused_request_count
+        if chunked_is_active:
+            assert chunked_row == context.total_request_count - 1, (
+                "the chunked-prefill request must be the last active row for the draft loop to "
+                f"drop it as padding, but it sits at row {chunked_row} of "
+                f"{context.total_request_count}"
+            )
+        num_mtp_draft_requests = active_request_count - (1 if chunked_is_active else 0)
+
+        # Fused commit + draft-0 forward. It refreshes every committed position's draft KV from
+        # the MAIN model hidden states, so committed KV never carries a stale chained-draft-hidden
+        # value (which would decay acceptance with depth), and runs draft depth 0 in the same
+        # forward. Runs only on the last PP stage, where the gathered decoder hidden states exist.
+        # EP consistency: every rank runs exactly one fused forward per step (fixed-shape, varlen,
+        # or a dummy) so the MoE collectives stay count-matched.
+        fused_hidden = fused_logits = None
+        if mtp_kv_cache_on:
+            # Rows bound: the fixed-shape layout, the varlen one (at most the main forward's
+            # tokens, plus the draft-0 row after a final chunk's seam on a step with prefill
+            # requests) and the draft loop. A decode-only step stays within
+            # `max_requests * (num_speculative_tokens + 1)` rows (`_mtp_fused_graph_key`).
             self._mtp_refresh_nvls_metadata(
                 context,
                 unwrapped_model,
-                max(padded_count * self.num_speculative_tokens, context.padded_active_token_count),
+                max(
+                    padded_count * (self.num_speculative_tokens + 1),
+                    context.padded_active_token_count + int(context.num_prefill_requests > 0),
+                ),
             )
-            if self._mtp_commit_graphed_this_step(context):
-                self._mtp_commit_pass_graphed(
+            if self._mtp_fixed_layout_this_step(context):
+                assert num_mtp_draft_requests == active_request_count
+                fused_hidden, fused_logits = self._mtp_fused_forward_fixed(
                     context,
                     unwrapped_model,
                     hidden_states,
@@ -956,23 +1180,37 @@ class MTPControllerMixin:
                     base_position=base_position,
                     token_row_indices=token_row_indices,
                 )
-            elif not self._mtp_commit_pass(
-                context,
-                unwrapped_model,
-                hidden_states,
-                num_decode_requests=active_request_count - context.num_prefill_requests,
-                active_request_count=active_request_count,
-                base_position=base_position,
-                token_row_indices=token_row_indices,
-            ):
-                self._mtp_dummy_prefill_forward(context, unwrapped_model)
+            else:
+                fused_hidden, fused_logits = self._mtp_fused_forward_varlen(
+                    context,
+                    unwrapped_model,
+                    hidden_states,
+                    num_decode_requests=active_request_count - context.num_prefill_requests,
+                    active_request_count=active_request_count,
+                    padded_count=padded_count,
+                    base_position=base_position,
+                    num_draft_requests=num_mtp_draft_requests,
+                    token_row_indices=token_row_indices,
+                )
+            if fused_hidden is None:
+                # No request had a row (see `_mtp_fused_forward_varlen`), so none drafts.
+                hidden_rows = padded_count // self._tp_size if self._sp_enabled else padded_count
+                fused_hidden = hidden_states.new_zeros(
+                    (hidden_rows, 1, self.model_config.hidden_size)
+                )
+                fused_logits = torch.zeros(
+                    (padded_count, 1, self.vocab_size),
+                    dtype=torch.float32,
+                    device=hidden_states.device,
+                )
 
         # Start with the freshly sampled base token.
         next_token_ids = self._sampled_tokens_cuda[:active_request_count].clone()
-        current_hidden = last_accepted_hidden if has_mtp else None
-
-        # Pad hidden states and scatter for sequence parallelism.
-        if has_mtp:
+        current_hidden = None
+        if has_mtp and not mtp_kv_cache_on:
+            # Decoder hidden states at last accepted positions: [active_request_count, 1, H],
+            # padded and scattered for sequence parallelism.
+            current_hidden = hidden_states[self._last_accepted_seq_indices, :, :]
             current_hidden = F.pad(current_hidden, (0, 0, 0, 0, 0, pad_count))
             if self._sp_enabled:
                 current_hidden = scatter_to_sequence_parallel_region(
@@ -1000,8 +1238,8 @@ class MTPControllerMixin:
         # write position is base_position - 1 (roll-by-one): the MTP entry for main position
         # base_position-1 is computed from H_{base_position-1} + emb(base token). Deriving it from
         # base_position each step (rather than tracking a separate MTP length) means it can never
-        # desync through compaction/pause/rewind. `advance_decode_step` bumps it per depth.
-        mtp_kv_cache_on = getattr(context, "enable_mtp_kv_cache", False) and has_mtp
+        # desync through compaction/pause/rewind. `advance_decode_step` bumps it per depth; depth
+        # 0 itself ran inside the fused forward.
         # Mirror the main step's graph decision via the EP-synced `_mtp_resolved_padded_count`,
         # never the live flag -- see `_run_dummy_serial_mtp_forward` for why.
         mtp_graphed = mtp_kv_cache_on and self._mtp_resolved_padded_count is not None
@@ -1012,21 +1250,6 @@ class MTPControllerMixin:
         # no `mtp_inference_context` at all -- passing it explicitly as None fails with
         # "CUDA graph argument mismatch: Unexpected kwargs".
         mtp_context_kwarg = {"mtp_inference_context": context} if mtp_kv_cache_on else {}
-        # A still-prefilling chunked request is mid-prompt, so it must not draft; its chunk KV was
-        # already seeded by the commit pass. Dropping it from the draft count makes it a padding
-        # row, leaving `padded_count` and the forward count -- and so EP parity -- unchanged.
-        # Condition on it having an ACTIVE ROW, not just on the id being set: under memory
-        # pressure its next chunk may not be admitted and it stays hidden for a step, and then
-        # the last active row is a real decode request whose drafts must not be discarded.
-        chunked_row = context.get_index_of_chunked_prefill_request(safe=True)
-        chunked_is_active = chunked_row >= context.paused_request_count
-        if chunked_is_active:
-            assert chunked_row == context.total_request_count - 1, (
-                "the chunked-prefill request must be the last active row for the draft loop to "
-                f"drop it as padding, but it sits at row {chunked_row} of "
-                f"{context.total_request_count}"
-            )
-        num_mtp_draft_requests = active_request_count - (1 if chunked_is_active else 0)
         if mtp_kv_cache_on:
             context._mtp_begin_decode(
                 num_mtp_draft_requests, padded_count, base_position - 1, graphed=mtp_graphed
@@ -1042,21 +1265,25 @@ class MTPControllerMixin:
             if has_mtp:
                 nvtx_range_push(f"mtp-spec-decoding/depth-{depth}/forward")
                 mtp_depth = None if unwrapped_model.mtp.mtp_use_repeated_layer else depth
-                if mtp_kv_cache_on:
-                    context._mtp_setup_decode_step()
-                current_hidden, mtp_logits = unwrapped_model.compute_mtp_single_step(
-                    hidden_states=current_hidden,
-                    next_token_ids=token_ids_buf,
-                    position_ids=position_ids_buf,
-                    depth=mtp_depth,
-                    eager=not context.using_cuda_graph_this_step(),
-                    cache_key=(
-                        (mtp_graph_key_prefix, padded_count, mtp_depth)
-                        if context.using_cuda_graph_this_step()
-                        else None
-                    ),
-                    **mtp_context_kwarg,
-                )
+                if mtp_kv_cache_on and depth == 0:
+                    # Depth 0 ran inside the fused forward.
+                    current_hidden, mtp_logits = fused_hidden, fused_logits
+                else:
+                    if mtp_kv_cache_on:
+                        context._mtp_setup_decode_step()
+                    current_hidden, mtp_logits = unwrapped_model.compute_mtp_single_step(
+                        hidden_states=current_hidden,
+                        next_token_ids=token_ids_buf,
+                        position_ids=position_ids_buf,
+                        depth=mtp_depth,
+                        eager=not context.using_cuda_graph_this_step(),
+                        cache_key=(
+                            (mtp_graph_key_prefix, padded_count, mtp_depth)
+                            if context.using_cuda_graph_this_step()
+                            else None
+                        ),
+                        **mtp_context_kwarg,
+                    )
                 if mtp_kv_cache_on:
                     context.mtp_metadata.advance_decode_step()
                 nvtx_range_pop(f"mtp-spec-decoding/depth-{depth}/forward")
@@ -1082,7 +1309,8 @@ class MTPControllerMixin:
             # Sample speculative token using the same sampling parameters.
             #
             # A dropped row is a padding row for the draft attention -- `write_mha_metadata` gives
-            # it kv_length 0 -- so its logits come back NaN. Unlike trailing padding, the dropped
+            # it kv_length 0 -- so its logits come back NaN (at depth 0, the fused forward returns
+            # its last body row's logits instead). Unlike trailing padding, the dropped
             # chunked-prefill row is the last ACTIVE row, so the slice above keeps it and its NaN
             # would trip `torch.multinomial`'s device-side assert. Mask it to a uniform
             # distribution; a mid-prompt request's drafts are discarded. Masked out of place
@@ -1100,8 +1328,8 @@ class MTPControllerMixin:
             nvtx_range_pop(f"mtp-spec-decoding/depth-{depth}")
 
         # The final sampled token needs no additional MTP forward. On the next step, its
-        # position is either refreshed from a main hidden by the commit pass (if accepted),
-        # overwritten by draft depth 0, or remains beyond the causal read range until a later
+        # position is either refreshed from a main hidden by the fused forward (if accepted),
+        # overwritten by its draft-0 row, or remains beyond the causal read range until a later
         # depth overwrites it. The main verifier reads a separate KV plane.
 
     def _run_dummy_serial_mtp_forward(self) -> None:
@@ -1113,8 +1341,9 @@ class MTPControllerMixin:
         collective calls so the real ranks do not hang.
 
         This mirrors the structure of `_compute_serial_mtp_and_sample`:
-        - On the last PP stage (where MTP resides): run `compute_mtp_single_step`
-          with dummy tensors so the MoE all-to-all is executed.
+        - On the last PP stage (where MTP resides): run `num_mtp_depths` MTP forwards with dummy
+          tensors so the MoE collectives are executed. With the MTP KV cache the first is the
+          dummy counterpart of the fused commit + draft-0 forward.
         - When PP > 1: participate in the `broadcast_from_last_pipeline_stage`
           that the real ranks also perform.
         """
@@ -1156,15 +1385,13 @@ class MTPControllerMixin:
             dummy_token_ids = torch.zeros((1, padded_count), device=device, dtype=torch.long)
             dummy_position_ids = torch.zeros((1, padded_count), device=device, dtype=torch.long)
 
-        context = self.inference_wrapped_model.inference_context
-
-        # When the MTP KV cache is active, real ranks run one commit-pass forward before the
-        # depth loop. The dummy EP rank must mirror the count (D+1 forwards), the commit pass's
-        # layout (fixed-shape on graphed decode-only steps, else the one-row prefill-style pass)
-        # and the graph/eager mode, else the shared MoE all-to-all count/shape
-        # mismatches and the collective hangs. Mirror the real path's mode via the EP-synced
+        # When the MTP KV cache is active, real ranks run one fused commit + draft-0 forward and
+        # then depths 1..D-1. The dummy EP rank must mirror the count (D forwards) and, where it
+        # can, the fused forward's layout (fixed-shape on decode-only steps, else a one-row
+        # forward) and graph/eager mode, else the shared MoE collective count mismatches and the
+        # collective hangs. Mirror the real path's mode via the EP-synced
         # `_mtp_resolved_padded_count` (None iff the main step was eager) -- NOT the local live
-        # `using_cuda_graph_this_step()`, which the commit pass clobbers on the real ranks.
+        # `using_cuda_graph_this_step()`, which the fused forward clobbers on the real ranks.
         #
         # With the MTP KV cache the dummy runs the attention through the inference context like
         # the real path, replaying the same KV-aware ("mtp_kv", ...) graphs. Its draft state is
@@ -1182,10 +1409,10 @@ class MTPControllerMixin:
             if mtp_cache_active:
                 # The same refresh as the real ranks', over this rank's own (dummy) rows.
                 self._mtp_refresh_nvls_metadata(
-                    context, unwrapped_model, padded_count * self.num_speculative_tokens
+                    context, unwrapped_model, padded_count * (self.num_speculative_tokens + 1)
                 )
-                if self._mtp_commit_graphed_this_step(context):
-                    self._mtp_dummy_commit_graphed_forward(context, unwrapped_model, padded_count)
+                if self._mtp_fixed_layout_this_step(context):
+                    self._mtp_dummy_fused_forward_fixed(context, unwrapped_model, padded_count)
                 else:
                     self._mtp_dummy_prefill_forward(context, unwrapped_model)
                 context.mtp_metadata.begin_decode_for_capture(padded_count, graphed=main_graphed)
@@ -1193,25 +1420,35 @@ class MTPControllerMixin:
                 nvtx_range_push(f"mtp-spec-decoding/dummy-depth-{depth}")
                 mtp_logits_2d = None
                 if has_mtp:
-                    mtp_depth = None if unwrapped_model.mtp.mtp_use_repeated_layer else depth
-                    if mtp_context_kwarg:
-                        context._mtp_setup_decode_step()
-                    dummy_hidden, mtp_logits = unwrapped_model.compute_mtp_single_step(
-                        hidden_states=dummy_hidden,
-                        next_token_ids=dummy_token_ids,
-                        position_ids=dummy_position_ids,
-                        depth=mtp_depth,
-                        eager=mtp_forward_eager,
-                        cache_key=(
-                            (mtp_graph_key_prefix, padded_count, mtp_depth)
-                            if not mtp_forward_eager
-                            else None
-                        ),
-                        **mtp_context_kwarg,
-                    )
+                    if mtp_cache_active and depth == 0:
+                        # Depth 0 ran inside the fused forward above; only the PP broadcast
+                        # below needs its (unused) logits.
+                        if self.model_is_pipeline_parallel:
+                            mtp_logits_2d = torch.zeros(
+                                (padded_count, self.vocab_size),
+                                dtype=self._logits_dtype,
+                                device=device,
+                            )
+                    else:
+                        mtp_depth = None if unwrapped_model.mtp.mtp_use_repeated_layer else depth
+                        if mtp_context_kwarg:
+                            context._mtp_setup_decode_step()
+                        dummy_hidden, mtp_logits = unwrapped_model.compute_mtp_single_step(
+                            hidden_states=dummy_hidden,
+                            next_token_ids=dummy_token_ids,
+                            position_ids=dummy_position_ids,
+                            depth=mtp_depth,
+                            eager=mtp_forward_eager,
+                            cache_key=(
+                                (mtp_graph_key_prefix, padded_count, mtp_depth)
+                                if not mtp_forward_eager
+                                else None
+                            ),
+                            **mtp_context_kwarg,
+                        )
+                        mtp_logits_2d = mtp_logits.squeeze(1)  # [padded_count, vocab_size]
                     if mtp_context_kwarg:
                         context.mtp_metadata.advance_decode_step()
-                    mtp_logits_2d = mtp_logits.squeeze(1)  # [padded_count, vocab_size]
 
                 # Match the PP broadcast that real ranks do in _compute_serial_mtp_and_sample.
                 if self.model_is_pipeline_parallel:

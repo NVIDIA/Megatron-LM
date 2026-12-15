@@ -235,13 +235,19 @@ def _install_mtp_witnesses(env, case: _Case, runtime: Counter) -> _MTPWitness:
             def observed_layer_forward(*args, _real=real_layer_forward, **kwargs):
                 request_ids = tuple(_active_request_ids(context))
                 mtp = context.mtp_metadata
-                committing = (
-                    context.enable_mtp_kv_cache and mtp.forward_mode is MTPForwardMode.COMMIT
+                committing = context.enable_mtp_kv_cache and mtp.forward_mode in (
+                    MTPForwardMode.COMMIT,
+                    MTPForwardMode.COMMIT_GRAPHED,
                 )
                 result = _real(*args, **kwargs)
                 if committing:
+                    # The fused commit + draft-0 forward: a KV commit that is also the depth-0
+                    # proposal.
                     assert kwargs["inference_context"] is context and request_ids
                     runtime["real-mtp-kv-commit"] += 1
+                    if runtime["mtp-proposal-inflight"]:
+                        witness.layer_request_ids.append(request_ids)
+                        runtime["real-mtp-layer-forward"] += 1
                 elif context.enable_mtp_kv_cache and not runtime["mtp-proposal-inflight"]:
                     assert kwargs["inference_context"] is context
                     assert mtp.forward_mode is MTPForwardMode.DRAFT
@@ -425,6 +431,7 @@ def _install_mtp_witnesses(env, case: _Case, runtime: Counter) -> _MTPWitness:
             eager=False,
             cache_key=None,
             mtp_inference_context=None,
+            draft_rows=None,
         ):
             nonlocal repeated_call_index
             layer_calls_before = len(witness.layer_request_ids)
@@ -437,6 +444,7 @@ def _install_mtp_witnesses(env, case: _Case, runtime: Counter) -> _MTPWitness:
                 eager=eager,
                 cache_key=cache_key,
                 mtp_inference_context=mtp_inference_context,
+                **({} if draft_rows is None else {"draft_rows": draft_rows}),
             )
             runtime["mtp-proposal-inflight"] -= 1
             logical_depth = int(depth) if depth is not None else repeated_call_index % case.depth

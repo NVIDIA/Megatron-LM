@@ -10,7 +10,7 @@ context with hand-seeded per-request state:
 
   * `_mtp_begin_decode` -- enter MTP-forward mode for a draft loop
   * `_mtp_setup_decode_step` -- one draft depth (roll-by-one)
-  * `_mtp_setup_prefill_step` -- the varlen commit pass
+  * `_mtp_setup_prefill_step` -- the varlen fused commit + draft-0 forward
 
 The lifecycle itself (`begin_decode_for_capture`, `advance_decode_step`, `end_forward`)
 lives on `MTPMetadata` and is driven directly; only the steps that build metadata have a
@@ -903,7 +903,71 @@ class TestMtpPrefillBookkeeping:
         assert context.active_attn_metadata is context.non_graph_attn_metadata
         mha = context.non_graph_attn_metadata["mha_metadata"]
         assert mha.state_data["max_seqlen_q"] == 2
-        assert mha.state_data["max_seqlen_k"] == 2
+        # Each request attends over its keys up to its last row: start + count.
+        assert mha.state_data["max_seqlen_k"] == 7
+
+    def test_prefill_step_attends_over_each_requests_committed_keys(self):
+        """Each request's key count is `start + count`, so its last row (a draft-0 row) reads
+        every key up to its own position, bottom-right causal; unused (-1) block-table entries
+        read the dummy block's pages."""
+        context = _make_context()
+        device = torch.cuda.current_device()
+        block_table = self._block_table(context, [[3, 4], [7]])
+
+        context._mtp_setup_prefill_step(
+            append_counts=torch.tensor([2, 1], device=device),
+            block_table_prefill=block_table,
+            request_start_positions=torch.tensor([4, 6], device=device),
+        )
+
+        gv = context.gpu_view
+        dummy = context.kv_block_allocator.dummy_block_idx
+        assert gv.mha_query_lengths[:2].cpu().tolist() == [2, 1]
+        assert gv.mha_kv_seq_lengths[:2].cpu().tolist() == [6, 7]
+        assert gv.mha_cu_kv_seq_lengths[:3].cpu().tolist() == [0, 6, 13]
+        assert gv.mha_block_table[0, :2].cpu().tolist() == [3, 4]
+        assert gv.mha_block_table[0, 2:].eq(dummy).all()
+        assert gv.mha_block_table[1, 0].item() == 7
+        assert gv.mha_block_table[1, 1:].eq(dummy).all()
+
+    def test_attention_segments_split_a_run_without_moving_its_writes(self):
+        """A run split into a refresh segment and a draft segment keeps its KV writes; the
+        segments read the same request's block-table row."""
+        context = _make_context()
+        device = torch.cuda.current_device()
+        block_table = self._block_table(context, [[3, 4], [7]])
+
+        context._mtp_setup_prefill_step(
+            append_counts=torch.tensor([3, 1], device=device),
+            block_table_prefill=block_table,
+            request_start_positions=torch.tensor([4, 6], device=device),
+            attention_segments=([2, 1, 1], [2, 7, 7], [0, 0, 1]),
+        )
+
+        gv = context.gpu_view
+        assert gv.token_to_position_in_request[:4].cpu().tolist() == [4, 5, 6, 6]
+        assert gv.token_to_block_idx[:4].cpu().tolist() == [3, 3, 3, 7]
+        assert gv.mha_query_lengths[:3].cpu().tolist() == [2, 1, 1]
+        assert gv.mha_kv_seq_lengths[:3].cpu().tolist() == [2, 7, 7]
+        assert gv.mha_block_table[:3, 0].cpu().tolist() == [3, 3, 7]
+
+    def test_draft_rows_keep_their_destination_in_inherited_blocks(self):
+        """Body rows in an inherited block go to the dummy block; a draft-0 row keeps its
+        destination, as the separate draft depth 0 did."""
+        context = _make_context()
+        device = torch.cuda.current_device()
+        block_table = self._block_table(context, [[3, 4]])
+        context.mtp_metadata.request_matched_prefix_blocks[0] = 1
+
+        context._mtp_setup_prefill_step(
+            append_counts=torch.tensor([2], device=device),
+            block_table_prefill=block_table,
+            request_start_positions=torch.tensor([BLOCK_SIZE_TOKENS - 2], device=device),
+            draft_rows=torch.tensor([False, True], device=device),
+        )
+
+        dummy = context.kv_block_allocator.dummy_block_idx
+        assert context.gpu_view.token_to_block_idx[:2].cpu().tolist() == [dummy, 3]
 
     def test_prefill_step_never_publishes_max_seqlen_q_of_one(self):
         """One-token and zero-row requests must not publish max_seqlen_q == 1.

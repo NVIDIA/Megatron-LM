@@ -679,7 +679,7 @@ def mtp_draft_step_metadata(
 
 
 # ---------------------------------------------------------------------------
-# Kernel 6: Attention metadata for the CUDA-graphed MTP commit pass
+# Kernel 6: Attention metadata for the fixed-shape fused MTP commit + draft-0 forward
 # ---------------------------------------------------------------------------
 @triton.jit
 def _mtp_commit_step_metadata_kernel(
@@ -707,24 +707,25 @@ def _mtp_commit_step_metadata_kernel(
     padded_count,
     dummy_block_idx,
     # Compile-time constants
-    SLOTS: tl.constexpr,  # num_speculative_tokens: commit rows per request
+    SLOTS: tl.constexpr,  # num_speculative_tokens + 1: rows per request
     BLOCK_SIZE_TOKENS: tl.constexpr,
     BLOCK_R: tl.constexpr,  # request slots per program
     BLOCK_S: tl.constexpr,  # next_power_of_2(SLOTS)
     BLOCK_C: tl.constexpr,  # block-table columns per program
     SCAN_BLOCK: tl.constexpr,  # request slots per step of the cumulative-length scan
 ):
-    """Write the fixed-shape commit-pass metadata for a decode-only step.
+    """Write the fixed-shape metadata of the fused commit + draft-0 MTP forward of a decode step.
 
-    Request r owns token rows r*SLOTS .. r*SLOTS+SLOTS-1. Request r accepted a_r drafts, so its
-    refreshed run starts at MTP position `start_r = base_r - 1 - a_r`; slot j writes position
-    start_r + j when j < a_r and the dummy block otherwise. A request that accepted drafts
-    attends with SLOTS query rows over `start_r + SLOTS` keys, so causal (bottom-right aligned)
-    masking lets slot j see keys up to start_r + j. A request that accepted none writes only the
-    dummy block and its attention output is discarded, so it reads just SLOTS keys rather than
-    its whole context. Requests at or past active_request_count are padding: dummy-block
-    writes and zero lengths. Block-table entries that are padding or unused (-1) read the dummy
-    block, as on the main path: the decode kernel treats -1 as a page index.
+    Request r owns token rows r*SLOTS .. r*SLOTS+SLOTS-1, with SLOTS = num_speculative_tokens + 1.
+    Request r accepted a_r drafts (a_r < SLOTS), so its run starts at MTP position
+    `start_r = base_r - 1 - a_r`. Slots j < a_r refresh the accepted drafts' positions
+    start_r + j (the commit rows), slot a_r writes the depth-0 draft entry at start_r + a_r =
+    base_r - 1, and slots past a_r write the dummy block. Every real request attends with SLOTS
+    query rows over `start_r + SLOTS` keys, so causal (bottom-right aligned) masking lets slot j
+    see keys up to start_r + j; slot a_r therefore sees exactly the `base_r` keys of a one-row
+    draft depth 0. Requests at or past active_request_count are padding: dummy-block writes and
+    zero lengths. Block-table entries that are padding or unused (-1) read the dummy block, as
+    on the main path: the decode kernel treats -1 as a page index.
 
     Grid: (cdiv(padded_count, BLOCK_R), cdiv(num_block_columns, BLOCK_C)), so the work per
     program is bounded whatever the batch and table width.
@@ -767,7 +768,8 @@ def _mtp_commit_step_metadata_kernel(
         tokens = rows[:, None] * SLOTS + slots[None, :]
         token_mask = padded[:, None] & slot_in_range
         positions = starts[:, None] + slots[None, :]
-        writes = real[:, None] & (slots[None, :] < accepted[:, None]) & slot_in_range
+        # The accepted drafts' rows and the draft-0 row: slots 0 .. a_r.
+        writes = real[:, None] & (slots[None, :] <= accepted[:, None]) & slot_in_range
         destinations = tl.load(
             SRC_BLOCK_TABLE_PTR
             + rows.to(tl.int64)[:, None] * src_block_table_stride
@@ -790,8 +792,7 @@ def _mtp_commit_step_metadata_kernel(
 
         # --- Per-request lengths ---
         tl.store(MHA_QUERY_LENGTHS_PTR + rows, tl.where(real, SLOTS, 0), mask=padded)
-        kv_lengths = tl.where(accepted > 0, starts + SLOTS, SLOTS)
-        tl.store(MHA_KV_LENGTHS_PTR + rows, tl.where(real, kv_lengths, 0), mask=padded)
+        tl.store(MHA_KV_LENGTHS_PTR + rows, tl.where(real, starts + SLOTS, 0), mask=padded)
 
     if (pid_r == 0) & (pid_c == 0):
         # --- Cumulative lengths: entry 0 is 0, entry r + 1 sums requests 0..r. Padding requests
@@ -807,11 +808,7 @@ def _mtp_commit_step_metadata_kernel(
             scan_accepted = tl.load(ACCEPTED_COUNTS_PTR + scan_rows, mask=scan_real, other=0)
             scan_base = tl.load(BASE_POSITIONS_PTR + scan_rows, mask=scan_real, other=1)
             scan_query = tl.where(scan_real, SLOTS, 0)
-            scan_kv = tl.where(
-                scan_accepted > 0,
-                scan_base.to(tl.int32) - 1 - scan_accepted.to(tl.int32) + SLOTS,
-                SLOTS,
-            )
+            scan_kv = scan_base.to(tl.int32) - 1 - scan_accepted.to(tl.int32) + SLOTS
             scan_kv = tl.where(scan_real, scan_kv, 0)
             tl.store(
                 MHA_CU_QUERY_PTR + 1 + scan_rows,
@@ -862,10 +859,11 @@ def mtp_commit_step_metadata(
     block_size_tokens,
     dummy_block_idx,
 ):
-    """Launch the graphed commit-pass metadata kernel.
+    """Launch the metadata kernel of the fixed-shape fused commit + draft-0 MTP forward.
 
-    Lays the commit pass out as `num_slots` token rows per request (so its shape depends only on
-    `padded_count`) and writes the token maps and MHA metadata for it, without host syncs.
+    Lays the forward out as `num_slots` token rows per request (so its shape depends only on
+    `padded_count`): request r's accepted drafts' commit rows, then its draft-0 row, then rows
+    on the dummy block. Writes the token maps and MHA metadata for it, without host syncs.
 
     Args:
         gpu_view: `ContextGPUView` whose token maps and `mha_*` buffers are written.
@@ -875,7 +873,7 @@ def mtp_commit_step_metadata(
         block_table: `(>=active_request_count, num_block_columns)` block ids per request.
         active_request_count: Real (decode) requests.
         padded_count: Request slots the forward launches over, including padding.
-        num_slots: Commit rows per request (`num_speculative_tokens`).
+        num_slots: Rows per request (`num_speculative_tokens + 1`).
         block_size_tokens: KV block size, in tokens.
         dummy_block_idx: Scratch block that unused and padding rows write to, and that padding
             and unused block-table entries read.

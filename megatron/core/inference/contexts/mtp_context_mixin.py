@@ -489,15 +489,17 @@ class MTPContextMixin:
         base_positions: Optional[Tensor] = None,
         block_table_src: Optional[Tensor] = None,
     ) -> None:
-        """Publish the metadata for a CUDA-graphed (fixed-shape) commit pass.
+        """Publish the metadata for the fixed-shape fused commit + draft-0 forward of a decode step.
 
-        Every request contributes `num_speculative_tokens` rows, so the forward's shape depends
-        only on `padded_count` and one graph per request count serves every step. With no
-        `accepted_counts` (CUDA-graph capture and EP dummy forwards), every row writes the dummy
-        block and attends over the dummy block's first `num_speculative_tokens` positions.
+        Every request contributes `num_speculative_tokens + 1` rows (its accepted drafts' commit
+        rows, its draft-0 row, then dummy-block rows), so the forward's shape depends only on
+        `padded_count` and one CUDA graph per request count serves every decode-only step. With
+        no `accepted_counts` (CUDA-graph capture and EP dummy forwards), every row writes the
+        dummy block and attends over the dummy block's first `num_speculative_tokens + 1`
+        positions.
 
         Args:
-            active_request_count (int): Decode requests whose accepted drafts are refreshed.
+            active_request_count (int): Decode requests of the step.
             padded_count (int): Request slots the forward launches over.
             accepted_counts (Optional[Tensor]): [>=active_request_count] accepted drafts.
             base_positions (Optional[Tensor]): [>=active_request_count] position of each
@@ -507,7 +509,7 @@ class MTPContextMixin:
         """
         assert self.enable_mtp_kv_cache
         mtp = self.mtp_metadata
-        num_slots = self.num_speculative_tokens
+        num_slots = self.num_speculative_tokens + 1
         if accepted_counts is None:
             accepted_counts = mtp.capture_accepted_counts
             base_positions = mtp.capture_base_positions
@@ -517,8 +519,7 @@ class MTPContextMixin:
         mtp.write_commit_step_metadata(
             self.gpu_view, accepted_counts, base_positions, num_slots=num_slots
         )
-        # Fixed capture-time KV bound, as in the graphed draft loop: kv_length = start + slots
-        # never exceeds the draft loop's own last kv_length.
+        # Fixed capture-time KV bound, as in the graphed draft loop.
         self._mtp_activate_attn_metadata(
             graphed=True,
             padded_request_count=padded_count,
@@ -536,15 +537,27 @@ class MTPContextMixin:
         padded_request_count: Optional[int] = None,
         request_start_positions: Optional[Tensor] = None,
         total: Optional[int] = None,
+        draft_rows: Optional[Tensor] = None,
+        attention_segments: Optional[Tuple[List[int], List[int], List[int]]] = None,
     ) -> None:
-        """Populate token write maps + MHA metadata for a varlen roll-by-one MTP write forward.
+        """Populate token write maps + MHA metadata for the varlen fused commit + draft-0 forward.
 
         Each request writes `append_counts[r]` consecutive positions starting at
-        `request_start_positions[r]`, or at 0 when that is None (a fresh prompt seed).
+        `request_start_positions[r]`, or at 0 when that is None (a fresh prompt seed), and
+        attends causally over every key up to its last row: its key count is
+        `start + append_counts[r]`, so row j sees keys up to `start + j` (bottom-right aligned).
+        A request's last row may be its draft-0 row, whose output is the depth-0 draft.
 
         `append_counts`/`block_table_prefill` are GPU tensors for the P requests in active-slice
         order. `total` is `append_counts.sum()`; pass it when the caller already has it, to skip
-        a redundant device sync.
+        a redundant device sync. `draft_rows` ([total] bool) marks the draft-0 rows, which are
+        exempt from the inherited-block redirect below, as the separate draft depth 0 was.
+
+        `attention_segments` = (query lengths, key counts, request index), host lists, splits the
+        attention into segments other than one per request, without changing the KV writes. Each
+        segment's rows are the next consecutive rows of the packed batch and read its request's
+        block-table row, causally aligned to its last key. The controller uses it so that only
+        the rows whose output is used (the draft-0 rows) attend over a request's whole history.
         """
         assert self.enable_mtp_kv_cache
         gv = self.gpu_view
@@ -554,6 +567,7 @@ class MTPContextMixin:
             total = int(append_counts.sum().item())
         padded_total = total if padded_token_count is None else padded_token_count
         padded_p = num_prefill if padded_request_count is None else padded_request_count
+        dummy_block = self.kv_block_allocator.dummy_block_idx
 
         # Per-token request row and within-request index (0..count-1); then shift each request's
         # write positions by its start offset (0 for prompt seed; committed offset for refresh).
@@ -564,7 +578,10 @@ class MTPContextMixin:
         seg_start = torch.cumsum(append_counts, 0) - append_counts
         positions = torch.arange(total, device=device) - seg_start[rows]
         if request_start_positions is not None:
-            positions = positions + request_start_positions.to(device)[rows]
+            starts = request_start_positions.to(device)
+            positions = positions + starts[rows]
+        else:
+            starts = torch.zeros_like(append_counts)
 
         # Keep writes out of blocks this request inherited. The two spans overlap whenever the
         # prefix skip covers fewer tokens than the matched blocks span -- a short chunk, a
@@ -584,36 +601,59 @@ class MTPContextMixin:
             block_table=block_table_prefill,
             padded_token_count=padded_total,
             inherited_blocks=inherited,
+            inherited_exempt=draft_rows,
         )
 
-        # MHA metadata: fresh causal prefill, so per-request kv_length == query_length and one
-        # staged length buffer serves as both. `stage_prefill_lengths` also absorbs the padded
-        # query rows, either into a trailing pad request or into the last real request.
-        seq_lengths = self.mtp_metadata.stage_prefill_lengths(
-            append_counts=append_counts, pad_tokens=padded_total - total
+        # MHA metadata: per-request query lengths and key counts (`start + count`), or the
+        # caller's segments. `stage_prefill_lengths` also absorbs the padded query rows, either
+        # into a trailing pad segment or into the last real one, and extends its key count to
+        # match.
+        if attention_segments is None:
+            segment_queries = append_counts
+            segment_keys = starts.to(append_counts.dtype) + append_counts
+        else:
+            seg_q, seg_kv, seg_req = attention_segments
+            assert sum(seg_q) == total and len(seg_q) == len(seg_kv) == len(seg_req)
+            segment_queries = torch.tensor(seg_q, dtype=append_counts.dtype, device=device)
+            segment_keys = torch.tensor(seg_kv, dtype=append_counts.dtype, device=device)
+            block_table_prefill = block_table_prefill[
+                torch.tensor(seg_req, dtype=torch.long, device=block_table_prefill.device)
+            ]
+        query_lengths, kv_lengths = self.mtp_metadata.stage_prefill_lengths(
+            append_counts=segment_queries, pad_tokens=padded_total - total, kv_lengths=segment_keys
         )
-        p = seq_lengths.numel()
+        p = query_lengths.numel()
         padded_p = max(padded_p, p)
 
+        # Reads now reach a request's committed keys, so unused (-1) block-table entries (and
+        # the pad rows' reads past the request's blocks) must map to the dummy block's pages.
+        block_table_prefill = torch.where(
+            block_table_prefill >= 0,
+            block_table_prefill,
+            torch.full_like(block_table_prefill, dummy_block),
+        )
         self.mtp_metadata.write_mha_metadata(
             gpu_view=gv,
-            query_lengths=seq_lengths,
-            kv_lengths=seq_lengths,
+            query_lengths=query_lengths,
+            kv_lengths=kv_lengths,
             block_table=block_table_prefill,
             padded_request_count=padded_p,
         )
 
-        # Read the bound back off `seq_lengths` rather than off `append_counts`: either branch
-        # above may have introduced a run longer than any single `append_counts` entry.
-        max_seqlen = int(seq_lengths.max().item()) if p > 0 else 1
+        # The host waits for the lengths here: this varlen pass only runs on steps that are not
+        # decode-only, whose commit segments already synchronized on the accepted counts.
+        q_list = query_lengths.tolist()
+        kv_list = kv_lengths.tolist()
+        max_seqlen_q = max(q_list) if p > 0 else 1
+        max_seqlen_k = max(kv_list) if p > 0 else 1
         # Never publish max_seqlen_q == 1 for this varlen pass: FlashAttention-2 would read it as
         # one query token per sequence and, under GQA, reshape q assuming total_q == num_seqs,
         # which requests contributing zero rows break. Raising the bound is safe.
         self._mtp_activate_attn_metadata(
             graphed=False,
             padded_request_count=padded_p,
-            max_seqlen_q=max(2, max_seqlen),
-            max_seqlen_k=max_seqlen,
+            max_seqlen_q=max(2, max_seqlen_q),
+            max_seqlen_k=max(max_seqlen_k, 1),
             token_count=total,
             padded_token_count=padded_total,
         )
