@@ -541,11 +541,16 @@ def test_replay_matches_saved_states(dtype):
 
 
 @pytest.fixture
-def model_parallel():
-    Utils.initialize_model_parallel(1, 1)
-    model_parallel_cuda_manual_seed(123)
-    yield
-    Utils.destroy_model_parallel()
+def model_parallel(request):
+    tp = getattr(request, "param", 1)
+    if Utils.world_size % tp:
+        pytest.skip(f"requires a multiple of {tp} GPUs")
+    Utils.initialize_model_parallel(tp, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        yield tp
+    finally:
+        Utils.destroy_model_parallel()
 
 
 def linear(h, *, mcore=True, bias=False, handoff=True):

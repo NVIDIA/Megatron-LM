@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -21,8 +22,8 @@ from megatron.core.models.hybrid.shortcut_block import (
     ShortcutMoEBlock,
     group_layers_into_shortcut_blocks,
 )
+from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_recompute import build_residual_stream_recompute_plan
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -794,7 +795,10 @@ def _fused_config(**overrides):
 
 # Overrides for a stack without shortcut blocks: every MoE layer is standalone.
 NO_SHORTCUT = dict(moe_shortcut_connection=False, moe_shortcut_parallel=False)
+BF16_RESIDUAL = dict(fp32_residual_connection=False)
 MXFP8 = dict(fp8="e4m3", fp8_recipe="mxfp8")
+GDP = "gated_delta_product"
+GDP_DIMS = dict(hidden=2048, mamba_num_heads=8, mamba_state_dim=64)
 
 
 def _residual_replay(interval=None, *other_modules):
@@ -805,8 +809,13 @@ def _residual_replay(interval=None, *other_modules):
     )
 
 
-def _hybrid_model(pattern, mixer="mamba", hidden=3072, optimized=False, **overrides):
-    """Build a wide-residual stack with the requested mixer and precision."""
+def _hybrid_model(
+    pattern, *, stack="hybrid", spec_module=specs, hidden=3072, optimized=False, **overrides
+):
+    """Build the requested stack using the training or inference variant of its spec."""
+    from megatron.training.argument_utils import _hybrid_inference_stack_spec
+    from megatron.training.models.hybrid import HybridModelConfig, resolve_hybrid_stack_spec
+
     options = dict(
         num_layers=len(pattern.split("/")[0]),
         hidden_size=hidden,
@@ -832,10 +841,15 @@ def _hybrid_model(pattern, mixer="mamba", hidden=3072, optimized=False, **overri
         transformer_impl="inference_optimized" if optimized else "transformer_engine",
     )
     config = _fused_config(**(options | overrides))
-    family = "gated_delta_product" if mixer == "gdp" else "hybrid"
-    spec = getattr(specs, f"wide_residual_{family}{'_inference' * optimized}_stack_spec")
+    name = f"wide_residual_{stack}_stack_spec"
+    if optimized:
+        base = _hybrid_inference_stack_spec([spec_module.__name__, name], wide_residual=True)
+        assert base is not None
+    else:
+        base = getattr(spec_module, name)
+    spec = resolve_hybrid_stack_spec(HybridModelConfig(transformer=config, hybrid_stack_spec=base))
     model = HybridModel(
-        config, spec, vocab_size=128, max_sequence_length=128, hybrid_layer_pattern=pattern
+        config, spec, vocab_size=128, max_sequence_length=2048, hybrid_layer_pattern=pattern
     )
     fused = config.moe_shortcut_wide_residual_norm_fusion
     assert any(isinstance(m, WriteReadNorm) for m in model.decoder.modules()) == fused
@@ -845,11 +859,38 @@ def _hybrid_model(pattern, mixer="mamba", hidden=3072, optimized=False, **overri
     return model.cuda()
 
 
-def _train_step(model, ids):
+def _unfused_keys(model, tensors):
+    """Use the checkpoint mappings for both parameter gradients and state dicts."""
+    mapped = tensors.copy()
+    for path, module in model.named_modules():
+        spec = getattr(module, "submodules_config", module)
+        for src, dst in getattr(spec, "sharded_state_dict_keys_map", {}).items():
+            prefix = f"{path}.{src}"
+            for key in tuple(mapped):
+                if key.startswith(prefix):
+                    mapped[f"{path}.{dst}" + key.removeprefix(prefix)] = mapped.pop(key)
+    assert len(mapped) == len(tensors)
+    return mapped
+
+
+def _unfused_twin(fused, pattern, **options):
+    """Copy the fused weights using the unfused checkpoint keys."""
+    plain = _hybrid_model(pattern, **options, moe_shortcut_wide_residual_norm_fusion=False)
+    plain.load_state_dict(_unfused_keys(fused, fused.state_dict()), strict=True)
+    return plain
+
+
+def _model_pair(pattern, **options):
+    fused = _hybrid_model(pattern, **options)
+    return fused, _unfused_twin(fused, pattern, **options)
+
+
+def _train_step(model, ids, *, positions=None, **kwargs):
     """Return logits and gradients under the common checkpoint names."""
     model.zero_grad(set_to_none=True)
-    positions = torch.arange(ids.size(1), device=ids.device)[None]
-    logits = model(ids, positions, None)
+    if positions is None:
+        positions = torch.arange(ids.size(1), device=ids.device)[None]
+    logits = model(ids, positions, None, **kwargs)
     logits.float().square().mean().backward()
     grads = {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
     if model.config.moe_shortcut_wide_residual_norm_fusion:
@@ -866,18 +907,44 @@ def _assert_same_step(actual, expected):
         assert bytes_equal(grad, ref_grads[name]), name
 
 
-def _gradient_errors(actual, reference, floor=1e-12):
-    assert actual.keys() == reference.keys()
-    assert all(torch.isfinite(g).all() for g in actual.values())
-    # Controller gradients nearly cancel at init. Kernel tests check them against FP64.
-    return torch.stack(
-        [
-            (grad.float() - reference[n].float()).norm()
-            / reference[n].float().norm().clamp_min(floor)
-            for n, grad in actual.items()
-            if not n.endswith(("map.logit", "retention_logit"))
-        ]
-    )
+def _perturb_embedding(_module, _inputs, output):
+    """Measure rounding sensitivity with one relative BF16 ulp on the unfused input."""
+    return output * (1 + 2**-7)
+
+
+def _compare_training_step(model, plain, ids, **kwargs):
+    """Compare identical training inputs and return the fused step for exact checks."""
+    actual = _train_step(model, ids, **kwargs)
+    reference, grads = _train_step(plain, ids, **kwargs)
+    tp = model.config.tensor_model_parallel_size
+
+    def errors(logits, gradients):
+        assert gradients.keys() == grads.keys()
+        # Controller gradients nearly cancel at init. Kernel tests check them against FP64.
+        relative = []
+        for name, grad in gradients.items():
+            assert torch.isfinite(grad).all(), name
+            if name.endswith(("map.logit", "retention_logit")):
+                continue
+            ref = grads[name].float()
+            scale = ref.norm().clamp_min(1e-12 if tp > 1 else 1e-20)
+            relative.append((grad.float() - ref).norm() / scale)
+        return logits.float() - reference.float(), torch.stack(relative)
+
+    diff, relative = errors(*actual)
+    if tp > 1:
+        # Compare the full vocabulary across shards and the gradients local to this rank.
+        norms = torch.stack((diff.square().sum(), reference.float().square().sum()))
+        torch.distributed.all_reduce(norms, group=model.output_layer.tp_group)
+        assert (norms[0] / norms[1]).sqrt() < 0.06
+        assert relative.max() < 0.20
+    else:
+        with plain.embedding.register_forward_hook(_perturb_embedding):
+            noise, grad_noise = errors(*_train_step(plain, ids, **kwargs))
+        assert diff.abs().max() <= 2 * noise.abs().max()
+        assert relative.median() <= 2 * grad_noise.median()
+        assert relative.max() <= 2 * grad_noise.max()
+    return actual
 
 
 @pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16", "mxfp8"])
@@ -936,47 +1003,10 @@ def test_fusion_leaves_ordinary_width_mtp_unfused(model_parallel):
     assert all(b.compute_layer.self_attention.linear_proj.te_quant_params for b in mtp_blocks)
 
 
-def _unfused_keys(model, tensors):
-    """Use the checkpoint mappings for both parameter gradients and state dicts."""
-    renames = {}
-    for prefix, module in model.named_modules():
-        keys_map = getattr(module, "sharded_state_dict_keys_map", None) or getattr(
-            getattr(module, "submodules_config", None), "sharded_state_dict_keys_map", {}
-        )
-        renames.update({f"{prefix}.{src}": f"{prefix}.{dst}" for src, dst in keys_map.items()})
-    mapped = {}
-    for name, tensor in tensors.items():
-        for src, dst in renames.items():
-            if name.startswith(src):
-                name = dst + name[len(src) :]
-                break
-        mapped[name] = tensor
-    assert len(mapped) == len(tensors)
-    return mapped
-
-
-def _unfused_twin(model, pattern, mixer="mamba", hidden=3072, optimized=False, **overrides):
-    """The same model built without fusion, holding the fused model's weights."""
-    twin = _hybrid_model(
-        pattern, mixer, hidden, optimized, moe_shortcut_wide_residual_norm_fusion=False, **overrides
-    )
-    twin.load_state_dict(_unfused_keys(model, model.state_dict()), strict=True)
-    return twin.train(model.training)
-
-
-def _check_norm_optimizer_groups(fused, plain, weights):
-    from megatron.core.optimizer import (
-        OptimizerConfig,
-        _get_param_groups,
-        get_standard_config_overrides,
-    )
-
-    for multiplier in (None, 0.5):
-        config = OptimizerConfig(lr=0.1, rmsnorm_weight_decay_mult=multiplier)
-        groups = _get_param_groups([fused, plain], config, get_standard_config_overrides(config))
-        decay = {p: group["wd_mult"] for group in groups for p in group["params"]}
-        for name, weight in weights.items():
-            assert decay[weight] == decay[plain.get_parameter(name)] == (multiplier or 0.0)
+def _inference_logits(model, context, ids, positions):
+    return model(
+        ids, positions, None, inference_context=context, runtime_gather_output=True
+    ).clone()
 
 
 def _static_prefill_decode(model, batch=2, prefill=96, decode=3):
@@ -986,19 +1016,11 @@ def _static_prefill_decode(model, batch=2, prefill=96, decode=3):
     context = StaticInferenceContext(batch, 128)
     outputs = []
     for start in (0, *range(prefill, length)):
-        end = start + 1 if start else prefill
         context.sequence_len_offset = start
         if start:
             context.enable_decode_mode()
-        outputs.append(
-            model(
-                ids[:, start:end],
-                positions[:, start:end],
-                None,
-                inference_context=context,
-                runtime_gather_output=True,
-            ).clone()
-        )
+        step = slice(start, start + 1 if start else prefill)
+        outputs.append(_inference_logits(model, context, ids[:, step], positions[:, step]))
     return outputs
 
 
@@ -1035,10 +1057,7 @@ def _dynamic_prefill_decode(model):
     outputs = []
     for step in range(4):
         context.initialize_attention_state()
-        ids, positions = context.current_input_and_position_ids()
-        outputs.append(
-            model(ids, positions, None, inference_context=context, runtime_gather_output=True)
-        )
+        outputs.append(_inference_logits(model, context, *context.current_input_and_position_ids()))
         active = context.get_active_request_count()
         if step < 3:
             tokens = torch.tensor([17, 23, 29])[:active]
@@ -1048,86 +1067,95 @@ def _dynamic_prefill_decode(model):
     return outputs
 
 
-def _track_inputs(expected, *, check_tp=False):
-    seen = set()
+def _track_mxfp8_inputs(model):
+    """Return the set of expected consumers that haven't seen their activation yet."""
+    pending = set()
+    tp = model.config.tensor_model_parallel_size
 
-    def check(module, args):
-        assert type(args[0]) is expected[module]
-        if check_tp and isinstance(args[0], MXFP8Tensor):
-            gathered = module.parallel_mode == "column" and module.sequence_parallel
-            assert args[0]._with_gemm_swizzled_scales == (not gathered)
-        seen.add(module)
+    def watch(module, dtype=MXFP8Tensor):
+        def check(module, args):
+            activation = args[0]
+            assert type(activation) is dtype
+            if tp > 1 and dtype is MXFP8Tensor:
+                gathered = module.parallel_mode == "column" and module.sequence_parallel
+                assert activation._with_gemm_swizzled_scales == (not gathered)
+            pending.discard(module)
 
-    for module in expected:
+        pending.add(module)
         module.register_forward_pre_hook(check)
-    return seen
 
-
-@seam.QUALIFIED
-def test_standalone_inference_uses_linked_mxfp8_seam(model_parallel):
-    from megatron.core.inference.quantization.utils import quantize_model_to_mxfp8
-
-    model = _hybrid_model(
-        "-M-",
-        mixer="gdp",
-        hidden=2048,
-        optimized=True,
-        fp8_param=True,
-        mamba_num_heads=8,
-        mamba_state_dim=64,
-        **MXFP8,
-    )
-    model.eval()
-    quantize_model_to_mxfp8(model, backend="triton")
-    projections = model.decoder.layers[1].mixer.in_proj, model.decoder.layers[2].mlp.linear_fc1
-    seen = _track_inputs(dict.fromkeys(projections, MXFP8Tensor))
-    with torch.inference_mode(), InferenceMode.active():
-        outputs = _static_prefill_decode(model, batch=1, prefill=32, decode=1)
-    assert all(logits.isfinite().all() for logits in outputs)
-    assert seen == set(projections)
+    for layer in model.decoder.layers[1:]:
+        if isinstance(layer, ShortcutMoEBlock):
+            mlp = layer.moe_layer.mlp
+            watch(mlp.router, torch.Tensor)
+            watch(mlp.fc1_latent_proj)
+            watch(mlp.shared_experts.linear_fc1)
+            layer = layer.compute_layer
+        (consumer,) = layer.seam_read_consumers()
+        watch(consumer, torch.Tensor if getattr(layer, "is_moe_layer", False) else MXFP8Tensor)
+    return pending
 
 
 @pytest.mark.parametrize(
     "pattern,execute,options",
     [
-        ("M-MMEMEM-M-", _static_prefill_decode, dict(fp32_residual_connection=False)),
+        pytest.param(
+            "-M-",
+            partial(_static_prefill_decode, batch=1, prefill=32, decode=1),
+            dict(optimized=True, fp8_param=True, stack=GDP, **GDP_DIMS, **MXFP8),
+            marks=seam.QUALIFIED,
+            id="mxfp8",
+        ),
+        ("M-MMEMEM-M-", _static_prefill_decode, BF16_RESIDUAL),
         ("M*EME", _static_prefill_decode, {}),
-        ("MEME*", _dynamic_prefill_decode, dict(mixer="gdp", optimized=True)),
+        ("MEME*", _dynamic_prefill_decode, dict(stack=GDP, optimized=True)),
         ("GEGE*", _dynamic_prefill_decode, {}),
         ("M*E-EEME", _dynamic_prefill_decode, dict(optimized=True, **NO_SHORTCUT)),
     ],
 )
 def test_fused_seams_inference_matches_unfused(model_parallel, pattern, execute, options):
-    model = _hybrid_model(pattern, **options).eval()
-    twin = _unfused_twin(model, pattern, **options)
+    model, plain = _model_pair(pattern, **options)
+    if model.config.fp8:
+        from megatron.core.inference.quantization.utils import quantize_model_to_mxfp8
+
+        for m in (model, plain):
+            quantize_model_to_mxfp8(m.eval(), backend="triton")
+    pending = _track_mxfp8_inputs(model) if model.config.fp8 else set()
+
+    def run(m):
+        torch.manual_seed(1)
+        return execute(m.eval())
+
     with torch.inference_mode(), InferenceMode.active():
-        torch.manual_seed(1)
-        fused = execute(model)
-        torch.manual_seed(1)
-        unfused = execute(twin)
+        fused, unfused = run(model), run(plain)
+    assert not pending
     for a, b in zip(fused, unfused, strict=True):
-        # The fused reader norms the unrounded FP32 mix; the unfused read rounds to BF16 first.
-        torch.testing.assert_close(a.float(), b.float(), rtol=0, atol=0.1)
+        # Fused reads normalize the FP32 mix, while unfused reads round to BF16 first.
+        if model.config.fp8:
+            # Quantization can move individual values across FP8 rounding boundaries.
+            assert a.shape == b.shape
+            assert (a.float() - b.float()).norm() < 0.1 * b.float().norm()
+        else:
+            torch.testing.assert_close(a.float(), b.float(), rtol=0, atol=0.1)
 
 
 @pytest.mark.parametrize(
-    "pattern,interval,overrides",
+    "pattern,interval,depths,overrides",
     [
-        ("M-MMEMEM-M-", 2, {}),
-        ("M-MEMMEM-M-", 4, dict(fp32_residual_connection=False)),
-        ("MEME", 2, dict(mixer="gdp", gdp_backend="fla")),
-        ("*GE-*E", 3, {}),
-        ("M*E-EEME", 2, NO_SHORTCUT),
-        ("*EE-E*", None, dict(fp32_residual_connection=False, **NO_SHORTCUT)),
-        ("-*E-", 1, {}),
+        ("M-MMEMEM-M-", 2, [2, 1, 2, 2, 2, 1], {}),
+        ("M-MEMMEM-M-", 4, [4, 4, 2], BF16_RESIDUAL),
+        ("MEME", 2, [2, 1], dict(stack=GDP, gdp_backend="fla")),
+        ("*GE-*E", 3, [3, 2], {}),
+        ("M*E-EEME", 2, [2, 2, 2, 1], NO_SHORTCUT),
+        ("*EE-E*", None, [5], BF16_RESIDUAL | NO_SHORTCUT),
+        ("-*E-", 1, [1, 2], {}),
     ],
 )
 @seam.REQUIRES_FUSED_BACKWARD
-def test_fused_seams_training_matches_unfused(model_parallel, pattern, interval, overrides):
+def test_fused_seams_training_matches_unfused(model_parallel, pattern, interval, depths, overrides):
     """Compare with BF16 rounding noise and require bitwise parity with replay enabled."""
     options = dict(layernorm_epsilon=1e-6, **overrides)
-    model = _hybrid_model(pattern, **options)
-    twin = _unfused_twin(model, pattern, **options)
+    model, plain = _model_pair(pattern, **options)
     reads = [m for m in model.decoder.modules() if isinstance(m, WriteReadNorm)]
     assert all(read.eps == 1e-6 for read in reads)
     moved = {read.norm for read in reads if read.norm is not None}
@@ -1141,25 +1169,12 @@ def test_fused_seams_training_matches_unfused(model_parallel, pattern, interval,
     with patch.object(
         replay_kernel, "replay_interval", wraps=replay_kernel.replay_interval
     ) as replay:
-        fused = _train_step(model, ids)
+        fused = _compare_training_step(model, plain, ids)
         assert ready == moved and not replay.called
         replayed = _train_step(replay_model, ids)
-        depths = [len(call.args[1]) for call in replay.call_args_list]
-        assert sum(depths) == len(pattern) - 1
-        assert max(depths) <= max(2, interval or len(pattern))  # Keep shortcut pairs together.
+        # The final write has no following read. Backward replays intervals in reverse order.
+        assert [len(call.args[1]) for call in reversed(replay.call_args_list)] == depths
     _assert_same_step(replayed, fused)
-
-    reference, grads = _train_step(twin, ids)
-    twin.embedding.register_forward_hook(lambda _, args, out: out * (1 + 2**-7))
-    perturbed = _train_step(twin, ids)
-
-    def deviation(logits, gradients):
-        errors = _gradient_errors(gradients, grads, floor=1e-20)
-        return (logits.float() - reference.float()).abs().max(), errors.median(), errors.max()
-
-    # Compare the effect of fusion with a one-ulp BF16 perturbation of the embedding.
-    for actual, noise in zip(deviation(*fused), deviation(*perturbed)):
-        assert actual <= 2 * noise, (actual, noise)
 
 
 @seam.QUALIFIED
@@ -1167,7 +1182,6 @@ def test_fused_seams_distributed_optimizer_steps(model_parallel):
     """Compare next-token losses and learned RMSNorm updates across two distributed Adam steps."""
     from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
     from megatron.core.distributed.finalize_model_grads import finalize_model_grads
-    from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 
     torch.manual_seed(77)
     pattern = "-*E-"
@@ -1175,9 +1189,8 @@ def test_fused_seams_distributed_optimizer_steps(model_parallel):
     fused = _hybrid_model(pattern, **options, **_residual_replay(2))
     unfused = _unfused_twin(fused, pattern, **options)
     control = _unfused_twin(fused, pattern, **options)
-    # Adam amplifies sign changes in small gradients. Measure the effect of perturbing the
-    # unfused embedding by one BF16 relative ulp, as in the forward/backward parity test.
-    control.embedding.register_forward_hook(lambda _, args, out: out * (1 + 2**-7))
+    # Adam amplifies sign changes in small gradients.
+    control.embedding.register_forward_hook(_perturb_embedding)
     norm = fused.decoder.layers[-1].residual_read_mlp.weight
     rng = torch.Generator(device="cuda").manual_seed(71 + Utils.rank)
     batches = torch.randint(128, (2, 1, 2049), device="cuda", generator=rng)
@@ -1216,18 +1229,6 @@ def test_fused_seams_distributed_optimizer_steps(model_parallel):
         assert (update - expected).norm() <= (noisy - expected).norm() < expected.norm()
 
 
-@seam.REQUIRES_FUSED_BACKWARD
-def test_mxfp8_high_precision_backward_uses_bf16_handoffs(model_parallel):
-    model = _hybrid_model(
-        "---", hidden=2048, **MXFP8, fp8_recipe_attrs={"backward_override": "high_precision"}
-    ).train()
-    read = model.decoder.layers[1].residual_read_mlp
-    next_read = model.decoder.layers[2].residual_read_mlp
-    assert (read.output_format,) == next_read.update_formats == ("bf16",)
-    _train_step(model, torch.randint(128, (1, 2048), device="cuda"))
-    assert torch.isfinite(model.decoder.layers[1].mlp.linear_fc1.weight.grad).all()
-
-
 def _gemm_recipe(pattern, *, mxfp8):
     from megatron.core.quantization.quant_config import GlobMatcher, RecipeConfig
 
@@ -1255,12 +1256,9 @@ def test_seams_use_finalized_model_recipe(model_parallel):
     config = _fused_config(hidden_size=2048)
     layers = validate_segment_layers("--", config)
     layers[1].quant_recipe = _gemm_recipe("decoder.layers.1.mlp.linear_fc1", mxfp8=True)
+    spec = specs.wide_residual_hybrid_stack_spec
     stack = HybridModel(
-        config,
-        specs.wide_residual_hybrid_stack_spec,
-        vocab_size=128,
-        max_sequence_length=32,
-        hybrid_layer_config_list=layers,
+        config, spec, vocab_size=128, max_sequence_length=32, hybrid_layer_config_list=layers
     ).decoder
 
     # The model-wide BF16 recipe takes precedence over the layer's MXFP8 override.
@@ -1268,112 +1266,74 @@ def test_seams_use_finalized_model_recipe(model_parallel):
     assert stack.layers[1].residual_read_mlp.output_format == "bf16"
 
 
-@pytest.mark.parametrize("stack_mxfp8", [False, True])
-@seam.REQUIRES_FUSED_BACKWARD
-def test_mxfp8_handoff_uses_gemm_override(model_parallel, stack_mxfp8):
-    """The middle layer's GEMMs opt into or out of MXFP8 independently of the stack."""
-    recipe = _gemm_recipe("*layers.1.mlp.linear_fc*", mxfp8=not stack_mxfp8)
-    options = MXFP8 if stack_mxfp8 else {}
-    if not stack_mxfp8:
-        with pytest.raises(ValueError, match="MXFP8 at a hidden_size"):
-            _hybrid_model("---", hidden=256, quant_recipe=recipe)
-    model = _hybrid_model("---", hidden=2048, quant_recipe=recipe, **options).train()
-    _, middle, last = model.decoder.layers
-    inherited, overridden = ("mxfp8", "bf16") if stack_mxfp8 else ("bf16", "mxfp8")
-    middle_read = middle.residual_read_mlp
-    last_read = last.residual_read_mlp
-    assert middle_read.update_formats == (last_read.output_format,) == (inherited,)
-    assert last_read.update_formats == (middle_read.output_format,) == (overridden,)
-    _train_step(model, torch.randint(128, (1, 2048), device="cuda"))
-    assert torch.isfinite(middle.mlp.linear_fc1.weight.grad).all()
-
-
-def _expected_read_inputs(model):
-    """Actual projection call sites in the MXFP8 attention/MLP/MoE training fixtures."""
-    for layer in model.decoder.layers[1:]:
-        if isinstance(layer, ShortcutMoEBlock):
-            mlp = layer.moe_layer.mlp
-            yield mlp.router, torch.Tensor
-            yield mlp.fc1_latent_proj, MXFP8Tensor
-            yield mlp.shared_experts.linear_fc1, MXFP8Tensor
-            layer = layer.compute_layer
-        if getattr(layer, "is_moe_layer", False):
-            yield layer.mlp, torch.Tensor
-        elif hasattr(layer, "self_attention") and hasattr(layer.self_attention, "linear_qkv"):
-            yield layer.self_attention.linear_qkv, MXFP8Tensor
-        else:
-            yield layer.mlp.linear_fc1, MXFP8Tensor
-
-
 @pytest.mark.parametrize(
-    "pattern,fp32_residual,options",
+    "options,middle_format,outer_format",
     [
-        ("-*E*E-", False, dict(moe_latent_size=256)),
-        ("-*E*E-", True, dict(moe_latent_size=256, **_residual_replay(2))),
-        ("-*E*E-", False, dict(moe_latent_size=256, **_residual_replay(2, "shared_experts"))),
-        ("-*E-EE*E", True, NO_SHORTCUT | _residual_replay()),
+        (dict(**MXFP8, fp8_recipe_attrs={"backward_override": "high_precision"}), "bf16", "bf16"),
+        ({}, "mxfp8", "bf16"),
+        (MXFP8, "bf16", "mxfp8"),
     ],
 )
 @seam.REQUIRES_FUSED_BACKWARD
-def test_mxfp8_training_handoffs(model_parallel, pattern, fp32_residual, options):
-    """Check actual consumer dtypes and compare fused update gradients with TE casts."""
-    model = _hybrid_model(
-        pattern, hidden=2048, fp32_residual_connection=fp32_residual, **MXFP8, **options
-    )
-    expected = dict(_expected_read_inputs(model))
-    seen = _track_inputs(expected)
+def test_precision_overrides_match_unfused(model_parallel, options, middle_format, outer_format):
+    """Check both sides of a precision boundary, including the high-precision backward override."""
+    if middle_format != outer_format:
+        recipe = _gemm_recipe("*layers.1.mlp.linear_fc*", mxfp8=middle_format == "mxfp8")
+        options = dict(**options, quant_recipe=recipe)
+    model, plain = _model_pair("---", hidden=2048, **options)
+    _, middle, last = model.decoder.layers
+    middle_read, last_read = middle.residual_read_mlp, last.residual_read_mlp
+    assert middle_read.update_formats == (last_read.output_format,) == (outer_format,)
+    assert last_read.update_formats == (middle_read.output_format,) == (middle_format,)
     ids = torch.randint(128, (1, 2048), device="cuda")
-    fused = _train_step(model, ids)
-    assert seen == set(expected)
-    assert all(torch.isfinite(g).all() for g in fused[1].values())
-    reads = [m for m in model.decoder.modules() if isinstance(m, WriteReadNorm)]
-    if model.config.moe_shortcut_connection:
-        assert ("mxfp8", "mxfp8") in [read.update_formats for read in reads]
-    for read in reads:
-        read.update_formats = None
-    _assert_same_step(fused, _train_step(model, ids))
+    _compare_training_step(model, plain, ids)
+    assert torch.isfinite(middle.mlp.linear_fc1.weight.grad).all()
 
 
 @pytest.mark.parametrize(
-    "tp,sequence_parallel,pattern",
-    [(2, True, "---"), (2, False, "---"), (2, True, "-*E-"), (4, True, "-*E-")],
+    "model_parallel,sequence_parallel,pattern,options",
+    [
+        (1, False, "-*E*E-", BF16_RESIDUAL),
+        (1, False, "-*E*E-", _residual_replay(2)),
+        (1, False, "-*E*E-", BF16_RESIDUAL | _residual_replay(2, "shared_experts")),
+        (1, False, "-*E-EE*E", NO_SHORTCUT | _residual_replay()),
+        (2, True, "---", NO_SHORTCUT | _residual_replay(2)),
+        (2, False, "---", NO_SHORTCUT | _residual_replay(2)),
+        (2, True, "-*E-", _residual_replay(2)),
+        (4, True, "-*E-", _residual_replay(2)),
+    ],
+    indirect=["model_parallel"],
 )
 @seam.REQUIRES_FUSED_BACKWARD
-def test_mxfp8_tensor_parallel_matches_unfused(tp, sequence_parallel, pattern):
-    """Compare full-vocabulary logits and TP-local gradients after a multi-write replay interval."""
-    if Utils.world_size % tp:
-        pytest.skip(f"requires a multiple of {tp} GPUs")
-    Utils.initialize_model_parallel(tp, 1)
-    try:
-        model_parallel_cuda_manual_seed(123)
-        opts = dict(
-            hidden=2048,
-            **MXFP8,
-            tensor_model_parallel_size=tp,
-            sequence_parallel=sequence_parallel,
-            # The latent projection is local, while the shared expert uses TP collectives.
-            **({"moe_latent_size": 256} if "E" in pattern else NO_SHORTCUT),
-        )
-        model = _hybrid_model(pattern, **_residual_replay(2), **opts)
-        twin = _unfused_twin(model, pattern, **opts)
-        consumers = dict(_expected_read_inputs(model))
-        seen = _track_inputs(consumers, check_tp=True)
-        tokens = 2048 * tp if sequence_parallel else 2048
-        positions = torch.arange(tokens, device="cuda")[None]
-        ids = (positions * 17 + positions // 97) % 128
+def test_mxfp8_training_matches_unfused(model_parallel, sequence_parallel, pattern, options):
+    """Check actual GEMM operands, logits and gradients across TP and replay configurations."""
+    tp = model_parallel
+    if options.get("moe_shortcut_connection", True):
+        options = dict(moe_latent_size=256, **options)
+    model, plain = _model_pair(
+        pattern,
+        hidden=2048,
+        tensor_model_parallel_size=tp,
+        sequence_parallel=sequence_parallel,
+        **MXFP8,
+        **options,
+    )
+    pending = _track_mxfp8_inputs(model)
+    tokens = 2048 * tp if sequence_parallel else 2048
+    # All TP ranks need the same inputs, with distinct tokens on each sequence shard.
+    positions = torch.arange(tokens, device="cuda")[None]
+    ids = (positions * 17 + positions // 97) % 128
+    fused = _compare_training_step(model, plain, ids)
+    assert not pending
 
-        out, grads = _train_step(model, ids)
-        reference, expected = _train_step(twin, ids)
-        assert seen == set(consumers)
-        # Each rank owns a vocabulary shard. Reduce squared norms to measure all logits.
-        logit_norms = torch.stack(
-            ((out.float() - reference.float()).square().sum(), reference.float().square().sum())
-        )
-        torch.distributed.all_reduce(logit_norms, group=model.output_layer.tp_group)
-        assert _gradient_errors(grads, expected).max() < 0.20
-        assert (logit_norms[0] / logit_norms[1]).sqrt() < 0.06
-    finally:
-        Utils.destroy_model_parallel()
+    # Disabling fused gradient handoff makes TE cast the same gradients itself.
+    if tp == 1:
+        reads = [m for m in model.decoder.modules() if isinstance(m, WriteReadNorm)]
+        if model.config.moe_shortcut_connection:
+            assert any(read.update_formats == ("mxfp8", "mxfp8") for read in reads)
+        for read in reads:
+            read.update_formats = None
+        _assert_same_step(fused, _train_step(model, ids))
 
 
 _BLOCK_GRAPH = dict(cuda_graph_impl="local", inference_cuda_graph_scope="block")
@@ -1392,16 +1352,12 @@ _BLOCK_GRAPH = dict(cuda_graph_impl="local", inference_cuda_graph_scope="block")
         (dict(residual_stream_recompute_num_layers=2), "requires selective recomputation"),
         (_residual_replay() | _BLOCK_GRAPH, "requires cuda_graph_impl='none'"),
         (dict(**MXFP8, hidden_size=1536), "MXFP8 at a hidden_size"),
-        (
-            dict(**MXFP8, moe_shared_expert_gate=True),
-            "MXFP8 shortcut blocks with moe_shared_expert_gate",
-        ),
-        (
-            dict(**MXFP8, use_grouped_gemm_for_shared_expert=True),
-            "MXFP8 shortcut blocks with use_grouped_gemm_for_shared_expert",
-        ),
         (dict(moe_shared_expert_intermediate_size=None), "shortcut blocks without a shared expert"),
         (dict(**_BLOCK_GRAPH, cuda_graph_modules=["mamba"]), "per-layer CUDA graphs"),
+    ]
+    + [
+        (MXFP8 | {flag: True}, f"MXFP8 shortcut blocks with {flag}")
+        for flag in ("moe_shared_expert_gate", "use_grouped_gemm_for_shared_expert")
     ],
 )
 def test_fusion_rejects_unsupported_config(overrides, message):
@@ -1420,6 +1376,8 @@ def test_fusion_rejects_batch_first_mamba_mxfp8(model_parallel):
 def test_fusion_preserves_norm_checkpoints_and_optimizer_groups(model_parallel):
     """Compare every distributed key (including TE state) and load a plain checkpoint."""
 
+    from megatron.core.optimizer import _get_param_groups, get_standard_config_overrides
+
     def keys(model):
         return {
             v.key: getattr(v, "local_shape", None)
@@ -1427,9 +1385,7 @@ def test_fusion_preserves_norm_checkpoints_and_optimizer_groups(model_parallel):
             if hasattr(v, "key")
         }
 
-    pattern = "M-G*EMEM-"
-    fused = _hybrid_model(pattern, hidden=256)
-    plain = _hybrid_model(pattern, hidden=256, moe_shortcut_wide_residual_norm_fusion=False)
+    fused, plain = _model_pair("M-G*EMEM-", hidden=256)
     assert keys(fused) == keys(plain)
     params = dict(fused.named_parameters())
     weights = {
@@ -1438,7 +1394,13 @@ def test_fusion_preserves_norm_checkpoints_and_optimizer_groups(model_parallel):
         if name not in params and name.endswith("weight")
     }
     assert len(weights) == 10  # Eight incoming reads and two shortcut router norms.
-    _check_norm_optimizer_groups(fused, plain, weights)
+    for multiplier in (None, 0.5):
+        config = OptimizerConfig(lr=0.1, rmsnorm_weight_decay_mult=multiplier)
+        groups = _get_param_groups([fused, plain], config, get_standard_config_overrides(config))
+        decay = {p: group["wd_mult"] for group in groups for p in group["params"]}
+        for name, weight in weights.items():
+            assert decay[weight] == decay[plain.get_parameter(name)] == (multiplier or 0.0)
+
     with torch.no_grad():
         for index, name in enumerate(weights, start=2):
             plain.get_parameter(name).fill_(index)
@@ -1451,43 +1413,26 @@ def test_fusion_preserves_norm_checkpoints_and_optimizer_groups(model_parallel):
 @seam.QUALIFIED
 def test_gdp_dsa_fuses_residuals_with_shared_indexer_input(model_parallel, optimized):
     from megatron.core.transformer.experimental_attention_variant import dsa_layer_specs
-    from megatron.training.argument_utils import _hybrid_inference_stack_spec
-    from megatron.training.models.hybrid import HybridModelConfig, resolve_hybrid_stack_spec
 
-    base = dsa_layer_specs.wide_residual_gdp_dsa_stack_spec
-    if optimized:
-        base = _hybrid_inference_stack_spec(
-            [dsa_layer_specs.__name__, "wide_residual_gdp_dsa_stack_spec"], wide_residual=True
-        )
-    config = _fused_config(
-        num_layers=3,
-        hidden_size=2048,
+    model = _hybrid_model(
+        "-M*",
+        stack="gdp_dsa",
+        spec_module=dsa_layer_specs,
+        optimized=optimized,
         num_attention_heads=16,
         num_query_groups=1,
-        mamba_num_heads=8,
-        mamba_head_dim=64,
-        mamba_num_groups=2,
-        mamba_state_dim=64,
+        gated_linear_unit=False,
+        activation_func=F.gelu,
         gdp_num_householder=3,
         gdp_backend="fla",
-        ffn_hidden_size=256,
-        moe_router_dtype="fp32",
         experimental_attention_variant="dsa",
         dsa_indexer_mode="simplified",
         dsa_kernel_backend="reference",
         dsa_indexer_topk=16,
         dsa_indexer_head_dim=64,
-        transformer_impl="inference_optimized" if optimized else "transformer_engine",
+        **GDP_DIMS,
         **({} if optimized else MXFP8),
-    )
-    spec = resolve_hybrid_stack_spec(HybridModelConfig(transformer=config, hybrid_stack_spec=base))
-    model = (
-        HybridModel(
-            config, spec, vocab_size=128, max_sequence_length=2048, hybrid_layer_pattern="-M*"
-        )
-        .cuda()
-        .train(not optimized)
-    )
+    ).train(not optimized)
     _, gdp, dsa = model.decoder.layers
     assert isinstance(gdp.residual_read, WriteReadNorm)
     read = dsa.residual_read_self_attn
@@ -1528,6 +1473,9 @@ def test_fusion_links_shortcut_across_precision_boundary(model_parallel):
 
 
 def test_fusion_rejects_unsupported_specs(model_parallel, monkeypatch):
+    recipe = _gemm_recipe("*layers.1.mlp.linear_fc*", mxfp8=True)
+    with pytest.raises(ValueError, match="MXFP8 at a hidden_size"):
+        _hybrid_model("---", hidden=256, quant_recipe=recipe)
     with pytest.raises(ValueError, match="at least two layers"):
         _hybrid_model("M", hidden=256)
     layers = specs.wide_residual_hybrid_stack_spec.submodules
@@ -1541,11 +1489,13 @@ def test_fusion_rejects_unsupported_specs(model_parallel, monkeypatch):
 def test_packed_shortcut_keeps_expert_rows_in_residual_order(model_parallel, mxfp8):
     tokens = 2048 if mxfp8 else 1024
     options = dict(**MXFP8, moe_latent_size=256) if mxfp8 else {}
-    model = _hybrid_model("-*E-", hidden=2048 if mxfp8 else 256, **options).train()
+    model, plain = _model_pair("-*E-", hidden=2048 if mxfp8 else 256, **options)
     ids = torch.randint(0, 128, (1, tokens), device="cuda")
-    offsets = torch.arange(0, tokens + 1, tokens // 4, dtype=torch.int32, device="cuda")
-    positions = torch.arange(tokens, device="cuda")[None] % (tokens // 4)
-    mask = (positions > tokens // 8) & (torch.arange(tokens, device="cuda")[None] < tokens // 2)
+    length = tokens // 4
+    offsets = torch.arange(0, tokens + 1, length, dtype=torch.int32, device="cuda")
+    rows = torch.arange(tokens, device="cuda")[None]
+    positions = rows % length
+    mask = (positions > length // 2) & (rows < tokens // 2)
     router_batches = []
     router = model.decoder.layers[1].moe_layer.mlp.router
     router.register_forward_pre_hook(lambda _, args: router_batches.append(args[0].shape[:2]))
@@ -1553,29 +1503,25 @@ def test_packed_shortcut_keeps_expert_rows_in_residual_order(model_parallel, mxf
         qkv_format="thd",
         cu_seqlens_q=offsets,
         cu_seqlens_kv=offsets,
-        max_seqlen_q=tokens // 4,
-        max_seqlen_kv=tokens // 4,
+        max_seqlen_q=length,
+        max_seqlen_kv=length,
     )
 
     # Same documents, padding and token order. Only the router's logical batch changes.
-    def step(params):
-        model.zero_grad(set_to_none=True)
-        logits = model(ids, positions, None, packed_seq_params=params, padding_mask=mask)
-        logits.float().square().mean().backward()
-        grad = model.embedding.word_embeddings.weight.grad
-        assert torch.isfinite(grad).all() and torch.count_nonzero(grad)
-        return logits.detach(), grad.clone()
-
-    reference, ref_grad = step(packed)
-    actual, grad = step(replace(packed, tokens_per_sample=tokens // 2))
+    inputs = dict(positions=positions, padding_mask=mask)
+    reference, grads = _train_step(model, ids, packed_seq_params=packed, **inputs)
+    inputs["packed_seq_params"] = replace(packed, tokens_per_sample=tokens // 2)
+    actual, packed_grads = _compare_training_step(model, plain, ids, **inputs)
+    key = "embedding.word_embeddings.weight"
+    ref_grad, grad = grads[key], packed_grads[key]
+    assert torch.count_nonzero(ref_grad) and torch.count_nonzero(grad)
     assert router_batches == [(tokens, 1), (tokens // 2, 2)]
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
     torch.testing.assert_close(grad, ref_grad, rtol=0.02, atol=1e-6)
 
 
 def test_shortcut_rejects_bf16_residual_before_fused_read(model_parallel):
-    model = _hybrid_model("-*E", hidden=256, fp32_residual_connection=True)
-    first, block = model.decoder.layers
+    first, block = _hybrid_model("-*E", hidden=256).decoder.layers
     write = first.residual_write_mlp
     update = torch.zeros(1, 1, 256, device="cuda", dtype=torch.bfloat16)
     residual = update.repeat(1, 1, write.num_streams)
