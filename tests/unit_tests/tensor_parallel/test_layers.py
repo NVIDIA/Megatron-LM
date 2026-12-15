@@ -205,7 +205,7 @@ def test_column_parallel_linear_gather_tensor_parallel_output_dispatch(
             gathered[expected]
         )
         if expected == "inference":
-            assert inference_gather.call_args.kwargs == {"barrier_before": True}
+            assert inference_gather.call_args.kwargs == {"barrier_before": True, "out": None}
         # forward(gather_output=True) must take the same path.
         for inference_tp_ag_barrier in (False, True):
             output, _bias = layer(
@@ -217,7 +217,8 @@ def test_column_parallel_linear_gather_tensor_parallel_output_dispatch(
             assert output is gathered[expected]
             if expected == "inference":
                 assert inference_gather.call_args.kwargs == {
-                    "barrier_before": inference_tp_ag_barrier
+                    "barrier_before": inference_tp_ag_barrier,
+                    "out": None,
                 }
 
     if expected == "inference":
@@ -238,7 +239,35 @@ def test_column_parallel_linear_gather_tensor_parallel_output_dispatch(
     ):
         layer(torch.zeros(2, 4), weight=torch.zeros(8, 4), runtime_gather_output=True)
     if expected == "inference":
-        assert inference_gather.call_args.kwargs == {"barrier_before": False}
+        assert inference_gather.call_args.kwargs == {"barrier_before": False, "out": None}
+
+    # gather_output_into is the gather's destination on either path.
+    out = torch.empty(2, 16)
+    with (
+        mock.patch.object(InferenceMode, "_is_active", inference_active),
+        mock.patch(
+            "megatron.core.tensor_parallel.inference_layers."
+            "inference_all_gather_from_tensor_model_parallel_region",
+            return_value=out,
+        ) as inference_gather,
+        mock.patch(
+            "megatron.core.tensor_parallel.layers.gather_along_last_dim_into", return_value=out
+        ) as default_gather_into,
+        torch.no_grad(),
+    ):
+        output, _bias = layer(
+            torch.zeros(2, 4),
+            weight=torch.zeros(8, 4),
+            runtime_gather_output=True,
+            gather_output_into=out,
+        )
+    assert output is out
+    if expected == "inference":
+        assert inference_gather.call_args.kwargs["out"] is out
+        assert default_gather_into.call_count == 0
+    else:
+        assert default_gather_into.call_args.args[1:] == (out, layer.tp_group)
+        assert inference_gather.call_count == 0
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
