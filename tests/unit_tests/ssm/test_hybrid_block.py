@@ -307,7 +307,8 @@ def test_group_inference_state_matches_flat_layers(monkeypatch, layer_pattern):
             self.mixer = SimpleNamespace(chunk_size=64, ssm_inference_chunk_size=64)
 
         def mamba_state_shapes_per_request(self):
-            return (self.layer_number,), (self.layer_number, 1)
+            # The inference cache sizes every recurrent layer from one shape, so all layers agree.
+            return (4,), (4, 1)
 
     monkeypatch.setattr(
         hybrid_block_module,
