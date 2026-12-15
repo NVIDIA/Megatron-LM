@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Validation-only MiMo routing capture and differentiable fixed-expert replay."""
+"""Validation-only xiaomi-mimo routing capture and differentiable fixed-expert replay."""
 
 import torch
 
@@ -25,7 +25,7 @@ class LayoutDiagnostics:
                 or module.config.moe_aux_loss_coeff
             ):
                 raise ValueError(
-                    "This diagnostic requires MiMo sigmoid routing without auxiliary loss"
+                    "This diagnostic requires xiaomi-mimo sigmoid routing without auxiliary loss"
                 )
             original = module.routing
             self.originals.append((module, original))

@@ -12,7 +12,7 @@ from pathlib import Path
 import torch
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.mimo.diagnose import metrics
+from megatron.bridge.models.xiaomi_mimo.diagnose import metrics
 from megatron.core.parallel_state import destroy_model_parallel
 from megatron.core.transformer.enums import AttnMaskType
 
@@ -75,7 +75,7 @@ def run(args):
     bridge = AutoBridge.from_hf_pretrained(args.path, trust_remote_code=True, text_only=True)
     config = bridge.get_model_config()
     t = config.transformer
-    if len(t.mimo_swa_pattern) > 8 or t.hidden_size > 512:
+    if len(t.xiaomi_mimo_swa_pattern) > 8 or t.hidden_size > 512:
         raise ValueError("Layer diagnostics require a proxy with at most 8 layers and width 512.")
     t.tensor_model_parallel_size = t.pipeline_model_parallel_size = 1
     t.context_parallel_size = t.expert_model_parallel_size = 1

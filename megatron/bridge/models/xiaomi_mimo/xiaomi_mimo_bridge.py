@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""HF conversion for the MiMo V2 text backbone."""
+"""HF conversion for the xiaomi-mimo V2 text backbone."""
 
 import copy
 import json
@@ -19,13 +19,16 @@ from megatron.bridge.conversion.quantization_utils import (
     dequantize_fp8_scale_inv,
     dequantize_mxfp4_e2m1_packed,
 )
-from megatron.bridge.models.mimo.mimo_config import MiMoModelConfig, MiMoTransformerConfig
-from megatron.bridge.models.mimo.modeling.attention import mimo_stack_spec
+from megatron.bridge.models.xiaomi_mimo.modeling.attention import xiaomi_mimo_stack_spec
+from megatron.bridge.models.xiaomi_mimo.xiaomi_mimo_config import (
+    XiaomiMiMoModelConfig,
+    XiaomiMiMoTransformerConfig,
+)
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.transformer.enums import AttnBackend
 
 
-class MiMoQKVMapping(ColumnParallelMapping):
+class XiaomiMiMoQKVMapping(ColumnParallelMapping):
     """Reorder concatenated HF Q/K/V into KV-group blocks before TP sharding."""
 
     def __init__(self, megatron_param, hf_param, *, heads, groups, qk_dim, v_dim):
@@ -71,10 +74,10 @@ class MiMoQKVMapping(ColumnParallelMapping):
 @MegatronModelBridge.register_bridge(
     source="MiMoV2ForCausalLM", target=HybridModel, model_type="mimo_v2"
 )
-class MiMoBridge(MegatronModelBridge):
+class XiaomiMiMoBridge(MegatronModelBridge):
     """Convert the selected language model; perception and drafter are out of scope."""
 
-    MODEL_CONFIG_CLASS = MiMoModelConfig
+    MODEL_CONFIG_CLASS = XiaomiMiMoModelConfig
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv", "_scale")
 
     @staticmethod
@@ -89,30 +92,34 @@ class MiMoBridge(MegatronModelBridge):
     def hf_config_to_model_config(self, hf_config):
         source = hf_config.to_dict()
         if source.get("vision_config") or source.get("audio_config"):
-            raise ValueError("MiMo initially supports the language backbone; use text_only=True.")
+            raise ValueError(
+                "xiaomi-mimo initially supports the language backbone; use text_only=True."
+            )
         if source.get("attention_projection_layout", "split") != "fused_qkv":
-            raise ValueError("This MiMo bridge currently requires fused_qkv source projections.")
+            raise ValueError(
+                "This xiaomi-mimo bridge currently requires fused_qkv source projections."
+            )
         if source.get("hidden_act") != "silu" or source.get("attention_bias", False):
-            raise ValueError("MiMo requires bias-free SwiGLU blocks.")
+            raise ValueError("xiaomi-mimo requires bias-free SwiGLU blocks.")
         if source.get("n_shared_experts") or source.get("scoring_func") != "sigmoid":
-            raise ValueError("MiMo requires sigmoid routing without shared experts.")
+            raise ValueError("xiaomi-mimo requires sigmoid routing without shared experts.")
         if (
             source.get("n_group", 1) != 1
             or source.get("topk_group", 1) != 1
             or not source.get("norm_topk_prob")
         ):
             raise ValueError(
-                "MiMo initially supports normalized top-k routing with one expert group."
+                "xiaomi-mimo initially supports normalized top-k routing with one expert group."
             )
         scale = source.get("routed_scaling_factor")
         if scale == 0:
-            raise ValueError("MiMo requires a nonzero routed_scaling_factor.")
+            raise ValueError("xiaomi-mimo requires a nonzero routed_scaling_factor.")
         rope = source.get("rope_parameters") or {}
         if rope.get("rope_type", "default") != "default":
-            raise ValueError("MiMo initially supports default partial RoPE.")
+            raise ValueError("xiaomi-mimo initially supports default partial RoPE.")
         dtype = self.dtype_from_hf(hf_config, default=torch.bfloat16)
         n = source["num_hidden_layers"]
-        t = MiMoTransformerConfig(
+        t = XiaomiMiMoTransformerConfig(
             num_layers=2 * n,
             hidden_size=source["hidden_size"],
             num_attention_heads=source["num_attention_heads"],
@@ -147,22 +154,24 @@ class MiMoBridge(MegatronModelBridge):
             transformer_impl="transformer_engine",
             attention_backend=AttnBackend.fused,
             cuda_graph_impl="none",
-            mimo_swa_pattern=list(source["hybrid_layer_pattern"]),
-            mimo_moe_pattern=list(source["moe_layer_freq"]),
-            mimo_swa_heads=source["swa_num_attention_heads"],
-            mimo_swa_groups=source["swa_num_key_value_heads"],
-            mimo_swa_head_dim=source["swa_head_dim"],
-            mimo_value_dim=source["v_head_dim"],
-            mimo_swa_value_dim=source["swa_v_head_dim"],
-            mimo_rotary_fraction=rope.get("partial_rotary_factor", source["partial_rotary_factor"]),
-            mimo_global_rope_base=rope.get("rope_theta", source["rope_theta"]),
-            mimo_swa_rope_base=source["swa_rope_theta"],
-            mimo_window=source["sliding_window"],
-            mimo_value_scale=source.get("attention_value_scale", 1.0),
-            mimo_swa_sink=source.get("add_swa_attention_sink_bias", False),
-            mimo_global_sink=source.get("add_full_attention_sink_bias", False),
+            xiaomi_mimo_swa_pattern=list(source["hybrid_layer_pattern"]),
+            xiaomi_mimo_moe_pattern=list(source["moe_layer_freq"]),
+            xiaomi_mimo_swa_heads=source["swa_num_attention_heads"],
+            xiaomi_mimo_swa_groups=source["swa_num_key_value_heads"],
+            xiaomi_mimo_swa_head_dim=source["swa_head_dim"],
+            xiaomi_mimo_value_dim=source["v_head_dim"],
+            xiaomi_mimo_swa_value_dim=source["swa_v_head_dim"],
+            xiaomi_mimo_rotary_fraction=rope.get(
+                "partial_rotary_factor", source["partial_rotary_factor"]
+            ),
+            xiaomi_mimo_global_rope_base=rope.get("rope_theta", source["rope_theta"]),
+            xiaomi_mimo_swa_rope_base=source["swa_rope_theta"],
+            xiaomi_mimo_window=source["sliding_window"],
+            xiaomi_mimo_value_scale=source.get("attention_value_scale", 1.0),
+            xiaomi_mimo_swa_sink=source.get("add_swa_attention_sink_bias", False),
+            xiaomi_mimo_global_sink=source.get("add_full_attention_sink_bias", False),
         )
-        return MiMoModelConfig(
+        return XiaomiMiMoModelConfig(
             transformer=t,
             hf_config=copy.deepcopy(source),
             hf_model_text_only=True,
@@ -171,8 +180,8 @@ class MiMoBridge(MegatronModelBridge):
             share_embeddings_and_output_weights=source.get("tie_word_embeddings", False),
             should_pad_vocab=True,
             make_vocab_size_divisible_by=128,
-            hybrid_layer_pattern="".join("*E" if m else "*-" for m in t.mimo_moe_pattern),
-            hybrid_stack_spec=mimo_stack_spec,
+            hybrid_layer_pattern="".join("*E" if m else "*-" for m in t.xiaomi_mimo_moe_pattern),
+            hybrid_stack_spec=xiaomi_mimo_stack_spec,
             position_embedding_type="none",
         )
 
@@ -193,24 +202,24 @@ class MiMoBridge(MegatronModelBridge):
             "initializer_range": "init_method_std",
             "attention_dropout": "attention_dropout",
             "routed_scaling_factor": "moe_router_topk_scaling_factor",
-            "hybrid_layer_pattern": "mimo_swa_pattern",
-            "moe_layer_freq": "mimo_moe_pattern",
-            "swa_num_attention_heads": "mimo_swa_heads",
-            "swa_num_key_value_heads": "mimo_swa_groups",
-            "swa_head_dim": "mimo_swa_head_dim",
-            "v_head_dim": "mimo_value_dim",
-            "swa_v_head_dim": "mimo_swa_value_dim",
-            "partial_rotary_factor": "mimo_rotary_fraction",
-            "rope_theta": "mimo_global_rope_base",
-            "swa_rope_theta": "mimo_swa_rope_base",
-            "sliding_window": "mimo_window",
-            "attention_value_scale": "mimo_value_scale",
-            "add_swa_attention_sink_bias": "mimo_swa_sink",
-            "add_full_attention_sink_bias": "mimo_global_sink",
+            "hybrid_layer_pattern": "xiaomi_mimo_swa_pattern",
+            "moe_layer_freq": "xiaomi_mimo_moe_pattern",
+            "swa_num_attention_heads": "xiaomi_mimo_swa_heads",
+            "swa_num_key_value_heads": "xiaomi_mimo_swa_groups",
+            "swa_head_dim": "xiaomi_mimo_swa_head_dim",
+            "v_head_dim": "xiaomi_mimo_value_dim",
+            "swa_v_head_dim": "xiaomi_mimo_swa_value_dim",
+            "partial_rotary_factor": "xiaomi_mimo_rotary_fraction",
+            "rope_theta": "xiaomi_mimo_global_rope_base",
+            "swa_rope_theta": "xiaomi_mimo_swa_rope_base",
+            "sliding_window": "xiaomi_mimo_window",
+            "attention_value_scale": "xiaomi_mimo_value_scale",
+            "add_swa_attention_sink_bias": "xiaomi_mimo_swa_sink",
+            "add_full_attention_sink_bias": "xiaomi_mimo_global_sink",
         }
         source.update({key: copy.deepcopy(getattr(t, value)) for key, value in fields.items()})
         source.update(
-            num_hidden_layers=len(t.mimo_swa_pattern),
+            num_hidden_layers=len(t.xiaomi_mimo_swa_pattern),
             vocab_size=model_config.vocab_size,
             max_position_embeddings=model_config.seq_length,
             tie_word_embeddings=model_config.share_embeddings_and_output_weights,
@@ -218,11 +227,11 @@ class MiMoBridge(MegatronModelBridge):
         source["rope_parameters"] = {
             **(source.get("rope_parameters") or {}),
             "rope_type": "default",
-            "rope_theta": t.mimo_global_rope_base,
-            "partial_rotary_factor": t.mimo_rotary_fraction,
+            "rope_theta": t.xiaomi_mimo_global_rope_base,
+            "partial_rotary_factor": t.xiaomi_mimo_rotary_fraction,
         }
         source.pop("quantization_config", None)
-        source.pop("mimo_checkpoint_tp_size", None)
+        source.pop("xiaomi_mimo_checkpoint_tp_size", None)
         source["dtype"] = str(model_config.transformer.params_dtype).removeprefix("torch.")
         source["vision_config"] = None
         source["audio_config"] = None
@@ -234,28 +243,28 @@ class MiMoBridge(MegatronModelBridge):
         config_path = path / "config.json"
         config = json.loads(config_path.read_text())
         config.pop("quantization_config", None)
-        config.pop("mimo_checkpoint_tp_size", None)
+        config.pop("xiaomi_mimo_checkpoint_tp_size", None)
         config.update(vision_config=None, audio_config=None, num_nextn_predict_layers=0)
         config_path.write_text(json.dumps(config, indent=2) + "\n")
         # The published remote class does not declare the checkpoint's FP32
         # routing bias. Without a strict loader policy, dtype=BF16 rounds it
         # during reload and changes expert selection. Keep the computation intact.
         modeling_path = path / "modeling_mimo_v2.py"
-        marker = "# MiMo Bridge: preserve checkpoint routing-bias precision."
+        marker = "preserve checkpoint routing-bias precision."
         if not modeling_path.is_file():
             # Config-only exports have no remote modeling code to update.
             return
         source = modeling_path.read_text()
         if marker not in source:
             source += (
-                "\n\n" + marker + "\n"
+                f"\n\n# xiaomi-mimo Bridge: {marker}\n"
                 "MiMoV2Model._keep_in_fp32_modules_strict = {\"e_score_correction_bias\"}\n"
                 "MiMoV2ForCausalLM._keep_in_fp32_modules_strict = {\"e_score_correction_bias\"}\n"
             )
             modeling_path.write_text(source)
 
     def text_only_pretrained(self, hf_pretrained):
-        from megatron.bridge.models.mimo.text_only import select_text_pretrained
+        from megatron.bridge.models.xiaomi_mimo.text_only import select_text_pretrained
 
         return select_text_pretrained(hf_pretrained)
 
@@ -279,10 +288,10 @@ class MiMoBridge(MegatronModelBridge):
             }
         weight = hf_state_dict[hf_param]
         if weight.dtype == torch.float8_e4m3fn and hf_param.endswith("self_attn.qkv_proj.weight"):
-            tp = getattr(self.hf_config, "mimo_checkpoint_tp_size", None)
+            tp = getattr(self.hf_config, "xiaomi_mimo_checkpoint_tp_size", None)
             if tp is None:
                 raise ValueError(
-                    "FP8 MiMo QKV requires source checkpoint TP metadata; use text_only=True."
+                    "FP8 xiaomi-mimo QKV requires source checkpoint TP metadata; use text_only=True."
                 )
             layer = int(hf_param.split(".")[2])
             c = self.hf_config
@@ -295,12 +304,12 @@ class MiMoBridge(MegatronModelBridge):
             qk, value = (c.swa_head_dim, c.swa_v_head_dim) if swa else (c.head_dim, c.v_head_dim)
             if heads % tp or groups % tp or weight.shape[0] % tp:
                 raise ValueError(
-                    "MiMo source TP must divide query and KV heads without replication."
+                    "xiaomi-mimo source TP must divide query and KV heads without replication."
                 )
             sizes = (heads // tp * qk, groups // tp * qk, groups // tp * value)
             scale = hf_state_dict[hf_param + "_scale_inv"]
             if scale.shape[0] % tp:
-                raise ValueError("MiMo QKV scale rows must divide source TP.")
+                raise ValueError("xiaomi-mimo QKV scale rows must divide source TP.")
             # Source storage is [Q0 K0 V0 Q1 K1 V1 ...], with a separate
             # block-128 scale grid per source shard. The HF module expects Q/K/V.
             pieces = [
@@ -311,7 +320,7 @@ class MiMoBridge(MegatronModelBridge):
         if weight.dtype in (torch.uint8, torch.int8):
             scale_key = hf_param + "_scale"
             if scale_key not in hf_state_dict:
-                raise ValueError(f"Packed MiMo weight has no scale: {hf_param}")
+                raise ValueError(f"Packed xiaomi-mimo weight has no scale: {hf_param}")
             return dequantize_mxfp4_e2m1_packed(weight, hf_state_dict[scale_key])
         return weight
 
@@ -330,7 +339,7 @@ class MiMoBridge(MegatronModelBridge):
             qk, value = (c.swa_head_dim, c.swa_v_head_dim) if swa else (c.head_dim, c.v_head_dim)
             mappings.extend(
                 [
-                    MiMoQKVMapping(
+                    XiaomiMiMoQKVMapping(
                         f"{attention}.self_attention.linear_qkv.weight",
                         f"{hf}.self_attn.qkv_proj.weight",
                         heads=heads,

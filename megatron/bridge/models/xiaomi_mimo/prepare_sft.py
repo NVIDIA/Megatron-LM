@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pyarrow.parquet as pq
 
-from megatron.bridge.models.mimo.sft_tokenizer import MiMoMaskedTokenizer
+from megatron.bridge.models.xiaomi_mimo.sft_tokenizer import XiaomiMiMoMaskedTokenizer
 
 
 def main():
@@ -35,7 +35,7 @@ def main():
         raise ValueError("Lengths and counts must be positive")
     if args.sequence_length % args.alignment:
         raise ValueError("Pack length must be aligned")
-    tokenizer = MiMoMaskedTokenizer(args.tokenizer)
+    tokenizer = XiaomiMiMoMaskedTokenizer(args.tokenizer)
     packs, records, messages, entries = [], [], [], []
     physical = 0
     for source in args.parquet:
@@ -111,8 +111,8 @@ def main():
         json.dumps(
             {
                 "library": "sft",
-                "class_path": "megatron.bridge.models.mimo.sft_tokenizer",
-                "class_name": "MiMoSFTTokenizer",
+                "class_path": "megatron.bridge.models.xiaomi_mimo.sft_tokenizer",
+                "class_name": "XiaomiMiMoSFTTokenizer",
             },
             indent=2,
         )

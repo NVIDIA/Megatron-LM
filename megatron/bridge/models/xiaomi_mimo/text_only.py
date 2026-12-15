@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Lazy language-only checkpoint selection for MiMo's flat HF config."""
+"""Lazy language-only checkpoint selection for xiaomi-mimo's flat HF config."""
 
 import copy
 import json
@@ -7,7 +7,7 @@ import json
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
 
 
-class MiMoTextStateSource(SafeTensorsStateSource):
+class XiaomiMiMoTextStateSource(SafeTensorsStateSource):
     """Expose only language tensor keys from the checkpoint."""
 
     def _select_keys(self, key_map: dict[str, str]) -> dict[str, str]:
@@ -17,7 +17,7 @@ class MiMoTextStateSource(SafeTensorsStateSource):
             if key.startswith(("model.embed_tokens.", "model.layers.", "model.norm.", "lm_head."))
         }
         if not selected:
-            raise ValueError("MiMo checkpoint contains no language-model weights.")
+            raise ValueError("xiaomi-mimo checkpoint contains no language-model weights.")
         return selected
 
     def load_tensors(self, keys_to_load):
@@ -39,10 +39,10 @@ def select_text_pretrained(hf_pretrained):
     revision = getattr(selected.config, "_commit_hash", None) or kwargs.get("revision")
     if kwargs.get("subfolder"):
         raise ValueError(
-            "MiMo text-only import requires the model directory itself. "
+            "xiaomi-mimo text-only import requires the model directory itself. "
             "Stage the subfolder locally and pass its path to from_hf_pretrained."
         )
-    source = MiMoTextStateSource(
+    source = XiaomiMiMoTextStateSource(
         selected.model_name_or_path,
         revision=revision,
         hub_kwargs={
@@ -56,7 +56,7 @@ def select_text_pretrained(hf_pretrained):
         metadata = json.loads(index.read_text()).get("metadata", {}) if index.exists() else {}
         source_tp = metadata.get("tp_size")
         if not isinstance(source_tp, int) or source_tp < 1:
-            raise ValueError("Quantized MiMo import requires the index metadata.tp_size.")
-        selected.config.mimo_checkpoint_tp_size = source_tp
+            raise ValueError("Quantized xiaomi-mimo import requires the index metadata.tp_size.")
+        selected.config.xiaomi_mimo_checkpoint_tp_size = source_tp
     selected._state_dict_accessor = StateDict(source)
     return selected

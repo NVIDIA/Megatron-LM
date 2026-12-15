@@ -28,7 +28,6 @@ from megatron.bridge.models.glm.glm53flash.glm53flash_bridge import GLM53FlashBr
 from megatron.bridge.models.gpt_oss.gpt_oss_bridge import GPTOSSBridge
 from megatron.bridge.models.kimi.kimi_k3.kimi_k3_bridge import KimiK3Bridge
 from megatron.bridge.models.llama.llama_bridge import LlamaBridge
-from megatron.bridge.models.mimo.mimo_bridge import MiMoBridge
 from megatron.bridge.models.minicpmo.minicpmo_bridge import MiniCPMOBridge
 from megatron.bridge.models.minimax.minimax_m3.minimax_m3_bridge import MiniMaxM3Bridge
 from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
@@ -49,6 +48,7 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import (
 from megatron.bridge.models.qwen.qwen35.qwen35_bridge import Qwen35Bridge, Qwen35MoEBridge
 from megatron.bridge.models.qwen.qwen35.qwen35_vl_bridge import Qwen35VLBridge, Qwen35VLMoEBridge
 from megatron.bridge.models.sarvam import SarvamMLABridge, SarvamMoEBridge
+from megatron.bridge.models.xiaomi_mimo.xiaomi_mimo_bridge import XiaomiMiMoBridge
 
 # isort: split
 from packaging.version import Version as _Version

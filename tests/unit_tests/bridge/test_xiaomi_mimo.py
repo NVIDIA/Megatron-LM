@@ -8,10 +8,13 @@ import torch
 from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
-from megatron.bridge.models.mimo.mimo_bridge import MiMoBridge, MiMoQKVMapping
-from megatron.bridge.models.mimo.mimo_config import MiMoModelConfig
-from megatron.bridge.models.mimo.modeling.attention import MiMoAttention
-from megatron.bridge.models.mimo.text_only import MiMoTextStateSource
+from megatron.bridge.models.xiaomi_mimo.modeling.attention import XiaomiMiMoAttention
+from megatron.bridge.models.xiaomi_mimo.text_only import XiaomiMiMoTextStateSource
+from megatron.bridge.models.xiaomi_mimo.xiaomi_mimo_bridge import (
+    XiaomiMiMoBridge,
+    XiaomiMiMoQKVMapping,
+)
+from megatron.bridge.models.xiaomi_mimo.xiaomi_mimo_config import XiaomiMiMoModelConfig
 
 pytestmark = pytest.mark.unit
 
@@ -51,7 +54,7 @@ def model_config():
         max_position_embeddings=256,
         tie_word_embeddings=False,
     )
-    return MiMoBridge().hf_config_to_model_config(source)
+    return XiaomiMiMoBridge().hf_config_to_model_config(source)
 
 
 def test_hybrid_pp_schedule_and_config_serialization():
@@ -70,11 +73,11 @@ def test_hybrid_pp_schedule_and_config_serialization():
         "p2p",
         "p2p",
     ]
-    restored = MiMoModelConfig.from_dict(config.as_dict())
+    restored = XiaomiMiMoModelConfig.from_dict(config.as_dict())
     restored.finalize()
-    assert restored.transformer.mimo_swa_pattern == [0, 1, 1, 0]
+    assert restored.transformer.xiaomi_mimo_swa_pattern == [0, 1, 1, 0]
     assert restored.hybrid_stack_spec is config.hybrid_stack_spec
-    exported = MiMoBridge.megatron_to_hf_config(restored)
+    exported = XiaomiMiMoBridge.megatron_to_hf_config(restored)
     assert exported["num_hidden_layers"] == 4
     assert exported["hybrid_layer_pattern"] == [0, 1, 1, 0]
 
@@ -88,7 +91,7 @@ def test_reject_tp2_cp8_before_allocating_model():
 
 
 def test_asymmetric_qkv_group_order():
-    mapping = MiMoQKVMapping("qkv", "qkv", heads=4, groups=2, qk_dim=2, v_dim=1)
+    mapping = XiaomiMiMoQKVMapping("qkv", "qkv", heads=4, groups=2, qk_dim=2, v_dim=1)
     hf = torch.arange(14).reshape(14, 1)
     expected = torch.tensor([0, 1, 2, 3, 8, 9, 12, 4, 5, 6, 7, 10, 11, 13]).reshape(14, 1)
     torch.testing.assert_close(mapping.interleave(hf), expected)
@@ -98,9 +101,9 @@ def test_asymmetric_qkv_group_order():
 
 
 def test_fp8_source_shards_have_independent_padded_scale_grids():
-    bridge = MiMoBridge()
+    bridge = XiaomiMiMoBridge()
     bridge.hf_config = SimpleNamespace(
-        mimo_checkpoint_tp_size=2,
+        xiaomi_mimo_checkpoint_tp_size=2,
         hybrid_layer_pattern=[0],
         num_attention_heads=4,
         num_key_value_heads=2,
@@ -131,7 +134,7 @@ def test_fp8_source_shards_have_independent_padded_scale_grids():
 
 
 def test_mxfp4_expert_nibbles_and_scales():
-    bridge = MiMoBridge()
+    bridge = XiaomiMiMoBridge()
     name = "model.layers.1.mlp.experts.0.gate_proj.weight"
     # E2M1 codes 1 and 2 represent 0.5 and 1; E8M0 byte128 represents scale2.
     actual = bridge.maybe_modify_loaded_hf_weight(
@@ -147,14 +150,14 @@ def test_mxfp4_expert_nibbles_and_scales():
 
 def test_incremental_import_declares_mxfp4_scale_dependency():
     name = "model.layers.1.mlp.experts.0.gate_proj.weight"
-    assert MiMoBridge.get_hf_import_param_names(name, {name, name + "_scale"}) == (
+    assert XiaomiMiMoBridge.get_hf_import_param_names(name, {name, name + "_scale"}) == (
         name,
         name + "_scale",
     )
 
 
 def test_attention_flops_use_this_layer_geometry():
-    attention = MiMoAttention.__new__(MiMoAttention)
+    attention = XiaomiMiMoAttention.__new__(XiaomiMiMoAttention)
     torch.nn.Module.__init__(attention)
     attention.config = SimpleNamespace(
         num_attention_heads=64, num_query_groups=4, hidden_size=4096, window_size=None
@@ -173,7 +176,7 @@ def test_bf16_export_preserves_fp32_routing_bias():
     name = "model.layers.1.mlp.gate.e_score_correction_bias"
     bias = torch.tensor([12.007295608520508, 12.00866413116455], dtype=torch.float32)
     assert bias.bfloat16()[0] == bias.bfloat16()[1]
-    converted = MiMoBridge._cast_export_weight_dtype(
+    converted = XiaomiMiMoBridge._cast_export_weight_dtype(
         {name: bias, "model.layers.1.mlp.gate.weight": torch.ones(2, 4)}, torch.bfloat16
     )
     assert converted[name].dtype == torch.float32
@@ -184,7 +187,7 @@ def test_bf16_export_preserves_fp32_routing_bias():
 def test_text_source_reuses_projection_and_excludes_vision(tmp_path):
     text, vision = "model.layers.0.weight", "vision_encoder.weight"
     save_file({text: torch.ones(2), vision: torch.zeros(3)}, tmp_path / "model.safetensors")
-    source = MiMoTextStateSource(tmp_path)
+    source = XiaomiMiMoTextStateSource(tmp_path)
     assert source.get_all_keys() == [text]
     assert source.key_to_filename_map is source.key_to_filename_map
     torch.testing.assert_close(source.load_tensors([text])[text], torch.ones(2))
@@ -195,11 +198,11 @@ def test_text_source_reuses_projection_and_excludes_vision(tmp_path):
 def test_export_reflects_native_rotary_and_router_overrides():
     config = model_config()
     t = config.transformer
-    t.mimo_global_rope_base = 20000.0
-    t.mimo_rotary_fraction = 0.5
+    t.xiaomi_mimo_global_rope_base = 20000.0
+    t.xiaomi_mimo_rotary_fraction = 0.5
     t.moe_router_topk_scaling_factor = 1.5
     t.attention_dropout = 0.1
-    exported = MiMoBridge.megatron_to_hf_config(config)
+    exported = XiaomiMiMoBridge.megatron_to_hf_config(config)
     assert exported["rope_parameters"]["rope_theta"] == exported["rope_theta"] == 20000.0
     assert (
         exported["rope_parameters"]["partial_rotary_factor"]

@@ -1,9 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Early, unoptimized 128k THD text SFT with native checkpoint resume.
 
-Required environment: MIMO_HF_PATH (staged HF source), MIMO_SFT_DATA (prepared
-JSONL), MIMO_TOKENIZER_PATH, MIMO_TOKENIZER_METADATA, and MIMO_RUN_DIR.
-MIMO_RESUME selects an existing native training checkpoint. All large inputs,
+Required environment: XIAOMI_MIMO_HF_PATH (staged HF source), XIAOMI_MIMO_SFT_DATA (prepared
+JSONL), XIAOMI_MIMO_TOKENIZER_PATH, XIAOMI_MIMO_TOKENIZER_METADATA, and XIAOMI_MIMO_RUN_DIR.
+XIAOMI_MIMO_RESUME selects an existing native training checkpoint. All large inputs,
 outputs and temporary storage belong on the training cluster.
 """
 
@@ -21,9 +21,9 @@ from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 
 def sft_config() -> PretrainConfigContainer:
     """Build a TP1/PP4/CP8/EP16 recipe for 64 GPUs; performance is unqualified."""
-    source = os.environ["MIMO_HF_PATH"]
-    output = Path(os.environ["MIMO_RUN_DIR"])
-    resume = os.environ.get("MIMO_RESUME")
+    source = os.environ["XIAOMI_MIMO_HF_PATH"]
+    output = Path(os.environ["XIAOMI_MIMO_RUN_DIR"])
+    resume = os.environ.get("XIAOMI_MIMO_RESUME")
     bridge = AutoBridge.from_hf_pretrained(
         source, trust_remote_code=True, text_only=True, local_files_only=True
     )
@@ -73,7 +73,7 @@ def sft_config() -> PretrainConfigContainer:
     cfg.data.dataset = SFTDatasetConfig(
         random_seed=1234,
         sequence_length=131072,
-        blend=([os.environ["MIMO_SFT_DATA"]], None),
+        blend=([os.environ["XIAOMI_MIMO_SFT_DATA"]], None),
         split="1,0,0",
         reset_attention_mask=False,
         reset_position_ids=False,
@@ -86,8 +86,8 @@ def sft_config() -> PretrainConfigContainer:
     # Preserve checkpoint rows, including source padding beyond tokenizer IDs.
     cfg.tokenizer.padded_vocab_size = cfg.model.vocab_size
     cfg.tokenizer.sft_tokenizer_prompt_format = "default"
-    cfg.tokenizer.tokenizer_model = os.environ["MIMO_TOKENIZER_PATH"]
-    cfg.tokenizer.metadata_path = os.environ["MIMO_TOKENIZER_METADATA"]
+    cfg.tokenizer.tokenizer_model = os.environ["XIAOMI_MIMO_TOKENIZER_PATH"]
+    cfg.tokenizer.metadata_path = os.environ["XIAOMI_MIMO_TOKENIZER_METADATA"]
     cfg.checkpoint.load = resume
     cfg.checkpoint.exit_on_missing_checkpoint = bool(resume)
     cfg.checkpoint.pretrained_checkpoint = None

@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Reproducible native-HF comparison for the MiMo text bridge.
+"""Reproducible native-HF comparison for the xiaomi-mimo text bridge.
 
 Run inside a GPU allocation. ``prepare`` downloads only pinned Python/config
 files and writes a small BF16 proxy; it never downloads pretrained weights.
@@ -81,9 +81,9 @@ def prepare(path):
         eos_token="<eos>",
         unk_token="<unk>",
     ).save_pretrained(path)
-    from megatron.bridge.models.mimo.mimo_bridge import MiMoBridge
+    from megatron.bridge.models.xiaomi_mimo.xiaomi_mimo_bridge import XiaomiMiMoBridge
 
-    MiMoBridge().postprocess_hf_export_artifacts(path)
+    XiaomiMiMoBridge().postprocess_hf_export_artifacts(path)
     print(json.dumps({"proxy_bytes": size, "source": SOURCE, "revision": REVISION}), flush=True)
 
 
@@ -177,7 +177,10 @@ def compare(args):
     masks = {}
     for kind, allowed in (
         ("full_attention", distance >= 0),
-        ("sliding_window_attention", (distance >= 0) & (distance < config.transformer.mimo_window)),
+        (
+            "sliding_window_attention",
+            (distance >= 0) & (distance < config.transformer.xiaomi_mimo_window),
+        ),
     ):
         masks[kind] = torch.zeros_like(distance, dtype=torch.bfloat16).masked_fill(
             ~allowed, torch.finfo(torch.bfloat16).min

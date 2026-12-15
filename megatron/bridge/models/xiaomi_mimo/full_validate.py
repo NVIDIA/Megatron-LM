@@ -8,7 +8,7 @@ import os
 import shutil
 from pathlib import Path
 
-from megatron.bridge.models.mimo.validate import REVISION, SOURCE
+from megatron.bridge.models.xiaomi_mimo.validate import REVISION, SOURCE
 
 
 def stage(path):
@@ -73,9 +73,9 @@ def megatron(args):
     if int(os.environ["RANK"]) == 0 and not args.skip_export:
         from safetensors import safe_open
 
-        from megatron.bridge.models.mimo.text_only import MiMoTextStateSource
+        from megatron.bridge.models.xiaomi_mimo.text_only import XiaomiMiMoTextStateSource
 
-        source = MiMoTextStateSource(args.path)
+        source = XiaomiMiMoTextStateSource(args.path)
         index = source.key_to_filename_map
         expected = 0
         for filename in sorted(set(index.values())):
@@ -139,14 +139,14 @@ def megatron(args):
         torch.save(tokens.cpu(), token_file)
 
     if args.capture_layers:
-        from megatron.bridge.models.mimo.diagnose import capture_megatron
+        from megatron.bridge.models.xiaomi_mimo.diagnose import capture_megatron
 
         capture_megatron(models, groups, selected, output, args.tp)
 
     replay = None
     mode = "megatron"
     if args.router_reference:
-        from megatron.bridge.models.mimo.router_validate import RouterReplay
+        from megatron.bridge.models.xiaomi_mimo.router_validate import RouterReplay
 
         replay = RouterReplay(models, groups, selected, args.router_reference, tokens)
 
@@ -235,7 +235,7 @@ def reference(args):
             ~allowed, torch.finfo(torch.bfloat16).min
         )[None, None]
     if args.capture_layers:
-        from megatron.bridge.models.mimo.diagnose import diagnose_reference
+        from megatron.bridge.models.xiaomi_mimo.diagnose import diagnose_reference
 
         return diagnose_reference(model, tokens, masks, output, args.cp)
     with torch.no_grad():

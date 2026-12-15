@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Forward-only HF router-output replay for MiMo numerical validation."""
+"""Forward-only HF router-output replay for xiaomi-mimo numerical validation."""
 
 import argparse
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from megatron.bridge.models.mimo.diagnose import metrics
+from megatron.bridge.models.xiaomi_mimo.diagnose import metrics
 
 
 def capture_reference(path, output, tokens_path=None, seq_length=256):

@@ -19,19 +19,21 @@ from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.spec_utils import ModuleSpec
 
 
-class MiMoAttention(MegatronModule):
+class XiaomiMiMoAttention(MegatronModule):
     """Compose existing TE projections, RoPE, and cuDNN attention for text training."""
 
     def __init__(self, config, layer_number, pg_collection, **kwargs):
         local = copy.deepcopy(config)
         index = (layer_number - 1) // 2
-        swa = bool(config.mimo_swa_pattern[index])
-        local.num_attention_heads = config.mimo_swa_heads if swa else config.num_attention_heads
-        local.num_query_groups = config.mimo_swa_groups if swa else config.num_query_groups
-        local.kv_channels = config.mimo_swa_head_dim if swa else config.kv_channels
-        local.window_size = (config.mimo_window - 1, 0) if swa else None
+        swa = bool(config.xiaomi_mimo_swa_pattern[index])
+        local.num_attention_heads = (
+            config.xiaomi_mimo_swa_heads if swa else config.num_attention_heads
+        )
+        local.num_query_groups = config.xiaomi_mimo_swa_groups if swa else config.num_query_groups
+        local.kv_channels = config.xiaomi_mimo_swa_head_dim if swa else config.kv_channels
+        local.window_size = (config.xiaomi_mimo_window - 1, 0) if swa else None
         local.window_attn_skip_freq = None
-        sink = config.mimo_swa_sink if swa else config.mimo_global_sink
+        sink = config.xiaomi_mimo_swa_sink if swa else config.xiaomi_mimo_global_sink
         local.softmax_type = "learnable" if sink else "vanilla"
         local.softmax_scale = local.kv_channels**-0.5
         super().__init__(config=local)
@@ -42,8 +44,8 @@ class MiMoAttention(MegatronModule):
         self.groups = local.num_query_groups // tp
         self.heads_per_group = local.num_attention_heads // local.num_query_groups
         self.qk_dim = local.kv_channels
-        self.v_dim = config.mimo_swa_value_dim if swa else config.mimo_value_dim
-        self.value_scale = config.mimo_value_scale
+        self.v_dim = config.xiaomi_mimo_swa_value_dim if swa else config.xiaomi_mimo_value_dim
+        self.value_scale = config.xiaomi_mimo_value_scale
         qkv_width = local.num_attention_heads * self.qk_dim + local.num_query_groups * (
             self.qk_dim + self.v_dim
         )
@@ -88,8 +90,10 @@ class MiMoAttention(MegatronModule):
         )
         self.rotary = RotaryEmbedding(
             self.qk_dim,
-            config.mimo_rotary_fraction,
-            rotary_base=config.mimo_swa_rope_base if swa else config.mimo_global_rope_base,
+            config.xiaomi_mimo_rotary_fraction,
+            rotary_base=(
+                config.xiaomi_mimo_swa_rope_base if swa else config.xiaomi_mimo_global_rope_base
+            ),
             use_cpu_initialization=config.use_cpu_initialization,
             cp_group=pg_collection.cp,
         )
@@ -107,11 +111,11 @@ class MiMoAttention(MegatronModule):
         """Run independent dense or packed sequences using the same attention math."""
         if inference_context is not None or attention_bias is not None:
             raise ValueError(
-                "MiMo training does not support cached decoding or an additive attention bias."
+                "xiaomi-mimo training does not support cached decoding or an additive attention bias."
             )
         packed = packed_seq_params is not None
         if packed and packed_seq_params.qkv_format != "thd":
-            raise ValueError("MiMo packed sequence metadata must use THD format.")
+            raise ValueError("xiaomi-mimo packed sequence metadata must use THD format.")
         qkv, _ = self.linear_qkv(hidden_states)
         seq, batch = qkv.shape[:2]
         qkv = qkv.view(seq, batch, self.groups, -1)
@@ -124,7 +128,7 @@ class MiMoAttention(MegatronModule):
             if batch != 1:
                 raise ValueError("THD uses a singleton batch dimension.")
             if packed_seq_params.cp_group is not None and packed_seq_params.cp_group != cp:
-                raise ValueError("MiMo currently requires the configured static CP group.")
+                raise ValueError("xiaomi-mimo currently requires the configured static CP group.")
             cu_q = packed_seq_params.cu_seqlens_q_padded
             cu_k = packed_seq_params.cu_seqlens_kv_padded
             if cu_q is None:
@@ -171,10 +175,10 @@ class MiMoAttention(MegatronModule):
         return flops * (3 if include_backward else 1)
 
 
-def mimo_stack_spec(config=None):
+def xiaomi_mimo_stack_spec(config=None):
     """Use stock Hybrid FFNs/MoE and replace only the attention composition."""
     spec = copy.deepcopy(hybrid_stack_spec)
     layer = spec.submodules.attention_layer.submodules
     layer.input_layernorm = TENorm
-    layer.self_attention = ModuleSpec(module=MiMoAttention)
+    layer.self_attention = ModuleSpec(module=XiaomiMiMoAttention)
     return spec

@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Replay and independent torch comparison for MiMo's TE attention combination."""
+"""Replay and independent torch comparison for xiaomi-mimo's TE attention combination."""
 
 import pytest
 import torch
@@ -14,7 +14,7 @@ DotProductAttention = pytest.importorskip("transformer_engine.pytorch").DotProdu
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
-    reason="MiMo asymmetric QK/V requires cuDNN fused attention on SM90 or newer",
+    reason="xiaomi-mimo asymmetric QK/V requires cuDNN fused attention on SM90 or newer",
 )
 
 
@@ -67,7 +67,7 @@ def test_asymmetric_attention_replay_and_torch_reference(sink, packed, monkeypat
             (q, k, v),
             grad_outputs={"out": upstream},
             contention=True,
-            what=f"MiMo attention sink={sink}",
+            what=f"xiaomi-mimo attention sink={sink}",
         )
         actual = forward(q, k, v)
         actual_grads = torch.autograd.grad(actual, (q, k, v), upstream)

@@ -1,8 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Early, unoptimized BSHD pretraining from a converted MiMo text checkpoint.
+"""Early, unoptimized BSHD pretraining from a converted xiaomi-mimo text checkpoint.
 
-Set MIMO_HF_PATH to its HF config directory, MIMO_CHECKPOINT to the converted
-Megatron checkpoint and MIMO_RUN_DIR to an output directory before launching.
+Set XIAOMI_MIMO_HF_PATH to its HF config directory, XIAOMI_MIMO_CHECKPOINT to the converted
+Megatron checkpoint and XIAOMI_MIMO_RUN_DIR to an output directory before launching.
 This eight-GPU recipe uses synthetic text for basic training verification.
 Replace data and tokenizer together for a real pretraining workload.
 """
@@ -20,7 +20,8 @@ from megatron.training.config import PretrainConfigContainer
 def pretrain_config() -> PretrainConfigContainer:
     """Return an early, unoptimized TP2/PP2/CP2/EP2 recipe."""
     source, checkpoint, output = (
-        os.environ[key] for key in ("MIMO_HF_PATH", "MIMO_CHECKPOINT", "MIMO_RUN_DIR")
+        os.environ[key]
+        for key in ("XIAOMI_MIMO_HF_PATH", "XIAOMI_MIMO_CHECKPOINT", "XIAOMI_MIMO_RUN_DIR")
     )
     cfg = _pretrain_common()
     cfg.model = AutoBridge.from_hf_pretrained(

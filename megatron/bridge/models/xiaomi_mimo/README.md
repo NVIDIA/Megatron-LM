@@ -1,9 +1,12 @@
-# MiMo V2.6 Flash RL text backbone
+# xiaomi-mimo V2.6 Flash RL text backbone
 
 Early, unoptimized support for
 [`XiaomiMiMo/MiMo-V2.6-Flash-RL`](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL/tree/9ab15d2b55a7c40b0886b26ca22ef3b52f1d9f92).
+In Megatron-LM, `xiaomi-mimo` names this Xiaomi model family.
+Megatron MiMo is the multimodal training framework under `megatron/core/models/mimo`.
+
 This implementation uses `HybridModel` and the shared Hybrid Builder with
-`MiMoModelConfig`. Model-specific computation stays in this directory.
+`XiaomiMiMoModelConfig`. Model-specific computation stays in this directory.
 
 The selected scope is the language backbone with BSHD and packed THD training. Vision, audio, MTP/speculative
 decoding, cached generation, virtual pipeline parallelism,
@@ -31,7 +34,7 @@ initially 1; EP uses the standard all-to-all dispatcher and grouped experts.
 backward. Sliding attention uses an upper bound for the number of attended
 pairs; elementwise RoPE, softmax, and value scaling are omitted. Use the
 model's estimator for this architecture; the legacy config-only training
-throughput estimator assumes standard attention and is not MiMo-specific.
+throughput estimator assumes standard attention and is not xiaomi-mimo-specific.
 
 ## Conversion
 
@@ -51,8 +54,8 @@ config.transformer.context_parallel_size = 2
 config.transformer.expert_model_parallel_size = 4
 config.transformer.sequence_parallel = True
 models = bridge.get_model(config, wrap_with_ddp=False)
-bridge.save_hf_pretrained(models, "/cluster/outputs/mimo-bf16", weight_dtype=torch.bfloat16)
-bridge.save_megatron_model(models, "/cluster/outputs/mimo-megatron")
+bridge.save_hf_pretrained(models, "/cluster/outputs/xiaomi-mimo-bf16", weight_dtype=torch.bfloat16)
+bridge.save_megatron_model(models, "/cluster/outputs/xiaomi-mimo-megatron")
 ```
 
 Run this collectively on the configured ranks. Plan storage before conversion:
@@ -85,9 +88,9 @@ not a minimum-version guarantee. Force the intended backend:
 ```bash
 export NVTE_FLASH_ATTN=0 NVTE_FUSED_ATTN=1 NVTE_UNFUSED_ATTN=0
 export NVTE_ALLOW_NONDETERMINISTIC_ALGO=1
-python megatron/bridge/models/mimo/validate.py prepare /cluster/inputs/mimo-proxy
-torchrun --standalone --nproc-per-node=4 megatron/bridge/models/mimo/validate.py \
-  compare /cluster/inputs/mimo-proxy --tp 2 --cp 2
+python megatron/bridge/models/xiaomi_mimo/validate.py prepare /cluster/inputs/xiaomi-mimo-proxy
+torchrun --standalone --nproc-per-node=4 megatron/bridge/models/xiaomi_mimo/validate.py \
+  compare /cluster/inputs/xiaomi-mimo-proxy --tp 2 --cp 2
 ```
 
 `prepare` downloads only pinned source/config files and creates an explicitly
@@ -139,12 +142,12 @@ memory for the BF16 text backbone. The HF device-map loader requires
 `accelerate` in that environment:
 
 ```bash
-python megatron/bridge/models/mimo/full_validate.py stage /cluster/inputs/mimo-full
+python megatron/bridge/models/xiaomi_mimo/full_validate.py stage /cluster/inputs/xiaomi-mimo-full
 # Supply the torchrun rendezvous arguments appropriate for the allocation.
-torchrun --nproc-per-node=8 megatron/bridge/models/mimo/full_validate.py \
-  megatron /cluster/inputs/mimo-full --output /cluster/outputs/mimo-full-check
-python megatron/bridge/models/mimo/full_validate.py \
-  reference /cluster/outputs/mimo-full-check/hf --output /cluster/outputs/mimo-full-check
+torchrun --nproc-per-node=8 megatron/bridge/models/xiaomi_mimo/full_validate.py \
+  megatron /cluster/inputs/xiaomi-mimo-full --output /cluster/outputs/xiaomi-mimo-full-check
+python megatron/bridge/models/xiaomi_mimo/full_validate.py \
+  reference /cluster/outputs/xiaomi-mimo-full-check/hf --output /cluster/outputs/xiaomi-mimo-full-check
 ```
 
 This comparison uses the native HF implementation loaded from the plain BF16
@@ -185,15 +188,15 @@ remain Megatron computations. This is a forward-only diagnostic, not router
 or backward correctness coverage.
 
 ```bash
-python -m megatron.bridge.models.mimo.router_validate capture \
-  --path /cluster/inputs/mimo-hf --output /cluster/outputs/router-check \
+python -m megatron.bridge.models.xiaomi_mimo.router_validate capture \
+  --path /cluster/inputs/xiaomi-mimo-hf --output /cluster/outputs/router-check \
   --tokens /cluster/inputs/tokens.pt
 # Supply the allocation's multi-node torchrun arguments.
-torchrun --nproc-per-node=8 megatron/bridge/models/mimo/full_validate.py \
-  megatron /cluster/inputs/mimo-hf --output /cluster/outputs/router-check \
+torchrun --nproc-per-node=8 megatron/bridge/models/xiaomi_mimo/full_validate.py \
+  megatron /cluster/inputs/xiaomi-mimo-hf --output /cluster/outputs/router-check \
   --router-reference /cluster/outputs/router-check --skip-export \
   --tp 2 --pp 2 --cp 2 --ep 4
-python -m megatron.bridge.models.mimo.router_validate compare \
+python -m megatron.bridge.models.xiaomi_mimo.router_validate compare \
   --output /cluster/outputs/router-check --cp 2
 ```
 
@@ -229,7 +232,7 @@ selected arithmetic inside the diagnostic process.
 
 ```bash
 torchrun --standalone --nproc-per-node=1 \
-  megatron/bridge/models/mimo/proxy_diagnose.py /cluster/inputs/proxy-v4 \
+  megatron/bridge/models/xiaomi_mimo/proxy_diagnose.py /cluster/inputs/proxy-v4 \
   --output /cluster/outputs/proxy-components
 ```
 
@@ -279,11 +282,11 @@ reproduce the proxy check. Supply the converted proxy checkpoint and matching
 HF config, then launch on eight GPUs:
 
 ```bash
-export MIMO_HF_PATH=/cluster/inputs/mimo-hf
-export MIMO_CHECKPOINT=/cluster/inputs/mimo-megatron
-export MIMO_RUN_DIR=/cluster/outputs/mimo-training
+export XIAOMI_MIMO_HF_PATH=/cluster/inputs/xiaomi-mimo-hf
+export XIAOMI_MIMO_CHECKPOINT=/cluster/inputs/xiaomi-mimo-megatron
+export XIAOMI_MIMO_RUN_DIR=/cluster/outputs/xiaomi-mimo-training
 torchrun --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \
-  --recipe megatron.bridge.models.mimo.recipe:pretrain_config
+  --recipe megatron.bridge.models.xiaomi_mimo.recipe:pretrain_config
 ```
 
 For a 20-step verification, use the shared Step 4 runner from the
@@ -294,11 +297,11 @@ for the four-layer proxy.
 
 ```bash
 torchrun --standalone --nproc-per-node=8 "$SKILL_SCRIPTS/verify_training.py" run \
-  --recipe megatron.bridge.models.mimo.recipe:pretrain_config \
-  --checkpoint "$MIMO_CHECKPOINT" --output "$MIMO_RUN_DIR" \
+  --recipe megatron.bridge.models.xiaomi_mimo.recipe:pretrain_config \
+  --checkpoint "$XIAOMI_MIMO_CHECKPOINT" --output "$XIAOMI_MIMO_RUN_DIR" \
   --steps 20 --global-batch-size 8 --checkpoint-budget-gb 2 \
   --initial-loss-min 5.738325 --initial-loss-max 6.738325 scheduler.lr_decay_iters=20
-python "$SKILL_SCRIPTS/verify_training.py" check --output "$MIMO_RUN_DIR"
+python "$SKILL_SCRIPTS/verify_training.py" check --output "$XIAOMI_MIMO_RUN_DIR"
 ```
 
 The verification requires every iteration, finite positive gradient norms, no NaN
@@ -406,7 +409,7 @@ trajectory IDs, truncation, real tokens, and supervised-token counts. The
 model-owned tokenizer preserves native rendered text while supervising assistant
 messages, including reasoning and tool calls; system, user, tool replies, and
 padding are excluded from targets. Do not reuse the dataset's Qwen-tokenized
-subset for MiMo.
+subset for xiaomi-mimo.
 
 The bounded verification sample uses revision
 `060fca96cf723b2ebab3181e9e59fafd273df3cb`, raw `filtered_reward1` shard 0/224,
@@ -415,25 +418,25 @@ and deterministic longest-raw-message-first selection. Its eight packs contain
 individual example is 96751 tokens. This is 128k packed SFT, not a claim of a
 single 128k example or full-dataset convergence.
 
-Prepare data on the training cluster with the staged MiMo tokenizer:
+Prepare data on the training cluster with the staged xiaomi-mimo tokenizer:
 
 ```bash
-python -m megatron.bridge.models.mimo.prepare_sft \
+python -m megatron.bridge.models.xiaomi_mimo.prepare_sft \
   --parquet "$RAW_CODERFORGE_PARQUET" \
   --source-revision 060fca96cf723b2ebab3181e9e59fafd273df3cb \
-  --tokenizer "$MIMO_HF_PATH" --output "$PREPARED_DATA" \
+  --tokenizer "$XIAOMI_MIMO_HF_PATH" --output "$PREPARED_DATA" \
   --sequence-length 131072 --alignment 16 --packs 8 --longest-first
-export MIMO_SFT_DATA="$PREPARED_DATA/train.jsonl"
-export MIMO_TOKENIZER_PATH="$MIMO_HF_PATH"
-export MIMO_TOKENIZER_METADATA="$PREPARED_DATA/tokenizer-metadata.json"
-# Set MIMO_RUN_DIR to a fresh cluster output directory.
+export XIAOMI_MIMO_SFT_DATA="$PREPARED_DATA/train.jsonl"
+export XIAOMI_MIMO_TOKENIZER_PATH="$XIAOMI_MIMO_HF_PATH"
+export XIAOMI_MIMO_TOKENIZER_METADATA="$PREPARED_DATA/tokenizer-metadata.json"
+# Set XIAOMI_MIMO_RUN_DIR to a fresh cluster output directory.
 torchrun --nnodes=16 --nproc-per-node=4 --node-rank="$NODE_RANK" \
   --rdzv-backend=c10d --rdzv-endpoint="$MASTER_ADDR:29500" \
   --rdzv-id="$RUN_ID" examples/bridge/recipes/run_recipe.py \
-  --recipe megatron.bridge.models.mimo.sft_recipe:sft_config
+  --recipe megatron.bridge.models.xiaomi_mimo.sft_recipe:sft_config
 ```
 
-For normal resume, set `MIMO_RESUME` to the native checkpoint directory and keep
+For normal resume, set `XIAOMI_MIMO_RESUME` to the native checkpoint directory and keep
 the same final training horizon, scheduler and data stream. Use the [model-support skill](https://github.com/NVIDIA/Megatron-LM/pull/10446)
 runner `$SKILL_SCRIPTS/verify_resume.py` for the recorded
 control/interrupted/resumed comparison; `train.exit_interval=4` stops the
