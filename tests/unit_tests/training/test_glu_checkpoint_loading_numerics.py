@@ -532,7 +532,7 @@ def test_canonical_checkpoint_matches_interleaved_ddp(
         # Reproduce the pre-fix behavior using the same real checkpoint loader and model.
         with monkeypatch.context() as missing_conversion:
             missing_conversion.setattr(
-                checkpointing, "prepare_glu_checkpoint_for_load", lambda state, args: state
+                checkpointing, "prepare_glu_checkpoint_for_load", lambda state, args, **_: state
             )
             sync_checkpoint_config(get_args())
             checkpointing.load_checkpoint(model, optimizer, scheduler, strict=True)
