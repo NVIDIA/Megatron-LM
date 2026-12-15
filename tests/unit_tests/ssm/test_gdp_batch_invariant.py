@@ -16,6 +16,7 @@ from megatron.core.tensor_parallel.inference_layers import (
     InferenceRowParallelLinear,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.attention import HAVE_FA4
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     disable_batch_invariant_mode,
     enable_batch_invariant_mode,
@@ -75,7 +76,8 @@ def _make_canonical_mixer(
         batch_invariant_mode=True,
         batch_invariant_backend="te_native",
         attention_backend=AttnBackend.flash,
-        flash_attention_version=4 if torch.cuda.get_device_capability()[0] >= 10 else 3,
+        # Hopper can also use FA4, and the test image may not include FA3.
+        flash_attention_version=4 if HAVE_FA4 else 3,
         attention_dropout=0.0,
         hidden_dropout=0.0,
     )
