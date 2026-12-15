@@ -10,7 +10,7 @@ from safetensors.torch import load_file, save_file
 from transformers import GptOssConfig
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion import modelopt_utils
+from megatron.bridge.conversion import modelopt_utils
 
 
 def test_config_only_streams_shards(tmp_path, monkeypatch):
@@ -74,7 +74,7 @@ def test_config_only_drains_after_write_error(tmp_path, monkeypatch):
         raise OSError("test write failure")
 
     monkeypatch.setattr(safetensors.torch, "save_file", fail)
-    with pytest.raises(RuntimeError, match="test write failure"):
+    with pytest.raises(OSError, match="test write failure"):
         bridge.save_hf_weights([torch.nn.Linear(1, 1)], tmp_path, show_progress=False)
     assert converted == list(range(5))
     assert {f.name for f in tmp_path.iterdir()} == {"model.safetensors"}
