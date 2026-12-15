@@ -35,26 +35,13 @@ def _owned(weights) -> slice:
 
 
 def _check_supported(weights) -> None:
-    """Reject runtime layouts the whole-matrix layout does not implement yet.
-
-    Configuration-only requirements are checked in ``TransformerConfig``; these depend on
-    the process groups and expert shapes.
-    """
-    group = weights[0].group
-    if len(weights) % group.size():
-        raise ValueError(
-            f"whole_matrix needs local experts ({len(weights)}) divisible by "
-            f"the EGTP size ({group.size()})"
-        )
-    rows, cols = weights[0]._unsharded_shape
-    if rows % 32 or cols % 32:
-        raise ValueError("whole_matrix MXFP8 matrix dimensions must be multiples of 32")
+    """Check runtime storage support; layout constraints are checked in TransformerConfig."""
     if any(getattr(weight, "_gtp_gather_quantizer", None) is None for weight in weights):
         raise ValueError("whole_matrix requires native MXFP8 grouped expert parameters")
 
 
 @torch.no_grad()
-def convert_to_whole_matrix(module) -> None:
+def initialize_whole_matrix_storage(module) -> None:
     """Replace a grouped module's initialized row shards with whole-matrix storage.
 
     Runs once, after TE has initialized the row shards, so initial values and RNG use

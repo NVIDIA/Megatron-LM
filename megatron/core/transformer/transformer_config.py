@@ -2229,49 +2229,67 @@ class TransformerConfig(ModelParallelConfig):
             return None
         return math.lcm(self.tensor_model_parallel_size, self.batch_invariant_peer_tp_size)
 
+    def _validate_whole_matrix_storage(self) -> None:
+        """Validate whole-matrix storage before model construction allocates weights."""
+        if self.expert_gtp_storage_placement != "whole_matrix":
+            return
+
+        prefix = "expert_gtp_storage_placement='whole_matrix' requires "
+        if not self.moe_grouped_gemm or self.transformer_impl != "transformer_engine":
+            raise ValueError(prefix + "Transformer Engine grouped experts.")
+        if self.moe_single_grouped_weight or self.add_bias_linear:
+            raise ValueError(prefix + "separate, bias-free expert matrices.")
+        if self.moe_virtual_expert_load_balance:
+            raise ValueError(prefix + "no virtual experts.")
+        if self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1:
+            raise ValueError(prefix + "TP=ETP=1.")
+        if self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1:
+            raise ValueError(prefix + "PP=CP=1.")
+        if (
+            not self.fp8
+            or self.fp8_recipe != "mxfp8"
+            or not self.fp8_param
+            or self.fp4
+            or self.first_last_layers_bf16
+            or self.use_kitchen
+        ):
+            raise ValueError(prefix + "native MXFP8 parameters.")
+        if self.cuda_graph_impl != "none" or self.enable_cuda_graph or self.external_cuda_graph:
+            raise ValueError(prefix + "eager execution.")
+        if self.cpu_offloading:
+            raise ValueError(prefix + "no CPU offload.")
+
+        if self.num_moe_experts is None:
+            return
+        if self.num_moe_experts % (
+            self.expert_model_parallel_size * self.expert_gtp_weight_remat_size
+        ):
+            raise ValueError(
+                prefix + f"num_moe_experts ({self.num_moe_experts}) divisible by "
+                f"expert_model_parallel_size ({self.expert_model_parallel_size}) * "
+                f"expert_gtp_weight_remat_size ({self.expert_gtp_weight_remat_size})."
+            )
+
+        # Resolve the same width defaults as __post_init__ without mutating the config.
+        ffn_size = self.moe_ffn_hidden_size
+        if ffn_size is None:
+            ffn_size = self.ffn_hidden_size
+        if ffn_size is None:
+            ffn_size = 4 * self.hidden_size
+        # FC1 and FC2 use both widths, even when SwiGLU doubles FC1's output.
+        for name, size in (("hidden_size", self.hidden_size), ("moe_ffn_hidden_size", ffn_size)):
+            if size % 32:
+                raise ValueError(
+                    prefix + f"{name} ({size}) to be a multiple of 32 for MXFP8 expert matrices."
+                )
+
     def __post_init__(self):
         """Python dataclass method that is used to modify attributes after initialization.
         See https://docs.python.org/3/library/dataclasses.html#post-init-processing for more
         details.
         """
         super().__post_init__()
-        for unsupported, requirement in (
-            (
-                not self.moe_grouped_gemm or self.transformer_impl != "transformer_engine",
-                "Transformer Engine grouped experts",
-            ),
-            (
-                self.moe_single_grouped_weight or self.add_bias_linear,
-                "separate, bias-free expert matrices",
-            ),
-            (self.moe_virtual_expert_load_balance, "no virtual experts"),
-            (
-                self.tensor_model_parallel_size != 1 or self.expert_tensor_parallel_size != 1,
-                "TP=ETP=1",
-            ),
-            (self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1, "PP=CP=1"),
-            (self.expert_gtp_weight_remat_size < 2, "EGTP>1"),
-            (
-                not self.fp8
-                or self.fp8_recipe != "mxfp8"
-                or not self.fp8_param
-                or self.fp4
-                or self.first_last_layers_bf16
-                or self.use_kitchen,
-                "native MXFP8 parameters",
-            ),
-            (
-                self.cuda_graph_impl != "none"
-                or self.enable_cuda_graph
-                or self.external_cuda_graph,
-                "eager execution",
-            ),
-            (self.cpu_offloading, "no CPU offload"),
-        ):
-            if self.expert_gtp_storage_placement == "whole_matrix" and unsupported:
-                raise ValueError(
-                    f"expert_gtp_storage_placement='whole_matrix' requires {requirement}."
-                )
+        self._validate_whole_matrix_storage()
         if self.rmsnorm_impl not in ("te", "liger"):
             raise ValueError(f"rmsnorm_impl must be 'te' or 'liger', not {self.rmsnorm_impl!r}.")
         for unsupported, requirement in (

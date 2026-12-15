@@ -1008,8 +1008,41 @@ def _make_whole_matrix_config(**overrides):
     return TransformerConfig(**kwargs)
 
 
-def test_whole_matrix_accepts_supported_config():
-    assert _make_whole_matrix_config().expert_gtp_storage_placement == "whole_matrix"
+@pytest.mark.parametrize(
+    "num_experts, ep_size, weight_shards", [(4, 1, 2), (8, 2, 2), (4, 1, None)]
+)
+def test_whole_matrix_accepts_supported_config(num_experts, ep_size, weight_shards):
+    _make_whole_matrix_config(
+        num_moe_experts=num_experts,
+        expert_model_parallel_size=ep_size,
+        expert_tensor_parallel_num_weight_shards=weight_shards,
+    )
+
+
+@pytest.mark.parametrize("num_experts, ep_size", [(3, 1), (6, 2), (4, 4)])
+def test_whole_matrix_rejects_uneven_expert_ownership(num_experts, ep_size):
+    with pytest.raises(ValueError, match="whole_matrix' requires num_moe_experts .* divisible by"):
+        _make_whole_matrix_config(num_moe_experts=num_experts, expert_model_parallel_size=ep_size)
+
+
+def test_row_shard_allows_uneven_whole_expert_ownership():
+    _make_whole_matrix_config(
+        num_moe_experts=6, expert_model_parallel_size=2, expert_gtp_storage_placement="row_shard"
+    )
+
+
+@pytest.mark.parametrize("gated_linear_unit", [False, True])
+@pytest.mark.parametrize(
+    "overrides, field",
+    [
+        (dict(hidden_size=144), "hidden_size"),
+        (dict(moe_ffn_hidden_size=80), "moe_ffn_hidden_size"),
+        (dict(ffn_hidden_size=80), "moe_ffn_hidden_size"),
+    ],
+)
+def test_whole_matrix_rejects_unaligned_expert_dimensions(overrides, field, gated_linear_unit):
+    with pytest.raises(ValueError, match=f"whole_matrix' requires {field} .* multiple of 32"):
+        _make_whole_matrix_config(gated_linear_unit=gated_linear_unit, **overrides)
 
 
 @pytest.mark.parametrize(
@@ -1017,7 +1050,6 @@ def test_whole_matrix_accepts_supported_config():
     [
         (dict(moe_grouped_gemm=False), "grouped experts"),
         (dict(add_bias_linear=True), "bias-free"),
-        (dict(expert_tensor_parallel_num_weight_shards=None), "EGTP>1"),
         (dict(fp8=None), "native MXFP8"),
         (dict(fp8_param=False), "native MXFP8"),
         (dict(first_last_layers_bf16=True), "native MXFP8"),

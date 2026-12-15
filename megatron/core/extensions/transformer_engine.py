@@ -727,6 +727,7 @@ def _gtp_attach_post_init(module, gtp_ctx, is_grouped=False, replica_group=None)
     """Attach the GTP surface to a pre-sharded TE module's weights and restore logical out_features.
 
     ``is_grouped=True`` for GroupedLinear (per-expert weight0..N, coalesced AG via weight_list).
+    Whole-matrix placement is applied after the grouped weights have GTP metadata.
     ``replica_group`` is the caller's gtp_remat-excluded DP x CP group, stamped on each weight for
     distributed checkpointing (see ``gtp_replica_rank``).
     """
@@ -740,6 +741,10 @@ def _gtp_attach_post_init(module, gtp_ctx, is_grouped=False, replica_group=None)
     attach_gtp_to_presharded_module(
         module, gtp_remat_group, pad_length, is_grouped=is_grouped, replica_group=replica_group
     )
+    if is_grouped and module.config.expert_gtp_storage_placement == "whole_matrix":
+        from megatron.core.tensor_parallel.gtp_whole_matrix import initialize_whole_matrix_storage
+
+        initialize_whole_matrix_storage(module)
 
 
 @contextmanager
@@ -775,10 +780,6 @@ def _init_gtp_remat_context(
     )
     yield out_features
     _gtp_attach_post_init(module, gtp_ctx, is_grouped=is_grouped, replica_group=replica_group)
-    if is_grouped and module.config.expert_gtp_storage_placement == "whole_matrix":
-        from megatron.core.tensor_parallel.gtp_whole_matrix import convert_to_whole_matrix
-
-        convert_to_whole_matrix(module)
 
 
 def split_te_layernorm_column_parallel_linear(
