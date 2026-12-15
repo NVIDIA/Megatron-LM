@@ -2245,15 +2245,13 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(prefix + "TP=ETP=1.")
         if self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1:
             raise ValueError(prefix + "PP=CP=1.")
-        if (
-            not self.fp8
-            or self.fp8_recipe != "mxfp8"
-            or not self.fp8_param
-            or self.fp4
-            or self.first_last_layers_bf16
-            or self.use_kitchen
-        ):
-            raise ValueError(prefix + "native MXFP8 parameters.")
+        if self.fp4 or self.first_last_layers_bf16 or self.use_kitchen:
+            raise ValueError(prefix + "BF16 or native MXFP8 parameters.")
+        if self.fp8:
+            if self.fp8_recipe != "mxfp8" or not self.fp8_param:
+                raise ValueError(prefix + "native MXFP8 parameters when FP8 is enabled.")
+        elif self.fp8_param or self.params_dtype != torch.bfloat16:
+            raise ValueError(prefix + "BF16 parameters when FP8 is disabled.")
         if self.cuda_graph_impl != "none" or self.enable_cuda_graph or self.external_cuda_graph:
             raise ValueError(prefix + "eager execution.")
         if self.cpu_offloading:
@@ -2270,6 +2268,8 @@ class TransformerConfig(ModelParallelConfig):
                 f"expert_gtp_weight_remat_size ({self.expert_gtp_weight_remat_size})."
             )
 
+        if not self.fp8:
+            return
         # Resolve the same width defaults as __post_init__ without mutating the config.
         ffn_size = self.moe_ffn_hidden_size
         if ffn_size is None:

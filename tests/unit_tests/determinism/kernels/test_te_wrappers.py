@@ -2082,7 +2082,8 @@ def test_te_row_parallel_linear_batch_invariant_replays(tp, shards, sequence_par
 @pytest.mark.launch_on_gb200
 @pytest.mark.usefixtures("run_config")
 @pytest.mark.parametrize("mode", ["padded", "one_shot_rs", "symmetric_buffers"])
-def test_whole_matrix_lm_loss(mode, monkeypatch):
+@pytest.mark.parametrize("storage", ["bf16", "mxfp8"])
+def test_whole_matrix_lm_loss(mode, monkeypatch, storage):
     """whole_matrix matches row_shard across padded shapes, one-shot RS, and symmetric buffers."""
     import megatron.core.distributed.reduce_scatter_with_fp32_accumulation as rs_fp32
     from megatron.core.tensor_parallel import gtp_symmetric_memory
@@ -2095,7 +2096,8 @@ def test_whole_matrix_lm_loss(mode, monkeypatch):
 
     if Utils.world_size != 4:
         pytest.skip("requires four ranks")
-    _requires_mxfp8()
+    if storage == "mxfp8":
+        _requires_mxfp8()
     hook_hits = []
     if mode == "one_shot_rs":
         orig = rs_fp32.reduce_scatter_with_fp32_accumulation
@@ -2116,10 +2118,18 @@ def test_whole_matrix_lm_loss(mode, monkeypatch):
     for placement in ("row_shard", "whole_matrix"):
         hook_hits.clear()
         kwargs = _case_kwargs(
-            placement, expert_model_parallel_size=1 if mode == "one_shot_rs" else 2
+            placement, expert_model_parallel_size=1 if mode == "one_shot_rs" else 2, storage=storage
         )
         if mode == "padded":
-            kwargs.update(hidden_size=384, ffn_hidden_size=1280, moe_ffn_hidden_size=1280)
+            if storage == "mxfp8":
+                kwargs.update(hidden_size=384, ffn_hidden_size=1280, moe_ffn_hidden_size=1280)
+            else:
+                kwargs.update(
+                    hidden_size=144,
+                    num_attention_heads=9,
+                    ffn_hidden_size=80,
+                    moe_ffn_hidden_size=80,
+                )
         elif mode == "one_shot_rs":
             kwargs.update(
                 expert_tensor_parallel_num_weight_shards=4,

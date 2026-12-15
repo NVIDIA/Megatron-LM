@@ -2417,8 +2417,14 @@ class TestGtpDcpHelper:
         ("row_shard", "whole_matrix", True),
     ],
 )
+@pytest.mark.parametrize("storage", ["bf16", "mxfp8"])
 def test_whole_matrix_restart_across_placements(
-    tmp_path_dist_ckpt, monkeypatch, saved_placement, loaded_placement, singleton_local_shards
+    tmp_path_dist_ckpt,
+    monkeypatch,
+    saved_placement,
+    loaded_placement,
+    singleton_local_shards,
+    storage,
 ):
     """Both layouts save the same global SwiGLU expert tensors (standard & singleton keys)."""
     from megatron.core import dist_checkpointing
@@ -2433,7 +2439,8 @@ def test_whole_matrix_restart_across_placements(
 
     if Utils.world_size != 4:
         pytest.skip("requires four ranks")
-    _requires_mxfp8()
+    if storage == "mxfp8":
+        _requires_mxfp8()
     monkeypatch.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")
     ckpt_meta = {"singleton_local_shards": singleton_local_shards}
     opt_meta = {
@@ -2444,7 +2451,11 @@ def test_whole_matrix_restart_across_placements(
     with TempNamedDir(tmp_path_dist_ckpt / "gtp_whole_matrix_restart", sync=True) as checkpoint:
         with _owner_harness() as harness:
             harness._run_test_helper(
-                1, "mxfp8", num_steps=2, swiglu=True, **_case_kwargs(saved_placement, 1)
+                1,
+                "mxfp8",
+                num_steps=2,
+                swiglu=True,
+                **_case_kwargs(saved_placement, 1, storage=storage),
             )
             saved = _expert_state(harness)
             model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
@@ -2460,7 +2471,11 @@ def test_whole_matrix_restart_across_placements(
 
         with _owner_harness() as harness:
             harness._run_test_helper(
-                1, "mxfp8", num_steps=0, swiglu=True, **_case_kwargs(loaded_placement, 1)
+                1,
+                "mxfp8",
+                num_steps=0,
+                swiglu=True,
+                **_case_kwargs(loaded_placement, 1, storage=storage),
             )
             model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
             state = dist_checkpointing.load(

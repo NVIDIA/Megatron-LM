@@ -9,10 +9,7 @@ from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel.gtp_cuda_graphs import GraphWgradRingSlot
-from megatron.core.tensor_parallel.gtp_whole_matrix import (
-    gather_whole_matrices,
-    reduce_whole_matrices,
-)
+from megatron.core.tensor_parallel.gtp_placements import get_gtp_placement
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact
 from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
     _requires_mxfp8,
@@ -293,9 +290,11 @@ def test_direct_rs_issue_time_event_overlap(monkeypatch, grouped):
 
 @pytest.mark.launch_on_gb200
 @pytest.mark.parametrize('grad_dtype', [torch.bfloat16, torch.float32])
-def test_whole_matrix_collectives_replay_bit_exact(grad_dtype):
-    """Expert-axis gather/reduce: exact MXFP8 payloads in expert order and owner gradients."""
-    _requires_mxfp8()
+@pytest.mark.parametrize('storage', ['bf16', 'mxfp8'])
+def test_whole_matrix_collectives_replay_bit_exact(grad_dtype, storage):
+    """Expert-axis gather/reduce: exact dense/quantized payloads and owner gradients."""
+    if storage == 'mxfp8':
+        _requires_mxfp8()
     group = torch.distributed.group.WORLD
     if group.size() < 2:
         pytest.skip('requires at least two ranks')
@@ -306,7 +305,13 @@ def test_whole_matrix_collectives_replay_bit_exact(grad_dtype):
     base = torch.arange(shape[0] * shape[1], device='cuda', dtype=torch.float32).reshape(shape)
 
     def expert_value(index):
-        return quantizer((base / 32768 + index).to(torch.bfloat16))
+        value = (base / 32768 + index).to(torch.bfloat16)
+        return quantizer(value) if storage == 'mxfp8' else value
+
+    def empty(shape):
+        if storage == 'mxfp8':
+            return quantizer.make_empty(shape, dtype=torch.bfloat16, device='cuda')
+        return torch.empty(shape, dtype=torch.bfloat16, device='cuda')
 
     owned = range(group.rank() * per_rank, (group.rank() + 1) * per_rank)
     weights = []
@@ -314,9 +319,11 @@ def test_whole_matrix_collectives_replay_bit_exact(grad_dtype):
         if index in owned:
             weight = expert_value(index)
         else:
-            weight = quantizer.make_empty((0, shape[1]), dtype=torch.bfloat16, device='cuda')
+            weight = empty((0, shape[1]))
         weight.group = group
+        weight.gtp_storage_placement = 'whole_matrix'
         weights.append(weight)
+    placement = get_gtp_placement(weights[0])
 
     def contribution(rank, index):
         return torch.cos(base / 1024 + rank + index).to(grad_dtype)
@@ -324,19 +331,27 @@ def test_whole_matrix_collectives_replay_bit_exact(grad_dtype):
     def replay():
         result = {}
         for fwd, usage in ((True, 'rowwise'), (False, 'columnwise')):
-            outputs = [
-                quantizer.make_empty(shape, dtype=torch.bfloat16, device='cuda')
-                for _ in range(num_experts)
-            ]
-            gather_whole_matrices(weights, outputs, fwd=fwd)
+            outputs = [empty(shape) for _ in range(num_experts)]
+            collective = placement.gather(weights, outputs, fwd=fwd, async_op=True)
+            if collective.handle is not None:
+                collective.handle.wait()
             for index, output in enumerate(outputs):
-                expected = expert_value(index).get_metadata()
+                expected = expert_value(index)
+                if storage == 'bf16':
+                    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+                    result[f'{index}.{usage}'] = output.clone()
+                    continue
                 for key in (f'{usage}_data', f'{usage}_scale_inv'):
                     actual = output.get_metadata()[key]
-                    torch.testing.assert_close(actual, expected[key], rtol=0, atol=0)
+                    torch.testing.assert_close(actual, expected.get_metadata()[key], rtol=0, atol=0)
                     result[f'{index}.{key}'] = actual.clone()
         grads = [contribution(group.rank(), index) for index in range(num_experts)]
-        outputs = reduce_whole_matrices(weights, grads, [None] * num_experts)
+        collective = placement.reduce_scatter(
+            weights, grads, [None] * num_experts, async_op=True, fp32_accumulation=False
+        )
+        if collective.handle is not None:
+            collective.handle.wait()
+        outputs = collective.outputs
         for index, output in enumerate(outputs):
             if index in owned:
                 # An independent FP64 sum detects missing, duplicated or misplaced experts.

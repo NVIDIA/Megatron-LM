@@ -81,8 +81,8 @@ class _OwnerHarness(_FP8Harness):
                 inner.step = local_step
 
 
-def _case_kwargs(placement, expert_model_parallel_size=2):
-    return dict(
+def _case_kwargs(placement, expert_model_parallel_size=2, *, storage="mxfp8"):
+    kwargs = dict(
         num_layers=4,
         hybrid_layer_pattern="*E*E",
         spec=["megatron.core.models.hybrid.hybrid_layer_specs", "hybrid_stack_spec"],
@@ -117,6 +117,9 @@ def _case_kwargs(placement, expert_model_parallel_size=2):
         global_batch_size=4,
         untie_embeddings_and_output_weights=True,
     )
+    if storage == "bf16":
+        kwargs.update(fp8=None, fp8_param_gather=False, moe_router_padding_for_quantization=False)
+    return kwargs
 
 
 def _optimizer_value(param, field, momentum):

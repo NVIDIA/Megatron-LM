@@ -34,38 +34,70 @@ def _owned(weights) -> slice:
     return slice(group.rank() * per_rank, (group.rank() + 1) * per_rank)
 
 
-@torch.no_grad()
-def initialize_whole_matrix_storage(module) -> None:
-    """Replace a grouped module's initialized row shards with whole-matrix storage.
+def _initial_value(weight):
+    """Read dense initial values without dequantizing an already rounded MXFP8 shard."""
+    if not getattr(weight, "_gtp_native_fp8", False):
+        return weight.detach()
+    if getattr(weight, "_gtp_gather_quantizer", None) is None:
+        raise ValueError("whole_matrix requires a gather quantizer for native MXFP8 parameters")
+    value = weight.get_high_precision_init_val()
+    if value is None:
+        raise ValueError("whole_matrix requires preserved high-precision initial values")
+    return value.to(device=weight.device)
 
-    Runs once, after TE has initialized the row shards, so initial values and RNG use
-    match ``row_shard`` exactly. One all-to-all moves every expert's BF16 rows to its
-    owner, which quantizes the complete matrix.
-    """
+
+def _make_storage_parameter(old, value):
+    """Construct one owner parameter or empty placeholder in the original representation."""
     from megatron.core.extensions.te_batched_linear import (
         _clear_high_precision_init_val,
         _get_high_precision_init_val,
     )
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        GTPShardedParam,
+        _gtp_reclass_native_fp8_shard,
+    )
+
+    shape = (0, old.shape[1])
+    if not getattr(old, "_gtp_native_fp8", False):
+        tensor = old.new_empty(shape) if value is None else value
+        return GTPShardedParam(tensor, requires_grad=old.requires_grad)
+
+    # Consumer views need compact scales, while owners retain both GEMM orientations.
+    quantizer = old._gtp_gather_quantizer.copy()
+    quantizer.set_usage(rowwise=True, columnwise=True)
+    tensor = (
+        quantizer.make_empty(shape, dtype=old.dtype, device=old.device)
+        if value is None
+        else quantizer(value)
+    )
+    param = _gtp_reclass_native_fp8_shard(
+        torch.nn.Parameter(tensor, requires_grad=old.requires_grad)
+    )
+    if value is not None:
+        param._high_precision_init_val = value.cpu()
+        param.get_high_precision_init_val = MethodType(_get_high_precision_init_val, param)
+        param.clear_high_precision_init_val = MethodType(_clear_high_precision_init_val, param)
+    return param
+
+
+@torch.no_grad()
+def initialize_whole_matrix_storage(module) -> None:
+    """Redistribute initialized row shards, then construct BF16 or native MXFP8 owner storage.
+
+    Run once after TE initialization, preserving the row-shard initializer and RNG ordering.
+    Only parameter construction depends on the storage representation.
+    """
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
         _GTP_PARAMS,
         _gtp_attach_attrs,
-        _gtp_reclass_native_fp8_shard,
     )
     from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
 
     old_weights = list(module.weight0.weight_list)
-    if any(getattr(weight, "_gtp_gather_quantizer", None) is None for weight in old_weights):
-        raise ValueError("whole_matrix requires native MXFP8 grouped expert parameters")
     group = old_weights[0].group
     rows, cols = old_weights[0]._unsharded_shape
-    initial = []
-    for weight in old_weights:
-        value = weight.get_high_precision_init_val()
-        if value is None:
-            raise ValueError("whole_matrix requires preserved high-precision initial values")
-        initial.append(value.to(device=weight.device))
     # Experts are owner-major, so chunk r of the stack is exactly what rank r owns.
-    send = torch.stack(initial)
+    send = torch.stack([_initial_value(weight) for weight in old_weights])
     received = torch.empty_like(send)
     torch.distributed.all_to_all_single(received, send, group=group)
     # received[source, j] holds the source rank's rows of owned expert j.
@@ -76,27 +108,14 @@ def initialize_whole_matrix_storage(module) -> None:
     _GTP_PARAMS[:] = [param for param in _GTP_PARAMS if id(param) not in old_ids]
     new_weights = []
     for idx, old in enumerate(old_weights):
-        # The gather quantizer keeps compact scales, the layout consumer views receive.
-        quantizer = old._gtp_gather_quantizer.copy()
-        quantizer.set_usage(rowwise=True, columnwise=True)
         is_owner = owned.start <= idx < owned.stop
-        if is_owner:
-            value = complete[idx - owned.start].contiguous()
-            param = torch.nn.Parameter(quantizer(value))
-        else:
-            empty = quantizer.make_empty((0, cols), dtype=old.dtype, device=old.device)
-            param = torch.nn.Parameter(empty)
-        param = _gtp_reclass_native_fp8_shard(param)
+        value = complete[idx - owned.start].contiguous() if is_owner else None
+        param = _make_storage_parameter(old, value)
         copy_tensor_model_parallel_attributes(param, old)
         param.pad_length = 0
         param.gtp_storage_placement = "whole_matrix"
         param.gtp_is_owner = is_owner
         param.gtp_matrix_shape = (rows, cols)
-        if is_owner:
-            # Optimizer masters start from the BF16 value, as TE does for FP8 parameters.
-            param._high_precision_init_val = value.cpu()
-            param.get_high_precision_init_val = MethodType(_get_high_precision_init_val, param)
-            param.clear_high_precision_init_val = MethodType(_clear_high_precision_init_val, param)
         _gtp_attach_attrs(
             param, group, is_grouped=True, expert_idx=idx, replica_group=old.gtp_replica_group
         )
@@ -147,25 +166,35 @@ def _release(*buffers):
             _STREAM_BUFFERS[key].append(buf.view(-1))
 
 
+def _gather_components(tensor, *, fwd):
+    """Expose dense storage or one MXFP8 orientation as contiguous byte views."""
+    if hasattr(tensor, "get_metadata"):
+        usage = "rowwise" if fwd else "columnwise"
+        metadata = tensor.get_metadata()
+        tensors = [metadata[f"{usage}_data"], metadata[f"{usage}_scale_inv"]]
+    else:
+        tensors = [tensor]
+    return [part.view(torch.uint8).view(-1) for part in tensors]
+
+
 def gather_whole_matrices(weights, outputs, *, fwd):
     """All-gather the expert stack into per-expert consumer views, in stream order.
 
-    The payload is native MXFP8 data and scales for one direction: rowwise for forward,
-    columnwise for backward. Each rank packs its experts into its slot of one byte buffer,
-    so a single in-place all-gather lands every expert in order.
+    Dense tensors contribute their values; native MXFP8 contributes data and scales for
+    one direction. Ownership, byte packing and collective ordering are representation-independent.
     """
     group = weights[0].group
-    usage = "rowwise" if fwd else "columnwise"
-    keys = (f"{usage}_data", f"{usage}_scale_inv")
-    sources = [w.get_metadata()[key] for w in weights[_owned(weights)] for key in keys]
-    targets = [out.get_metadata()[key] for out in outputs for key in keys]
+    sources = [
+        part for weight in weights[_owned(weights)] for part in _gather_components(weight, fwd=fwd)
+    ]
+    targets = [part for out in outputs for part in _gather_components(out, fwd=fwd)]
     slot_bytes = sum(t.numel() for t in sources)
     packed = _buffer((slot_bytes * group.size(),), torch.uint8, weights[0].device, group, "ag")
     slot = packed[group.rank() * slot_bytes : (group.rank() + 1) * slot_bytes]
-    torch.cat([t.view(torch.uint8).reshape(-1) for t in sources], out=slot)
+    torch.cat(sources, out=slot)
     torch.distributed.all_gather_into_tensor(packed, slot, group=group)
     pieces = packed.split([t.numel() for t in targets])
-    torch._foreach_copy_(targets, [p.view(torch.uint8).view_as(t) for p, t in zip(pieces, targets)])
+    torch._foreach_copy_(targets, pieces)
     _release(packed)
     return outputs
 

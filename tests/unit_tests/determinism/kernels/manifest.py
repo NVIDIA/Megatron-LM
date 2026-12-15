@@ -1337,12 +1337,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="gtp_whole_matrix_transport",
         sources=(
             "megatron/core/tensor_parallel/gtp_whole_matrix.py",
+            "megatron/core/tensor_parallel/gtp_placements.py",
             "megatron/core/tensor_parallel/generalized_tensor_parallelism.py",
             "megatron/core/extensions/transformer_engine.py",
         ),
         tests=(K + "test_gtp_capture_collectives.py", K + "test_te_wrappers.py"),
         kind="dispatch",
-        notes="Whole-matrix expert layout: bit-exact native MXFP8 row/column data and scales "
+        notes="Whole-matrix expert layout: bit-exact dense BF16 values and native MXFP8 data/scales "
         "after the packed expert-stack all-gather, and owner gradients after the expert-stack "
         "reduce-scatter, under stream contention. Connected TE initialization and training "
         "are covered by test_te_wrappers.py.",
