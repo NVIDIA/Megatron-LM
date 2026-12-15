@@ -31,6 +31,8 @@ from megatron.bridge.conversion.utils import get_module_and_param_from_name
 
 
 def _kv_spec(attention: torch.nn.Module) -> tuple[str, bool] | None:
+    # Returns (KV format, whether Q has a calibrated scale). A constant-amax query is cast with
+    # scale 1, which deployment assumes when the checkpoint has no Q scale.
     quantizers = [getattr(attention, f"{name}_bmm_quantizer", None) for name in ("q", "k", "v")]
     # ModelOpt applies these transforms even when quantization is disabled.
     # Scalar scale companions cannot describe or compensate for either one.
@@ -74,7 +76,7 @@ def _kv_spec(attention: torch.nn.Module) -> tuple[str, bool] | None:
             raise NotImplementedError(
                 f"ModelOpt {name} export requires static symmetric {layout} quantization"
             )
-    return spec, enabled[0]
+    return spec, enabled[0] and not quantizers[0]._use_constant_amax
 
 
 @dataclass(frozen=True)
@@ -85,7 +87,7 @@ class _KVExportHook:
     spec: tuple[str, bool] | None
     values: torch.Tensor | None = None
     # Checkpoints follow ModelOpt's exporters: FP8 K/V scales of at least one, and no Q scale
-    # unless Q is quantized.
+    # unless Q is calibrated.
     checkpoint: bool = False
 
     def validate(self) -> None:
@@ -112,7 +114,7 @@ class _KVExportHook:
         if state is None:
             raise ValueError("KV quantizers were disabled after export planning")
         q_scale = torch.ones_like(state.k_scale)
-        if self.spec[1] and not self.attention.q_bmm_quantizer._use_constant_amax:
+        if self.spec[1]:
             from modelopt.torch.export.quant_utils import get_scaling_factor
 
             q_scale = get_scaling_factor(self.attention.q_bmm_quantizer)
