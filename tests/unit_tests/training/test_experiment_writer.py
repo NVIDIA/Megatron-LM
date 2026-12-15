@@ -42,6 +42,37 @@ def tracking_sdks(monkeypatch):
     return mlflow, comet
 
 
+def logger_config(tmp_path=None, *, wandb=True, mlflow=True, comet=True, **overrides):
+    """A LoggerConfig enabling the chosen backends; keyword overrides replace any field."""
+    values = {
+        "wandb_exp_name": "run",
+        "mlflow_run_name": "run",
+        "comet_experiment_name": "run",
+        "wandb_project": "project" if wandb else None,
+        "mlflow_experiment": "experiment" if mlflow else None,
+        "comet_project": "project" if comet else None,
+    }
+    if tmp_path is not None:
+        values["wandb_save_dir"] = str(tmp_path)
+    return LoggerConfig(**{**values, **overrides})
+
+
+def mlflow_client(tracking_sdks):
+    return tracking_sdks[0].tracking.MlflowClient.return_value
+
+
+def comet_experiment(tracking_sdks):
+    return tracking_sdks[1].Experiment.return_value
+
+
+def mlflow_params(client):
+    return {
+        p.key: p.value
+        for call in client.log_batch.call_args_list
+        for p in call.kwargs.get("params", [])
+    }
+
+
 @pytest.fixture
 def initialize_logging(monkeypatch, run_config, tracking_sdks):
     """Exercise container validation/finalization and the real logger enablement check."""
@@ -84,31 +115,39 @@ def test_environment_alone_never_enables_a_backend(monkeypatch, initialize_loggi
     assert initialize_logging() is None
 
 
-def test_mlflow_explicit_experiment_takes_run_name_from_environment(
-    monkeypatch, initialize_logging, tracking_sdks
+@pytest.mark.parametrize(
+    "cli_args,expected_run,select",
+    [
+        pytest.param(
+            ["--mlflow-experiment", "explicit-experiment"],
+            "launcher-run",
+            "name",
+            id="env-run-name",
+        ),
+        pytest.param(
+            ["--mlflow-experiment-id", "42", "--mlflow-run-name", "explicit-run"],
+            "explicit-run",
+            "id",
+            id="explicit-run-name",
+        ),
+    ],
+)
+def test_mlflow_selection_and_run_name_precedence(
+    monkeypatch, initialize_logging, tracking_sdks, cli_args, expected_run, select
 ):
+    # Experiment selectors from the environment are ignored; the run name is a default.
     monkeypatch.setenv("MLFLOW_EXPERIMENT_NAME", "ignored-name")
     monkeypatch.setenv("MLFLOW_EXPERIMENT_ID", "ignored-id")
     monkeypatch.setenv("MLFLOW_RUN_NAME", "launcher-run")
 
-    initialize_logging(["--mlflow-experiment", "explicit-experiment"])
+    initialize_logging(cli_args)
 
     mlflow, _ = tracking_sdks
-    mlflow.set_experiment.assert_called_once_with("explicit-experiment")
-    assert mlflow.tracking.MlflowClient.return_value.create_run.call_args.kwargs["run_name"] == (
-        "launcher-run"
-    )
-
-
-def test_explicit_mlflow_run_name_beats_environment(monkeypatch, initialize_logging, tracking_sdks):
-    monkeypatch.setenv("MLFLOW_RUN_NAME", "ignored-run")
-    initialize_logging(["--mlflow-experiment-id", "42", "--mlflow-run-name", "explicit-run"])
-
-    mlflow, _ = tracking_sdks
-    mlflow.set_experiment.assert_called_once_with(experiment_id="42")
-    assert mlflow.tracking.MlflowClient.return_value.create_run.call_args.kwargs["run_name"] == (
-        "explicit-run"
-    )
+    if select == "name":
+        mlflow.set_experiment.assert_called_once_with("explicit-experiment")
+    else:
+        mlflow.set_experiment.assert_called_once_with(experiment_id="42")
+    assert mlflow_client(tracking_sdks).create_run.call_args.kwargs["run_name"] == expected_run
 
 
 @pytest.mark.parametrize(
@@ -194,42 +233,23 @@ def test_mlflow_metrics_are_chunked_and_flushed(run_config, tracking_sdks):
     mlflow.flush_async_logging.assert_called_once_with()
 
 
-def test_system_metrics_are_started_and_stopped_for_mlflow_and_comet(
-    run_config, tracking_sdks, monkeypatch
-):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_system_metrics_follow_the_logger_setting(run_config, tracking_sdks, monkeypatch, enabled):
     monitor_module = Mock()
     monkeypatch.setitem(sys.modules, "mlflow.system_metrics", Mock())
     monkeypatch.setitem(sys.modules, "mlflow.system_metrics.system_metrics_monitor", monitor_module)
-    _, comet = tracking_sdks
-    run_config.logger = LoggerConfig(
-        mlflow_experiment="experiment",
-        mlflow_run_name="run",
-        comet_project="project",
-        comet_experiment_name="run",
-    )
+    run_config.logger = logger_config(wandb=False, log_system_metrics=enabled)
     writer = ExperimentWriter(run_config)
-    monitor_module.SystemMetricsMonitor.assert_called_once_with("run-id", resume_logging=False)
+    assert tracking_sdks[1].Experiment.call_args.kwargs["log_env_gpu"] is enabled
     monitor = monitor_module.SystemMetricsMonitor.return_value
-    monitor.start.assert_called_once_with()
-    assert comet.Experiment.call_args.kwargs["log_env_gpu"] is True
+    if enabled:
+        monitor_module.SystemMetricsMonitor.assert_called_once_with("run-id", resume_logging=False)
+        monitor.start.assert_called_once_with()
     writer.finish()
-    monitor.finish.assert_called_once_with()
-
-
-def test_system_metrics_can_be_disabled(run_config, tracking_sdks, monkeypatch):
-    monitor_module = Mock()
-    monkeypatch.setitem(sys.modules, "mlflow.system_metrics.system_metrics_monitor", monitor_module)
-    _, comet = tracking_sdks
-    run_config.logger = LoggerConfig(
-        mlflow_experiment="experiment",
-        mlflow_run_name="run",
-        comet_project="project",
-        comet_experiment_name="run",
-        log_system_metrics=False,
-    )
-    ExperimentWriter(run_config).finish()
-    monitor_module.SystemMetricsMonitor.assert_not_called()
-    assert comet.Experiment.call_args.kwargs["log_env_gpu"] is False
+    if enabled:
+        monitor.finish.assert_called_once_with()
+    else:
+        monitor_module.SystemMetricsMonitor.assert_not_called()
 
 
 def test_wandb_requires_an_experiment_name(monkeypatch, run_config):
@@ -287,16 +307,10 @@ def test_no_config_or_environment_leaves_all_experiment_backends_disabled(
 
 @pytest.fixture
 def experiment_writer(run_config, tracking_sdks, tmp_path):
-    run_config.logger = LoggerConfig(
-        wandb_project="project",
-        wandb_exp_name="run",
-        wandb_save_dir=str(tmp_path),
-        mlflow_experiment="experiment",
-        mlflow_run_name="run",
+    run_config.logger = logger_config(
+        tmp_path,
         mlflow_tracking_uri="https://tracking.example",
         mlflow_tags={"team": "training"},
-        comet_project="project",
-        comet_experiment_name="run",
         comet_workspace="workspace",
         comet_tags=["training"],
     )
@@ -355,14 +369,8 @@ def test_runtime_service_is_optional_and_last_rank_only(
     comet_enabled,
     rank,
 ):
-    run_config.logger = LoggerConfig(
-        wandb_project="project" if wandb_enabled else None,
-        wandb_exp_name="run",
-        wandb_save_dir=str(tmp_path),
-        mlflow_experiment="experiment" if mlflow_enabled else None,
-        mlflow_run_name="run",
-        comet_project="project" if comet_enabled else None,
-        comet_experiment_name="run",
+    run_config.logger = logger_config(
+        tmp_path, wandb=wandb_enabled, mlflow=mlflow_enabled, comet=comet_enabled
     )
     wandb = sys.modules["wandb"]
     monkeypatch.setitem(sys.modules, "wandb", wandb)
@@ -385,13 +393,8 @@ def test_runtime_service_is_optional_and_last_rank_only(
 
 @pytest.mark.parametrize("backend", ["wandb", "mlflow", "comet_ml"])
 def test_enabled_backend_requires_sdk(monkeypatch, run_config, backend):
-    run_config.logger = LoggerConfig(
-        wandb_project="project" if backend == "wandb" else None,
-        wandb_exp_name="run",
-        mlflow_experiment="experiment" if backend == "mlflow" else None,
-        mlflow_run_name="run",
-        comet_project="project" if backend == "comet_ml" else None,
-        comet_experiment_name="run",
+    run_config.logger = logger_config(
+        wandb=backend == "wandb", mlflow=backend == "mlflow", comet=backend == "comet_ml"
     )
     monkeypatch.setitem(sys.modules, backend, None)
     with pytest.raises(ImportError, match="pip install"):
@@ -432,14 +435,7 @@ def test_wandb_initialization_preserves_run_identity(
 def test_initialization_failure_closes_started_backends(
     run_config, tracking_sdks, tmp_path, failed_backend
 ):
-    run_config.logger = LoggerConfig(
-        wandb_project="project",
-        wandb_exp_name="run",
-        wandb_save_dir=str(tmp_path),
-        mlflow_experiment="experiment",
-        comet_project="project",
-        comet_experiment_name="run",
-    )
+    run_config.logger = logger_config(tmp_path, mlflow_run_name=None)
     mlflow, comet = tracking_sdks
     failing_call = mlflow.set_experiment if failed_backend == "mlflow" else comet.Experiment
     error = RuntimeError("backend initialization failed")
@@ -461,14 +457,7 @@ def test_backends_log_structured_config(monkeypatch, run_config, tracking_sdks, 
         def __str__(self):
             raise TypeError("cannot stringify")
 
-    run_config.logger = LoggerConfig(
-        wandb_project="project",
-        wandb_exp_name="run",
-        wandb_save_dir=str(tmp_path),
-        mlflow_experiment="experiment",
-        comet_project="project",
-        comet_experiment_name="run",
-    )
+    run_config.logger = logger_config(tmp_path, mlflow_run_name=None)
     monkeypatch.setattr(
         run_config,
         "to_dict",
@@ -492,15 +481,14 @@ def test_backends_log_structured_config(monkeypatch, run_config, tracking_sdks, 
             "services": [{"enabled": True}],
         }
         assert writer.wandb.init.call_args.kwargs["config"] == expected
-        tracking_sdks[1].Experiment.return_value.log_parameters.assert_called_once_with(expected)
+        comet_experiment(tracking_sdks).log_parameters.assert_called_once_with(expected)
         env_default_params = {
             f"logger.{name}" for name in run_config.logger._environment_defaults()
         }
         params = {
-            p.key: p.value
-            for call in writer.mlflow.log_batch.call_args_list
-            for p in call.kwargs.get("params", [])
-            if p.key not in env_default_params
+            key: value
+            for key, value in mlflow_params(writer.mlflow).items()
+            if key not in env_default_params
         }
         assert params == {
             "model.dtype": "torch.bfloat16",
@@ -536,18 +524,12 @@ def test_scalar_fanout_and_timer_interface(experiment_writer, tracking_sdks, mon
 def test_scalar_logging_with_independent_backend_selection(
     run_config, tracking_sdks, tmp_path, wandb_enabled, mlflow_enabled, comet_enabled, mode
 ):
-    run_config.logger = LoggerConfig(
-        wandb_project="project" if wandb_enabled else None,
-        wandb_exp_name="run",
-        wandb_save_dir=str(tmp_path),
-        mlflow_experiment="experiment" if mlflow_enabled else None,
-        mlflow_run_name="run",
-        comet_project="project" if comet_enabled else None,
-        comet_experiment_name="run",
+    run_config.logger = logger_config(
+        tmp_path, wandb=wandb_enabled, mlflow=mlflow_enabled, comet=comet_enabled
     )
     wandb = sys.modules["wandb"]
-    client = tracking_sdks[0].tracking.MlflowClient.return_value
-    comet = tracking_sdks[1].Experiment.return_value
+    client = mlflow_client(tracking_sdks)
+    comet = comet_experiment(tracking_sdks)
     writer = ExperimentWriter(run_config)
     try:
         client.log_batch.reset_mock()
@@ -634,17 +616,10 @@ def test_checkpoint_reporting_and_idempotent_shutdown(experiment_writer, trackin
 def test_media_uses_shared_writer_without_sending_objects_as_scalars(
     run_config, tracking_sdks, tmp_path, wandb_enabled
 ):
-    run_config.logger = LoggerConfig(
-        wandb_project="project" if wandb_enabled else None,
-        wandb_exp_name="run",
-        wandb_save_dir=str(tmp_path),
-        mlflow_experiment="experiment",
-        comet_project="project",
-        comet_experiment_name="run",
-    )
+    run_config.logger = logger_config(tmp_path, wandb=wandb_enabled, mlflow_run_name=None)
     wandb = sys.modules["wandb"]
     writer = ExperimentWriter(run_config)
-    client = tracking_sdks[0].tracking.MlflowClient.return_value
+    client = mlflow_client(tracking_sdks)
     client.log_batch.reset_mock()
     try:
         assert writer.supports_media == wandb_enabled
@@ -666,7 +641,7 @@ def test_media_uses_shared_writer_without_sending_objects_as_scalars(
             wandb.plot.histogram.assert_not_called()
             wandb.log.assert_not_called()
         client.log_batch.assert_not_called()
-        tracking_sdks[1].Experiment.return_value.log_metrics.assert_not_called()
+        comet_experiment(tracking_sdks).log_metrics.assert_not_called()
     finally:
         writer.finish()
 
@@ -685,11 +660,7 @@ def test_mlflow_resume_keeps_original_parameters(run_config, tracking_sdks, exte
     writer = ExperimentWriter(run_config)
     writer.finish()
     client = mlflow.tracking.MlflowClient.return_value
-    params = {
-        p.key: p.value
-        for batch in client.log_batch.call_args_list
-        for p in batch.kwargs.get("params", [])
-    }
+    params = mlflow_params(client)
     assert "logger.mlflow_run_name" not in params
     assert "logger.mlflow_tracking_uri" not in params
     assert client.update_run.call_count == int(not external_run)
@@ -705,10 +676,10 @@ def test_uncaught_exception_marks_runs_failed(monkeypatch, run_config, tracking_
     sys.excepthook(type(error), error, None)
     assert sys.excepthook is previous
     previous.assert_called_once_with(type(error), error, None)
-    tracking_sdks[1].Experiment.return_value.log_other.assert_called_with(
+    comet_experiment(tracking_sdks).log_other.assert_called_with(
         "training_status", "FAILED"
     )
-    tracking_sdks[1].Experiment.return_value.end.assert_called_once()
+    comet_experiment(tracking_sdks).end.assert_called_once()
     writer.finish()
 
 
@@ -732,7 +703,7 @@ def test_exit_hook_marks_other_backends_killed_but_leaves_wandb_to_itself(
 
     # W&B's own exit handler runs after ours, so the run must not be closed (or failed) here.
     sys.modules["wandb"].finish.assert_not_called()
-    comet_experiment = tracking_sdks[1].Experiment.return_value
+    comet_experiment = comet_experiment(tracking_sdks)
     comet_experiment.log_other.assert_called_with("training_status", "KILLED")
     comet_experiment.end.assert_called_once()
     assert unregistered == registered
@@ -740,26 +711,19 @@ def test_exit_hook_marks_other_backends_killed_but_leaves_wandb_to_itself(
     sys.modules["wandb"].finish.assert_not_called()
 
 
-def test_get_wandb_writer_is_deprecated_and_returns_the_wandb_module(monkeypatch):
-    wandb = object()
-    monkeypatch.setattr(
-        global_vars, "_GLOBAL_EXPERIMENT_WRITER", SimpleNamespace(wandb=wandb), raising=False
-    )
-    with pytest.warns(DeprecationWarning, match="get_experiment_writer"):
-        assert global_vars.get_wandb_writer() is wandb
-
-    monkeypatch.setattr(global_vars, "_GLOBAL_EXPERIMENT_WRITER", SimpleNamespace(wandb=None))
-    with pytest.warns(DeprecationWarning):
-        assert global_vars.get_wandb_writer() is None
-    monkeypatch.setattr(global_vars, "_GLOBAL_EXPERIMENT_WRITER", None)
-    with pytest.warns(DeprecationWarning):
-        assert global_vars.get_wandb_writer() is None
-
-
-def test_get_wandb_writer_remains_importable_from_megatron_training():
+def test_get_wandb_writer_is_deprecated_but_still_importable(monkeypatch):
     from megatron.training import get_wandb_writer
 
     assert get_wandb_writer is global_vars.get_wandb_writer
+    wandb = object()
+    for writer, expected in (
+        (SimpleNamespace(wandb=wandb), wandb),
+        (SimpleNamespace(wandb=None), None),
+        (None, None),
+    ):
+        monkeypatch.setattr(global_vars, "_GLOBAL_EXPERIMENT_WRITER", writer, raising=False)
+        with pytest.warns(DeprecationWarning, match="get_experiment_writer"):
+            assert get_wandb_writer() is expected
 
 
 def test_config_parameters_accept_mapping_keys(run_config, tracking_sdks, monkeypatch):
@@ -771,7 +735,7 @@ def test_config_parameters_accept_mapping_keys(run_config, tracking_sdks, monkey
     )
     writer = ExperimentWriter(run_config)
     try:
-        params = tracking_sdks[0].tracking.MlflowClient.return_value.log_batch.call_args.kwargs[
+        params = mlflow_client(tracking_sdks).log_batch.call_args.kwargs[
             "params"
         ]
         assert [(p.key, p.value) for p in params] == [("layers.0.pattern___", "value")]
@@ -921,7 +885,7 @@ def test_rl_collection_metrics_without_tensorboard(
         )
         if iteration == 8:
             experiment_writer.wandb.log.assert_not_called()
-            tracking_sdks[1].Experiment.return_value.log_metrics.assert_not_called()
+            comet_experiment(tracking_sdks).log_metrics.assert_not_called()
             if tensorboard_writer is not None:
                 tensorboard_writer.add_scalar.assert_not_called()
 
@@ -935,7 +899,7 @@ def test_rl_collection_metrics_without_tensorboard(
         assert wandb_values[0].args[1] == 9
         comet_values = [
             c
-            for c in tracking_sdks[1].Experiment.return_value.log_metrics.call_args_list
+            for c in comet_experiment(tracking_sdks).log_metrics.call_args_list
             if key in c.args[0]
         ]
         assert len(comet_values) == 1
@@ -943,7 +907,7 @@ def test_rl_collection_metrics_without_tensorboard(
         assert comet_values[0].kwargs["step"] == 9
         metrics = [
             (m.value, m.step)
-            for c in tracking_sdks[0].tracking.MlflowClient.return_value.log_batch.call_args_list
+            for c in mlflow_client(tracking_sdks).log_batch.call_args_list
             for m in c.kwargs.get("metrics", [])
             if m.key == key
         ]
@@ -969,7 +933,7 @@ def test_finish_from_another_thread_uses_owned_run(experiment_writer, tracking_s
     thread.start()
     thread.join(timeout=5)
     assert not thread.is_alive()
-    tracking_sdks[0].tracking.MlflowClient.return_value.set_terminated.assert_called_once_with(
+    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with(
         "run-id", status="FAILED"
     )
     experiment_writer.wandb.finish.assert_called_once_with(exit_code=1)
@@ -1003,10 +967,10 @@ def test_training_boundary_records_failed_attempt(
         training.pretrain(cfg, None, None, None)
     assert raised.value is error
     assert initialize.call_count == int(failure_stage == "initialization")
-    tracking_sdks[0].tracking.MlflowClient.return_value.set_terminated.assert_called_once_with(
+    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with(
         "run-id", status=status
     )
-    tracking_sdks[1].Experiment.return_value.log_other.assert_called_with("training_status", status)
+    comet_experiment(tracking_sdks).log_other.assert_called_with("training_status", status)
     experiment_writer.wandb.finish.assert_called_once_with(exit_code=1)
 
 
@@ -1015,10 +979,10 @@ def test_mutable_metadata_reaches_all_backends(experiment_writer, tracking_sdks)
     experiment_writer.wandb.config.update.assert_called_once_with(
         {"slurm_job_name": "resumed-job"}, allow_val_change=True
     )
-    tracking_sdks[0].tracking.MlflowClient.return_value.set_tag.assert_any_call(
+    mlflow_client(tracking_sdks).set_tag.assert_any_call(
         "run-id", "slurm_job_name", "resumed-job"
     )
-    tracking_sdks[1].Experiment.return_value.log_other.assert_called_with(
+    comet_experiment(tracking_sdks).log_other.assert_called_with(
         "slurm_job_name", "resumed-job"
     )
 
@@ -1037,7 +1001,7 @@ def test_evaluation_steps_reach_all_backends(experiment_writer, tracking_sdks, s
         experiment_writer.wandb.log.assert_called_once_with(values, commit=True)
     else:
         experiment_writer.wandb.log.assert_called_once_with(values, 7)
-    tracking_sdks[1].Experiment.return_value.log_metrics.assert_called_once_with(values, step=7)
+    comet_experiment(tracking_sdks).log_metrics.assert_called_once_with(values, step=7)
 
 
 def test_inference_axis_and_resume_reach_all_backends(experiment_writer, tracking_sdks):
@@ -1045,7 +1009,7 @@ def test_inference_axis_and_resume_reach_all_backends(experiment_writer, trackin
         {"inference/inference_step": 9},
         {"inference/inference_step": 3},
     ]
-    tracking_sdks[0].tracking.MlflowClient.return_value.get_metric_history.return_value = [
+    mlflow_client(tracking_sdks).get_metric_history.return_value = [
         SimpleNamespace(value=12),
         SimpleNamespace(value=4),
     ]
@@ -1057,7 +1021,7 @@ def test_inference_axis_and_resume_reach_all_backends(experiment_writer, trackin
     experiment_writer.log_inference(metrics)
     experiment_writer.wandb.log.assert_called_once_with(metrics, commit=True)
     assert_mlflow_metric(tracking_sdks[0], "inference/active_request_count", 2, 13)
-    tracking_sdks[1].Experiment.return_value.log_metrics.assert_called_once_with(metrics, step=13)
+    comet_experiment(tracking_sdks).log_metrics.assert_called_once_with(metrics, step=13)
 
 
 def test_keyboard_interrupt_in_one_backend_does_not_skip_the_others(
@@ -1066,10 +1030,10 @@ def test_keyboard_interrupt_in_one_backend_does_not_skip_the_others(
     experiment_writer.wandb.finish.side_effect = KeyboardInterrupt
     experiment_writer.finish("FAILED")
 
-    tracking_sdks[0].tracking.MlflowClient.return_value.set_terminated.assert_called_once_with(
+    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with(
         "run-id", status="FAILED"
     )
-    tracking_sdks[1].Experiment.return_value.end.assert_called_once_with()
+    comet_experiment(tracking_sdks).end.assert_called_once_with()
 
 
 def test_stuck_wandb_finish_is_abandoned_after_a_timeout(
@@ -1087,6 +1051,6 @@ def test_stuck_wandb_finish_is_abandoned_after_a_timeout(
     finally:
         release.set()
 
-    tracking_sdks[0].tracking.MlflowClient.return_value.set_terminated.assert_called_once_with(
+    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with(
         "run-id", status="FINISHED"
     )
