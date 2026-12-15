@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 from megatron.core.activations import situ_glu, tanh_soft_clamp
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
+from megatron.core.extensions.te_quantization import te_supports_save_original_input
 from megatron.core.extensions.transformer_engine import (
     HAVE_TE,
     TE_GROUPED_GEMM_EXPERT_TOKEN_ALIGNMENT,
@@ -23,7 +24,6 @@ from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
 from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
-from megatron.core.quantization.te_recipe import supports_save_original_input
 from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,
     gather_from_sequence_parallel_region,
@@ -153,7 +153,7 @@ class SharedExpertMLP(MLP):
         else:
             self.gate_weight = None
 
-        if supports_save_original_input(self.config):
+        if te_supports_save_original_input(self.config):
             # For quantized training, the output of pre_mlp_layernorm is saved by router, and
             # the shared expert linear_fc1 also saves the quantized tensor of this output.
             # Here we set the linear_fc1 to save the original input tensors to avoid the extra

@@ -10,7 +10,7 @@ from typing import List, Optional
 import torch
 
 from megatron.core.enums import Fp8Recipe
-from megatron.core.quantization.custom_recipe import get_cached_custom_recipe
+from megatron.core.extensions.te_quantization import get_cached_custom_recipe
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_te_version, is_te_min_version
@@ -936,9 +936,9 @@ else:
 def get_fp8_disabled_context(config: TransformerConfig, is_init: bool = False):
     """Compatibility alias for the format-neutral quantization-disabled context.
 
-    New callers should use ``quantization.te_recipe.get_quantization_disabled_context``.
+    New callers should use ``quantization.context.get_quantization_disabled_context``.
     """
-    from megatron.core.quantization.te_recipe import get_quantization_disabled_context
+    from megatron.core.quantization.context import get_quantization_disabled_context
 
     return get_quantization_disabled_context(config, is_init)
 

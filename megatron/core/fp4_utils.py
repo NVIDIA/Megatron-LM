@@ -7,8 +7,8 @@ from contextlib import nullcontext
 import torch
 
 from megatron.core.enums import Fp4Recipe
+from megatron.core.extensions.te_quantization import get_cached_custom_recipe
 from megatron.core.fp8_utils import _get_grouped_quantized_recipe, _unwrap_parameter_data
-from megatron.core.quantization.custom_recipe import get_cached_custom_recipe
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 

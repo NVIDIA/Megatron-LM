@@ -5,10 +5,7 @@ from typing import Optional
 import torch
 
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.quantization.te_recipe import (
-    get_quantization_alignment,
-    get_quantization_context,
-)
+from megatron.core.quantization.context import get_quantization_alignment, get_quantization_context
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig

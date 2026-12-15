@@ -15,7 +15,7 @@ from megatron.core.extensions.transformer_engine import (
 from megatron.core.inference.moe.sigmoid_topk import HAVE_TRITON as HAVE_SIGMOID_TOPK_KERNEL
 from megatron.core.inference.moe.sigmoid_topk import is_sigmoid_topk_supported, sigmoid_topk_routing
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.quantization.te_recipe import get_quantization_alignment
+from megatron.core.quantization.context import get_quantization_alignment
 from megatron.core.tensor_parallel import (
     get_cuda_rng_tracker,
     get_data_parallel_rng_tracker_name,

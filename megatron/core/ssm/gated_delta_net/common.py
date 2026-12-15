@@ -21,7 +21,7 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.jit import jit_fuser
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.quantization.te_recipe import (
+from megatron.core.quantization.context import (
     get_dense_gemm_alignment,
     get_quantization_disabled_context,
 )

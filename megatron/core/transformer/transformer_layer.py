@@ -636,7 +636,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         if is_quantization_enabled(self.config) and not (
             self.config.fp8 and self.config.fp8_recipe == Fp8Recipe.delayed
         ):
-            from megatron.core.quantization.te_recipe import get_quantization_context
+            from megatron.core.quantization.context import get_quantization_context
 
             return get_quantization_context(self.config, self.layer_number - 1)
         return nullcontext()

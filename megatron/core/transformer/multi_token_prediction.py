@@ -34,7 +34,7 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
-from megatron.core.quantization.te_recipe import get_quantization_context
+from megatron.core.quantization.context import get_quantization_context
 from megatron.core.quantization.utils import disable_quantization, is_quantization_enabled
 from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.tensor_parallel import (

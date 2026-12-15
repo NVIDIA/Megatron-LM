@@ -9,8 +9,8 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core.extensions import transformer_engine as te_extension
+from megatron.core.extensions.te_quantization import get_te_quantization_recipe
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
-from megatron.core.quantization.te_recipe import get_te_quantization_recipe
 from megatron.core.tensor_parallel.random import (
     _get_all_rng_states,
     _set_all_rng_states,

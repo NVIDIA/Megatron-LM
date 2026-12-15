@@ -11,9 +11,11 @@ import torch
 
 from megatron.core import parallel_state
 from megatron.core.enums import Fp8Recipe
+from megatron.core.extensions import te_quantization
 from megatron.core.extensions import transformer_engine as te_extension
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
-from megatron.core.quantization import custom_recipe, te_recipe
+from megatron.core.quantization import context as quantization_context
+from megatron.core.quantization import utils as quantization_utils
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_block import TransformerBlock
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -52,7 +54,7 @@ DELAYED_FACTORY_PATH = f"{__name__}.delayed_scaling_test_factory"
 
 
 def test_resolve_quantizer_factory_returns_callable():
-    assert custom_recipe.resolve_quantizer_factory("operator.neg") is operator.neg
+    assert te_quantization.resolve_quantizer_factory("operator.neg") is operator.neg
 
 
 @pytest.mark.parametrize(
@@ -67,33 +69,33 @@ def test_resolve_quantizer_factory_returns_callable():
 )
 def test_resolve_quantizer_factory_rejects_invalid_paths(path, error):
     with pytest.raises(ValueError, match=error):
-        custom_recipe.resolve_quantizer_factory(path)
+        te_quantization.resolve_quantizer_factory(path)
 
 
-@pytest.mark.skipif(custom_recipe.te_recipe is None, reason="Transformer Engine is not installed")
+@pytest.mark.skipif(te_quantization.te_recipe is None, reason="Transformer Engine is not installed")
 def test_build_custom_recipe_forwards_attention_flags():
     factory = Mock()
 
-    recipe = custom_recipe.build_custom_recipe(factory, fp8_dpa=True, fp8_mha=True)
+    recipe = te_quantization.build_custom_recipe(factory, fp8_dpa=True, fp8_mha=True)
 
     assert recipe.qfactory is factory
     assert recipe.fp8_dpa is True
     assert recipe.fp8_mha is True
 
 
-@pytest.mark.skipif(custom_recipe.te_recipe is None, reason="Transformer Engine is not installed")
+@pytest.mark.skipif(te_quantization.te_recipe is None, reason="Transformer Engine is not installed")
 def test_build_custom_recipe_rejects_unsupported_attention_flags():
     class RecipeWithoutAttentionFlags:
 
         def __init__(self, qfactory):
             self.qfactory = qfactory
 
-    with patch.object(custom_recipe.te_recipe, "CustomRecipe", RecipeWithoutAttentionFlags):
+    with patch.object(te_quantization.te_recipe, "CustomRecipe", RecipeWithoutAttentionFlags):
         with pytest.raises(ValueError, match="supports the 'fp8_dpa' constructor argument"):
-            custom_recipe.build_custom_recipe(Mock(), fp8_dpa=True)
+            te_quantization.build_custom_recipe(Mock(), fp8_dpa=True)
 
 
-@pytest.mark.skipif(custom_recipe.te_recipe is None, reason="Transformer Engine is not installed")
+@pytest.mark.skipif(te_quantization.te_recipe is None, reason="Transformer Engine is not installed")
 @pytest.mark.parametrize(
     ("config_kwargs", "recipe_getter"),
     [
@@ -142,7 +144,7 @@ def test_legacy_custom_recipe_paths_forward_attention_flags(config_kwargs, recip
 )
 def test_legacy_custom_recipe_warns_once(config_kwargs):
     mode = "fp8" if "fp8" in config_kwargs else "fp4"
-    custom_recipe._WARNED_LEGACY_CUSTOM_RECIPE_MODES.discard(mode)
+    quantization_utils._WARNED_LEGACY_CUSTOM_RECIPE_MODES.discard(mode)
     try:
         with pytest.warns(
             FutureWarning, match="Pass the factory path to --custom-recipe"
@@ -159,7 +161,7 @@ def test_legacy_custom_recipe_warns_once(config_kwargs):
         ]
         assert len(custom_recipe_warnings) == 1
     finally:
-        custom_recipe._WARNED_LEGACY_CUSTOM_RECIPE_MODES.discard(mode)
+        quantization_utils._WARNED_LEGACY_CUSTOM_RECIPE_MODES.discard(mode)
 
 
 @pytest.mark.skipif(not te_extension.HAVE_TE, reason="Transformer Engine is not installed")
@@ -300,7 +302,7 @@ def test_global_mxfp8_storage_rejects_inheriting_per_module_custom_recipe(storag
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.skipif(not te_recipe.HAVE_TE, reason="Transformer Engine is not installed")
+@pytest.mark.skipif(not te_quantization.HAVE_TE, reason="Transformer Engine is not installed")
 def test_get_quantization_context_uses_format_neutral_te_api():
     config = TransformerConfig(
         num_layers=1,
@@ -312,8 +314,8 @@ def test_get_quantization_context_uses_format_neutral_te_api():
     )
     expected_context = nullcontext()
 
-    with patch.object(te_recipe.te, "autocast", return_value=expected_context) as autocast:
-        context = te_recipe.get_quantization_context(config)
+    with patch.object(te_quantization.te, "autocast", return_value=expected_context) as autocast:
+        context = quantization_context.get_quantization_context(config)
 
     assert context is expected_context
     call_kwargs = autocast.call_args.kwargs
@@ -324,13 +326,13 @@ def test_get_quantization_context_uses_format_neutral_te_api():
     assert call_kwargs["recipe"].fp8_mha is True
 
 
-@pytest.mark.skipif(not te_recipe.HAVE_TE, reason="Transformer Engine is not installed")
+@pytest.mark.skipif(not te_quantization.HAVE_TE, reason="Transformer Engine is not installed")
 def test_custom_recipe_init_context_is_noop_without_parameter_storage():
     config = TransformerConfig(
         num_layers=1, hidden_size=128, num_attention_heads=4, custom_recipe=TEST_FACTORY_PATH
     )
 
-    with te_recipe.get_quantization_context(config, is_init=True):
+    with quantization_context.get_quantization_context(config, is_init=True):
         pass
 
 
@@ -340,8 +342,8 @@ def test_custom_recipe_is_materialized_once_per_config():
         num_layers=1, hidden_size=128, num_attention_heads=4, custom_recipe=TEST_FACTORY_PATH
     )
 
-    first = te_recipe.get_te_quantization_recipe(config)
-    second = te_recipe.get_te_quantization_recipe(config)
+    first = te_quantization.get_te_quantization_recipe(config)
+    second = te_quantization.get_te_quantization_recipe(config)
 
     assert first is second
 
@@ -367,16 +369,16 @@ def test_custom_recipe_alignment_uses_declared_value_or_conservative_fallback(co
     config = TransformerConfig(
         num_layers=1, hidden_size=128, num_attention_heads=4, **config_kwargs
     )
-    recipe = te_recipe.get_te_quantization_recipe(config)
+    recipe = te_quantization.get_te_quantization_recipe(config)
 
     # Every custom spelling must use the recipe's declared alignment rather than the
     # 16-byte default of the legacy FP8 enum.
     expected = getattr(recipe, "quantization_alignment", 128)
     assert expected != 16
-    assert te_recipe.get_quantization_alignment(config) == expected
+    assert quantization_context.get_quantization_alignment(config) == expected
     assert get_align_size_for_quantization(config) == expected
-    with patch.object(te_recipe, "get_te_quantization_recipe", return_value=object()):
-        assert te_recipe.get_quantization_alignment(config) == 128
+    with patch.object(quantization_context, "get_te_quantization_recipe", return_value=object()):
+        assert quantization_context.get_quantization_alignment(config) == 128
 
 
 @pytest.mark.parametrize(
@@ -418,7 +420,7 @@ def test_should_free_input_keeps_high_precision_rule_for_custom_recipes(
     assert should_free_input("mlp", True, config, num_local_experts) is expected
 
 
-@pytest.mark.skipif(not te_recipe.HAVE_TE, reason="Transformer Engine is not installed")
+@pytest.mark.skipif(not te_quantization.HAVE_TE, reason="Transformer Engine is not installed")
 @pytest.mark.parametrize(
     ("quant_kwargs", "expected"),
     [
@@ -434,16 +436,16 @@ def test_should_free_input_keeps_high_precision_rule_for_custom_recipes(
         ),
     ],
 )
-def test_supports_save_original_input_matches_recipe_family(quant_kwargs, expected):
+def test_te_supports_save_original_input_matches_recipe_family(quant_kwargs, expected):
     """Custom recipes rely on TE's per-quantizer validation of save_original_input."""
     config = TransformerConfig(num_layers=1, hidden_size=128, num_attention_heads=4, **quant_kwargs)
     if expected == "te-validates":
-        expected = te_recipe._te_validates_save_original_input()
+        expected = te_quantization._te_validates_save_original_input()
         # Without TE's validation helper, custom recipes must stay conservative.
         with patch.dict(sys.modules, {"transformer_engine.pytorch.module._common": None}):
-            assert te_recipe.supports_save_original_input(config) is False
+            assert te_quantization.te_supports_save_original_input(config) is False
 
-    assert te_recipe.supports_save_original_input(config) is expected
+    assert te_quantization.te_supports_save_original_input(config) is expected
 
 
 def test_mfsdp_v2_rejects_custom_recipe_at_startup():
@@ -510,7 +512,9 @@ def test_custom_recipe_dense_forward_backward_receives_semantic_role_names(facto
         # The projection reuses the attention output saved by DPA instead of a quantized
         # copy; TE validates the factory's quantizer at runtime.
         linear_proj = block.layers[0].self_attention.linear_proj
-        assert linear_proj.save_original_input is te_recipe.supports_save_original_input(config)
+        assert linear_proj.save_original_input is te_quantization.te_supports_save_original_input(
+            config
+        )
         hidden_states = torch.randn(
             16, 2, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
         )
@@ -1042,7 +1046,7 @@ def test_finish_init_names_match_module_paths_without_pipelining(model_type):
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.skipif(not te_recipe.HAVE_TE, reason="Transformer Engine is not installed")
+@pytest.mark.skipif(not te_quantization.HAVE_TE, reason="Transformer Engine is not installed")
 @pytest.mark.parametrize(
     "quant_kwargs",
     [
@@ -1059,11 +1063,11 @@ def test_disabled_quantization_context_restores_enclosing_recipe(quant_kwargs, c
 
     _skip_unless_fp8_available()
     config = TransformerConfig(num_layers=1, hidden_size=128, num_attention_heads=4, **quant_kwargs)
-    recipe = te_recipe.get_te_quantization_recipe(config)
+    recipe = te_quantization.get_te_quantization_recipe(config)
     disable = (
         get_fp8_disabled_context
         if compatibility_api
-        else te_recipe.get_quantization_disabled_context
+        else quantization_context.get_quantization_disabled_context
     )
     with te_extension.te.pytorch.autocast(enabled=True, recipe=recipe):
         assert FP8GlobalStateManager.is_fp8_enabled()
@@ -1073,7 +1077,7 @@ def test_disabled_quantization_context_restores_enclosing_recipe(quant_kwargs, c
         assert FP8GlobalStateManager.get_fp8_recipe() is recipe
 
 
-@pytest.mark.skipif(not te_recipe.HAVE_TE, reason="Transformer Engine is not installed")
+@pytest.mark.skipif(not te_quantization.HAVE_TE, reason="Transformer Engine is not installed")
 @pytest.mark.parametrize("precision", ["fp8", "fp4"])
 @pytest.mark.parametrize("compatibility_api", [False, True], ids=["canonical", "fp8-wrapper"])
 def test_disabled_quantization_init_restores_parameter_storage(precision, compatibility_api):
@@ -1090,9 +1094,9 @@ def test_disabled_quantization_init_restores_parameter_storage(precision, compat
     disable = (
         get_fp8_disabled_context
         if compatibility_api
-        else te_recipe.get_quantization_disabled_context
+        else quantization_context.get_quantization_disabled_context
     )
-    with te_recipe.get_quantization_context(config, is_init=True):
+    with quantization_context.get_quantization_context(config, is_init=True):
         assert FP8GlobalStateManager.with_fp8_parameters()
         with disable(config, is_init=True):
             assert not FP8GlobalStateManager.with_fp8_parameters()
@@ -1261,7 +1265,7 @@ def test_dense_gemm_alignment_is_format_specific_and_deferred_for_custom_recipes
         config = TransformerConfig(
             num_layers=1, hidden_size=128, num_attention_heads=4, **config_kwargs
         )
-    assert te_recipe.get_dense_gemm_alignment(config) == expected
+    assert quantization_context.get_dense_gemm_alignment(config) == expected
 
 
 def _first_layer_in_proj(model, pattern):

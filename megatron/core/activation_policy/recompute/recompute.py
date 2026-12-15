@@ -6,7 +6,7 @@ from torch import Tensor
 
 from megatron.core.models.hybrid.layers import utils as hybrid_layer_utils
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.quantization.te_recipe import get_quantization_context
+from megatron.core.quantization.context import get_quantization_context
 from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.tensor_observation import observe_layer_residuals

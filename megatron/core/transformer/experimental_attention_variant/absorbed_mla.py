@@ -21,6 +21,7 @@ from typing import NoReturn, Optional, Union
 import torch
 
 from megatron.core import tensor_parallel
+from megatron.core.extensions.te_quantization import te_supports_save_original_input
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.models.common.embeddings import (
@@ -34,7 +35,6 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
-from megatron.core.quantization.te_recipe import supports_save_original_input
 from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.tensor_parallel.mappings import (
@@ -303,7 +303,7 @@ class AbsorbedMLASelfAttention(Attention):
         if (
             HAVE_TE
             and isinstance(self.linear_proj, TELinear)
-            and supports_save_original_input(self.config)
+            and te_supports_save_original_input(self.config)
         ):
             # For quantized training, the output of the fused core_attn is saved by itself, and
             # linear_proj also saves the quantized tensor of this output. Here we set the

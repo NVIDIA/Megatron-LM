@@ -27,6 +27,7 @@ from megatron.core.activation_policy.recompute.checkpointing import activation_r
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
+from megatron.core.extensions.te_quantization import get_cached_custom_recipe
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.ops.linear.ordered import tp_shard_row_linear
@@ -47,7 +48,6 @@ from megatron.core.process_groups_config import (
     resolve_gtp_remat_group,
     warn_global_process_group_fallback,
 )
-from megatron.core.quantization.custom_recipe import get_cached_custom_recipe
 from megatron.core.quantization.quant_config import QuantizationConfig
 from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import suspend_tensor_observations

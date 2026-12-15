@@ -16,8 +16,8 @@ from megatron.core.activations import squared_relu
 from megatron.core.context_parallel import CPLayout
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.inference.moe import InferenceGroupedGemmBackend
-from megatron.core.quantization.custom_recipe import warn_deprecated_legacy_custom_recipe
 from megatron.core.quantization.quant_config import RecipeConfig
+from megatron.core.quantization.utils import warn_deprecated_legacy_custom_recipe
 from megatron.core.transformer.cuda_graph_config import (
     ALLOWED_INFERENCE_SCOPES,
     get_deprecated_cuda_graph_modules_migration,

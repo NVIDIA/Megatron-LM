@@ -843,7 +843,7 @@ def test_mla_up_proj_recompute_replays_custom_recipe(layer_number):
     so instead of comparing against a model without recompute, compare each checkpointed
     projection's backward replay with its own forward output.
     """
-    from megatron.core.quantization.te_recipe import get_quantization_context
+    from megatron.core.quantization.context import get_quantization_context
     from tests.unit_tests.test_custom_recipe import TEST_FACTORY_PATH, _skip_unless_fp8_available
 
     _skip_unless_fp8_available()

@@ -1,11 +1,14 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
 import re
+import warnings
 from typing import Any, Optional, Union
 
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
 
 from .quant_config import GlobMatcher, MatchContext, QuantizationConfig, RecipeConfig
+
+_WARNED_LEGACY_CUSTOM_RECIPE_MODES: set[str] = set()
 
 
 def is_quantization_enabled(config: Any) -> bool:
@@ -30,6 +33,19 @@ def is_custom_recipe_selected(config: Any) -> bool:
     if getattr(config, "fp4", None) and getattr(config, "fp4_recipe", None) == Fp4Recipe.custom:
         return True
     return False
+
+
+def warn_deprecated_legacy_custom_recipe(mode: str) -> None:
+    """Warn once per process for a legacy format-scoped custom recipe."""
+    if mode in _WARNED_LEGACY_CUSTOM_RECIPE_MODES:
+        return
+    _WARNED_LEGACY_CUSTOM_RECIPE_MODES.add(mode)
+    warnings.warn(
+        f"--{mode}-recipe custom and --{mode}-quantizer-factory are deprecated and will be "
+        "removed in a future release. Pass the factory path to --custom-recipe instead.",
+        FutureWarning,
+        stacklevel=3,
+    )
 
 
 def disable_quantization(config: Any) -> None:

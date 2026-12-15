@@ -12,6 +12,7 @@ import torch
 from torch import Tensor
 
 from megatron.core import tensor_parallel
+from megatron.core.extensions.te_quantization import te_supports_save_original_input
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
@@ -29,7 +30,6 @@ from megatron.core.process_groups_config import (
     ProcessGroupCollection,
     warn_global_process_group_fallback,
 )
-from megatron.core.quantization.te_recipe import supports_save_original_input
 from megatron.core.tensor_parallel.mappings import all_gather_last_dim_from_tensor_parallel_region
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import (
@@ -509,7 +509,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         if (
             HAVE_TE
             and isinstance(self.linear_proj, TELinear)
-            and supports_save_original_input(self.config)
+            and te_supports_save_original_input(self.config)
         ):
             # For quantized training, the output of the fused core_attn is saved by itself, and
             # linear_proj also saves the quantized tensor of this output. Here we set the

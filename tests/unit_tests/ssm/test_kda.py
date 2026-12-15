@@ -383,7 +383,7 @@ def test_kda_gdn_recompute_replays_custom_recipe():
     recompute path selected ``tensor_parallel.checkpoint`` from those flags, backward would
     replay the projections without the recipe and differ from the non-recompute gradients.
     """
-    from megatron.core.quantization.te_recipe import get_quantization_context
+    from megatron.core.quantization.context import get_quantization_context
     from tests.unit_tests.test_custom_recipe import TEST_FACTORY_PATH, _skip_unless_fp8_available
 
     _skip_unless_fp8_available()
