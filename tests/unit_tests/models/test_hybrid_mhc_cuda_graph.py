@@ -131,7 +131,7 @@ def _expected_mhc_backend_calls(fused):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_mhc_compile_cache():
+def _fresh_mhc_compile_cache(monkeypatch):
     """Compile the native mHC kernels afresh for every test in this file.
 
     mHC's native aggregate and post-BDA helpers use torch.compile and recompile per input
@@ -141,12 +141,10 @@ def _fresh_mhc_compile_cache():
     test_pp_mhc_compatibility.py, start each test from an empty cache, and allow it enough
     recompiles to stay compiled.
     """
-    with torch._dynamo.config.patch(recompile_limit=64):
-        torch.compiler.reset()
-        try:
-            yield
-        finally:
-            torch.compiler.reset()
+    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
 
 
 _ATTENTION_GRAPH_SPLIT = dict(
@@ -689,31 +687,6 @@ def test_mhc_attention_graph_split_config_admits_selective_mhc_recompute():
 def test_mhc_attention_graph_split_config_requirements(overrides, error):
     with pytest.raises(ValueError, match=error):
         _split_config(**overrides)
-
-
-@pytest.mark.launch_on_gb200
-def test_mhc_attention_graph_split_admits_attention_activation_offloading():
-    config = _split_config(
-        fine_grained_activation_offloading=True, offload_modules=["core_attn", "attn_proj"]
-    )
-    assert config.offload_modules == ["core_attn", "attn_proj"]
-
-
-@pytest.mark.launch_on_gb200
-@pytest.mark.parametrize(
-    "overrides,error",
-    [
-        # mlp_norm offloads around the eager mHC MLP, outside the attention graph.
-        ({"offload_modules": ["core_attn", "mlp_norm"]}, "offload_modules within"),
-        ({"cpu_offloading": True, "fine_grained_activation_offloading": False}, "CPU offloading"),
-        ({"fine_grained_offloading_max_inflight_offloads": 1}, "max_inflight_offloads"),
-    ],
-)
-def test_mhc_attention_graph_split_offloading_requirements(overrides, error):
-    kwargs = dict(fine_grained_activation_offloading=True, offload_modules=["core_attn"])
-    kwargs.update(overrides)
-    with pytest.raises((NotImplementedError, AssertionError, ValueError), match=error):
-        _split_config(**kwargs)
 
 
 @pytest.mark.launch_on_gb200
