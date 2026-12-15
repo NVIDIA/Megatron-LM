@@ -45,6 +45,7 @@ def _reset_static_buffers():
     StaticBufferLoader.pinned_buffers = {'training': {}, 'validation': {}}
     StaticBufferLoader.staging_done_event = {'training': None, 'validation': None}
     StaticBufferLoader.consumed_event = {'training': None, 'validation': None}
+    StaticBufferLoader.input_storages = {'training': None, 'validation': None}
 
 
 @pytest.mark.launch_on_gb200
@@ -383,6 +384,9 @@ def _make_inputs(step, chunk, microbatch, device, nested):
         'packed_seq': torch.randint(0, 100, (microbatch + 1,), generator=generator),
         # Not contiguous, so this key is not stacked.
         'transposed': torch.randn(4, 3, generator=generator).t(),
+        # is_contiguous() is True, but the stride (9, 1) is not the contiguous one, so this key
+        # is not stacked and keeps that stride.
+        'row_slice': torch.randn(1, 9, generator=generator)[:, :8],
         'num_tokens': 32 + step + chunk,
     }
     if chunk == 0:
@@ -450,7 +454,7 @@ def _stage_steps(batched, device, num_chunks, nested, stage, num_steps, num_micr
         None if chunk == missing_chunk else chunk_iterator(chunk) for chunk in range(num_chunks)
     ]
     model = [torch.nn.Identity() for _ in range(num_chunks)]
-    snapshots, data_ptrs, counts = [], [], []
+    snapshots, data_ptrs, counts, returned = [], [], [], []
     for _ in range(num_steps):
         data_list = wrapper.data_read(iterators, model, stage == 'training', num_microbatches)
         torch.cuda.synchronize()
@@ -462,7 +466,22 @@ def _stage_steps(batched, device, num_chunks, nested, stage, num_steps, num_micr
             else:
                 chunk_data = list(chunk_data)
                 assert len(chunk_data) == num_microbatches
-                assert all(static is buffers[b] for b, static in enumerate(chunk_data))
+                # Both paths return new dicts whose tensors are the static buffers. Record the
+                # keys and other values that each chunk gets, to compare the two paths.
+                chunk_views = []
+                for b, static in enumerate(chunk_data):
+                    assert static is not buffers[b]
+                    view = {}
+                    for key, value in static.items():
+                        if isinstance(value, torch.Tensor):
+                            assert value is buffers[b][key]
+                        if isinstance(value, (torch.Tensor, dict, list, tuple)):
+                            # Containers are the cached ones too; their tensors are buffers.
+                            assert value is buffers[b][key]
+                            value = 'static buffer'
+                        view[key] = value
+                    chunk_views.append(view)
+                returned.append(chunk_views)
         snapshots.append(_snapshot(buffers))
         data_ptrs.append(_data_ptrs(buffers))
         counts.append([None if iterator is None else iterator.count for iterator in iterators])
@@ -471,7 +490,7 @@ def _stage_steps(batched, device, num_chunks, nested, stage, num_steps, num_micr
             consumed_event = torch.cuda.Event()
             consumed_event.record()
             StaticBufferLoader.consumed_event[stage] = consumed_event
-    return snapshots, data_ptrs, counts
+    return snapshots, data_ptrs, counts, returned
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -481,10 +500,10 @@ def _stage_steps(batched, device, num_chunks, nested, stage, num_steps, num_micr
 def test_batched_input_staging_matches_per_microbatch_staging(device, num_chunks, nested, stage):
     """Batched staging leaves the same static buffers and reads the same data as the default."""
     num_steps, num_microbatches = 3, 4
-    expected_snapshots, expected_ptrs, expected_counts = _stage_steps(
+    expected_snapshots, expected_ptrs, expected_counts, expected_returned = _stage_steps(
         False, device, num_chunks, nested, stage, num_steps, num_microbatches
     )
-    snapshots, data_ptrs, counts = _stage_steps(
+    snapshots, data_ptrs, counts, returned = _stage_steps(
         True, device, num_chunks, nested, stage, num_steps, num_microbatches
     )
 
@@ -493,6 +512,8 @@ def test_batched_input_staging_matches_per_microbatch_staging(device, num_chunks
         _assert_same_snapshot(snapshot, expected)
     # Every iterator is read once per microbatch and step, as by the default path.
     assert counts == expected_counts
+    # Every chunk gets the same keys and values as from the default path.
+    assert returned == expected_returned
     for step, step_counts in enumerate(counts):
         assert all(count is None or count == (step + 1) * num_microbatches for count in step_counts)
     # The static buffers are allocated once and reused in later steps.
@@ -566,3 +587,177 @@ def test_full_cuda_graph_replay_with_batched_input_staging(mocker, device):
     finally:
         wrapper.reset_cuda_graph()
         Utils.destroy_model_parallel()
+
+
+def _tokens(step, microbatch):
+    return torch.arange(16).reshape(2, 8) + 1000 * step + 10 * microbatch
+
+
+class _ReusedDictIterator:
+    """Yields one dict object and replaces its tensor on every next()."""
+
+    def __init__(self, device):
+        self.device, self.step, self.microbatch, self.inputs = device, 0, 0, {}
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.inputs['tokens'] = _tokens(self.step, self.microbatch).to(self.device)
+        self.microbatch += 1
+        return self.inputs
+
+
+class _ReusedTensorIterator(_ReusedDictIterator):
+    """Yields one dict and one tensor and overwrites the tensor in place on every next()."""
+
+    def __next__(self):
+        value = _tokens(self.step, self.microbatch).to(self.device)
+        if 'tokens' not in self.inputs:
+            self.inputs['tokens'] = value
+        else:
+            self.inputs['tokens'].copy_(value)
+        self.microbatch += 1
+        return self.inputs
+
+
+class _SlicesIterator(_ReusedDictIterator):
+    """Yields separate slices of one tensor that it never writes again."""
+
+    def __init__(self, device, num_steps, num_microbatches):
+        super().__init__(device)
+        self.all_tokens = torch.stack(
+            [_tokens(s, b) for s in range(num_steps) for b in range(num_microbatches)]
+        ).to(device)
+        self.num_microbatches = num_microbatches
+
+    def __next__(self):
+        index = self.step * self.num_microbatches + self.microbatch
+        self.microbatch += 1
+        return {'tokens': self.all_tokens[index]}
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("iterator_cls", [_ReusedDictIterator, _ReusedTensorIterator, _SlicesIterator])
+def test_batched_input_staging_snapshots_reads(device, iterator_cls):
+    """Each microbatch is staged with the values it had when it was read, also when the
+    iterator reuses its dict or overwrites its tensors on the next read."""
+    _reset_static_buffers()
+    num_steps, num_microbatches = 3, 4
+    if iterator_cls is _SlicesIterator:
+        iterator = iterator_cls(device, num_steps, num_microbatches)
+    else:
+        iterator = iterator_cls(device)
+    wrapper = FullCudaGraphWrapper(lambda **_: None, batched_input_staging=True)
+    for step in range(num_steps):
+        iterator.step, iterator.microbatch = step, 0
+        (chunk_data,) = wrapper.data_read([iterator], [torch.nn.Identity()], True, num_microbatches)
+        torch.cuda.synchronize()
+        for b, static in enumerate(chunk_data):
+            assert torch.equal(static['tokens'].cpu(), _tokens(step, b))
+    # Only an iterator that overwrites its tensors makes the reads cloned.
+    assert wrapper.clone_reads['training'] == (iterator_cls is _ReusedTensorIterator)
+
+
+def test_batched_input_staging_rows_have_own_version_counters():
+    """Stacked static buffers share one storage, but an in-place change of one microbatch's
+    buffer does not invalidate another microbatch's buffer that autograd saved."""
+    _reset_static_buffers()
+    num_microbatches = 2
+    batches = [{'tokens': _tokens(0, b)} for b in range(num_microbatches)]
+    wrapper = FullCudaGraphWrapper(lambda **_: None, batched_input_staging=True)
+    wrapper.data_read([iter(batches)], [torch.nn.Identity()], True, num_microbatches)
+    torch.cuda.synchronize()
+    buffers = StaticBufferLoader.static_buffers['training']
+    assert set(StaticBufferLoader.stacked_buffers['training']) == {'tokens'}
+    row0, row1 = buffers[0]['tokens'], buffers[1]['tokens']
+    assert row1.data_ptr() == row0.data_ptr() + row0.numel() * row0.element_size()
+
+    weight = torch.randn(4096, 4, device="cuda", requires_grad=True)
+    out = torch.nn.functional.embedding(row0, weight)
+    version = row0._version
+    row1.masked_fill_(row1 > 20, 0)
+    assert row0._version == version
+    out.sum().backward()
+    assert weight.grad is not None
+
+
+@pytest.mark.parametrize("result_is_input_view", [False, True])
+def test_batched_input_staging_waits_for_results_that_view_inputs(mocker, result_is_input_view):
+    """After a replay, the next staging waits only for the replay unless the result shares
+    storage with an input, which the caller can still read after the replay."""
+    mocker.patch("megatron.core.full_cuda_graph.get_all_rng_states", return_value={})
+    mocker.patch(
+        "megatron.core.full_cuda_graph.get_rerun_state_machine",
+        return_value=RerunStateMachine(mode=RerunMode.DISABLED),
+    )
+    mocker.patch("torch.autograd.graph.set_override_stale_capture_stream", create=True)
+    Utils.initialize_model_parallel()
+    num_steps, num_microbatches, warmup_steps = 4, 2, 1
+
+    def forward_backward(*, data_iterator, num_microbatches, **_):
+        batches = [next(data_iterator[0]) for _ in range(num_microbatches)]
+        if result_is_input_view:
+            return batches[0]['loss_mask'][0]
+        return torch.stack([batch['loss_mask'] for batch in batches]).sum()
+
+    inputs = [
+        [_make_inputs(step, 0, b, "cpu", False) for b in range(num_microbatches)]
+        for step in range(num_steps)
+    ]
+    iterator = iter([batch for step_inputs in inputs for batch in step_inputs])
+    wrapper = FullCudaGraphWrapper(
+        forward_backward, cuda_graph_warmup_steps=warmup_steps, batched_input_staging=True
+    )
+    wrapper.reset_cuda_graph()
+    try:
+        for step in range(num_steps):
+            result = wrapper(
+                model=[torch.nn.Identity()],
+                data_iterator=[iterator],
+                num_microbatches=num_microbatches,
+                seq_length=16,
+                forward_only=False,
+            )
+            first = StaticBufferLoader.unwrap_inputs(inputs[step][0])
+            expected = first['loss_mask'][0] if result_is_input_view else None
+            if expected is not None:
+                assert torch.equal(result.cpu(), expected)
+            consumed_event = StaticBufferLoader.consumed_event['training']
+            replayed = step >= warmup_steps
+            assert (consumed_event is not None) == (replayed and not result_is_input_view)
+    finally:
+        wrapper.reset_cuda_graph()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_batched_input_staging_tensor_dataset_loaders(packed):
+    """The RL log-prob loaders yield lists of tensors; batched staging returns lists too."""
+    from torch.utils.data import DataLoader, TensorDataset
+
+    _reset_static_buffers()
+    num_rows, micro_batch_size = 8, 1 if packed else 2
+    trajs = torch.arange(num_rows * 16).reshape(num_rows, 16)
+    posids = torch.arange(16).repeat(num_rows, 1)
+    if packed:
+        loader = DataLoader(TensorDataset(torch.arange(num_rows)), batch_size=1)
+    else:
+        loader = DataLoader(TensorDataset(trajs, posids), batch_size=micro_batch_size)
+    num_microbatches = num_rows // micro_batch_size // 2
+    iterator = iter(loader)
+    wrapper = FullCudaGraphWrapper(lambda **_: None, batched_input_staging=True)
+    for step in range(2):
+        (chunk_data,) = wrapper.data_read([iterator], [torch.nn.Identity()], False, num_microbatches)
+        torch.cuda.synchronize()
+        for b, batch in enumerate(chunk_data):
+            row = (step * num_microbatches + b) * micro_batch_size
+            assert isinstance(batch, list)
+            if packed:
+                # As in logprobs_forward_step: bin_tensor = next(data_iterator)[0]
+                (bin_tensor,) = batch
+                assert bin_tensor.item() == row
+            else:
+                b_trajs, b_posids = batch
+                assert torch.equal(b_trajs.cpu(), trajs[row : row + micro_batch_size])
+                assert torch.equal(b_posids.cpu(), posids[row : row + micro_batch_size])
