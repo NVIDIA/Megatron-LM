@@ -101,3 +101,26 @@ def make_coordinator_direct(
     coordinator._identities_list = list(sorted_identities)
 
     return coordinator
+
+
+def make_llama_style_tokenizer(path):
+    """Save a Llama 2 style Hugging Face fast tokenizer to ``path`` and load it as Megatron does.
+
+    Its decoder drops the space that starts its text, as SentencePiece models' decoders do, so
+    ``▁world`` decodes to "world" alone but to " world" after ``▁Hello``. Token ids: 0 ``<unk>``,
+    1 ``<s>``, 2 ``</s>`` (EOS), 3 ``▁Hello``, 4 ``▁world``.
+    """
+    from tokenizers import Tokenizer, decoders, models
+    from transformers import PreTrainedTokenizerFast
+
+    from megatron.core.tokenizers import MegatronTokenizer
+
+    vocab = {"<unk>": 0, "<s>": 1, "</s>": 2, "▁Hello": 3, "▁world": 4}
+    backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
+    backend.decoder = decoders.Sequence(
+        [decoders.Replace("▁", " "), decoders.Fuse(), decoders.Strip(" ", 1, 0)]
+    )
+    PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="<unk>", bos_token="<s>", eos_token="</s>"
+    ).save_pretrained(path)
+    return MegatronTokenizer.from_pretrained(str(path), metadata_path={"library": "huggingface"})

@@ -19,7 +19,6 @@ import torch
 from megatron.core.inference import media_preprocessing
 from megatron.core.inference.config import ImageProcessingConfig, VideoProcessingConfig
 from megatron.core.inference.sampling_params import SamplingParams
-from megatron.core.inference.utils import detokenize_tokens
 from megatron.core.utils import experimental_api, nvtx_range_pop, nvtx_range_push
 
 
@@ -1014,6 +1013,10 @@ class DynamicInferenceEvent:
 
 # The sampling metadata of a greedy request: the neutral values of a padding row.
 _GREEDY_SAMPLING_METADATA = {"temperature": 1.0, "top_k": 0, "top_p": 0.0}
+# Generated text is decoded after at most this many of the prompt's last token ids (see
+# `DynamicInferenceRequest.finalize_text`): enough to read the first generated token as it reads
+# after the prompt, without decoding a long prompt.
+_PROMPT_CONTEXT_TOKENS = 8
 
 
 @experimental_api
@@ -1089,6 +1092,10 @@ class DynamicInferenceRequest(InferenceRequest):
     # accepts a reply that carries them.
     payload_offloaded: bool = False
     payload_stage_metadata: Dict[str, Any] = field(default_factory=dict)
+    # Wire-only too: serialize() writes the prompt's last token ids for a request whose
+    # text the DP coordinator decodes (detokenize_generations), even when the prompt itself
+    # is dropped, and the coordinator reads them off the wire dict (see finalize_text).
+    prompt_context_tokens: Optional[List[int]] = None
 
     def __post_init__(self):
         self.sampling_params = copy.deepcopy(self.sampling_params)
@@ -1151,6 +1158,10 @@ class DynamicInferenceRequest(InferenceRequest):
     def finalize_text(self, tokenizer: Any) -> "DynamicInferenceRequest":
         """Populate generated text by decoding the complete generated token stream.
 
+        The tokens are decoded after the prompt's last token ids, so the text reads as it
+        does after the prompt: a decoder that drops the space starting a sequence's first
+        word (Llama 2 style) would otherwise drop the first generated space.
+
         Args:
             tokenizer: Tokenizer used to decode ``generated_tokens``.
 
@@ -1165,11 +1176,26 @@ class DynamicInferenceRequest(InferenceRequest):
         if self.generated_text is not None:
             return self
 
+        # Deferred: the text-generation server package imports this module.
+        from megatron.core.inference.text_generation_server.dynamic_text_gen_server.incremental_detokenizer import (  # pylint: disable=line-too-long
+            detokenize_after_prompt,
+        )
+
         detokenize_stop_sequence = getattr(self.sampling_params, "detokenize_stop_sequence", False)
-        self.generated_text = detokenize_tokens(
-            tokenizer, self.generated_tokens, remove_EOD=not detokenize_stop_sequence
+        self.generated_text = detokenize_after_prompt(
+            tokenizer,
+            self._prompt_context_token_ids(),
+            self.generated_tokens,
+            remove_eos=not detokenize_stop_sequence,
         )
         return self
+
+    def _prompt_context_token_ids(self) -> List[int]:
+        """Return the prompt's last token ids, after which the generated text is decoded."""
+        if self.prompt_tokens is None:
+            return []
+        context = self.prompt_tokens[-_PROMPT_CONTEXT_TOKENS:]
+        return context.tolist() if isinstance(context, torch.Tensor) else list(context)
 
     def __str__(self):
         return ", ".join(
@@ -1261,6 +1287,8 @@ class DynamicInferenceRequest(InferenceRequest):
         obj["prompt_length"] = prompt_len
         obj["payload_offloaded"] = payload_offloaded
         obj["payload_stage_metadata"] = dict(payload_stage_metadata or {})
+        if getattr(self.sampling_params, "detokenize_generations", False):
+            obj["prompt_context_tokens"] = self._prompt_context_token_ids()
 
         return obj
 

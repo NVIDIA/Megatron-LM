@@ -35,6 +35,7 @@ from megatron.core.inference.inference_request import (
     update_inference_hash,
 )
 from megatron.core.inference.sampling_params import SamplingParams
+from tests.unit_tests.inference.coordinator_test_utils import make_llama_style_tokenizer
 
 
 def _make_dynamic_request(**kwargs):
@@ -717,6 +718,22 @@ def test_dynamic_inference_request_record_checkpoint_and_merge():
     # Never-stamped requests record None epochs (non-RL serving).
     finished_cd = FinishedRequestRecord.from_request(merged_cd)
     assert finished_cd.policy_epoch is None and finished_cd.num_evictions == 0
+
+
+def test_finalize_text_reads_as_after_the_prompt(tmp_path):
+    """The generated text is what the generated tokens add after the prompt.
+
+    A Llama 2 style decoder drops the space that starts its text, so the generated
+    tokens decoded alone would lose the first generated space.
+    """
+    tokenizer = make_llama_style_tokenizer(tmp_path)
+    hello, world = 3, 4
+    assert tokenizer.detokenize([world]) == "world"
+    request = _make_dynamic_request(
+        prompt_tokens=torch.tensor([hello]), generated_tokens=[world, world, tokenizer.eod]
+    )
+
+    assert request.finalize_text(tokenizer).generated_text == " world world"
 
 
 def test_vlm_checkpoint_preserves_video_timing_metadata_and_mask():
