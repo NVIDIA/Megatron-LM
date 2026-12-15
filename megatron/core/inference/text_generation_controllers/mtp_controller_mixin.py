@@ -15,7 +15,6 @@ the model -- including the chunked-prefill boundary carry, which lives on the co
 `MTPMetadata` so that it is invalidated alongside every other piece of MTP state.
 """
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import List, Optional
@@ -180,15 +179,7 @@ class MTPControllerMixin:
         self._mtp_commit_row_indices_buf = build_mtp_commit_row_indices(
             max_requests, self.num_speculative_tokens, device
         )
-        # The co-resident MTP graph consumes slices of these static inputs under
-        # inference mode. Allocate them in that mode too for TE's fused norm views.
-        config = getattr(context, "config", None)
-        with (
-            torch.inference_mode()
-            if config and config.symm_mem_decoupled_barriers
-            else nullcontext()
-        ):
-            self._alloc_mtp_commit_graph_inputs(self._max_mtp_commit_graph_request_count(context))
+        self._alloc_mtp_commit_graph_inputs(self._max_mtp_commit_graph_request_count(context))
         self._async_sched_sampled_mtp_tokens_cpu_buffer = torch.empty(
             [self.num_speculative_tokens, max_requests],
             dtype=torch.int64,
@@ -282,7 +273,10 @@ class MTPControllerMixin:
             " hidden rows"
         )
         return (
-            self._mtp_commit_hidden_buf[:hidden_rows],
+            # Capture can run in inference mode with a buffer allocated outside it.
+            # Give forward_single_position a viewless alias so make_viewless_tensor
+            # does not mix the two tensor types before RMSNorm. Keep the same storage.
+            self._mtp_commit_hidden_buf[:hidden_rows].detach(),
             self._mtp_commit_token_ids_buf[:, :rows],
             self._mtp_commit_position_ids_buf[:, :rows],
         )
