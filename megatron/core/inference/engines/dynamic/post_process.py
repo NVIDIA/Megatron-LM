@@ -606,7 +606,6 @@ class StepPostProcessingMixin:
                         request,
                         record=self.requests[request_id].record,
                         num_new_tokens=num_new_tokens,
-                        final=request_id in finished_request_ids or eos_mid_block_hit,
                     )
                 )
 
@@ -1104,7 +1103,6 @@ class StepPostProcessingMixin:
         *,
         record: Optional[DynamicInferenceRequestRecord] = None,
         num_new_tokens: Optional[int] = None,
-        final: bool = False,
     ) -> Tuple[bool, int, int]:
         """Check if a request should stop due to stop words (after token is appended).
 
@@ -1122,7 +1120,8 @@ class StepPostProcessingMixin:
         Stop words match the generated text (see `_find_stop_word_match`), and tokens
         are trimmed whole: the output keeps the tokens through the one that completes
         the stop word, or with the stop word removed, the tokens before the one in which
-        it begins.
+        it begins. When the request's last token ends it, no later token can complete a
+        split character, so a trailing U+FFFD is matched as text.
 
         Args:
             request: The request to check.
@@ -1131,8 +1130,6 @@ class StepPostProcessingMixin:
             num_new_tokens: Number of tokens appended in the current step. The
                 returned trim count is limited to these tokens so the caller can
                 trim pending log-probability results without deleting prompt data.
-            final: Whether the request finishes this step, so that no token follows
-                the ones appended.
 
         Returns:
             Tuple of (stop_word_hit, num_new_tokens_trimmed,
@@ -1200,6 +1197,16 @@ class StepPostProcessingMixin:
 
             if segment.generated_length is not None:
                 segment.generated_length = len(segment.generated_tokens)
+
+        # The request ends with its last token when that token reaches its token limit or
+        # ends generation (an EOS or a stop token id): the rules by which the controller, the
+        # speculative-step scan and a handoff admission end it.
+        tokens = request.generated_tokens
+        budget = request.sampling_params.num_tokens_to_generate
+        final = bool(tokens) and (
+            (budget is not None and len(tokens) >= budget)
+            or tokens[-1] in self._terminating_token_ids(request)
+        )
 
         # Search every endpoint produced in this step before mutating state.
         matched_stop = self._find_stop_word_match(

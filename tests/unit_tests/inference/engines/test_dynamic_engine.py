@@ -4818,7 +4818,8 @@ def _stop_word_engine(num_speculative_tokens=0, detokenize=_bracketed_text):
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.num_speculative_tokens = num_speculative_tokens
     engine.controller = types.SimpleNamespace(
-        tokenizer=types.SimpleNamespace(detokenize=detokenize)
+        tokenizer=types.SimpleNamespace(detokenize=detokenize),
+        terminating_token_ids=lambda termination_id, stop_token_ids=None: frozenset(),
     )
     return engine
 
