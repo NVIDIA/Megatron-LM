@@ -514,15 +514,19 @@ def test_shutdown_after_prefill_startup_failure(coresident_env, monkeypatch):
     """A failed executor build leaves no outstanding round for shutdown to drain."""
     engine = _engine(_model("transformer"), "transformer", start_suspended=True)
 
-    def fail(context):
+    def fail(self, context):
         raise MemoryError("executor build failed")
 
-    monkeypatch.setattr(engine._worker, "_build_executor", fail)
+    monkeypatch.setattr(type(engine._worker), "_build_executor", fail)
     with pytest.raises(MemoryError, match="executor build failed"):
         engine.resume()
     # Check before shutdown so a regression fails here instead of hanging the suite.
     assert engine._rounds is None
     _shutdown(engine)
+    engine_ref = weakref.ref(engine)
+    del engine
+    gc.collect()
+    assert engine_ref() is None
     assert not _prefill_running()
     assert torch.cuda.current_stream() == torch.cuda.default_stream()
 

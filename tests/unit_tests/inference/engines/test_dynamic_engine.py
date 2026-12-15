@@ -2832,7 +2832,7 @@ def test_recompute_suspend_resume_readds_prefix_cached_request_with_fresh_hashes
     engine._vision_embedding_cache_bytes = 0
     engine._add_request = mock.Mock()
     engine._notify_cond_for_new_request = mock.Mock(return_value=None)
-    engine._loop = types.SimpleNamespace(call_soon_threadsafe=mock.Mock())
+    engine._loop = types.SimpleNamespace(is_running=lambda: True, call_soon_threadsafe=mock.Mock())
 
     with (
         mock.patch.object(DynamicInferenceEngine, "suspend_resume_ctx", return_value=nullcontext()),
@@ -2856,6 +2856,7 @@ def test_recompute_suspend_resume_readds_prefix_cached_request_with_fresh_hashes
     assert engine.context.reinitialize_inference_state_buffers.call_count == 1
     engine.controller._async_sched_forward.clear.assert_called_once_with()
     assert engine.state == EngineState.RUNNING
+    engine._loop.call_soon_threadsafe.assert_called_once()
     replayed = [call.args[0].request_id for call in engine._add_request.call_args_list]
     assert replayed == [23, 24, 26, 25]
 
@@ -2893,7 +2894,7 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
     engine.vision_embedding_cache_max_bytes = 0
     engine._vision_embedding_cache = OrderedDict()
     engine._vision_embedding_cache_bytes = 0
-    engine._loop = types.SimpleNamespace(call_soon_threadsafe=mock.Mock())
+    engine._loop = types.SimpleNamespace(is_running=lambda: True, call_soon_threadsafe=mock.Mock())
     engine._notify_cond_for_new_request = mock.Mock(return_value=None)
 
     def register(request, *, is_resume=False):
@@ -3034,7 +3035,7 @@ def test_first_resume_reencodes_media_queued_before_the_weights():
     engine._vision_embedding_cache_bytes = 0
     engine._add_request = mock.Mock()
     engine._notify_cond_for_new_request = mock.Mock(return_value=None)
-    engine._loop = types.SimpleNamespace(call_soon_threadsafe=mock.Mock())
+    engine._loop = types.SimpleNamespace(is_running=lambda: True, call_soon_threadsafe=mock.Mock())
 
     with (
         mock.patch.object(DynamicInferenceEngine, "suspend_resume_ctx", return_value=nullcontext()),

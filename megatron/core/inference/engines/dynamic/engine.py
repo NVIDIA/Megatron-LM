@@ -1051,10 +1051,13 @@ class DynamicInferenceEngine(
         # If we are not using the inference coordinator, we need to manually handle state.
         if not self.use_coordinator:
             self.state = EngineState.RUNNING
-            # Notify the condition variable that run_engine() waits on.
-            self._loop.call_soon_threadsafe(
-                asyncio.create_task, self._notify_cond_for_new_request()
-            )
+            # Synchronous callers may never run the loop. A queued coroutine would
+            # retain the engine and its pinned buffers until interpreter teardown.
+            # A later run_engine() checks the condition before waiting.
+            if self._loop.is_running():
+                self._loop.call_soon_threadsafe(
+                    asyncio.create_task, self._notify_cond_for_new_request()
+                )
 
     def _resalt_unprefilled_requests(self) -> None:
         """Re-salt requests that hold no KV yet under the current weight epoch.
