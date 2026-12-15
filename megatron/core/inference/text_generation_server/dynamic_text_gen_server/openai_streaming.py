@@ -116,6 +116,18 @@ def _prompt_logprobs(tokenizer, token_ids, log_probs, top_log_probs):
     }
 
 
+def _text_offset_after(logprobs, text_offset):
+    """The `text_offset` after the last token of a completions `logprobs` block.
+
+    The next chunk's tokens start there, so the streamed offsets run on as the non-streamed
+    reply's do. The streamed text cannot place them: it lags the tokens while the detokenizer
+    holds back an incomplete character. A chat block has no offsets and leaves `text_offset` as is.
+    """
+    if not logprobs or not logprobs.get("tokens"):
+        return text_offset
+    return logprobs["text_offset"][-1] + len(logprobs["tokens"][-1])
+
+
 def _finish_reason(result):
     return generation_finish_reason(result)
 
@@ -289,6 +301,7 @@ async def openai_stream(
             final=None,
             role_sent=False,
             echo_sent=False,
+            text_offset=0,
             parser=chat_parsers[index] if chat_parsers is not None else None,
             echo_prompt=echo_prompts[index] if echo_prompts is not None else None,
             prompt_token_ids=prompt_token_ids[index] if prompt_token_ids is not None else [],
@@ -368,32 +381,31 @@ async def openai_stream(
                 state["role_sent"] = True
 
             if state["echo_prompt"] is not None and not state["echo_sent"]:
+                echo_logprobs = (
+                    _prompt_logprobs(
+                        tokenizer, state["prompt_token_ids"], prompt_log_probs, prompt_top_log_probs
+                    )
+                    if return_log_probs
+                    else None
+                )
                 yield sse(
                     [
                         {
                             "index": index,
                             "text": state["echo_prompt"],
-                            "logprobs": (
-                                _prompt_logprobs(
-                                    tokenizer,
-                                    state["prompt_token_ids"],
-                                    prompt_log_probs,
-                                    prompt_top_log_probs,
-                                )
-                                if return_log_probs
-                                else None
-                            ),
+                            "logprobs": echo_logprobs,
                             "finish_reason": None,
                         }
                     ]
                 )
                 state["echo_sent"] = True
+                state["text_offset"] = _text_offset_after(echo_logprobs, state["text_offset"])
 
             if new_tokens:
                 state["tokens"].extend(new_tokens)
                 state["log_probs"].extend(new_log_probs)
                 state["top_log_probs"].extend(new_top_log_probs)
-                start_offset = state["detokenizer"].text_length + len(state["echo_prompt"] or "")
+                start_offset = state["text_offset"]
                 delta = state["detokenizer"].update(new_tokens)
                 logprobs = (
                     _token_logprobs(
@@ -402,6 +414,7 @@ async def openai_stream(
                     if return_log_probs
                     else None
                 )
+                state["text_offset"] = _text_offset_after(logprobs, state["text_offset"])
             else:
                 delta = ""
                 logprobs = None
@@ -412,25 +425,18 @@ async def openai_stream(
             parser = state["parser"]
             if parser is not None:
                 parsed_deltas = parser.parse(state["detokenizer"].text, finished=is_final)
-                logprobs_attached = False
-                for parsed_delta in parsed_deltas:
-                    parsed_logprobs = None
-                    if (
-                        not logprobs_attached
-                        and logprobs is not None
-                        and (
-                            parsed_delta.get("content") is not None
-                            or parsed_delta.get("reasoning_content") is not None
-                        )
-                    ):
-                        parsed_logprobs = logprobs
-                        logprobs_attached = True
+                if not parsed_deltas and logprobs is not None:
+                    # The parser holds this chunk's text back (a marker, or a tool call still
+                    # arriving); an empty delta still carries its tokens' logprobs.
+                    parsed_deltas = [{}]
+                for delta_index, parsed_delta in enumerate(parsed_deltas):
                     yield sse(
                         [
                             {
                                 "index": index,
                                 "delta": parsed_delta,
-                                "logprobs": parsed_logprobs,
+                                # The chunk's logprobs ride on its first delta, of any kind.
+                                "logprobs": logprobs if delta_index == 0 else None,
                                 "finish_reason": None,
                             }
                         ]
