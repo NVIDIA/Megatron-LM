@@ -3144,6 +3144,9 @@ def load_checkpoint(
                 override_ckpt_iteration = progress_iteration
 
     # Finetuning directories
+    # An explicit ``load_dir`` (a distillation teacher, an RL reference model, ...) loads some
+    # other model; only the run's own resume is the checkpoint its experiment records.
+    loads_run_checkpoint = load_dir is _UNSET
     requested_load_dir = checkpoint.load if load_dir is _UNSET else load_dir
     load_dir, loading_pretrained_checkpoint = resolve_checkpoint_load_dir(
         checkpoint, load_dir=requested_load_dir
@@ -4149,7 +4152,7 @@ def load_checkpoint(
         print_distributed_quant_summary(model, msg='After loading checkpoint')
 
     experiment_writer = get_experiment_writer()
-    if experiment_writer is not None:
+    if experiment_writer is not None and loads_run_checkpoint:
         experiment_writer.checkpoint_loaded(checkpoint_name, load_dir)
 
     return iteration, num_floating_point_operations_so_far
