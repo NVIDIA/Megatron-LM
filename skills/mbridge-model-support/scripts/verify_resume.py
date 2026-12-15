@@ -175,6 +175,15 @@ def compare_checkpoint_tensors(control, resumed):
     keys = [
         {k for k, v in items.items() if isinstance(v, TensorStorageMetadata)} for items in metadata
     ]
+    if any(
+        "optimizer.distributed.dp_group_idx_" in key and ".bucket_idx_" in key
+        for checkpoint_keys in keys
+        for key in checkpoint_keys
+    ):
+        raise ValueError(
+            "dp_reshardable optimizer buckets can contain uninitialized padding. "
+            "Use checkpoint.dist_ckpt_optim_fully_reshardable=true in all comparison arms."
+        )
     if keys[0] != keys[1]:
         raise ValueError(f"Checkpoint tensor keys differ: {sorted(keys[0] ^ keys[1])}")
     optimizer_count = sum(k.startswith("optimizer.") for k in keys[0])

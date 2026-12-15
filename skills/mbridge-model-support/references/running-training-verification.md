@@ -94,18 +94,20 @@ these paths through environment variables; document the actual controls.
 
 ```bash
 DRIVER=skills/mbridge-model-support/scripts/verify_resume.py
+# Save distributed optimizer state per parameter in all three arms.
+OPTIM_FORMAT=checkpoint.dist_ckpt_optim_fully_reshardable=true
 # Set recipe-specific initial weights, data and output paths for the control arm.
 torchrun <distributed-arguments> "$DRIVER" run --recipe "$RECIPE" \
   --output "$CONTROL/records" train.train_iters=8 scheduler.lr_decay_iters=8 scheduler.lr_warmup_iters=1 \
-  checkpoint.save_interval=8
+  "$OPTIM_FORMAT" checkpoint.save_interval=8
 # Set a separate output path; keep the same initial weights and schedule.
 torchrun <distributed-arguments> "$DRIVER" run --recipe "$RECIPE" \
   --output "$INTERRUPTED/records" train.train_iters=8 scheduler.lr_decay_iters=8 scheduler.lr_warmup_iters=1 \
-  checkpoint.save_interval=8 train.exit_interval=4
+  "$OPTIM_FORMAT" checkpoint.save_interval=8 train.exit_interval=4
 # Set normal resume from the interrupted checkpoint and a fresh output path.
 torchrun <distributed-arguments> "$DRIVER" run --recipe "$RECIPE" \
   --output "$RESUMED/records" --expected-start-step 4 \
-  train.train_iters=8 scheduler.lr_decay_iters=8 scheduler.lr_warmup_iters=1 checkpoint.save_interval=8
+  train.train_iters=8 scheduler.lr_decay_iters=8 scheduler.lr_warmup_iters=1 "$OPTIM_FORMAT" checkpoint.save_interval=8
 python "$DRIVER" compare --control "$CONTROL/records" \
   --resumed "$RESUMED/records" --resume-step 4 --final-step 8 \
   --output "$RESUMED/comparison.json"
@@ -116,7 +118,10 @@ For a native `torch_dist` proxy, also pass `--compare-checkpoint-tensors` to
 CPU, checks names, shapes and dtypes, and reports unequal model and optimizer
 tensors by name and maximum absolute difference. Budget RAM for the largest
 reconstructed tensor in both checkpoints and its FP64 comparison. The mode
-expects named optimizer tensors and covers tensor entries only. Use the native
+expects named optimizer tensors and covers tensor entries only. The default
+`dp_reshardable` distributed optimizer format can include uninitialized padding
+between parameters. For either tensor comparison mode, use the per-parameter
+format shown above from the first save and budget for its gather during save. Use the native
 loader to check additional optimizer state serialized as objects, RNG, and
 other recipe-specific state. For a large checkpoint, compare distributed shards
 by logical key and offset on the training cluster.

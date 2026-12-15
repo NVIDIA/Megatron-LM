@@ -48,8 +48,10 @@ after these steps. Completing this guide completes Phase 1 only.
   Hybrid examples; legacy registrations elsewhere are not the target pattern.
 - Keep all model-specific directories under `megatron/bridge/models/<family>`:
   modules, config, builder, mappings, validation scripts, recipes, and examples.
-  For example, put custom layers in the family’s `modeling/` directory and recipes
-  in its `recipes/` directory. Keep all model-specific edits out of `examples/bridge`,
+  For families with variants, use `<family>/<variant>/modeling/` for custom layers
+  (for example, `kimi/kimi_k3/modeling/`) and `<family>/<variant>/recipes/<gpu>/`
+  for hardware-specific recipes. Follow the existing model directory for single-model
+  families. Keep all model-specific edits out of `examples/bridge`,
   including flags, branches, and scripts added to existing shared examples.
   Focused tests belong in existing test directories. Do not create model-specific
   directories under `examples`, `megatron/core`, or `megatron/training`.
