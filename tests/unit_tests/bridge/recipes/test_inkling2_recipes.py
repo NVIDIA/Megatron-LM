@@ -11,6 +11,7 @@ from transformers import AutoConfig
 
 pytest.importorskip("transformers", minversion="5.23")
 
+from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.models.inkling.inkling2 import Inkling2ModelConfig
 from megatron.bridge.models.inkling.inkling2.inkling2_tokenizer import inkling2_tokenizer_metadata
@@ -29,6 +30,9 @@ SFT_RECIPES = {
 }
 WORLD_SIZE = 128
 TEXT_FORWARD_STEP = "megatron.training.forward_steps.llm_step:forward_step"
+MULTIMODAL_RECIPE = "inkling2_small_sft_128gpu_gb200_bf16_multimodal_config"
+VLM_FORWARD_STEP = "megatron.training.forward_steps.vlm_step:forward_step"
+PORTED_PROCESSOR = "megatron.bridge.models.inkling.inkling2.inkling2_processor.Inkling2Processor"
 # config.json of the release, thinkingmachines/Inkling-2-Small at revision 78cb6c0e.
 RELEASE_CONFIG = (
     Path(__file__).parents[1] / "inkling" / "fixtures" / "inkling2_small_78cb6c0e_config.json"
@@ -486,7 +490,151 @@ def test_finalized_sft_recipe_matches_bridge(name, launch_size):
     assert not cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
 
 
-@pytest.mark.parametrize("name", [RECIPE, *SFT_RECIPES])
+# Bridge's finalized values (c935cf135) for the image-text recipe.
+EXPECTED_MULTIMODAL = {
+    "train.train_iters": 100,
+    "train.global_batch_size": 64,
+    "train.micro_batch_size": 1,
+    "train.manual_gc": True,
+    "train.manual_gc_interval": 100,
+    "validation.eval_interval": 0,
+    "validation.eval_iters": 0,
+    "data.dataset.seq_length": 4096,
+    "data.dataset.source.dataset_name": "cord_v2",
+    "data.dataset.source.split": "train",
+    "data.dataset.source.load_kwargs": {"revision": "7f0115a4b758a71d6473b8d085751692da2fef98"},
+    "data.dataset.hf_processor_path": HF_ID,
+    "data.dataset.hf_processor_kwargs": {"max_image_tokens": 3072},
+    "data.dataset.do_validation": False,
+    "data.dataset.do_test": False,
+    "data.dataset.enable_in_batch_packing": False,
+    "data.dataloader.dataloader_type": "cyclic",
+    "data.dataloader.num_workers": 4,
+    "tokenizer.tokenizer_type": "NullTokenizer",
+    "tokenizer.vocab_size": 32000,
+    "rng.seed": 5678,
+    "optimizer.lr": 5e-06,
+    "optimizer.min_lr": 0.0,
+    "optimizer.adam_beta1": 0.9,
+    "optimizer.adam_beta2": 0.95,
+    "optimizer.adam_eps": 1e-08,
+    "optimizer.clip_grad": 1.0,
+    "optimizer.use_distributed_optimizer": True,
+    "optimizer.use_precision_aware_optimizer": False,
+    "scheduler.lr_warmup_iters": 10,
+    "scheduler.lr_decay_iters": 100,
+    "scheduler.lr_decay_style": "cosine",
+    "scheduler.start_weight_decay": 0.033,
+    "scheduler.end_weight_decay": 0.033,
+    "scheduler.weight_decay_incr_style": "constant",
+    "ddp.grad_reduce_in_fp32": True,
+    "ddp.overlap_grad_reduce": False,
+    "ddp.overlap_param_gather": False,
+    "ddp.average_in_collective": True,
+    "ddp.data_parallel_sharding_strategy": "optim_grads_params",
+    "ddp.check_for_nan_in_grad": True,
+    "checkpoint.save_interval": 100,
+    "checkpoint.save_optim": False,
+    "checkpoint.save_rng": False,
+    "checkpoint.load": None,
+    "logger.log_interval": 1,
+    "logger.log_throughput": True,
+    "model.seq_length": 4096,
+    "model.vocab_size": 201024,
+    "model.freeze_language_model": False,
+    "model.freeze_vision_model": False,
+    "model.freeze_vision_projection": False,
+    "model.transformer.bf16": True,
+    "model.transformer.pipeline_dtype": torch.bfloat16,
+    "model.transformer.tensor_model_parallel_size": 4,
+    "model.transformer.pipeline_model_parallel_size": 4,
+    "model.transformer.expert_model_parallel_size": 32,
+    "model.transformer.expert_tensor_parallel_size": 1,
+    "model.transformer.context_parallel_size": 1,
+    "model.transformer.sequence_parallel": True,
+    "model.transformer.calculate_per_token_loss": False,
+    "model.transformer.recompute_granularity": "full",
+    "model.transformer.recompute_method": "uniform",
+    "model.transformer.recompute_num_layers": 1,
+    "model.transformer.inkling2_compile_ops": True,
+    "model.transformer.moe_token_dispatcher_type": "flex",
+    "model.transformer.moe_flex_dispatcher_backend": "hybridep",
+    "model.transformer.moe_flex_dispatcher_num_sms": 32,
+    "model.transformer.moe_permute_fusion_into_hybridep": True,
+    "model.transformer.moe_hybridep_pad_uneven_dispatch_inputs": False,
+}
+# Bridge names its own Inkling2Processor; the recipe names the copy ported with it. Bridge sets
+# pad_to_max_length; #9966's direct Hugging Face dataset builder pads every row to the sequence
+# length whatever the field says, so the recipe leaves it at its default.
+MULTIMODAL_DIFFERENCES_FROM_BRIDGE = {
+    "data.dataset.hf_processor_class": PORTED_PROCESSOR,
+    "data.dataset.pad_to_max_length": False,
+}
+
+
+def test_multimodal_recipe_validates_serializes_and_finalizes(launch_size, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    cfg = getattr(inkling2, MULTIMODAL_RECIPE)()
+    assert type(cfg.model) is Inkling2ModelConfig
+    assert cfg.forward_step == VLM_FORWARD_STEP
+    before = deepcopy(cfg.to_dict())
+    cfg.validate()
+    assert cfg.to_dict() == before
+    # Every call builds fresh config sections.
+    assert getattr(inkling2, MULTIMODAL_RECIPE)().to_dict() == before
+
+    restored = PretrainConfigContainer.from_dict(before)
+    assert restored.to_dict() == before
+    restored.finalize()
+    # Image-text rows go through the checkpoint's processor, unpacked, one receipt per row.
+    assert isinstance(restored.data.dataset, DirectHFSFTDatasetConfig)
+    assert not restored.data.has_cu_seqlens()
+    assert get_training_data_sequence_length(restored) == 4096
+    assert restored.get_data_parallel_size() == 8
+    # Building and finalizing write nothing.
+    assert not (tmp_path / "megatron_experiments").exists()
+    assert not (tmp_path / "work").exists()
+
+
+def test_multimodal_recipe_reads_the_release_config(hf_config_reads):
+    cfg = getattr(inkling2, MULTIMODAL_RECIPE)()
+    # Like Bridge, the recipe reads the repository's default revision, without remote code.
+    assert hf_config_reads == [(HF_ID, False, None)]
+    # The image encoder and its projection train with the language model.
+    assert cfg.model.vision_config
+    assert not cfg.model.hf_model_text_only
+
+
+def test_finalized_multimodal_recipe_matches_bridge(launch_size):
+    cfg = getattr(inkling2, MULTIMODAL_RECIPE)()
+    cfg.finalize()
+    # The model values the text SFT recipes share, then the image-text recipe's own.
+    shared = {key: value for key, value in EXPECTED_SFT.items() if key.startswith("model.")}
+    expected = {**shared, **EXPECTED_MULTIMODAL}
+    assert {key: _value(cfg, key) for key in expected} == expected
+    actual = {key: _value(cfg, key) for key in MULTIMODAL_DIFFERENCES_FROM_BRIDGE}
+    assert actual == MULTIMODAL_DIFFERENCES_FROM_BRIDGE
+    assert _stage_blocks(cfg.model.hybrid_layer_pattern) == [12, 12, 12, 12]
+    # As in Bridge, the distributed optimizer holds the FP32 master weights.
+    assert not cfg.optimizer.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+
+
+def test_shorter_multimodal_run_keeps_the_decay_horizon(launch_size):
+    cfg = getattr(inkling2, MULTIMODAL_RECIPE)()
+    cfg.train.train_iters = 50
+    cfg.finalize()
+    assert cfg.scheduler.lr_decay_iters == 100
+
+
+def test_runner_trains_the_multimodal_recipe_with_the_vlm_step():
+    from examples.bridge.recipes import run_recipe
+    from megatron.training.forward_steps import vlm_step
+
+    cfg = getattr(inkling2, MULTIMODAL_RECIPE)()
+    assert run_recipe._resolve_forward_step(cfg.forward_step) is vlm_step.forward_step
+
+
+@pytest.mark.parametrize("name", [RECIPE, *SFT_RECIPES, MULTIMODAL_RECIPE])
 @pytest.mark.parametrize("rank", [0, 1])
 def test_runner_dry_run_validates_recipe(name, rank, launch_size, monkeypatch, capsys):
     from examples.bridge.recipes import run_recipe
