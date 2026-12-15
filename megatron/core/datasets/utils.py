@@ -12,6 +12,8 @@ logger = logging.getLogger(__name__)
 
 
 class Split(Enum):
+    """Dataset split identifiers."""
+
     train = 0
     valid = 1
     test = 2
