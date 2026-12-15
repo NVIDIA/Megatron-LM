@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import inspect
 import ipaddress
 import json
 import logging
@@ -14,7 +15,7 @@ import uuid
 import warnings
 from dataclasses import dataclass
 from enum import Enum
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Optional
 
 _MEDIA_FETCH_TIMEOUT_S = 5.0
@@ -561,17 +562,55 @@ def _sanitize_tools_for_template(tools):
 # multiplication pin the worker and stall every other in-flight request on it.
 _DISALLOWED_CHAT_TEMPLATE_KWARGS = frozenset({"chat_template"})
 
+# The one named `apply_chat_template` parameter a request may set: `documents` is template input
+# for retrieval-augmented templates, like the messages themselves.
+_REQUEST_TEMPLATE_PARAMETERS = frozenset({"documents"})
+
+
+@lru_cache(maxsize=None)
+def _tokenizer_options():
+    """The `apply_chat_template` options that a request's `chat_template_kwargs` may not set.
+
+    Hugging Face's `apply_chat_template` passes to the template only the keywords it does not
+    name. The ones it names (`tokenize`, `padding`, `truncation`, `max_length`,
+    `return_tensors`, `tokenizer_kwargs`, ...) decide how the prompt is rendered and tokenized,
+    which is the server's job. From a request, `padding` and `max_length` pad the prompt on the
+    frontend to any length, and `truncation` silently cuts it. The names are read from the
+    installed transformers, so options it adds later are refused too.
+    """
+    try:
+        from transformers import PreTrainedTokenizerBase
+    except ImportError:  # No Hugging Face tokenizer to pass them to.
+        return frozenset()
+    parameters = inspect.signature(PreTrainedTokenizerBase.apply_chat_template).parameters
+    named = {
+        name
+        for name, parameter in parameters.items()
+        if parameter.kind not in (parameter.VAR_POSITIONAL, parameter.VAR_KEYWORD)
+    }
+    return frozenset(
+        named - {"self"} - _DISALLOWED_CHAT_TEMPLATE_KWARGS - _REQUEST_TEMPLATE_PARAMETERS
+    )
+
 
 def _sanitize_chat_template_kwargs(raw_kwargs):
     """Drop request-supplied `chat_template_kwargs` entries that are not caller-controllable.
 
     Returns a new dict; the caller's object is never mutated. Non-dict input
-    (including `None`) yields an empty dict.
+    (including `None`) yields an empty dict. Raises ValueError if the request sets a
+    tokenizer option (see `_tokenizer_options`).
     """
     if not isinstance(raw_kwargs, dict):
         if raw_kwargs is not None:
             logger.warning("Ignoring non-dict chat_template_kwargs: %s", type(raw_kwargs).__name__)
         return {}
+
+    options = sorted(_tokenizer_options().intersection(raw_kwargs))
+    if options:
+        raise ValueError(
+            "chat_template_kwargs may only set chat template variables; these are tokenizer "
+            f"options the server sets: {', '.join(options)}"
+        )
 
     sanitized = {k: v for k, v in raw_kwargs.items() if k not in _DISALLOWED_CHAT_TEMPLATE_KWARGS}
     rejected = sorted(set(raw_kwargs) - set(sanitized))
