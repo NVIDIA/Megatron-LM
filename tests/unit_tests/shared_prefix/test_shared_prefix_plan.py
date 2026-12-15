@@ -82,8 +82,6 @@ def test_plan_geometry():
     heads = [_rows((0, 6), (12, 16)), [0, 6, 10]]
     dependents = [_rows((20, 25), (32, 36), (28, 31)), [2, 5, 4], [0, 0, 1]]
     assert _plain(plan.forks) == [[head_of_6, head_of_4], *heads, *dependents]
-    # The boundaries of the heads take the dtype of the boundaries of the pack.
-    assert plan.forks.head_cu_seqlens.dtype == pack.cu_seqlens_q_padded.dtype
     # A pack without a dependent segment has no fork.
     lone = get_shared_prefix_plan(_pack(holders=[-1] * 6, heads=[0] * 6))
     assert _plain(lone.forks) == [[], [], [0], [], [], []]

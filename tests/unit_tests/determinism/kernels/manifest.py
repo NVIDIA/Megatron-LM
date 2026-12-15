@@ -1116,9 +1116,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "as outputs. cuDNN GDP CP=1 and packed CP=4 replay the training output and all five input "
         "gradients through the real dispatch, including CP summaries and saved-context reuse. "
         "Runtime chunkwise full-head gating and headwise helper convolution/collectives "
-        "are replayed in runtime/test_ssm_replay.py. The hand-off of prefix-head end states to "
-        "shared-prefix dependents is replayed in test_ssm_kernels.py with a stand-in for the "
-        "FLA kernel.",
+        "are replayed in runtime/test_ssm_replay.py.",
     ),
     KernelEntry(
         name="rope_dispatch",
