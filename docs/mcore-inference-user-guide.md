@@ -952,6 +952,16 @@ captures its own graphs for each partition: 16 evenly spaced sizes, whatever
 partitions first, for as long as every rank has memory for another set. The engine's own
 graphs serve decode only and follow your graph settings.
 
+**Comparing greedy outputs.** For a repeatability check, launch both engines with
+`--triton-autotune-mode pinned`. Timed autotuning can select different kernels on
+each rank or restart. Small rounding differences can change a later greedy token.
+To match the worker's prefill graph sizes, use
+`--inference-dynamic-batching-cuda-graph-sizing-distribution linear` and
+`--inference-dynamic-batching-num-cuda-graphs 16` on both launches. Keep the token
+budget, replica placement, request order and prefix-cache state the same. Compare
+single requests first, since concurrent requests can land in different batches.
+Pinning can affect performance and does not guarantee batch-invariant results.
+
 **Avoiding deadlock.** Symmetric-memory collectives synchronize with peer GPUs. A collective
 that spins inside every block could hold the SMs that the other thread's kernels need, while
 the reverse happens on a peer GPU. To prevent this, co-resident engines run each
