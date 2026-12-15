@@ -362,19 +362,11 @@ async def test_configured_client_hashes_a_text_prompt():
     )
 
 
-async def test_multimodal_hashes_are_salted_with_the_media_key():
-    """Same tokens, different media, disjoint hashes.
-
-    The client is the only place holding both the tokens and the media key, so
-    it is the only place that can salt them without deriving the key twice --
-    deriving it digests the media, hundreds of MB for video.
-    """
+async def test_multimodal_hashes_keep_text_affinity_independent():
+    """Coordinator text-prefix hashes do not include the orthogonal media identity."""
     import torch
 
-    from megatron.core.inference.inference_request import (
-        compute_block_hashes_batched,
-        compute_media_cache_key,
-    )
+    from megatron.core.inference.inference_request import compute_block_hashes_batched
 
     client, fake_socket = _configured_client()
     tokens = list(range(8))
@@ -385,12 +377,49 @@ async def test_multimodal_hashes_are_salted_with_the_media_key():
     client.add_request(tokens, SamplingParams(), multi_modal_data={"image": b"jpeg"}).cancel()
     media_hashes = _hash_frame(fake_socket)
 
-    assert set(text_hashes).isdisjoint(media_hashes)
+    assert media_hashes == text_hashes
     assert media_hashes == compute_block_hashes_batched(
-        torch.tensor(tokens, dtype=torch.int64),
-        block_size=4,
-        cache_salt=compute_media_cache_key("image", [b"jpeg"]),
+        torch.tensor(tokens, dtype=torch.int64), block_size=4
     )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        pytest.param([1, 9, 2, 3, 4, 5, 6, 7], id="compact"),
+        pytest.param([1, 9, 9, 9, 9, 2, 3, 4, 5, 6, 7], id="expanded"),
+        pytest.param([1, 9, 9, 2, 8, 8, 8, 3, 4, 5, 6, 7, 7, 7], id="two-media-and-real-repeats"),
+        pytest.param([9, 9, 1, 2, 3, 4, 5, 6], id="leading-media"),
+    ],
+)
+async def test_client_and_coordinator_hash_every_prompt_alike(prompt):
+    """The client and the coordinator hash every prompt alike."""
+    from tests.unit_tests.inference.coordinator_test_utils import make_coordinator_direct
+
+    expandable = [8, 9]
+    client, fake_socket = _configured_client()
+    coordinator = make_coordinator_direct(expandable_token_ids=expandable)
+
+    client.add_request(
+        prompt,
+        SamplingParams(),
+        multi_modal_data={"image": b"jpeg", "expandable_token_ids": expandable},
+    ).cancel()
+
+    assert _hash_frame(fake_socket) == coordinator.compute_request_hashes(prompt)
+
+
+async def test_expandable_token_ids_are_not_sent_to_the_coordinator_as_media_metadata():
+    client, fake_socket = _configured_client()
+
+    client.add_request(
+        list(range(8)),
+        SamplingParams(),
+        multi_modal_data={"image": b"jpeg", "expandable_token_ids": [9]},
+    ).cancel()
+
+    frames = fake_socket.send_multipart.call_args.args[0]
+    assert "expandable_token_ids" not in msgpack.unpackb(frames[0], raw=False)[3]
 
 
 async def test_media_bytes_travel_in_their_own_frame():
@@ -413,7 +442,7 @@ async def test_media_bytes_travel_in_their_own_frame():
 
     media_meta = msgpack.unpackb(meta_frame, raw=False)[3]
     assert media_meta == {
-        "media_cache_key": compute_media_cache_key("image", [image]),
+        "media_hash_keychain": [compute_media_cache_key("image", image)],
         "modality": "image",
     }
     # The bytes are in the body frame, and nowhere in the metadata frame.
@@ -425,6 +454,7 @@ async def test_media_frames_round_trip_back_to_serialized_form():
     """What the engine reassembles from the two frames is what was serialized."""
     from megatron.core.inference.inference_request import (
         merge_multimodal_data,
+        normalize_media_cache_keychain,
         serialize_multimodal_data,
     )
 
@@ -438,6 +468,12 @@ async def test_media_frames_round_trip_back_to_serialized_form():
 
     reassembled = merge_multimodal_data(
         msgpack.unpackb(meta_frame, raw=False)[3], msgpack.unpackb(media_frame, raw=False)
+    )
+    # msgpack has no tuples, so the keychain arrives as a list; the coordinator and engine
+    # normalize it back to a tuple on receipt.
+    assert isinstance(reassembled["media_hash_keychain"], list)
+    reassembled["media_hash_keychain"] = normalize_media_cache_keychain(
+        reassembled["media_hash_keychain"]
     )
     assert reassembled == serialize_multimodal_data(multi_modal_data)
 

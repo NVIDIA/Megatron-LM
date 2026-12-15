@@ -427,10 +427,6 @@ class MediaPromptSpec:
     suffix: str = ""
     """Text tokenized after the media token, e.g. ``</img>``."""
 
-    input_marker: Optional[str] = None
-    """Placeholder text removed from user text when this media type is present, e.g. a
-    literal ``<video>`` in ``"<video> What happens?"``."""
-
     content_part_separator: str = ""
     """Joins a media message's content parts, e.g. ``"\\n"`` renders [image, text] as
     ``<img><image></img>\\nWhat is this?``."""
@@ -771,12 +767,11 @@ class InferenceConfig:
     """
 
     prefix_cache_ttl_seconds: float = 300.0
-    """How long the coordinator assumes an engine still holds a block it routed there.
+    """How long the coordinator assumes an engine still holds routed prefix blocks or media.
 
-    The coordinator sees blocks being routed but never blocks being evicted, so its view of
-    each engine's cache only gets staler. Entries untouched for this long are dropped. Too long
-    and it claims hits on blocks already evicted, routing for affinity and paying a cold prefill
-    anyway; too short and it forgets blocks the engine still holds.
+    The coordinator sees cacheable work being routed but never sees evictions, so its view only
+    gets staler. It prunes stale prefix-block entries on prefix updates and stale media-engine
+    assignments on media updates.
     """
 
     media_cache_coordinator_policy: MediaCacheCoordinatorPolicy = (
@@ -856,6 +851,15 @@ class InferenceConfig:
     Defaults to 0, which means no logging.
     """
 
+    dsa_backend: Literal['triton', 'flashinfer'] = 'triton'
+    """Kernels for DSA-over-GQA (simplified indexer) attention in dynamic batching. Both run
+    indexer selection and sparse attention for decode, prefill and mixed steps from a per-step
+    plan, so every step type can run as a CUDA graph. "triton" uses Megatron's Triton/Gluon
+    kernels with FlashInfer's ``top_k_varlen`` (KV blocks a multiple of 128 tokens). "flashinfer"
+    uses FlashInfer's DSA kernels (``flashinfer.sdsa`` and ``flashinfer.token_sparse``,
+    trtllm-gen token-sparse decode) and FA4 (KV blocks a multiple of 64 tokens), and raises if
+    they are missing."""
+
     sampling_backend: Literal['torch', 'flashinfer'] = 'torch'
     """Which sampling kernels to use during inference. Falls back to "torch" with a warning if
     "flashinfer" is requested but the package is not installed."""
@@ -895,6 +899,20 @@ class InferenceConfig:
     """
     A list of the per-request metadata types to track. Each entry is a tuple
     consisting of the string label and the target dtype.
+    """
+
+    coordinator_host: str = "127.0.0.1"
+    """Address that the coordinator and engine ZMQ sockets bind to: the inference coordinator and
+    the sockets the engine ranks open among themselves (collectives, request fan-out and
+    KV-handoff completion). It does not affect the HTTP frontend, which has its own address
+    (`ServeConfig.host`, or `--host` in the launch scripts).
+
+    The default is loopback, so nothing is reachable from another machine. Multi-node inference
+    or RL has to opt in with a wider address, typically ``0.0.0.0`` (every interface). Peers are
+    then given this machine's hostname to connect to.
+
+    WARNING: only use ``0.0.0.0`` on an isolated or secure network. The sockets have no
+    authentication or encryption, so anyone who can reach them can control the engines.
     """
 
     use_synchronous_zmq_collectives: bool = False

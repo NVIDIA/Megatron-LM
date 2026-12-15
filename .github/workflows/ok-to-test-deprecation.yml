@@ -1,0 +1,39 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+name: OK to Test Deprecation
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  warn:
+    runs-on: ubuntu-latest
+    if: >-
+      github.repository == 'NVIDIA/Megatron-LM' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/ok to test') &&
+      github.event.comment.user.type != 'Bot' &&
+      !contains(fromJSON('["svcnvidia-nemo-ci", "svcnemo-autobot"]'), github.event.comment.user.login)
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post deprecation warning
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+        run: |
+          {
+            printf '> [!WARNING]\n> @%s, ' "$COMMENTER"
+            cat <<'EOF'
+          `/ok to test` is deprecated. Comment one of these with the PR's latest commit instead:
+          >
+          > - `/ci <sha>` starts CI.
+          > - `/review-approve <sha>` requests an Autobot review.
+          >
+          > See [Run CI and Autobot reviews](https://github.com/NVIDIA/Megatron-LM/blob/main/docs/developer/submit.md#run-ci-and-autobot-reviews).
+          EOF
+          } | gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file -

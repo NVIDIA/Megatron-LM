@@ -24,10 +24,10 @@ from unittest.mock import Mock, PropertyMock, patch
 import pytest
 import torch
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
 
 
 def _ignored_source_key_suffixes(tmp_path, *, weight_dtype, model_bridge_cls=Mock):

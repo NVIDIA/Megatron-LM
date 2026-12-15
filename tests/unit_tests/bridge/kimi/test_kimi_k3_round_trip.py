@@ -7,8 +7,8 @@ import torch
 from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
