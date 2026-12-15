@@ -22,16 +22,17 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling.state import (
     pack_boundary,
     unpack_boundary,
 )
+from megatron.core.activation_policy.recompute.checkpointing import precision_aware_checkpoint
 from megatron.core.activation_policy.recompute.residual_recompute import (
     ResidualStreamRecomputeContext,
     build_residual_stream_recompute_plan,
 )
+from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.tensor_parallel import checkpoint
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAIndexerLossLoggingHelper,
@@ -101,14 +102,18 @@ class DeepSeekV41Stack(HybridStack):
         current = V41State(*state)
         for index in range(start, end):
             recompute = plan[index] if plan is not None else None
-            streams, current = self.layers[index](
-                streams,
-                current,
-                layout,
-                packed_seq_params=packed_seq_params,
-                padding_mask=padding_mask,
-                recompute=recompute,
-            )
+            layer = self.layers[index]
+            # FP8 training quantizes the GEMMs of the layers that the config does not keep
+            # in BF16; elsewhere this is no context at all.
+            with get_fp8_context(self.config, layer.layer_number - 1):
+                streams, current = layer(
+                    streams,
+                    current,
+                    layout,
+                    packed_seq_params=packed_seq_params,
+                    padding_mask=padding_mask,
+                    recompute=recompute,
+                )
             if recompute is not None:
                 # At the end of a block this releases what the block's sublayers checkpointed.
                 recompute.finalize(streams)
@@ -221,7 +226,10 @@ class DeepSeekV41Stack(HybridStack):
             end = min(start + chunk, len(self.layers)) if full else len(self.layers)
             recompute = full and (config.recompute_method == "uniform" or start == 0)
             if recompute and streams.requires_grad:
-                streams, *fields = checkpoint(partial(run, start, end), False, streams, *state)
+                # FP8 has to replay through Transformer Engine's checkpoint.
+                streams, *fields = precision_aware_checkpoint(
+                    partial(run, start, end), config, self.tp_group, streams, *state
+                )
             else:
                 if full and not recompute:
                     end = len(self.layers)

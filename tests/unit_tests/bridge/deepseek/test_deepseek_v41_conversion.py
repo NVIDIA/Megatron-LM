@@ -27,7 +27,9 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
 )
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.layout import ContextParallelLink
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.model import DeepSeekV41HybridModel
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.sparse_attention import CSA2State
 from megatron.core import parallel_state
+from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -225,6 +227,12 @@ def _toy_checkpoint(directory, *, quantized: bool = False):
 
 def _relative_max_diff(actual: torch.Tensor, expected: torch.Tensor) -> float:
     return (actual - expected).abs().max().item() / max(1.0, expected.abs().max().item())
+
+
+def _cosine(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return torch.nn.functional.cosine_similarity(
+        actual.flatten().float(), expected.flatten().float(), dim=0
+    ).item()
 
 
 def _bridge_for(text_config: dict) -> DeepSeekV41Bridge:
@@ -602,6 +610,106 @@ class TestDeepSeekV41ToyConversion:
         for name, gradient in plain.items():
             # The recomputation repeats the same operations, up to Transformer Engine's GEMM noise.
             assert _relative_max_diff(recomputed[name].float(), gradient.float()) < 1e-3, name
+
+    @staticmethod
+    def _toy_model(bridge, quantized: bool, recompute: str | None = None):
+        config = bridge.get_model_config()
+        config.gradient_accumulation_fusion = False
+        config.dsa_indexer_loss_coeff = 0.5
+        if quantized:
+            config.fp8, config.fp8_recipe = "e4m3", "mxfp8"
+            config.moe_router_padding_for_quantization = True
+        if recompute == "full":
+            config.recompute_granularity, config.recompute_method = "full", "uniform"
+            config.recompute_num_layers = 3
+        elif recompute == "selective":
+            config.recompute_granularity = "selective"
+            config.recompute_modules = ["mla_up_proj", "mhc"]
+        return bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)[
+            0
+        ].train()
+
+    @staticmethod
+    def _step(model) -> tuple[torch.Tensor, torch.Tensor]:
+        """Logits and all gradients of one step on 64 tokens, the block Transformer Engine's
+        FP8 GEMMs take."""
+        model.zero_grad(set_to_none=True)
+        torch.manual_seed(7)
+        input_ids = torch.randint(0, VOCAB, (2, 32), device="cuda")
+        position_ids = torch.arange(32, device="cuda").unsqueeze(0).expand(2, -1)
+        logits = model(input_ids, position_ids, None, runtime_gather_output=True)
+        logits.float().square().mean().backward()
+        gradients = [p.grad.float().flatten() for p in model.parameters() if p.grad is not None]
+        assert len(gradients) > 50
+        return logits.detach().float(), torch.cat(gradients)
+
+    @pytest.mark.launch_on_gb200
+    def test_mxfp8_quantizes_the_attention_projections(self, tmp_path_dist_ckpt, monkeypatch):
+        """MXFP8 runs the model near its BF16 results, and one attention layer much nearer.
+
+        Over the whole toy model the quantization noise also flips expert routes, so only the
+        direction of the logits is compared. A Full attention layer on its own has nothing
+        discrete to flip here (it selects every compressed position).
+        """
+        if torch.cuda.get_device_capability()[0] < 10:
+            pytest.skip("MXFP8 needs a Blackwell GPU")
+        monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
+        with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_mxfp8") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            plain, quantized = self._toy_model(bridge, False), self._toy_model(bridge, True)
+        expected, _ = self._step(plain)
+        logits, gradients = self._step(quantized)
+        assert torch.isfinite(logits).all() and torch.isfinite(gradients).all()
+        assert not torch.equal(logits, expected)
+        assert _cosine(logits, expected) > 0.8
+
+        results = []
+        x = torch.randn(2, 32, 64, generator=torch.Generator().manual_seed(3)).cuda().bfloat16()
+        seed = torch.randn(2, 32, 64, generator=torch.Generator().manual_seed(4)).cuda()
+        for model in (plain, quantized):
+            layer = model.decoder.layers[2]
+            assert layer.role.is_kv_source and layer.role.is_index_source
+            model.zero_grad(set_to_none=True)
+            with get_fp8_context(layer.config, layer.layer_number - 1):
+                output = layer.inner_layer(x, CSA2State())
+            (output.float() * seed).sum().backward()
+            gradient = torch.cat(
+                [
+                    p.grad.float().flatten()
+                    for p in layer.inner_layer.parameters()
+                    if p.grad is not None
+                ]
+            )
+            results.append((output.detach().float(), gradient))
+        (expected, expected_gradient), (output, gradient) = results
+        # E4M3 keeps three mantissa bits: a few percent of noise, and no more.
+        assert not torch.equal(output, expected)
+        assert _cosine(output, expected) > 0.98
+        assert _cosine(gradient, expected_gradient) > 0.98
+
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.parametrize("recompute", ["full", "selective"])
+    def test_mxfp8_recompute_reproduces_the_gradients(
+        self, tmp_path_dist_ckpt, monkeypatch, recompute
+    ):
+        """Recomputation under MXFP8 quantizes the same values again."""
+        if torch.cuda.get_device_capability()[0] < 10:
+            pytest.skip("MXFP8 needs a Blackwell GPU")
+        monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
+        with TempNamedDir(tmp_path_dist_ckpt / f"deepseek_v41_mxfp8_{recompute}") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            expected, expected_gradients = self._step(self._toy_model(bridge, True))
+            logits, gradients = self._step(self._toy_model(bridge, True, recompute))
+        assert torch.equal(logits, expected)
+        error = (gradients - expected_gradients).norm() / expected_gradients.norm()
+        # Selective recomputation adds the same gradients up in another order.
+        assert error < 1e-2
 
     @pytest.mark.parametrize("recompute", [False, True], ids=["plain", "recompute"])
     @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])

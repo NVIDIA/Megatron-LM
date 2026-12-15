@@ -37,6 +37,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, ops
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.projection import linear, project
 
 
 @dataclass(frozen=True)
@@ -183,15 +184,6 @@ class V41RMSNorm(nn.Module):
         return ops.rms_norm(x, self.weight, self.eps)
 
 
-def _linear(
-    in_features: int, out_features: int, init_method: Callable[[Tensor], Any] | None
-) -> nn.Linear:
-    layer = nn.Linear(in_features, out_features, bias=False)
-    if init_method is not None:
-        init_method(layer.weight)
-    return layer
-
-
 class V41Compressor(nn.Module):
     """Pool ``compress_ratio`` consecutive tokens into one key/value latent, before RoPE."""
 
@@ -200,10 +192,10 @@ class V41Compressor(nn.Module):
     ) -> None:
         super().__init__()
         self.compress_ratio = compress_ratio
-        self.linear_wkv = _linear(config.hidden_size, config.v_head_dim, init_method)
+        self.linear_wkv = linear(config.hidden_size, config.v_head_dim, init_method)
         # One token per group needs no gate.
         self.linear_wgate = (
-            _linear(config.hidden_size, config.v_head_dim, init_method)
+            linear(config.hidden_size, config.v_head_dim, init_method)
             if compress_ratio > 1
             else None
         )
@@ -249,12 +241,14 @@ class V41Indexer(nn.Module):
             and self.sparse_loss
             and self.head_dim == kernels.INDEX_HEAD_DIM
         )
-        self.linear_wq_b = _linear(config.q_lora_rank, self.n_heads * self.head_dim, init_method)
-        self.linear_weights_proj = _linear(config.hidden_size, self.n_heads, init_method)
+        self.linear_wq_b = linear(
+            config.q_lora_rank, self.n_heads * self.head_dim, init_method, config
+        )
+        self.linear_weights_proj = linear(config.hidden_size, self.n_heads, init_method)
         # Index keys derive from the compressor's latent, so only a KV source owns them.
         self.linear_wk = self.k_norm = None
         if role.is_kv_source:
-            self.linear_wk = _linear(config.v_head_dim, self.head_dim, init_method)
+            self.linear_wk = linear(config.v_head_dim, self.head_dim, init_method)
             self.k_norm = V41RMSNorm(self.head_dim, config.layernorm_epsilon)
         if self.loss_coeff <= 0:
             self.requires_grad_(False)
@@ -311,7 +305,7 @@ class V41Indexer(nn.Module):
                 # must depend on them too.
                 scores = state.index_keys.new_zeros(x.size(0), seq_len, 0) + state.index_keys.sum()
                 return selected, IndexerSupervision(scores, selected.bool())
-            query = self.linear_wq_b(query_latent.detach())
+            query = project(self.linear_wq_b, query_latent.detach())
             query = ops.rotate_tail(
                 query.unflatten(-1, (self.n_heads, self.head_dim)), freqs, self.rope_dim
             )
@@ -450,12 +444,13 @@ class V41SelfAttention(nn.Module):
             self._rope = dict(base=config.attention_rotary_base)
 
         hidden, eps = config.hidden_size, config.layernorm_epsilon
-        self.linear_q_down_proj = _linear(hidden, config.q_lora_rank, init_method)
+        # FP8 training quantizes the four projections of the attention itself.
+        self.linear_q_down_proj = linear(hidden, config.q_lora_rank, init_method, config)
         self.q_layernorm = V41RMSNorm(config.q_lora_rank, eps)
-        self.linear_q_up_proj = _linear(
-            config.q_lora_rank, self.n_heads * self.head_dim, init_method
+        self.linear_q_up_proj = linear(
+            config.q_lora_rank, self.n_heads * self.head_dim, init_method, config
         )
-        self.linear_kv_proj = _linear(hidden, self.head_dim, init_method)
+        self.linear_kv_proj = linear(hidden, self.head_dim, init_method, config)
         self.kv_layernorm = V41RMSNorm(self.head_dim, eps)
         # Block-diagonal over the groups: each projects only its own heads.
         self.linear_o_group_proj = nn.Parameter(
@@ -467,7 +462,7 @@ class V41SelfAttention(nn.Module):
             init_method(self.linear_o_group_proj)
         else:
             nn.init.normal_(self.linear_o_group_proj, std=0.02)
-        self.linear_proj = _linear(self.n_groups * self.o_lora_rank, hidden, init_method)
+        self.linear_proj = linear(self.n_groups * self.o_lora_rank, hidden, init_method, config)
         self.core_attention = V41CoreAttention(config, role, init_method)
 
     def forward(self, x: Tensor, state: CSA2State) -> Tensor:
@@ -491,7 +486,7 @@ class V41SelfAttention(nn.Module):
             )
             freqs = table[positions]
 
-        query_latent = self.q_layernorm(self.linear_q_down_proj(x))
+        query_latent = self.q_layernorm(project(self.linear_q_down_proj, x))
         up_projection = None
         if self.recompute_up_proj and self.training:
             # The query is by far the widest tensor of the layer: release it after the forward
@@ -503,7 +498,7 @@ class V41SelfAttention(nn.Module):
         else:
             query = self._up_project(query_latent, freqs)
 
-        kv = self.kv_layernorm(self.linear_kv_proj(x))
+        kv = self.kv_layernorm(project(self.linear_kv_proj, x))
         kv = ops.rotate_tail(kv, freqs, self.rope_dim)
         indices = ops.window_indices(seq_len, self.window, x.device).expand(batch, -1, -1)
         window_kv, compressed, supervision = kv, None, None
@@ -529,11 +524,12 @@ class V41SelfAttention(nn.Module):
         output = output.reshape(batch, seq_len, self.n_groups, -1)
         group_weight = self.linear_o_group_proj.view(self.n_groups, self.o_lora_rank, -1)
         output = torch.einsum("bsgd,grd->bsgr", output, group_weight)
-        return self.linear_proj(output.flatten(2))
+        return project(self.linear_proj, output.flatten(2))
 
     def _up_project(self, query_latent: Tensor, freqs: Tensor) -> Tensor:
         """``[batch, sequence, rank]`` latent to rotated ``[batch, sequence, heads, head_dim]``."""
-        query = self.linear_q_up_proj(query_latent).unflatten(-1, (self.n_heads, self.head_dim))
+        query = project(self.linear_q_up_proj, query_latent)
+        query = query.unflatten(-1, (self.n_heads, self.head_dim))
         return ops.rotate_tail(query, freqs, self.rope_dim)
 
     def _supervise_indexer(

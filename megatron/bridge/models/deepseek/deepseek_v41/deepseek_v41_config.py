@@ -35,6 +35,11 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     ``recompute_modules`` out of ``"mla_up_proj"`` (the attention query is projected again in
     backward) and ``"mhc"`` (blocks of ``mhc_recompute_layer_num`` layers keep only the residual
     streams they end with; unset, a pipeline stage is one block).
+
+    ``fp8`` with ``fp8_recipe="mxfp8"`` quantizes the GEMMs of the attention projections, the
+    indexer's query projection, the Engram projection and the MoE layers, as the DeepSeek-V4.1
+    recipe does. The compressor, the indexer's key and weight projections, the grouped output
+    projection, the hyper connections and the sparse attention itself stay in the model's dtype.
     """
 
     q_lora_rank: int = 1280
@@ -229,8 +234,19 @@ class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
             block = self.mhc_recompute_layer_num
             if block is not None and (isinstance(block, bool) or block < 1):
                 raise ValueError("mhc_recompute_layer_num must be a positive number of layers.")
-        if self.mtp_num_layers or self.fp8 or self.fp4:
-            raise NotImplementedError("DeepSeek-V4.1 MTP, FP8 and FP4 are not supported yet.")
+        if self.mtp_num_layers or self.fp4:
+            raise NotImplementedError("DeepSeek-V4.1 MTP and FP4 are not supported yet.")
+        if self.fp8:
+            if self.fp8_recipe != "mxfp8":
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 FP8 training is tested with fp8_recipe='mxfp8' only, not "
+                    f"{self.fp8_recipe!r}."
+                )
+            if self.fp8_param:
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 FP8 training keeps its parameters in the model's dtype; "
+                    "fp8_param is not supported yet."
+                )
         if self.enable_mhc_connections:
             raise ValueError(
                 "Disable Core mHC expansion/contraction: the DeepSeek-V4.1 layers own their "

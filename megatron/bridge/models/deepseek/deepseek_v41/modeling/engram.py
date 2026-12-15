@@ -29,6 +29,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import ops
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.projection import linear, project
 
 if TYPE_CHECKING:
     from megatron.core.dist_checkpointing.mapping import ShardedStateDict
@@ -389,11 +390,13 @@ class V41Engram(nn.Module):
             init_method=init_method,
             device=device,
         )
-        self.wkv = nn.Linear(
-            len(flat_sizes) * config.engram_head_dim, self.hidden_size * (self.n + 1), bias=False
+        # FP8 training quantizes the projection of the looked-up rows, as it does the attention's.
+        self.wkv = linear(
+            len(flat_sizes) * config.engram_head_dim,
+            self.hidden_size * (self.n + 1),
+            init_method,
+            config,
         )
-        if init_method is not None:
-            init_method(self.wkv.weight)
         # Only their product is used; both are kept because the checkpoint stores both.
         self.q_weight = nn.Parameter(torch.ones(self.n * self.hidden_size))
         self.k_weight = nn.Parameter(torch.ones(self.n * self.hidden_size))
@@ -419,7 +422,9 @@ class V41Engram(nn.Module):
             self.token_map[input_ids], self.multipliers, self.primes, self.pad_id
         )
         memory = self.embedding(rows).flatten(-2).to(self.wkv.weight.dtype)
-        key, value = self.wkv(memory).split([self.n * self.hidden_size, self.hidden_size], dim=-1)
+        key, value = project(self.wkv, memory).split(
+            [self.n * self.hidden_size, self.hidden_size], dim=-1
+        )
         gamma = (self.q_weight.float() * self.k_weight.float()).view(self.n, self.hidden_size)
         updated = ops.engram_gated_residual(
             streams.unflatten(-1, (self.n, self.hidden_size)),
