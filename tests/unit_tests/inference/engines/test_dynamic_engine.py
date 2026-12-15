@@ -3031,7 +3031,8 @@ def test_resume_resalts_requests_admitted_before_the_weight_epoch_bump():
         add_vlm_request_data=mock.Mock(),
     )
     engine.controller = types.SimpleNamespace(
-        inference_wrapped_model=types.SimpleNamespace(validate_input_modalities=mock.Mock())
+        inference_wrapped_model=types.SimpleNamespace(validate_input_modalities=mock.Mock()),
+        vocab_size=128,
     )
     engine.requests = {}
     engine.waiting_request_ids = deque()
@@ -3243,7 +3244,8 @@ def test_add_request_defaults_sampling_params():
     engine.requests = {}
     engine.context = types.SimpleNamespace(block_size_tokens=4, enable_prefix_caching=False)
     engine.controller = types.SimpleNamespace(
-        inference_wrapped_model=types.SimpleNamespace(validate_input_modalities=mock.Mock())
+        inference_wrapped_model=types.SimpleNamespace(validate_input_modalities=mock.Mock()),
+        vocab_size=8,
     )
     expected_future = object()
     engine._add_request = mock.Mock(return_value=expected_future)
@@ -4379,6 +4381,7 @@ def _engine_for_resumes(max_sequence_length=32):
     engine.finished_request_count = 0
     engine.stop_word_finished_request_ids, engine.stop_word_being_finished_ids = set(), set()
     engine.controller.terminating_token_ids.return_value = frozenset()
+    engine.controller.vocab_size = 128
     # No routing replay: snapshots read no routing.
     engine.context.kv_block_allocator.routing_replay.has_data.return_value = False
     engine._loop = asyncio.new_event_loop()
@@ -5323,6 +5326,85 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         while env.engine.has_unfinished_requests():
             env.engine.step_modern()
         assert len(request.generated_tokens) == 4
+
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @pytest.mark.parametrize(
+        "invalid",
+        ["empty-prompt", "token-id-past-vocabulary", "negative-token-id", "top-n-past-vocabulary"],
+    )
+    @torch.inference_mode()
+    def test_add_request_refuses_a_request_the_step_cannot_run(self, invalid) -> None:
+        """A request the step cannot run fails when it is added, never reaching a step.
+
+        An empty prompt, a prompt token ID outside the vocabulary, or a top_n_logprobs above
+        it would make the step raise (or, with tensor parallelism, embed the ID as zeros),
+        failing every request in the batch and, as the request stays queued, every later
+        step. Admission fails it instead, with a non-transient error, which the HTTP server
+        answers with 400; a valid request at the vocabulary's limits, added next, completes.
+        """
+        from megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints.common import (
+            failed_requests_response,
+        )
+
+        env = self._build_test_env(DynamicEngineTestConfig(num_requests=0))
+        engine = env.engine
+        vocab_size = engine.controller.vocab_size
+        prompt, options, reason = {
+            "empty-prompt": ([], {}, "prompt is empty"),
+            "token-id-past-vocabulary": (
+                [1, vocab_size, 2],
+                {},
+                f"prompt token ID {vocab_size} is outside the vocabulary [0, {vocab_size})",
+            ),
+            "negative-token-id": (
+                [1, -1, 2],
+                {},
+                f"prompt token ID -1 is outside the vocabulary [0, {vocab_size})",
+            ),
+            "top-n-past-vocabulary": (
+                [1, 2],
+                dict(
+                    return_log_probs=True, skip_prompt_log_probs=True, top_n_logprobs=vocab_size + 1
+                ),
+                f"top_n_logprobs {vocab_size + 1} exceeds the vocabulary size {vocab_size}",
+            ),
+        }[invalid]
+
+        refused = engine.add_request(
+            0, prompt, SamplingParams(num_tokens_to_generate=4, termination_id=-1, **options)
+        )
+
+        assert refused.done(), "admitted to the waiting queue: the step would fail on it"
+        failed = refused.result()
+        (error,) = [
+            e.payload
+            for e in failed.events
+            if e.type is DynamicInferenceEventType.ERROR_NONTRANSIENT
+        ]
+        assert failed.status == Status.FAILED and reason in str(error)
+        assert not engine.waiting_request_ids
+        message, status = failed_requests_response([failed.serialize()], len(prompt))
+        assert status == 400 and reason in message
+
+        served = engine.add_request(
+            1,
+            [0, vocab_size - 1],
+            SamplingParams(
+                num_tokens_to_generate=4,
+                termination_id=-1,
+                return_log_probs=True,
+                skip_prompt_log_probs=True,
+                top_n_logprobs=vocab_size,
+            ),
+        )
+        for _ in range(16):
+            if served.done():
+                break
+            engine.step_modern()
+        assert served.done() and served.result().status == Status.COMPLETED
+        assert len(served.result().generated_tokens) == 4
 
     @pytest.mark.internal
     @pytest.mark.skipif(
