@@ -110,6 +110,26 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="peft_grouped_and_fused",
+        sources=(
+            "megatron/core/transformer/peft/adapters.py",
+            "megatron/core/transformer/peft/expert_adapters.py",
+            "megatron/core/transformer/peft/fused_lora.py",
+            "megatron/core/transformer/peft/lora.py",
+            "megatron/core/transformer/peft/utils.py",
+        ),
+        tests=(K + "test_peft_backends.py",),
+        kind="dispatch",
+        notes="TE FP8, grouped GEMM, fused LoRA, TP2 input regather and row A2A forward/backward.",
+    ),
+    KernelEntry(
+        name="peft_shared_outer",
+        sources=("megatron/core/transformer/peft/shared_outer.py",),
+        tests=(K + "test_peft_shared_outer.py",),
+        kind="dispatch",
+        notes="Packed per-expert LoRA grouped GEMM, including an empty expert and backward.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),
