@@ -21,6 +21,10 @@ def test_mtp_kl_loss_replay(dtype, cached_normalizer, loss_scale):
     seeded()
     student = torch.randn(128, 2, 8192, device="cuda", dtype=dtype, requires_grad=True)
     teacher = torch.randn_like(student)
+    # Include zero-mass teacher tokens and common padding in every replay.
+    teacher[..., -32:] = -torch.inf
+    with torch.no_grad():
+        student[..., -16:] = -torch.inf
     weight = torch.randn(128, 2, device="cuda")
     normalizer = vocab_parallel_log_normalizer(teacher, 2.0, None) if cached_normalizer else None
 
@@ -29,7 +33,10 @@ def test_mtp_kl_loss_replay(dtype, cached_normalizer, loss_scale):
             student, teacher, 2.0, teacher_log_normalizer=normalizer, loss_scale=loss_scale
         )
 
-    _, grads = assert_replays_bit_exact(
+    outputs, grads = assert_replays_bit_exact(
         loss, (student, teacher), grad_outputs={"out": weight}, contention=True, what="MTP KD"
     )
     assert len(grads) == 1
+    assert torch.isfinite(outputs["out"]).all()
+    assert torch.isfinite(grads["in[0]"]).all()
+    assert torch.count_nonzero(grads["in[0]"][..., -16:]) == 0
