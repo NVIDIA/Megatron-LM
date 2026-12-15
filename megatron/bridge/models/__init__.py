@@ -14,6 +14,8 @@ from megatron.bridge.conversion.param_mapping import (
     ReplicatedMapping,
     RowParallelMapping,
 )
+from megatron.bridge.models.apertus.apertus1p5_bridge import Apertus1p5Bridge, Apertus1p5TextBridge
+from megatron.bridge.models.apertus.apertus_bridge import ApertusBridge
 from megatron.bridge.models.bailing.bailing_moe_v2.bailing_moe2_bridge import BailingMoeV2Bridge
 from megatron.bridge.models.beam.beam_bridge import BeamBridge
 from megatron.bridge.models.deepseek.deepseek_v3.deepseek_v3_bridge import DeepSeekV3Bridge

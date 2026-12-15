@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from megatron.bridge.conversion.model_bridge import MegatronModelBridge
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     ColumnParallelMapping,
@@ -428,8 +429,83 @@ class TestColumnParallelMapping:
         mock_distributed_env(tp_size=2, tp_rank=0)
         mapping = ColumnParallelMapping(megatron_param, "hf.weight")
         module = self._module_with_param(megatron_param, torch.empty(1280, 4))
-        with pytest.raises(AssertionError):
+        with pytest.raises(ValueError, match="Only vocabulary padding"):
             mapping.hf_to_megatron(torch.randn(1280, 4), module)
+
+    def test_tp1_vocab_padding_preserves_tail_and_oversized_source(self, mock_distributed_env):
+        mock_distributed_env(tp_size=1)
+        mapping = ColumnParallelMapping(
+            "embedding.word_embeddings.weight", "model.embed_tokens.weight"
+        )
+        module = self._module_with_param("embedding.word_embeddings.weight", torch.empty(8, 4))
+        weight = torch.arange(28, dtype=torch.float32).view(7, 4)
+        padded = mapping.hf_to_megatron(weight, module)
+        torch.testing.assert_close(padded[:7], weight, rtol=0, atol=0)
+        assert torch.count_nonzero(padded[7:]) == 0
+        oversized = torch.ones(9, 4)
+        assert mapping.hf_to_megatron(oversized, module) is oversized
+
+    def test_tp1_oversized_dtensor_vocab_still_rejected(self, mock_distributed_env):
+        from torch.distributed.tensor import DTensor
+
+        mock_distributed_env(tp_size=1)
+        mapping = ColumnParallelMapping("output_layer.weight", "lm_head.weight")
+        target = Mock(spec=DTensor, shape=torch.Size([24, 4]), dtype=torch.float32)
+        with patch(
+            "megatron.bridge.conversion.param_mapping.get_module_and_param_from_name",
+            return_value=(None, target),
+        ):
+            with pytest.raises(ValueError, match="source rows cannot be discarded"):
+                mapping.hf_to_megatron(torch.ones(40, 4), Mock())
+
+    @pytest.mark.parametrize("allowed", [None, ["output_layer.weight"], ["output_layer.*"]])
+    @pytest.mark.parametrize("source_rows", [24, 40])
+    def test_tp1_loader_honors_allowed_vocab_mismatch(
+        self, mock_distributed_env, allowed, source_rows
+    ):
+        mock_distributed_env(tp_size=1)
+        module = self._module_with_param("output_layer.weight", torch.zeros(24, 4))
+        module.register_parameter("other", torch.nn.Parameter(torch.zeros(4)))
+        tasks = [
+            SimpleNamespace(
+                megatron_module=module,
+                mapping=mapping,
+                param_weight=parameter,
+                param_name=mapping.megatron_param,
+            )
+            for mapping, parameter in [
+                (
+                    ColumnParallelMapping("output_layer.weight", "lm_head.weight"),
+                    module.output_layer.weight,
+                ),
+                (ReplicatedMapping("other", "other"), module.other),
+            ]
+        ]
+        bridge = SimpleNamespace(
+            build_conversion_tasks=lambda *args: tasks,
+            _with_progress_tracking=lambda tasks, desc: tasks,
+            _load_hf_weights=lambda key, state: state[key],
+            _convert_loaded_hf_weight=MegatronModelBridge._convert_loaded_hf_weight,
+            finalize_hf_import=lambda model: None,
+        )
+        source = SimpleNamespace(
+            model_name_or_path="in-memory",
+            state={"lm_head.weight": torch.ones(source_rows, 4), "other": torch.ones(4)},
+        )
+        if source_rows > 24 and allowed is None:
+            with pytest.raises(
+                ValueError, match="Shape mismatch for megatron param output_layer.weight"
+            ):
+                MegatronModelBridge.load_weights_hf_to_megatron(
+                    bridge, source, module, allowed_mismatched_params=allowed
+                )
+        else:
+            MegatronModelBridge.load_weights_hf_to_megatron(
+                bridge, source, module, allowed_mismatched_params=allowed
+            )
+            expected = torch.ones(24, 4) if source_rows == 24 else torch.zeros(24, 4)
+            torch.testing.assert_close(module.output_layer.weight, expected, rtol=0, atol=0)
+            torch.testing.assert_close(module.other, torch.ones(4), rtol=0, atol=0)
 
     def test_current_pp_stage_only_export_keeps_tp_gather(self, mock_distributed_env):
         _, mock_dist = mock_distributed_env(tp_size=2, pp_size=2)
