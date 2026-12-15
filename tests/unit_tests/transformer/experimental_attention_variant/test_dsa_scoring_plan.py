@@ -40,6 +40,16 @@ class TestIndexerScoringPlan:
         assert decision.plan is IndexerScoringPlan.PLAIN_CAUSAL
         assert decision.is_fused
 
+    @pytest.mark.parametrize("cp_size", [2, 4])
+    def test_nonpacked_zigzag_cp_uses_fused_segments(self, cp_size):
+        decision = _resolve(cp_size=cp_size, nonpacked_cp_zigzag=True)
+        assert decision.plan is IndexerScoringPlan.BSHD_CP_SEGMENTS
+        assert decision.is_fused
+
+    def test_nonpacked_zigzag_unsupported_geometry_stays_unfused(self):
+        decision = _resolve(cp_size=2, nonpacked_cp_zigzag=True, segment_kernel_applicable=False)
+        assert decision.plan is IndexerScoringPlan.UNFUSED_BOUNDS
+
     @pytest.mark.parametrize("cp_size", [1, 2, 16])
     def test_packed_single_sequence_uses_segment_specialization(self, cp_size):
         """One sequence per pack uses segments independently of CP size."""

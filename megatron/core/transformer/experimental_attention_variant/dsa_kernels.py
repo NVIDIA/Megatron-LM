@@ -151,6 +151,7 @@ def run_fused_qk_topk(
     packed_seq_params: Optional[PackedSeqParams] = None,
     cp_size: int = 1,
     varlen_is_plain_causal: bool = False,
+    nonpacked_cp_zigzag: bool = False,
 ) -> Optional[Tuple[Tensor, Optional[Tensor]]]:
     """Optional fused indexer hook for backend-specific implementations.
 
@@ -167,6 +168,7 @@ def run_fused_qk_topk(
         single_packed_thd_sequence=single_packed_thd_sequence,
     )
     result = fn(
+        **filter_kwargs_for_callable(fn, {"nonpacked_cp_zigzag": nonpacked_cp_zigzag}),
         q=q,
         k=k,
         weights=weights,
@@ -219,6 +221,7 @@ def run_fused_qk_topk_with_loss(
     packed_seq_params: Optional[PackedSeqParams] = None,
     cp_size: int = 1,
     varlen_is_plain_causal: bool = False,
+    nonpacked_cp_zigzag: bool = False,
 ) -> Optional[Tuple[Tensor, Optional[Tensor], Tensor]]:
     """Optional fused indexer+loss hook for backend-specific implementations.
 
@@ -234,6 +237,7 @@ def run_fused_qk_topk_with_loss(
         single_packed_thd_sequence=single_packed_thd_sequence,
     )
     result = fn(
+        **filter_kwargs_for_callable(fn, {"nonpacked_cp_zigzag": nonpacked_cp_zigzag}),
         config=config,
         q=q,
         k=k,
@@ -328,6 +332,7 @@ def run_fused_dsa_attention(
     local_packed_cp_query_start: int = 0,
     local_packed_cp_query_len: Optional[int] = None,
     pg_collection: Optional[ProcessGroupCollection] = None,
+    nonpacked_cp_zigzag: bool = False,
 ) -> Optional[Tuple[Tensor, Tensor]]:
     """Optional full fused DSA hook for backends that fuse indexer and attention together.
 
@@ -343,6 +348,7 @@ def run_fused_dsa_attention(
         single_packed_thd_sequence=single_packed_thd_sequence,
     )
     result = fn(
+        **filter_kwargs_for_callable(fn, {"nonpacked_cp_zigzag": nonpacked_cp_zigzag}),
         config=config,
         query=query,
         key=key,

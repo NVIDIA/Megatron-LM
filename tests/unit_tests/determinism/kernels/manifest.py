@@ -1137,11 +1137,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_indexer_weights_projection",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
-        tests=(K + "test_te_wrappers.py",),
+        tests=(K + "test_te_wrappers.py", K + "test_dsa_cudnn_segments.py"),
         kind="dispatch",
         notes="Dispatches the non-quantized FP32 indexer projection to TE general_gemm when "
         "supported or FP32 torch.mm otherwise; the replay covers both forward routes and the "
-        "custom-autograd dgrad and wgrad GEMMs.",
+        "custom-autograd dgrad and wgrad GEMMs. The shared source also forwards the BSHD "
+        "zigzag layout fact; its segment scorer is replayed in test_dsa_cudnn_segments.py.",
     ),
     KernelEntry(
         name="fp8_fp4_master_weight_casts",
@@ -1341,7 +1342,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="dsa_dispatch",
         sources=("megatron/core/transformer/experimental_attention_variant/dsa.py",),
-        tests=(K + "test_fused_triton_kernels.py", R + 'test_indexer_replay.py'),
+        tests=(
+            K + "test_fused_triton_kernels.py",
+            R + "test_indexer_replay.py",
+            K + "test_dsa_cudnn_segments.py",
+        ),
         kind="dispatch",
         notes="DSA weights projection dispatches Transformer Engine general_gemm when available; "
         "replay covers the selected GEMM, deterministic torch fallback, and chunked KPool top-k.",
@@ -1362,6 +1367,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "numerical parity coverage in "
         "tests/unit_tests/transformer/experimental_attention_variant/test_dsa_gqa_inference.py, "
         "including empty/ragged requests, causal masks, and graph page-table refresh.",
+    ),
+    KernelEntry(
+        name="dsa_cudnn_segment_indexer",
+        sources=("megatron/core/transformer/experimental_attention_variant/dsa_cudnn_kernels.py",),
+        tests=(K + "test_dsa_cudnn_segments.py",),
+        kind="dispatch",
+        notes="Forward-only BSHD zigzag segment indexer replay and CUDA Graph capture. "
+        "Attention and indexer-loss backward kernels are not qualified by this test.",
     ),
     # ---------------------------------------------------------------- DeepSeek sparse attention (TileLang)
     KernelEntry(

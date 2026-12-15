@@ -338,7 +338,12 @@ def _reference_absorbed_output_and_sparse_loss(case, topk_indices: torch.Tensor)
     return output, loss
 
 
-def test_cudnn_indexer_topk_varlen_uses_logical_query_positions(monkeypatch):
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("return_scores", [False, True])
+@pytest.mark.parametrize("chunk_rows", [1, 2])
+def test_cudnn_indexer_topk_varlen_uses_logical_query_positions(
+    monkeypatch, batch_size, return_scores, chunk_rows
+):
     class FakeDSA:
         @staticmethod
         def indexer_forward_wrapper(q_bshd, k_bshd, w_bsh, ratio, sm_scale):
@@ -361,21 +366,199 @@ def test_cudnn_indexer_topk_varlen_uses_logical_query_positions(monkeypatch):
     monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
     monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
 
-    q = torch.ones((1, 2, 1, 1))
-    k = torch.arange(8, dtype=torch.float32).view(1, 8, 1)
-    w = torch.ones((1, 2, 1))
+    monkeypatch.setattr(dsa_cudnn_kernels, "_indexer_score_chunk_rows", lambda *_args: chunk_rows)
+    q = torch.ones((batch_size, 2, 1, 1))
+    k = torch.arange(8, dtype=torch.float32).view(1, 8, 1).repeat(batch_size, 1, 1)
+    w = torch.ones((batch_size, 2, 1))
     starts = torch.tensor([3, 6], dtype=torch.int64)
     ends = torch.tensor([5, 8], dtype=torch.int64)
 
     topk_indices, topk_length, _ = dsa_cudnn_kernels._indexer_topk_bshd(
-        q, k, w, topk=4, varlen_starts=starts, varlen_ends=ends, key_positions=None
+        q,
+        k,
+        w,
+        topk=4,
+        varlen_starts=starts,
+        varlen_ends=ends,
+        key_positions=None,
+        return_scores=return_scores,
     )
 
     expected = torch.tensor([[[4, 3, -1, -1], [7, 6, -1, -1]]], dtype=torch.int32)
-    torch.testing.assert_close(topk_indices, expected, rtol=0, atol=0)
+    if not return_scores:
+        expected[..., :2] = expected[..., :2].flip(-1)
+    torch.testing.assert_close(topk_indices, expected.repeat(batch_size, 1, 1), rtol=0, atol=0)
     torch.testing.assert_close(
-        topk_length, torch.tensor([[2, 2]], dtype=torch.int32), rtol=0, atol=0
+        topk_length, torch.tensor([[2, 2]], dtype=torch.int32).repeat(batch_size, 1), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize("supports_out", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("cp_size, cp_rank", [(2, 0), (2, 1), (4, 0), (4, 3)])
+@pytest.mark.parametrize("frontend_version", [(1, 25), (1, 26)])
+@pytest.mark.parametrize("query_start, query_len", [(0, 10), (3, 4)])
+def test_cudnn_bshd_zigzag_segments_match_bounds_fallback(
+    monkeypatch,
+    batch_size,
+    cp_size,
+    cp_rank,
+    frontend_version,
+    query_start,
+    query_len,
+    supports_out,
+):
+    """Split before chunking, including tail chunks and TP slices crossing the split."""
+    calls = []
+    output_views = []
+
+    def score(q, k, w, ratio, sm_scale, offsets, out=None):
+        assert ratio == 1
+        b, sq, _, _ = q.shape
+        sk = k.size(1)
+        if offsets is None:
+            offset = sk - sq if frontend_version < (1, 26) else 0
+            offsets = torch.full((b,), offset, dtype=torch.int32)
+        assert offsets.is_contiguous()
+        calls.append((sq, sk))
+        scores = (torch.einsum("bqhd,bkd->bqhk", q, k[:, :, 0]).relu() * w[..., None]).sum(2)
+        ends = offsets[:, None] + torch.arange(1, sq + 1)[None, :]
+        scores = (scores * sm_scale).masked_fill(
+            torch.arange(sk)[None, None, :] >= ends[..., None], float("-inf")
+        )
+        if out is not None:
+            assert out.shape == (b, sq, sk)
+            assert out.dtype == torch.float32 and out.is_contiguous()
+            output_views.append((out.data_ptr(), out.numel(), out.untyped_storage().nbytes()))
+            out.copy_(scores)
+            scores = out
+        return {"scores": scores}
+
+    class FakeDSA:
+        @staticmethod
+        def indexer_forward_wrapper(q, k, w, ratio, sm_scale, q_causal_offsets=None):
+            return score(q, k, w, ratio, sm_scale, q_causal_offsets)
+
+        @staticmethod
+        def indexer_top_k_wrapper(scores, seq_lens, top_k, next_n, return_val):
+            masked = scores.masked_fill(
+                torch.arange(scores.size(1))[None, :] >= seq_lens[:, None], float("-inf")
+            )
+            values, indices = masked.topk(top_k, dim=-1)
+            return {"indices": indices.int(), "values": values if return_val else None}
+
+    if frontend_version < (1, 26):
+        if supports_out:
+
+            def forward(q, k, w, ratio, sm_scale, out=None):
+                return score(q, k, w, ratio, sm_scale, None, out)
+
+        else:
+
+            def forward(q, k, w, ratio, sm_scale):
+                return score(q, k, w, ratio, sm_scale, None)
+
+    elif supports_out:
+
+        def forward(q, k, w, ratio, sm_scale, q_causal_offsets=None, out=None):
+            return score(q, k, w, ratio, sm_scale, q_causal_offsets, out)
+
+    else:
+
+        def forward(q, k, w, ratio, sm_scale, q_causal_offsets=None):
+            return score(q, k, w, ratio, sm_scale, q_causal_offsets)
+
+    FakeDSA.indexer_forward_wrapper = staticmethod(forward)
+
+    monkeypatch.setattr(dsa_cudnn_kernels, "_ensure_dsa_namespace", lambda: None)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_dsa", FakeDSA)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_cudnn_frontend_version", lambda: frontend_version)
+    monkeypatch.setattr(dsa_cudnn_kernels, "_indexer_score_chunk_rows", lambda *_: 3)
+    generator = torch.Generator().manual_seed(9059)
+    q = torch.randn(batch_size, query_len, 2, 4, generator=generator)
+    k = torch.randn(batch_size, 10 * cp_size, 4, generator=generator)
+    w = torch.randn(batch_size, query_len, 2, generator=generator)
+    positions = torch.cat(
+        (
+            torch.arange(cp_rank * 5, (cp_rank + 1) * 5),
+            torch.arange((2 * cp_size - cp_rank - 1) * 5, (2 * cp_size - cp_rank) * 5),
+        )
+    )[query_start : query_start + query_len]
+    kwargs = dict(
+        varlen_starts=torch.zeros(query_len, dtype=torch.int64),
+        varlen_ends=positions + 1,
+        return_scores=False,
+        return_topk_scores=True,
+        packed_cp_size=cp_size,
+        local_packed_cp_rank=cp_rank,
+        local_packed_cp_query_start=query_start,
+        local_packed_cp_query_len=10,
+    )
+    # Explicit bounds without the layout guarantee must stay on the safe fallback.
+    reference = dsa_cudnn_kernels._indexer_topk_bshd(q, k, w, topk=3, **kwargs)
+    assert not calls
+    result = dsa_cudnn_kernels._indexer_topk_bshd(
+        q, k, w, topk=3, nonpacked_cp_zigzag=True, **kwargs
+    )
+    assert calls
+    if supports_out and query_len == 10:
+        # Two chunks per segment, sharing one storage, including each tail.
+        assert len(output_views) == 4
+        assert output_views[0][0] == output_views[1][0]
+        assert output_views[2][0] == output_views[3][0]
+        for offset in (0, 2):
+            first, tail = output_views[offset : offset + 2]
+            assert first[1] != tail[1]
+            assert first[2] == tail[2] == max(first[1], tail[1]) * 4
+    else:
+        assert not output_views
+    assert all(rows <= 3 for rows, _ in calls)
+    assert any(rows < 3 for rows, _ in calls)
+    if cp_rank == 0:
+        assert any(width < k.size(1) for _, width in calls)
+    for actual, expected in zip(result, reference):
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_custom_position_ids_keep_bshd_cp_on_bounds_fallback():
+    position_ids = torch.tensor([[2, 5, 1, 6]])
+    for ids, expected_plan in (
+        (None, dsa_cudnn_kernels.IndexerScoringPlan.BSHD_CP_SEGMENTS),
+        (position_ids, dsa_cudnn_kernels.IndexerScoringPlan.UNFUSED_BOUNDS),
+    ):
+        _, (starts, ends, key_positions), plain_causal = dsa_masking.build_dsattention_forward_mask(
+            sq=4,
+            skv=8,
+            b=1,
+            device=torch.device("cpu"),
+            cp_size=2,
+            cp_rank=0,
+            cp_comm_type="allgather",
+            cp_group=None,
+            attn_mask_type=AttnMaskType.causal,
+            attention_mask=None,
+            position_ids=ids,
+            packed_seq_params=None,
+        )
+        zigzag = dsa_module._can_use_nonpacked_cp_zigzag(
+            None, 2, AttnMaskType.causal, "allgather", ids
+        )
+        decision = dsa_cudnn_kernels._resolve_scoring_plan_for_call(
+            starts=starts,
+            ends=ends,
+            varlen_is_plain_causal=plain_causal,
+            packed_thd=False,
+            cp_size=2,
+            use_local_indexer_varlen=False,
+            single_packed_thd_sequence=False,
+            packed_metadata_available=False,
+            explicit_key_positions=key_positions is not None,
+            nonpacked_cp_zigzag=zigzag,
+        )
+        assert decision.plan is expected_plan
+        if ids is not None:
+            torch.testing.assert_close(starts, torch.zeros(4, dtype=torch.int64))
+            torch.testing.assert_close(ends, torch.tensor([3, 6, 2, 7]))
 
 
 def test_cudnn_indexer_topk_score_chunks_preserve_global_query_offsets(monkeypatch):

@@ -39,16 +39,14 @@ class IndexerScoringPlan(Enum):
     PACKED_THD_GENERAL = "packed_thd_general"
     """General packed THD scoring driven by query/key cu_seqlens metadata."""
 
-    BOUNDS_CHUNKED = "bounds_chunked"
-    """Bounds-driven chunks select cuDNN or per-head scoring independently.
-
-    This plan does not guarantee that every chunk uses a fused scorer.
-    """
+    BSHD_CP_SEGMENTS = "bshd_cp_segments"
+    """Non-packed zigzag CP, scored as independent front/back causal segments."""
 
     UNFUSED_BOUNDS = "unfused_bounds"
     """Valid row bounds exist, but no fused executor currently claims the layout.
 
-    Current cases are non-packed context parallelism, non-causal or otherwise
+    Current cases are non-packed CP with custom positions or unsupported geometry,
+    non-causal or otherwise
     non-reconstructible bounds, and packed causal layouts for which neither the segment
     specialization nor compatible general-THD metadata is available. This set can shrink
     as fused scorer coverage expands; scoring currently falls back to the per-head loop.
@@ -67,6 +65,7 @@ class IndexerScoringPlan(Enum):
         """Whether this plan reaches a fused scoring kernel."""
         return self in (
             IndexerScoringPlan.PLAIN_CAUSAL,
+            IndexerScoringPlan.BSHD_CP_SEGMENTS,
             IndexerScoringPlan.PACKED_SINGLE_SEGMENTS,
             IndexerScoringPlan.PACKED_THD_GENERAL,
         )
@@ -100,6 +99,7 @@ def resolve_indexer_scoring_plan(
     single_sequence_pack: bool,
     packed_metadata_available: bool,
     segment_kernel_applicable: bool = True,
+    nonpacked_cp_zigzag: bool = False,
 ) -> IndexerScoringDecision:
     """Resolve how indexer scoring should run for one attention call.
 
@@ -119,6 +119,8 @@ def resolve_indexer_scoring_plan(
         single_sequence_pack: This microbatch's pack holds exactly one sequence. This is
             the only input here that varies batch to batch.
         packed_metadata_available: ``cu_seqlens`` and max-seqlen metadata are present.
+        nonpacked_cp_zigzag: The caller guarantees standard non-packed causal zigzag
+            positions, with no custom position IDs overriding that layout.
         segment_kernel_applicable: The single-sequence segment kernel's structural
             preconditions hold for this call. It raises rather than declining when they
             do not, so the plan must not promise it.
@@ -168,12 +170,24 @@ def resolve_indexer_scoring_plan(
             ),
         )
 
+    if (
+        nonpacked_cp_zigzag
+        and not packed_thd
+        and cp_size > 1
+        and mask_is_causal
+        and segment_kernel_applicable
+    ):
+        return IndexerScoringDecision(
+            IndexerScoringPlan.BSHD_CP_SEGMENTS,
+            "non-packed zigzag CP, scored as causal front/back segments",
+        )
+
     # Everything below is a layout no fused kernel currently claims. Name the specific
     # reason: these are the configurations worth widening a gate for.
     if not packed_thd and cp_size > 1:
         return IndexerScoringDecision(
             IndexerScoringPlan.UNFUSED_BOUNDS,
-            "context parallelism without sequence packing has no fused scoring path",
+            "context parallelism without sequence packing has no compatible zigzag segment scorer",
         )
     if not mask_is_causal:
         return IndexerScoringDecision(
@@ -188,7 +202,7 @@ _REPORTED_UNFUSED: set = set()
 
 
 def report_unfused_scoring_once(decision: IndexerScoringDecision, context: str) -> Optional[str]:
-    """Log a fallback or chunk-selected scoring plan once per distinct reason.
+    """Log an unfused scoring plan once per distinct reason.
 
     A configuration that misses every fused kernel is a throughput cliff with no other
     symptom, so it should say so once rather than never. Returns the emitted message, or
@@ -201,17 +215,10 @@ def report_unfused_scoring_once(decision: IndexerScoringDecision, context: str) 
         return None
     _REPORTED_UNFUSED.add(key)
     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-    if decision.plan is IndexerScoringPlan.BOUNDS_CHUNKED:
-        message = (
-            f"DSA indexer scoring uses bounds-driven chunks ({context}, "
-            f"rank {rank}); each chunk selects cuDNN or the per-head loop: "
-            f"{decision.reason}."
-        )
-    else:
-        message = (
-            f"DSA indexer scoring falls back to the unfused per-head loop ({context}, "
-            f"rank {rank}): {decision.reason}."
-        )
+    message = (
+        f"DSA indexer scoring falls back to the unfused per-head loop ({context}, "
+        f"rank {rank}): {decision.reason}."
+    )
     # Deliberately not rank-0-only: with heterogeneous packs a non-zero rank can sit
     # on the unfused cliff while rank 0 stays fused, which is exactly the silent case
     # this exists to surface. The once-per-reason set bounds the volume per process.

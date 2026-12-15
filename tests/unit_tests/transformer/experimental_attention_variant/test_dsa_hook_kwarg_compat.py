@@ -14,6 +14,7 @@ def _run_split_hook(
     use_local_indexer_varlen=True,
     single_packed_thd_sequence=True,
     cp_size=1,
+    nonpacked_cp_zigzag=False,
 ):
     marker = object()
     result = dsa_kernels.run_fused_qk_topk(
@@ -28,6 +29,7 @@ def _run_split_hook(
         use_local_indexer_varlen=use_local_indexer_varlen,
         single_packed_thd_sequence=single_packed_thd_sequence,
         cp_size=cp_size,
+        nonpacked_cp_zigzag=nonpacked_cp_zigzag,
         varlen_is_plain_causal=varlen_is_plain_causal,
     )
     return result, marker
@@ -39,6 +41,7 @@ def _run_full_hook(
     use_local_indexer_varlen=True,
     single_packed_thd_sequence=True,
     cp_size=1,
+    nonpacked_cp_zigzag=False,
 ):
     marker = object()
     result = dsa_kernels.run_fused_dsa_attention(
@@ -57,6 +60,7 @@ def _run_full_hook(
         calculate_per_token_loss=False,
         absorbed_mla=True,
         cp_size=cp_size,
+        nonpacked_cp_zigzag=nonpacked_cp_zigzag,
         attn_mask_type=None,
         packed_seq_params=None,
         varlen_starts=None,
@@ -77,6 +81,7 @@ def _run_split_loss_hook(
     use_local_indexer_varlen=True,
     single_packed_thd_sequence=True,
     cp_size=1,
+    nonpacked_cp_zigzag=False,
 ):
     marker = object()
     result = dsa_kernels.run_fused_qk_topk_with_loss(
@@ -96,6 +101,7 @@ def _run_split_loss_hook(
         use_local_indexer_varlen=use_local_indexer_varlen,
         single_packed_thd_sequence=single_packed_thd_sequence,
         cp_size=cp_size,
+        nonpacked_cp_zigzag=nonpacked_cp_zigzag,
         varlen_is_plain_causal=varlen_is_plain_causal,
     )
     return result, marker
@@ -413,3 +419,26 @@ def test_cudnn_hook_prefers_new_cp_independent_layout_flags():
         packed_thd_causal_identity_layout=None,
         packed_thd_single_sequence=None,
     ) == (True, True)
+
+
+@pytest.mark.parametrize(
+    "hook_name, runner",
+    [
+        ("run_fused_dsa_attention", _run_full_hook),
+        ("run_fused_qk_topk", _run_split_hook),
+        ("run_fused_qk_topk_with_loss", _run_split_loss_hook),
+    ],
+)
+def test_nonpacked_zigzag_fact_reaches_supporting_backend(monkeypatch, hook_name, runner):
+    seen = {}
+    expected = object()
+
+    def hook(**kwargs):
+        seen.update(kwargs)
+        return expected
+
+    monkeypatch.setattr(dsa_kernels, "_resolve_fused_hook", lambda _config, _name: hook)
+    result, _ = runner(cp_size=2, nonpacked_cp_zigzag=True)
+    assert result is expected
+    assert seen["cp_size"] == 2
+    assert seen["nonpacked_cp_zigzag"] is True

@@ -148,6 +148,7 @@ class CudnnDsaInterface(Protocol):
 _cudnn_dsa: Optional[CudnnDsaInterface] = None
 _CLIP_PROB_MIN = torch.finfo(torch.float32).tiny
 _TOPK_TIE_BREAK_EPS = 1.0e-12
+_TOP_LEFT_DEFAULT_Q_OFFSET_FE_VERSION = (1, 26)
 _INDEXER_RATIO = 1
 _INDEXER_SOFTMAX_SCALE = 1.0
 _TOPK_WRAPPER_MAX_SCRATCH_BYTES = 2 * 1024 * 1024 * 1024
@@ -182,7 +183,7 @@ def _indexer_forward_wrapper_with_warning(
 
 
 def _indexer_forward_bshd_bottom_right(
-    q_bshd: Tensor, k_bshd: Tensor, w_bsh: Tensor, *, ratio: int
+    q_bshd: Tensor, k_bshd: Tensor, w_bsh: Tensor, *, ratio: int, out: Optional[Tensor] = None
 ) -> Tensor:
     """Dense BSHD indexer scores with the bottom-right causal alignment on any frontend."""
     return _indexer_forward_wrapper_with_warning(
@@ -191,6 +192,7 @@ def _indexer_forward_bshd_bottom_right(
         w_bsh,
         ratio=ratio,
         sm_scale=_INDEXER_SOFTMAX_SCALE,
+        **({"out": out} if out is not None else {}),
         **_bottom_right_q_offset_kwargs(
             _cudnn_dsa.indexer_forward_wrapper,
             batch=q_bshd.size(0),
@@ -296,6 +298,7 @@ def run_fused_dsa_attention(
     local_packed_cp_query_start: int = 0,
     local_packed_cp_query_len: Optional[int] = None,
     pg_collection: Optional["ProcessGroupCollection"] = None,
+    nonpacked_cp_zigzag: bool = False,
 ) -> Optional[Tuple[Tensor, Tensor]]:
     """Optional full fused DSA hook for backends that fuse indexer and attention together.
 
@@ -361,7 +364,7 @@ def run_fused_dsa_attention(
     packed_cu_seqlens_q, packed_cu_seqlens_k, packed_max_seqlen_q, packed_max_seqlen_k = (
         _get_packed_thd_metadata(use_local_indexer_varlen, packed_seq_params)
     )
-    packed_thd_kwargs = {}
+    packed_thd_kwargs = {"packed_cp_size": cp_size}
     if packed_cu_seqlens_q is not None:
         packed_thd_kwargs = {
             "packed_cu_seqlens_q": packed_cu_seqlens_q,
@@ -392,6 +395,7 @@ def run_fused_dsa_attention(
         local_packed_cp_rank=local_packed_cp_rank,
         local_packed_cp_query_start=local_packed_cp_query_start,
         local_packed_cp_query_len=local_packed_cp_query_len,
+        nonpacked_cp_zigzag=nonpacked_cp_zigzag,
         tp_group=getattr(pg_collection, "tp", None),
         **packed_thd_kwargs,
     )
@@ -727,17 +731,22 @@ def _indexer_topk_from_score_chunks(
                 "with explicit score sequence lengths."
             )
     chunk_rows = _indexer_score_chunk_rows(b, sq, sk)
-    reusable_out_buffer = torch.empty(
-        (b, chunk_rows, sk), 
-        dtype=torch.float32, 
-        device=q_bshd.device,
+    # Only the segment scorer reuses output across calls. Plain-causal single calls
+    # and the explicit-bounds fallback must not reserve unused score storage.
+    reusable_out = None
+    reuse_out = (
+        bottom_right_key_start is not None
+        and chunk_rows < sq
+        and bool(filter_kwargs_for_callable(_cudnn_dsa.indexer_forward_wrapper, {"out": None}))
     )
-    max_sub_rows = (chunk_rows + 1) // 2
-    sub_out_buffers = [
-        torch.empty(b * max_sub_rows * sk, dtype=torch.float32, device=q_bshd.device)
-        for _ in range(2)
-    ]
-
+    if reuse_out:
+        # K prefixes grow monotonically. The last full chunk and the tail bound
+        # the largest output, without reserving chunk_rows * sk unnecessarily.
+        full_end = (sq // chunk_rows) * chunk_rows
+        max_elements = b * chunk_rows * min(sk, bottom_right_key_start + full_end)
+        tail_rows = sq - full_end
+        max_elements = max(max_elements, b * tail_rows * min(sk, bottom_right_key_start + sq))
+        reusable_out = torch.empty(max_elements, dtype=torch.float32, device=q_bshd.device)
     seq_lens_b = seq_lens.view(b, sq)
     indices_chunks = []
     values_chunks = [] if return_topk_scores else None
@@ -759,68 +768,23 @@ def _indexer_topk_from_score_chunks(
         score_chunk_seq_lens = (
             None if score_seq_lens is None else score_seq_lens[row_start:row_end].contiguous()
         )
-        use_cudnn_dsa = False
-
         if bottom_right_key_start is not None:
+            # A flat prefix gives a contiguous [B, rows, keys] view even for B>1
+            # and partial chunks. Top-k below consumes it before the next write.
+            score_out = (
+                reusable_out[: b * (row_end - row_start) * score_sk].view(
+                    b, row_end - row_start, score_sk
+                )
+                if reusable_out is not None
+                else None
+            )
             scores_chunk = _indexer_forward_bshd_bottom_right(
-                q_chunk, score_k_bshd, w_chunk, ratio=indexer_ratio
+                q_chunk, score_k_bshd, w_chunk, ratio=indexer_ratio, out=score_out
             )
         elif score_seq_lens is None and row_start == 0 and row_end == sq:
-            scores_chunk = _indexer_forward_wrapper_with_warning(
-                q_chunk, k_bshd, w_chunk, ratio=indexer_ratio, sm_scale=_INDEXER_SOFTMAX_SCALE
-            )["scores"]
-        elif (
-             score_chunk_seq_lens is not None
-            and score_chunk_seq_lens.ndim == 1
-            and score_chunk_seq_lens.numel() > 1
-        ):
-            use_cudnn_dsa = True
-            num_elements = score_chunk_seq_lens.shape[0]
-            is_contiguous_len = (score_chunk_seq_lens[-1] - score_chunk_seq_lens[0]) == (
-                num_elements - 1
+            scores_chunk = _indexer_forward_bshd_bottom_right(
+                q_chunk, k_bshd, w_chunk, ratio=indexer_ratio
             )
-            if is_contiguous_len:
-                # These one-dimensional bounds are shared across the batch, but
-                # cuDNN requires one contiguous offset per batch element.
-                current_offsets = (
-                    (score_chunk_seq_lens[0:1] - 1).to(torch.int32).expand(b).contiguous()
-                )
-                scores_chunk = _cudnn_dsa.indexer_forward_wrapper(
-                    q_chunk,
-                    k_bshd,
-                    w_chunk,
-                    ratio=indexer_ratio,
-                    sm_scale=_INDEXER_SOFTMAX_SCALE,
-                    q_causal_offsets=current_offsets,
-                    out=reusable_out_buffer,
-                )["scores"]
-            else:
-                sub_scores_list = []
-                chunk_mid = q_chunk.size(1) // 2
-                for sub_idx, (sub_start, sub_end) in enumerate(((0, chunk_mid), (chunk_mid, q_chunk.size(1)))):
-                    if sub_start == sub_end:
-                        continue
-                    q_sub_chunk = q_chunk[:, sub_start:sub_end].contiguous()
-                    w_sub_chunk = w_chunk[:, sub_start:sub_end].contiguous()
-                    sub_seq_lens = score_chunk_seq_lens[sub_start:sub_end]
-                    current_offsets = (
-                        (sub_seq_lens[0:1] - 1).to(torch.int32).expand(b).contiguous()
-                    )
-                    # Keep each result alive until concatenation; sharing an out
-                    # buffer would overwrite the preceding segment's scores.
-                    sub_rows = sub_end - sub_start
-                    sub_out = sub_out_buffers[sub_idx][: b * sub_rows * sk].view(b, sub_rows, sk)
-                    sub_scores = _cudnn_dsa.indexer_forward_wrapper(
-                        q_sub_chunk,
-                        k_bshd,
-                        w_sub_chunk,
-                        ratio=indexer_ratio,
-                        sm_scale=_INDEXER_SOFTMAX_SCALE,
-                        q_causal_offsets=current_offsets,
-                        out=sub_out,
-                    )["scores"]
-                    sub_scores_list.append(sub_scores)
-                scores_chunk = torch.cat(sub_scores_list, dim=1)
         else:
             if global_rows_k_bdk is None:
                 global_rows_k_bdk = (
@@ -838,7 +802,7 @@ def _indexer_topk_from_score_chunks(
                 k_bdk=global_rows_k_bdk,
                 key_positions=global_rows_key_positions,
             )
-        if starts is not None and not use_cudnn_dsa:
+        if starts is not None:
             scores_chunk = dsa_masking.apply_starts_ends_mask_to_scores(
                 scores_chunk, starts[row_start:row_end], ends[row_start:row_end], key_positions_i64
             )
@@ -1113,7 +1077,7 @@ def _indexer_topk_single_packed_cp_segments(
     local_packed_cp_query_start: int = 0,
     local_packed_cp_query_len: Optional[int] = None,
 ) -> Tuple[Tensor, Optional[Tensor]]:
-    """Fast cuDNN top-k for one packed THD sequence split into CP front/back slices."""
+    """cuDNN top-k for packed single-sequence or non-packed BSHD causal segments."""
     b, sq, _idx_nh, _idx_hd = q_bshd.shape
     sk = k_bshd.size(1)
     local_query_len = local_packed_cp_query_len if local_packed_cp_query_len is not None else sq
@@ -1176,7 +1140,7 @@ def _indexer_topk_single_packed_cp_segments(
             q_bshd[:, row_start:row_end].contiguous(),
             k_bshd[:, :key_end].contiguous(),
             w_bsh[:, row_start:row_end].contiguous(),
-            seq_lens,
+            seq_lens.repeat(b),
             segment_topk,
             return_topk_scores,
             bottom_right_key_start=key_start + rel_start,
@@ -1489,7 +1453,7 @@ def _segment_kernel_applicable(
     """
     local_query_len = local_packed_cp_query_len if local_packed_cp_query_len is not None else sq
     if (
-        b != 1
+        b < 1
         or _INDEXER_RATIO != 1
         or cp_size < 1
         or not 0 <= cp_rank < cp_size
@@ -1525,6 +1489,7 @@ def _resolve_scoring_plan_for_call(
     packed_metadata_available: bool,
     explicit_key_positions: bool,
     segment_kernel_applicable: bool = True,
+    nonpacked_cp_zigzag: bool = False,
 ) -> IndexerScoringDecision:
     """Map this call's layout facts onto a scoring plan.
 
@@ -1552,6 +1517,7 @@ def _resolve_scoring_plan_for_call(
         single_sequence_pack=single_packed_thd_sequence,
         packed_metadata_available=packed_metadata_available,
         segment_kernel_applicable=segment_kernel_applicable,
+        nonpacked_cp_zigzag=nonpacked_cp_zigzag,
     )
 
 
@@ -1576,6 +1542,7 @@ def _indexer_topk_bshd(
     packed_max_seqlen_k: Optional[int] = None,
     packed_cp_size: int = 1,
     varlen_is_plain_causal: bool = False,
+    nonpacked_cp_zigzag: bool = False,
 ) -> Tuple[Tensor, Tensor, Optional[Tensor]]:
     """BSHD-layout indexer scoring and top-K selection.
 
@@ -1634,7 +1601,8 @@ def _indexer_topk_bshd(
         local_packed_cp_query_len=local_packed_cp_query_len,
     )
     scoring_plan = _resolve_scoring_plan_for_call(
-        segment_kernel_applicable=_segment_kernel_applicable(
+        segment_kernel_applicable=(b == 1 or nonpacked_cp_zigzag)
+        and _segment_kernel_applicable(
             b,
             sq,
             sk,
@@ -1643,6 +1611,7 @@ def _indexer_topk_bshd(
             local_packed_cp_rank,
             local_packed_cp_query_start,
         ),
+        nonpacked_cp_zigzag=nonpacked_cp_zigzag,
         starts=starts,
         ends=ends,
         varlen_is_plain_causal=varlen_is_plain_causal,
@@ -1661,17 +1630,6 @@ def _indexer_topk_bshd(
         scoring_plan = IndexerScoringDecision(
             IndexerScoringPlan.UNFUSED_BOUNDS,
             "cuDNN indexer_forward_wrapper lacks q_causal_offsets required for CP>1 packed THD",
-        )
-    # Classify the existing chunk executor without changing its scorer selection.
-    if (
-        scoring_plan.plan is IndexerScoringPlan.UNFUSED_BOUNDS
-        and not return_scores
-        and starts is not None
-        and ends is not None
-    ):
-        scoring_plan = IndexerScoringDecision(
-            IndexerScoringPlan.BOUNDS_CHUNKED,
-            f"explicit row bounds are passed to the chunk executor ({scoring_plan.reason})",
         )
     plan = scoring_plan.plan
     report_unfused_scoring_once(scoring_plan, "indexer scoring")
@@ -1692,7 +1650,10 @@ def _indexer_topk_bshd(
             scores = _indexer_forward_bshd_bottom_right(q_bshd, k_bshd, w_bsh, ratio=_INDEXER_RATIO)
     else:
         seq_lens = ends.clamp(max=sk).to(torch.int32).repeat(b)
-        if not return_scores and plan is IndexerScoringPlan.PACKED_SINGLE_SEGMENTS:
+        if not return_scores and plan in (
+            IndexerScoringPlan.PACKED_SINGLE_SEGMENTS,
+            IndexerScoringPlan.BSHD_CP_SEGMENTS,
+        ):
             topk_indices, topk_scores = _indexer_topk_single_packed_cp_segments(
                 q_bshd,
                 k_bshd,
@@ -1866,6 +1827,7 @@ def run_fused_qk_topk(
     varlen_is_plain_causal: bool = False,
     packed_thd_causal_identity_layout: Optional[bool] = None,
     packed_thd_single_sequence: Optional[bool] = None,
+    nonpacked_cp_zigzag: bool = False,
 ) -> Optional[Tuple[Tensor, Tensor]]:
     """Run the cuDNN fused indexer and return top-k indices for split DSA."""
     use_local_indexer_varlen, single_packed_thd_sequence = _resolve_packed_layout_flags(
@@ -1913,6 +1875,7 @@ def run_fused_qk_topk(
         packed_max_seqlen_k=packed_max_seqlen_k,
         packed_cp_size=cp_size,
         varlen_is_plain_causal=varlen_is_plain_causal,
+        nonpacked_cp_zigzag=nonpacked_cp_zigzag,
     )
     return topk_indices, topk_length
 
@@ -1944,6 +1907,7 @@ def run_fused_qk_topk_with_loss(
     varlen_is_plain_causal: bool = False,
     packed_thd_causal_identity_layout: Optional[bool] = None,
     packed_thd_single_sequence: Optional[bool] = None,
+    nonpacked_cp_zigzag: bool = False,
 ) -> Optional[Tuple[Tensor, Tensor, Tensor]]:
     """Run cuDNN fused indexer and sparse indexer loss for split DSA."""
     use_local_indexer_varlen, single_packed_thd_sequence = _resolve_packed_layout_flags(
@@ -2015,6 +1979,7 @@ def run_fused_qk_topk_with_loss(
         cp_size,
         tp_group,
         varlen_is_plain_causal,
+        nonpacked_cp_zigzag,
     )
 
 
@@ -2742,6 +2707,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         packed_max_seqlen_k: Optional[int],
         packed_cp_size: int,
         tp_group,
+        nonpacked_cp_zigzag: bool = False,
     ) -> Tuple[Tensor, Tensor]:
         """Fused forward: indexer scoring, sparse attention, KL loss, and indexer backward."""
         _ensure_dsa_namespace()
@@ -2779,6 +2745,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             packed_max_seqlen_q=packed_max_seqlen_q,
             packed_max_seqlen_k=packed_max_seqlen_k,
             packed_cp_size=packed_cp_size,
+            nonpacked_cp_zigzag=nonpacked_cp_zigzag,
         )
 
         prepared_topk_length = (
@@ -2958,7 +2925,7 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
         #   local_packed_cp_rank, local_packed_cp_query_start,
         #   local_packed_cp_query_len, packed_cu_seqlens_q, packed_cu_seqlens_k,
         #   packed_max_seqlen_q, packed_max_seqlen_k, packed_cp_size, tp_group.
-        return (
+        grads = (
             grad_query,
             grad_kv_full,
             grad_q_indexer,
@@ -2986,6 +2953,8 @@ class FusedIndexerSparseAttnFunc(torch.autograd.Function):
             None,
             None,
         )
+        # The optional trailing layout fact is non-differentiable.
+        return grads + (None,) * (len(ctx.needs_input_grad) - len(grads))
 
 
 class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
@@ -3019,6 +2988,7 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         packed_cp_size: int,
         tp_group,
         varlen_is_plain_causal: bool = False,
+        nonpacked_cp_zigzag: bool = False,
     ) -> Tuple[Tensor, Tensor, Tensor]:
         """Compute shared attention top-k metadata and sparse indexer loss."""
         _ensure_dsa_namespace()
@@ -3049,6 +3019,7 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
             packed_max_seqlen_q=packed_max_seqlen_q,
             packed_max_seqlen_k=packed_max_seqlen_k,
             packed_cp_size=packed_cp_size,
+            nonpacked_cp_zigzag=nonpacked_cp_zigzag,
             varlen_is_plain_causal=varlen_is_plain_causal,
         )
 
@@ -3112,7 +3083,7 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
         #   packed_cu_seqlens_q, packed_cu_seqlens_k, packed_max_seqlen_q,
         #   packed_max_seqlen_k, packed_cp_size, tp_group,
         #   varlen_is_plain_causal.
-        return (
+        grads = (
             grad_q_indexer,
             grad_k_indexer,
             grad_weights,
@@ -3139,6 +3110,8 @@ class FusedQKTopKWithSparseLossFunc(torch.autograd.Function):
             None,
             None,  # varlen_is_plain_causal
         )
+        # The optional trailing layout fact is non-differentiable.
+        return grads + (None,) * (len(ctx.needs_input_grad) - len(grads))
 
 
 class FusedSparseAttentionFunc(torch.autograd.Function):
@@ -3265,6 +3238,7 @@ def fused_indexer_sparse_attn(
     packed_max_seqlen_k: Optional[int] = None,
     packed_cp_size: int = 1,
     tp_group=None,
+    nonpacked_cp_zigzag: bool = False,
 ) -> Tuple[Tensor, Tensor]:
     """Fused DSv3.2 indexer, sparse attention, and optional indexer loss.
 
@@ -3314,6 +3288,7 @@ def fused_indexer_sparse_attn(
         packed_max_seqlen_k,
         packed_cp_size,
         tp_group,
+        nonpacked_cp_zigzag,
     )
 
 

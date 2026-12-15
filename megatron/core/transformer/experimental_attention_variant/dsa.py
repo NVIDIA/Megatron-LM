@@ -2818,6 +2818,19 @@ def unfused_dsa_fn(
     return output
 
 
+def _can_use_nonpacked_cp_zigzag(
+    packed_seq_params, cp_size, attn_mask_type, cp_comm_type, position_ids
+):
+    """Only layout-derived positions can use the two-segment scorer."""
+    return (
+        packed_seq_params is None
+        and cp_size > 1
+        and attn_mask_type == AttnMaskType.causal
+        and dsa_layout.normalize_cp_comm_type(cp_comm_type) == "allgather"
+        and position_ids is None
+    )
+
+
 class DSAttention(MegatronModule):
     """
     This module implements sparse attention mechanism using an DSA Indexer to compute top-k
@@ -3446,6 +3459,9 @@ class DSAttention(MegatronModule):
             and varlen_ends is not None
             and key_positions is None
         )
+        nonpacked_cp_zigzag = _can_use_nonpacked_cp_zigzag(
+            packed_seq_params, cp_size, attn_mask_type, self.cp_comm_type, position_ids
+        )
         indexer_reduce_group = (
             cp_group if cp_size > 1 and self.config.calculate_per_token_loss else None
         )
@@ -3588,6 +3604,7 @@ class DSAttention(MegatronModule):
                 use_relu=self.config.dsa_indexer_scoring_relu,
                 use_local_indexer_varlen=use_local_indexer_varlen,
                 single_packed_thd_sequence=single_packed_thd_sequence,
+                nonpacked_cp_zigzag=nonpacked_cp_zigzag,
                 local_packed_cp_rank=cp_rank,
                 local_packed_cp_query_start=local_packed_cp_query_start,
                 local_packed_cp_query_len=local_packed_cp_query_len,
@@ -3673,6 +3690,7 @@ class DSAttention(MegatronModule):
                     use_relu=self.config.dsa_indexer_scoring_relu,
                     use_local_indexer_varlen=use_local_indexer_varlen,
                     single_packed_thd_sequence=single_packed_thd_sequence,
+                    nonpacked_cp_zigzag=nonpacked_cp_zigzag,
                     local_packed_cp_rank=cp_rank,
                     local_packed_cp_query_start=local_packed_cp_query_start,
                     local_packed_cp_query_len=local_packed_cp_query_len,
@@ -3745,6 +3763,7 @@ class DSAttention(MegatronModule):
                     use_relu=self.config.dsa_indexer_scoring_relu,
                     use_local_indexer_varlen=use_local_indexer_varlen,
                     single_packed_thd_sequence=single_packed_thd_sequence,
+                    nonpacked_cp_zigzag=nonpacked_cp_zigzag,
                     local_packed_cp_rank=cp_rank,
                     local_packed_cp_query_start=local_packed_cp_query_start,
                     local_packed_cp_query_len=local_packed_cp_query_len,
