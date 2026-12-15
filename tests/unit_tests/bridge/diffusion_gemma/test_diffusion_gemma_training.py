@@ -84,6 +84,9 @@ def test_recipe_is_the_bridge_sft_setup_on_native_configs(hf_checkpoint_dir):
     # As Megatron Bridge's recipe: text-only microbatches leave the vision tower without gradients.
     assert not cfg.ddp.overlap_grad_reduce and not cfg.optimizer.overlap_param_gather
     assert cfg.model.diffusion_encoder_loss_weight == 1.0
+    # Megatron Core's Adam beta2, as Megatron Bridge's recipe, not _pretrain_common's 0.95.
+    assert cfg.optimizer.adam_beta2 == 0.999
+    assert cfg.optimizer.lr == 5e-5 and cfg.optimizer.weight_decay == 0.0
     assert (cfg.train.global_batch_size, cfg.train.micro_batch_size) == (8, 1)
     assert cfg.data.dataset is None and cfg.data.dataloader.dataloader_type == "cyclic"
     assert cfg.tokenizer.vocab_size == 1024

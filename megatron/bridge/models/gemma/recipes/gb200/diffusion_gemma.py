@@ -76,6 +76,8 @@ def diffusion_gemma_26b_sft_config(hf_model_path: str = HF_MODEL_ID) -> Pretrain
     cfg.optimizer.lr = 5e-5
     cfg.optimizer.min_lr = 5e-6
     cfg.optimizer.weight_decay = 0.0
+    # Megatron Bridge's recipe keeps Megatron Core's Adam beta2, not _pretrain_common's 0.95.
+    cfg.optimizer.adam_beta2 = 0.999
     cfg.scheduler.lr_warmup_iters = 20
     cfg.scheduler.lr_decay_iters = 1000
     cfg.scheduler.lr_decay_style = "cosine"
