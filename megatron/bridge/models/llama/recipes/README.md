@@ -30,11 +30,17 @@ function, and choose a GPU count matching its parallelism settings. You can
 override existing config fields by adding `KEY=VALUE` arguments, as shown above.
 Add `--dry-run` to validate and inspect your config without starting training.
 
-The runner selects the text forward step for GPT/Hybrid configs and the VLM step
-for other model configs. If you need a custom step, pass
-`--forward-step module:function`. For VLM recipes, you'll also need a compatible
-data pipeline in `cfg.data`. Only load recipe and forward-step modules you trust,
-since they execute Python code.
+Each recipe names the forward step it trains with in `cfg.forward_step`, as a
+`module:function` reference such as
+`megatron.training.forward_steps.llm_step:forward_step` for text pretraining; set
+it in your recipe as well. The runner loads it through the config target
+allowlist, which allows `megatron.training.` steps by default. To train with
+another step, override `forward_step=module:function`. If your step lives in
+your own module, allow it in your recipe with
+`target_allowlist.add_exact("my_steps.forward_step")`, importing
+`target_allowlist` from `megatron.training.config.instantiate_utils`. For VLM
+recipes, you'll also need a compatible data pipeline in `cfg.data`. Only load
+recipe and forward-step modules you trust, since they execute Python code.
 
 If you find a configuration that improves performance while preserving the
 existing recipe's convergence behavior, we'd love for you to contribute it back

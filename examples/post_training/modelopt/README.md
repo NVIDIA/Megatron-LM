@@ -246,7 +246,9 @@ ran on CPU.
 Until Megatron-Bridge supports them, these checkpoints are exported with ModelOpt's
 deprecated `export_mcore_gpt_to_hf` instead, which needs `TP=1`:
 
-- EAGLE / Medusa checkpoints (the draft module is exported).
+- Medusa checkpoints, and EAGLE checkpoints with a ModelOpt that lacks
+  `export_megatron_speculative_draft` (only the draft module is exported). With it, EAGLE-3
+  drafts are exported at any `TP` / `PP`.
 - GGML / IQ formats, which also need `PP=1`.
 - Quantizers or weight formats Megatron-Bridge can't pack.
 - KV-cache quantization exported with `--no-clamp-kv-scales`, since Megatron-Bridge
