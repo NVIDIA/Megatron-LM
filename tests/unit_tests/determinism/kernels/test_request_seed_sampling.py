@@ -77,10 +77,13 @@ def test_uniform_greedy_rows_ignore_request_seeds():
         },
         get_active_sequence_lengths=lambda: torch.tensor([3, 5, 8, 13]),
     )
-    sampling = TorchSampling(torch.Generator(device="cuda").manual_seed(3), 4099)
+    vocab_size = 4099
+    sampling = TorchSampling(torch.Generator(device="cuda").manual_seed(3), vocab_size)
     logits = torch.randn(
-        6, 4099, device="cuda", generator=torch.Generator(device="cuda").manual_seed(1)
+        6, 4128, device="cuda", generator=torch.Generator(device="cuda").manual_seed(1)
     )
+    # A padded column wins the unrestricted argmax on every gathered row.
+    logits[:, vocab_size:] = 100.0
     gather = torch.tensor([5, 0, 3, 1], device="cuda")
     rng_before = sampling._rng.get_state().clone()
 
@@ -92,7 +95,7 @@ def test_uniform_greedy_rows_ignore_request_seeds():
     reference, _ = assert_replays_bit_exact(
         sample, (logits, gather), backward=False, contention=True, what="uniform_greedy_sampling"
     )
-    assert torch.equal(reference["out"], logits[gather].argmax(dim=-1))
+    assert torch.equal(reference["out"], logits[gather, :vocab_size].argmax(dim=-1))
     assert torch.equal(rng_before, sampling._rng.get_state())
 
 
