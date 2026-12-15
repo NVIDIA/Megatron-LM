@@ -196,6 +196,7 @@ class TestMTPCudaGraphInference:
         mtp_num_layers=2,
         mtp_use_repeated_layer=False,
         model_type='gpt',
+        scatter_embedding_sequence_parallel=True,
     ):
         """Build a GPT or Hybrid model with MTP layers and local CUDA graph support."""
         model_parallel_cuda_manual_seed(123, inference_rng_tracker=True, force_reset_rng=True)
@@ -230,6 +231,7 @@ class TestMTPCudaGraphInference:
                 post_process=True,
                 mtp_block_spec=mtp_block_spec,
                 position_embedding_type="none",
+                scatter_embedding_sequence_parallel=scatter_embedding_sequence_parallel,
                 pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         elif model_type == 'hybrid':
@@ -245,6 +247,7 @@ class TestMTPCudaGraphInference:
                 # GPTModel defaults to learned_absolute; HybridModel defaults to 'none'.
                 # Pin it so both arms build the same position-embedding stack.
                 position_embedding_type='none',
+                scatter_embedding_sequence_parallel=scatter_embedding_sequence_parallel,
                 pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             ).cuda()
         else:
@@ -263,6 +266,7 @@ class TestMTPCudaGraphInference:
         num_speculative_tokens=2,
         max_requests=16,
         model_type='gpt',
+        scatter_embedding_sequence_parallel=True,
     ):
         """Build a DynamicInferenceEngine with automatic MTP CUDA graph warmup.
 
@@ -275,6 +279,7 @@ class TestMTPCudaGraphInference:
             mtp_num_layers=mtp_num_layers,
             mtp_use_repeated_layer=mtp_use_repeated_layer,
             model_type=model_type,
+            scatter_embedding_sequence_parallel=scatter_embedding_sequence_parallel,
         )
         config = model.config
         context = DynamicInferenceContext(
@@ -448,6 +453,62 @@ class TestMTPCudaGraphInference:
             torch.testing.assert_close(
                 logits_graph, logits_eager, msg=f"Logits mismatch at batch_size={batch_size}"
             )
+
+        _assert_mtp_cuda_graphs_were_replayed(model, True)
+
+    @pytest.mark.parametrize("model_type", ["gpt", "hybrid"])
+    @torch.inference_mode()
+    def test_sp_with_unscattered_embedding(self, model_type):
+        """MTP under SP works when the embedding does not scatter (multimodal LMs).
+
+        Multimodal LMs build the embedding with `scatter_embedding_sequence_parallel=False`
+        and scatter after inserting media. The engine's MTP graph warmup must still boot,
+        and every MTP step must match the same model with a scattering embedding.
+        """
+        engine = self._build_engine(
+            sequence_parallel=True, model_type=model_type, scatter_embedding_sequence_parallel=False
+        )
+        model = engine.controller.inference_wrapped_model.model
+        unwrapped = unwrap_model(model)
+        assert not unwrapped.embedding.scatter_to_sequence_parallel
+        tp_group = parallel_state.get_tensor_model_parallel_group()
+        batch_sizes = self._get_mtp_warmed_batch_sizes(engine)
+        assert len(batch_sizes) > 0, "Engine did not warm up any MTP CUDA graphs"
+
+        for batch_size in batch_sizes[:3]:
+            hidden = torch.randn(
+                batch_size, 1, self.HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16
+            )
+            dist.broadcast(hidden, src=0)
+            hidden_sp = scatter_to_sequence_parallel_region(hidden, group=tp_group)
+            token_ids = torch.randint(0, self.VOCAB_SIZE, (1, batch_size), device="cuda")
+            dist.broadcast(token_ids, src=0)
+            position_ids = torch.arange(batch_size, device="cuda", dtype=torch.int64).unsqueeze(0)
+
+            def mtp_step(**kwargs):
+                h, logits = unwrapped.compute_mtp_single_step(
+                    hidden_states=hidden_sp.clone(),
+                    next_token_ids=token_ids.clone(),
+                    position_ids=position_ids.clone(),
+                    depth=0,
+                    **kwargs,
+                )
+                return h.clone(), logits.clone()
+
+            h_graph, logits_graph = mtp_step(**self._mtp_kwargs(True, batch_size, 0))
+            h_eager, logits_eager = mtp_step(eager=True)
+            # Reference: the text-model path, where the embedding itself scatters.
+            unwrapped.embedding.scatter_to_sequence_parallel = True
+            try:
+                h_ref, logits_ref = mtp_step(eager=True)
+            finally:
+                unwrapped.embedding.scatter_to_sequence_parallel = False
+
+            assert h_graph.shape == hidden_sp.shape
+            torch.testing.assert_close(h_eager, h_ref, rtol=0, atol=0)
+            torch.testing.assert_close(logits_eager, logits_ref, rtol=0, atol=0)
+            torch.testing.assert_close(h_graph, h_eager)
+            torch.testing.assert_close(logits_graph, logits_eager)
 
         _assert_mtp_cuda_graphs_were_replayed(model, True)
 

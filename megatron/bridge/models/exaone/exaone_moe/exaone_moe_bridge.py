@@ -23,14 +23,14 @@ import torch
 import torch.nn.functional as F
 from transformers import ExaoneMoeForCausalLM, PretrainedConfig
 
-from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import (
+from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
+from megatron.bridge.conversion.model_bridge import (
     MegatronModelBridge,
     register_bridge_implementation,
 )
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
+from megatron.bridge.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_config import ExaoneMoeModelConfig
-from megatron.bridge.models.exaone.exaone_moe.modeling_exaone_moe.layer_spec import (
+from megatron.bridge.models.exaone.exaone_moe.modeling.layer_spec import (
     build_exaone_moe_layer_spec,
     build_exaone_moe_mtp_layer_spec,
 )

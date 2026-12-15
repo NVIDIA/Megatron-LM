@@ -15,14 +15,16 @@ import torch
 from safetensors.torch import load_file
 from safetensors.torch import save_file as real_save_file
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.conversion.model_bridge import (
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.model_bridge import (
     HFWeightTuple,
     MegatronModelBridge,
     suppress_hf_passthrough,
 )
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
-from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_bridge import (
+    Nemotron35SuperVLBridge,
+)
 
 
 class _DummyPassthroughBridge(MegatronModelBridge):

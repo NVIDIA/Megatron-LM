@@ -35,9 +35,9 @@ from utils import (
 )
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.checkpoint import resolve_checkpoint_path
-from megatron.bridge.models.decorators import torchrun_main
-from megatron.bridge.models.hf_pretrained.utils import is_safe_repo
+from megatron.bridge.conversion.checkpoint import resolve_checkpoint_path
+from megatron.bridge.decorators import torchrun_main
+from megatron.bridge.hf_pretrained.utils import is_safe_repo
 from megatron.training.models.base import ModelConfig
 from megatron.training.utils.common_utils import print_rank_0
 

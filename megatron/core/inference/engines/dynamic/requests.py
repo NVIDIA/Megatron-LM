@@ -559,7 +559,7 @@ class RequestIntakeMixin:
         self.controller.inference_wrapped_model.validate_input_modalities(*input_modalities)
 
         prompt_str = None
-        # Tokenize prompt if text. Move prompt tokens to the CUDA device for inference.
+        # Tokenize text prompts. Token IDs stay on the host until the request is built.
         if isinstance(prompt, str):
             # Tokenize prompt if text. Support legacy single-arg mocks.
             prompt_str = prompt
@@ -571,12 +571,10 @@ class RequestIntakeMixin:
                 prompt_token_ids = self.controller.tokenize_prompt(
                     self.controller.tokenizer, prompt
                 )
-            tokens = torch.tensor(
-                prompt_token_ids, dtype=torch.int64, device=torch.cuda.current_device()
-            )
+            tokens = torch.tensor(prompt_token_ids, dtype=torch.int64)
         elif isinstance(prompt, list):
             # Convert List[int] -> Tensor.
-            tokens = torch.tensor(prompt, dtype=torch.int64, device=torch.cuda.current_device())
+            tokens = torch.tensor(prompt, dtype=torch.int64)
         elif isinstance(prompt, torch.Tensor):
             # Prompt already tokenized.
             assert prompt.dtype == torch.int64, prompt.dtype
@@ -602,7 +600,7 @@ class RequestIntakeMixin:
                 request = self._build_vlm_request(
                     request_id=request_id,
                     prompt_str=prompt_str,
-                    tokens=tokens,
+                    tokens=tokens.to(torch.cuda.current_device()),
                     sampling_params=sampling_params,
                     imgs=imgs,
                     num_tiles=num_tiles,
@@ -645,6 +643,12 @@ class RequestIntakeMixin:
                 # generation its sender hashed under.
                 block_hash_salt=_weight_scoped_salt(self._weight_epoch, None),
             )
+            if not tokens.is_cuda:
+                # Copy the prompt to the GPU without blocking. A plain copy, or hashing the
+                # tokens on the GPU, would wait for the step that is running.
+                request.prompt_tokens = request.remaining_prompt_tokens = tokens.pin_memory().to(
+                    torch.cuda.current_device(), non_blocking=True
+                )
         return self._admit_request(request)
 
     def _admit_request(
@@ -889,8 +893,8 @@ class RequestIntakeMixin:
 
         Walks the captured-CG list (sorted descending by token_count) and returns the largest chunk
         that falls within budget and produces an applicable batch_dim under the engine's matching
-        mode (strict for hybrid models). Callers must explicitly handle the None case rather than
-        scheduling eagerly.
+        mode (strict for hybrid models and speculative decoding). Callers must explicitly handle
+        the None case rather than scheduling eagerly.
         """
         active_tok = self.context.active_token_count
         active_p = self.context.num_prefill_requests
@@ -907,7 +911,9 @@ class RequestIntakeMixin:
                 prefill_req_count=active_p + 1,
                 decode_req_count=active_d,
             )
-            if cg.is_applicable_for_batch_dim(candidate, strict=strict):
+            if cg.is_applicable_for_batch_dim(
+                candidate, strict=strict, num_speculative_tokens=self.context.num_speculative_tokens
+            ):
                 if chunk == max_chunk_tokens:
                     return chunk
                 best_chunk = max(best_chunk or 0, chunk)
@@ -994,6 +1000,7 @@ class RequestIntakeMixin:
             cuda_graph_batch_dimensions_list=self.context.cuda_graph_batch_dimensions_list,
             strict=self.context.is_hybrid_model,
             match_ep_token_counts=False,
+            num_speculative_tokens=self.context.num_speculative_tokens,
         )
         return matched is not None
 

@@ -466,16 +466,17 @@ def test_multiple_backward_calls_match_baseline(distributed_setup):
         context = module.context if sharded else None
         if sharded:
             fully_shard_optimizer(optimizer)
-        losses, gradients, weights = [], [], []
+        losses, gradients = [], []
+        weights: list[torch.Tensor] = []
         for microbatches in steps:
             optimizer.zero_grad()
             for mode, inputs in zip(modes, microbatches):
-                with context.finalize_gradients(mode) if sharded else nullcontext():
+                with context.finalize_gradients(mode) if context is not None else nullcontext():
                     for node, node_inputs in zip(nodes, inputs):
                         losses.append(_forward_backward(module, node_inputs, node, sharded=sharded))
                     if sharded:
                         complete_fsdp_unit_backward(module)
-            if sharded:
+            if context is not None:
                 context.finish_grad_sync()
             for parameter in module.parameters():
                 if sharded:

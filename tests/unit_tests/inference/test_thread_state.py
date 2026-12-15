@@ -224,6 +224,8 @@ def test_delete_cuda_graphs_in_a_thread_state_keeps_process_wide_graphs():
     """A thread state deletes only its own inference graphs. The training graphs and the
     other process-wide records stay."""
     training_record = ("training-runner", "fwd")
+    validation_record = ("validation-runner", "fwd")
+    _CudagraphGlobalRecord.cudagraph_val_record = [validation_record]
     _CudagraphGlobalRecord.cudagraph_record = [training_record]
     _CudagraphGlobalRecord.cudagraph_created = True
     try:
@@ -232,9 +234,11 @@ def test_delete_cuda_graphs_in_a_thread_state_keeps_process_wide_graphs():
             delete_cuda_graphs()
             assert _CudagraphGlobalRecord.cudagraph_inference_record == []
         assert _CudagraphGlobalRecord.cudagraph_record == [training_record]
+        assert _CudagraphGlobalRecord.cudagraph_val_record == [validation_record]
         assert _CudagraphGlobalRecord.cudagraph_created
     finally:
         _CudagraphGlobalRecord.cudagraph_record = []
+        _CudagraphGlobalRecord.cudagraph_val_record = []
         _CudagraphGlobalRecord.cudagraph_created = False
         reset_thread_state("prefill")
 
