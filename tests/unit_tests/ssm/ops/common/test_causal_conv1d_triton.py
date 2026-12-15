@@ -265,6 +265,24 @@ class TestCausalConv1dUpdate:
             replay_state[:, :, -1] = x[:, s, :]
             torch.testing.assert_close(int_states[:, s, :, :], replay_state, atol=1e-5, rtol=1e-5)
 
+    @pytest.mark.parametrize("width", [1, 5])
+    def test_rejects_unsupported_width(self, width):
+        """The kernel computes widths 2 to 4 only. Any other width must raise, and leave the
+        conv state untouched, instead of returning the bias alone."""
+        torch.manual_seed(42)
+        B, D = 2, 64
+        x = torch.randn(B, 1, D, device="cuda", dtype=torch.float32)
+        conv_state = torch.randn(B, D, width, device="cuda", dtype=torch.float32)
+        conv_state_before = conv_state.clone()
+        weight = torch.randn(D, width, device="cuda", dtype=torch.float32)
+        bias = torch.randn(D, device="cuda", dtype=torch.float32)
+
+        with pytest.raises(ValueError, match="widths 2 to 4"):
+            causal_conv1d_update(
+                x, conv_state, weight, bias=bias, silu_activation=False, conv_state_indices=None
+            )
+        torch.testing.assert_close(conv_state, conv_state_before, atol=0, rtol=0)
+
     def test_intermediate_state_with_indices(self):
         """Test intermediate states work correctly with conv_state_indices mapping."""
         torch.manual_seed(42)
