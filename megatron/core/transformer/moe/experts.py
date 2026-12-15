@@ -594,6 +594,8 @@ class TEGroupedMLP(MegatronModule):
             return False  # Tensor parallelism is not supported
         if self.config.moe_apply_probs_on_input:
             return False  # Pre-multiplying probs is not supported
+        if self.config.moe_combine_in_fp32:
+            return False  # Applying router probs during combine is not supported in TE op fuser
 
         # Check grouped linear modules
         if not isinstance(self.linear_fc1, te.pytorch.GroupedLinear):
@@ -1084,6 +1086,9 @@ class TEGroupedMLP(MegatronModule):
             permuted_local_hidden_states = permuted_probs * permuted_local_hidden_states
             permuted_local_hidden_states = permuted_local_hidden_states.to(original_dtype)
             # Probs already applied, so reset to 1.
+            permuted_probs = torch.ones_like(permuted_probs)
+        elif self.config.moe_combine_in_fp32:
+            # Router weights will be applied during token combine in FP32.
             permuted_probs = torch.ones_like(permuted_probs)
 
         def bias_act_func(intermediate_parallel, bias_parallel, permuted_probs):
@@ -2108,6 +2113,9 @@ class SequentialMLP(MegatronModule):
             )
             permuted_local_hidden_states = permuted_local_hidden_states.to(original_dtype)
             # Probs already applied, so reset to 1.
+            permuted_probs = torch.ones_like(permuted_probs)
+        elif self.config.moe_combine_in_fp32:
+            # Router weights will be applied during token combine in FP32.
             permuted_probs = torch.ones_like(permuted_probs)
 
         if self.num_local_experts == 1:

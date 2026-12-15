@@ -121,6 +121,7 @@ def test_native_single_grouped_weights_do_not_require_op_fuser():
         ({"moe_shortcut_connection": True}, "does not support moe_shortcut_connection"),
         ({"add_bias_linear": True}, "add_bias_linear"),
         ({"moe_apply_probs_on_input": True}, "moe_apply_probs_on_input"),
+        ({"moe_combine_in_fp32": True}, "moe_combine_in_fp32"),
         ({"glu_linear_offset": 1.0}, "glu_linear_offset"),
         ({"activation_func_tanh_clamp_scale": 1.0}, "activation_func_tanh_clamp_scale"),
         ({"gtp_weight_remat_size": 2}, "GTP"),
