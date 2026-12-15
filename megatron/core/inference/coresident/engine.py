@@ -114,7 +114,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         context.kv_transfer_enabled = True
         self._offloaded = deque()  # request ids waiting for a prefill wave
         self._wave: List[PlannedPrompt] = []  # same list sent to the worker
-        # (request_id, blocks, mamba_idx, first_token) ready for decode. The first token is
+        # (request_id, blocks, mamba_idx, decode_inputs) ready for decode. The first token is
         # already recorded and streamed.
         self._prefilled = deque()
         # Requests between prompt chunks: request_id -> (blocks so far, recurrent-state slot).
@@ -180,6 +180,25 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         CudaGraphManager.global_capture_stream = self._stream
         try:
             super().create_cuda_graphs(reset_context=reset_context)
+            context = self.context
+            if context.is_hybrid_model and context.num_speculative_tokens:
+                # Load the Mamba rewind kernels with a prefill row (no state writes).
+                from megatron.core.inference.text_generation_controllers.mtp_utils_triton import (
+                    mamba_state_selective_copy,
+                )
+
+                states = [(context.mamba_intermediate_conv_states, context.mamba_conv_states)]
+                if context.mamba_replay is None:
+                    states.append((context.mamba_intermediate_ssm_states, context.mamba_ssm_states))
+                for intermediate, current in states:
+                    mamba_state_selective_copy(
+                        intermediate,
+                        current,
+                        torch.ones_like(context.gpu_view.request_in_prefill_status[:1]),
+                        context.mamba_metadata.request_to_mamba_state_idx[:1].cuda(),
+                        self.controller._accepted_token_counts_per_request[:1],
+                        context.num_mamba_layers,
+                    )
         finally:
             CudaGraphManager.global_capture_stream = capture_stream
             # Capture may leave the thread on another stream.
@@ -224,8 +243,8 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         A prompt that already has its first token is prefilled again with that token, as an
         evicted request is, so the token is not sampled twice."""
         restart = []
-        for request_id, prompt_blocks, mamba_idx, _ in self._prefilled:
-            self.context.release_prefill_resources(prompt_blocks, mamba_idx)
+        for request_id, blocks, mamba_idx, _ in self._prefilled:
+            self.context.release_prefill_resources(blocks, mamba_idx)
             self.requests[request_id].record.checkpoint()
             restart.append(request_id)
         self._prefilled.clear()
@@ -476,27 +495,35 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
     def schedule_waiting_requests(self) -> None:
         """Admit prefilled prompts into the decode batch."""
         context = self.context
-        while self._prefilled and can_admit_prefilled_decode(context, 1):
-            request_id, prompt_blocks, mamba_idx, token = self._prefilled[0]
+        while self._prefilled:
+            request_id, blocks, mamba_idx, inputs = self._prefilled[0]
             request = self.get_request(request_id)
             if len(request.generated_tokens) >= request.sampling_params.num_tokens_to_generate:
                 # Aborted after its first token, so it needs no decode step.
                 self._prefilled.popleft()
-                self.context.release_prefill_resources(prompt_blocks, mamba_idx)
+                self.context.release_prefill_resources(blocks, mamba_idx)
                 self._complete_without_forward(request_id)
                 continue
+            if not can_admit_prefilled_decode(context, len(inputs)):
+                return
+            # The completing prefill may already own a draft page. It contains live
+            # draft KV and must neither be zeroed again nor counted as prompt KV.
+            length = len(request.prompt_tokens)
+            size = context.block_size_tokens
+            num_prompt_blocks = (length + size - 1) // size
+            prompt_blocks, continuation = blocks[:num_prompt_blocks], blocks[num_prompt_blocks:]
             count = additional_decode_blocks(
-                len(request.prompt_tokens), 1, context.block_size_tokens
-            )
-            continuation = []
+                length, len(inputs), size, context.enable_mtp_kv_cache
+            ) - len(continuation)
             if count:
                 allocated = context.kv_block_allocator.allocate_memory_blocks(count)
                 if allocated is None:
                     return
-                continuation = allocated.tolist()
-                context._queue_kv_page_zeroing(continuation)
+                new_pages = allocated.tolist()
+                context._queue_kv_page_zeroing(new_pages)
+                continuation.extend(new_pages)
             self._prefilled.popleft()
-            self._admit(request, prompt_blocks, mamba_idx, token, continuation)
+            self._admit(request, prompt_blocks, mamba_idx, inputs, continuation)
 
     # ------------------------------------------------------------------
     # Prefill waves
@@ -541,8 +568,11 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
                 and request.sampling_params.num_tokens_to_generate > 1
             ):
                 reserve += additional_decode_blocks(
-                    len(request.prompt_tokens), 1, context.block_size_tokens
-                )
+                    len(request.prompt_tokens),
+                    1 + context.num_speculative_tokens,
+                    context.block_size_tokens,
+                    context.enable_mtp_kv_cache,
+                ) - context._mtp_prefill_reserve_blocks(request, chunk)
             can_add, _, kv_available = context.check_availability(
                 request, chunk, reserved_blocks=reserve
             )
@@ -570,6 +600,9 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
                 )
             )
             tokens += plan.match.effective_prefill_chunk_length
+            # The MTP draft cache carries one boundary hidden state across waves.
+            if context.enable_mtp_kv_cache and chunk < request.remaining_prompt_length:
+                break
             if tokens >= executor.max_wave_tokens:
                 break
         if not prompts:
@@ -609,13 +642,13 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
 
     def _collect(self, result: RoundResult) -> None:
         """Take the worker's results for the current wave, if it had one."""
-        if result.first_tokens is None:
+        if result.decode_inputs is None:
             return
         context = self.context
         unfinished = []
         prefilled = []
-        scores = result.scores or [None] * len(result.first_tokens)
-        for prompt, token, score in zip(self._wave, result.first_tokens, scores, strict=True):
+        scores = result.scores or [None] * len(result.decode_inputs)
+        for prompt, inputs, score in zip(self._wave, result.decode_inputs, scores, strict=True):
             request_id, plan = prompt.request_id, prompt.plan
             request = self.get_request(request_id)
             blocks = context.register_prefill_plan(request, plan)
@@ -626,28 +659,28 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
                 unfinished.append(request_id)
             else:
                 self._chunked.pop(request_id, None)
-                prefilled.append((request, blocks, plan.mamba_idx, token, score))
+                prefilled.append((request, blocks, plan.mamba_idx, inputs, score))
         # A chunked prompt continues in the next wave.
         self._offloaded.extendleft(reversed(unfinished))
         if result.commit is not None:
             context.mamba_slot_allocator.commit_states(*result.commit)
         self._wave = []
-        for request, blocks, mamba_idx, token, score in prefilled:
-            self._accept_first_token(request, blocks, mamba_idx, token, score)
+        for request, blocks, mamba_idx, inputs, score in prefilled:
+            self._accept_first_token(request, blocks, mamba_idx, inputs, score)
         if prefilled and self.use_coordinator and self.is_mp_coordinator:
             # Stream the first tokens now. Joining the decode batch can wait for a later step.
             self._try_send_streaming_partials()
 
-    def _accept_first_token(self, request, blocks, mamba_idx, token, score) -> None:
+    def _accept_first_token(self, request, blocks, mamba_idx, inputs, score) -> None:
         """Record a prefilled prompt's first token. Queue the request for decode, or
         complete it if that token already ends it."""
         if request.sampling_params.num_tokens_to_generate > 0:
             self._record_first_token_scores(request, score)
-        if self._accept_prefilled_token(request, token):
+        if self._accept_prefilled_token(request, inputs[0]):
             self.context.release_prefill_resources(blocks, mamba_idx)
             self._complete_without_forward(request.request_id)
             return
-        self._prefilled.append((request.request_id, blocks, mamba_idx, token))
+        self._prefilled.append((request.request_id, blocks, mamba_idx, inputs))
 
     # ------------------------------------------------------------------
     # Decode admission
@@ -657,10 +690,10 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         """Return the pages and slot of a request dropped between prompt chunks."""
         self.context.release_prefill_resources(*self._chunked.pop(request_id, ([], None)))
 
-    def _admit(self, request, prompt_blocks, mamba_idx, token, continuation) -> None:
+    def _admit(self, request, prompt_blocks, mamba_idx, inputs, continuation) -> None:
         """Add a prefilled prompt, whose first token is recorded, to the decode batch."""
         admit_prefilled_decode(
-            self.context, request, prompt_blocks, continuation, [token], ssm_state_idx=mamba_idx
+            self.context, request, prompt_blocks, continuation, inputs, ssm_state_idx=mamba_idx
         )
         # Its KV came from the current weights, as for a request a native step admits.
         if self._generation_epoch is not None and request.kv_cache_epoch is None:

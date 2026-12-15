@@ -31,6 +31,7 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.inference.config import (
+    AsyncScheduleMode,
     CudaGraphSizingDistribution,
     InferenceConfig,
     KVCacheManagementMode,
@@ -87,7 +88,7 @@ _PREFILL_CUDA_GRAPHS = 16
 def coresident_configs(config: InferenceConfig) -> Tuple[InferenceConfig, InferenceConfig]:
     """Return the engine's and the prefill worker's configs for a co-resident engine.
 
-    The engine only decodes: one token per request per step, with decode CUDA graphs only.
+    The engine only decodes: one verification window per request, with decode CUDA graphs only.
     The worker prefills with the caller's step budget. Both wrap symmetric-memory
     collectives in separate barrier kernels, so neither thread's work can wait on the
     other's (see `torch_symm_triton.barrier.symm_mem_sync_if`).
@@ -97,7 +98,7 @@ def coresident_configs(config: InferenceConfig) -> Tuple[InferenceConfig, Infere
     decode = replace(
         config,
         verbose=config._verbose,
-        max_tokens=config.max_requests,
+        max_tokens=config.max_requests * (1 + config.num_speculative_tokens),
         use_cuda_graphs_for_non_decode_steps=False,
         symm_mem_decoupled_barriers=True,
     )
@@ -105,6 +106,8 @@ def coresident_configs(config: InferenceConfig) -> Tuple[InferenceConfig, Infere
         config,
         verbose=False,
         coresident=None,
+        # Each wave runs the base model then drafts, including on idle EP ranks.
+        async_sched_mode=AsyncScheduleMode.LEGACY,
         # The engine owns the memory both contexts address, and offloads and restores it.
         kv_cache_management_mode=KVCacheManagementMode.PERSIST,
         # The worker's engine captures its graphs when built. It never runs a request loop,
@@ -171,8 +174,6 @@ def check_supported(
         raise ValueError("Co-resident prefill requires transformer_impl='inference_optimized'")
     if model_config.num_moe_experts and model_config.inference_moe_token_dispatcher_type != "nvls":
         raise ValueError("Co-resident prefill requires the NVLS MoE token dispatcher")
-    if config.num_speculative_tokens:
-        raise ValueError("Co-resident prefill does not support speculative decoding")
     if not config.enable_prefix_caching:
         raise ValueError("Co-resident prefill requires prefix caching")
     if pgs.pp.size() > 1 or pgs.expt_tp.size() > 1:
@@ -197,6 +198,15 @@ def check_supported(
             "reductions, whose kernels synchronize inside every block"
         )
     if pgs.ep.size() > 1 or pgs.tp.size() > 1:
+        if config.num_speculative_tokens and (
+            model_config.cuda_graph_impl != "local"
+            or config.num_cuda_graphs is None
+            or not config.use_cuda_graphs_for_non_decode_steps
+        ):
+            raise ValueError(
+                "Distributed co-resident speculative decoding requires local CUDA graphs "
+                "for prefill and decode to warm the MTP kernels before serving"
+            )
         if model_config.inference_disable_triton_nvls_kernels:
             raise ValueError(
                 "Co-resident prefill with expert or tensor parallelism requires the "

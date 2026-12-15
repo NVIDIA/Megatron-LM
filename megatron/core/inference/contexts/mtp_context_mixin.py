@@ -160,6 +160,12 @@ class MTPContextMixin:
                 speculative_reserve_blocks = 1
         return speculative_reserve_blocks
 
+    def _mtp_has_chunk_boundary(self, req: DynamicInferenceRequest) -> bool:
+        """A co-resident planner owns the pages but its worker holds the seam hidden."""
+        return self.mtp_metadata.chunk_boundary_req_id == req.request_id or (
+            req.finished_chunk_token_count > 0 and self.config.coresident is not None
+        )
+
     def _mtp_trim_prefix_match(
         self,
         req: DynamicInferenceRequest,
@@ -195,7 +201,7 @@ class MTPContextMixin:
         backed_off_blocks = 0
         declined_block_id = None
         if self.enable_mtp_kv_cache and matched_block_ids:
-            holds_carry = self.mtp_metadata.chunk_boundary_req_id == req.request_id
+            holds_carry = self._mtp_has_chunk_boundary(req)
             if req.mtp_private_suffix_start is not None or (
                 holds_carry and req.num_matched_prefix_blocks < already_allocated_blocks
             ):

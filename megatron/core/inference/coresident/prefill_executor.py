@@ -65,6 +65,7 @@ class PrefillExecutor:
         self._ready = None  # recorded by the engine after its writes for the current round
         self._forward_done = torch.cuda.Event()
         self._ready_wait = 0.0  # seconds the current round waited for the engine's writes
+        self._boundary = None
         self.max_wave_tokens = self.context.max_tokens
         """Prompt tokens one wave may hold."""
         if max_wave_tokens is not None:
@@ -129,7 +130,7 @@ class PrefillExecutor:
                 )
                 with torch.cuda.stream(self.sm_levels[-1].stream):
                     if prompts:
-                        result.first_tokens, result.commit, result.scores = self._prefill(prompts)
+                        result.decode_inputs, result.commit, result.scores = self._prefill(prompts)
                     else:
                         self._reset_rows(self.controller.dummy_forward)
                         self._wait_for_forward()
@@ -148,6 +149,7 @@ class PrefillExecutor:
         else:
             step()
 
+    @torch.inference_mode()
     def _prefill(self, prompts):
         """Compute `prompts` (`PlannedPrompt`s) in one forward.
 
@@ -174,13 +176,38 @@ class PrefillExecutor:
             request.remaining_prompt_tokens = request.prompt_tokens[prompt.start :]
             request.num_matched_prefix_blocks = prompt.matched_prefix_blocks
             context.add_request(request, plan=prompt.plan)
+            if context.enable_mtp_kv_cache:
+                if prompt.start:
+                    hidden, req_id, position = self._boundary
+                    assert (req_id, position) == (prompt.request_id, prompt.start - 1)
+                    context.mtp_metadata.carry_chunk_boundary(hidden, req_id, position)
+                if prompt.start + prompt.plan.chunk_length < len(prompt.prompt_tokens):
+                    context.chunked_prefill_request_id = prompt.request_id
         inputs, positions, _ = controller._dynamic_step_context_init()
         controller._dynamic_step_forward_logits(inputs, positions)
         self._wait_for_forward()
         commit = self._collect_cache_states()
-        controller._dynamic_step_sample_logits()
-        first_tokens = controller._sampled_tokens_cuda[: len(prompts)].tolist()
-        return first_tokens, commit, self._first_token_scores(len(prompts))
+        count = len(prompts)
+        if context.num_speculative_tokens:
+            # Only prefill rows participate, so there is no previous draft to rewind.
+            controller._dynamic_step_sample_logits_and_verify_tokens(inputs)
+            controller._compute_serial_mtp_and_sample()
+            meta = context.mtp_metadata
+            self._boundary = None
+            if meta.chunk_boundary_valid:
+                self._boundary = (
+                    meta.chunk_boundary_hidden.clone(),
+                    meta.chunk_boundary_req_id,
+                    meta.chunk_boundary_position,
+                )
+        else:
+            controller._dynamic_step_sample_logits()
+        tokens, drafts = controller._transfer_samples_to_cpu(count)
+        if drafts is not None:
+            tokens = torch.cat((tokens.unsqueeze(0), drafts), dim=0).T
+        else:
+            tokens = tokens.unsqueeze(1)
+        return tokens.tolist(), commit, self._first_token_scores(count)
 
     def _wait_for_forward(self) -> None:
         """Wait on the host until the forward and its collectives finish."""
@@ -199,12 +226,13 @@ class PrefillExecutor:
         return_log_probs, return_top_n = controller._dynamic_step_log_probs_bookkeeping()
         if not (return_log_probs or return_top_n):
             return None
-        log_probs, log_probs_tensor = controller._dynamic_step_calculate_log_probs()
-        top_n = (
-            controller._dynamic_step_calculate_top_n_logprobs(log_probs_tensor)
-            if return_top_n
-            else None
-        ) or {}
+        if controller.num_speculative_tokens:
+            log_probs, log_probs_tensor = controller._dynamic_step_calculate_log_probs_speculative()
+            top_n_fn = controller._dynamic_step_calculate_top_n_logprobs_speculative
+        else:
+            log_probs, log_probs_tensor = controller._dynamic_step_calculate_log_probs()
+            top_n_fn = controller._dynamic_step_calculate_top_n_logprobs
+        top_n = (top_n_fn(log_probs_tensor) if return_top_n else None) or {}
         scores = []
         for row in range(count):
             row_top = top_n.get(row)

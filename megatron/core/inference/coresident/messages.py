@@ -69,8 +69,8 @@ class MambaCommit(NamedTuple):
 class RoundResult:
     """Executor to engine: the round ended."""
 
-    first_tokens: Optional[List[int]] = None
-    """One sampled token per prompt, or None when the engine sent no prompts."""
+    decode_inputs: Optional[List[List[int]]] = None
+    """Sampled token followed by draft tokens per prompt, or None when the engine sent no prompts."""
     commit: Optional[MambaCommit] = None
     """Prefix-cache states the forward extracted, for the engine to commit."""
     scores: Optional[List] = None

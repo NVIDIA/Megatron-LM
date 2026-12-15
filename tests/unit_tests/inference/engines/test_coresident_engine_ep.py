@@ -42,7 +42,10 @@ from megatron.core.inference.inference_request import Status
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.thread_state import thread_state_scope
-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_inference_spec
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_with_inference_spec,
+    get_gpt_mtp_block_spec,
+)
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import mappings
@@ -60,7 +63,7 @@ VOCAB = 65536
 MAX_SEQ_LEN = 2048
 
 
-def _model(tp, num_experts=4, inference_rng_tracker=True):
+def _model(tp, num_experts=4, inference_rng_tracker=True, mtp=False):
     # A training run with local CUDA graphs, such as Megatron-RL's, uses the training tracker
     # with graph-safe RNG states.
     model_parallel_cuda_manual_seed(
@@ -71,6 +74,8 @@ def _model(tp, num_experts=4, inference_rng_tracker=True):
     )
     config = TransformerConfig(
         num_layers=2,
+        mtp_num_layers=1 if mtp else None,
+        mtp_use_repeated_layer=mtp,
         hidden_size=128,
         num_attention_heads=4,
         # Fewer query groups than tensor-parallel ranks, so attention gathers its projection.
@@ -98,9 +103,14 @@ def _model(tp, num_experts=4, inference_rng_tracker=True):
         cuda_graph_impl="local",
         inference_rng_tracker=inference_rng_tracker,
     )
+    spec = get_gpt_layer_with_inference_spec(num_experts=num_experts)
     model = GPTModel(
         config=config,
-        transformer_layer_spec=get_gpt_layer_with_inference_spec(num_experts=num_experts),
+        transformer_layer_spec=spec,
+        position_embedding_type="none" if mtp else "learned_absolute",
+        mtp_block_spec=(
+            get_gpt_mtp_block_spec(config, spec, use_transformer_engine=False) if mtp else None
+        ),
         vocab_size=VOCAB,
         max_sequence_length=MAX_SEQ_LEN,
         pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
@@ -115,6 +125,7 @@ def _engine(model, native=False, prefill_ep=None):
     The native engine pads and chunks prompts the way co-resident prefill does. Padding
     changes the last bits of the output when tensor parallelism is above 1."""
     config = InferenceConfig(
+        num_speculative_tokens=2 if model.config.mtp_num_layers else 0,
         max_requests=8,
         max_tokens=512,
         buffer_size_gb=0.2,
@@ -282,8 +293,13 @@ def test_coresident_serving_with_the_training_rng_tracker(expert_parallel_env):
     asyncio.run(_serve_expert_parallel(expert_parallel_env, inference_rng_tracker=False))
 
 
-async def _serve_expert_parallel(tp, inference_rng_tracker=True):
-    model = _model(tp, inference_rng_tracker=inference_rng_tracker)
+@pytest.mark.internal
+def test_coresident_mtp_serving(expert_parallel_env):
+    asyncio.run(_serve_expert_parallel(expert_parallel_env, mtp=True))
+
+
+async def _serve_expert_parallel(tp, inference_rng_tracker=True, mtp=False):
+    model = _model(tp, inference_rng_tracker=inference_rng_tracker, mtp=mtp)
     nccl_calls = {}
     serving = threading.Event()
     with _count_nccl_collectives(nccl_calls, serving):

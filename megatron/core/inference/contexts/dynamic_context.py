@@ -4103,7 +4103,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # A continuation chunk holding the MTP boundary carry must start at `finished`, where
         # the carry is consumable, so it inherits its matched blocks without skipping them.
-        if self.enable_mtp_kv_cache and self.mtp_metadata.chunk_boundary_req_id == req.request_id:
+        if self.enable_mtp_kv_cache and self._mtp_has_chunk_boundary(req):
             prefix_skip_tokens = 0
 
         # A one-token chunk is fine: `initialize_attention_state` keeps max_seqlen_q >= 2

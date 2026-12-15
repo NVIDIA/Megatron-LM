@@ -15,6 +15,7 @@ the model -- including the chunked-prefill boundary carry, which lives on the co
 `MTPMetadata` so that it is invalidated alongside every other piece of MTP state.
 """
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import accumulate
 from typing import List, Optional
@@ -25,10 +26,11 @@ from torch import Tensor
 
 from megatron.core.inference.communication_utils import broadcast_from_last_pipeline_stage
 from megatron.core.inference.text_generation_controllers.mtp_utils_triton import HAVE_TRITON
-from megatron.core.tensor_parallel.mappings import (
-    gather_from_sequence_parallel_region,
-    scatter_to_sequence_parallel_region,
+from megatron.core.inference.utils import symmetric_collectives_required
+from megatron.core.tensor_parallel.inference_layers import (
+    inference_gather_from_sequence_parallel_region,
 )
+from megatron.core.tensor_parallel.mappings import scatter_to_sequence_parallel_region
 from megatron.core.transformer.enums import InferenceCudaGraphScope
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 from megatron.core.utils import (
@@ -178,7 +180,15 @@ class MTPControllerMixin:
         self._mtp_commit_row_indices_buf = build_mtp_commit_row_indices(
             max_requests, self.num_speculative_tokens, device
         )
-        self._alloc_mtp_commit_graph_inputs(self._max_mtp_commit_graph_request_count(context))
+        # The co-resident MTP graph consumes slices of these static inputs under
+        # inference mode. Allocate them in that mode too for TE's fused norm views.
+        config = getattr(context, "config", None)
+        with (
+            torch.inference_mode()
+            if config and config.symm_mem_decoupled_barriers
+            else nullcontext()
+        ):
+            self._alloc_mtp_commit_graph_inputs(self._max_mtp_commit_graph_request_count(context))
         self._async_sched_sampled_mtp_tokens_cpu_buffer = torch.empty(
             [self.num_speculative_tokens, max_requests],
             dtype=torch.int64,
@@ -742,10 +752,16 @@ class MTPControllerMixin:
             .to(context.gpu_view.mha_block_table.dtype)
         )
 
-        padded_total = total
-        if self._sp_enabled:
-            padded_total = round_up_to_nearest_multiple(total, self._tp_size)
+        padded_total = (
+            round_up_to_nearest_multiple(total, self._tp_size) if self._sp_enabled else total
+        )
+        if symmetric_collectives_required() and context.using_cuda_graph_this_step():
+            # Reuse the base graph's warmed MoE shapes. A new eager specialization
+            # can synchronize the device while the other worker waits on peers.
+            padded_total = context.padded_active_token_count
+        if padded_total > total:
             packed_hidden = F.pad(packed_hidden, (0, 0, 0, 0, 0, padded_total - total))
+        if self._sp_enabled:
             packed_hidden = scatter_to_sequence_parallel_region(
                 packed_hidden, group=self.inference_wrapped_model.tp_group
             )
@@ -894,8 +910,8 @@ class MTPControllerMixin:
             # [S/TP, B, H], but _last_accepted_seq_indices are indices into
             # the full (gathered) sequence.
             if self._sp_enabled:
-                hidden_states = gather_from_sequence_parallel_region(
-                    hidden_states, group=self.inference_wrapped_model.tp_group
+                hidden_states = inference_gather_from_sequence_parallel_region(
+                    hidden_states, tp_group=self.inference_wrapped_model.tp_group
                 )
             last_accepted_hidden = hidden_states[self._last_accepted_seq_indices, :, :]
             # Shape: [active_request_count, 1, hidden_size]

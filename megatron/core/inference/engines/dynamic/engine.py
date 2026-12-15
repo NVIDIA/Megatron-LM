@@ -661,9 +661,24 @@ class DynamicInferenceEngine(
             with torch.inference_mode():
                 controller._dynamic_step_forward_logits(input_ids, position_ids)
 
-                if controller._sampling_backend == "flashinfer":
+                # Load the verifier before co-resident workers can have outstanding
+                # peer collectives. Triton's first module load can synchronize the GPU.
+                if controller._sampling_backend == "flashinfer" or (
+                    mtp_warmup_enabled and context.config.symm_mem_decoupled_barriers
+                ):
                     if controller.num_speculative_tokens > 0:
-                        controller._dynamic_step_sample_logits_and_verify_tokens(input_ids)
+                        # Async decode indexes pending rows with int64, whereas
+                        # prefill/legacy verification indexes current rows with int32.
+                        if (
+                            context.config.coresident
+                            and context.config.async_sched_mode == AsyncScheduleMode.ASYNC
+                        ):
+                            controller._dynamic_step_sample_logits_and_verify_tokens(
+                                input_ids,
+                                token_row_indices=controller._async_sched_mtp_token_row_indices,
+                            )
+                        else:
+                            controller._dynamic_step_sample_logits_and_verify_tokens(input_ids)
                     else:
                         controller._dynamic_step_sample_logits()
 

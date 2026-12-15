@@ -925,6 +925,14 @@ thread's collectives. CUDA reads the variable when it initializes, and importing
 initializes CUDA, so set it in the launch environment. The engine raises an error if it is
 not set.
 
+**Speculative decoding.** For a checkpoint with an MTP head, add
+`--num-speculative-tokens 2` to propose two tokens per step. The prefill worker returns
+the first sampled token and its proposals. Only the sampled token is streamed at handoff.
+Decode verifies the proposals against the main model before emitting them. Each decode
+request needs one input row plus one row per proposal. With tensor or expert parallelism,
+use `--cuda-graph-impl local` and enable graphs for both prefill and decode. Warmup loads
+the verification kernels before either thread can block on a peer GPU.
+
 **SM shares.** Each prefill round runs on one of a few green-context partitions. By default
 they are derived from the GPU. You can set them with `CoresidentConfig.prefill_sms`
 (`--inference-coresident-prefill-sms`). The defaults are the largest partition that still
@@ -988,7 +996,7 @@ usual. The prefill thread recomputes their prompt and generated tokens, and they
   one. The prefill thread never forks the RNG state.
 - With tensor parallelism, MoE routing replay is not supported, because its record is
   gathered in NCCL.
-- Text-only models, without speculative decoding, prompt log-probs, or the batch-invariant
+- Text-only models, without prompt log-probs or the batch-invariant
   and EP-invariant reductions, whose kernels synchronize inside every block.
 
 **Pausing and refit.** Pausing the engine stops new prefill waves. Refit the weights between

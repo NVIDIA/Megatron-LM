@@ -39,7 +39,10 @@ from megatron.core.inference.inference_request import Status
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.thread_state import thread_state_scope
-from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_inference_spec
+from megatron.core.models.gpt.gpt_layer_specs import (
+    get_gpt_layer_with_inference_spec,
+    get_gpt_mtp_block_spec,
+)
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -61,8 +64,10 @@ VOCAB = 128
 MAX_SEQ_LEN = 2048
 
 
-def _model(model_type):
+def _model(model_type, mtp=False):
     common = dict(
+        mtp_num_layers=1 if mtp else None,
+        mtp_use_repeated_layer=mtp,
         params_dtype=torch.bfloat16,
         pipeline_dtype=torch.bfloat16,
         num_attention_heads=4,
@@ -77,9 +82,14 @@ def _model(model_type):
     pgs = ProcessGroupCollection.use_mpu_process_groups()
     if model_type == "transformer":
         config = TransformerConfig(num_layers=2, hidden_size=64, **common)
+        spec = get_gpt_layer_with_inference_spec()
         model = GPTModel(
             config=config,
-            transformer_layer_spec=get_gpt_layer_with_inference_spec(),
+            transformer_layer_spec=spec,
+            position_embedding_type="none" if mtp else "learned_absolute",
+            mtp_block_spec=(
+                get_gpt_mtp_block_spec(config, spec, use_transformer_engine=False) if mtp else None
+            ),
             vocab_size=VOCAB,
             max_sequence_length=MAX_SEQ_LEN,
             pg_collection=pgs,
@@ -97,7 +107,7 @@ def _model(model_type):
             hybrid_stack_spec=hybrid_stack_spec_for("mamba", inference_optimized=True),
             vocab_size=VOCAB,
             max_sequence_length=MAX_SEQ_LEN,
-            hybrid_layer_pattern="M*-",
+            hybrid_layer_pattern="M*-/*" if mtp else "M*-",
             pg_collection=pgs,
         )
     model = model.cuda()
@@ -610,6 +620,7 @@ def test_rejects_unsupported_configurations():
     pgs = types.SimpleNamespace(**{name: _Group(1) for name in ("tp", "ep", "pp", "expt_tp")})
     supported = types.SimpleNamespace(
         batch_invariant_mode=False,
+        cuda_graph_impl="local",
         batch_invariant_tp_shards=None,
         moe_ep_invariant_combine=False,
         transformer_impl="inference_optimized",
@@ -621,6 +632,13 @@ def test_rejects_unsupported_configurations():
     )
     config = InferenceConfig(enable_prefix_caching=True)
     check_supported(supported, config, pgs)
+    speculative = InferenceConfig(enable_prefix_caching=True, num_speculative_tokens=2)
+    check_supported(supported, speculative, pgs)
+    parallel = types.SimpleNamespace(**{**vars(pgs), "ep": _Group(2)})
+    with pytest.raises(ValueError, match="local CUDA graphs"):
+        check_supported(supported, speculative, parallel)
+    speculative.num_cuda_graphs = 4
+    check_supported(supported, speculative, parallel)
     with pytest.raises(ValueError, match="transformer_impl='inference_optimized'"):
         check_supported(
             types.SimpleNamespace(**{**vars(supported), "transformer_impl": "local"}), config, pgs
@@ -637,10 +655,6 @@ def test_rejects_unsupported_configurations():
             check_supported(types.SimpleNamespace(**{**vars(supported), **change}), config, pgs)
     with pytest.raises(ValueError, match="prefix caching"):
         check_supported(supported, InferenceConfig(enable_prefix_caching=False), pgs)
-    with pytest.raises(ValueError, match="speculative"):
-        check_supported(
-            supported, InferenceConfig(enable_prefix_caching=True, num_speculative_tokens=2), pgs
-        )
     for name in ("pp", "expt_tp"):
         with pytest.raises(ValueError, match="parallelism of 1"):
             parallel = types.SimpleNamespace(**{**vars(pgs), name: _Group(2)})
@@ -743,3 +757,30 @@ def test_rejects_multimodal_models():
     controller = types.SimpleNamespace(inference_wrapped_model=wrapper)
     with pytest.raises(ValueError, match="text-only"):
         CoresidentDynamicInferenceEngine(controller, context=None, prefill_worker=None)
+
+
+@pytest.mark.parametrize("model_type", ["transformer", "hybrid"])
+def test_coresident_speculation(coresident_env, model_type):
+    model = _model(model_type, mtp=True)
+    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in (255, 256, 513, 17)]
+    native = _native(model, model_type, KVCacheManagementMode.PERSIST)
+    reference = _generate(native, prompts, tokens=7)
+    _shutdown(native, model)
+    engine = _engine(
+        model,
+        model_type,
+        num_speculative_tokens=2,
+        mtp_layer_type_list=["*"] if model_type == "hybrid" else None,
+    )
+    try:
+        assert engine.context.enable_mtp_kv_cache
+        for batch in range(2):
+            results = _generate(engine, prompts, tokens=7, first_id=batch * len(prompts))
+            assert [r.generated_tokens for r in results] == [r.generated_tokens for r in reference]
+            for r in results:
+                assert len(r.generated_log_probs) == 7
+                assert r.acceptance_step_lengths[0] == 1
+                assert sum(r.acceptance_step_lengths) == len(r.generated_tokens)
+            assert torch.all(engine._spec_tokens_proposed_per_pos > 0)
+    finally:
+        _shutdown(engine)

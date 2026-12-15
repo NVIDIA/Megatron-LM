@@ -1169,8 +1169,8 @@ class TestGraphedCommitMoeBookkeeping:
             ),
             mock.patch(
                 "megatron.core.inference.text_generation_controllers.mtp_controller_mixin."
-                "gather_from_sequence_parallel_region",
-                side_effect=lambda t, group=None: t,
+                "inference_gather_from_sequence_parallel_region",
+                side_effect=lambda t, tp_group=None: t,
             ),
         )
         nvls = mock.patch.multiple(
@@ -1970,8 +1970,8 @@ def _identity_sp_patches():
         ),
         mock.patch(
             "megatron.core.inference.text_generation_controllers.mtp_controller_mixin."
-            "gather_from_sequence_parallel_region",
-            side_effect=lambda t, group=None: t,
+            "inference_gather_from_sequence_parallel_region",
+            side_effect=lambda t, tp_group=None: t,
         ),
     )
 
