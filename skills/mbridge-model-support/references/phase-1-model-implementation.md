@@ -46,14 +46,14 @@ after these steps. Completing this guide completes Phase 1 only.
 - Use **HybridModel and Builder + Config**, rather than introducing GPTModel or
   Provider implementations. Inspect the actual builder lifecycle and nearby
   Hybrid examples; legacy registrations elsewhere are not the target pattern.
-- Keep all model-specific directories under `megatron/bridge/models/<family>`:
-  modules, config, builder, mappings, validation scripts, recipes, and examples.
-  For families with variants, use `<family>/<variant>/modeling/` for custom layers
-  (for example, `kimi/kimi_k3/modeling/`) and `<family>/<variant>/recipes/<gpu>/`
-  for hardware-specific recipes. Follow the existing model directory for single-model
-  families. Keep all model-specific edits out of `examples/bridge`,
-  including flags, branches, and scripts added to existing shared examples.
-  Focused tests belong in existing test directories. Do not create model-specific
+- Follow the [model directory layout](../SKILL.md#what-belongs-in-a-model-support-pr).
+  Put custom layers in `modeling/` and mappings in the bridge. For a family with
+  variants, the model directory can be `<family>/<variant>/` (for example,
+  `kimi/kimi_k3/`). Use existing test directories for unit and kernel tests.
+  Keep proxy generators, numerical probes, and data preparation in a separate
+  validation workspace. Record their results in the PR description.
+- Keep model-specific edits out of `examples/bridge`, including flags and
+  branches in existing shared examples. Do not create model-specific
   directories under `examples`, `megatron/core`, or `megatron/training`.
 - Express new computation as a Bridge `MegatronModule`, static spec, composition,
   or narrow subclass first. If a demonstrated shared need warrants a change to
@@ -120,7 +120,7 @@ after these steps. Completing this guide completes Phase 1 only.
 
 Use the bundled [validate_logits.py](../scripts/validate_logits.py) and its
 [launch commands](running-validation.md#step-3-reference-logits) for ordinary
-logit comparison. Supply a model-owned adapter only when its documented input
+logit comparison. Supply a local validation adapter only when the documented input
 contract needs extending; keep the common capture and comparison code shared.
 Keep the runner's inputs and metrics, independent weight-coverage checks, and
 model-specific diagnostics together in the completion record:
@@ -162,7 +162,9 @@ Exercise diagnostic modes on the proxy before loading a full checkpoint.
 
 ## 1.4. Basic training verification
 
-- Add a model-owned pretraining recipe explicitly marked **early, unoptimized**.
+- Run a pretraining recipe marked **early, unoptimized** in the validation
+  workspace. Publishing it is optional. If included, place it at
+  `recipes/<device>/<model_name>.py` under the model directory.
   Run the native training entrypoint with a loaded checkpoint, ordinary routing,
   and ordinary model arithmetic. Do not carry diagnostic router replay or HF
   arithmetic substitutions into this check.

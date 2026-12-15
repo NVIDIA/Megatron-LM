@@ -83,9 +83,10 @@ causal sequence that allows attention across examples.
 
 ## 2.3. Full-model long-context SFT recipe
 
-Provide a model-owned **128k + THD SFT** recipe using the chosen CP/EP/PP layout
-or FSDP. Keep it clearly **early, unoptimized** until measured performance supports
-a stronger claim. Record the actual physical pack width, valid tokens, longest
+Verify a **128k + THD SFT** recipe using the chosen CP/EP/PP layout or FSDP.
+An **early, unoptimized** recipe may stay in the validation workspace. If
+published, use `recipes/<device>/<model_name>.py` under the model directory
+and report its measured performance or its unoptimized status. Record the actual physical pack width, valid tokens, longest
 individual example, and supervised-token count: a 128k padded container alone is
 not evidence of useful long-context training.
 
@@ -155,7 +156,7 @@ starts a fresh optimizer and iteration counter. Use the native recipe runner wit
 normal checkpoint loading, preserving data/RNG state and the original horizon.
 
 See [standard launch and comparison commands](running-training-verification.md)
-for CP/THD captures, model-owned diagnostic adapters, and native resume records.
+for CP/THD captures, local diagnostic adapters, and native resume records.
 
 ## Phase 2 completion record
 

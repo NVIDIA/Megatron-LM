@@ -50,7 +50,7 @@ loader needs an independently reloadable causal language model.
 
 The default forward accepts token IDs, positions starting at zero, and a causal
 mask. Padded batches, multimodal inputs, dynamic/contiguous CP, VPP, and MTP need
-additional validation support. A trusted, importable model-owned module passed
+additional validation support. A trusted, importable validation module passed
 as `--adapter package.module` may define any of:
 
 - `configure_model(config, args)`: adjust the Bridge config before finalization.
@@ -79,7 +79,8 @@ revision explicitly when staged weights do not carry Git metadata.
 
 ## Step 4: basic training
 
-Create the model-owned early, unoptimized recipe in step 1. It returns a
+Use the early, unoptimized recipe from the validation workspace or the device-specific
+recipe included with the model. It returns a
 `PretrainConfigContainer` with model, tokenizer, BSHD data, optimizer, scheduler,
 parallel layout, and `cfg.forward_step` set. An ordinary text recipe can select
 `megatron.training.forward_steps.llm_step:forward_step`. Configure sequence length
@@ -129,6 +130,7 @@ and maximum loss relative to the first step, and writes
 checkpoint reload remains a separate step-2 check. Logs and results distinguish
 proxy evidence from real-model evidence using the supplied paths and recipe.
 
-Keep the proxy generator and adapter source under the model family. Write the
-generated config, checkpoint, tokenizer files, and data to the run’s approved
-artifact storage outside the source tree. Point the shared commands at those paths.
+Keep the proxy generator and adapter source in a validation workspace outside
+the model-support PR. Put its directory on `PYTHONPATH` for every launched
+process that imports a local adapter or recipe. Store generated configs,
+checkpoints, tokenizers, and data on the approved artifact storage.

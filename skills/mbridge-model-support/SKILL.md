@@ -8,7 +8,31 @@ metadata:
 
 # Bridge model support
 
-Keep model-specific code and scripts under `megatron/bridge/models/<family>`.
+### What belongs in a model-support PR
+
+Under `megatron/bridge/models/<model_name>/`, include only the implementation
+files the model needs, plus Python package initializers:
+
+| Path inside the model directory | Purpose |
+| --- | --- |
+| `<model_name>_bridge.py` | Bridge registration and weight mappings |
+| `<model_name>_config.py` | Model configuration |
+| `<model_name>_builder.py` | Model-specific construction when the shared builder is insufficient |
+| `modeling/` | Model layers and operators |
+| `text_only.py` | Optional language-backbone extraction |
+| `recipes/<device>/<model_name>.py` | Optional device-specific training recipe. An early, unoptimized recipe may stay outside the PR. |
+
+For an existing family with variants, apply this layout inside the variant
+directory. Choose a model name that distinguishes it from other Megatron
+features. For example, the Xiaomi LLM uses `xiaomi_mimo` in Python.
+
+Omit a model README. Keep standalone verification and data-preparation code
+outside the PR, including proxy generators, router or layer diagnostics, attention
+comparisons, and launch scripts. Use a separate validation workspace and record
+commands, results, and limitations in the PR description. Keep focused unit and
+kernel tests in the repository's test directories and register kernel coverage
+where applicable.
+
 **Do not make model-specific changes anywhere under `examples/bridge`, including
 inside existing files or directories.** Use its shared launchers as callers.
 
@@ -41,7 +65,7 @@ Use the bundled scripts for Phase 1 steps 3 and 4:
 
 [Launch commands and supported inputs](references/running-validation.md) use
 existing real checkpoints. Proxy generation is model-specific: the implementing
-agent creates it when needed, then reuses these same validation scripts.
+agent creates it in the validation workspace, then reuses these scripts.
 
 For Phase 2, use [verify_layouts.py](scripts/verify_layouts.py) for CP/THD
 captures and [verify_resume.py](scripts/verify_resume.py) for native training and

@@ -1,5 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-"""Step 4: launch a model-owned native recipe, then check all ranks and artifacts.
+"""Step 4: launch a native recipe, then check all ranks and artifacts.
 
 Use run under torchrun, followed by check after every launcher exits successfully.
 The recipe supplies the real model config, tokenizer and BSHD data. No proxy is

@@ -1,7 +1,7 @@
 # Phase 2 verification commands
 
 Use the same staged HF checkpoint, input construction, seed, and runtime in each
-comparison. Create a model-owned proxy first for large models. These scripts do
+comparison. Create a proxy in the validation workspace for large models. These scripts do
 not download weights, create proxies, choose cluster resources, or tune tolerances.
 
 ## CP and packed layouts
@@ -55,7 +55,8 @@ and, for isolation, the perturbed first example. Inspect per-parameter gradients
 The isolation comparison concerns later-example logits: its whole-pack loss and
 gradients may change because the first example changed.
 
-For model-specific diagnostics, pass `--adapter module.path`. In addition to
+For model-specific diagnostics, put the validation workspace on `PYTHONPATH` on
+every rank and pass `--adapter module.path`. In addition to
 `configure_model(cfg, args)`, an adapter may provide
 `layout_diagnostics(model, args, full_cpu_tokens)`, returning an object with
 `before_forward(global_positions)` and `finish()` methods. The latter returns
@@ -80,7 +81,7 @@ computation and loss to the recipe's existing forward step. Batch records cover
 training steps only; validation and test forwards do not consume training
 microbatch indices. Include an evaluation boundary in resume verification when
 the recipe enables evaluation. For vision-language
-or other additional inputs, extend model-owned recording to include media and
+or other additional inputs, extend local diagnostic recording to include media and
 external-loader state; text-field hashes alone cannot establish those identities.
 The current optimizer checks use native FusedAdam group step counters. An
 optimizer with a different state layout needs an explicit recording/checking
@@ -89,7 +90,7 @@ extension; missing group counters do not establish optimizer restoration.
 Configure separate output/checkpoint directories for each arm through the recipe.
 The uninterrupted and interrupted arms must start from the same weights and RNG.
 The resumed arm must load the interrupted arm's native checkpoint with optimizer
-and RNG loading enabled and `finetune=False`. A model-owned factory may select
+and RNG loading enabled and `finetune=False`. A local or published recipe factory may select
 these paths through environment variables; document the actual controls.
 
 ```bash

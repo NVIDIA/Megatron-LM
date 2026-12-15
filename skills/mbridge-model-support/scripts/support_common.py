@@ -25,7 +25,7 @@ def add_model_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--hf-path", type=Path, required=True, help="Existing local HF checkpoint")
     parser.add_argument("--trust-remote-code", action="store_true")
     parser.add_argument("--text-only", action="store_true", help="Bridge language-only extraction")
-    parser.add_argument("--adapter", help="Optional trusted model-owned Python module")
+    parser.add_argument("--adapter", help="Optional trusted validation adapter module")
     parser.add_argument("--source-revision", help="Source revision for the run record")
     parser.add_argument("--seed", type=int, default=1234)
 
