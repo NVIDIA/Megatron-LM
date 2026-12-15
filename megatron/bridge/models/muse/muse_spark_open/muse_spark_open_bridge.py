@@ -31,10 +31,12 @@ from transformers import PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import (
+    ExportWeightDtype,
     HFSourcedWeightTuple,
     HFWeightTuple,
     MegatronModelBridge,
     WeightConversionTask,
+    validate_export_weight_dtype,
 )
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
@@ -81,11 +83,12 @@ class MuseSparkBridge(MegatronModelBridge):
         cpu: bool = True,
         show_progress: bool = True,
         conversion_tasks: list[WeightConversionTask] | None = None,
-        weight_dtype: torch.dtype | None = None,
+        weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
         """Emit small tensors first so interleaved HF shards can release expert weights."""
-        if conversion_tasks is not None and weight_dtype is not None:
+        validate_export_weight_dtype(weight_dtype)
+        if conversion_tasks is not None and weight_dtype != "source":
             raise ValueError(
                 "weight_dtype cannot be combined with caller-supplied conversion_tasks"
             )

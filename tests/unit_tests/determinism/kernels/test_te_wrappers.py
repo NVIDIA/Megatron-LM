@@ -857,6 +857,42 @@ class TestTEWrappers:
             module, (x,), replays=3, contention=True, what=f"TEFusedMLP[hash={hash_threshold}]"
         )
 
+    @pytest.mark.skipif(TEFusedMLP is None, reason="TE operation-based MLP is unavailable")
+    @pytest.mark.parametrize(
+        "activation_func", [torch.nn.functional.silu, torch.nn.functional.gelu]
+    )
+    def test_te_fused_mlp_with_te_activation_op_replays(self, activation_func):
+        """TEFusedMLP built with the spec's TE activation op (use_te_activation_func)."""
+        seeded()
+        module = TEFusedMLP.as_mlp_submodule(
+            submodules=MLPSubmodules(
+                linear_fc1=TELayerNormColumnParallelLinear,
+                linear_fc2=TERowParallelLinear,
+                activation_func=te_ext.TEActivationOp,
+            ),
+            config=_config(
+                normalization="RMSNorm",
+                gradient_accumulation_fusion=False,
+                activation_func=activation_func,
+                gated_linear_unit=True,
+                add_bias_linear=False,
+                bias_activation_fusion=False,
+                use_te_activation_func=True,
+            ),
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp"]),
+            is_mtp_layer=False,
+        ).cuda()
+        x = torch.randn(
+            TOKENS // 2, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        assert_module_replays_bit_exact(
+            module,
+            (x,),
+            replays=3,
+            contention=True,
+            what=f"TEFusedMLP[te_activation={activation_func.__name__}]",
+        )
+
     def test_te_grouped_linear_replays_on_uneven_splits(self):
         seeded()
         module = TEGroupedLinear(
