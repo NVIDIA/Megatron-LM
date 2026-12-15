@@ -150,26 +150,6 @@ def _fsdp_layer_chunk(layer_number):
     return chunk
 
 
-def test_fsdp_dtensor_global_fqn_lookup():
-    chunks = [_fsdp_layer_chunk(1), _fsdp_layer_chunk(5)]
-    lookup = checkpointing._build_fsdp_dtensor_global_fqn_lookup(
-        SimpleNamespace(num_moe_experts=None), chunks
-    )
-    modules = dict(lookup.named_modules())
-    parameters = dict(lookup.named_parameters())
-    for chunk, layer_index in zip(chunks, (0, 4)):
-        layer = chunk.module.decoder.layers[0]
-        fqn = f"decoder.layers.{layer_index}"
-        assert parameters[f"{fqn}.weight"] is layer.weight
-        assert modules[fqn] is layer
-
-    chunks[1].module.decoder.layers[0].layer_number = 1
-    with pytest.raises(ValueError, match="Non-unique"):
-        checkpointing._build_fsdp_dtensor_global_fqn_lookup(
-            SimpleNamespace(num_moe_experts=None), chunks
-        )
-
-
 def test_preprocess_fsdp_dtensor_merges_chunk_names():
     """A VPP rank's chunks are merged under the global names used across stages."""
     chunks = [_fsdp_layer_chunk(1), _fsdp_layer_chunk(5)]
@@ -185,14 +165,14 @@ def test_preprocess_fsdp_dtensor_merges_chunk_names():
         },
     }
 
+    # SwiGLU config so the handler also reads the merged view's named_parameters().
+    config = SimpleNamespace(
+        num_moe_experts=None,
+        gated_linear_unit=True,
+        activation_func=torch.nn.functional.silu,
+    )
     processed = checkpointing.preprocess_fsdp_dtensor_state_dict(
-        SimpleNamespace(
-            num_moe_experts=None,
-            gated_linear_unit=False,
-            activation_func=torch.nn.functional.gelu,
-        ),
-        state_dict,
-        chunks,
+        config, state_dict, chunks
     )
 
     assert set(processed["model"]) == {"decoder.layers.0.weight", "decoder.layers.4.weight"}
@@ -202,6 +182,10 @@ def test_preprocess_fsdp_dtensor_merges_chunk_names():
     assert set(processed["optimizer"]["param_to_group_meta"]) == set(names)
     assert processed["optimizer"]["state"][names[0]]["exp_avg"] is exp_avg
     assert "model0" in state_dict
+
+    chunks[1].module.decoder.layers[0].layer_number = 1
+    with pytest.raises(ValueError, match="Non-unique"):
+        checkpointing.preprocess_fsdp_dtensor_state_dict(config, state_dict, chunks)
 
 
 def test_save_checkpoint_accepts_converter_config_without_ddp(monkeypatch):
