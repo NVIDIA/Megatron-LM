@@ -508,6 +508,25 @@ def test_coresident_engine_constructed_suspended(coresident_env):
     _shutdown(engine)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_shutdown_after_prefill_startup_failure(coresident_env, monkeypatch):
+    """A failed executor build leaves no outstanding round for shutdown to drain."""
+    engine = _engine(_model("transformer"), "transformer", start_suspended=True)
+
+    def fail(context):
+        raise MemoryError("executor build failed")
+
+    monkeypatch.setattr(engine._worker, "_build_executor", fail)
+    with pytest.raises(MemoryError, match="executor build failed"):
+        engine.resume()
+    # Check before shutdown so a regression fails here instead of hanging the suite.
+    assert engine._rounds is None
+    _shutdown(engine)
+    assert not _prefill_running()
+    assert torch.cuda.current_stream() == torch.cuda.default_stream()
+
+
 @pytest.mark.parametrize("failure", ["prefill", "decode"])
 def test_a_failing_rank_fails_the_server(failure):
     """Checks that an error on one rank, in prefill or in the engine step, is logged with its

@@ -496,28 +496,27 @@ class PrefillWorker:
         self.build_model()
 
     def start(
-        self,
-        engine_context,
-        ready: torch.cuda.Event,
-        rounds: queue.SimpleQueue,
-        answers: queue.SimpleQueue,
-    ) -> None:
-        """Start a new thread that serves the rounds the engine sends on `rounds`.
+        self, engine_context, ready: torch.cuda.Event
+    ) -> Tuple[queue.SimpleQueue, queue.SimpleQueue]:
+        """Start the executor and return its request and reply queues.
 
-        The thread works on `engine_context`'s memory and answers on `answers`. `ready` is
-        the event that orders writes to that memory. The executor is built first if needed.
+        Only publish queues after startup succeeds. Otherwise shutdown could wait for
+        an answer from a thread that never started.
         """
         if self.executor is None:
             self.executor = self._build_executor(engine_context)
         # Autograd modes are per thread. Serve in the engine thread's mode, so each thread
         # can update tensors the other creates.
-        self._thread = threading.Thread(
+        rounds, answers = queue.SimpleQueue(), queue.SimpleQueue()
+        thread = threading.Thread(
             target=self._serve,
             args=(rounds, answers, ready, torch.is_inference_mode_enabled()),
             name="prefill",
             daemon=True,
         )
-        self._thread.start()
+        thread.start()
+        self._thread = thread
+        return rounds, answers
 
     def join(self) -> None:
         """Wait for the thread. Call once the engine and its lockstep peers sent their stop."""

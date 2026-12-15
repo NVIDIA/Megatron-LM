@@ -9,8 +9,16 @@ thread fails, it sends a `PrefillFailure` instead. Messages pass by reference th
 sending it.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, NamedTuple, Optional
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+    from megatron.core.inference.contexts.dynamic_context import PlannedPrefill
+    from megatron.core.inference.sampling_params import SamplingParams
 
 
 @dataclass
@@ -18,13 +26,13 @@ class PlannedPrompt:
     """A prompt chunk the engine planned for the executor to compute in place."""
 
     request_id: int
-    prompt_tokens: Any
-    sampling_params: Any
-    block_hashes: Any
+    prompt_tokens: Tensor
+    sampling_params: SamplingParams
+    block_hashes: List[int]
     start: int
     """Number of prompt tokens the request's earlier chunks already computed."""
     matched_prefix_blocks: int
-    plan: Any
+    plan: PlannedPrefill
     """The engine's `PlannedPrefill`, which both threads only read."""
 
 
@@ -46,19 +54,30 @@ class RoundStarted:
     level: int
 
 
+class MambaCommit(NamedTuple):
+    """State from one forward, valid until the engine sends the next round."""
+
+    intermediate_bids: List[int]
+    src_offsets: List[int]
+    eos_bids: List[int]
+    eos_live_slots: List[int]
+    intermediate_ssm: Tensor
+    intermediate_conv: Tensor
+
+
 @dataclass
 class RoundResult:
     """Executor to engine: the round ended."""
 
-    first_tokens: Optional[List[int]]
+    first_tokens: Optional[List[int]] = None
     """One sampled token per prompt, or None when the engine sent no prompts."""
-    commit: Optional[Tuple]
+    commit: Optional[MambaCommit] = None
     """Prefix-cache states the forward extracted, for the engine to commit."""
-    scores: Optional[List]
+    scores: Optional[List] = None
     """First-token log-probs where requested, or None."""
-    tokens: int
+    tokens: int = 0
     """Prompt tokens in the joint forward, or 0 when none ran."""
-    seconds: float
+    seconds: float = 0.0
     """Time of the joint forward in seconds, not counting the wait for the engine's writes."""
 
 

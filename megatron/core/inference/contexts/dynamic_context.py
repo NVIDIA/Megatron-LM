@@ -286,7 +286,6 @@ class PlannedPrefill:
             blocks to take from the pool.
         new_block_ids (Optional[Tensor]): Blocks taken from the pool, in block-table order.
         mtp_replaced_declined_block (bool): Whether MTP replaced a declined matched block.
-        hashes_registered (bool): Whether the chunk's complete blocks are already registered.
         mamba_idx (Optional[int]): Live recurrent-state slot chosen by the planner.
         restore_slot (Optional[int]): Mamba prefix-cache slot to restore into `mamba_idx`.
             None means the slot is zeroed. Only used when `mamba_idx` is set.
@@ -297,11 +296,17 @@ class PlannedPrefill:
     match: PrefixMatch
     new_block_ids: Optional[Tensor]
     mtp_replaced_declined_block: bool = False
-    hashes_registered: bool = False
     mamba_idx: Optional[int] = None
     restore_slot: Optional[int] = None
     chunk_length: int = 0
     prior_block_ids: list = field(default_factory=list)
+
+    def chunk_block_ids(self) -> List[int]:
+        """Return only the blocks acquired by this chunk, in block-table order."""
+        blocks = list(self.match.matched_block_ids)
+        if self.new_block_ids is not None:
+            blocks.extend(self.new_block_ids.tolist())
+        return blocks
 
 
 @dataclass
@@ -4357,6 +4362,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             raise TensorStateDeallocatedError(req.request_id)
         if prefill_chunk_length is None:
             prefill_chunk_length = req.remaining_prompt_length
+        if not 0 < prefill_chunk_length <= req.remaining_prompt_length:
+            raise ValueError("Invalid prefill chunk length")
         first_chunk = req.finished_chunk_token_count == 0
         # The new pages are not queued for zeroing here. The placing context zeroes them
         # before its forward (see add_request). Zeroing them at this context's next step
@@ -4367,9 +4374,6 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         match = plan.match
         if plan.new_block_ids is not None:
             plan.new_block_ids = plan.new_block_ids.clone()
-        # The placing context must not register blocks in its own prefix cache, which is
-        # unused.
-        plan.hashes_registered = True
         # Carry the request's run of matched blocks to its next chunk, as add_request does.
         num_matched = len(match.matched_block_ids)
         if num_matched and req.num_matched_prefix_blocks >= match.already_allocated_blocks:
@@ -4388,36 +4392,38 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 plan.restore_slot = slot if slot >= 0 else None
         return plan
 
-    def register_prefill_plan(self, req: DynamicInferenceRequest, plan: PlannedPrefill) -> None:
-        """Add a placed chunk's complete blocks to the prefix cache.
+    def register_prefill_plan(
+        self, req: DynamicInferenceRequest, plan: PlannedPrefill
+    ) -> List[int]:
+        """Publish completed blocks and return the full block row for the next chunk or decode.
 
-        Call this after the prefill has written the chunk's KV, and before advancing `req`
-        past the chunk.
+        Call after the worker has written the chunk's KV and before advancing the request.
         """
-        if not (self.enable_prefix_caching and req.precomputed_block_hashes):
-            return
-        row_block_ids = torch.tensor(
-            plan.prior_block_ids
-            + plan.match.matched_block_ids
-            + (plan.new_block_ids.tolist() if plan.new_block_ids is not None else []),
-            dtype=self.request_to_kv_block_ids.dtype,
-        )
-        self._register_prompt_block_hashes(
-            req, plan.chunk_length, plan.match, row_block_ids, plan.mtp_replaced_declined_block
-        )
+        blocks = plan.prior_block_ids + plan.chunk_block_ids()
+        if self.enable_prefix_caching and req.precomputed_block_hashes:
+            self._register_prompt_block_hashes(
+                req,
+                plan.chunk_length,
+                plan.match,
+                torch.tensor(blocks, dtype=self.request_to_kv_block_ids.dtype),
+                plan.mtp_replaced_declined_block,
+            )
+        return blocks
 
     def release_prefill_plan(self, plan: PlannedPrefill) -> None:
-        """Return the pages and recurrent-state slot of a plan that was never placed."""
-        blocks = list(plan.match.matched_block_ids)
-        if plan.new_block_ids is not None:
-            blocks += plan.new_block_ids.tolist()
+        """Cancel one chunk. Earlier chunks retain ownership of their pages and slot."""
+        self.release_prefill_resources(
+            plan.chunk_block_ids(), None if plan.prior_block_ids else plan.mamba_idx
+        )
+
+    def release_prefill_resources(self, blocks: List[int], mamba_idx: Optional[int]) -> None:
+        """Return the supplied pages and recurrent-state slot to their pools."""
         if blocks:
             self.kv_block_allocator.release_memory_blocks(
                 torch.tensor(blocks, dtype=torch.int32, device="cpu")
             )
-        if plan.mamba_idx is not None and not plan.prior_block_ids:
-            self.mamba_metadata.free_slot(plan.mamba_idx)
-            plan.mamba_idx = None
+        if mamba_idx is not None:
+            self.mamba_metadata.free_slot(mamba_idx)
 
     def add_request(
         self,
@@ -4442,8 +4448,13 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         if not self.is_tensor_state_allocated:
             raise TensorStateDeallocatedError(req.request_id)
 
-        # Prefill chunk length.
-        if prefill_chunk_length is None:
+        # An external plan owns both the page reservation and the chunk length.
+        register_locally = plan is None
+        if plan is not None:
+            if prefill_chunk_length is not None and prefill_chunk_length != plan.chunk_length:
+                raise ValueError("Chunk length does not match prefill plan")
+            prefill_chunk_length = plan.chunk_length
+        elif prefill_chunk_length is None:
             prefill_chunk_length = req.remaining_prompt_length
 
         assert prefill_chunk_length > 0, "Chunk length is 0"
@@ -4641,7 +4652,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.active_token_count : self.active_token_count + effective_prefill_chunk_length
         ] = (token_offset_range % self.block_size_tokens)
 
-        if not plan.hashes_registered:
+        if register_locally:
             self._register_prompt_block_hashes(
                 req,
                 prefill_chunk_length,

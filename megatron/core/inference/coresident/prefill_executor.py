@@ -22,7 +22,7 @@ import torch.distributed as dist
 from megatron.core.inference.contexts.attention_context.mamba_metadata import (
     PrefixCachedMambaMetadata,
 )
-from megatron.core.inference.coresident.messages import RoundResult, RoundStarted
+from megatron.core.inference.coresident.messages import MambaCommit, RoundResult, RoundStarted
 from megatron.core.inference.engines.dynamic.engine import DynamicInferenceEngine
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 
@@ -65,14 +65,6 @@ class PrefillExecutor:
         self._ready = None  # recorded by the engine after its writes for the current round
         self._forward_done = torch.cuda.Event()
         self._ready_wait = 0.0  # seconds the current round waited for the engine's writes
-        metadata = self.context.mamba_metadata
-        self.scratch = {}
-        """Buffers the forward writes prefix-cache states into, for the engine to commit."""
-        if isinstance(metadata, PrefixCachedMambaMetadata):
-            self.scratch = dict(
-                intermediate_ssm=metadata.intermediate_ssm_out,
-                intermediate_conv=metadata.intermediate_conv_out,
-            )
         self.max_wave_tokens = self.context.max_tokens
         """Prompt tokens one wave may hold."""
         if max_wave_tokens is not None:
@@ -102,7 +94,7 @@ class PrefillExecutor:
         flags = torch.zeros(4, dtype=torch.int32)
         stopped = False
         self._ready = ready
-        answers.put(RoundResult(None, None, None, 0, 0.0))
+        answers.put(RoundResult())
         while True:
             message = None if stopped else rounds.get()
             if message is None:
@@ -122,7 +114,7 @@ class PrefillExecutor:
                 any_prompts, any_running = bool(prompts), not stopped
             if not any_running:
                 return
-            result = RoundResult(None, None, None, 0, 0.0)
+            result = RoundResult()
             if any_prompts:
                 if not stopped:
                     answers.put(RoundStarted(level))
@@ -181,7 +173,7 @@ class PrefillExecutor:
             request.finished_chunk_token_count = prompt.start
             request.remaining_prompt_tokens = request.prompt_tokens[prompt.start :]
             request.num_matched_prefix_blocks = prompt.matched_prefix_blocks
-            context.add_request(request, prompt.plan.chunk_length, plan=prompt.plan)
+            context.add_request(request, plan=prompt.plan)
         inputs, positions, _ = controller._dynamic_step_context_init()
         controller._dynamic_step_forward_logits(inputs, positions)
         self._wait_for_forward()
@@ -227,7 +219,7 @@ class PrefillExecutor:
         context = self.context
         metadata = context.mamba_metadata
         if not isinstance(metadata, PrefixCachedMambaMetadata):
-            return [], [], [], []
+            return None
         intermediate_bids, src_offsets, eos_bids, eos_rows = metadata.collect_commit_records(
             context
         )
@@ -235,4 +227,11 @@ class PrefillExecutor:
             torch.tensor(eos_rows, dtype=torch.int64)
         ].tolist()
         metadata.clear_intermediate_state(context)
-        return intermediate_bids, src_offsets, eos_bids, eos_live_slots
+        return MambaCommit(
+            intermediate_bids,
+            src_offsets,
+            eos_bids,
+            eos_live_slots,
+            metadata.intermediate_ssm_out,
+            metadata.intermediate_conv_out,
+        )

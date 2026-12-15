@@ -2,6 +2,7 @@
 """Tests that planning a prompt in one context and placing it in another matches
 `add_request`."""
 
+import pytest
 import torch
 
 from tests.unit_tests.inference.contexts.test_dynamic_prefix_caching import PrefixCachingTestBase
@@ -138,11 +139,25 @@ class TestPrefillPlan(PrefixCachingTestBase):
         request = self._req(planner, prompt.clone())
         first = planner.plan_prefill(request, bs * 2)
         assert first.chunk_length == bs * 2 and first.mamba_idx is not None
-        planner.register_prefill_plan(request, first)
+        placer = self._hybrid_ctx()
+        placed = self._req(placer, prompt.clone())
+        with pytest.raises(ValueError, match="Chunk length"):
+            placer.add_request(placed, bs, plan=first)
+        placer.add_request(placed, plan=first)
+        assert placer.active_token_count == bs * 2
+        prior = planner.register_prefill_plan(request, first)
+        assert prior == first.new_block_ids.tolist()
         request.finished_chunk_token_count += bs * 2
         request.remaining_prompt_tokens = request.remaining_prompt_tokens[bs * 2 :]
 
-        prior = first.new_block_ids.tolist()
+        # Cancelling a continuation must leave the first chunk's pages and live slot intact.
+        free_pages = planner.kv_block_allocator.pool_avail
+        free_slots = planner.mamba_metadata.mamba_state_free_slot_count
+        cancelled = planner.plan_prefill(request, prior_block_ids=prior, mamba_idx=first.mamba_idx)
+        planner.release_prefill_plan(cancelled)
+        assert planner.kv_block_allocator.pool_avail == free_pages
+        assert planner.mamba_metadata.mamba_state_free_slot_count == free_slots
+
         second = planner.plan_prefill(request, prior_block_ids=prior, mamba_idx=first.mamba_idx)
         assert second.mamba_idx == first.mamba_idx and second.restore_slot is None
         assert second.match.already_allocated_blocks == 2
@@ -162,6 +177,6 @@ class TestPrefillPlan(PrefixCachingTestBase):
         assert int(placer.mamba_metadata.request_to_mamba_state_idx[0]) == first.mamba_idx
 
         # Both chunks' complete blocks are reusable once registered.
-        planner.register_prefill_plan(request, second)
+        assert planner.register_prefill_plan(request, second) == blocks
         again = planner.plan_prefill(self._req(planner, prompt.clone(), 2))
         assert again.match.matched_block_ids == blocks[:3]

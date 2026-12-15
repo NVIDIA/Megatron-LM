@@ -113,8 +113,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         # Lets planned prompts hold pages and recurrent-state slots before they own a row.
         context.kv_transfer_enabled = True
         self._offloaded = deque()  # request ids waiting for a prefill wave
-        self._wave = None  # (request_id, plan) pairs the worker is computing
-        self._wave_tokens = 0
+        self._wave: List[PlannedPrompt] = []  # same list sent to the worker
         # (request_id, blocks, mamba_idx, first_token) ready for decode. The first token is
         # already recorded and streamed.
         self._prefilled = deque()
@@ -190,8 +189,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
     def _start_prefill(self) -> None:
         """Start the worker thread and the queues used to talk to it."""
         self._ready.record()
-        self._rounds, self._answers = queue.SimpleQueue(), queue.SimpleQueue()
-        self._worker.start(self.context, self._ready, self._rounds, self._answers)
+        self._rounds, self._answers = self._worker.start(self.context, self._ready)
         levels = [level.sm_count for level in self._worker.executor.sm_levels]
         if levels != self._prefill_levels:
             # Rebuild the scheduler only when the levels change, so its measurements
@@ -211,9 +209,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         if self._rounds is None:
             return
         try:
-            result = self._wait()
-            self.sm_scheduler.round_finished(result.tokens, result.seconds)
-            self._collect(result)
+            self._finish_round()
         finally:
             self._rounds.put(None)
             self._worker.join()
@@ -229,16 +225,16 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         evicted request is, so the token is not sampled twice."""
         restart = []
         for request_id, prompt_blocks, mamba_idx, _ in self._prefilled:
-            self._release(prompt_blocks, mamba_idx)
+            self.context.release_prefill_resources(prompt_blocks, mamba_idx)
             self.requests[request_id].record.checkpoint()
             restart.append(request_id)
         self._prefilled.clear()
         # A wave the worker never answered because it failed.
-        for request_id, plan in self._wave or ():
-            self.context.release_prefill_plan(plan)
-            self._release_chunked(request_id)
-            restart.append(request_id)
-        self._wave = None
+        for prompt in self._wave:
+            self.context.release_prefill_plan(prompt.plan)
+            self._release_chunked(prompt.request_id)
+            restart.append(prompt.request_id)
+        self._wave = []
         for request_id in self._offloaded:
             self._release_chunked(request_id)
             restart.append(request_id)
@@ -332,15 +328,14 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             self._receive(self._answers.get())
         return True
 
-    def _wait(self) -> RoundResult:
-        """Wait for and return the worker's answer to the current round.
-
-        Raises if the worker failed."""
+    def _finish_round(self) -> None:
+        """Wait for the worker, account for the round and consume its result once."""
         self._raise_failure()
         while self._result is None:
             self._receive(self._answers.get())
         result, self._result = self._result, None
-        return result
+        self.sm_scheduler.round_finished(result.tokens, result.seconds)
+        self._collect(result)
 
     # ------------------------------------------------------------------
     # Engine-loop hooks
@@ -349,7 +344,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
     @property
     def pending_kv_import_count(self) -> int:
         """Prompts queued for the worker, being computed, or waiting to join decode."""
-        return len(self._offloaded) + len(self._wave or ()) + len(self._prefilled)
+        return len(self._offloaded) + len(self._wave) + len(self._prefilled)
 
     @property
     def max_prompt_tokens(self) -> int:
@@ -448,29 +443,27 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         self._round_done = False
         # The coordinator saw its worker answer. Every peer's worker ran the same joint
         # forward, so its answer is ready too.
-        result = self._wait()
-        scheduler.round_finished(result.tokens, result.seconds)
-        self._collect(result)
+        self._finish_round()
         # Each answer gets exactly one new round. Every engine sends what queued up since
         # the last round, possibly nothing. The workers run one joint forward if any of
         # them has prompts.
-        prompts = self._start_wave() if running else None
-        if not prompts:
+        tokens = self._start_wave() if running else 0
+        if not self._wave:
             self._rounds.put(self._empty_round)
             return
         prefill_sms = scheduler.decide(
             SmState(
                 now=now,
                 decode_requests=self.context.total_request_count,
-                round_tokens=self._wave_tokens,
+                round_tokens=tokens,
                 queued_tokens=sum(
                     self.get_request(request_id).remaining_prompt_length
                     for request_id in self._offloaded
                 ),
-                round_requests=len(prompts),
+                round_requests=len(self._wave),
             )
         )
-        self._rounds.put(Round(prompts, self._prefill_levels.index(prefill_sms), self._wave_tokens))
+        self._rounds.put(Round(self._wave, self._prefill_levels.index(prefill_sms), tokens))
         scheduler.round_sent(prefill_sms)
 
     def schedule_waiting_requests(self) -> None:
@@ -482,7 +475,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             if len(request.generated_tokens) >= request.sampling_params.num_tokens_to_generate:
                 # Aborted after its first token, so it needs no decode step.
                 self._prefilled.popleft()
-                self._release(prompt_blocks, mamba_idx)
+                self.context.release_prefill_resources(prompt_blocks, mamba_idx)
                 self._complete_without_forward(request_id)
                 continue
             count = additional_decode_blocks(
@@ -502,10 +495,10 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
     # Prefill waves
     # ------------------------------------------------------------------
 
-    def _start_wave(self) -> Optional[List[PlannedPrompt]]:
-        """Plan the next wave from the queued prompts. Returns None if none can start."""
+    def _start_wave(self) -> int:
+        """Plan the next wave and return its token count, excluding prefix hits."""
         if not self._offloaded:
-            return None
+            return 0
         context = self.context
         executor = self._worker.executor
         rows = min(
@@ -513,9 +506,8 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             context.max_requests - context.total_request_count - len(self._prefilled),
         )
         tokens = 0
-        wave = []
-        prompts = []
-        while self._offloaded and len(wave) < rows:
+        prompts = self._wave
+        while self._offloaded and len(prompts) < rows:
             request = self.get_request(self._offloaded[0])
             if request.sampling_params.num_tokens_to_generate == 0:
                 # Aborted before its prefill finished.
@@ -524,7 +516,9 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
                 self._complete_without_forward(request.request_id)
                 continue
             # Prompts longer than the prefill budget run as consecutive chunks, one per wave.
-            chunk = self._chunk_length(request, executor.max_wave_tokens - tokens, first=not wave)
+            chunk = self._chunk_length(
+                request, executor.max_wave_tokens - tokens, first=not prompts
+            )
             if chunk is None:
                 break
             # Admit as native scheduling does. A new prompt waits while decode requests are
@@ -551,7 +545,6 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             except ContextOverflowError:
                 break
             self._offloaded.popleft()
-            wave.append((request.request_id, plan))
             prompts.append(
                 PlannedPrompt(
                     request_id=request.request_id,
@@ -566,14 +559,12 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             tokens += plan.match.effective_prefill_chunk_length
             if tokens >= executor.max_wave_tokens:
                 break
-        if not wave:
-            return None
+        if not prompts:
+            return 0
         # The worker waits on this event, so the engine's page setup and prefix-cache
         # commits land before it writes the same memory.
         self._ready.record()
-        self._wave = wave
-        self._wave_tokens = tokens
-        return prompts
+        return tokens
 
     def _chunk_length(self, request, budget: int, first: bool):
         """Return the prompt tokens of the request's next chunk, or None to wait a wave.
@@ -611,15 +602,10 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         unfinished = []
         prefilled = []
         scores = result.scores or [None] * len(result.first_tokens)
-        for (request_id, plan), token, score in zip(
-            self._wave, result.first_tokens, scores, strict=True
-        ):
+        for prompt, token, score in zip(self._wave, result.first_tokens, scores, strict=True):
+            request_id, plan = prompt.request_id, prompt.plan
             request = self.get_request(request_id)
-            # The worker has written these blocks, so later prompts may reuse them.
-            context.register_prefill_plan(request, plan)
-            blocks = list(plan.prior_block_ids) + list(plan.match.matched_block_ids)
-            if plan.new_block_ids is not None:
-                blocks += plan.new_block_ids.tolist()
+            blocks = context.register_prefill_plan(request, plan)
             request.finished_chunk_token_count += plan.chunk_length
             request.remaining_prompt_tokens = request.remaining_prompt_tokens[plan.chunk_length :]
             if request.remaining_prompt_length:
@@ -630,12 +616,9 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
                 prefilled.append((request, blocks, plan.mamba_idx, token, score))
         # A chunked prompt continues in the next wave.
         self._offloaded.extendleft(reversed(unfinished))
-        if context.mamba_slot_allocator is not None:
-            scratch = self._worker.executor.scratch
-            context.mamba_slot_allocator.commit_states(
-                *result.commit, scratch["intermediate_ssm"], scratch["intermediate_conv"]
-            )
-        self._wave = None
+        if result.commit is not None:
+            context.mamba_slot_allocator.commit_states(*result.commit)
+        self._wave = []
         for request, blocks, mamba_idx, token, score in prefilled:
             self._accept_first_token(request, blocks, mamba_idx, token, score)
         if prefilled and self.use_coordinator and self.is_mp_coordinator:
@@ -648,7 +631,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         if request.sampling_params.num_tokens_to_generate > 0:
             self._record_first_token_scores(request, score)
         if self._accept_prefilled_token(request, token):
-            self._release(blocks, mamba_idx)
+            self.context.release_prefill_resources(blocks, mamba_idx)
             self._complete_without_forward(request.request_id)
             return
         self._prefilled.append((request.request_id, blocks, mamba_idx, token))
@@ -657,18 +640,9 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
     # Decode admission
     # ------------------------------------------------------------------
 
-    def _release(self, blocks, mamba_idx) -> None:
-        """Return a prompt's pages and recurrent-state slot."""
-        if blocks:
-            self.context.kv_block_allocator.release_memory_blocks(
-                torch.tensor(blocks, dtype=torch.int32, device="cpu")
-            )
-        if mamba_idx is not None:
-            self.context.mamba_metadata.free_slot(mamba_idx)
-
     def _release_chunked(self, request_id) -> None:
         """Return the pages and slot of a request dropped between prompt chunks."""
-        self._release(*self._chunked.pop(request_id, ([], None)))
+        self.context.release_prefill_resources(*self._chunked.pop(request_id, ([], None)))
 
     def _admit(self, request, prompt_blocks, mamba_idx, token, continuation) -> None:
         """Add a prefilled prompt, whose first token is recorded, to the decode batch."""
