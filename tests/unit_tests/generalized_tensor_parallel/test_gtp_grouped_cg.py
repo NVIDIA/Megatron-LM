@@ -436,15 +436,17 @@ def test_sync_fallback_records_completion(expert_group, monkeypatch, recompute, 
     original_gather = gtp.gather_along_first_dim
     calls = []
 
-    def synchronous_fallback(*args, **kwargs):
-        assert kwargs["async_op"] is True
-        kwargs["async_op"] = False
+    ag_stream = gtp.get_ag_stream(param.chain_id, group)
+
+    def direct_dispatch_gather(*args, **kwargs):
+        assert kwargs["async_op"] is False
+        assert torch.cuda.current_stream() == ag_stream
         result, handle = original_gather(*args, **kwargs)
         assert handle is None
         calls.append(True)
-        return result, None
+        return result, handle
 
-    monkeypatch.setattr(gtp, "gather_along_first_dim", synchronous_fallback)
+    monkeypatch.setattr(gtp, "gather_along_first_dim", direct_dispatch_gather)
     result, handle = param._all_gather_weight(async_op=True, fwd=True, recompute=recompute)
     assert calls == [True]  # Dense and single-expert weights use the non-coalesced path.
     assert handle.handle is None
