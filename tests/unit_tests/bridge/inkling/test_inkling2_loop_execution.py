@@ -297,14 +297,12 @@ def test_single_pass_matches_ordinary_stack_and_supports_overlapping_ddp():
     loss(expected, ids).backward()
     for name, parameter in ordinary.named_parameters():
         if parameter.grad is not None:
-            # Backward reductions can differ by FP32 rounding between two separate
-            # model executions; reduced gradients (for example q_clip_scale) can be
-            # larger than 1, so a relative term is needed as well as atol.
+            # Allow small FP32 backward rounding differences between separate model executions.
             torch.testing.assert_close(
                 dict(model.named_parameters())[name].grad,
                 parameter.grad,
                 atol=1e-7,
-                rtol=1.3e-6,
+                rtol=0,
                 msg=name,
             )
     model.zero_grad(set_to_none=True)
