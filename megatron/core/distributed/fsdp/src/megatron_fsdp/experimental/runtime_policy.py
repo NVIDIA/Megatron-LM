@@ -58,3 +58,11 @@ class RuntimePolicy:
     Pipeline schedulers disable this and call context.post_backward()
     explicitly after the complete schedule. Deferred cleanup still runs per backward.
     """
+
+    nvls_all_gather_scratch_mb: int = 0
+    """Opt into byte-only NVLS weight gathers with this per-process-group scratch cap.
+
+    Zero disables the transport. Requires a symmetric-memory allocator exposing NVLink
+    multicast; incompatible with use_symmetric_memory. Unsupported layouts retain NCCL.
+    Every rank must use the same policy. Scratch is shared across this context's weights.
+    """

@@ -100,6 +100,9 @@ def _multimem_all_gather_v_kernel(
 
     tid = tl.arange(0, BLOCK_SIZE)
     rank_token_offset = tl.load(rank_token_offset_ptr)
+    # Empty inputs may have a null address, which Triton infers as int32.
+    # Pointer conversion below requires a 64-bit integer on every rank.
+    local_ptr = local_ptr.to(tl.uint64)
 
     numel_per_token = tl.cdiv(HIDDEN_SIZE, NUMEL_PER_THREAD)
 
