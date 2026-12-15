@@ -656,7 +656,8 @@ def test_dense_and_expert_groups_use_their_own_domains(ns_batch):
 
 
 @pytest.mark.launch_on_gb200
-def test_concurrent_groups_match_serial_bitwise():
+@pytest.mark.parametrize("shared_tp", [False, True])
+def test_concurrent_groups_match_serial_bitwise(shared_tp):
     """Per-group CUDA streams only reorder work across groups, so any difference is a
     synchronization bug, not rounding."""
     cuda = os.environ.get("TEST_DEVICE", "cuda" if torch.cuda.is_available() else "cpu") == "cuda"
@@ -666,7 +667,9 @@ def test_concurrent_groups_match_serial_bitwise():
     t, g = r % 2, r // 2
     ep_rank, egtp_rank = r // 2, r % 2
     tp_group, gtp_remat_group = _get_2d_groups()
-    egtp_group = _get_expert_group()
+    # The expert group has the same ranks as TP. Reuse the communicator itself
+    # to exercise a cross-axis collision without changing the sharding layout.
+    egtp_group = tp_group if shared_tp else _get_expert_group()
 
     def _run(concurrent):
         dense, _, _, expert, _, _, homes = _dense_and_expert_params(
@@ -680,6 +683,8 @@ def test_concurrent_groups_match_serial_bitwise():
         )
         opt.set_group_process_groups({0: (gtp_remat_group, tp_group), 1: (egtp_group, None)})
         opt.set_param_ns_homes(homes)
+        if concurrent:
+            assert (opt._param_group_streams() is None) == shared_tp
         for _ in range(2):  # the second step reads momentum the first one wrote
             opt.step()
         torch.cuda.synchronize()
