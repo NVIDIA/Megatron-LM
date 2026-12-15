@@ -238,22 +238,25 @@ def test_quantized_export_quantizes_gate_up_rows(mock_distributed_env):
 
 
 @pytest.mark.parametrize("interleaved", [False, True])
-def test_fused_expert_quantized_export_emits_gate_up_rows(mock_distributed_env, interleaved):
-    mock_distributed_env()
+@pytest.mark.parametrize("block", [(2, 2), (4, 2)], ids=["halves-fit-blocks", "only-whole-fits"])
+def test_fused_expert_quantized_export_emits_gate_up_rows(
+    mock_distributed_env, monkeypatch, interleaved, block
+):
+    """At TP=1 the whole [gate; up] tensor is quantized, so 6-row halves need not fit 4-row blocks."""
+    mock_mpu, _ = mock_distributed_env()
+    _single_rank_expert_groups(mock_mpu)
+    # MockModule is not a registered Megatron linear; the expert FC1 is column-parallel.
+    monkeypatch.setattr(AutoMapping, "_detect_parallelism_type", lambda self, module: "column")
     mapping = FusedGatedExpertMapping(ROUTED, "hf.experts.gate_up_proj")
-    group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
-    mapping.set_process_groups_from_pg_collection(
-        SimpleNamespace(pp=group, ep=group, tp=group, expt_tp=group)
-    )
     config = _routed_config(2 if interleaved else None, num_moe_experts=1)
     module = MockModule(config, weight_shape=(12, 4))
     gate = torch.arange(24, dtype=torch.float32).reshape(6, 4)
     logical = torch.cat((gate, gate + 100))
     stored = interleave_glu_tensor(logical, 2) if interleaved else logical
 
-    result = mapping.megatron_to_hf_quant(stored, module, lambda _name: True, _fake_quant, (2, 2))
+    result = mapping.megatron_to_hf_quant(stored, module, lambda _name: True, _fake_quant, block)
 
-    data, scale = _fake_quant(logical, (2, 2))
+    data, scale = _fake_quant(logical, block)
     assert torch.equal(result["hf.experts.gate_up_proj"], data)
     assert torch.equal(result["hf.experts.gate_up_proj_scale_inv"], scale)
 
@@ -366,3 +369,31 @@ def test_conversion_layout_matches_the_checkpoint_layout(shape, row_dim):
         deinterleave_glu_tensor(physical, 2, row_dim=row_dim),
         _permute_glu_rows(physical, 2, row_dim, interleave=False),
     )
+
+
+def test_modelopt_export_pairs_gate_and_up_rows_with_their_scales(
+    mock_distributed_env, monkeypatch
+):
+    """Calibrated per-row scales follow the same [gate; up] reordering as the exported weight."""
+    from megatron.bridge.conversion import modelopt_utils
+
+    mock_distributed_env()
+    rows, size = 192, 32
+    # A per-row scale state with a different scale on each interleaved block, as calibration
+    # gives when the blocks differ in magnitude. ModelOpt selects and merges such states by row.
+    scales = torch.arange(rows // size, dtype=torch.float32).repeat_interleave(size) + 1
+    monkeypatch.setattr(modelopt_utils, "_gather_source_states", lambda source, *_: [source])
+    monkeypatch.setattr(modelopt_utils, "_select_state", lambda state, dim, idx: state[idx])
+    monkeypatch.setattr(modelopt_utils, "_merge_states", lambda states, dim: torch.cat(states, dim))
+    task = SimpleNamespace(
+        mapping=GatedMLPMapping(ROUTED, gate="hf.gate", up="hf.up"), global_param_name=ROUTED
+    )
+
+    for interleave in (size, None):
+        source = modelopt_utils._SourceState(
+            scales, (rows, 128), "gated", glu_interleave_size=interleave
+        )
+        exported = modelopt_utils._transform_source_state(task, source)
+        logical = deinterleave_glu_tensor(scales, size) if interleave else scales
+        assert torch.equal(exported["hf.gate"], logical[: rows // 2])
+        assert torch.equal(exported["hf.up"], logical[rows // 2 :])

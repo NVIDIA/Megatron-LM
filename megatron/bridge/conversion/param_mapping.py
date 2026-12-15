@@ -3870,13 +3870,28 @@ class FusedGatedExpertMapping(AutoMapping):
         quant_fn: Callable[..., Tuple[torch.Tensor, torch.Tensor]],
         quant_block_size: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, torch.Tensor]:
-        """Quantize [gate; up] shards through the gated mapping, then fuse each expert."""
+        """Quantize each expert's [gate; up] rows and fuse them in the HF layout."""
         if self.permute_dims is not None or self.transpose_on_export:
             return super().megatron_to_hf_quant(
                 megatron_weights, megatron_module, quantization_checker, quant_fn, quant_block_size
             )
         if not quantization_checker(self.megatron_param):
             return self.megatron_to_hf(megatron_weights, megatron_module)
+        if self.tp_size == 1:
+            # One shard is already the HF [gate; up] tensor once its rows are restored, so quantize
+            # it whole: only the combined rows, not each half, must fit whole quantization blocks.
+            if megatron_weights is not None:
+                interleave_size = self._gated_mapping._local_glu_interleave_size(megatron_module)
+                if interleave_size is not None:
+                    megatron_weights = deinterleave_glu_tensor(
+                        self.maybe_dequantize(megatron_weights),
+                        interleave_size,
+                        row_dim=glu_row_dim(megatron_weights, self.megatron_param),
+                    )
+            return super().megatron_to_hf_quant(
+                megatron_weights, megatron_module, quantization_checker, quant_fn, quant_block_size
+            )
+        # Across TP shards, gate and up are reassembled from each shard's halves.
         converted = self._gated_mapping.megatron_to_hf_quant(
             megatron_weights, megatron_module, quantization_checker, quant_fn, quant_block_size
         )
