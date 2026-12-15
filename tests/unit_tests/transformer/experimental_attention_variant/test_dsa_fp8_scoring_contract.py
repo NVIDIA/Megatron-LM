@@ -1,9 +1,46 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+import dataclasses
+
 import pytest
 import torch
 
+from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels as kernels
+from megatron.core.transformer.experimental_attention_variant import dsa_kernels
+from tests.unit_tests.transformer.experimental_attention_variant.dsa_native_parity_utils import (
+    _make_config,
+)
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({"attention_backend": AttnBackend.unfused}, "attention_backend='unfused'"),
+        ({"attention_backend": "unfused"}, "attention_backend='unfused'"),
+        ({"dsa_indexer_kpool": 4}, "requires dsa_indexer_kpool=1"),
+    ],
+)
+def test_fp8_config_rejects_scorer_bypasses(overrides, message):
+    config = _make_config(
+        use_sparse_loss=False, calculate_per_token_loss=False, dsa_kernel_backend="cudnn"
+    )
+    config = dataclasses.replace(
+        config,
+        attention_backend=AttnBackend.auto,
+        dsa_indexer_loss_coeff=0.0,
+        dsa_indexer_scoring_precision="fp8",
+    )
+    with pytest.raises(ValueError, match=message):
+        dataclasses.replace(config, **overrides)
+
+
+def test_tilelang_rejects_fp32_rope():
+    config = _make_config(
+        use_sparse_loss=False, calculate_per_token_loss=False, dsa_kernel_backend="tilelang"
+    )
+    with pytest.raises(ValueError, match="fused indexer requires BF16"):
+        dataclasses.replace(config, dsa_indexer_rope_fp32=True)
 
 
 @pytest.mark.parametrize("capability", [(8, 0), (10, 0)])
@@ -77,6 +114,120 @@ def test_fp8_chunk_and_bottom_right_match_dense():
         scoring_precision="fp8",
     )["scores"]
     torch.testing.assert_close(tail, dense[:, 128:], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("bottom_right_key_start", [None, 128])
+def test_fp8_chunk_loop_prepares_keys_once(monkeypatch, bottom_right_key_start):
+    query, key, raw = _operands()
+    weights = raw.float() * (32**-0.5) * (128**-0.5)
+    query_rows = 256 if bottom_right_key_start is None else 128
+    query = query[:, -query_rows:].contiguous()
+    weights = weights[:, -query_rows:].contiguous()
+    row_offset = bottom_right_key_start or 0
+    seq_lens = torch.arange(row_offset + 1, row_offset + query_rows + 1, device="cuda").int()
+    expected_scores = kernels._indexer_forward(
+        query, key, weights, ratio=1, sm_scale=1.0, scoring_precision="fp8"
+    )["scores"].reshape(query_rows, 256)
+    expected = kernels._indexer_top_k_wrapper_chunked(
+        expected_scores, seq_lens, topk_k=32, return_topk_scores=True
+    )
+    key_quantizations = []
+    quantize = kernels._fp8_ue8m0_quantize_last_dim
+
+    def record_quantization(operand):
+        if operand.size(2) == 1:
+            key_quantizations.append(operand.shape)
+        return quantize(operand)
+
+    monkeypatch.setattr(kernels, "_fp8_ue8m0_quantize_last_dim", record_quantization)
+    monkeypatch.setattr(kernels, "_indexer_score_chunk_rows", lambda *_args: 64)
+    indices, scores = kernels._indexer_topk_from_score_chunks(
+        query,
+        key,
+        weights,
+        seq_lens,
+        32,
+        True,
+        bottom_right_key_start=bottom_right_key_start,
+        scoring_precision="fp8",
+    )
+    assert key_quantizations == [key.shape]
+    valid = torch.arange(32, device="cuda").view(1, -1) < seq_lens.view(-1, 1)
+    torch.testing.assert_close(indices[0][valid], expected["indices"][valid], rtol=0, atol=0)
+    torch.testing.assert_close(scores[0][valid], expected["values"][valid], rtol=0, atol=0)
+
+
+def test_bf16_chunk_loop_reuses_rounded_keys(monkeypatch):
+    query, key, raw = _operands()
+    weights = raw.float() * (32**-0.5) * (128**-0.5)
+    seq_lens = torch.arange(1, 257, device="cuda").int()
+    original = kernels._compute_indexer_scores_chunk_with_global_rows
+    cached_keys = []
+
+    def check_cache(query_chunk, rounded_key, weights_chunk, **kwargs):
+        assert rounded_key.dtype == torch.bfloat16
+        cached_keys.append(kwargs["k_bdk"])
+        torch.testing.assert_close(
+            kwargs["k_bdk"], key.bfloat16()[:, :, 0].float().transpose(1, 2), rtol=0, atol=0
+        )
+        actual = original(query_chunk, rounded_key, weights_chunk, **kwargs)
+        expected = original(query_chunk, key, weights_chunk, **{**kwargs, "k_bdk": None})
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        return actual
+
+    monkeypatch.setattr(kernels, "_compute_indexer_scores_chunk_with_global_rows", check_cache)
+    monkeypatch.setattr(kernels, "_indexer_score_chunk_rows", lambda *_args: 64)
+    kernels._indexer_topk_from_score_chunks(
+        query, key, weights, seq_lens, 32, False, scoring_precision="bf16"
+    )
+    assert len(cached_keys) == 4
+    assert all(operand is cached_keys[0] for operand in cached_keys)
+
+
+def test_fp8_plain_causal_split_indexer_cuda_graph(monkeypatch):
+    query, key, raw = _operands()
+    query = query.transpose(0, 1).contiguous()
+    key = key.squeeze(2).transpose(0, 1).contiguous()
+    weights = (raw.float() * (32**-0.5) * (128**-0.5)).transpose(0, 1).contiguous()
+    starts = torch.zeros(256, device="cuda", dtype=torch.int32)
+    ends = torch.arange(1, 257, device="cuda", dtype=torch.int32)
+    config = dataclasses.replace(
+        _make_config(
+            use_sparse_loss=False, calculate_per_token_loss=False, dsa_kernel_backend="cudnn"
+        ),
+        attention_backend=AttnBackend.auto,
+        dsa_indexer_loss_coeff=0.0,
+        dsa_indexer_scoring_precision="fp8",
+        kv_lora_rank=256,
+    )
+    monkeypatch.setattr(kernels, "_indexer_score_chunk_rows", lambda *_args: 64)
+
+    def run():
+        return dsa_kernels.run_fused_qk_topk(
+            config,
+            query,
+            key,
+            weights,
+            32,
+            starts,
+            ends,
+            block_size=8192,
+            varlen_is_plain_causal=True,
+        )
+
+    warmup = torch.cuda.Stream()
+    warmup.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup):
+        expected = run()
+        run()
+    torch.cuda.current_stream().wait_stream(warmup)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for _ in range(2):
+        graph.replay()
+        for actual, reference in zip(captured, expected):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
 def test_fp8_explicit_bounds_reset_and_empty_rows():

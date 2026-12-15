@@ -547,6 +547,7 @@ def _indexer_forward(
     ratio: int,
     sm_scale: float,
     scoring_precision: str = "bf16",
+    prepared_fp8_k: Optional[Tuple[Tensor, Tensor]] = None,
     **kwargs,
 ) -> dict:
     """Dispatch the cuDNN indexer forward at the configured scoring precision.
@@ -569,7 +570,9 @@ def _indexer_forward(
                 "SM100 MXFP8 block scaling is not equivalent to per-vector FP8 scaling."
             )
         q_fp8, q_scale = _fp8_ue8m0_quantize_last_dim(index_q)
-        k_fp8, k_scale = _fp8_ue8m0_quantize_last_dim(index_k)
+        k_fp8, k_scale = (
+            _fp8_ue8m0_quantize_last_dim(index_k) if prepared_fp8_k is None else prepared_fp8_k
+        )
         # cuDNN SM90 treats FP32 weights as already scaled by Q descale and sm_scale.
         folded_weights = (weights.float() * q_scale * sm_scale).contiguous()
         if kwargs.get("q_causal_offsets") is None:
@@ -624,6 +627,7 @@ def _compute_indexer_scores_chunk_with_global_rows(
     k_bdk: Optional[Tensor] = None,
     key_positions: Optional[Tensor] = None,
     scoring_precision: str = "bf16",
+    prepared_fp8_k: Optional[Tuple[Tensor, Tensor]] = None,
 ) -> Tensor:
     """Compute indexer scores for a query chunk using global causal row positions.
 
@@ -652,6 +656,7 @@ def _compute_indexer_scores_chunk_with_global_rows(
                 ratio=indexer_ratio,
                 sm_scale=sm_scale,
                 scoring_precision="fp8",
+                prepared_fp8_k=prepared_fp8_k,
                 q_causal_offsets=offsets,
             )["scores"]
         if seq_lens.ndim != 1 or seq_lens.numel() != sq:
@@ -688,6 +693,7 @@ def _compute_indexer_scores_chunk_with_global_rows(
                     ratio=indexer_ratio,
                     sm_scale=sm_scale,
                     scoring_precision="fp8",
+                    prepared_fp8_k=prepared_fp8_k,
                     q_causal_offsets=offsets,
                 )["scores"]
             )
@@ -772,6 +778,11 @@ def _indexer_topk_from_score_chunks(
     # Loop-invariant across chunks; computed lazily on first global-row chunk and reused.
     global_rows_k_bdk = None
     global_rows_key_positions = None
+    prepared_fp8_k = None
+    if scoring_precision == "fp8":
+        prepared_fp8_k = _fp8_ue8m0_quantize_last_dim(k_bshd)
+    elif scoring_precision == "bf16":
+        k_bshd = k_bshd.to(torch.bfloat16)
 
     for row_start in range(0, sq, chunk_rows):
         row_end = min(row_start + chunk_rows, sq)
@@ -788,6 +799,11 @@ def _indexer_topk_from_score_chunks(
             None if score_seq_lens is None else score_seq_lens[row_start:row_end].contiguous()
         )
         if bottom_right_key_start is not None:
+            chunk_fp8_k = (
+                tuple(operand[:, :score_sk].contiguous() for operand in prepared_fp8_k)
+                if prepared_fp8_k is not None
+                else None
+            )
             scores_chunk = _indexer_forward(
                 q_chunk,
                 score_k_bshd,
@@ -795,6 +811,7 @@ def _indexer_topk_from_score_chunks(
                 ratio=indexer_ratio,
                 sm_scale=_INDEXER_SOFTMAX_SCALE,
                 scoring_precision=scoring_precision,
+                prepared_fp8_k=chunk_fp8_k,
             )["scores"]
         elif score_seq_lens is None and row_start == 0 and row_end == sq:
             scores_chunk = _indexer_forward(
@@ -804,6 +821,7 @@ def _indexer_topk_from_score_chunks(
                 ratio=indexer_ratio,
                 sm_scale=_INDEXER_SOFTMAX_SCALE,
                 scoring_precision=scoring_precision,
+                prepared_fp8_k=prepared_fp8_k,
             )["scores"]
         else:
             if global_rows_k_bdk is None and scoring_precision != "fp8":
@@ -822,6 +840,7 @@ def _indexer_topk_from_score_chunks(
                 k_bdk=global_rows_k_bdk,
                 key_positions=global_rows_key_positions,
                 scoring_precision=scoring_precision,
+                prepared_fp8_k=prepared_fp8_k,
             )
         if starts is not None:
             scores_chunk = dsa_masking.apply_starts_ends_mask_to_scores(
@@ -1538,6 +1557,7 @@ def run_fused_qk_topk(
     packed_seq_params: Optional["PackedSeqParams"] = None,
     cp_size: int = 1,
     scoring_precision: str = "bf16",
+    varlen_is_plain_causal: bool = False,
 ) -> Optional[Tuple[Tensor, Tensor]]:
     """Run the cuDNN fused indexer and return top-k indices for split DSA."""
     _assert_supported_indexer_scoring(use_relu)
@@ -1562,8 +1582,8 @@ def run_fused_qk_topk(
         k_bsd,
         w_bsh,
         index_topk,
-        varlen_starts=starts,
-        varlen_ends=ends,
+        varlen_starts=None if varlen_is_plain_causal else starts,
+        varlen_ends=None if varlen_is_plain_causal else ends,
         key_positions=None,
         return_scores=False,
         return_topk_scores=False,

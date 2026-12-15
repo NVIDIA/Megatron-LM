@@ -123,6 +123,7 @@ def run_fused_qk_topk(
     local_packed_cp_query_len: Optional[int] = None,
     packed_seq_params: Optional[PackedSeqParams] = None,
     cp_size: int = 1,
+    varlen_is_plain_causal: bool = False,
 ) -> Optional[Tuple[Tensor, Optional[Tensor]]]:
     """Optional fused indexer hook for backend-specific implementations."""
     fn = _resolve_fused_hook(config, "run_fused_qk_topk")
@@ -135,6 +136,8 @@ def run_fused_qk_topk(
     scoring_precision_kwargs = (
         {"scoring_precision": scoring_precision} if scoring_precision != "bf16" else {}
     )
+    if varlen_is_plain_causal and _get_dsa_kernel_backend(config) == "cudnn":
+        scoring_precision_kwargs["varlen_is_plain_causal"] = True
     result = fn(
         q=q,
         k=k,

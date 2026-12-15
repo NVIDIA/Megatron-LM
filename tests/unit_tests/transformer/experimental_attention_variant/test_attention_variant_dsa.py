@@ -19,7 +19,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.recompute import checkpointed_forward
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.experimental_attention_variant import dsa_indexer_loss, dsa_kernels
 from megatron.core.transformer.experimental_attention_variant.absorbed_mla import (
     AbsorbedMLASelfAttention,
@@ -2897,6 +2897,7 @@ class TestDSAIndexer:
                 dsa_kernel_backend="cudnn",
                 dsa_indexer_scoring_precision="fp8",
                 dsa_indexer_loss_coeff=0.1,
+                attention_backend=AttnBackend.auto,
             )
 
     def test_scoring_precision_cli_contract(self, seqlen):
@@ -3073,6 +3074,40 @@ class TestDSAttention:
 
         yield
         Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("explicit_mask", [False, True])
+    def test_fp8_rejects_unquantized_fallback(self, monkeypatch, explicit_mask):
+        from megatron.core.transformer.experimental_attention_variant import dsa
+
+        sequence_length = 4
+        monkeypatch.setattr(self.config, "attention_backend", AttnBackend.auto)
+        monkeypatch.setattr(self.config, "dsa_kernel_backend", "cudnn")
+        monkeypatch.setattr(self.config, "dsa_indexer_scoring_precision", "fp8")
+        monkeypatch.setattr(self.config, "dsa_indexer_loss_coeff", 0.0)
+        monkeypatch.setattr(
+            self.sparse_attention.indexer,
+            "forward_before_topk",
+            lambda *_args: (torch.randn(4, 1, 2, 4), torch.randn(4, 1, 4), torch.ones(4, 1, 2)),
+        )
+        monkeypatch.setattr(dsa.dsa_kernels, "run_fused_dsa_attention", lambda **_kwargs: None)
+        monkeypatch.setattr(dsa.dsa_kernels, "run_fused_qk_topk", lambda *_args, **_kwargs: None)
+
+        def reject_reference(*_args, **_kwargs):
+            pytest.fail("FP8 scoring must not reach the unquantized reference scorer")
+
+        monkeypatch.setattr(dsa, "fused_qk_topk_naive", reject_reference)
+        operand = torch.randn(sequence_length, 1, self.config.num_attention_heads, 16)
+        mask = torch.ones(1, 1, sequence_length, sequence_length, dtype=torch.bool).triu(1)
+        with pytest.raises(ValueError, match="would fall back to unquantized scoring"):
+            self.sparse_attention(
+                query=operand,
+                key=operand,
+                value=operand,
+                x=torch.randn(sequence_length, 1, self.config.hidden_size),
+                qr=torch.randn(sequence_length, 1, self.config.q_lora_rank),
+                attention_mask=mask if explicit_mask else None,
+                attn_mask_type=None if explicit_mask else AttnMaskType.causal,
+            )
 
     def test_dsa_constructor(self):
         """Test sparse attention initialization."""

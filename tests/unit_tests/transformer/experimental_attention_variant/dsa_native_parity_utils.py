@@ -571,7 +571,12 @@ def run_absorbed_mla_dsa_parity(
 
 
 def run_fused_dsa_precision_integration(
-    *, seqlen: int, rope_fp32: bool, scoring_precision: str = "fp8", use_sparse_loss: bool = False
+    *,
+    seqlen: int,
+    rope_fp32: bool,
+    scoring_precision: str = "fp8",
+    use_sparse_loss: bool = False,
+    kv_lora_rank: int = 512,
 ) -> None:
     """Exercise real RoPE/rotation and fused attention at the requested precision.
 
@@ -602,8 +607,9 @@ def run_fused_dsa_precision_integration(
             dsa_indexer_loss_coeff=0.0 if scoring_precision == "fp8" else 0.1,
             dsa_indexer_scoring_precision=scoring_precision,
             dsa_indexer_rope_fp32=rope_fp32,
+            kv_lora_rank=kv_lora_rank,
+            attention_backend=AttnBackend.auto,
         )
-        object.__setattr__(config, "attention_backend", AttnBackend.auto)
         spec = get_dsa_module_spec_for_backend(config=config, backend=TESpecProvider())
         real_layer = build_module(
             spec, config=config, layer_number=1, cp_comm_type=None, pg_collection=None

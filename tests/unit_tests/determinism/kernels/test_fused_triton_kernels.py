@@ -165,7 +165,7 @@ def test_dsa_weights_projection_replays():
 
 
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
-def test_dsa_indexer_scoring_replays(precision):
+def test_dsa_indexer_scoring_replays(precision, monkeypatch):
     """Replay the cuDNN DSA indexer scoring choke point for BF16 and FP8 precision."""
     from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels as kern
 
@@ -189,6 +189,17 @@ def test_dsa_indexer_scoring_replays(precision):
     key_carrier = k.float() + 2**-10
     weights_carrier = w.float() * (h**-0.5) * (d**-0.5)
 
+    monkeypatch.setattr(kern, "_indexer_score_chunk_rows", lambda *_args: 64)
+    sequence_lengths = torch.arange(1, sq + 1, device="cuda", dtype=torch.int32)
+    assert_replays_bit_exact(
+        lambda query, key, weights: kern._indexer_topk_from_score_chunks(
+            query, key, weights, sequence_lengths, 32, True, scoring_precision=precision
+        ),
+        (query_carrier, key_carrier, weights_carrier),
+        backward=False,
+        contention=True,
+        what=f"DSA {precision} cached-key chunked top-k",
+    )
     outputs, _ = assert_replays_bit_exact(
         lambda query, key, weights: kern._indexer_forward(
             query,

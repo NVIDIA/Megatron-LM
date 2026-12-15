@@ -115,7 +115,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_fused_triton_kernels.py",),
         kind="dispatch",
         notes="cuDNN DSA indexer scoring choke point (_indexer_forward) dispatches BF16 or FP8 "
-        "(E4M3 operands, UE8M0 per-vector scales); replay covers both precisions.",
+        "(E4M3 operands, UE8M0 per-vector scales); replay covers both precisions and "
+        "chunked top-k with cached precision-rounded keys.",
     ),
     KernelEntry(
         name="mtp_kl_loss",

@@ -62,6 +62,10 @@ def test_fused_fp32_rope_with_indexer_loss(use_sparse_loss: bool) -> None:
     )
 
 
+def test_split_fp8_scoring_with_unsupported_flashmla_value_layout() -> None:
+    run_fused_dsa_precision_integration(seqlen=128, rope_fp32=True, kv_lora_rank=256)
+
+
 # Disabled in dev (flaky_in_dev) and LTS (flaky) CI: this real-kernel cuDNN/flash_mla
 # case fails with a CUDA error in CI (deterministic, not truly flaky). Re-enable once the
 # kernel/build root cause is resolved.
