@@ -3975,7 +3975,13 @@ if HAVE_TE and is_te_min_version("1.13.0"):
         Subclass of TEFusedMLP -> does not modify TEFusedMLP or TEGroupedMLP.
         The fused kernel fires automatically via the TE op fuser when it detects
         the GroupedLinear -> ScaledSwiGLU -> GroupedLinear pattern with MXFP8 recipe.
+
+        At tensor-parallel size 1 the FC1 weight rows alternate gate and up blocks of
+        GLU_INTERLEAVE_SIZE rows, not [gate; up]; checkpoints store them as [gate; up].
         """
+
+        GLU_INTERLEAVE_SIZE = 32
+        """FC1 gate/up row block size that ScaledSwiGLU and the CuTe kernel read."""
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -4008,6 +4014,15 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             """Discard both cached execution views."""
             super()._reset_fused_impl()
             self._norm_seq = None
+
+        def fc1_glu_interleave_size(self) -> Optional[int]:
+            """Gate/up row block size of FC1's weight, or None when its rows are [gate; up].
+
+            Only the tensor-parallel-1 grouped path interleaves; larger TP runs TEFusedMLP.
+            """
+            if get_tensor_model_parallel_world_size() > 1:
+                return None
+            return self.GLU_INTERLEAVE_SIZE
 
         def _make_fused_impl(self) -> te.pytorch.ops.Sequential:
             """Construct fused module with GroupedLinear(num_groups=1) + ScaledSwiGLU."""
@@ -4065,9 +4080,6 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             norm_seq.append(op)
             self._norm_seq = (norm_seq,)
 
-            # GLU interleave size must match ScaledSwiGLU and the CuTe kernel.
-            _GLU_INTERLEAVE_SIZE = 32
-
             # FC1: GroupedLinear(num_groups=1) instead of BasicLinear
             weight = self.linear_fc1.weight
             op = te.pytorch.ops.GroupedLinear(
@@ -4082,12 +4094,14 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                 **self._grouped_linear_kwargs,
             )
             op.weight0 = weight
-            op._glu_interleave_size = _GLU_INTERLEAVE_SIZE  # signals fuser_forward to interleave
+            # signals fuser_forward to interleave
+            op._glu_interleave_size = self.GLU_INTERLEAVE_SIZE
             fused_impl.append(op)
 
-            # ScaledSwiGLU with glu_interleave_size=32
             # Required by ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8
-            fused_impl.append(te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=32))
+            fused_impl.append(
+                te.pytorch.ops.ScaledSwiGLU(glu_interleave_size=self.GLU_INTERLEAVE_SIZE)
+            )
 
             # FC2: GroupedLinear(num_groups=1) instead of BasicLinear
             weight = self.linear_fc2.weight

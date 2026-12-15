@@ -80,6 +80,7 @@ from .ckpt.glu_checkpointing import (
     prepare_glu_checkpoint_for_load,
     prepare_glu_checkpoint_for_save,
     validate_glu_checkpoint_backend,
+    validate_glu_dense_rows,
     validate_glu_optimizer_layout,
 )
 from .global_vars import get_args
@@ -1051,7 +1052,7 @@ def save_checkpoint(
 
         model_config = cfg.model.transformer if cfg.model is not None else args
         validate_glu_checkpoint_backend(model_config, ckpt_format=ckpt_format)
-        state_dict = prepare_glu_checkpoint_for_save(state_dict, model_config)
+        state_dict = prepare_glu_checkpoint_for_save(state_dict, model_config, model=model)
         state_dict['num_floating_point_operations_so_far'] = num_floating_point_operations_so_far
         if ckpt_type == CheckpointType.GLOBAL and ckpt_format == 'torch_dist':
             if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
@@ -3234,6 +3235,10 @@ def load_checkpoint(
             model_config, ckpt_format=ckpt_format,
             skip_load_to_model_and_opt=skip_load_to_model_and_opt
         )
+        if not skip_load_to_model_and_opt:
+            validate_glu_dense_rows(
+                checkpoint_state, model_config, checkpoint_config=checkpoint_config
+            )
         # Whether the checkpoint holds optimizer state follows its saved checkpoint section (the
         # saved arguments only without one), as the optimizer load template below does.
         holds_optimizer = _saved_checkpoint_policy(
@@ -3689,7 +3694,10 @@ def load_checkpoint(
     )
     validate_glu_layout(state_dict, release)
     state_dict = prepare_glu_checkpoint_for_load(
-        state_dict, cfg.model.transformer if cfg.model is not None else args
+        state_dict,
+        cfg.model.transformer if cfg.model is not None else args,
+        model=model,
+        checkpoint_config=checkpoint_config,
     )
 
     # Set checkpoint version.

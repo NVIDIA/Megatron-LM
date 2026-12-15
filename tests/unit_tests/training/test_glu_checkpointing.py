@@ -13,6 +13,7 @@ from megatron.training.ckpt.glu_checkpointing import (
     prepare_glu_checkpoint_for_load,
     prepare_glu_checkpoint_for_save,
     validate_glu_checkpoint_backend,
+    validate_glu_dense_rows,
     validate_glu_optimizer_layout,
 )
 
@@ -560,3 +561,159 @@ def test_interleaving_rejects_inplace_load_even_for_supported_checkpoint_format(
 def test_invalid_interleave_size_is_rejected(size):
     with pytest.raises(ValueError):
         prepare_glu_checkpoint_for_load({}, _args(routed=size))
+
+
+DENSE = "decoder.layers.0.mlp.linear_fc1."
+
+
+class _GroupedDenseMLP(torch.nn.Module):
+    """Stands in for TEFusedMLPWithGroupedLinear, whose FC1 rows are interleaved at TP=1."""
+
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+
+    def fc1_glu_interleave_size(self):
+        return self.size
+
+
+def _model(**modules):
+    """A module tree with the given modules at their dotted paths (state-dict prefixes)."""
+    root = torch.nn.Module()
+    for path, module in modules.items():
+        parent = root
+        *parents, leaf = path.split(".")
+        for name in parents:
+            if not hasattr(parent, name):
+                parent.add_module(name, torch.nn.Module())
+            parent = getattr(parent, name)
+        parent.add_module(leaf, module)
+    return root
+
+
+def _dense_args(grouped=True, tp=1, fuser=True):
+    args = _args(tp=tp, etp=tp)
+    args.use_grouped_gemm_for_dense_mlp = grouped
+    args.use_transformer_engine_op_fuser = fuser
+    return args
+
+
+@pytest.mark.parametrize("as_factory", [False, True])
+def test_grouped_dense_fc1_rows_are_saved_as_gate_up_and_reloaded_interleaved(as_factory):
+    # Only the module tells which mlp.linear_fc1 is interleaved: the other MLP and the vision
+    # tower share the key names and keep their rows.
+    model = _model(
+        **{
+            "decoder.layers.0.mlp": _GroupedDenseMLP(2),
+            "decoder.layers.1.mlp": torch.nn.Module(),
+            "vision_model.layers.0.mlp": torch.nn.Module(),
+        }
+    )
+    canonical = _canonical((16, 3))
+    runtime = _interleaved(canonical, 2)
+    others = {
+        "decoder.layers.1.mlp.linear_fc1.weight": _canonical((16, 3)) + 1,
+        "vision_model.layers.0.mlp.linear_fc1.weight": _canonical((16, 3)) + 2,
+    }
+    dense = (
+        ShardedTensorFactory(
+            "dense", runtime, lambda *a: None, lambda parts: torch.cat(parts), replica_id=0
+        )
+        if as_factory
+        else runtime
+    )
+    args = _dense_args()
+    checkpoint = {"model": {DENSE + "weight": dense, **others}, "args": args}
+
+    saved = prepare_glu_checkpoint_for_save(checkpoint, args, model=[model])
+    saved_dense = saved["model"][DENSE + "weight"]
+    torch.testing.assert_close(
+        saved_dense.data if as_factory else saved_dense, canonical, rtol=0, atol=0
+    )
+    torch.testing.assert_close(runtime, _interleaved(canonical, 2), rtol=0, atol=0)
+    for key, tensor in others.items():
+        assert saved["model"][key] is tensor
+    assert saved["glu_dense_fc1_rows"] == "gate_up"
+
+    plain = {**saved, "model": {DENSE + "weight": canonical, **others}}
+    loaded = prepare_glu_checkpoint_for_load(plain, args, model=[model])
+    torch.testing.assert_close(loaded["model"][DENSE + "weight"], runtime, rtol=0, atol=0)
+    for key, tensor in others.items():
+        assert loaded["model"][key] is tensor
+    # A run without the grouped dense MLP (or at TP>1) loads the [gate; up] rows unchanged.
+    plain_model = _model(**{"decoder.layers.0.mlp": torch.nn.Module()})
+    contiguous = prepare_glu_checkpoint_for_load(plain, _dense_args(tp=2), model=[plain_model])
+    assert contiguous["model"][DENSE + "weight"] is canonical
+
+
+def test_grouped_dense_rows_follow_each_pipeline_chunk():
+    chunks = [
+        _model(**{"decoder.layers.0.mlp": torch.nn.Module()}),
+        _model(**{"decoder.layers.0.mlp": _GroupedDenseMLP(2)}),
+    ]
+    canonical = _canonical((8, 3))
+    checkpoint = {"model0": {DENSE + "weight": canonical}, "model1": {DENSE + "weight": canonical}}
+
+    loaded = prepare_glu_checkpoint_for_load(checkpoint, _dense_args(), model=chunks)
+    assert loaded["model0"][DENSE + "weight"] is canonical
+    torch.testing.assert_close(
+        loaded["model1"][DENSE + "weight"], _interleaved(canonical, 2), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize(
+    "source,target",
+    [
+        (_dense_args(), _dense_args(grouped=False)),
+        (_dense_args(grouped=False), _dense_args()),
+        (_dense_args(), _dense_args(tp=2)),
+        (_dense_args(tp=2), _dense_args()),
+    ],
+)
+def test_grouped_dense_optimizer_layout_switch_requires_weights_only_load(source, target):
+    checkpoint = {"args": source, "optimizer": {}, "glu_dense_fc1_rows": "gate_up"}
+
+    with pytest.raises(ValueError):
+        validate_glu_optimizer_layout(checkpoint, target, loading_optimizer=True)
+    validate_glu_optimizer_layout(checkpoint, target, loading_optimizer=False)
+    validate_glu_dense_rows(checkpoint, target)
+
+
+@pytest.mark.parametrize(
+    "source,target",
+    [
+        # TP>1 and runs without the op fuser build TEFusedMLP, whose rows are [gate; up].
+        (_dense_args(tp=2), _dense_args(grouped=False, tp=2)),
+        (_dense_args(fuser=False), _dense_args(grouped=False)),
+        (_dense_args(), _dense_args()),
+    ],
+)
+def test_grouped_dense_optimizer_resume_accepts_matching_layout(source, target):
+    checkpoint = {"args": source, "optimizer": {}}
+    validate_glu_optimizer_layout(checkpoint, target, loading_optimizer=True)
+
+
+def test_grouped_dense_requires_explicit_model_loading():
+    with pytest.raises(NotImplementedError):
+        validate_glu_checkpoint_backend(_dense_args(), ckpt_format="fsdp_dtensor")
+    validate_glu_checkpoint_backend(_dense_args(tp=2), ckpt_format="fsdp_dtensor")
+
+
+def test_older_grouped_dense_checkpoint_loads_only_into_its_saved_layout():
+    # Saved before dense rows were stored as [gate; up]: no marker, rows as the run used them.
+    model = _model(**{"decoder.layers.0.mlp": _GroupedDenseMLP(2)})
+    runtime = _interleaved(_canonical((8, 3)), 2)
+    checkpoint = {"model": {DENSE + "weight": runtime}, "args": _dense_args()}
+
+    validate_glu_dense_rows(checkpoint, _dense_args())
+    loaded = prepare_glu_checkpoint_for_load(checkpoint, _dense_args(), model=[model])
+    assert loaded["model"][DENSE + "weight"] is runtime
+    for target in (_dense_args(grouped=False), _dense_args(tp=2)):
+        with pytest.raises(ValueError, match="same"):
+            validate_glu_dense_rows(checkpoint, target)
+    # The saved run config takes precedence over the checkpoint's own args.
+    config = Namespace(model=Namespace(transformer=_dense_args(grouped=False)))
+    validate_glu_dense_rows(checkpoint, _dense_args(grouped=False), checkpoint_config=config)
+    # Checkpoints of runs without the grouped dense MLP always held [gate; up] rows.
+    contiguous = {"model": {DENSE + "weight": runtime}, "args": _dense_args(grouped=False)}
+    validate_glu_dense_rows(contiguous, _dense_args())

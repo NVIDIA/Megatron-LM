@@ -571,6 +571,73 @@ class TestTEFusedMLPWithGroupedLinearSpec:
         assert mlp.forward(hidden_states, test_kwarg=True) == ("output", "bias")
         assert calls == {"hidden_states": hidden_states, "kwargs": {"test_kwarg": True}}
 
+    def test_fc1_glu_interleave_size_follows_the_grouped_path(self, monkeypatch):
+        import megatron.core.extensions.transformer_engine as te_ext
+        from megatron.training.ckpt import glu_checkpointing
+
+        mlp = TEFusedMLPWithGroupedLinear(_make_config(), _make_submodules())
+        assert mlp.fc1_glu_interleave_size() == TEFusedMLPWithGroupedLinear.GLU_INTERLEAVE_SIZE
+        assert glu_checkpointing._DENSE_GLU_INTERLEAVE_SIZE == mlp.GLU_INTERLEAVE_SIZE
+        monkeypatch.setattr(te_ext, "get_tensor_model_parallel_world_size", lambda: 2)
+        assert mlp.fc1_glu_interleave_size() is None
+        assert not hasattr(
+            TEFusedMLP(_make_config(), _make_submodules()), "fc1_glu_interleave_size"
+        )
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.internal
+    @pytest.mark.launch_on_gb200
+    def test_checkpoint_rows_load_into_either_dense_mlp(self):
+        import transformer_engine.pytorch as te
+
+        from megatron.training.ckpt.glu_checkpointing import (
+            prepare_glu_checkpoint_for_load,
+            prepare_glu_checkpoint_for_save,
+        )
+
+        mxfp8_available, reason = te.is_mxfp8_available(return_reason=True)
+        if not mxfp8_available:
+            pytest.skip(reason)
+        config = _make_config(
+            hidden_size=256,
+            ffn_hidden_size=512,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            use_cpu_initialization=False,
+        )
+
+        def build(cls):
+            model = torch.nn.Module()
+            model.mlp = cls(config, _make_submodules())
+            return model.cuda()
+
+        def rel(actual, expected):
+            return ((actual.float() - expected.float()).norm() / expected.float().norm()).item()
+
+        grouped = build(TEFusedMLPWithGroupedLinear)
+        hidden = torch.randn((2, 128, config.hidden_size), device="cuda", dtype=torch.bfloat16)
+        with torch.no_grad():
+            expected = grouped.mlp(hidden)[0]
+            saved = prepare_glu_checkpoint_for_save(
+                {"model": grouped.state_dict()}, config, model=[grouped]
+            )
+            outputs = {}
+            for cls in (TEFusedMLP, TEFusedMLPWithGroupedLinear):
+                model = build(cls)
+                loaded = prepare_glu_checkpoint_for_load(saved, config, model=[model])
+                model.load_state_dict(loaded["model"])
+                outputs[cls] = model.mlp(hidden)[0]
+            unconverted = build(TEFusedMLPWithGroupedLinear)
+            unconverted.load_state_dict(saved["model"])
+            wrong = unconverted.mlp(hidden)[0]
+
+        # Saved [gate; up] rows reproduce the grouped MLP's function in either MLP; TEFusedMLP
+        # runs in BF16 and the grouped MLP in MXFP8, which differ by about 7%.
+        assert rel(outputs[TEFusedMLP], expected) < 0.2
+        assert rel(outputs[TEFusedMLPWithGroupedLinear], expected) < 1e-2
+        # Without the load conversion, the grouped MLP reads gate and up rows as each other.
+        assert rel(wrong, expected) > 0.5
+
     def test_norm_seq_not_registered_as_submodule(self):
         # _norm_seq must be stored in a tuple (not directly as nn.Module) to avoid
         # PyTorch registering it as a submodule, which would duplicate norm weights
