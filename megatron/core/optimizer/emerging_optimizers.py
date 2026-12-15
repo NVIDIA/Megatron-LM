@@ -358,7 +358,11 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 **ns_kwargs,
             )
             scale_factor = get_muon_scale_factor(size[0], size[1], mode=scale_mode)
-            return orth_grad * scale_factor * extra_scale_factor
+            # Scale the fresh NS output in place. Combining the factors can change rounding.
+            orth_grad.mul_(scale_factor)
+            if extra_scale_factor != 1.0:
+                orth_grad.mul_(extra_scale_factor)
+            return orth_grad
 
         self.pg_collection = pg_collection
         self.tp_mode = tp_mode
