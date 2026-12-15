@@ -20,14 +20,12 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     unset_num_microbatches_calculator,
 )
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.parallel_state import get_data_parallel_world_size
 from megatron.core.rerun_state_machine import RerunMode, RerunState, RerunStateMachine
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import MegatronModule, WideResidualConfig
 from megatron.core.transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import is_torch_min_version
 from megatron.training import checkpointing
 from megatron.training.checkpointing import (
@@ -140,69 +138,9 @@ def test_checkpoint_backend_uses_config(
         load_checkpoint([], None, None)
 
 
-def test_fsdp_dtensor_layer_fqn_map():
-    layer_number = 5
-    layer = mock.Mock(spec=TransformerLayer, layer_number=layer_number)
-    model = mock.Mock()
-    model.named_modules.return_value = [
-        ("module.decoder.layers.0", layer),
-        ("module.mtp.layers.0", layer),
-        ("module.decoder.final_layernorm", object()),
-    ]
-    assert checkpointing._get_fsdp_dtensor_layer_fqn_map(model) == {
-        "decoder.layers.0": f"decoder.layers.{layer_number - 1}"
-    }
-    layer.layer_number = 1
-    assert checkpointing._get_fsdp_dtensor_layer_fqn_map(model) == {}
-
-
-def test_translate_fsdp_dtensor_fqn():
-    layer_names = {"decoder.layers.0": "decoder.layers.4"}
-    for name, expected in [
-        ("decoder.layers.0", "decoder.layers.4"),
-        ("decoder.layers.0.weight_w", "decoder.layers.4.weight_w"),
-        ("module.model.decoder.layers.0.weight", "module.model.decoder.layers.4.weight"),
-        ("decoder.layers.10.weight", "decoder.layers.10.weight"),
-        ("output_layer.weight", "output_layer.weight"),
-    ]:
-        assert checkpointing._translate_fsdp_dtensor_fqn(name, layer_names) == expected
-
-
-def test_fsdp_dtensor_global_fqn_lookup():
-    chunks = []
-    for layer_number in (1, 5):
-        layer = TransformerLayer.__new__(TransformerLayer)
-        torch.nn.Module.__init__(layer)
-        layer.layer_number = layer_number
-        layer.weight = torch.nn.Parameter(torch.ones(1))
-        layer.tied_weight = layer.weight
-        chunk = torch.nn.Module()
-        chunk.module = torch.nn.Module()
-        chunk.module.decoder = torch.nn.Module()
-        chunk.module.decoder.layers = torch.nn.ModuleList([layer])
-        chunks.append(chunk)
-
-    config = SimpleNamespace(num_moe_experts=None)
-    lookup = checkpointing._build_fsdp_dtensor_global_fqn_lookup(config, chunks)
-    assert lookup.config is config
-    modules = dict(lookup.named_modules())
-    for chunk, layer_index in zip(chunks, (0, 4)):
-        layer = chunk.module.decoder.layers[0]
-        fqn = f"decoder.layers.{layer_index}"
-        assert lookup.get_parameter(f"{fqn}.weight") is layer.weight
-        assert lookup.get_parameter(f"module.{fqn}.weight") is layer.weight
-        assert lookup.get_parameter(f"{fqn}.tied_weight") is layer.weight
-        assert modules[fqn] is layer
-
-    chunks[1].module.decoder.layers[0].layer_number = 1
-    with pytest.raises(ValueError, match="Non-unique"):
-        checkpointing._build_fsdp_dtensor_global_fqn_lookup(config, chunks)
-
-
 def _fsdp_layer_chunk(layer_number):
     """One pipeline chunk whose local ``layers.0`` has global ``layer_number``."""
-    layer = TransformerLayer.__new__(TransformerLayer)
-    torch.nn.Module.__init__(layer)
+    layer = torch.nn.Module()
     layer.layer_number = layer_number
     layer.weight = torch.nn.Parameter(torch.ones(1))
     chunk = torch.nn.Module()
@@ -213,6 +151,29 @@ def _fsdp_layer_chunk(layer_number):
     return chunk
 
 
+def test_fsdp_dtensor_global_fqn_lookup():
+    chunks = [_fsdp_layer_chunk(1), _fsdp_layer_chunk(5)]
+    for chunk in chunks:
+        layer = chunk.module.decoder.layers[0]
+        layer.tied_weight = layer.weight
+
+    config = SimpleNamespace(num_moe_experts=None)
+    lookup = checkpointing._build_fsdp_dtensor_global_fqn_lookup(config, chunks)
+    assert lookup.config is config
+    modules = dict(lookup.named_modules())
+    parameters = dict(lookup.named_parameters())
+    for chunk, layer_index in zip(chunks, (0, 4)):
+        layer = chunk.module.decoder.layers[0]
+        fqn = f"decoder.layers.{layer_index}"
+        assert parameters[f"{fqn}.weight"] is layer.weight
+        assert parameters[f"{fqn}.tied_weight"] is layer.weight
+        assert modules[fqn] is layer
+
+    chunks[1].module.decoder.layers[0].layer_number = 1
+    with pytest.raises(ValueError, match="Non-unique"):
+        checkpointing._build_fsdp_dtensor_global_fqn_lookup(config, chunks)
+
+
 def _fsdp_preprocess_config():
     return SimpleNamespace(
         num_moe_experts=None,
@@ -221,58 +182,36 @@ def _fsdp_preprocess_config():
     )
 
 
-def test_preprocess_fsdp_dtensor_v1_keeps_chunk_local_names():
-    """v1 has no pipeline parallelism, so its chunk-local names stay as on main."""
-    chunk = _fsdp_layer_chunk(5)
-    weight = chunk.module.decoder.layers[0].weight
-    optimizer = SimpleNamespace(model_chunks=[chunk])
-    local_name = DistributedOptimizer._param_name(optimizer, weight)
-    assert local_name == "module.decoder.layers.0.weight"
-    exp_avg = torch.ones(1)
-    state_dict = {
-        "model": {local_name: weight},
-        "optimizer": {
-            "state": {local_name: {"exp_avg": exp_avg, "exp_avg_sq": torch.full((1,), 2.0)}},
-            "param_to_group_meta": {local_name: {"lr": 1e-4, "step": 3}},
-        },
-    }
-
-    processed = checkpointing.preprocess_fsdp_dtensor_state_dict(
-        _fsdp_preprocess_config(), state_dict, [chunk], megatron_fsdp_version=1
-    )
-
-    assert set(processed["optimizer"]["state"]) == {local_name}
-    assert processed["optimizer"]["state"][local_name]["exp_avg"] is exp_avg
-    assert processed["optimizer"]["param_to_group_meta"][local_name]["step"] == 3
-    assert set(processed["model"]) == {local_name}
-    assert state_dict["optimizer"]["state"][local_name]["exp_avg"] is exp_avg
-
-
-def test_preprocess_fsdp_dtensor_keeps_global_v2_optimizer_names():
-    """v2 names are already global, including the later virtual-pipeline chunk."""
+def test_preprocess_fsdp_dtensor_merges_chunk_names():
+    """A VPP rank's chunks are merged under the global names used across stages."""
     chunks = [_fsdp_layer_chunk(1), _fsdp_layer_chunk(5)]
     names = [
         get_global_unique_param_name(chunks, chunk.module.decoder.layers[0].weight)
         for chunk in chunks
     ]
     assert names == ["module.decoder.layers.0.weight", "module.decoder.layers.4.weight"]
+    weights = [chunk.module.decoder.layers[0].weight for chunk in chunks]
+    exp_avg = torch.ones(1)
     state_dict = {
-        "model0": {names[0]: chunks[0].module.decoder.layers[0].weight},
-        "model1": {"module.decoder.layers.0.weight": chunks[1].module.decoder.layers[0].weight},
+        "model0": {"decoder.layers.0.weight": weights[0]},
+        "model1": {"decoder.layers.0.weight": weights[1]},
         "optimizer": {
-            "state": {name: {"exp_avg": torch.ones(1)} for name in names},
+            "state": {name: {"exp_avg": exp_avg} for name in names},
             "param_to_group_meta": {name: {"lr": 1e-4, "step": 2} for name in names},
         },
     }
 
     processed = checkpointing.preprocess_fsdp_dtensor_state_dict(
-        _fsdp_preprocess_config(), state_dict, chunks, megatron_fsdp_version=2
+        _fsdp_preprocess_config(), state_dict, chunks
     )
 
+    assert set(processed["model"]) == {"decoder.layers.0.weight", "decoder.layers.4.weight"}
+    assert processed["model"]["decoder.layers.0.weight"] is weights[0]
+    assert processed["model"]["decoder.layers.4.weight"] is weights[1]
     assert set(processed["optimizer"]["state"]) == set(names)
     assert set(processed["optimizer"]["param_to_group_meta"]) == set(names)
-    assert processed["optimizer"]["param_to_group_meta"][names[1]]["step"] == 2
-    assert set(processed["model"]) == set(names)
+    assert processed["optimizer"]["state"][names[0]]["exp_avg"] is exp_avg
+    assert "model0" in state_dict
 
 
 def test_save_checkpoint_accepts_converter_config_without_ddp(monkeypatch):
