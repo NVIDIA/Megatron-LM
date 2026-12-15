@@ -5212,6 +5212,41 @@ def test_stop_word_matches_first_token_as_read_after_prompt(decoder):
     assert request.generated_tokens == []
 
 
+@pytest.mark.parametrize("one_step", [False, True], ids=["token-steps", "one-step"])
+@pytest.mark.parametrize("decoder", ["metaspace", "wordpiece"])
+def test_stop_word_matches_first_text_after_skipped_tokens(decoder, one_step):
+    """A stop word matches the first generated text as read after the prompt, after skipped tokens.
+
+    A special token, which decoding skips, comes first, so "world" still begins the text: these
+    decoders read it "world" there, but the HTTP response after the prompt "hello" returns
+    " world".
+    """
+    from megatron.core.inference.text_generation_server.dynamic_text_gen_server.incremental_detokenizer import (  # pylint: disable=line-too-long
+        detokenize_generated_tokens,
+    )
+
+    tokenizer = _huggingface_tokenizer(decoder)
+    huggingface_tokenizer = tokenizer._tokenizer.tokenizer
+    huggingface_tokenizer.add_special_tokens({"additional_special_tokens": ["<extra>"]})
+    special = huggingface_tokenizer.convert_tokens_to_ids("<extra>")
+    tokens = [special, 2]
+    assert detokenize_generated_tokens(tokenizer, [1], tokens) == " world"
+    engine = _stop_word_engine(detokenize=tokenizer.detokenize)
+    request, record = _stop_word_request(15, [" world"])
+
+    hits = []
+    for step in [tokens] if one_step else [[token] for token in tokens]:
+        request.generated_tokens.extend(step)
+        hit, _, _ = engine._check_stop_words_for_request_post_append(
+            request, record=record, num_new_tokens=len(step)
+        )
+        hits.append(hit)
+
+    assert hits[-1], "the stop word did not match the first generated text"
+    assert hits[:-1] == [False] * (len(hits) - 1)
+    assert request.generated_tokens == [special]
+
+
 def _skipped_special_token_output(num_special_tokens=20):
     """A tokenizer, and output "xab" with skipped special tokens between "a" and "b"."""
     tokenizer = _huggingface_tokenizer("byte-level")
@@ -5269,16 +5304,23 @@ def test_streaming_withholds_stop_word_start_across_skipped_special_tokens():
     assert sent == tokens[:1], f"the stream sent tokens a stop word may still remove: {sent}"
 
 
-def test_stop_word_strip_removes_first_byte_that_decoding_hides():
+@pytest.mark.parametrize(
+    "tokens,kept",
+    [([97, 195, 169], [97]), ([97, 195, 512, 169], [97]), ([97, 512, 195, 169], [97, 512])],
+    ids=["adjacent-bytes", "special-between-bytes", "special-before-character"],
+)
+def test_stop_word_strip_removes_first_byte_that_decoding_hides(tokens, kept):
     """A stripped stop word removes the token with its first byte, though decoding hides it.
 
     Megatron's byte-level tokenizer decodes an incomplete UTF-8 character to nothing, so the
-    tokens of "a" and of the first byte of "é" decode to "a" alone. The stop word "é" begins
-    in the second token, so only the first remains, and a stream never sends the second.
+    tokens of "a" and of the first byte of "é" (195) decode to "a" alone. The stop word "é"
+    begins in the token of that byte, so only the tokens before it remain, and a stream never
+    sends it. A registered special token (512), which decoding skips, may come between the
+    character's bytes, and then goes with them, or before them, and then remains.
     """
-    tokenizer = ByteLevelTokenizer()
-    tokens = list("aé".encode("utf-8"))
-    assert tokens == [97, 195, 169]
+    tokenizer = ByteLevelTokenizer(special_tokens=["<extra>"])
+    assert tokenizer.token_to_id("<extra>") == 512
+    assert tokenizer.ids_to_text(tokens) == "aé"
     engine = _stop_word_engine(detokenize=tokenizer.ids_to_text)
     engine._partial_emit_lengths = {}
     engine.socket_for_receiving_requests = mock.Mock()
@@ -5297,7 +5339,7 @@ def test_stop_word_strip_removes_first_byte_that_decoding_hides():
             break
 
     assert hit, "the stop word never matched the generated text"
-    assert request.generated_tokens == [97]
+    assert request.generated_tokens == kept
     sent = streamed.get(14, {"tokens": []})["tokens"]
     assert sent == request.generated_tokens[: len(sent)], f"the stream sent {sent}"
 

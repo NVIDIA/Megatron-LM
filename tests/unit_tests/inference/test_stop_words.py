@@ -22,6 +22,7 @@ from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
 )
+from megatron.core.tokenizers.text.libraries.bytelevel_tokenizer import ByteLevelTokenizer
 
 
 class MockDynamicInferenceRequest:
@@ -747,5 +748,72 @@ def test_postprocess_completion_and_deferred_stop(tokens, budget, expected, kept
         assert actual.generated_log_probs == [-1.0] * len(kept)
         assert actual.generated_length == len(kept)
         assert not engine.requests
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("keep_stop", [False, True], ids=["strip", "keep"])
+@pytest.mark.parametrize(
+    "detokenize",
+    [lambda ids: bytes(ids).decode("utf-8", errors="replace"), ByteLevelTokenizer().ids_to_text],
+    ids=["split-bytes-replaced", "split-bytes-dropped"],
+)
+def test_stop_word_ending_in_replacement_character_matches_at_token_limit(detokenize, keep_stop):
+    """A stop word that ends in U+FFFD matches when the token limit ends the output after it.
+
+    During generation a trailing replacement character may be a split character that the next
+    token completes, so a match there waits for that token; at the token limit none follows.
+    The stop word is U+FFFD, whose three UTF-8 bytes are the last three of four tokens. A
+    decoder shows an incomplete character as U+FFFD (as Hugging Face's byte-level decoder
+    does) or drops it (as Megatron's byte-level tokenizer does).
+    """
+    tokens = list("a\ufffd".encode("utf-8"))
+
+    async def run():
+        engine = _stop_metadata_engine()
+        engine.controller.tokenizer = SimpleNamespace(detokenize=detokenize)
+        engine.finished_request_count = 0
+        engine.evicted_request_count = 0
+        engine.track_generated_token_events = False
+        engine.num_speculative_tokens = 0
+        engine.stop_word_finished_request_ids = set()
+        engine.context = SimpleNamespace(
+            kv_block_allocator=object(),
+            remove_vlm_request_data=lambda _: None,
+            chunked_prefill_request_id=-1,
+        )
+        request = _stop_metadata_request([])
+        request.sampling_params.stop_words = ["\ufffd"]
+        request.sampling_params.detokenize_stop_sequence = keep_stop
+        request.sampling_params.num_tokens_to_generate = len(tokens)
+        request.sampling_params.return_log_probs = True
+        request.sampling_params.skip_prompt_log_probs = False
+        request.status = Status.ACTIVE_AND_GENERATING_TOKENS
+        request.add_event_add_engine()
+        future = asyncio.get_running_loop().create_future()
+        engine.requests = {
+            0: RequestEntry(
+                record=DynamicInferenceRequestRecord.from_request(request), future=future
+            )
+        }
+        for count, token in enumerate(tokens, start=1):
+            # The controller finishes the request at its token limit.
+            last = count == len(tokens)
+            active, completed = engine.post_process_requests(
+                request_ids=torch.tensor([0]),
+                finished_request_ids=torch.tensor([0] if last else [], dtype=torch.int64),
+                evict_request_ids=None,
+                step_time=0.0,
+                sample=torch.tensor([token]),
+                accepted_tokens=None,
+                log_probs=[[-1.0]],
+                consumed_chunked_prefill_request_id=-1,
+            )
+            assert active == ([] if last else [0])
+        kept = tokens if keep_stop else tokens[:1]
+        actual = future.result()
+        assert actual is completed[0]
+        assert (actual.finish_reason, actual.generated_tokens) == ("stop", kept)
+        assert actual.generated_log_probs == [-1.0] * len(kept)
 
     asyncio.run(run())

@@ -129,20 +129,23 @@ class StepPostProcessingMixin:
         Args:
             tokens: The tokens to decode.
             first: Whether ``tokens`` begin at the first generated token. A response reads
-                that token after the prompt, but some decoders read a text's first token
+                its first text after the prompt, but some decoders read a text's first token
                 differently: Llama 2 style (Metaspace) drops the space it starts with, and
                 WordPiece puts no space before it. So such tokens are decoded after a copy
-                of the first one, whose own text is then removed.
+                of the first one with text of its own (tokens before it, such as skipped
+                special tokens, have none), whose own text is then removed.
 
         Returns:
             The decoded text.
         """
         tokenizer = self.controller.tokenizer
-        lead = detokenize_tokens(tokenizer, tokens[:1], remove_EOD=False) if first else ""
-        if lead:
-            text = detokenize_tokens(tokenizer, tokens[:1] + tokens, remove_EOD=False)
-            if text.startswith(lead):
-                return text[len(lead) :]
+        for token in tokens if first else ():
+            lead = detokenize_tokens(tokenizer, [token], remove_EOD=False)
+            if lead:
+                text = detokenize_tokens(tokenizer, [token] + tokens, remove_EOD=False)
+                if text.startswith(lead):
+                    return text[len(lead) :]
+                break
         return detokenize_tokens(tokenizer, tokens, remove_EOD=False)
 
     def _stop_word_history(
@@ -188,6 +191,7 @@ class StepPostProcessingMixin:
         segments: List[DynamicInferenceRequest],
         step_tokens: List[int],
         num_appended: int = 0,
+        final: bool = False,
     ) -> Optional[Tuple[int, int]]:
         """Find the stop word that the current step completes earliest in the generated text.
 
@@ -202,6 +206,8 @@ class StepPostProcessingMixin:
             step_tokens: Tokens the current step produced.
             num_appended: How many of ``step_tokens`` already end the segments'
                 generated tokens.
+            final: Whether the output ends with ``step_tokens``, as when the request
+                finishes this step. No later token can then complete a split character.
 
         Returns:
             The zero-based position in ``step_tokens`` of the token that completes the stop
@@ -218,7 +224,7 @@ class StepPostProcessingMixin:
         )
         window = history + list(step_tokens)
         text = self._stop_word_text(window, first)
-        if text == history_text:
+        if text == history_text and not final:
             # The step adds no text (as skipped special tokens add none): no stop word ends in it.
             return None
         if not complete:
@@ -230,8 +236,8 @@ class StepPostProcessingMixin:
             window = history + list(step_tokens)
             text = self._stop_word_text(window, first)
         # A trailing replacement character may be a split character that a later token
-        # completes, so only the text before it is final.
-        final_text = text.rstrip("\ufffd")
+        # completes, so only the text before it is final, unless no token follows.
+        final_text = text if final else text.rstrip("\ufffd")
         history_final_text = history_text.rstrip("\ufffd")
         # The step can also rewrite the end of the earlier text, as when it completes a
         # character, so a match must end after the text both decodes share.
@@ -261,18 +267,23 @@ class StepPostProcessingMixin:
         while start_index > 0 and len(self._stop_word_text(window[:start_index], first)) > start:
             start_index -= 1
         # A decoder that drops an incomplete character (or trailing whitespace) hides the stop
-        # word's first bytes from the shorter prefix. A token before it that adds no text there,
-        # but without which the stop word's text changes, holds them.
+        # word's first bytes from the shorter prefix. Tokens before it that add no text there,
+        # such as those bytes and skipped special tokens, may hold them: the stop word begins
+        # at the first one without which its text changes.
         tail = self._stop_word_text(window[: end_index + 1], first)[start:]
         prefix_text = self._stop_word_text(window[:start_index], first)
+        hidden_start = start_index
         while (
-            start_index > 0
-            and self._stop_word_text(window[: start_index - 1], first) == prefix_text
-            and not self._stop_word_text(
-                window[: start_index - 1] + window[start_index : end_index + 1], first
-            ).endswith(tail)
+            hidden_start > 0
+            and self._stop_word_text(window[: hidden_start - 1], first) == prefix_text
         ):
-            start_index -= 1
+            hidden_start -= 1
+        for index in range(hidden_start, start_index):
+            if not self._stop_word_text(
+                window[:index] + window[index + 1 : end_index + 1], first
+            ).endswith(tail):
+                start_index = index
+                break
         return end_index - first_step_index, end_index - start_index + 1
 
     def _stop_word_holdback(self, segments: List[DynamicInferenceRequest]) -> int:
@@ -595,6 +606,7 @@ class StepPostProcessingMixin:
                         request,
                         record=self.requests[request_id].record,
                         num_new_tokens=num_new_tokens,
+                        final=request_id in finished_request_ids or eos_mid_block_hit,
                     )
                 )
 
@@ -1092,6 +1104,7 @@ class StepPostProcessingMixin:
         *,
         record: Optional[DynamicInferenceRequestRecord] = None,
         num_new_tokens: Optional[int] = None,
+        final: bool = False,
     ) -> Tuple[bool, int, int]:
         """Check if a request should stop due to stop words (after token is appended).
 
@@ -1118,6 +1131,8 @@ class StepPostProcessingMixin:
             num_new_tokens: Number of tokens appended in the current step. The
                 returned trim count is limited to these tokens so the caller can
                 trim pending log-probability results without deleting prompt data.
+            final: Whether the request finishes this step, so that no token follows
+                the ones appended.
 
         Returns:
             Tuple of (stop_word_hit, num_new_tokens_trimmed,
@@ -1188,7 +1203,11 @@ class StepPostProcessingMixin:
 
         # Search every endpoint produced in this step before mutating state.
         matched_stop = self._find_stop_word_match(
-            request.sampling_params.stop_words, segments, step_tokens, num_appended=len(step_tokens)
+            request.sampling_params.stop_words,
+            segments,
+            step_tokens,
+            num_appended=len(step_tokens),
+            final=final,
         )
         if matched_stop is None:
             return False, 0, 0
