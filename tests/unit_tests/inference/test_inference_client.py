@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import asyncio
+import logging
 from unittest.mock import MagicMock, patch
 
 import msgpack
@@ -599,7 +600,7 @@ async def test_abort_request_ignores_a_request_with_no_local_state(finish_reques
     fake_socket.send.assert_not_called()
 
 
-async def test_abort_request_and_wait_retries_after_failed_send():
+async def test_abort_request_and_wait_retries_after_failed_send(caplog):
     """A failed abort send must not leave a waiter that blocks the retry.
 
     Regression for https://github.com/NVIDIA/Megatron-LM/issues/10708.
@@ -609,8 +610,13 @@ async def test_abort_request_and_wait_retries_after_failed_send():
         request_id, future = client.add_request_with_id([1, 2], SamplingParams())
         socket.send.side_effect = [zmq.Again(), None]
 
-        with pytest.raises(zmq.Again):
-            client.abort_request_and_wait(request_id)
+        with caplog.at_level(logging.WARNING, logger="megatron.core.inference.inference_client"):
+            with pytest.raises(zmq.Again):
+                client.abort_request_and_wait(request_id)
+        failed = [r for r in caplog.records if "Failed to send abort" in r.getMessage()]
+        assert len(failed) == 1
+        assert str(request_id) in failed[0].getMessage()
+        assert failed[0].exc_info is not None and failed[0].exc_info[0] is zmq.Again
         assert request_id not in client.aborted_request_ids
         assert request_id not in client.abort_futures
 

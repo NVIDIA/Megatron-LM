@@ -460,6 +460,11 @@ class InferenceClient:
             try:
                 self._send_abort(request_id)
             except Exception:
+                logger.warning(
+                    "Failed to send abort for request %s; a retry will resend it",
+                    request_id,
+                    exc_info=True,
+                )
                 # The abort never left the client. Drop this waiter so a retry
                 # with the same ID sends the abort again instead of returning a
                 # future that nothing will resolve.
