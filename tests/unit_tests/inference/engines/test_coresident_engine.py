@@ -302,6 +302,15 @@ def test_coresident_engine_matches_native_across_refit_and_rebuilds(
     assert not _prefill_running()
     assert torch.cuda.current_stream() == torch.cuda.default_stream()
     _refit(model, rebind=kv_mode == KVCacheManagementMode.RECOMPUTE)
+    if model_type == "hybrid":
+        # Refit refreshes the decode model only. The prefill graphs must see
+        # the updated derived weights even when no parameters were rebound.
+        mixer = model.decoder.layers[0].mixer
+        mixer.A_log.add_(0.5)
+        mixer.refresh_cache()
+        prefill_cache = copied.mixer._inference_cache
+        assert prefill_cache.A_neg_exp is mixer._inference_cache.A_neg_exp
+        torch.testing.assert_close(prefill_cache.A_neg_exp, -mixer.A_log.float().exp())
     engine.resume()
     assert engine._worker.model.output_layer.weight is model.output_layer.weight
     second = _generate(engine, prompts, tokens=6, first_id=len(prompts))
@@ -331,6 +340,37 @@ def test_coresident_engine_evicts_and_reprefills(coresident_env):
     _generate(engine, prompts, tokens=500)
     assert engine.evicted_request_count > 0
     _shutdown(engine)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
+def test_full_prompt_pages_leave_room_for_decode(coresident_env):
+    """Two full-page prompts must not consume the last page needed to start decode."""
+    engine = _engine(_model("transformer"), "transformer")
+    allocator = engine.context.kv_block_allocator
+    held = allocator.allocate_memory_blocks(allocator.pool_avail - 2)
+    try:
+        params = SamplingParams(num_tokens_to_generate=2, termination_id=-1, top_k=1)
+        size = engine.context.block_size_tokens
+        futures = [
+            engine.add_request(i, torch.randint(1, VOCAB, (size,)).tolist(), params)
+            for i in range(2)
+        ]
+        for _ in range(20):
+            if all(future.done() for future in futures):
+                break
+            engine.step_modern()
+        assert all(future.done() for future in futures), (
+            len(engine._prefilled),
+            allocator.get_allocatable_count(),
+            engine.context.total_request_count,
+        )
+        for future in futures:
+            assert future.result().status == Status.COMPLETED
+            assert len(future.result().generated_tokens) == 2
+    finally:
+        allocator.release_memory_blocks(held)
+        _shutdown(engine)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
@@ -510,18 +550,24 @@ def test_coresident_engine_constructed_suspended(coresident_env):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @torch.inference_mode()
-def test_shutdown_after_prefill_startup_failure(coresident_env, monkeypatch):
-    """A failed executor build leaves no outstanding round for shutdown to drain."""
+def test_retry_after_prefill_startup_failure(coresident_env, monkeypatch):
+    """A failed executor build returns the thread to its caller and allows a fresh resume."""
     engine = _engine(_model("transformer"), "transformer", start_suspended=True)
 
     def fail(self, context):
         raise MemoryError("executor build failed")
 
-    monkeypatch.setattr(type(engine._worker), "_build_executor", fail)
-    with pytest.raises(MemoryError, match="executor build failed"):
-        engine.resume()
-    # Check before shutdown so a regression fails here instead of hanging the suite.
+    previous_barriers = SymmetricMemoryManager.decoupled_barriers()
+    with monkeypatch.context() as patch:
+        patch.setattr(type(engine._worker), "_build_executor", fail)
+        with pytest.raises(MemoryError, match="executor build failed"):
+            engine.resume()
     assert engine._rounds is None
+    assert engine.state == EngineState.SUSPENDED
+    assert torch.cuda.current_stream() == torch.cuda.default_stream()
+    assert SymmetricMemoryManager.decoupled_barriers() == previous_barriers
+    engine.resume()
+    _generate(engine, [torch.randint(1, VOCAB, (50,)).tolist()], tokens=3)
     _shutdown(engine)
     engine_ref = weakref.ref(engine)
     del engine

@@ -4067,7 +4067,11 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         )
 
     def check_availability(
-        self, req: DynamicInferenceRequest, prefill_chunk_length: Optional[int] = None
+        self,
+        req: DynamicInferenceRequest,
+        prefill_chunk_length: Optional[int] = None,
+        *,
+        reserved_blocks: int = 0,
     ) -> Tuple[bool, bool, bool]:
         """
         Check if the request can be added to the context.
@@ -4076,6 +4080,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             req (DynamicInferenceRequest): Request to check.
             prefill_chunk_length (Optional[int]): Prompt tokens in the chunk to admit.
                 Defaults to the whole remaining prompt.
+            reserved_blocks: KV pages to leave available for decode after pinning prefix hits.
         """
         request_can_be_added = (
             self.total_request_count < self.max_requests and self.paused_request_count == 0
@@ -4123,7 +4128,7 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
                 (self.kv_block_allocator.pc_state.block_ref_counts[matched_tensor] == 0).sum()
             )
         kv_cache_available = self.kv_block_allocator.is_memory_available(
-            num_blocks_from_pool, potential_matched_count=potential_matched_count
+            num_blocks_from_pool + reserved_blocks, potential_matched_count=potential_matched_count
         )
         return request_can_be_added, request_tokens_can_be_added, kv_cache_available
 
@@ -4166,6 +4171,8 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self, req: DynamicInferenceRequest, prefill_chunk_length: int
     ) -> PlannedPrefill:
         """Match a chunk against the prefix cache, pin the matched blocks and allocate the rest."""
+        if self._shared_cache is not None:
+            raise ValueError("Only the cache owner can allocate prefill blocks")
         match = self._compute_prefix_match(req, prefill_chunk_length, record_mamba_match=True)
         matched_block_ids = match.matched_block_ids
         num_blocks_from_pool = match.num_blocks_from_pool

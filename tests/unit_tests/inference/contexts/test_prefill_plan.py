@@ -101,21 +101,21 @@ class TestPrefillPlan(PrefixCachingTestBase):
         # Commit a cached recurrent state for the second block, as a prefill would.
         allocator = planner.mamba_slot_allocator
         block = first_plan.new_block_ids[1].item()
-        slot = allocator.allocate_slots_batch([block])[0]
-        allocator.conv_states[:, slot] = 3.0
-        allocator.ssm_states[:, slot] = 5.0
-        block_hash = planner.kv_block_allocator.pc_state.block_hashes[block].item()
-        allocator.register_block_hashes_batch([block], [block_hash])
+        conv = torch.full_like(allocator.conv_states[:, :1], 3.0)
+        ssm = torch.full_like(allocator.ssm_states[:, :1], 5.0)
+        allocator.commit_states([block], [0], [], [], ssm, conv)
+        slot = allocator.block_to_slot[block].item()
+        assert slot >= 0
 
         plan = planner.plan_prefill(self._req(planner, prompt.clone(), 2))
         assert plan.restore_slot == slot
         assert plan.match.prefix_skip_tokens == bs * 2
 
         # The placing context restores from the planner's cache into the planned slot.
-        shared = self._hybrid_ctx()
         arenas = planner.inference_state_tensors()
-        shared.mamba_slot_allocator.conv_states = arenas["mamba_cache_conv_states"]
-        shared.mamba_slot_allocator.ssm_states = arenas["mamba_cache_ssm_states"]
+        shared = self._hybrid_ctx(shared_cache=arenas)
+        for name, tensor in shared.inference_state_tensors().items():
+            assert tensor.data_ptr() == arenas[name].data_ptr()
         shared.add_request(self._req(shared, prompt.clone(), 2), plan=plan)
         assert shared._pending_mamba_slot_restores == [(slot, plan.mamba_idx)]
         shared._execute_pending_mamba_ops()
@@ -131,6 +131,25 @@ class TestPrefillPlan(PrefixCachingTestBase):
         ctx.release_prefill_plan(plan)
         assert ctx.kv_block_allocator.pool_avail == pool
         assert ctx.mamba_metadata.mamba_state_free_slot_count == slots
+
+    def test_placement_uses_planned_chunk_length(self):
+        planner = self._ctx(enable_chunked_prefill=True)
+        planner.memory_buffer.flatten()[0] = 42
+        placer = self._ctx(
+            enable_chunked_prefill=True, shared_cache=planner.inference_state_tensors()
+        )
+        assert placer.memory_buffer.flatten()[0].item() == 42
+        bs = planner.block_size_tokens
+        prompt = self._prompt(bs * 3)
+        plan = planner.plan_prefill(self._req(planner, prompt.clone()), bs)
+        req = self._req(placer, prompt.clone())
+        with pytest.raises(ValueError, match="cache owner"):
+            placer.add_request(req)
+        with pytest.raises(ValueError, match="Chunk length"):
+            placer.add_request(req, bs * 2, plan=plan)
+        assert placer.total_request_count == 0
+        placer.add_request(req, plan=plan)
+        assert placer.active_token_count == bs
 
     def test_chunked_prompt_plans_and_places_each_chunk(self):
         planner = self._hybrid_ctx()

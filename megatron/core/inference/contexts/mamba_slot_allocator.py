@@ -92,7 +92,12 @@ class MambaSlotAllocator:
             return torch.zeros(shape, dtype=dtype, device=device)
         # The owner sets the slot count. A sharing context only uses the slots it is given,
         # so its own slot count may differ.
-        if shared.shape[0] != shape[0] or shared.shape[2:] != shape[2:] or shared.dtype != dtype:
+        if (
+            shared.shape[0] != shape[0]
+            or shared.shape[2:] != shape[2:]
+            or shared.dtype != dtype
+            or shared.device != torch.device(device)
+        ):
             raise ValueError("Incompatible shared Mamba prefix-cache buffer")
         return shared
 

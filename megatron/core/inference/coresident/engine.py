@@ -271,12 +271,19 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         if self.state not in (EngineState.SUSPENDED, EngineState.SUSPENDING):
             return
         self._use_stream()
-        super().resume()
-        # Weights change only while suspended, since refit happens between `suspend()` and
-        # `resume()`. Pick up the refit after `super().resume()`, because the experts'
-        # derived state needs inference to be active again.
-        self._worker.refit()
-        self._start_prefill()
+        try:
+            super().resume()
+            # Refit after inference has restored the experts' derived state.
+            self._worker.refit()
+            self._start_prefill()
+        except BaseException:
+            # A standalone engine may retry resume. A coordinator owns state transitions
+            # across ranks, so a failed rank must not initiate collective cleanup alone.
+            if self.use_coordinator or self.state != EngineState.RUNNING:
+                self._leave_stream()
+            else:
+                self.suspend()
+            raise
 
     async def shutdown(self):
         """Stop and free the prefill worker, then shut down the engine.
@@ -525,16 +532,22 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             # paused for memory, and any chunk needs pages beyond the decode reserve. The
             # token check is ignored: it is for the decode step, and prefill has its own.
             continuing = request.request_id in self._chunked
-            can_add, _, kv_available = context.check_availability(request, chunk)
+            # Leave a page per decode, including prompts about to enter decode. If
+            # a wave fills the pool with block-aligned prompts, no request can admit
+            # its first token to free those pages. Count prefix pins in the same check.
+            reserve = context.total_request_count + len(self._prefilled) + len(prompts)
+            if (
+                chunk == request.remaining_prompt_length
+                and request.sampling_params.num_tokens_to_generate > 1
+            ):
+                reserve += additional_decode_blocks(
+                    len(request.prompt_tokens), 1, context.block_size_tokens
+                )
+            can_add, _, kv_available = context.check_availability(
+                request, chunk, reserved_blocks=reserve
+            )
             if not kv_available or not (continuing or can_add):
                 break
-            if not continuing:
-                # A planned prompt holds its pages until it joins the decode batch. Keep one
-                # free page per running request so decodes are not evicted to make room.
-                allocator = context.kv_block_allocator
-                needed = context._compute_prefix_match(request, chunk).num_blocks_from_pool
-                if allocator.get_allocatable_count() < needed + context.total_request_count:
-                    break
             prior, mamba_idx = self._chunked.get(request.request_id, ([], None))
             start = request.finished_chunk_token_count
             matched_prefix_blocks = request.num_matched_prefix_blocks
