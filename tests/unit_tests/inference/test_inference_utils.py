@@ -41,7 +41,7 @@ def _lm_head(head_cls, params_dtype):
 class _FakeMoELayer(torch.nn.Module):
     """Stands in for `MoELayer`, with what the MoE layer cache's users read and set."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self._inference_token_dispatcher = SimpleNamespace(_runs_metadata_sync=True)
         self.token_dispatcher = SimpleNamespace(drop_and_pad=False)
@@ -50,7 +50,7 @@ class _FakeMoELayer(torch.nn.Module):
 
 
 class _FakeMoEModel(torch.nn.Module):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.config = SimpleNamespace()
         self.layers = torch.nn.ModuleList([_FakeMoELayer(), _FakeMoELayer()])
