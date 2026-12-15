@@ -520,6 +520,8 @@ class TestSharedExperts:
         """
         Tests that the MoELayer with and without shared expert overlap produce
         identical outputs and gradients.
+
+        The TP=2, EP=4 case checks BF16 output parity before either backward pass.
         """
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=tp_size, expert_model_parallel_size=ep_size

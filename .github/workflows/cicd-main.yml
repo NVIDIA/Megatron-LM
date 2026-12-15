@@ -274,9 +274,9 @@ jobs:
           DISPATCH_LARGE_UNIT_TESTS: ${{ inputs.run_large_unit_tests }}
           FORCE_RUN_ALL: ${{ needs.pre-flight.outputs.force_run_all }}
           ENABLE_SELECTIVE_UNIT_TESTS: ${{ vars.ENABLE_SELECTIVE_UNIT_TESTS }}
-          H100_TRAFFIC_MODE: ${{ env.H100_RUNNER_TRAFFIC_MODE }}
+          H100_TRAFFIC_MODE: aws
           # Each cloud accepts a login or a list of logins, e.g. {"gcp":["alice"],"aws":"bob"}.
-          H100_RUNNER_USER_OVERRIDES: ${{ vars.H100_RUNNER_USER_OVERRIDES }}
+          H100_RUNNER_USER_OVERRIDES: '{}'
           PR_AUTHOR: ${{ fromJSON(steps.get-pr-info.outputs.pr-info || '{}').user.login }}
           PREFLIGHT_IS_MEMBER: ${{ needs.pre-flight.outputs.is_member }}
           IS_PR: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') }}
@@ -484,6 +484,11 @@ jobs:
             && "$HAS_LTS" != "true" ]]; then
             UNIT_TESTMON_ELIGIBLE=true
           fi
+
+          # Diagnostic draft: run only the H100 MoE bucket on current main.
+          RUN_H100_FUNCTIONAL=false
+          RUN_FUNCTIONAL=false
+          RUN_NEMO_RL=false
 
           echo "merge_queue_jobs=$MERGE_QUEUE_JOBS" | tee -a $GITHUB_OUTPUT
           echo "scope=$SCOPE"                   | tee -a $GITHUB_OUTPUT
@@ -965,7 +970,7 @@ jobs:
           # constant mode field, adding an entry with no bucket. jq builds none. A product with
           # `shards: N` becomes N entries with shard "K/N" (.github/scripts/unit_test_buckets.jq,
           # saved before the restore).
-          yq -o json . tests/test_utils/recipes/h100/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; [.products[] | select(.testmon != false) | unit_test_entries] + [.products[] | select(.testmon == false) | unit_test_entries + {"mode": "testmon-disabled"}] | sort_by(.model, .test_case)' > unit-tests.json
+          yq -o json . tests/test_utils/recipes/h100/unit-tests.yaml | jq -c -L "$RUNNER_TEMP" 'include "unit_test_buckets"; [.products[] | select(.testmon != false) | unit_test_entries] + [.products[] | select(.testmon == false) | unit_test_entries + {"mode": "testmon-disabled"}] | map(select(.bucket == "tests/unit_tests/transformer/moe/**/*.py")) | sort_by(.model, .test_case)' > unit-tests.json
           echo "unit-tests=$(cat unit-tests.json)" | tee -a $GITHUB_OUTPUT
 
   cicd-unit-tests-latest:
@@ -1014,7 +1019,9 @@ jobs:
       - configure
       - cicd-wait-in-queue
       - cicd-container-build
+    # Diagnostic draft: keep GPU execution limited to the H100 MoE bucket.
     if: |
+      false &&
       needs.pre-flight.result != 'cancelled'
       && needs.configure.result != 'cancelled'
       && needs.cicd-wait-in-queue.result != 'cancelled'
@@ -1047,7 +1054,9 @@ jobs:
       - cicd-container-build
       - cicd-parse-unit-tests-large
     name: Large unit tests (H100)
+    # Diagnostic draft: keep GPU execution limited to the H100 MoE bucket.
     if: |
+      false &&
       needs.is-not-external-contributor.result != 'cancelled'
       && needs.pre-flight.result != 'cancelled'
       && needs.configure.result != 'cancelled'
@@ -1081,7 +1090,9 @@ jobs:
       - configure
       - cicd-wait-in-queue
       - cicd-container-build
+    # Diagnostic draft: keep GPU execution limited to the H100 MoE bucket.
     if: |
+      false &&
       needs.pre-flight.result != 'cancelled'
       && needs.configure.result != 'cancelled'
       && needs.cicd-wait-in-queue.result != 'cancelled'
@@ -1130,7 +1141,9 @@ jobs:
       - cicd-container-build
       - cicd-parse-unit-tests-gb200
     name: Unit tests (GB200)
+    # Diagnostic draft: keep GPU execution limited to the H100 MoE bucket.
     if: |
+      false &&
       needs.is-not-external-contributor.result != 'cancelled'
       && needs.pre-flight.result != 'cancelled'
       && needs.configure.result != 'cancelled'
@@ -1178,7 +1191,9 @@ jobs:
       - cicd-wait-in-queue
       - cicd-container-build
       - cicd-unit-tests-latest
+    # Diagnostic draft: keep GPU execution limited to the H100 MoE bucket.
     if: |
+      false &&
       needs.pre-flight.result != 'cancelled'
       && needs.configure.result != 'cancelled'
       && needs.cicd-wait-in-queue.result != 'cancelled'
@@ -1469,7 +1484,7 @@ jobs:
           FORCE_RUN_ALL: ${{ needs.pre-flight.outputs.force_run_all }}
           RUN_H100_FUNCTIONAL: ${{ needs.configure.outputs.run_h100_functional }}
           GB200_SHOULD_RUN: ${{ needs.cicd-integration-gate.outputs.should_run_gb200 }}
-          ENABLE_GB200_TESTING: ${{ vars.ENABLE_GB200_TESTING }}
+          ENABLE_GB200_TESTING: "false"
           UNIT_RESULT: ${{ needs.cicd-unit-tests-latest.result }}
           UNIT_GB200_RESULT: ${{ needs.cicd-unit-tests-latest-gb200.result }}
           H100_RESULT: ${{ needs.cicd-integration-tests-latest-h100.result }}
