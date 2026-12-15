@@ -418,12 +418,13 @@ class Nemotron3Bridge(MegatronModelBridge):
     @classmethod
     def megatron_to_hf_config(cls, provider) -> dict:
         hf_cfg = super().megatron_to_hf_config(provider)
-        # Clean hybrid_override_pattern: strip pipeline-parallel delimiters, split out
-        # unified MTP patterns, and validate the HF-facing layer symbols.
+        # Clean hybrid_override_pattern: strip pipeline-parallel delimiters and EP-overlap
+        # group brackets (scheduling-only syntax), split out unified MTP patterns, and
+        # validate the HF-facing layer symbols.
         pattern = hf_cfg.pop("hybrid_override_pattern", None)
         if pattern:
             pattern_parts = pattern.split("/")
-            clean_pattern = pattern_parts[0].replace("|", "")
+            clean_pattern = pattern_parts[0].translate(str.maketrans("", "", "|[]"))
             mtp_patterns = [part for part in pattern_parts[1:] if part]
             valid_chars = {"M", "E", "*", "-"}
 

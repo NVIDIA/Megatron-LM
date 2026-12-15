@@ -1,12 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import argparse
 import logging
 import math
 import os
 import warnings
 from copy import deepcopy
 from dataclasses import MISSING, dataclass, field, fields
-from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union
+from typing import Any, Callable, Dict, List, Literal, Optional, Self, Tuple, Union, cast
 
 import torch
 import torch.nn.functional as F
@@ -944,7 +945,8 @@ class TransformerConfig(ModelParallelConfig):
     moe_shared_expert_glu_interleave_size: Optional[int] = None
     """When set, GLU activations in the shared expert MLP will use a block
     interleaved format. This is only effective when
-    use_grouped_gemm_for_shared_expert is set.
+    use_grouped_gemm_for_shared_expert is set. Leave unset for canonical gate/up
+    weights, including GTP and Megatron FSDP grouped-GEMM execution.
     Requires BF16 or FP16 model parameters when GLU is enabled.
     """
     moe_shortcut_connection: bool = False
@@ -1137,9 +1139,17 @@ class TransformerConfig(ModelParallelConfig):
     Required when ``moe_num_hash_layers > 0``."""
 
     use_grouped_gemm_for_dense_mlp: bool = False
-    """Use GroupedLinear(num_groups=1) for dense MLP to trigger the
-    ForwardGroupedMLP_CuTeGEMMSwiGLU_MXFP8 fusion on SM100+ with MXFP8 recipe.
-    Requires ``use_te_op_fuser=True`` and SwiGLU activation.
+    """Use GroupedLinear(num_groups=1) for dense MLP.
+    Supports cuDNN BF16, MXFP8, and NVFP4 fusion on SM100+ with the matching TE/frontend.
+    Requires ``use_transformer_engine_op_fuser=True`` and SwiGLU activation.
+    """
+
+    mlp_glu_interleave_size: Optional[int] = None
+    """FC1 weight layout for the dense grouped MLP at tensor-parallel size 1.
+    None uses contiguous gate/up halves; 32 uses interleaved blocks of 32 rows.
+    Model parameters and optimizer state use the selected layout, like routed/shared experts.
+    Only effective with ``use_grouped_gemm_for_dense_mlp=True`` and the Transformer Engine
+    op fuser. TP>1 keeps the ordinary dense MLP implementation and contiguous gate/up layout.
     """
 
     moe_grouped_gemm: bool = True
@@ -1161,7 +1171,8 @@ class TransformerConfig(ModelParallelConfig):
     moe_single_grouped_weight: bool = False
     """When using TE GroupedLinear for MoE experts, store expert weights as a single grouped
     parameter via Transformer Engine's `GroupedTensor`. Requires ``moe_grouped_gemm=True`` and
-    ``moe_use_grouped_tensor=True``.
+    ``moe_use_grouped_tensor=True``. GTP weight sharding and Megatron FSDP require
+    separate per-expert parameters instead.
     """
 
     moe_single_grouped_bias: bool = False
@@ -1349,8 +1360,10 @@ class TransformerConfig(ModelParallelConfig):
     block interleaved format. Instead of interpreting the input tensor
     as a concatenation of gates and linear units, it will be
     interpreted as alternating blocks of gates and linear units.
-    This data format is experimental and primarily intended to enable
-    advanced fused kernels. Requires BF16 or FP16 model parameters when GLU is enabled."""
+    Leave unset for canonical gate/up weights; matching Transformer Engine and cuDNN
+    frontend versions fuse this layout without checkpoint permutations. GTP and Megatron
+    FSDP use canonical weights with separate per-expert parameters. The interleaved layout
+    requires BF16 or FP16 model parameters when GLU is enabled."""
 
     moe_expert_rank_capacity_factor: Optional[float] = None
     """moe_expert_rank_capacity_factor (float): The capacity factor for each expert rank, i.e. the
@@ -1382,11 +1395,24 @@ class TransformerConfig(ModelParallelConfig):
     linear_cp_mode: Literal["headwise", "chunkwise"] = "headwise"
     """Context-parallel algorithm for recurrent and linear-attention layers."""
 
-    linear_cp_layout: CPLayout = "zigzag"
-    """CP layout for linear-attention layers."""
+    linear_attention_cp_layout: Literal["auto", "contiguous", "zigzag"] = "auto"
+    """Linear/recurrent compute layout. Auto resolves from linear_cp_mode during config setup."""
 
-    attention_cp_layout: CPLayout = "zigzag"
-    """CP layout for softmax-attention layers."""
+    attention_cp_layout: Literal["auto", "contiguous", "zigzag"] = "auto"
+    """Attention compute layout. Auto uses the selected attention variant's default."""
+
+    global_cp_layout: Literal["auto", "contiguous", "zigzag"] = "auto"
+    """Default CP layout for parts without a separate layout policy.
+
+    Auto follows the resolved linear layout, without scanning layers. Compute-layout auto
+    values resolve from their own rules; they do not inherit this field.
+    """
+
+    linear_cp_layout: CPLayout | None = None
+    """Compatibility alias for linear_attention_cp_layout; not an independent setting."""
+
+    cp_partition_mode: CPLayout | None = None
+    """Compatibility alias for a concrete global_cp_layout. Layer-run auto is removed."""
 
     ##################
     # Cuda Graphs
@@ -1412,6 +1438,13 @@ class TransformerConfig(ModelParallelConfig):
     """Number of warmup steps for CUDA graphs. Note: GTP (``gtp_weight_remat_size > 1``) forces a
     minimum of 2 per-graph warmup steps regardless of this value, because the first warmup builds
     the weight-prefetch chain and the second exercises the prefetch path before capture."""
+
+    cuda_graph_capture_eval: bool = False
+    """For cuda_graph_impl "local" only. When training graphs are captured, also capture one
+    forward-only graph per training input signature for eval-mode calls without autograd, such as
+    validation. Training graphs are never replayed in eval mode, so without this option those calls
+    run eagerly after capture. Megatron training enables it when validation runs during training
+    or when rl_training_cuda_graphs is set."""
 
     cuda_graph_pair_hybrid_layers: bool = False
     """With cuda_graph_impl="transformer_engine", capture each Hybrid mixer layer and the MoE or
@@ -1781,6 +1814,9 @@ class TransformerConfig(ModelParallelConfig):
     """The number of heads used in Mamba layers.
     If None, the number of heads will be hidden_size * expand // mamba_head_dim."""
 
+    gdp_batch_invariant_block_size: int = 16
+    """Canonical GDP block size in internal updates, shared by training and inference."""
+
     gdp_num_householder: int = 3
     """The number of Householder reflections used in Gated Delta Product layers."""
 
@@ -1919,6 +1955,21 @@ class TransformerConfig(ModelParallelConfig):
     Same sign convention as moe_paged_stash_buffer_size_factor_cuda: positive = avg-based,
     negative = actual-max; scale = abs(factor)."""
 
+    moe_paged_stash_page_copy: Optional[bool] = field(
+        default=None,
+        metadata={
+            "argparse_meta": {
+                "action": argparse.BooleanOptionalAction,
+                "arg_names": ["--moe-paged-stash-page-copy"],
+            }
+        },
+    )
+    """Kernels the paged stash uses to copy activations. The page kernels copy a page in
+    contiguous chunks; the row kernels copy one row at a time. Results are bit-identical.
+    None (default) selects by row width: the page kernels when one chunk of a page holds more
+    than 4 rows (narrow rows such as scales and router probs; there they are up to 9x faster),
+    else the row kernels. True or False forces the page or the row kernels."""
+
     fine_grained_offloading_max_inflight_offloads: Optional[int] = None
     """Per fine-grained offloading group name, max number of inflight offloads for that name not
     yet joined on the main stream (wait_event on D2H). The same cap applies to every name (e.g.,
@@ -1977,9 +2028,38 @@ class TransformerConfig(ModelParallelConfig):
         return new_config
 
     def _validate_cp_layouts(self) -> None:
-        """Validate context-parallel layout settings."""
-        if self.linear_cp_mode == "chunkwise" and self.linear_cp_layout != "contiguous":
-            raise ValueError("linear_cp_mode='chunkwise' requires linear_cp_layout='contiguous'.")
+        """Resolve defaults once, before model construction; preserve explicit compute layouts."""
+        if self.linear_cp_mode not in ("headwise", "chunkwise"):
+            raise ValueError(f"Unsupported linear_cp_mode: {self.linear_cp_mode!r}")
+        for alias, target in (
+            ("linear_cp_layout", "linear_attention_cp_layout"),
+            ("cp_partition_mode", "global_cp_layout"),
+        ):
+            value = getattr(self, alias)
+            if value is not None:
+                if value not in ("contiguous", "zigzag"):
+                    raise ValueError(f"{alias} only accepts a concrete layout; use {target}=auto")
+                if getattr(self, target) not in ("auto", value):
+                    raise ValueError(f"Conflicting {alias} and {target}")
+                setattr(self, target, value)
+        defaults = {
+            "linear_attention_cp_layout": (
+                "contiguous" if self.linear_cp_mode == "chunkwise" else "zigzag"
+            ),
+            "attention_cp_layout": (
+                "contiguous" if self.experimental_attention_variant == "dsv4_hybrid" else "zigzag"
+            ),
+        }
+        for name in (*defaults, "global_cp_layout"):
+            value = getattr(self, name)
+            if value == "auto":
+                value = defaults.get(name, self.linear_attention_cp_layout)
+                setattr(self, name, value)
+            elif value not in ("contiguous", "zigzag"):
+                raise ValueError(f"Unsupported {name}: {value!r}")
+        # Normalize aliases too, so serialization/reconstruction retains concrete values.
+        self.linear_cp_layout = cast(CPLayout, self.linear_attention_cp_layout)
+        self.cp_partition_mode = cast(CPLayout, self.global_cp_layout)
         if (
             self.attention_cp_layout == "contiguous"
             and self.experimental_attention_variant != "dsv4_hybrid"
@@ -1991,7 +2071,10 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError("Contiguous attention CP does not support dynamic CP.")
         if (
             self.context_parallel_size > 1
-            and self.linear_cp_layout != self.attention_cp_layout
+            and any(
+                layout != self.global_cp_layout
+                for layout in (self.linear_attention_cp_layout, self.attention_cp_layout)
+            )
             and self.sequence_parallel
             and self.tensor_model_parallel_size > 1
             and self.tensor_model_parallel_size % 2 != 0
@@ -2238,6 +2321,9 @@ class TransformerConfig(ModelParallelConfig):
                 f"Only one of self.fp16: {self.fp16} and self.bf16 {self.bf16} should be True."
             )
 
+        if self.gdp_batch_invariant_block_size not in (16, 32):
+            raise ValueError("gdp_batch_invariant_block_size must be 16 or 32")
+
         if self.gdp_num_householder < 1:
             raise ValueError(
                 f"gdp_num_householder must be positive, got {self.gdp_num_householder}."
@@ -2353,7 +2439,9 @@ class TransformerConfig(ModelParallelConfig):
             )
 
             # Check tensor parallelism compatibility
-            tp_cp_size = self.tensor_model_parallel_size * self.context_parallel_size
+            tp_cp_size = self.tensor_model_parallel_size * (
+                self.context_parallel_size if self.linear_cp_mode == "headwise" else 1
+            )
             assert self.linear_num_key_heads % tp_cp_size == 0, (
                 f"{self.linear_num_key_heads=} must be a multiple of "
                 f"({self.tensor_model_parallel_size=} * {self.context_parallel_size=})."
@@ -2875,6 +2963,11 @@ class TransformerConfig(ModelParallelConfig):
                     f"transformer-engine>=2.14.0, but your version is {get_te_version()}."
                 )
         if self.moe_single_grouped_weight:
+            if self.expert_gtp_weight_remat_size > 1:
+                raise ValueError(
+                    "GTP weight sharding requires moe_single_grouped_weight=False; "
+                    "use discrete per-expert weights with grouped GEMM."
+                )
             # Single grouped weights are supported for high-precision primary weights
             # (BF16/FP16), MXFP8 primary weights, and NVFP4 primary weights.
             # Other quantized primary-weight paths need grouped partial-cast support
@@ -4057,13 +4150,31 @@ class TransformerConfig(ModelParallelConfig):
         if self.apply_query_key_layer_scaling:
             self.attention_softmax_in_fp32 = True
 
-        has_glu_interleave = self.moe_mlp_glu_interleave_size is not None or (
-            self.use_grouped_gemm_for_shared_expert
-            and self.moe_shared_expert_glu_interleave_size is not None
+        if self.mlp_glu_interleave_size not in (None, 32):
+            raise ValueError("mlp_glu_interleave_size must be None or 32.")
+        dense_glu_interleave = (
+            self.use_grouped_gemm_for_dense_mlp
+            and self.use_transformer_engine_op_fuser
+            and self.transformer_impl == "transformer_engine"
+            and self.tensor_model_parallel_size == 1
+            and self.mlp_glu_interleave_size is not None
+        )
+        has_glu_interleave = (
+            dense_glu_interleave
+            or self.moe_mlp_glu_interleave_size is not None
+            or (
+                self.use_grouped_gemm_for_shared_expert
+                and self.moe_shared_expert_glu_interleave_size is not None
+            )
         )
         if self.gated_linear_unit and has_glu_interleave and self.params_dtype == torch.float32:
             raise ValueError(
                 "GLU interleave is not supported with FP32 model parameters. Use BF16 or FP16."
+            )
+        if self.gated_linear_unit and dense_glu_interleave:
+            assert self.gtp_weight_remat_size == 1, (
+                "Dense MLP GLU interleave is not supported with GTP weight sharding. "
+                "Disable dense MLP GLU interleave or GTP weight sharding."
             )
         if self.gated_linear_unit and self.moe_mlp_glu_interleave_size is not None:
             assert self.expert_gtp_weight_remat_size == 1, (
