@@ -87,8 +87,12 @@ def test_tp_broadcast_preserves_packed_padding(stage, cp_size, with_padding, dyn
         "local_cp_size": torch.tensor([cp_size], dtype=torch.int32, device=device),
         "attention_mask": None,
     }
+    source = expected.copy() if rank == 0 else {}
+    if stage == "first" and rank == 0:
+        # Legacy entrypoints pass the dataloader's CPU mask through to Core.
+        source["padding_mask"] = source["padding_mask"].cpu()
     batch = get_batch_on_this_tp_rank(
-        expected.copy() if rank == 0 else {},
+        source,
         has_cu_seqlens=not dynamic_cp,
         dynamic_cp=dynamic_cp,
         create_attention_mask_in_dataloader=False,

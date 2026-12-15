@@ -2682,20 +2682,22 @@ def get_batch_on_this_tp_rank(
         # Every TP rank must enter the same collectives, including when the source
         # has no mask. Send its size first; dynamic CP may change the row width.
         padding_mask = batch.get('padding_mask') if tp_rank == 0 else None
+        device = torch.cuda.current_device()
+        if padding_mask is not None:
+            assert isinstance(padding_mask, torch.Tensor) and padding_mask.dtype == torch.bool
+            assert padding_mask.ndim == 2 and padding_mask.shape[0] == micro_batch_size
+            # Some callers pass the mask straight from the CPU dataloader.
+            padding_mask = padding_mask.to(device=device, non_blocking=True).contiguous()
         n = 0 if padding_mask is None else padding_mask.numel()
-        mask_numel = torch.tensor(n, dtype=torch.int64, device=torch.cuda.current_device())
+        mask_numel = torch.tensor(n, dtype=torch.int64, device=device)
         _broadcast(mask_numel)
         if tp_rank != 0:
             n = int(mask_numel.item())
         if n > 0:
             if tp_rank != 0:
                 padding_mask = torch.empty(
-                    (micro_batch_size, n // micro_batch_size),
-                    dtype=torch.bool,
-                    device=torch.cuda.current_device(),
+                    (micro_batch_size, n // micro_batch_size), dtype=torch.bool, device=device
                 )
-            assert padding_mask.dtype == torch.bool
-            assert padding_mask.shape == (micro_batch_size, n // micro_batch_size)
             _broadcast(padding_mask)
         batch['padding_mask'] = padding_mask
 
