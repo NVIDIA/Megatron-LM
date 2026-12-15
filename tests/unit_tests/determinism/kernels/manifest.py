@@ -110,6 +110,13 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="mimo_asymmetric_sink_attention",
+        sources=("megatron/bridge/models/mimo/modeling/attention.py",),
+        tests=(K + "test_mimo_attention.py",),
+        kind="dispatch",
+        notes="TE fused attention with asymmetric Q/K and V, GQA, sliding windows, and frozen learnable sinks.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),

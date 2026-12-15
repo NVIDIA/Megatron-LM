@@ -1,0 +1,210 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+"""Independent conversion checks for asymmetric QKV and source-shard quantization."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import save_file
+from transformers import PretrainedConfig
+
+from megatron.bridge.models.mimo.mimo_bridge import MiMoBridge, MiMoQKVMapping
+from megatron.bridge.models.mimo.mimo_config import MiMoModelConfig
+from megatron.bridge.models.mimo.modeling.attention import MiMoAttention
+from megatron.bridge.models.mimo.text_only import MiMoTextStateSource
+
+pytestmark = pytest.mark.unit
+
+
+def model_config():
+    source = PretrainedConfig(
+        attention_projection_layout="fused_qkv",
+        hidden_act="silu",
+        scoring_func="sigmoid",
+        norm_topk_prob=True,
+        num_hidden_layers=4,
+        hidden_size=256,
+        num_attention_heads=64,
+        num_key_value_heads=4,
+        head_dim=192,
+        intermediate_size=512,
+        layernorm_epsilon=1e-6,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=256,
+        initializer_range=0.02,
+        hybrid_layer_pattern=[0, 1, 1, 0],
+        moe_layer_freq=[0, 1, 1, 1],
+        swa_num_attention_heads=64,
+        swa_num_key_value_heads=8,
+        swa_head_dim=192,
+        v_head_dim=128,
+        swa_v_head_dim=128,
+        partial_rotary_factor=0.334,
+        rope_theta=1e7,
+        swa_rope_theta=1e4,
+        sliding_window=128,
+        attention_value_scale=0.707,
+        add_swa_attention_sink_bias=True,
+        add_full_attention_sink_bias=False,
+        vocab_size=512,
+        max_position_embeddings=256,
+        tie_word_embeddings=False,
+    )
+    return MiMoBridge().hf_config_to_model_config(source)
+
+
+def test_hybrid_pp_schedule_and_config_serialization():
+    config = model_config()
+    config.transformer.pipeline_model_parallel_size = 2
+    config.transformer.context_parallel_size = 8
+    config.finalize()
+    assert config.hybrid_layer_pattern == "*-*E|*E*E"
+    assert config.transformer.cp_comm_type == [
+        "p2p",
+        "p2p",
+        "a2a",
+        "p2p",
+        "a2a",
+        "p2p",
+        "p2p",
+        "p2p",
+    ]
+    restored = MiMoModelConfig.from_dict(config.as_dict())
+    restored.finalize()
+    assert restored.transformer.mimo_swa_pattern == [0, 1, 1, 0]
+    assert restored.hybrid_stack_spec is config.hybrid_stack_spec
+    exported = MiMoBridge.megatron_to_hf_config(restored)
+    assert exported["num_hidden_layers"] == 4
+    assert exported["hybrid_layer_pattern"] == [0, 1, 1, 0]
+
+
+def test_reject_tp2_cp8_before_allocating_model():
+    config = model_config()
+    config.transformer.tensor_model_parallel_size = 2
+    config.transformer.context_parallel_size = 8
+    with pytest.raises(ValueError, match="TP\\*CP"):
+        config.finalize()
+
+
+def test_asymmetric_qkv_group_order():
+    mapping = MiMoQKVMapping("qkv", "qkv", heads=4, groups=2, qk_dim=2, v_dim=1)
+    hf = torch.arange(14).reshape(14, 1)
+    expected = torch.tensor([0, 1, 2, 3, 8, 9, 12, 4, 5, 6, 7, 10, 11, 13]).reshape(14, 1)
+    torch.testing.assert_close(mapping.interleave(hf), expected)
+    torch.testing.assert_close(mapping.uninterleave(expected), hf)
+    for shard, group in zip(mapping.interleave(hf).chunk(2), expected.chunk(2)):
+        torch.testing.assert_close(shard, group)
+
+
+def test_fp8_source_shards_have_independent_padded_scale_grids():
+    bridge = MiMoBridge()
+    bridge.hf_config = SimpleNamespace(
+        mimo_checkpoint_tp_size=2,
+        hybrid_layer_pattern=[0],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=192,
+        v_head_dim=128,
+    )
+    name = "model.layers.0.self_attn.qkv_proj.weight"
+    # Each source shard has 384 Q + 192 K + 128 V = 704 rows.
+    # Six scale rows per shard, including a partial last block.
+    weight = torch.ones(1408, 128).to(torch.float8_e4m3fn)
+    scales = torch.arange(1, 13, dtype=torch.float32).reshape(12, 1)
+    actual = bridge.maybe_modify_loaded_hf_weight(name, {name: weight, name + "_scale_inv": scales})
+    shards = []
+    for rank in range(2):
+        rows = torch.tensor([rank * 6 + row // 128 + 1 for row in range(704)])
+        shards.append(rows[:, None].expand(704, 128).float())
+    expected = torch.cat(
+        [
+            shards[0][:384],
+            shards[1][:384],
+            shards[0][384:576],
+            shards[1][384:576],
+            shards[0][576:],
+            shards[1][576:],
+        ]
+    )
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_mxfp4_expert_nibbles_and_scales():
+    bridge = MiMoBridge()
+    name = "model.layers.1.mlp.experts.0.gate_proj.weight"
+    # E2M1 codes 1 and 2 represent 0.5 and 1; E8M0 byte128 represents scale2.
+    actual = bridge.maybe_modify_loaded_hf_weight(
+        name,
+        {
+            name: torch.full((1, 16), 0x21, dtype=torch.uint8),
+            name + "_scale": torch.tensor([[128]], dtype=torch.uint8),
+        },
+    )
+    expected = torch.tensor([[1.0, 2.0] * 16], dtype=actual.dtype)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_incremental_import_declares_mxfp4_scale_dependency():
+    name = "model.layers.1.mlp.experts.0.gate_proj.weight"
+    assert MiMoBridge.get_hf_import_param_names(name, {name, name + "_scale"}) == (
+        name,
+        name + "_scale",
+    )
+
+
+def test_attention_flops_use_this_layer_geometry():
+    attention = MiMoAttention.__new__(MiMoAttention)
+    torch.nn.Module.__init__(attention)
+    attention.config = SimpleNamespace(
+        num_attention_heads=64, num_query_groups=4, hidden_size=4096, window_size=None
+    )
+    attention.qk_dim, attention.v_dim = 192, 128
+    stats = dict(total_real_tokens_in_batch=256, seqlen_squared_sum_in_batch=256**2)
+    projections = 2 * 256 * 4096 * (64 * 192 + 4 * (192 + 128) + 64 * 128)
+    attention_work = 2 * 64 * (192 + 128) * (256 * 257 // 2)
+    assert attention.estimate_flops(**stats) == projections + attention_work
+    assert attention.estimate_flops(**stats, include_backward=True) == 3 * (
+        projections + attention_work
+    )
+
+
+def test_bf16_export_preserves_fp32_routing_bias():
+    name = "model.layers.1.mlp.gate.e_score_correction_bias"
+    bias = torch.tensor([12.007295608520508, 12.00866413116455], dtype=torch.float32)
+    assert bias.bfloat16()[0] == bias.bfloat16()[1]
+    converted = MiMoBridge._cast_export_weight_dtype(
+        {name: bias, "model.layers.1.mlp.gate.weight": torch.ones(2, 4)}, torch.bfloat16
+    )
+    assert converted[name].dtype == torch.float32
+    torch.testing.assert_close(converted[name], bias, rtol=0, atol=0)
+    assert converted["model.layers.1.mlp.gate.weight"].dtype == torch.bfloat16
+
+
+def test_text_source_reuses_projection_and_excludes_vision(tmp_path):
+    text, vision = "model.layers.0.weight", "vision_encoder.weight"
+    save_file({text: torch.ones(2), vision: torch.zeros(3)}, tmp_path / "model.safetensors")
+    source = MiMoTextStateSource(tmp_path)
+    assert source.get_all_keys() == [text]
+    assert source.key_to_filename_map is source.key_to_filename_map
+    torch.testing.assert_close(source.load_tensors([text])[text], torch.ones(2))
+    with pytest.raises(KeyError, match=vision):
+        source.load_tensors([vision])
+
+
+def test_export_reflects_native_rotary_and_router_overrides():
+    config = model_config()
+    t = config.transformer
+    t.mimo_global_rope_base = 20000.0
+    t.mimo_rotary_fraction = 0.5
+    t.moe_router_topk_scaling_factor = 1.5
+    t.attention_dropout = 0.1
+    exported = MiMoBridge.megatron_to_hf_config(config)
+    assert exported["rope_parameters"]["rope_theta"] == exported["rope_theta"] == 20000.0
+    assert (
+        exported["rope_parameters"]["partial_rotary_factor"]
+        == exported["partial_rotary_factor"]
+        == 0.5
+    )
+    assert exported["routed_scaling_factor"] == 1.5
+    assert exported["attention_dropout"] == 0.1
