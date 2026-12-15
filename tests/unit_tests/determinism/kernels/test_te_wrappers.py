@@ -1173,6 +1173,7 @@ class TestTEWrappers:
             cp_partition_mode="contiguous",
             cp_layout_views=None,
         )
+        runtime_cp1._gdp_packed_plan = object()
         assert module.cp_group is None
         reference = None
 
