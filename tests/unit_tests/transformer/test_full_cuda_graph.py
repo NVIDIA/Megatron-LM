@@ -638,7 +638,9 @@ class _SlicesIterator(_ReusedDictIterator):
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-@pytest.mark.parametrize("iterator_cls", [_ReusedDictIterator, _ReusedTensorIterator, _SlicesIterator])
+@pytest.mark.parametrize(
+    "iterator_cls", [_ReusedDictIterator, _ReusedTensorIterator, _SlicesIterator]
+)
 def test_batched_input_staging_snapshots_reads(device, iterator_cls):
     """Each microbatch is staged with the values it had when it was read, also when the
     iterator reuses its dict or overwrites its tensors on the next read."""
@@ -748,7 +750,9 @@ def test_batched_input_staging_tensor_dataset_loaders(packed):
     iterator = iter(loader)
     wrapper = FullCudaGraphWrapper(lambda **_: None, batched_input_staging=True)
     for step in range(2):
-        (chunk_data,) = wrapper.data_read([iterator], [torch.nn.Identity()], False, num_microbatches)
+        (chunk_data,) = wrapper.data_read(
+            [iterator], [torch.nn.Identity()], False, num_microbatches
+        )
         torch.cuda.synchronize()
         for b, batch in enumerate(chunk_data):
             row = (step * num_microbatches + b) * micro_batch_size
