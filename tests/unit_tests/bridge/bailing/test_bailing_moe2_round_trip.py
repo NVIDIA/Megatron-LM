@@ -19,8 +19,8 @@ import torch
 from safetensors.torch import save_file
 from transformers import PretrainedConfig
 
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.hf_pretrained.causal_lm import PreTrainedCausalLM
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from tests.unit_tests.bridge.bailing.test_bailing_moe2_bridge import (
     _AUTO_MAP,
@@ -166,7 +166,7 @@ class TestBailingMoeV2WeightRoundTrip:
 # _INPUT_IDS: the values at _CHECKED_POSITIONS x _CHECKED_TOKENS, and the top token at each checked
 # position, where the top two logits are at least 0.02 apart. They were computed on CPU with eager
 # attention by the copy of the Hugging Face model classes that 4fe88395b added in
-# megatron/bridge/models/bailing/modeling_bailing_moe_v2, for toy weights summing to _TOY_WEIGHT_SUM.
+# megatron/bridge/models/bailing/bailing_moe_v2/modeling, for toy weights summing to _TOY_WEIGHT_SUM.
 _TOY_WEIGHT_SUM = 1124.336
 _INPUT_IDS = [(37 * i + 11) % 256 for i in range(24)]
 _CHECKED_POSITIONS = (0, 1, 6, 12, 18, 23)

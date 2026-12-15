@@ -17,7 +17,7 @@ from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exac
 
 pytest.importorskip("fla", reason="Kimi K3 KDA needs flash-linear-attention")
 
-from megatron.bridge.models.kimi.modeling_kimi_k3.ops import kda  # noqa: E402
+from megatron.bridge.models.kimi.kimi_k3.modeling.ops import kda  # noqa: E402
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
 

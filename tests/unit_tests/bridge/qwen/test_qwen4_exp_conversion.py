@@ -33,7 +33,7 @@ if not hasattr(transformers, "Qwen4ExpForConditionalGeneration"):
     pytest.skip("Transformers does not provide Qwen4-Exp.", allow_module_level=True)
 
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.qwen.qwen4_exp_bridge import PLENGramEmbeddingMapping
+from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_bridge import PLENGramEmbeddingMapping
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
