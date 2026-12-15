@@ -993,3 +993,36 @@ async def test_streaming_usage_counts_cached_tokens_per_prompt(path, monkeypatch
     assert done
     (usage,) = [p["usage"] for p in payloads if "usage" in p]
     assert usage["prompt_tokens_details"] == {"cached_tokens": 3 if path == CHAT_PATH else 6}
+
+
+# --- engine requests per HTTP request ---------------------------------------------------------
+
+
+def _fan_out_body(path, count):
+    """A request for ``count`` engine requests: ``count`` chat choices or completions prompts."""
+    return {**CHAT_BODY, "n": count} if path == CHAT_PATH else {"prompt": ["a"] * count}
+
+
+@pytest.mark.asyncio
+@PATHS
+@pytest.mark.parametrize("stream", [False, True], ids=["non-streaming", "streaming"])
+async def test_engine_requests_past_the_per_request_cap_are_rejected_before_submission(
+    path, stream, monkeypatch
+):
+    """The in-flight limiter counts HTTP requests, but each chat choice or completions prompt is
+    its own engine request, so one small request could otherwise flood the engine."""
+    client = ReplyingClient()
+    app = build_streaming_app(path, client, monkeypatch, max_engine_requests_per_http_request=3)
+
+    at_cap = await app.test_client().post(path, json={**_fan_out_body(path, 3), "stream": stream})
+    assert at_cap.status_code == 200, await at_cap.get_data(as_text=True)
+    assert len(client.prompt_tokens) == 3
+
+    past_cap = await app.test_client().post(path, json={**_fan_out_body(path, 4), "stream": stream})
+    assert past_cap.status_code == 400
+    assert await past_cap.get_data(as_text=True) == (
+        "'n' must be at most 3"
+        if path == CHAT_PATH
+        else "'prompt' must have at most 3 prompts, got 4"
+    )
+    assert len(client.prompt_tokens) == 3  # the rejected request reached no engine

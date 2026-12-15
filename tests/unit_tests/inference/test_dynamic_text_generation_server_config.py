@@ -3,6 +3,7 @@
 """Tests for configurable defaults on the dynamic text generation server."""
 
 import asyncio
+import inspect
 import os
 
 import pytest
@@ -186,6 +187,7 @@ def test_sampling_config_reaches_frontend_process(monkeypatch):
         eval_mode=True,
         max_inflight_requests=7,
         max_inflight_bytes=2**31,
+        max_engine_requests_per_http_request=9,
     )
 
     # The port is taken from the socket; no fd is handed to the replica, which
@@ -211,6 +213,7 @@ def test_sampling_config_reaches_frontend_process(monkeypatch):
         None,
         7,
         2**31,
+        9,
     )
     assert captured["socket_closed"] is True
     assert server._SERVER_PROCESSES[0].daemon is True
@@ -224,20 +227,25 @@ def _patch_replica_launch(monkeypatch):
     )
 
     class Recorded(list):
-        """Per-replica byte budgets; `requests` holds the per-replica request limits."""
+        """Per-replica byte budgets; `requests` holds the per-replica request limits and
+        `arguments` every argument each replica is started with, by name."""
 
         requests = None
+        arguments = None
 
     budgets = Recorded()
     budgets.requests = []
+    budgets.arguments = []
 
     class FakeProcess:
         pid = 1
 
         def __init__(self, *, target, args, daemon) -> None:
-            *_, replica_requests, replica_budget, self._ready_conn = args
-            budgets.append(replica_budget)
-            budgets.requests.append(replica_requests)
+            arguments = inspect.signature(target).bind(*args).arguments
+            budgets.append(arguments["max_inflight_bytes"])
+            budgets.requests.append(arguments["max_inflight_requests"])
+            budgets.arguments.append(arguments)
+            self._ready_conn = arguments["ready_conn"]
             self.sentinel = os.pipe()[0]
 
         def start(self):
@@ -287,6 +295,26 @@ def test_inflight_limits_default_to_a_very_high_finite_bound(monkeypatch, num_re
     assert all(share >= server._MAX_REQUEST_CONTENT_SIZE for share in budgets)
     # Tens of thousands of concurrent RL requests, all landing on one replica, stay under it.
     assert server._DEFAULT_MAX_INFLIGHT_REQUESTS >= 100 * 10**3
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected"),
+    [
+        pytest.param({}, 2**14, id="default"),
+        pytest.param({"max_engine_requests_per_http_request": 5}, 5, id="configured"),
+        pytest.param({"max_engine_requests_per_http_request": None}, None, id="unlimited"),
+    ],
+)
+def test_engine_requests_per_http_request_are_capped_by_default(monkeypatch, limits, expected):
+    """The in-flight limits count HTTP requests, so by default each replica also caps the engine
+    requests one HTTP request creates, at vLLM's default cap on `n`."""
+    server, budgets = _patch_replica_launch(monkeypatch)
+
+    _start(server, num_replicas=2, **limits)
+
+    assert [
+        arguments["max_engine_requests_per_http_request"] for arguments in budgets.arguments
+    ] == [expected] * 2
 
 
 def test_inflight_limits_can_be_turned_off_with_none(monkeypatch):
@@ -379,6 +407,7 @@ async def test_frontend_process_exposes_sampling_config_and_stops_client(monkeyp
         eval_mode=True,
         max_inflight_requests=7,
         max_inflight_bytes=2**31,
+        max_engine_requests_per_http_request=9,
     )
 
     app_config = captured["app"].config
@@ -396,6 +425,7 @@ async def test_frontend_process_exposes_sampling_config_and_stops_client(monkeyp
     assert app_config["default_top_p"] == 0.8
     assert app_config["default_top_k"] == 5
     assert app_config["eval_mode"] is True
+    assert app_config["max_engine_requests_per_http_request"] == 9
     assert isinstance(captured["app"].asgi_app, server._InflightHTTPLimit)
     assert captured["app"].asgi_app.max_inflight_requests == 7
     assert captured["app"].asgi_app.max_inflight_bytes == 2**31

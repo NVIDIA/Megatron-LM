@@ -42,6 +42,11 @@ _H2_MAX_CONCURRENT_STREAMS = 2**14  # Streams one HTTP/2 connection may open.
 # at least num_replicas * _MAX_REQUEST_CONTENT_SIZE.
 _DEFAULT_MAX_INFLIGHT_REQUESTS = 2**20  # Per replica.
 _DEFAULT_MAX_INFLIGHT_BYTES = 2**50  # Per rank (1 PiB).
+# The in-flight limits count HTTP requests, but one HTTP request becomes one engine request per
+# chat choice (`n`) or per completions prompt, so that count is capped separately. The default is
+# vLLM's default cap on `n`, which is also above its cap on completions prompts, so any request
+# vLLM accepts is accepted here.
+_DEFAULT_MAX_ENGINE_REQUESTS_PER_HTTP_REQUEST = 2**14
 
 # Global reference to manage the background server processes
 _SERVER_PROCESSES: List[mp.Process] = []
@@ -183,6 +188,7 @@ async def _run_text_gen_server(
     prefix_caching_coordinator_policy: Optional[PrefixCachingCoordinatorPolicy] = None,
     max_inflight_requests: Optional[int] = None,
     max_inflight_bytes: Optional[int] = None,
+    max_engine_requests_per_http_request: Optional[int] = None,
     ready_conn: Optional[mp_connection.Connection] = None,
 ):
     """
@@ -233,6 +239,7 @@ async def _run_text_gen_server(
         apply_optional_sampling_default(app.config, 'default_top_p', default_top_p)
         apply_optional_sampling_default(app.config, 'default_top_k', default_top_k)
         app.config['eval_mode'] = eval_mode
+        app.config['max_engine_requests_per_http_request'] = max_engine_requests_per_http_request
 
         # Applying the chat template is synchronous and O(prompt); on the event loop it
         # stalls every other request this replica owns, including delivery of responses
@@ -311,6 +318,7 @@ def _server_process_worker(
     prefix_caching_coordinator_policy: Optional[PrefixCachingCoordinatorPolicy] = None,
     max_inflight_requests: Optional[int] = None,
     max_inflight_bytes: Optional[int] = None,
+    max_engine_requests_per_http_request: Optional[int] = None,
     ready_conn: Optional[mp_connection.Connection] = None,
 ):
     """Synchronous worker function that sets up a new event loop for the separate process."""
@@ -336,6 +344,7 @@ def _server_process_worker(
                 prefix_caching_coordinator_policy,
                 max_inflight_requests,
                 max_inflight_bytes,
+                max_engine_requests_per_http_request,
                 ready_conn,
             )
         )
@@ -402,6 +411,9 @@ def start_text_gen_server(
     prefix_caching_coordinator_policy: Optional[PrefixCachingCoordinatorPolicy] = None,
     max_inflight_requests: Optional[int] = _DEFAULT_MAX_INFLIGHT_REQUESTS,
     max_inflight_bytes: Optional[int] = _DEFAULT_MAX_INFLIGHT_BYTES,
+    max_engine_requests_per_http_request: Optional[int] = (
+        _DEFAULT_MAX_ENGINE_REQUESTS_PER_HTTP_REQUEST
+    ),
 ) -> Optional[str]:
     """Start the text generation server and wait until every replica is listening.
 
@@ -439,6 +451,13 @@ def start_text_gen_server(
             unlimited. Counts raw bytes, so actual memory use is a few times higher.
 
             Passing None for both turns the in-flight limiter off entirely.
+        max_engine_requests_per_http_request: The most engine requests one HTTP
+            request may create: a chat request's ``n`` choices, or the prompts in a
+            completions ``prompt`` list. Requests beyond it get 400 before anything is
+            submitted. The in-flight limits above count HTTP requests, so this is what
+            bounds the engine work each one admits. The default (2**14, vLLM's default
+            cap on ``n``) is far above any realistic request and only bounds the worst
+            case. None leaves it unlimited.
 
     Returns:
         The base URL this rank serves on, or None if the server was already
@@ -456,6 +475,14 @@ def start_text_gen_server(
 
     if max_inflight_requests is not None and max_inflight_requests < 1:
         raise ValueError(f"max_inflight_requests must be >= 1, got {max_inflight_requests}")
+    if (
+        max_engine_requests_per_http_request is not None
+        and max_engine_requests_per_http_request < 1
+    ):
+        raise ValueError(
+            "max_engine_requests_per_http_request must be >= 1, "
+            f"got {max_engine_requests_per_http_request}"
+        )
     if num_replicas < 1:
         raise ValueError(f"num_replicas must be >= 1, got {num_replicas}")
     replica_inflight_bytes = None
@@ -504,6 +531,7 @@ def start_text_gen_server(
                 prefix_caching_coordinator_policy,
                 max_inflight_requests,
                 replica_inflight_bytes,
+                max_engine_requests_per_http_request,
                 ready_writer,
             ),
             daemon=True,
