@@ -31,7 +31,7 @@ from transformers.models.exaone4_5.configuration_exaone4_5 import (
 from megatron.bridge.conversion.model_bridge import get_model_bridge
 from megatron.bridge.conversion.param_mapping import AutoMapping
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.common.te_layers import TERowParallelLinearLayerNorm
+from megatron.bridge.models.common.layers import TERowParallelLinearLayerNorm
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.exaone.exaone45.exaone45_bridge import Exaone45Bridge
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
