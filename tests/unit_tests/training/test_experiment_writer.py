@@ -682,9 +682,7 @@ def test_uncaught_exception_marks_runs_failed(monkeypatch, run_config, tracking_
     sys.excepthook(type(error), error, None)
     assert sys.excepthook is previous
     previous.assert_called_once_with(type(error), error, None)
-    comet_experiment(tracking_sdks).log_other.assert_called_with(
-        "training_status", "FAILED"
-    )
+    comet_experiment(tracking_sdks).log_other.assert_called_with("training_status", "FAILED")
     comet_experiment(tracking_sdks).end.assert_called_once()
     writer.finish()
 
@@ -741,9 +739,7 @@ def test_config_parameters_accept_mapping_keys(run_config, tracking_sdks, monkey
     )
     writer = ExperimentWriter(run_config)
     try:
-        params = mlflow_client(tracking_sdks).log_batch.call_args.kwargs[
-            "params"
-        ]
+        params = mlflow_client(tracking_sdks).log_batch.call_args.kwargs["params"]
         assert [(p.key, p.value) for p in params] == [("layers.0.pattern___", "value")]
     finally:
         writer.finish()
@@ -939,9 +935,7 @@ def test_finish_from_another_thread_uses_owned_run(experiment_writer, tracking_s
     thread.start()
     thread.join(timeout=5)
     assert not thread.is_alive()
-    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with(
-        "run-id", status="FAILED"
-    )
+    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with("run-id", status="FAILED")
     experiment_writer.wandb.finish.assert_called_once_with(exit_code=1)
     # No fluent active-run stack is created on the training thread.
     tracking_sdks[0].start_run.assert_not_called()
@@ -973,9 +967,7 @@ def test_training_boundary_records_failed_attempt(
         training.pretrain(cfg, None, None, None)
     assert raised.value is error
     assert initialize.call_count == int(failure_stage == "initialization")
-    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with(
-        "run-id", status=status
-    )
+    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with("run-id", status=status)
     comet_experiment(tracking_sdks).log_other.assert_called_with("training_status", status)
     experiment_writer.wandb.finish.assert_called_once_with(exit_code=1)
 
@@ -985,12 +977,8 @@ def test_mutable_metadata_reaches_all_backends(experiment_writer, tracking_sdks)
     experiment_writer.wandb.config.update.assert_called_once_with(
         {"slurm_job_name": "resumed-job"}, allow_val_change=True
     )
-    mlflow_client(tracking_sdks).set_tag.assert_any_call(
-        "run-id", "slurm_job_name", "resumed-job"
-    )
-    comet_experiment(tracking_sdks).log_other.assert_called_with(
-        "slurm_job_name", "resumed-job"
-    )
+    mlflow_client(tracking_sdks).set_tag.assert_any_call("run-id", "slurm_job_name", "resumed-job")
+    comet_experiment(tracking_sdks).log_other.assert_called_with("slurm_job_name", "resumed-job")
 
 
 @pytest.mark.parametrize("standalone", [False, True])
@@ -1067,9 +1055,7 @@ def test_keyboard_interrupt_in_one_backend_does_not_skip_the_others(
     experiment_writer.wandb.finish.side_effect = KeyboardInterrupt
     experiment_writer.finish("FAILED")
 
-    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with(
-        "run-id", status="FAILED"
-    )
+    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with("run-id", status="FAILED")
     comet_experiment(tracking_sdks).end.assert_called_once_with()
 
 
@@ -1088,6 +1074,4 @@ def test_stuck_wandb_finish_is_abandoned_after_a_timeout(
     finally:
         release.set()
 
-    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with(
-        "run-id", status="FINISHED"
-    )
+    mlflow_client(tracking_sdks).set_terminated.assert_called_once_with("run-id", status="FINISHED")
