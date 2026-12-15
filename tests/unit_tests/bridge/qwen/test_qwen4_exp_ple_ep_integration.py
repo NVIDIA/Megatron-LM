@@ -25,10 +25,10 @@ import pytest
 import torch
 from torch import nn
 
-from megatron.bridge.models.qwen import qwen4_exp_bridge as bridge
-from megatron.bridge.models.qwen.modeling_qwen4_exp import per_layer_embedding as ple
-from megatron.bridge.models.qwen.modeling_qwen4_exp.ep_ngram_embedding import FrozenEPNgramEmbedding
-from megatron.bridge.models.qwen.modeling_qwen4_exp.model import Qwen4ExpHybridModel
+from megatron.bridge.models.qwen.qwen4_exp import qwen4_exp_bridge as bridge
+from megatron.bridge.models.qwen.qwen4_exp.modeling import per_layer_embedding as ple
+from megatron.bridge.models.qwen.qwen4_exp.modeling.ep_ngram_embedding import FrozenEPNgramEmbedding
+from megatron.bridge.models.qwen.qwen4_exp.modeling.model import Qwen4ExpHybridModel
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.packed_seq_params import PackedSeqParams
 

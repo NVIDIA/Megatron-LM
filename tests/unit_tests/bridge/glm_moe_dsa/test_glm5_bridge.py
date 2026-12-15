@@ -26,20 +26,20 @@ import torch
 from transformers import GlmMoeDsaConfig
 
 from megatron.bridge import AutoBridge
+from megatron.bridge.conversion import checkpoint as checkpoint_module
+from megatron.bridge.conversion import quantization_utils
+from megatron.bridge.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
 from megatron.bridge.models.common.base import ModelConfig
-from megatron.bridge.models.conversion import checkpoint as checkpoint_module
-from megatron.bridge.models.conversion import quantization_utils
-from megatron.bridge.models.conversion.param_mapping import AutoMapping, GatedMLPMapping, QKVMapping
-from megatron.bridge.models.glm_moe_dsa.glm5_bridge import GLM5Bridge
-from megatron.bridge.models.glm_moe_dsa.glm5_builder import GLM5ModelBuilder
-from megatron.bridge.models.glm_moe_dsa.glm5_config import (
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
+from megatron.bridge.models.glm.glm5.glm5_bridge import GLM5Bridge
+from megatron.bridge.models.glm.glm5.glm5_builder import GLM5ModelBuilder
+from megatron.bridge.models.glm.glm5.glm5_config import (
     GLM5ModelConfig,
     glm_hybrid_pattern,
     split_glm_pattern,
     validate_glm_hybrid_pattern,
 )
-from megatron.bridge.models.glm_moe_dsa.modeling_glm5.hybrid_stack import GLMHybridStack
-from megatron.bridge.models.transformer_config import MLATransformerConfig
+from megatron.bridge.models.glm.glm5.modeling.hybrid_stack import GLMHybridStack
 from megatron.core.transformer.experimental_attention_variant.dsa import is_dsa_skip_topk_layer
 
 pytestmark = pytest.mark.unit
@@ -201,7 +201,7 @@ def test_megatron_config_export_does_not_emit_training_seq_length_as_max_positio
 
 def test_megatron_config_export_reference_supplies_max_position_embeddings() -> None:
     """With a reference config, the exported value must be the reference one (1048576 for GLM-5.2), not seq_length."""
-    from megatron.bridge.models.conversion.utils import conform_config_to_reference
+    from megatron.bridge.conversion.utils import conform_config_to_reference
 
     mapped_config = GLM5Bridge.megatron_to_hf_config(
         SimpleNamespace(
@@ -702,13 +702,11 @@ class TestGLM5BridgeModelConfig:
     def test_serialized_targets(self) -> None:
         data = GLM5Bridge().hf_config_to_model_config(_glm5_hf_config()).as_dict()
 
-        assert data["_target_"] == "megatron.bridge.models.glm_moe_dsa.glm5_config.GLM5ModelConfig"
-        assert (
-            data["_builder_"] == "megatron.bridge.models.glm_moe_dsa.glm5_builder.GLM5ModelBuilder"
-        )
+        assert data["_target_"] == "megatron.bridge.models.glm.glm5.glm5_config.GLM5ModelConfig"
+        assert data["_builder_"] == "megatron.bridge.models.glm.glm5.glm5_builder.GLM5ModelBuilder"
         assert (
             data["transformer"]["_target_"]
-            == "megatron.bridge.models.transformer_config.MLATransformerConfig"
+            == "megatron.bridge.models.common.transformer_config.MLATransformerConfig"
         )
 
     def test_megatron_bridge_run_config_loads(self, tmp_path) -> None:
@@ -729,11 +727,11 @@ class TestGLM5BridgeModelConfig:
             checkpoint=CheckpointConfig(save=str(tmp_path), save_optim=False, save_rng=False),
         ).to_yaml(run_config_path)
         run_config = Path(run_config_path).read_text()
-        builder = "megatron.bridge.models.glm_moe_dsa.glm5_builder.GLM5ModelBuilder"
+        builder = "megatron.bridge.models.glm.glm5.glm5_builder.GLM5ModelBuilder"
         assert run_config.count(builder) == 1
         Path(run_config_path).write_text(
             run_config.replace(
-                builder, "megatron.bridge.models.glm_moe_dsa.glm5_config.GLM5ModelBuilder"
+                builder, "megatron.bridge.models.glm.glm5.glm5_config.GLM5ModelBuilder"
             )
         )
 
@@ -870,7 +868,7 @@ def test_model_config_defaults_to_interleaved_indexer_rope() -> None:
 def _export_against_reference(
     model_hf_config: GlmMoeDsaConfig, reference: GlmMoeDsaConfig
 ) -> GlmMoeDsaConfig:
-    from megatron.bridge.models.conversion.utils import conform_config_to_reference
+    from megatron.bridge.conversion.utils import conform_config_to_reference
 
     model_config = GLM5Bridge().hf_config_to_model_config(model_hf_config)
     mapped_config = GLM5Bridge.megatron_to_hf_config(model_config)
@@ -914,7 +912,7 @@ def test_megatron_config_export_writes_per_layer_types_for_a_smaller_model(
 
 def test_megatron_config_export_of_the_glm52_eight_layer_proxy_loads() -> None:
     """The GLM-5.2 proxy recipe keeps GLM-5.2's widths with 8 of its 78 layers, split over two pipeline stages."""
-    from megatron.bridge.models.conversion.utils import conform_config_to_reference
+    from megatron.bridge.conversion.utils import conform_config_to_reference
 
     reference = _glm5_hf_config()
     model_config = GLM5Bridge().hf_config_to_model_config(reference)
@@ -938,7 +936,7 @@ def test_glm52_eight_layer_proxy_exported_against_glm51_reimports_with_its_sched
     model_config.hybrid_layer_pattern = split_glm_pattern(
         glm_hybrid_pattern(num_layers=8, first_k_dense_replace=3), [6, 2]
     )
-    from megatron.bridge.models.conversion.utils import conform_config_to_reference
+    from megatron.bridge.conversion.utils import conform_config_to_reference
 
     exported = GlmMoeDsaConfig(
         **conform_config_to_reference(
@@ -997,7 +995,7 @@ def test_mtp_layer_leaves_the_mhc_stream_reduction_to_the_mtp_block(
     monkeypatch, mhc_enabled
 ) -> None:
     """As in Megatron Core, the MTP layer post-processes its output only without mHC residual streams."""
-    from megatron.bridge.models.glm_moe_dsa.modeling_glm5 import hybrid_stack
+    from megatron.bridge.models.glm.glm5.modeling import hybrid_stack
 
     stack_output = torch.full((3, 1, 8), 2.0)
     monkeypatch.setattr(

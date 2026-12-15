@@ -121,9 +121,10 @@ If you use a remote machine, forward the port to your local machine.
 
 ### Share a Preview
 
-You do not need to create previews manually for pull requests. Once a non-draft PR is synchronized to
-`pull-request/<number>`, CI validates the documentation and, after a reviewer approves the
-`fern-preview` deployment, posts a preview link on the PR. See `fern/README.md` for details.
+Draft and ready-for-review PRs can both receive a documentation preview. For a draft, a maintainer
+can comment `/ci <full-head-sha>` on the PR to start CI and synchronize the current commit to
+`pull-request/<number>`. After validation and any approvals configured for the `fern-preview`
+environment, the bot publishes the docs and posts the preview link on the PR. See `fern/README.md` for details.
 
 To generate a shareable preview link manually, log in with `fern login` (or set `FERN_TOKEN`) and run:
 

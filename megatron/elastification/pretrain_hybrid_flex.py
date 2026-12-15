@@ -217,6 +217,11 @@ def get_batch(data_iterator, vp_stage=None):
     config = cfg.model.transformer
 
     cp_size = config.context_parallel_size
+    if cp_size > 1 and cfg.data.use_per_sequence_balancing():
+        raise ValueError(
+            "Packed IDM with CP requires the canonical pretrain_hybrid batch adapter; "
+            "the flex tuple interface does not carry its padded layout views."
+        )
     tp_rank = mpu.get_tensor_model_parallel_rank()
     has_cu_seqlens = cfg.data.has_cu_seqlens()
     dynamic_cp = config.dynamic_context_parallel
@@ -579,7 +584,7 @@ if __name__ == "__main__":
     _mtt.get_standard_config_overrides = _patched_get_opt_cfg_overrides
 
     # `pretrain()` no longer accepts extra_args_provider / args_defaults; parse
-    # args up-front instead (see pretrain_mamba.py for the same pattern).
+    # args up-front instead (see pretrain_hybrid.py for the same pattern).
     args = parse_and_validate_args(
         extra_args_provider=mamba_flex_extra_args_provider,
         args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},

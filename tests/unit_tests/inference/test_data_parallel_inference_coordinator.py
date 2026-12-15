@@ -408,6 +408,7 @@ class DummyController:
 
     def __init__(self):
         self.tokenizer = DummyTokenizer()
+        self.inference_wrapped_model = None
 
     def dummy_forward(self):
         pass
