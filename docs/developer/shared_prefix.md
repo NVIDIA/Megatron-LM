@@ -200,6 +200,14 @@ fields".
 - While `InferenceMode` is active, the forward of `InferenceTopKRouter` does not read the
   pack. It routes each row and sums no statistic over tokens. It runs neither the set-up
   check nor the checks of the row "MoE router".
+- Flextron (`megatron/elastification`) refuses a shared-prefix batch through `require_flat`
+  in two places. The forward that it installs on a model hands no pack to the model, so it
+  refuses a `packed_seq_params` with shared prefixes at its entry. It does not read a
+  `cp_batch`. The wrapper that expert elasticity puts around the `routing` method of a
+  `TopKRouter` refuses one while it holds elasticity parameters: its soft mask routes
+  without the pack, and no test runs its hard mask on such a batch. The set-up check
+  reports neither refusal. The other Flextron hooks have no shared-prefix check of their
+  own. No test runs a shared-prefix batch through Flextron.
 - `check_shared_prefix_support` does not look at CUDA graphs. Whether a graph runs in the
   training forward is a setting of the producer.
 - `check_shared_prefix_support` judges `linear_attention_cp_layout="contiguous"` and

@@ -14,6 +14,7 @@ from typing import List, Optional
 import torch
 
 from megatron.core import parallel_state
+from megatron.core.packed_seq_params import require_flat
 from megatron.core.tensor_parallel.utils import split_tensor_along_last_dim
 from megatron.core.transformer.moe.moe_utils import get_capacity, group_limited_topk
 
@@ -845,6 +846,9 @@ class FlextronTopKRouterElasticityManager:
 
             # Apply expert masking before calling original routing
             if self.config.flextron and self.current_router_moe_expert is not None:
+                # The soft mask routes without the pack, so its statistics would count stored
+                # rows. The hard mask hands the pack on, but no test runs it on such a pack.
+                require_flat(kwargs.get("packed_seq_params"), "Flextron expert elasticity")
 
                 if self.config.soft_mask:
                     if self.config.flex_hetero_moe_expert:

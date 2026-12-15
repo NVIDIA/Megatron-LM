@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from megatron.core import mpu, parallel_state
+from megatron.core.packed_seq_params import require_flat
 from megatron.elastification.arguments import convert_per_lists_to_int_lists
 from megatron.elastification.flextron_config import inject_flextron_config
 from megatron.elastification.flextron_elasticity_hooks import apply_flextron_elasticity_to_model
@@ -396,6 +397,8 @@ def inject_flextron_forward_logic(model):
         inference_params=None,
         **flextron_kwargs,
     ):
+        # This forward hands no pack to the model, so the stored rows would run as plain tokens.
+        require_flat(flextron_kwargs.get("packed_seq_params"), "Flextron")
 
         # Handle override budget settings
         if getattr(self.config, 'override_selected_budget', None) is not None:
