@@ -14,8 +14,10 @@ import uuid
 import warnings
 from dataclasses import dataclass
 from enum import Enum
-from functools import partial
+from functools import lru_cache, partial
 from typing import Any, Optional
+
+import jinja2
 
 _MEDIA_FETCH_TIMEOUT_S = 5.0
 _MEDIA_FETCH_USER_AGENT = "megatron-inference"
@@ -783,6 +785,43 @@ def _tokenize_with_media_slots(
     return prompt_tokens
 
 
+@lru_cache(maxsize=32)
+def _template_names_developer_role(chat_template: str) -> bool:
+    """True when the template's code holds the string ``"developer"``, as in
+    ``message.role == "developer"``. The template is lexed, so the word doesn't count in a
+    comment, in output text, or inside a longer string."""
+    return any(
+        kind == "string" and value[1:-1] == "developer"
+        for _lineno, kind, value in jinja2.Environment().lex(chat_template)
+    )
+
+
+def _developer_messages_as_system(chat_tok, messages, tools, chat_template_kwargs):
+    """Send OpenAI ``developer`` messages as ``system`` unless the template names that role.
+
+    Most templates know only the system, user, assistant and tool roles. Qwen3's skips any other
+    role, ChatML-style templates render it as a turn the model never saw, and role-checking ones
+    raise. A template that names ``developer`` (gpt-oss) gets the messages unchanged::
+
+        [{"role": "developer", "content": "Be brief."}, {"role": "user", "content": "Hi"}]
+        -> [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}]
+    """
+    if not any(isinstance(m, dict) and m.get("role") == "developer" for m in messages):
+        return messages
+    chat_template = chat_template_kwargs.get("chat_template")
+    if hasattr(chat_tok, "get_chat_template"):
+        # Hugging Face picks among named templates (e.g. "tool_use") as apply_chat_template does.
+        chat_template = chat_tok.get_chat_template(chat_template, tools)
+    elif chat_template is None:
+        chat_template = getattr(chat_tok, "chat_template", None)
+    if not isinstance(chat_template, str) or _template_names_developer_role(chat_template):
+        return messages
+    return [
+        {**m, "role": "system"} if isinstance(m, dict) and m.get("role") == "developer" else m
+        for m in messages
+    ]
+
+
 def _tokenize_chat_template_sync(
     chat_tok,
     messages,
@@ -793,7 +832,8 @@ def _tokenize_chat_template_sync(
     add_generation_prompt=True,
 ):
     """Render a chat template and convert internal media slots to model media
-    tokens defined in the MediaPromptSpec.
+    tokens defined in the MediaPromptSpec. ``developer`` messages reach a template
+    that doesn't name that role as ``system``.
 
     Synchronous, and run whole on the frontend's tokenize executor rather than
     piecewise. Rendering is only the first of 3N+1 tokenizer calls for N media
@@ -805,6 +845,7 @@ def _tokenize_chat_template_sync(
     whole request. HF tokenizers are not thread-safe, and this runs on the
     executor's private copy.
     """
+    messages = _developer_messages_as_system(chat_tok, messages, tools, chat_template_kwargs)
     # Tokenize the message with a chat template.
     rendered = chat_tok.apply_chat_template(
         messages,

@@ -21,7 +21,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import tokenizers
 import torch
+from transformers import PreTrainedTokenizerFast
 
 from megatron.core.inference.config import MediaPromptSpec, MultimodalPromptConfig
 from megatron.core.inference.inference_request import (
@@ -1735,6 +1737,107 @@ async def test_chat_prompt_comes_from_the_most_specific_tokenizer(
 
     assert response.status_code == 200, await response.get_data(as_text=True)
     assert client.prompt_tokens == [expected_prompt]
+
+
+# --- HTTP: the OpenAI developer role ------------------------------------------
+
+# Templates in the shapes of real ones: Qwen3's skips a role it doesn't name, ChatML-style ones
+# (Nemotron 3) render it as a turn the model never saw, role-checking ones (Mistral's) raise, and
+# gpt-oss's names `developer`.
+_SKIPS_OTHER_ROLES = (
+    "{% for m in messages %}{% if m.role in ['system', 'user', 'assistant'] %}"
+    "<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}<assistant>"
+)
+_RENDERS_ANY_ROLE = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}<assistant>"
+_RAISES_ON_OTHER_ROLES = (
+    "{% for m in messages %}{% if m.role not in ['system', 'user', 'assistant'] %}"
+    "{{ raise_exception('Unexpected message role: ' + m.role) }}{% endif %}"
+    "<{{ m.role }}>{{ m.content }}{% endfor %}<assistant>"
+)
+_NAMES_DEVELOPER = (
+    "{% for m in messages %}{% if m.role == 'developer' %}<dev>{{ m.content }}"
+    "{% else %}<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}<assistant>"
+)
+_DEVELOPER_FIRST = [
+    {"role": "developer", "content": "Be brief."},
+    {"role": "user", "content": "Hi"},
+]
+_AS_SYSTEM = "<system>Be brief.<user>Hi<assistant>"
+
+
+def _byte_level_hf_tokenizer(chat_template):
+    """A Hugging Face tokenizer with one token per byte, so a prompt decodes to its exact text."""
+    alphabet = tokenizers.pre_tokenizers.ByteLevel.alphabet()
+    backend = tokenizers.Tokenizer(
+        tokenizers.models.BPE(vocab={token: i for i, token in enumerate(alphabet)}, merges=[])
+    )
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(
+        add_prefix_space=False, use_regex=False
+    )
+    backend.decoder = tokenizers.decoders.ByteLevel()
+    return PreTrainedTokenizerFast(tokenizer_object=backend, chat_template=chat_template)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tokenizer_template", "server_template", "messages", "expected_prompt"),
+    [
+        pytest.param(
+            _SKIPS_OTHER_ROLES, None, _DEVELOPER_FIRST, _AS_SYSTEM, id="skips-other-roles"
+        ),
+        pytest.param(_RENDERS_ANY_ROLE, None, _DEVELOPER_FIRST, _AS_SYSTEM, id="renders-any-role"),
+        pytest.param(
+            _RAISES_ON_OTHER_ROLES, None, _DEVELOPER_FIRST, _AS_SYSTEM, id="raises-on-other-roles"
+        ),
+        # Only the template's code counts: a comment that mentions the role doesn't name it.
+        pytest.param(
+            "{# No 'developer' role. #}" + _RENDERS_ANY_ROLE,
+            None,
+            _DEVELOPER_FIRST,
+            _AS_SYSTEM,
+            id="comment-mentions-developer",
+        ),
+        # The template the server renders decides, not the tokenizer's own.
+        pytest.param(
+            _NAMES_DEVELOPER, _RENDERS_ANY_ROLE, _DEVELOPER_FIRST, _AS_SYSTEM, id="server-template"
+        ),
+        # A later developer message becomes a later system turn, which Qwen3's template renders.
+        pytest.param(
+            _SKIPS_OTHER_ROLES,
+            None,
+            [
+                {"role": "system", "content": "Be brief."},
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello"},
+                {"role": "developer", "content": "Use French."},
+                {"role": "user", "content": "Again"},
+            ],
+            "<system>Be brief.<user>Hi<assistant>Hello<system>Use French.<user>Again<assistant>",
+            id="later-developer-message",
+        ),
+        # A template that names the role gets the message as sent.
+        pytest.param(
+            _NAMES_DEVELOPER,
+            None,
+            _DEVELOPER_FIRST,
+            "<dev>Be brief.<user>Hi<assistant>",
+            id="template-names-developer",
+        ),
+    ],
+)
+async def test_developer_messages_render_as_system_unless_the_template_names_the_role(
+    tokenizer_template, server_template, messages, expected_prompt
+):
+    hf_tokenizer = _byte_level_hf_tokenizer(tokenizer_template)
+    client = ReplyingClient()
+    app = build_app(
+        CHAT_PATH, client, tokenizer=_wrapping(hf_tokenizer), chat_template=server_template
+    )
+
+    response = await app.test_client().post(CHAT_PATH, json={"messages": messages})
+
+    assert response.status_code == 200, await response.get_data(as_text=True)
+    assert [hf_tokenizer.decode(prompt) for prompt in client.prompt_tokens] == [expected_prompt]
 
 
 # --- HTTP: response formatting ------------------------------------------------
