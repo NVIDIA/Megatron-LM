@@ -84,6 +84,30 @@ def test_linear_cross_entropy_replays():
     )
 
 
+def test_generic_linear_cross_entropy_replays(monkeypatch):
+    """Exercise the plain-PyTorch fallback of the fused loss, whatever the GPU, over several tiles."""
+    from megatron.core.fusions import fused_linear_cross_entropy
+    from megatron.core.fusions.linear_cross_entropy import generic
+
+    platform = SimpleNamespace(forward_func=generic.forward, backward_func=generic.backward)
+    monkeypatch.setattr(fused_linear_cross_entropy, "_get_platform", lambda: platform)
+    # 8 token tiles in the forward; 8 vocabulary slices, each in 2 row blocks, in the backward
+    monkeypatch.setattr(generic, "_TILE_ELEMENTS", 32 * 1024)
+    seeded()
+    hidden = torch.randn(256, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weight = torch.randn(1024, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    labels = torch.randint(0, 1024, (256,), device="cuda")
+    labels[::7] = -100
+    assert_replays_bit_exact(
+        lambda h, w: fused_linear_cross_entropy.linear_cross_entropy(
+            h, w, labels, reduction="none"
+        ),
+        (hidden, weight),
+        contention=True,
+        what="generic linear cross entropy",
+    )
+
+
 def test_fused_mrope_replays():
     """Run the fused SBHD multimodal rotary forward and backward, with no native fallback."""
     from megatron.core.fusions.fused_mrope import fused_apply_mrope

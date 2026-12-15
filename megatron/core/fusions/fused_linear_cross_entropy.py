@@ -199,7 +199,7 @@ class LinearCrossEntropy(torch.autograd.Function):
             dweight (torch.Tensor): The gradient of the weight.
         """
         with torch.cuda.nvtx.range("LinearCrossEntropy-backward"):
-            (global_hidden, weight, labels, _maximum, _accu, _num_valid_tokens) = ctx.saved_tensors
+            global_hidden, weight, labels, _maximum, _accu, _num_valid_tokens = ctx.saved_tensors
 
             tp_group = ctx.tp_group
             ignore_index = ctx.ignore_index

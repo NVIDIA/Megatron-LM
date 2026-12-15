@@ -174,12 +174,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/fusions/linear_cross_entropy/blackwell/entry.py",
             "megatron/core/fusions/linear_cross_entropy/blackwell/fwd_mainloop.py",
             "megatron/core/fusions/linear_cross_entropy/blackwell/triton.py",
+            "megatron/core/fusions/linear_cross_entropy/generic.py",
             "megatron/core/fusions/linear_cross_entropy/utils.py",
         ),
         tests=(K + "test_dev_sync_kernels.py",),
         kind="cuda-ext",
-        notes="Blackwell forward and input/weight backward through the public fused loss. "
-        "The test skips on other architectures; distributed TP/SP parity is separate.",
+        notes="Blackwell forward and input/weight backward through the public fused loss; that "
+        "test skips on other architectures. The plain-PyTorch fallback the other GPUs run (its "
+        "label scatter_add_ writes one column per row) replays on every GPU, over several tiles. "
+        "Distributed TP/SP parity is separate.",
     ),
     KernelEntry(
         name="fused_mrope",

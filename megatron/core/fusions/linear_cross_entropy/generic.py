@@ -5,8 +5,10 @@ Linear cross entropy without the logits of every token at once, in plain PyTorch
 the Blackwell kernels do not cover. The entry points take and return what the Blackwell ones do.
 
 A tile of tokens is projected on this rank's shard of the vocabulary at a time; the shards'
-statistics are combined over the TP group. The backward projects each tile again. The largest
-buffer is one tile of fp32 logits.
+statistics are combined over the TP group. The backward projects again a slice of the shard at a
+time, over every token, as the Blackwell kernels do: each row of the weight's gradient comes from
+one GEMM, and the hidden's gradient is summed in fp32. The largest buffer is one tile of fp32
+logits.
 """
 
 import os
@@ -15,14 +17,27 @@ import typing
 import torch
 import torch.distributed as dist
 
-# fp32 logits of one tile: tokens x this rank's vocabulary shard.
+from megatron.core.utils import is_torch_min_version
+
+# Elements of one tile of fp32 logits: in the forward, tokens x this rank's whole vocabulary
+# shard; in the backward, every token x a slice of the shard.
 _TILE_ELEMENTS = int(os.environ.get("LCE_GENERIC_TILE_ELEMENTS", 1 << 28))
 
+# From torch 2.8, torch.mm writes the product of bf16 or fp16 operands to fp32 directly.
+_MM_HAS_OUT_DTYPE = is_torch_min_version("2.8.0")
 
-def _tiles(num_tokens: int, vocab_size: int) -> typing.Iterator[slice]:
-    tile = max(1, _TILE_ELEMENTS // vocab_size)
-    for start in range(0, num_tokens, tile):
-        yield slice(start, min(start + tile, num_tokens))
+
+def _tiles(length: int, row_elements: int) -> typing.Iterator[slice]:
+    rows = max(1, _TILE_ELEMENTS // max(1, row_elements))
+    for start in range(0, length, rows):
+        yield slice(start, min(start + rows, length))
+
+
+def _matmul_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    if _MM_HAS_OUT_DTYPE and a.dtype in (torch.float16, torch.bfloat16):
+        return torch.mm(a, b, out_dtype=torch.float32)
+    # Older torch rounds the product to the operands' dtype first.
+    return torch.mm(a, b).float()
 
 
 def _in_tp_mode(tp_group: typing.Optional[dist.ProcessGroup], tp_world_size: int) -> bool:
@@ -155,17 +170,24 @@ def backward(
     scale = torch.where(valid, scale, scale.new_zeros(()))
     local, owned = _local_labels(labels_view, vocab_size, tp_rank, ignore_index)
 
-    d_hidden = torch.empty(hidden_view.shape, device=hidden_view.device, dtype=torch.float32)
-    d_weight = torch.zeros_like(weight)
-    for tile in _tiles(num_tokens, vocab_size):
-        logits = torch.matmul(hidden_view[tile], weight.t()).float()
+    # A slice of the shard's vocabulary at a time, over every token: the weight's gradient for the
+    # slice is one GEMM over all tokens, never a sum of rounded partial ones.
+    hidden_size = hidden_view.shape[1]
+    d_hidden = torch.zeros(hidden_view.shape, device=hidden_view.device, dtype=torch.float32)
+    d_weight = torch.empty(weight.shape, device=weight.device, dtype=weight.dtype)
+    for columns in _tiles(vocab_size, num_tokens):
+        width = columns.stop - columns.start
         # softmax over the whole vocabulary, less one at the label, times the token's gradient
-        d_logits = torch.exp(logits - log_sum_exp[tile, None])
-        d_logits.scatter_add_(-1, local[tile, None], -owned[tile, None].float())
-        d_logits.mul_(scale[tile, None])
-        d_logits = d_logits.to(weight.dtype)
-        d_hidden[tile] = torch.matmul(d_logits, weight).float()
-        d_weight.addmm_(d_logits.t(), hidden_view[tile].to(weight.dtype))
+        d_logits = torch.matmul(hidden_view, weight[columns].t()).float()
+        d_logits.sub_(log_sum_exp[:, None]).exp_()
+        label = local - columns.start
+        in_slice = owned & (label >= 0) & (label < width)
+        d_logits.scatter_add_(-1, label.clamp(0, width - 1)[:, None], -in_slice[:, None].float())
+        d_logits = d_logits.mul_(scale[:, None]).to(weight.dtype)
+        # rows of tokens at a time, so the fp32 product is never larger than one tile
+        for rows in _tiles(num_tokens, hidden_size):
+            d_hidden[rows].add_(_matmul_fp32(d_logits[rows], weight[columns]))
+        torch.mm(d_logits.t(), hidden_view, out=d_weight[columns])
     d_hidden = d_hidden.view_as(global_hidden)
 
     if in_tp_mode:
