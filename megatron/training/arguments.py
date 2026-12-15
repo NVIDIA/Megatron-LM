@@ -917,6 +917,11 @@ def validate_args(args, defaults={}):
         "parameters sharded. Use DDP or --use-distributed-optimizer instead."
     )
 
+    if getattr(args, "fsdp_reduce_scatter_window_size", 1) > 1 and not (
+        args.use_megatron_fsdp and args.megatron_fsdp_version == 2
+    ):
+        raise ValueError("--fsdp-reduce-scatter-window-size > 1 requires Megatron-FSDP v2.")
+
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), \
             'FSDP2 requires PyTorch >= 2.4.0 with FSDP 2 support.'
@@ -3097,6 +3102,14 @@ def _add_distributed_args(parser):
     group.add_argument('--overlap-outer-communication', action='store_true',
                        help="Overlap outer-DP and inner-DP gradient reductions "
                             "with Megatron-FSDP v2.")
+    group.add_argument(
+        "--fsdp-reduce-scatter-window-size",
+        type=int,
+        default=1,
+        help="Maximum gradient contributions accumulated into one Megatron-FSDP v2 "
+        "DP-inner reduce-scatter input. Default 1 disables windowing; values above 1 "
+        "require recorded execution order and FP32 main gradients.",
+    )
     group.add_argument('--layer-wise-param-layout', type=str,
                        default='padded', choices=LAYER_WISE_PARAM_LAYOUTS,
                        help='Layout of LayerWise-managed parameters. padded (default) uses '

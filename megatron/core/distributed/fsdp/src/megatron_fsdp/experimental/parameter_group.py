@@ -691,8 +691,12 @@ class FsdpParameterGroup:
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
             fsdp_parameter.unsharded.main_grad = buffer.get_tensor_view(index)
 
-    def copy_partial_gradients(self) -> None:
-        """Collect autograd gradients into the reduce-scatter input alongside fused wgrads."""
+    def pack_partial_gradients(self, *, accumulate: bool = False) -> None:
+        """Pack this contribution's autograd gradients into the reduce-scatter input.
+
+        When ``accumulate`` is true, add into an existing window input instead of
+        overwriting it.
+        """
         partial_grad = self.partial_grad
         assert partial_grad is not None
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
@@ -707,7 +711,11 @@ class FsdpParameterGroup:
                     raise RuntimeError(
                         f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
                     )
-                partial_grad.get_tensor_view(index).copy_(parameter.grad)
+                target = partial_grad.get_tensor_view(index)
+                if accumulate:
+                    target.add_(parameter.grad)
+                else:
+                    target.copy_(parameter.grad)
             parameter.grad = None
 
     def accumulate_local_gradients(self) -> None:

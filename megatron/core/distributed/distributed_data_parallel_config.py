@@ -321,6 +321,12 @@ class DistributedDataParallelConfig:
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
 
+    fsdp_reduce_scatter_window_size: int = 1
+    """Megatron-FSDP v2 only. Maximum number of gradient contributions accumulated
+    into one DP-inner reduce-scatter input before submission. Values above one
+    require recorded execution order and FP32 communication and main gradients.
+    """
+
     def finalize(self) -> None:
         """Resolve local defaults after recipe edits and before wrapper construction.
 
@@ -407,6 +413,12 @@ class DistributedDataParallelConfig:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
             if self.megatron_fsdp_version != 2:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
+        if self.fsdp_reduce_scatter_window_size < 1:
+            raise ValueError("fsdp_reduce_scatter_window_size must be positive.")
+        if self.fsdp_reduce_scatter_window_size > 1 and (
+            not self.use_megatron_fsdp or self.megatron_fsdp_version != 2
+        ):
+            raise ValueError("FSDP reduce-scatter windows require Megatron-FSDP v2.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):

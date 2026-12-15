@@ -36,6 +36,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
 from megatron.training.training import wrap_model_chunks_with_ddp
 from tests.unit_tests.distributed.mfsdp_v2.mcore_utils import destroy_model_parallel
+from tests.unit_tests.distributed.mfsdp_v2.profiler_utils import collect_linked_event_groups
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -56,12 +57,14 @@ class _VirtualPipelineChunk(nn.Module):
         return self.fc(x)
 
 
-def _mfsdp_v2_ddp_config() -> DistributedDataParallelConfig:
+def _mfsdp_v2_ddp_config(window_size: int = 1) -> DistributedDataParallelConfig:
     """A DistributedDataParallelConfig accepted by MFSDP v2 validation."""
     return DistributedDataParallelConfig(
         use_megatron_fsdp=True,
         megatron_fsdp_version=2,
         data_parallel_sharding_strategy="optim_grads_params",
+        fsdp_reduce_scatter_window_size=window_size,
+        megatron_fsdp_main_grads_dtype=torch.float32 if window_size > 1 else None,
     )
 
 
@@ -74,7 +77,14 @@ def process_group_collection(distributed_setup):
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires at least 2 CUDA devices.")
-def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, process_group_collection):
+@pytest.mark.parametrize(
+    ("window_size", "num_microbatches"),
+    [(1, 2), (2, 2), (2, 3)],
+    ids=["window1", "window2", "window2-tail"],
+)
+def test_shared_context_across_virtual_pipeline_chunks(
+    distributed_setup, process_group_collection, window_size, num_microbatches
+):
     """Shared chunks record their complete execution across separate backward calls."""
     device = distributed_setup.device
 
@@ -96,7 +106,7 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
     wrapped_chunks = wrap_model_chunks_with_ddp(
         chunks,
         config,
-        _mfsdp_v2_ddp_config(),
+        _mfsdp_v2_ddp_config(window_size),
         DP=FullyShardedDataParallel,
         pg_collection=process_group_collection,
         disable_bucketing_per_chunk=[False] * len(chunks),
@@ -123,35 +133,74 @@ def test_shared_context_across_virtual_pipeline_chunks(distributed_setup, proces
     assert current_fully_shard_context() is None
 
     assert context.prefetch_order is PrefetchOrder.RECORDED
+    assert context.reduce_scatter_window_size == window_size
     inputs = torch.ones(2, 16, device=device, dtype=torch.bfloat16)
-    backward_events = []
-    for chunk in reversed(wrapped_chunks):
-        backward_events.append(ExecutionEvent(chunk.module, ExecutionEvent.Kind.PRE_BACKWARD))
-        backward_events.append(
-            ExecutionEvent(chunk.module, ExecutionEvent.Kind.POST_ACCUMULATE_GRAD)
+    expected = []
+    for microbatch in range(num_microbatches):
+        expected.extend(
+            ExecutionEvent(chunk.module, ExecutionEvent.Kind.PRE_FORWARD)
+            for chunk in wrapped_chunks
         )
-    expected = (
-        [ExecutionEvent(chunk.module, ExecutionEvent.Kind.PRE_FORWARD) for chunk in wrapped_chunks]
-        + backward_events
-    ) * 2
+        finalizes = microbatch == num_microbatches - 1
+        for chunk in reversed(wrapped_chunks):
+            expected.append(ExecutionEvent(chunk.module, ExecutionEvent.Kind.PRE_BACKWARD))
+            expected.append(
+                ExecutionEvent(
+                    chunk.module, ExecutionEvent.Kind.POST_ACCUMULATE_GRAD, finalizes=finalizes
+                )
+            )
+
+    def backward_iteration():
+        for microbatch in range(num_microbatches):
+            accumulating = microbatch < num_microbatches - 1
+            with wrapped_chunks[0].no_sync() if accumulating else nullcontext():
+                outputs = [chunk(inputs) for chunk in wrapped_chunks]
+                for output in reversed(outputs):
+                    output.float().sum().backward()
+        finalize_model_grads(wrapped_chunks, pg_collection=process_group_collection)
+
+    def assert_gradients():
+        for chunk in wrapped_chunks:
+            for parameter in chunk.parameters():
+                torch.testing.assert_close(
+                    parameter.grad,
+                    torch.full_like(parameter.grad, 2 * num_microbatches),
+                    rtol=0,
+                    atol=0,
+                )
+
     with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_OUTER):
-        for _ in range(2):
+        for iteration in range(3):
             for chunk in wrapped_chunks:
                 chunk.zero_grad(set_to_none=True)
-            for microbatch in range(2):
-                with wrapped_chunks[0].no_sync() if microbatch == 0 else nullcontext():
-                    outputs = [chunk(inputs) for chunk in wrapped_chunks]
-                    for output in reversed(outputs):
-                        output.float().sum().backward()
-            # Exercise production schedule completion so a missing context.post_backward()
-            # in finalize_model_grads cannot be hidden by calling it directly in the test.
-            finalize_model_grads(wrapped_chunks, pg_collection=process_group_collection)
+            profiler = torch.profiler.profile() if window_size > 1 and iteration == 1 else None
+            with profiler if profiler is not None else nullcontext():
+                backward_iteration()
+                if profiler is not None:
+                    torch.cuda.synchronize(device)
+            if profiler is not None:
+                packets = (num_microbatches + window_size - 1) // window_size
+                assert len(collect_linked_event_groups(profiler, "reduce_scatter")) == (
+                    len(wrapped_chunks) * packets
+                )
             assert not context.is_recording_execution_order
             assert list(context.execution_order) == expected
             assert context.execution_order.position == 0
-            # Each of two microbatches contributes two to every weight gradient.
-            for chunk in wrapped_chunks:
-                for parameter in chunk.parameters():
-                    torch.testing.assert_close(
-                        parameter.grad, torch.full_like(parameter.grad, 4), rtol=0, atol=0
-                    )
+            assert_gradients()
+
+        if window_size > 1:
+            capture_stream = torch.cuda.Stream(device=device)
+            capture_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(capture_stream):
+                for chunk in wrapped_chunks:
+                    chunk.zero_grad(set_to_none=False)
+                backward_iteration()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=capture_stream):
+                for chunk in wrapped_chunks:
+                    chunk.zero_grad(set_to_none=False)
+                backward_iteration()
+            torch.cuda.current_stream(device).wait_stream(capture_stream)
+            for _ in range(2):
+                graph.replay()
+                assert_gradients()

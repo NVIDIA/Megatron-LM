@@ -40,6 +40,8 @@ class ExecutionEvent:
 
     module: nn.Module
     kind: Kind
+    finalizes: bool = False
+    """Whether this event closes a recorded gradient-finalization boundary."""
 
 
 class ExecutionOrder:
@@ -47,7 +49,7 @@ class ExecutionOrder:
 
     def __init__(self, items: Iterable[ExecutionEvent] = ()) -> None:
         """Create a weak sequence, preserving every repeated occurrence."""
-        self._items: list[tuple[ref[nn.Module], ExecutionEvent.Kind]] = []
+        self._items: list[tuple[ref[nn.Module], ExecutionEvent.Kind, bool]] = []
         self._position = 0
         for item in items:
             self.append(item)
@@ -59,14 +61,18 @@ class ExecutionOrder:
 
     def append(self, item: ExecutionEvent) -> None:
         """Append a hook without consuming it."""
-        self._items.append((ref(item.module), item.kind))
+        self._items.append((ref(item.module), item.kind, item.finalizes))
 
     def __iter__(self) -> Iterator[ExecutionEvent]:
         """Iterate over live occurrences without retaining their modules."""
-        for module_ref, kind in self._items:
+        for module_ref, kind, finalizes in self._items:
             module = module_ref()
             if module is not None:
-                yield ExecutionEvent(module, kind)
+                yield ExecutionEvent(module, kind, finalizes)
+
+    def __len__(self) -> int:
+        """Return the number of recorded slots, including expired owners."""
+        return len(self._items)
 
     def expect(self, event: ExecutionEvent) -> None:
         """Raise when the cursor is not at ``event`` without advancing."""
@@ -81,9 +87,9 @@ class ExecutionOrder:
         index = self._position + offset
         if not 0 <= index < len(self._items):
             return None
-        module_ref, kind = self._items[index]
+        module_ref, kind, finalizes = self._items[index]
         module = module_ref()
-        return None if module is None else ExecutionEvent(module, kind)
+        return None if module is None else ExecutionEvent(module, kind, finalizes)
 
     def successors(self) -> Iterator[ExecutionEvent]:
         """Look ahead from the current occurrence without wrapping or advancing."""

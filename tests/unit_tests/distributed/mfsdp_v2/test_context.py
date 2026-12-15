@@ -151,9 +151,11 @@ def test_recorded_execution_order(distributed_setup):
         layer.register_forward_pre_hook(check_prefetched, prepend=True)
         layer.register_full_backward_pre_hook(check_prefetched, prepend=True)
     model.zero_grad(set_to_none=True)
-    model(inputs).sum().backward()
+    # Finalization boundaries are part of the recorded replay signature.
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+        model(inputs).sum().backward()
     for parameter in model.parameters():
-        assert parameter.grad.placements == (Replicate(), Shard(0))
+        assert parameter.grad.placements == (Partial("avg"), Shard(0))
 
 
 @pytest.mark.parametrize("prefetch_order", [PrefetchOrder.REGISTRATION, PrefetchOrder.RECORDED])

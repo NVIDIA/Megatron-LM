@@ -58,3 +58,23 @@ class RuntimePolicy:
     Pipeline schedulers disable this and call context.post_backward()
     explicitly after the complete schedule. Deferred cleanup still runs per backward.
     """
+
+    reduce_scatter_window_size: int = 1
+    """Maximum number of gradient contributions accumulated into one DP-inner RS input.
+
+    Values above one apply during replay after the first recorded schedule.
+    """
+
+    def __post_init__(self) -> None:
+        if self.reduce_scatter_window_size < 1:
+            raise ValueError("Reduce-scatter window size must be positive.")
+        if (
+            self.reduce_scatter_window_size > 1
+            and self.prefetch_order is not PrefetchOrder.RECORDED
+        ):
+            raise ValueError("Reduce-scatter windows require PrefetchOrder.RECORDED.")
+        if self.reduce_scatter_window_size > 1 and self.autograd_completes_execution:
+            raise ValueError(
+                "Reduce-scatter windows require autograd_completes_execution=False so the "
+                "recorded schedule can span all microbatches."
+            )
