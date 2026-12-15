@@ -246,7 +246,10 @@ def apply_modelopt_model_config(
 
 
 # Settings a launch decides for a saved model config, as {config field: argument}. A torch_dist
-# checkpoint loads at any parallel layout, so the saved config keeps only the architecture.
+# checkpoint loads at any parallel layout, so the saved config keeps only the architecture; the
+# launch also decides the training-only execution features, whose saved values a new layout can
+# reject (e.g. defer_embedding_wgrad_compute at PP 1, EP overlap at EP 1, stale derived shard and
+# microbatch-group counts). A field the command line does not expose takes its default.
 _LAUNCH_SETTINGS = {
     "tensor_model_parallel_size": "tensor_model_parallel_size",
     "pipeline_model_parallel_size": "pipeline_model_parallel_size",
@@ -262,44 +265,61 @@ _LAUNCH_SETTINGS = {
     "account_for_loss_in_pipeline_split": "account_for_loss_in_pipeline_split",
     "init_model_with_meta_device": "init_model_with_meta_device",
     "use_cpu_initialization": "use_cpu_initialization",
+    **{
+        name: name
+        for name in (
+            "microbatch_group_size_per_vp_stage",
+            "tensor_parallel_num_weight_shards",
+            "expert_tensor_parallel_num_weight_shards",
+            "gtp_weight_remat_size",
+            "expert_gtp_weight_remat_size",
+            "defer_embedding_wgrad_compute",
+            "delay_wgrad_compute",
+            "tp_comm_overlap",
+            "overlap_moe_expert_parallel_comm",
+            "overlap_dispatch_backward_with_experts_wgrad",
+            "ep_overlap_early_attn_memory_release",
+            "ep_overlap_unpaired_layer_post_process",
+            "moe_virtual_expert_load_balance",
+            "moe_training_matches_inference",
+            "recompute_granularity",
+            "recompute_method",
+            "recompute_num_layers",
+            "recompute_modules",
+            "moe_layer_recompute",
+            "distribute_saved_activations",
+            "residual_stream_recompute_num_layers",
+            "mhc_recompute_attn_cuda_graph_split",
+            "cpu_offloading",
+            "fine_grained_activation_offloading",
+            "fine_grained_offloading_buffer_size_gib",
+            "offload_modules",
+            "dynamic_context_parallel",
+            "sequence_packing_scheduler",
+            "pad_packed_seq_alignment",
+            "cuda_graph_impl",
+            "cuda_graph_modules",
+            "inference_cuda_graph_scope",
+            "enable_cuda_graph",
+            "external_cuda_graph",
+            "cuda_graph_thd_max_packed_sequences",
+        )
+    },
 }
 
-# Training-only or layout-coupled fields cleared when re-sharding a saved training checkpoint
-# for inference/PTQ so ModelParallelConfig/TransformerConfig.__post_init__ does not reject
-# the new layout (e.g. PP 2->1 with defer_embedding_wgrad_compute, EP 8->1 with EP overlap,
-# or TP/PP changes with stale derived shard/microbatch counts).
-_INFERENCE_TRAINING_RESETS = {
-    "defer_embedding_wgrad_compute": False,
-    "microbatch_group_size_per_vp_stage": None,
-    "gtp_weight_remat_size": 1,
-    "expert_gtp_weight_remat_size": 1,
-    "cpu_offloading": False,
-    "fine_grained_activation_offloading": False,
-    "fine_grained_offloading_buffer_size_gib": 0.0,
-    "recompute_granularity": None,
-    "recompute_method": None,
-    "recompute_num_layers": None,
-    "recompute_modules": None,
-    "moe_layer_recompute": False,
-    "distribute_saved_activations": False,
-    "residual_stream_recompute_num_layers": None,
-    "mhc_recompute_attn_cuda_graph_split": False,
-    "moe_training_matches_inference": False,
-    "overlap_moe_expert_parallel_comm": False,
-    "delay_wgrad_compute": False,
-    "overlap_dispatch_backward_with_experts_wgrad": False,
-    "ep_overlap_early_attn_memory_release": False,
-    "ep_overlap_unpaired_layer_post_process": False,
-    "moe_virtual_expert_load_balance": False,
-    "tp_comm_overlap": False,
-    "dynamic_context_parallel": False,
-    "sequence_packing_scheduler": None,
-    "pad_packed_seq_alignment": None,
-    "enable_cuda_graph": False,
-    "external_cuda_graph": False,
-    "cuda_graph_scope": None,
-    "cuda_graph_thd_max_packed_sequences": None,
-}
+
+def _launch_settings(args: Namespace, config) -> dict:
+    """Return the launch's value for each launch setting, or the field default without a flag."""
+    fields = {field.name: field for field in dataclasses.fields(config)}
+    launch = {}
+    for name, arg in _LAUNCH_SETTINGS.items():
+        if hasattr(args, arg):
+            launch[name] = getattr(args, arg)
+        elif fields[name].default_factory is not dataclasses.MISSING:
+            launch[name] = fields[name].default_factory()
+        else:
+            launch[name] = fields[name].default
+    return launch
 
 
 def _saved_model_config(args: Namespace) -> GPTModelConfig | HybridModelConfig | None:
@@ -356,22 +376,8 @@ def modelopt_inference_config_from_args(args: Namespace, *, disable_moe_grouped_
         )
         return inference_cfg_container_from_args(args, model_cfg=model_cfg)
 
-    launch = {**_INFERENCE_TRAINING_RESETS, "offload_modules": []}
-    for field, arg in _LAUNCH_SETTINGS.items():
-        launch[field] = getattr(args, arg)
-    for field in (
-        "microbatch_group_size_per_vp_stage",
-        "tensor_parallel_num_weight_shards",
-        "expert_tensor_parallel_num_weight_shards",
-    ):
-        launch[field] = getattr(args, field, None)
-    launch["cuda_graph_impl"] = getattr(args, "cuda_graph_impl", "none")
-    launch["cuda_graph_modules"] = list(getattr(args, "cuda_graph_modules", None) or [])
-    launch["inference_cuda_graph_scope"] = getattr(args, "inference_cuda_graph_scope", None)
-    if (
-        launch["pipeline_model_parallel_size"] > 1
-        and model_cfg.transformer.pipeline_dtype is None
-    ):
+    launch = _launch_settings(args, model_cfg.transformer)
+    if launch["pipeline_model_parallel_size"] > 1 and model_cfg.transformer.pipeline_dtype is None:
         launch["pipeline_dtype"] = model_cfg.transformer.params_dtype
     launch["max_seq_length_per_sample"] = (
         getattr(args, "max_seq_length_per_sample", None) or args.seq_length

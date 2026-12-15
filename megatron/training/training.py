@@ -1994,24 +1994,16 @@ def pretrain(
                     run_train_loop_without_updates=run_train_loop_without_updates,
                     suppress_microbatch_rampup_handling=suppress_microbatch_rampup_handling,
                 )
-            except BaseException as exc:
-                if (
-                    cfg_container.offline_distillation is not None
-                    and cfg_container.offline_distillation.teacher_save is not None
-                ):
-                    from megatron.training.distillation.v3_runtime import close_dump
-
-                    close_dump()
-                if isinstance(exc, Exception):
-                    # OTel: an uncaught training exception (a real hardware/CUDA/NCCL
-                    # fault, or an injected fault) would skip the _end_otel_job_spans()
-                    # at the bottom of pretrain(), leaving the in-flight megatron.train block
-                    # unended -> unexported (only the graceful-SIGTERM and normal-exit paths
-                    # flush it today). End + flush the open spans here, then re-raise so the
-                    # process still dies exactly as before. Idempotent -> no double-flush.
-                    # (SystemExit from the exit-interval path is NOT caught here; it already
-                    # flushed before sys.exit(). SIGKILL is unrecoverable regardless.)
-                    _end_otel_job_spans()
+            except Exception:
+                # OTel: an uncaught training exception (a real hardware/CUDA/NCCL
+                # fault, or an injected fault) would skip the _end_otel_job_spans()
+                # at the bottom of pretrain(), leaving the in-flight megatron.train block
+                # unended -> unexported (only the graceful-SIGTERM and normal-exit paths
+                # flush it today). End + flush the open spans here, then re-raise so the
+                # process still dies exactly as before. Idempotent -> no double-flush.
+                # (SystemExit from the exit-interval path is NOT caught here; it already
+                # flushed before sys.exit(). SIGKILL is unrecoverable regardless.)
+                _end_otel_job_spans()
                 raise
 
         print_datetime('after training is done')

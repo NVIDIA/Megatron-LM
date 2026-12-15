@@ -693,7 +693,9 @@ def test_text_only_pretrained_projects_language_config_and_weights(tmp_path, tie
         "lm_head.weight",
         "mtp.layers.0.weight",
     }
-    loaded = source.load_tensors(["model.embed_tokens.weight", "lm_head.weight", "mtp.layers.0.weight"])
+    loaded = source.load_tensors(
+        ["model.embed_tokens.weight", "lm_head.weight", "mtp.layers.0.weight"]
+    )
     torch.testing.assert_close(
         loaded["model.embed_tokens.weight"], tensors["model.language_model.embed_tokens.weight"]
     )

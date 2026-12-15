@@ -126,8 +126,9 @@ Arrow file, releasing each input segment as it goes, uploads or copies the compl
 file to the destination, and removes the temporary file after success. No extra writer
 process is started, and no full-flush payload is pickled through the worker queue.
 
-Shared memory holds at most the current save interval and one earlier flush that the
-worker is still uploading. If an older flush is still uploading, the teacher waits.
+The worker handles one flush at a time. While it uploads one flush, at most two later
+flushes wait in shared memory; past that, the teacher waits for the worker. This lets
+uploads fall behind by up to two save intervals before training slows.
 Each writer may also use at most its share of 80% of the node's free `/dev/shm`, split
 evenly among the node's writers. One writer runs per tensor- and context-parallel
 group on the last pipeline stage. One complete save interval must fit that share;

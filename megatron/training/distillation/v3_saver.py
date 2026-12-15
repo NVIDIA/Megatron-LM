@@ -268,16 +268,6 @@ class PairedLogitsSaver(LogitsSaverHooks):
             self._iteration_records = None
         self._topp_kept_counts.clear()
 
-    def _flush_completed(self, key: str) -> bool:
-        """Whether the worker has reported a completed upload for ``key``."""
-        results = getattr(self, "_results", None)
-        if results is None:
-            return False
-        try:
-            return key in results
-        except (EOFError, OSError):
-            return False
-
     def _buffer_record(self, record: dict) -> None:
         """Keep iteration data in shared memory and only sample cursors in Python."""
         batch = record["batch"]
@@ -290,7 +280,6 @@ class PairedLogitsSaver(LogitsSaverHooks):
                     budget if budget is not None else shared_memory_budget(1),
                     failure_event=getattr(self, "_failure_event", None),
                     worker_alive=_checkpoint_worker_alive,
-                    flush_done=self._flush_completed,
                 )
             self._shared_buffer.append(batch)
         self._pending_writes[(record["start"], record["end"])] = {
@@ -315,7 +304,7 @@ class PairedLogitsSaver(LogitsSaverHooks):
                 "writer_mbs": get_args().micro_batch_size,
             }
         buffer = getattr(self, "_shared_buffer", None)
-        shared = buffer.take(key=task["key"]) if task is not None and buffer is not None else None
+        shared = buffer.take() if task is not None and buffer is not None else None
         self._last_flush = task
         return self.save_dir, shared, self._meta_bytes, task, self._results, self._failure_event
 
@@ -412,9 +401,6 @@ class PairedLogitsSaver(LogitsSaverHooks):
                         local = self._results.pop(task["key"], None)
                         if local is None:
                             raise RuntimeError("Offline KD v3 writer exited without a report")
-                        buffer = getattr(self, "_shared_buffer", None)
-                        if buffer is not None:
-                            buffer.mark_completed(task["key"])
                 except Exception as error:
                     local = {"error": f"{type(error).__name__}: {error}"}
             leader = group is None or dist.get_rank() == src

@@ -159,9 +159,7 @@ def test_saved_model_config_reshards_pp_and_clears_training_settings(tmp_path):
     pp1_dir = tmp_path / "pp1"
     _save_checkpoint(pp1_dir, saved_pp1)
 
-    pp2_args = make_modelopt_test_args(
-        num_layers=4, pipeline_model_parallel_size=2, world_size=2
-    )
+    pp2_args = make_modelopt_test_args(num_layers=4, pipeline_model_parallel_size=2, world_size=2)
     pp2_args.load = str(pp1_dir)
     cfg_pp2 = mc.modelopt_inference_config_from_args(pp2_args)
     assert cfg_pp2.model.transformer.pipeline_model_parallel_size == 2

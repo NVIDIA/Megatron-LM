@@ -9,13 +9,11 @@ then uploads that file without materializing another full-flush bytes object.
 
 from __future__ import annotations
 
-import atexit
 import json
 import os
 import tempfile
 import time
 import uuid
-import weakref
 from multiprocessing.shared_memory import SharedMemory
 from typing import Any, Callable
 
@@ -23,42 +21,18 @@ import pyarrow as pa
 
 from .format.arrow import IncrementalFileWriter, merge_schemas
 
-_LOCAL_TRACKED: set[str] = set()
-
-
-def _unregister_tracked(name: str) -> None:
-    """Drop a segment unlinked by another process from this process's resource tracker."""
-    try:
-        from multiprocessing import resource_tracker
-
-        resource_tracker.unregister("/" + name.lstrip("/"), "shared_memory")
-    except Exception:
-        pass
-
 
 def _unlink(name: str) -> None:
     try:
         segment = SharedMemory(name=name)
     except FileNotFoundError:
-        if name in _LOCAL_TRACKED:
-            _LOCAL_TRACKED.discard(name)
-            _unregister_tracked(name)
         return
     try:
         segment.unlink()
     except FileNotFoundError:
-        _unregister_tracked(name)
+        pass
     finally:
-        _LOCAL_TRACKED.discard(name)
         segment.close()
-
-
-def _close_buffer_ref(ref: weakref.ReferenceType[SharedFlushBuffer], owner_pid: int) -> None:
-    if os.getpid() != owner_pid:
-        return
-    buffer = ref()
-    if buffer is not None:
-        buffer.close()
 
 
 def shared_memory_budget(local_writers: int) -> int:
@@ -77,11 +51,11 @@ def shared_memory_budget(local_writers: int) -> int:
 
 
 class SharedFlushBuffer:
-    """Hold the current interval and at most one earlier flush in flight.
+    """Hold the current interval and earlier flushes in shared memory until the worker takes them.
 
-    The earlier flush is the one the async checkpoint worker is still compressing and
-    uploading. ``max_bytes`` caps their combined shared-memory size in case a single flush
-    is large.
+    The async checkpoint worker handles one flush at a time: it compresses the flush into a
+    local file, releasing its segments, then uploads that file. Appending blocks while two
+    earlier flushes still wait in shared memory, or when ``max_bytes`` would be exceeded.
     """
 
     _WARN_SECONDS = 600
@@ -91,25 +65,17 @@ class SharedFlushBuffer:
         max_bytes: int,
         failure_event: Any = None,
         worker_alive: Callable[[], bool] | None = None,
-        flush_done: Callable[[str], bool] | None = None,
     ) -> None:
         if max_bytes <= 0:
             raise ValueError("The offline KD shared-memory budget must be positive")
         self.max_bytes = max_bytes
         self.failure_event = failure_event
         self.worker_alive = worker_alive
-        self.flush_done = flush_done
         self.current: list[dict[str, Any]] = []
         self.current_bytes = 0
-        # One {segment name: size} map per flush handed to the worker and not yet complete.
+        # One {segment name: size} map per flush handed to the worker and not yet consumed.
         self.outstanding: list[dict[str, int]] = []
-        self._outstanding_keys: list[str | None] = []
-        self._completed: set[str] = set()
         self.schema = None
-        owner_pid = os.getpid()
-        ref = weakref.ref(self)
-        self._atexit_close = lambda: _close_buffer_ref(ref, owner_pid)
-        atexit.register(self._atexit_close)
 
     @property
     def owned(self) -> dict[str, int]:
@@ -123,36 +89,12 @@ class SharedFlushBuffer:
     def held_bytes(self) -> int:
         return self.current_bytes + sum(sum(flush.values()) for flush in self.outstanding)
 
-    def mark_completed(self, key: str) -> None:
-        """Record that ``key``'s upload was confirmed by the finalizer."""
-        self._completed.add(key)
-        self._reap()
-
-    def _is_completed(self, key: str | None) -> bool:
-        if key is None:
-            return True
-        if key in self._completed:
-            return True
-        return self.flush_done is not None and self.flush_done(key)
-
     def _reap(self) -> None:
-        """Forget segments the worker has unlinked and flushes whose upload completed."""
-        kept_flushes: list[dict[str, int]] = []
-        kept_keys: list[str | None] = []
-        for flush, key in zip(self.outstanding, self._outstanding_keys):
+        """Forget segments the worker has already consumed and unlinked."""
+        for flush in self.outstanding:
             for name in [name for name in flush if not os.path.exists("/dev/shm/" + name)]:
                 del flush[name]
-                if name in _LOCAL_TRACKED:
-                    _LOCAL_TRACKED.discard(name)
-                    _unregister_tracked(name)
-            if not flush and self._is_completed(key):
-                if key is not None:
-                    self._completed.discard(key)
-                continue
-            kept_flushes.append(flush)
-            kept_keys.append(key)
-        self.outstanding = kept_flushes
-        self._outstanding_keys = kept_keys
+        self.outstanding = [flush for flush in self.outstanding if flush]
 
     def _must_wait(self, size: int) -> bool:
         return len(self.outstanding) > 1 or self.held_bytes + size > self.max_bytes
@@ -210,37 +152,31 @@ class SharedFlushBuffer:
                 sink.close()
                 del stream, sink
         except BaseException as caught:
-            # Tracebacks can retain Arrow views onto segment.buf; release those frames
-            # before closing the shared mapping, while preserving the original exception.
+            # As in stage_shared_file: release traceback frames holding Arrow views
+            # before closing the shared mapping, while preserving the exception.
             error = caught.with_traceback(None)
         segment.close()
         if error is not None:
             segment.unlink()
             raise error from None
-        _LOCAL_TRACKED.add(segment.name)
         self.current.append({"name": segment.name, "size": size})
         self.current_bytes += size
         self.schema = schema
 
-    def take(self, *, key: str | None = None) -> dict | None:
+    def take(self) -> dict | None:
         """Hand off descriptors; keep cleanup ownership until the worker consumes them."""
-        self._reap()
         if not self.current:
             return None
         descriptor = {"batches": self.current, "schema": self.schema.serialize().to_pybytes()}
         self.outstanding.append({part["name"]: part["size"] for part in self.current})
-        self._outstanding_keys.append(key)
         self.current, self.current_bytes, self.schema = [], 0, None
         return descriptor
 
     def close(self) -> None:
         """Remove abandoned segments after async finalization or a failed run."""
-        atexit.unregister(self._atexit_close)
         for name in self.owned:
             _unlink(name)
         self.current, self.current_bytes, self.outstanding = [], 0, []
-        self._outstanding_keys.clear()
-        self._completed.clear()
         self.schema = None
 
 
@@ -264,13 +200,8 @@ def stage_shared_file(descriptor: dict, metadata: bytes | str) -> dict:
                 error = caught.with_traceback(None)
             segment.close()
             if error is not None:
-                # In the worker process, drop the segment from its resource tracker while
-                # leaving /dev/shm intact for the owner's close() to remove.
-                if part["name"] not in _LOCAL_TRACKED:
-                    _unregister_tracked(part["name"])
                 raise error from None
             segment.unlink()
-            _LOCAL_TRACKED.discard(part["name"])
         return {"local_path": path, "index": writer.finish()}
     except BaseException:
         writer.abort()
