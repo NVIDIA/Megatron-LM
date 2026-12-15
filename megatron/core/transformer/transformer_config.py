@@ -1877,7 +1877,7 @@ class TransformerConfig(ModelParallelConfig):
     """The submodules to offload its input.
     choices: "attn_norm", "qkv_linear", "core_attn", "attn_proj",
              "mlp_norm", "expert_fc1", "moe_act", "fused_group_mlp", "fused_moe_op", "gdp_qkv",
-             "shortcut_post_norm".
+             "gdn_qkv", "gdn_core_attn", "gdn_out_proj", "shortcut_post_norm".
     "attn_norm": offload the input of the normalization in the attention part.
     "qkv_linear": offload the input of the qkv linear part.
     "core_attn": offload the input of the core attention part.
@@ -1897,6 +1897,9 @@ class TransformerConfig(ModelParallelConfig):
         Requires moe_megakernel_backend="te"; excludes routing and shared experts.
     "gdp_qkv": offload the input of the causal conv and QKV preparation in the
                GatedDeltaProduct mixer.
+    "gdn_qkv": offload activations saved by GDN convolution and QKV preparation.
+    "gdn_core_attn": offload activations saved by the gated delta rule.
+    "gdn_out_proj": offload the input to the GDN output projection.
     "shortcut_post_norm": offload the input of the shortcut output normalization.
             Requires moe_shortcut_connection=True.
     """
@@ -1959,6 +1962,13 @@ class TransformerConfig(ModelParallelConfig):
     overlap_moe_expert_parallel_comm); otherwise it is everything the rank offloads in
     an iteration, across all microbatches and model chunks. This bounds the shared
     offload buffer, not other host allocations or allocator caches."""
+
+    @property
+    def gdn_offload_modules(self) -> set[str]:
+        """Return the active GDN activation offload scopes."""
+        if not self.fine_grained_activation_offloading:
+            return set()
+        return {"gdn_qkv", "gdn_core_attn", "gdn_out_proj"}.intersection(self.offload_modules or ())
 
     @classmethod
     def from_config(cls, config: "TransformerConfig") -> Self:
@@ -3789,6 +3799,9 @@ class TransformerConfig(ModelParallelConfig):
                 "mlp_norm",
                 "qkv_linear",
                 "gdp_qkv",
+                "gdn_qkv",
+                "gdn_core_attn",
+                "gdn_out_proj",
                 "shortcut_post_norm",
             }
             invalid_modules = set(self.offload_modules) - allowed_modules
@@ -3796,6 +3809,32 @@ class TransformerConfig(ModelParallelConfig):
                 f'Invalid choices for offload_modules: {invalid_modules}. '
                 f'Allowed modules are: {allowed_modules}'
             )
+            gdn_offload = self.gdn_offload_modules
+            if gdn_offload:
+                if self.experimental_attention_variant != "gdn" and not (
+                    self.is_hybrid_model and self.experimental_attention_variant is None
+                ):
+                    raise ValueError("GDN offloading requires Gated Delta Net layers.")
+                if (
+                    self.cuda_graph_impl != "none"
+                    or self.enable_cuda_graph
+                    or self.external_cuda_graph
+                ):
+                    raise ValueError("GDN offloading does not support CUDA graphs.")
+                # Checkpointed forwards do not record the saved tensors needed for offload.
+                selective = self.recompute_granularity == "selective"
+                recomputed = (self.recompute_modules or ()) if selective else ()
+                if self.recompute_granularity == "full" or "gdn" in recomputed:
+                    raise ValueError("GDN offloading is incompatible with whole-GDN recomputation.")
+                if "gdn_out_proj" in gdn_offload and "gdn_norm_out" in recomputed:
+                    raise ValueError(
+                        "gdn_out_proj offloading conflicts with gdn_norm_out recomputation."
+                    )
+                if "gdn_qkv" in gdn_offload and self.gdn_pre_gated_delta_rule_fusion:
+                    # The fused backward reads saved tensors repeatedly and the gate aliases QKV.
+                    raise ValueError(
+                        "gdn_qkv offloading conflicts with gdn_pre_gated_delta_rule_fusion."
+                    )
             if "fused_moe_op" in self.offload_modules and self.moe_megakernel_backend != "te":
                 raise ValueError("fused_moe_op offloading requires moe_megakernel_backend='te'.")
             if self.moe_megakernel_backend == "te":

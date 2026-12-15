@@ -441,6 +441,17 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 schedule_group_sizes = segment_pattern.schedule_group_sizes
 
         # Validate the full architecture, including MTP heads on other pipeline stages.
+        if self.config.gdn_offload_modules:
+            if self.hybrid_layer_config_list is not None:
+                has_gdn = any(
+                    isinstance(layer, layer_utils.GDNLayerConfig)
+                    and layer.experimental_attention_variant != "gdn2"
+                    for layer in architecture_layer_configs
+                )
+            else:
+                has_gdn = layer_utils.Symbols.GDN in (self.hybrid_layer_pattern or "")
+            if not has_gdn:
+                raise ValueError("GDN offloading requires a hybrid model with GDN layers.")
         if self.config.mtp_kl_loss_weight > 0 and (
             self.config.mtp_num_layers is None or self.config.mtp_num_layers <= 0
         ):
