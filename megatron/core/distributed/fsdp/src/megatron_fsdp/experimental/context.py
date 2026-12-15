@@ -1,4 +1,4 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -17,6 +17,7 @@
 import enum
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 from weakref import WeakKeyDictionary
 
 import torch
@@ -54,7 +55,7 @@ class FsdpContext:
     """Runtime stream and prefetch state shared by FSDP roots constructed together."""
 
     allgather_stream: torch.cuda.Stream
-    inner_reduction_stream: torch.cuda.Stream
+    _inner_reduction_streams: dict[Any, torch.cuda.Stream]
     # Aliases inner_reduction_stream unless DP-outer overlap is enabled.
     outer_reduction_stream: torch.cuda.Stream
     # Active mode, controlled by finalize_gradients().
@@ -130,7 +131,7 @@ class FsdpContext:
         #                  have a separate stream.
         # Outer all-gather separation is not implemented yet; the outer option
         # currently affects only reduction.
-        self.inner_reduction_stream = torch.cuda.Stream(device)
+        self._inner_reduction_streams = {None: torch.cuda.Stream(device)}
         self.allgather_stream = (
             torch.cuda.Stream(device)
             if overlap_allgather_reduction
@@ -217,6 +218,28 @@ class FsdpContext:
         """Current stream on this context's device."""
         return torch.cuda.current_stream(self.allgather_stream.device)
 
+    @property
+    def inner_reduction_stream(self) -> torch.cuda.Stream:
+        """Default inner reduction stream, shared by the first registered mesh."""
+        return next(iter(self._inner_reduction_streams.values()))
+
+    def inner_reduction_stream_for(self, mesh: Any) -> torch.cuda.Stream:
+        """Return the inner reduction stream for a mesh's shape and ranks."""
+        if mesh is None:
+            return self.inner_reduction_stream
+        key = (tuple(mesh.mesh.shape), tuple(mesh.mesh.flatten().tolist()))
+        if key not in self._inner_reduction_streams:
+            self._inner_reduction_streams[key] = (
+                self._inner_reduction_streams.pop(None)
+                if None in self._inner_reduction_streams
+                else torch.cuda.Stream(self.inner_reduction_stream.device)
+            )
+        return self._inner_reduction_streams[key]
+
+    def inner_reduction_streams(self) -> list[torch.cuda.Stream]:
+        """Return every inner reduction stream, with the default stream first."""
+        return list(self._inner_reduction_streams.values())
+
     @contextmanager
     def finalize_gradients(
         self, mode: GradientFinalizationMode = GradientFinalizationMode.REDUCE_OUTER_AND_WAIT
@@ -278,7 +301,8 @@ class FsdpContext:
         # must be complete here.
         for module in self._module_names:
             module.reshard()
-        self.current_stream().wait_stream(self.inner_reduction_stream)
+        for stream in self.inner_reduction_streams():
+            self.current_stream().wait_stream(stream)
         if self.outer_reduction_stream is not self.inner_reduction_stream:
             self.current_stream().wait_stream(self.outer_reduction_stream)
 
@@ -289,7 +313,8 @@ class FsdpContext:
         allocation on the reduce-scatter stream is illegal during capture. The DP-outer
         reduction stream needs no fork: it joins via its wait on the reduce-scatter stream.
         """
-        self.inner_reduction_stream.wait_stream(self.current_stream())
+        for stream in self.inner_reduction_streams():
+            stream.wait_stream(self.current_stream())
 
     def _finish_execution_order(self) -> None:
         """Finish recording or validate replay at the execution-window boundary."""
