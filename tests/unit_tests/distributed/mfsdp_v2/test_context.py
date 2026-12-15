@@ -160,9 +160,10 @@ def test_recorded_execution_order(distributed_setup):
         # Check before FSDP's own hooks, so on-demand unsharding cannot satisfy the assertion.
         layer.register_forward_pre_hook(check_prefetched, prepend=True)
         layer.register_full_backward_pre_hook(check_prefetched, prepend=True)
-    # Discard the unfinished sum, then run a microbatch that includes the outer reduction.
+    # Finalization boundaries are part of the recorded replay signature.
     model.zero_grad(set_to_none=True)
-    model(inputs).sum().backward()
+    with context.finalize_gradients(mode=GradientFinalizationMode.REDUCE_INNER_ONLY):
+        model(inputs).sum().backward()
     context.finish_grad_sync()
 
     # Check values only now, so the CPU does not wait for the GPU between microbatches.
@@ -170,6 +171,23 @@ def test_recorded_execution_order(distributed_setup):
         torch.testing.assert_close(
             inner_only_grad, torch.full_like(inner_only_grad, 8.0 * (outer_rank + 1))
         )
+        grad = parameter.grad.to_local()
+        torch.testing.assert_close(grad, torch.full_like(grad, 8.0 * (outer_rank + 1)))
+
+    # Replay rejects a changed finalization boundary, so check the default outer boundary
+    # on a fresh recorded context (the first backward records and performs outer reduction).
+    outer_model = Model().to(device)
+    with fully_shard_context(
+        FsdpContext(
+            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
+        )
+    ) as outer_context:
+        for layer in outer_model.children():
+            fully_shard(layer, mesh, placements)
+        fully_shard(outer_model, mesh, placements)
+    outer_model(inputs).sum().backward()
+    outer_context.finish_grad_sync()
+    for parameter in outer_model.parameters():
         grad = parameter.grad.to_local()
         torch.testing.assert_close(grad, torch.full_like(grad, 12.0))
 

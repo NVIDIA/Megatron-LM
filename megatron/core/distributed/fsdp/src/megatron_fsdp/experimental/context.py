@@ -17,13 +17,19 @@
 import enum
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import TYPE_CHECKING, cast
 from weakref import WeakKeyDictionary
 
 import torch
 from torch import nn
 
 from .execution_order import ExecutionEvent, ExecutionOrder
+from .rs_plan import GradientAction, ReduceScatterPlan
 from .runtime_policy import PrefetchOrder, RuntimePolicy
+
+if TYPE_CHECKING:
+    from .module import FsdpModule
+    from .parameter_group import FsdpParameterGroup
 
 
 class GradientFinalizationMode(enum.Enum):
@@ -71,6 +77,8 @@ class FsdpContext:
     # this context's reduce-scatter stream. Each context owns its own stream, so
     # independent roots sharing a context need only one completion callback.
     _post_autograd_hook_registered: bool
+    reduce_scatter_window_size: int
+    _rs_plan: ReduceScatterPlan | None
 
     def __init__(
         self,
@@ -120,6 +128,8 @@ class FsdpContext:
         self._module_names = WeakKeyDictionary()
         self.parameter_to_owner = parameter_to_owner
         self._is_finalized = False
+        self.reduce_scatter_window_size = runtime_policy.reduce_scatter_window_size
+        self._rs_plan = None
         # The two overlap options independently split streams from the inner
         # reduction stream. With (overlap_allgather_reduction,
         # overlap_outer_communication), the assignments are:
@@ -167,6 +177,19 @@ class FsdpContext:
         """Finalize roots, names, and cross-root prefetch orders."""
         if self._is_finalized:
             raise RuntimeError("FSDP context is already finalized.")
+        if self.reduce_scatter_window_size > 1:
+            for module in self._registered_modules:
+                for group in cast("FsdpModule", module).parameter_groups:
+                    if not (group.requires_grad and group.requires_inner_reduction):
+                        continue
+                    assert group.main_grad is not None
+                    if (
+                        group.grad_comm_dtype != torch.float32
+                        or group.main_grad.dtype != torch.float32
+                    ):
+                        raise ValueError(
+                            "Reduce-scatter windows require FP32 communication and main gradients."
+                        )
 
         # Successful FsdpModule initialization registers the module, and fully_shard
         # rejects children from another context. Membership identifies this context's
@@ -297,8 +320,18 @@ class FsdpContext:
             raise RuntimeError("FSDP execution ended before the recorded order was complete.")
         self._recording_execution_order = False
 
+    def rs_actions(self) -> tuple[GradientAction, ...] | None:
+        """Read the actions for the currently validated hook before advancing the cursor."""
+        if self._rs_plan is None:
+            return None
+        return self._rs_plan.actions_by_slot[self.execution_order.position]
+
     def post_backward(self) -> None:
         """Complete the execution order after all backwards in this schedule."""
+        if self.is_recording_execution_order and self.reduce_scatter_window_size > 1:
+            self._rs_plan = ReduceScatterPlan.compile(
+                self.execution_order, self.reduce_scatter_window_size
+            )
         self._finish_execution_order()
 
     def post_microbatch(self) -> None:
