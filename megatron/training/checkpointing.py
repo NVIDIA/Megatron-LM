@@ -89,8 +89,6 @@ from .one_logger_utils import on_save_checkpoint_start, on_save_checkpoint_succe
 from .utils import append_to_progress_log, is_last_rank, print_rank_0, print_rank_last, warn_rank_0
 
 try:
-    from megatron.core.distributed import DistributedDataParallel, TorchFullyShardedDataParallel
-    from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV1
     from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
         preprocess_state_dict_for_uneven_dtensor,
     )
@@ -108,7 +106,6 @@ try:
         rename_pp_layer_keys,
         validate_fsdp_dtensor_model_load,
     )
-    from megatron.core.transformer.module import Float16Module
 
     HAVE_MEGATRON_FSDP = True
 except ImportError:
@@ -809,22 +806,6 @@ def save_grads(save_dir, state_dict, iteration, grad_label):
     )
 
 
-def _unwrap_checkpoint_model(model, ckpt_format, ddp_config):
-    """Keep MFSDP v2 checkpoint adapters while removing outer training wrappers."""
-    if ckpt_format != "fsdp_dtensor" or ddp_config is None or ddp_config.megatron_fsdp_version != 2:
-        return unwrap_model(model)
-
-    return unwrap_model(
-        model,
-        module_instances=(
-            DistributedDataParallel,
-            TorchFullyShardedDataParallel,
-            FullyShardedDataParallelV1,
-            Float16Module,
-        ),
-    )
-
-
 # Reports the save to the fault-tolerance monitor (no-op if FT is not enabled); reentrant.
 @ft_integration.checkpoint_save_section()
 def save_checkpoint(
@@ -910,9 +891,8 @@ def save_checkpoint(
     # Prepare E2E metrics at start of save checkpoint
     productive_metrics = on_save_checkpoint_start(checkpoint.async_save)
 
-    # Only rank zero of the data parallel writes to the disk. Converters run from an
-    # inference container, which has no DDP section; the load path already tolerates that.
-    model = _unwrap_checkpoint_model(model, save_format, getattr(cfg, "ddp", None))
+    # Only rank zero of the data parallel writes to the disk.
+    model = unwrap_model(model)
 
     # --freeze-all-layers: weights are frozen, so skip the weight write and its finalizers; dump
     # progress is recorded separately via the post-logits finalize (see the async block below).
@@ -3251,6 +3231,7 @@ def load_checkpoint(
         if train_state is not None:
             train_state.effective_finetune = finetune
 
+    model = unwrap_model(ddp_model)
     # Inference has no training wrapper, but can still load an MFSDP checkpoint.
     use_megatron_fsdp = (
         cfg.ddp.use_megatron_fsdp
@@ -3262,7 +3243,7 @@ def load_checkpoint(
         if hasattr(cfg, "ddp")
         else any(
             get_model_config(chunk).fp8_param or get_model_config(chunk).fp4_param
-            for chunk in ddp_model
+            for chunk in model
         )
     )
 
@@ -3300,8 +3281,6 @@ def load_checkpoint(
             '--inference-shards is incompatible with legacy torch checkpoints; '
             'convert the checkpoint to torch_dist first'
         )
-
-    model = _unwrap_checkpoint_model(ddp_model, ckpt_format, getattr(cfg, "ddp", None))
 
     if model_sharded_state_dict_modifier is not None and ckpt_format != 'torch_dist':
         raise NotImplementedError(

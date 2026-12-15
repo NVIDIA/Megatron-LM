@@ -143,9 +143,8 @@ def _fsdp_layer_chunk(layer_number):
     layer.layer_number = layer_number
     layer.weight = torch.nn.Parameter(torch.ones(1))
     chunk = torch.nn.Module()
-    chunk.module = torch.nn.Module()
-    chunk.module.decoder = torch.nn.Module()
-    chunk.module.decoder.layers = torch.nn.ModuleList([layer])
+    chunk.decoder = torch.nn.Module()
+    chunk.decoder.layers = torch.nn.ModuleList([layer])
     chunk.config = SimpleNamespace(num_moe_experts=None)
     return chunk
 
@@ -154,7 +153,7 @@ def test_preprocess_fsdp_dtensor_merges_chunk_names():
     """A VPP rank's chunks are merged under the global names used across stages."""
     chunks = [_fsdp_layer_chunk(1), _fsdp_layer_chunk(5)]
     names = ["module.decoder.layers.0.weight", "module.decoder.layers.4.weight"]
-    weights = [chunk.module.decoder.layers[0].weight for chunk in chunks]
+    weights = [chunk.decoder.layers[0].weight for chunk in chunks]
     exp_avg = torch.ones(1)
     state_dict = {
         "model0": {"decoder.layers.0.weight": weights[0]},
@@ -183,41 +182,9 @@ def test_preprocess_fsdp_dtensor_merges_chunk_names():
     assert processed["optimizer"]["state"][names[0]]["exp_avg"] is exp_avg
     assert "model0" in state_dict
 
-    chunks[1].module.decoder.layers[0].layer_number = 1
+    chunks[1].decoder.layers[0].layer_number = 1
     with pytest.raises(ValueError, match="Non-unique"):
         checkpointing.preprocess_fsdp_dtensor_state_dict(config, state_dict, chunks)
-
-
-def test_save_checkpoint_accepts_converter_config_without_ddp(monkeypatch):
-    """Checkpoint converters save through InferenceConfigContainer, which has no DDP section."""
-    cfg = InferenceConfigContainer(
-        model=None,
-        checkpoint=CheckpointConfig(save="/tmp/unused", ckpt_format="fsdp_dtensor"),
-        inference=InferenceSetupConfig(),
-    )
-    assert not hasattr(cfg, "ddp")
-    monkeypatch.setattr(checkpointing, "get_run_config", lambda: cfg)
-    monkeypatch.setattr(checkpointing, "get_args", lambda: SimpleNamespace())
-    monkeypatch.setattr(checkpointing, "on_save_checkpoint_start", lambda async_save: None)
-    seen = {}
-
-    def unwrap(model, ckpt_format, ddp_config):
-        seen["ckpt_format"] = ckpt_format
-        seen["ddp_config"] = ddp_config
-        raise RuntimeError("unwrap reached")
-
-    monkeypatch.setattr(checkpointing, "_unwrap_checkpoint_model", unwrap)
-    with pytest.raises(RuntimeError, match="unwrap reached"):
-        save_checkpoint(
-            1,
-            [torch.nn.Linear(1, 1)],
-            None,
-            None,
-            0,
-            save="/tmp/unused",
-            ckpt_format="fsdp_dtensor",
-        )
-    assert seen == {"ckpt_format": "fsdp_dtensor", "ddp_config": None}
 
 
 class MockModel(MegatronModule):
