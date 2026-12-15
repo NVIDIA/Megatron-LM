@@ -457,7 +457,17 @@ class InferenceClient:
         if request_id not in self._pending_source_requests:
             abort_future.set_result(True)
         else:
-            self._send_abort(request_id)
+            try:
+                self._send_abort(request_id)
+            except Exception:
+                # The abort never left the client. Drop this waiter so a retry
+                # with the same ID sends the abort again instead of returning a
+                # future that nothing will resolve.
+                if self.abort_futures.get(request_id) is abort_future:
+                    self.abort_futures.pop(request_id)
+                if not abort_future.done():
+                    abort_future.cancel()
+                raise
         return abort_future
 
     def _mark_source_safe(self, request_id: int) -> None:
