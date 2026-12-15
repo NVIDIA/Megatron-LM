@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import copy
+import logging
 from typing import Any, Optional
 
 from megatron.core import mpu
@@ -14,7 +15,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     update_num_microbatches,
 )
-from megatron.core.utils import get_model_config
+from megatron.core.utils import get_model_config, log_single_rank
 from megatron.rl.inference.disagg import build_disagg_inference_model
 from megatron.rl.rl_utils import inference_model_alloc_context
 from megatron.training.callbacks import Callback, CallbackContext
@@ -29,6 +30,8 @@ try:
     HAVE_FSDP2 = True
 except ImportError:
     HAVE_FSDP2 = False
+
+logger = logging.getLogger(__name__)
 
 
 def build_rl_inference_model(
@@ -177,6 +180,20 @@ def reinitialize_grpo_microbatch_calculator(args: Any, data_parallel_size: int) 
     print_rank_0(f"> GRPO training: num_microbatches set to {get_num_microbatches()}")
 
 
+def describe_run_mode(rl_config: Any, *, skip_train: bool, optimizer_built: bool) -> str:
+    """The start-up line naming an RL run's mode."""
+    if skip_train:
+        mode, logprob_passes = "eval-only (--skip-train)", False
+    elif rl_config.rl_rollout_only:
+        mode, logprob_passes = "rollout-only", not rl_config.rl_skip_trainer_logprobs
+    else:
+        mode, logprob_passes = "train", True
+    return (
+        f"RL run mode: {mode}; optimizer: {'built' if optimizer_built else 'not built'}; "
+        f"trainer log-prob passes: {'run' if logprob_passes else 'not run'}."
+    )
+
+
 class RLSetupCallback(Callback):
     """Builds the RL loop's state at `on_data_init_start` and keeps it for the rollout hooks."""
 
@@ -203,11 +220,23 @@ class RLSetupCallback(Callback):
         )
         if not cfg.validation.skip_train:
             # GRPO loop state; eval-only runs (--skip-train) evaluate the loaded weights directly.
-            self.ref_state_dict = load_reference_state_dict(
-                self.model,
-                context.checkpointing_context,
-                args,
-                rollout_only=self._rl_config.rl_rollout_only,
-            )
+            # Only the reference log-prob pass reads the reference weights.
+            if not self._rl_config.rl_skip_trainer_logprobs:
+                self.ref_state_dict = load_reference_state_dict(
+                    self.model,
+                    context.checkpointing_context,
+                    args,
+                    rollout_only=self._rl_config.rl_rollout_only,
+                )
             # RL runs on the plain MPU groups: the loop's data-parallel size for them.
             reinitialize_grpo_microbatch_calculator(args, mpu.get_data_parallel_world_size())
+        log_single_rank(
+            logger,
+            logging.INFO,
+            describe_run_mode(
+                self._rl_config,
+                skip_train=cfg.validation.skip_train,
+                optimizer_built=self.optimizer is not None,
+            ),
+            rank=0,
+        )

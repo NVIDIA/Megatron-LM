@@ -1,5 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import functools
+import inspect
 import logging
 from collections import OrderedDict
 from contextlib import nullcontext
@@ -10,9 +12,10 @@ from torch import Tensor
 
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
+from megatron.core.context_parallel import ContextParallelBatch
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
-from megatron.core.fp8_utils import is_mxfp8_output_proj_active
+from megatron.core.fp8_utils import get_fp8_recipe, is_mxfp8_output_proj_active
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings import YarnRotaryEmbedding
@@ -50,6 +53,40 @@ from megatron.core.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _cross_entropy_mxfp8_grad_format(config: TransformerConfig) -> str:
+    """Return the MXFP8 gradient format ('e4m3' or 'e5m2') the MXFP8 LM head expects.
+
+    Read from the recipe the LM head runs under (get_fp8_recipe, with fp8_recipe_attrs applied),
+    so the cross entropy writes the gradient in the format the head's own quantization would use.
+    """
+    from transformer_engine.common.recipe import Format, MXFP8BlockScaling
+
+    if not config.fp8 and getattr(config, "fp4", None):
+        # An FP4 model has no FP8 recipe: its MXFP8 LM head runs under its own
+        # MXFP8BlockScaling(fp8_format=E4M3) autocast, whose backward expects E4M3 gradients.
+        return "e4m3"
+    recipe = get_fp8_recipe(config)
+    if not isinstance(recipe, MXFP8BlockScaling):
+        raise ValueError(
+            "cross_entropy_mxfp8_grad requires the LM head to run under an MXFP8 recipe, got "
+            f"{type(recipe).__name__}."
+        )
+    backward_override = getattr(recipe, "backward_override", None)
+    if backward_override is not None:
+        # TE then runs the LM head backward in high precision, without an MXFP8 gradient.
+        raise ValueError(
+            "cross_entropy_mxfp8_grad requires an MXFP8 LM head backward, but the recipe sets "
+            f"backward_override={backward_override!r}."
+        )
+    grad_formats = {Format.E4M3: "e4m3", Format.HYBRID: "e5m2"}
+    if recipe.fp8_format not in grad_formats:
+        raise ValueError(
+            "cross_entropy_mxfp8_grad supports the E4M3 and HYBRID FP8 formats, got "
+            f"{recipe.fp8_format}."
+        )
+    return grad_formats[recipe.fp8_format]
 
 
 class GPTModel(LanguageModule, GraphableMegatronModule):
@@ -135,6 +172,17 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 "Hash-routed MoE is supported only by HybridModel because GPTModel does not "
                 "forward token IDs to transformer layers."
             )
+        if (
+            config.mtp_num_layers
+            and (config.context_parallel_size > 1 or config.dynamic_context_parallel)
+            and config.global_cp_layout != config.attention_cp_layout
+        ):
+            raise ValueError(
+                "GPTModel MTP requires its residual layout to match attention_cp_layout; "
+                "use HybridModel for MTP across different CP layouts"
+            )
+        if config.rmsnorm_impl != "te":
+            raise ValueError("rmsnorm_impl='liger' is supported only by HybridModel.")
         if config.context_parallel_size > 1 and config.attention_cp_layout == "contiguous":
             raise ValueError("GPTModel does not support contiguous attention CP.")
         super().__init__(config=config, pg_collection=pg_collection)
@@ -338,6 +386,25 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 pg_collection=self.pg_collection,
                 output_dtype=self.logit_dtype,
             )
+            if config.cross_entropy_mxfp8_grad and isinstance(
+                self.output_layer, TELMHeadColumnParallelLinear
+            ):
+                # The cross entropy returns the gradient of the logits in MXFP8, in the format
+                # the LM head's recipe uses for gradients, and the MXFP8 LM head uses it without
+                # quantizing. The MTP heads share this output layer and loss, so they get it too.
+                grad_fp8_format = _cross_entropy_mxfp8_grad_format(config)
+                if (
+                    "grad_fp8_format"
+                    not in inspect.signature(self.vocab_parallel_cross_entropy).parameters
+                ):
+                    raise ValueError(
+                        "cross_entropy_mxfp8_grad needs Transformer Engine's fused cross "
+                        "entropy, but the backend selected a cross entropy without an MXFP8 "
+                        "gradient."
+                    )
+                self.vocab_parallel_cross_entropy = functools.partial(
+                    self.vocab_parallel_cross_entropy, grad_fp8_format=grad_fp8_format
+                )
 
         if self.pre_process or self.post_process or self.mtp_process:
             self.setup_embeddings_and_output_layer()
@@ -406,7 +473,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             if padding_mask is not None and self.config.sequence_parallel:
                 padding_mask = (
                     tensor_parallel.scatter_to_sequence_parallel_region(
-                        padding_mask.transpose(0, 1).contiguous()
+                        padding_mask.transpose(0, 1).contiguous(), group=self.pg_collection.tp
                     )
                     .transpose(0, 1)
                     .contiguous()
@@ -638,6 +705,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
         padding_mask: Optional[Tensor] = None,
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
+        cp_batch: Optional[ContextParallelBatch] = None,
     ) -> Any:
         """Forward function of the GPT Model This function passes the input tensors
         through the embedding layer, and then the decoder and finally into the post
@@ -655,7 +723,14 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                 decoder hidden states and output-layer helpers, then returns the model output.
             output_processor_context (Any, optional): User-defined context object forwarded to
                 `output_processor`.
+            cp_batch (ContextParallelBatch, optional): Producer-owned layout views, as passed
+                by MIMO. Input tensors must already use this batch's boundary layout.
         """
+        if cp_batch is not None:
+            if cp_batch.boundary_layout != self.config.global_cp_layout:
+                raise ValueError("CP batch boundary must match global_cp_layout")
+            cp_batch.prepare_module_layouts()
+            packed_seq_params = cp_batch.get_packed_seq_params()
         if self.config.fine_grained_activation_offloading:
             self.preprocess_for_fine_grained_offloading()
 
