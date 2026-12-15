@@ -510,6 +510,24 @@ def test_byte_runs_decode_as_they_read_after_their_context(metaspace, prompt, pi
     assert detokenize_generated_tokens(tokenizer, prompt_token_ids, token_ids) == text
 
 
+# A token-id prompt may end inside a character: "a 🙂🙂🙂" cut inside its last 🙂, so that the
+# prompt's last 8 ids are all byte pieces. The context must still keep the whole 🙂 before the
+# cut, or the Llama-style decoder strips the first generated space as the start of the text.
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_prompt_cut_inside_character_keeps_first_generated_space(cut):
+    tokenizer = _make_byte_level_fast_tokenizer(byte_fallback=True, metaspace=True)
+    huggingface_tokenizer = tokenizer._tokenizer.tokenizer
+    prompt_token_ids = huggingface_tokenizer.encode("a 🙂🙂🙂", add_special_tokens=False)[:-cut]
+    token_ids = huggingface_tokenizer.convert_tokens_to_ids(["▁world"])
+    detokenizer = HuggingFaceFastIncrementalDetokenizer(tokenizer, prompt_token_ids)
+
+    streamed_text = "".join(detokenizer.update([token_id]) for token_id in token_ids)
+    streamed_text += detokenizer.finish()
+
+    assert streamed_text == " world"
+    assert detokenize_generated_tokens(tokenizer, prompt_token_ids, token_ids) == " world"
+
+
 @pytest.mark.parametrize(
     "prompt,cut", [("say hello", None), ("say hello\ufffd", None), ("say hé", -1)]
 )

@@ -3,6 +3,7 @@
 
 """Incremental detokenization for OpenAI-compatible streaming responses."""
 
+import codecs
 import itertools
 import logging
 import re
@@ -87,6 +88,9 @@ class HuggingFaceFastIncrementalDetokenizer:
         text does not end in U+FFFD (a cut character, or a literal one); otherwise its first
         fragment would repeat that text. A start in the middle of a character can turn a whole
         run of byte-fallback tokens into U+FFFD, so the context starts on a whole character too.
+        A token-id prompt may also end in the middle of one, which does the same, so that
+        character's bytes go first: the start's trim would otherwise drop the whole run, with the
+        whole characters before the cut.
         """
         kept = (
             token_id
@@ -94,6 +98,7 @@ class HuggingFaceFastIncrementalDetokenizer:
             if token_id not in self._skipped_token_ids
         )
         context = list(itertools.islice(kept, _PROMPT_CONTEXT_TOKENS))[::-1]
+        context = self._before_cut_character(context)
         while context and self._decode_text(context).startswith("\ufffd"):
             context.pop(0)
         while context and self._decode_text(context).endswith("\ufffd"):
@@ -234,6 +239,15 @@ class HuggingFaceFastIncrementalDetokenizer:
         if leading:
             return list(itertools.dropwhile(is_byte_piece, token_ids))
         return list(itertools.dropwhile(is_byte_piece, token_ids[::-1]))[::-1]
+
+    def _before_cut_character(self, token_ids: list[int]) -> list[int]:
+        """Drop the byte pieces (`<0xNN>`) of a character that the ids end inside."""
+        pieces = [self._native_tokenizer.id_to_token(token_id) or "" for token_id in token_ids]
+        run = list(itertools.takewhile(_BYTE_PIECE.fullmatch, reversed(pieces)))[::-1]
+        # A UTF-8 decoder holds back the bytes of a character that its input ends inside.
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        decoder.decode(bytes(int(piece[3:5], 16) for piece in run))
+        return token_ids[: len(token_ids) - len(decoder.getstate()[0])]
 
     @property
     def text(self) -> str:
