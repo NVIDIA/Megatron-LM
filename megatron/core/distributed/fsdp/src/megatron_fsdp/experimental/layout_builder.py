@@ -190,10 +190,10 @@ def build_for_row_atomic_unpadding(
     Here, tensors are packed in tensor-id order, each starting at the next multiple of
     ``tensor_alignment`` elements, so ``size`` exceeds the sum of all tensor numels by
     less than ``tensor_alignment`` per tensor. Each rank boundary is then placed as
-    close as possible to an even ``size / dp_size`` split while landing on a row (or
-    ``block_size``-row) boundary of the tensor it falls in, or on the end of the tensor
-    before an alignment gap, so every rank still owns whole rows or blocks. Segment
-    sizes therefore differ by at most one row or block plus one alignment gap.
+    close as possible to an even split of the tensor data elements (excluding alignment
+    gaps) while landing on a row (or ``block_size``-row) boundary of the tensor it falls
+    in, so every rank still owns whole rows or blocks and alignment gaps do not collapse
+    small-buffer shards into empty segments.
 
     For example, with shapes P0=(2, 6), P1=(4, 4), P2=(1, 2), ``tensor_alignment=1``
     and 2 ranks, the even split at 15 is rounded to P1's row boundary at 16:
@@ -225,30 +225,37 @@ def build_for_row_atomic_unpadding(
     alignments = _row_atomic_alignments(tensor_shapes, block_size)
 
     tensor_to_offset: list[int] = []
-    # (start, end, alignment) of every nonempty tensor, in ascending start order.
-    aligned_spans: list[tuple[int, int, int]] = []
+    # (data_start, data_end, buf_start, alignment) of every nonempty tensor, in ascending order.
+    aligned_spans: list[tuple[int, int, int, int]] = []
     next_offset = 0
+    total_data = 0
     for shape, alignment in zip(tensor_shapes, alignments):
         next_offset = _pad_to_multiple(next_offset, tensor_alignment)
         tensor_to_offset.append(next_offset)
-        if shape.numel() > 0:
-            aligned_spans.append((next_offset, next_offset + shape.numel(), alignment))
-        next_offset += shape.numel()
+        numel = shape.numel()
+        if numel > 0:
+            aligned_spans.append((total_data, total_data + numel, next_offset, alignment))
+        next_offset += numel
+        total_data += numel
     size = next_offset
 
-    def nearest_aligned_boundary(target: int) -> int:
-        # Snap ``target`` to the closest row/block boundary of the tensor containing it.
-        span_index = bisect.bisect_right([span[0] for span in aligned_spans], target) - 1
-        start, end, alignment = aligned_spans[span_index]
-        lower = start + ((target - start) // alignment) * alignment
-        upper = min(lower + alignment, end)
-        return lower if target - lower <= upper - target else upper
+    data_starts = [span[0] for span in aligned_spans]
+
+    def nearest_aligned_boundary(data_target: int) -> int:
+        # Snap ``data_target`` to the closest row/block boundary of its tensor,
+        # then map back to the tensor's aligned buffer offset.
+        span_index = bisect.bisect_right(data_starts, data_target) - 1
+        data_start, data_end, buf_start, alignment = aligned_spans[span_index]
+        lower = data_start + ((data_target - data_start) // alignment) * alignment
+        upper = min(lower + alignment, data_end)
+        chosen = lower if data_target - lower <= upper - data_target else upper
+        return buf_start + (chosen - data_start)
 
     rank_to_offset = [0]
-    if size > 0:
+    if total_data > 0:
         for rank in range(1, dp_size):
-            # Round the even split to the nearest element before snapping.
-            target = (size * rank + dp_size // 2) // dp_size
+            # Round the even data-element split to the nearest element before snapping.
+            target = (total_data * rank + dp_size // 2) // dp_size
             rank_to_offset.append(nearest_aligned_boundary(target))
     else:
         rank_to_offset.extend([0] * (dp_size - 1))
