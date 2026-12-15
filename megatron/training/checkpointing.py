@@ -99,9 +99,7 @@ try:
         handle_fp8_extra_state_case,
         handle_mla_down_proj_in_state_dict,
         handle_mtp_in_state_dict,
-        handle_pp_layers_in_state_dict,
         handle_swiglu_in_state_dict,
-        localize_pp_layers_in_optimizer_state_dict,
         print_diff_in_state_dicts,
         rename_pp_layer_keys,
         validate_fsdp_dtensor_model_load,
@@ -2181,42 +2179,38 @@ def _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks):
 def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     """Prepare model and optimizer state for ``fsdp_dtensor`` checkpoint save/load.
 
-    A rank with several virtual-pipeline chunks merges their model state dicts under
-    global layer FQNs and presents one model-like view to the handlers. A single chunk
-    keeps the existing handler path, which localizes global optimizer names first.
+    Each local chunk's model state dict is renamed to global layer FQNs and merged
+    under ``model``. The handlers get a single model-like view over all chunks
+    through ``named_parameters()`` and ``named_modules()``.
 
-    Both apply FP8, SwiGLU, MLA, expert-name and MTP transforms and attach DCP chunk
-    metadata for uneven DTensor shards.
+    The handlers then apply FP8, SwiGLU, MLA, expert-name and MTP transforms and
+    attach DCP chunk metadata for uneven DTensor shards.
 
     Tensor views share their original storage. The caller performs I/O and
     restores the raw chunk dictionaries after loading.
     """
     state_dict = raw_state_dict.copy()
     model_chunks = model if isinstance(model, (list, tuple)) else [model]
-    merge_chunks = len(model_chunks) > 1
-    if merge_chunks:
-        model_state_dict = {}
-        for chunk_index, chunk in enumerate(model_chunks):
-            model_key = f"model{chunk_index}"
-            if model_key in state_dict:
-                model_state_dict.update(
-                    rename_pp_layer_keys(
-                        state_dict.pop(model_key), get_pp_global_layer_prefixes(chunk)
-                    )
+    model_state_dict = {}
+    for chunk_index, chunk in enumerate(model_chunks):
+        model_key = "model" if len(model_chunks) == 1 else f"model{chunk_index}"
+        if model_key in state_dict:
+            model_state_dict.update(
+                rename_pp_layer_keys(
+                    state_dict.pop(model_key), get_pp_global_layer_prefixes(chunk)
                 )
-        state_dict['model'] = model_state_dict
-        model = _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks)
+            )
+    state_dict['model'] = model_state_dict
+    model = _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks)
 
-        if 'optimizer' in state_dict:
-            optimizer_names = list(state_dict['optimizer']['state'])
-            optimizer_names.extend(state_dict['optimizer'].get('param_to_group_meta', {}))
-            for name in optimizer_names:
-                if _strip_wrapper_prefixes(name) not in model.parameters_by_fqn:
-                    raise ValueError(
-                        f"Megatron-FSDP optimizer parameter has no model owner: {name}"
-                    )
-    else:
-        model = model_chunks[0]
+    if 'optimizer' in state_dict:
+        optimizer_names = list(state_dict['optimizer']['state'])
+        optimizer_names.extend(state_dict['optimizer'].get('param_to_group_meta', {}))
+        for name in optimizer_names:
+            if _strip_wrapper_prefixes(name) not in model.parameters_by_fqn:
+                raise ValueError(
+                    f"Megatron-FSDP optimizer parameter has no model owner: {name}"
+                )
 
     handle_fp8_extra_state_case(state_dict['model'])
 
@@ -2229,10 +2223,6 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
         if 'optimizer' in state_dict:
             state_dict['optimizer'] = optimizer_state_dict
 
-    if not merge_chunks:
-        # The single-chunk handlers resolve keys against live module paths, which number
-        # the stage's layers from 0; optimizer FQNs already use global layer indices.
-        apply(localize_pp_layers_in_optimizer_state_dict)
     if (
         config.gated_linear_unit
         and config.activation_func is torch.nn.functional.silu
@@ -2248,10 +2238,6 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     # Rename the MTP inner layer to the name used on disk. Runs after the handlers above
     # because they resolve keys against live module paths, which still use the new name.
     apply(handle_mtp_in_state_dict)
-    if not merge_chunks:
-        # Rename stage-local layer indices to the global ones used on disk, so pipeline
-        # stages do not overwrite each other's layers.
-        apply(handle_pp_layers_in_state_dict)
     preprocess_state_dict_for_uneven_dtensor(state_dict)
 
     return state_dict
