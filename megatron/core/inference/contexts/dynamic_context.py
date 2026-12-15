@@ -167,7 +167,7 @@ class InvalidRequestError(ContextOverflowError):
     """The request cannot run on this model, e.g. its prompt is empty or holds a token ID
     outside the vocabulary."""
 
-    def __init__(self, request_id, message: Optional[str] = None):
+    def __init__(self, request_id, message: Optional[str] = None) -> None:
         super().__init__(request_id, message=message, is_transient=False)
 
 

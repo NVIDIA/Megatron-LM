@@ -44,6 +44,7 @@ from megatron.core.inference.contexts.dynamic_context import (
     ActiveRequestCountOverflowError,
     BlockOverflowError,
     DynamicInferenceContext,
+    InvalidRequestError,
     MaxSequenceLengthOverflowError,
     PromptPreparationError,
     RequestOverflowError,
@@ -4618,6 +4619,32 @@ def test_admit_resumed_generation(multimodal, resumed, outcome):
     )
     engine._loop.close()
     again._loop.close()
+
+
+def test_admission_refusal_is_not_served_by_a_finished_resume():
+    """A request add_request refuses (here, a prompt token ID outside the vocabulary) fails at
+    once, even when it carries a resume whose saved generation already finished: the resume
+    must not serve it."""
+    engine = _engine_for_resumes()
+    with mock.patch.object(torch.cuda, "current_device", return_value=torch.device("cpu")):
+        future = engine.add_request(
+            1,
+            [10, 500, 20],
+            SamplingParams(
+                num_tokens_to_generate=6, termination_id=0, return_log_probs=True, top_n_logprobs=2
+            ),
+            offload_params={"ng_capture": "c", RESUMED_GENERATION_FIELD: _FILLED.to_wire()},
+        )
+
+    assert future.done(), "the resume was admitted instead of the refusal"
+    failed = future.result()
+    (error,) = [
+        e.payload for e in failed.events if e.type is DynamicInferenceEventType.ERROR_NONTRANSIENT
+    ]
+    assert failed.status == Status.FAILED and engine.failed_request_ids == [1]
+    assert isinstance(error, InvalidRequestError) and "prompt token ID 500" in str(error)
+    assert not engine.waiting_request_ids and failed.generated_tokens == []
+    engine._loop.close()
 
 
 def test_engine_defers_expanded_multimodal_stitching_past_prompt_preparer():
