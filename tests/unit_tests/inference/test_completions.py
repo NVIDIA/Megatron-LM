@@ -329,7 +329,7 @@ class _GatedTokenizer(Tokenizer):
     """Holds the first (prompt) call until the test releases it, as a long prompt holds the real
     tokenizer. ``released_in_time`` says whether the release came while the call still waited."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.entered = threading.Event()
         self.release = threading.Event()
         self.released_in_time = None
@@ -351,7 +351,7 @@ class _GatedTokenizer(Tokenizer):
 class _ThreadRecordingTokenizer(Tokenizer):
     """Tokenizes every prompt to ``prompt_tokens``, recording the thread each call ran on."""
 
-    def __init__(self, prompt_tokens):
+    def __init__(self, prompt_tokens) -> None:
         self.prompt_tokens = list(prompt_tokens)
         self.threads = []
 

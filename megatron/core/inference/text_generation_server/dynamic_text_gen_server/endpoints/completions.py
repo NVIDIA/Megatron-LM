@@ -229,10 +229,10 @@ try:
         loop = asyncio.get_running_loop()
         try:
             prompts_as_tokens, prompts_as_strings = await loop.run_in_executor(
-                current_app.config.get('tokenize_executor'),
+                current_app.config.get("tokenize_executor"),
                 parse_prompt,
                 req.get("prompt"),
-                current_app.config.get('tokenizer_copy', tokenizer),
+                current_app.config.get("tokenizer_copy", tokenizer),
             )
         except ValueError as e:
             return str(e), 400
