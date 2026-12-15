@@ -1982,46 +1982,42 @@ class GTPShardedParam(torch.nn.Parameter):
             ag_ctx = nullcontext()
 
         with ag_ctx:
-            # Keep prefetch scheduling, buffer ownership and stream placement asynchronous.
-            # On qualified backends, the sync collective API enqueues on this GTP stream.
+            # Enqueue directly on the active stream (ag_stream for async prefetch, caller for
+            # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
             if len(gather_weights) > 1:
                 nvtx_range_push(f"{nvtx_label}.batched_gtp_ag")
-                results, handle = grouped_gather_along_first_dim(
+                results, _ = grouped_gather_along_first_dim(
                     gather_weights,
                     gtp_remat_group,
-                    async_op=async_op and not should_dispatch_on_gtp_stream(),
+                    async_op=False,
                     quantizers=quantizers,
                     output_tensors=out_buffers,
                 )
                 nvtx_range_pop(f"{nvtx_label}.batched_gtp_ag")
             else:
                 nvtx_range_push(f"{nvtx_label}.gtp_ag")
-                weight_total, handle = gather_along_first_dim(
+                weight_total, _ = gather_along_first_dim(
                     gather_weights[0],
                     gtp_remat_group,
                     quantizer=quantizers[0],
-                    async_op=async_op and not should_dispatch_on_gtp_stream(),
+                    async_op=False,
                     output_tensor=out_buffers[0] if out_buffers is not None else None,
                 )
                 nvtx_range_pop(f"{nvtx_label}.gtp_ag")
                 results = [weight_total]
 
-            # Record each asynchronous gather's completion at issue time, before later
-            # prefetches append unrelated work to the AG stream. Work.wait() establishes
-            # the NCCL-to-AG-stream dependency before recording the consumer's event.
+            # Record each asynchronous gather's completion on ag_stream at issue time, before
+            # later prefetches append unrelated work to the AG stream.
             if async_op:
-                # TE synchronous fallbacks can return no Work even with async_op=True.
-                if handle is not None:
-                    handle.wait()
                 event = self._recompute_ag_event if recompute else self.ag_event
                 event.record()
-                handle = None
 
         result = results if self.is_routed_expert else results[0]
 
-        # 6. Wrap handle.
+        # 6. Wrap host-side AG lifecycle handle (no c10d Work; tracks _inflight_comm_params,
+        #    capture-comm registration, and optional check_param_states transitions).
         if async_op:
-            handle = GTPShardHandle(handle, weights)
+            handle = GTPShardHandle(None, weights)
         else:
             handle = None
 
@@ -2029,9 +2025,9 @@ class GTPShardedParam(torch.nn.Parameter):
         return result, handle
 
     def _wait_param_gather(self):
-        # The underlying Work wait and event record were issued on the AG stream
-        # with the gather. Retire host tracking here; the consumer still waits on
-        # ag_event. Never re-record it after unrelated prefetches have been queued.
+        # The gather and completion event were issued directly on ag_stream. Retire host
+        # tracking here; the consumer still waits on ag_event. Never re-record it after
+        # unrelated prefetches have been queued.
         if self._prefetch_handle is not None:
             self._prefetch_handle.wait()
             self._prefetch_handle = None
@@ -3333,9 +3329,9 @@ def wait_async_comms(
 ):
     """Drain in-flight GTP asynchronous communication.
 
-    This drains AG and recompute-AG handles and, unless ``skip_rs`` is set, wgrad RS handles.
-    AG and recompute-AG issue their underlying Work wait and completion event at the gather
-    site; draining them here only retires host tracking. During CUDA graph capture, these
+    This drains AG and recompute-AG host tracking and, unless ``skip_rs`` is set, wgrad RS handles.
+    AG and recompute-AG dispatch directly on ``ag_stream`` and record their completion event at the
+    gather site; draining them here only retires host tracking. During CUDA graph capture, these
     operations belong to the producer graph. Partial graphs use ``external=True`` to emit
     event-record and event-wait nodes that preserve the dependency
     between separately captured graphs at replay. The host must launch the producer graph before
