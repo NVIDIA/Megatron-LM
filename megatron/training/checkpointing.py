@@ -95,7 +95,6 @@ try:
         preprocess_state_dict_for_uneven_dtensor,
     )
     from megatron.core.transformer.fsdp_dtensor_checkpoint import (
-        _rename_pp_layer_key,
         _strip_wrapper_prefixes,
         get_pp_global_layer_prefixes,
         handle_experts_in_state_dict,
@@ -2175,13 +2174,19 @@ def _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks):
     modules = {}
     for chunk in model_chunks:
         layer_prefixes = get_pp_global_layer_prefixes(chunk)
-        for name, parameter in chunk.named_parameters(remove_duplicate=False):
-            name = _strip_wrapper_prefixes(_rename_pp_layer_key(name, layer_prefixes))
+        parameters_in_chunk = rename_pp_layer_keys(
+            dict(chunk.named_parameters(remove_duplicate=False)), layer_prefixes
+        )
+        for name, parameter in parameters_in_chunk.items():
+            name = _strip_wrapper_prefixes(name)
             if name in parameters and parameters[name] is not parameter:
                 raise ValueError(f"Non-unique Megatron-FSDP optimizer parameter name: {name}")
             parameters[name] = parameter
-        for name, module in chunk.named_modules(remove_duplicate=False):
-            modules[_strip_wrapper_prefixes(_rename_pp_layer_key(name, layer_prefixes))] = module
+        modules_in_chunk = rename_pp_layer_keys(
+            dict(chunk.named_modules(remove_duplicate=False)), layer_prefixes
+        )
+        for name, module in modules_in_chunk.items():
+            modules[_strip_wrapper_prefixes(name)] = module
     if config.num_moe_experts:
         # Existing SwiGLU handlers also query local expert indices.
         parameters.update(handle_experts_in_state_dict(parameters, config.num_moe_experts))
