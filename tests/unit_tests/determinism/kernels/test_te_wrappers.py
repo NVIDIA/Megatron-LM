@@ -42,6 +42,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     _dsa_weights_proj_forward_gemm,
     _DSAIndexShareCarrier,
     _DSAWeightsProjection,
+    track_checkpoint_replay,
 )
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -522,12 +523,14 @@ class TestTEWrappers:
             return _DSAWeightsProjection.apply(actual_x, actual_weight, linear, indexer)
 
         reference = None
-        # Scope creation and teardown must not change the GEMM dispatch or its numerics.
+        # Scope creation and teardown must not change the GEMM dispatch or its numerics, nor
+        # must checkpoint-replay tracking (dsa_indexer_reuse_checkpoint_topk): replays after the
+        # first run as a recompute.
         for carrier in (None, _DSAIndexShareCarrier(), _DSAIndexShareCarrier(), None):
             scope = nullcontext() if carrier is None else _dsa_index_share_carrier_scope(carrier)
             with scope:
                 outputs, gradients = assert_replays_bit_exact(
-                    project,
+                    track_checkpoint_replay(project),
                     (x, weight),
                     replays=3,
                     backward=True,
