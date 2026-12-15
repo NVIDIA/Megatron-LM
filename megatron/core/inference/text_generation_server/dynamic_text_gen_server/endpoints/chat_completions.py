@@ -374,9 +374,12 @@ def _extract_multimodal_from_messages(messages, max_fetch_bytes: int | None = No
         found_modalities = set()
         for chunk in content:
             if isinstance(chunk, dict) and chunk.get("type") == "image_url":
-                url = chunk.get("image_url", {}).get("url", "")
+                image_value = chunk.get("image_url")
+                url = image_value.get("url") if isinstance(image_value, dict) else None
                 if not url:
-                    continue
+                    # Without a URL there is no image to load (this server keeps no media cache
+                    # to look a `uuid` up in), so refuse the part rather than answer without it.
+                    raise ValueError("An image_url content part needs an image_url.url.")
                 try:
                     image_bytes_list.append(
                         _extract_media_url_bytes(url, max_fetch_bytes=max_fetch_bytes)
@@ -416,13 +419,42 @@ def _extract_multimodal_from_messages(messages, max_fetch_bytes: int | None = No
     return rewritten, image_bytes_list, video_bytes_list, media_slots
 
 
+def _content_part_text(part):
+    """Return the text one content part gives the chat template.
+
+    Text parts, and any part with a ``text`` field, give that field. A replayed assistant
+    turn's ``refusal`` and ``thinking`` parts give their text, as vLLM renders them::
+
+        "hi" -> "hi"
+        {"type": "text", "text": "hi"} -> "hi"
+        {"type": "refusal", "refusal": "I can't help with that."} -> "I can't help with that."
+        {"type": "thinking", "thinking": "2+2 = 4"} -> "2+2 = 4"
+
+    _extract_multimodal_from_messages has already replaced every media part this server
+    serves with a text slot, so any other part (audio, embeddings, an untyped image) is one
+    it cannot serve. That raises ValueError: answering from the remaining text would answer
+    a request the client did not send.
+    """
+    if isinstance(part, str):
+        return part
+    if isinstance(part, dict):
+        part_type = part.get("type")
+        if part_type == "text" or "text" in part:
+            return str(part.get("text", ""))
+        if part_type in ("refusal", "thinking"):
+            return str(part.get(part_type) or "")
+        raise ValueError(f"Unsupported chat content part type: {part_type!r}.")
+    raise ValueError(f"Unsupported chat content part: {type(part).__name__}.")
+
+
 def _sanitize_messages_for_template(
     messages, media_slots=(), multimodal_prompt_config: Optional[MultimodalPromptConfig] = None
 ):
     """Normalize message content and tool calls for HF/Jinja chat templates.
 
-    Content-part lists are flattened, unsupported parts are dropped, and registered
-    media slot markers are retained and joined with the configured separator::
+    Content-part lists are flattened (_content_part_text refuses parts this server cannot
+    serve), and registered media slot markers are retained and joined with the configured
+    separator::
 
         [{"role": "user", "content": [
           {"type": "text", "text": "Compare"},
@@ -438,6 +470,13 @@ def _sanitize_messages_for_template(
           {"function": {"name": "f", "arguments": "{\"x\": 1}"}}]}]
         -> [{"role": "assistant", "tool_calls": [
              {"function": {"name": "f", "arguments": {"x": 1}}}]}]
+
+    An assistant turn with empty content and a ``refusal`` (OpenAI SDK history) uses the
+    refusal as its content, and a content part in ``reasoning`` is refused::
+
+        [{"role": "assistant", "content": None, "refusal": "I can't help with that."}]
+        -> [{"role": "assistant", "content": "I can't help with that.",
+             "refusal": "I can't help with that."}]
 
     Dictionary content uses its ``text`` field; ``null`` becomes ``""``; other
     scalar content is stringified. Invalid tool arguments become ``{}``. Non-dict
@@ -457,19 +496,24 @@ def _sanitize_messages_for_template(
             sanitized.append(message)
             continue
         msg_copy = dict(message)
+        if isinstance(msg_copy.get("reasoning"), dict):
+            # vLLM reads a prompt-embeddings content part here, which this server cannot serve.
+            raise ValueError("A message's 'reasoning' must be text, not a content part.")
+        refusal = msg_copy.get("refusal")
+        if (
+            msg_copy.get("role") == "assistant"
+            and not msg_copy.get("content")
+            and isinstance(refusal, str)
+            and refusal
+        ):
+            # OpenAI SDK history keeps a refused turn's text in `refusal` and leaves its content
+            # empty. As vLLM does, replay the refusal as the turn's content.
+            msg_copy["content"] = refusal
         content = msg_copy.get("content")
         # OpenAI-style multimodal/text content may arrive as a list of blocks.
         # HF/Jinja chat templates used by this server expect plain strings.
         if isinstance(content, list):
-            text_chunks = []
-            for chunk in content:
-                if isinstance(chunk, dict):
-                    if chunk.get("type") == "text":
-                        text_chunks.append(str(chunk.get("text", "")))
-                    elif "text" in chunk:
-                        text_chunks.append(str(chunk.get("text", "")))
-                elif isinstance(chunk, str):
-                    text_chunks.append(chunk)
+            text_chunks = [_content_part_text(chunk) for chunk in content]
             if (
                 multimodal_prompt_config is not None
                 and multimodal_prompt_config.content_part_order == "media_first"
@@ -1421,12 +1465,12 @@ try:
             multi_modal_data = {"image": image_bytes_list}
         elif video_bytes_list:
             multi_modal_data = {"video": video_bytes_list}
-        template_messages = _sanitize_messages_for_template(
-            messages, media_slots, multimodal_prompt_config
-        )
         template_tools = _sanitize_tools_for_template(options.tools)
 
         try:
+            template_messages = _sanitize_messages_for_template(
+                messages, media_slots, multimodal_prompt_config
+            )
             prefix_source = _resolve_prefix_source(
                 template_messages, options.prevent_retokenization, offload_params
             )
