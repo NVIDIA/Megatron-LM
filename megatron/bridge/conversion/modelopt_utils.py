@@ -1128,7 +1128,12 @@ def build_modelopt_export_plan(
         # requantization: ModelOpt packs the logical weight after HF conversion.
         weight_dtype = task.weight_dtype
         if weight_dtype == "source" and source is not None:
-            weight_dtype = source.weight_dtype
+            # Integer buffers (e.g. DeepSeek-V4's hash-routing table) can't be cast; keep them.
+            weight_dtype = (
+                source.weight_dtype
+                if source.weight_dtype in (torch.bfloat16, torch.float16, torch.float32)
+                else "megatron"
+            )
         export_tasks.append(
             replace(
                 task,
