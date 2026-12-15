@@ -285,11 +285,11 @@ def _padded_layout(rows, ffn, n_used):
     return perm, _dev_scalar(n_used)
 
 
-def test_inference_moe_activations_replay():
+@pytest.mark.parametrize("rows,ffn,n_used", [(8192, 2688, 6000), (4096, 96, 37)])
+def test_inference_moe_activations_replay(rows, ffn, n_used):
     from megatron.core.inference.moe import activations
 
     seeded()
-    rows, ffn, n_used = 8192, 2688, 6000
     perm, n_used_t = _padded_layout(rows, ffn, n_used)
     x2 = torch.randn(rows, 2 * ffn, device="cuda", dtype=torch.bfloat16)
     x1 = torch.randn(rows, ffn, device="cuda", dtype=torch.bfloat16) * 5
