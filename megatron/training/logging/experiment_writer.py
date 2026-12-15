@@ -15,7 +15,7 @@ import os
 import re
 import sys
 import time
-from threading import Lock
+from threading import Lock, Thread
 from typing import Any
 
 from megatron.training.config.container import serialize_config_for_logging
@@ -24,6 +24,22 @@ logger = logging.getLogger(__name__)
 
 # MLflow's server-side limit on metrics per log_batch call.
 _MLFLOW_MAX_METRICS_PER_BATCH = 1000
+
+# wandb.finish() waits for the final upload with no timeout of its own, so it runs in a
+# thread that is abandoned after this long. W&B's own exit handler still gets a chance.
+_WANDB_FINISH_TIMEOUT_S = 60.0
+
+
+def _guarded(description: str, action) -> None:
+    """Run one shutdown step, never letting its failure (or Ctrl+C) skip the later steps.
+
+    ``except Exception`` would miss KeyboardInterrupt, and a user waiting on a stuck
+    upload is exactly who presses Ctrl+C; the remaining backends still need closing.
+    """
+    try:
+        action()
+    except (Exception, KeyboardInterrupt):
+        logger.warning("Failed to %s", description, exc_info=True)
 
 
 def _flatten_config(config: dict, prefix: str = "") -> dict:
@@ -408,33 +424,40 @@ class ExperimentWriter:
         if self._atexit_finish is not None:
             atexit.unregister(self._atexit_finish)
         if self.wandb is not None and close_wandb:
-            try:
-                self.wandb.finish(exit_code=0 if status == "FINISHED" else 1)
-            except Exception:
-                logger.warning("Failed to finish W&B run", exc_info=True)
+            self._finish_wandb(0 if status == "FINISHED" else 1)
         if self._mlflow_system_monitor is not None:
-            try:
-                self._mlflow_system_monitor.finish()
-            except Exception:
-                logger.warning("Failed to stop MLflow system metrics", exc_info=True)
+            _guarded("stop MLflow system metrics", self._mlflow_system_monitor.finish)
         if self.mlflow is not None:
             # Queued metric batches are otherwise lost if the process exits first, including
             # for externally managed runs, whose termination is not ours to perform.
-            try:
-                self._mlflow_module.flush_async_logging()
-            except Exception:
-                logger.warning("Failed to flush queued MLflow metrics", exc_info=True)
+            _guarded("flush queued MLflow metrics", self._mlflow_module.flush_async_logging)
         if self._owns_mlflow_run:
-            try:
-                self.mlflow.set_terminated(self._mlflow_run_id, status=status)
-            except Exception:
-                logger.warning("Failed to finish MLflow run", exc_info=True)
+            _guarded(
+                "finish MLflow run",
+                lambda: self.mlflow.set_terminated(self._mlflow_run_id, status=status),
+            )
         if self.comet is not None:
-            try:
-                self.comet.log_other("training_status", status)
-            except Exception:
-                logger.warning("Failed to record Comet run status", exc_info=True)
-            try:
-                self.comet.end()
-            except Exception:
-                logger.warning("Failed to finish Comet experiment", exc_info=True)
+            _guarded(
+                "record Comet run status",
+                lambda: self.comet.log_other("training_status", status),
+            )
+            _guarded("finish Comet experiment", self.comet.end)
+
+    def _finish_wandb(self, exit_code: int) -> None:
+        """Close the W&B run without blocking shutdown indefinitely."""
+        thread = Thread(
+            target=_guarded,
+            args=("finish W&B run", lambda: self.wandb.finish(exit_code=exit_code)),
+            name="wandb-finish",
+            daemon=True,
+        )
+        thread.start()
+        try:
+            thread.join(_WANDB_FINISH_TIMEOUT_S)
+        except KeyboardInterrupt:
+            logger.warning("Interrupted while finishing the W&B run; abandoning it.")
+            return
+        if thread.is_alive():
+            logger.warning(
+                "W&B run did not finish within %.0fs; abandoning it.", _WANDB_FINISH_TIMEOUT_S
+            )

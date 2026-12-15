@@ -1076,3 +1076,35 @@ def test_inference_axis_and_resume_reach_all_backends(experiment_writer, trackin
     experiment_writer.wandb.log.assert_called_once_with(metrics, commit=True)
     assert_mlflow_metric(tracking_sdks[0], "inference/active_request_count", 2, 13)
     tracking_sdks[1].Experiment.return_value.log_metrics.assert_called_once_with(metrics, step=13)
+
+
+def test_keyboard_interrupt_in_one_backend_does_not_skip_the_others(
+    experiment_writer, tracking_sdks
+):
+    experiment_writer.wandb.finish.side_effect = KeyboardInterrupt
+    experiment_writer.finish("FAILED")
+
+    tracking_sdks[0].tracking.MlflowClient.return_value.set_terminated.assert_called_once_with(
+        "run-id", status="FAILED"
+    )
+    tracking_sdks[1].Experiment.return_value.end.assert_called_once_with()
+
+
+def test_stuck_wandb_finish_is_abandoned_after_a_timeout(
+    monkeypatch, experiment_writer, tracking_sdks
+):
+    from threading import Event
+
+    from megatron.training.logging import experiment_writer as writer_module
+
+    release = Event()
+    experiment_writer.wandb.finish.side_effect = lambda **_: release.wait(10)
+    monkeypatch.setattr(writer_module, "_WANDB_FINISH_TIMEOUT_S", 0.05)
+    try:
+        experiment_writer.finish()
+    finally:
+        release.set()
+
+    tracking_sdks[0].tracking.MlflowClient.return_value.set_terminated.assert_called_once_with(
+        "run-id", status="FINISHED"
+    )
