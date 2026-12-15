@@ -241,8 +241,8 @@ class PrefixCacheBlockState:
         Least-recently-used first, but never a parent before its children. Block
         hashes are parent-chained and prefix matching relies on the invariant that
         a cached child always has all of its ancestors cached too; a naive
-        oldest-first eviction breaks it (with chunked prefill an ancestor chunk can
-        be allocated first, hence older, yet outlive a younger descendant). We peel
+        oldest-first eviction breaks it (blocks are stamped when released, and a
+        parent can be released in the same step as its child, or earlier). We peel
         the cached forest from its leaves inward with a min-heap: only a leaf (a
         cached block with no cached children) is evictable, and among evictable
         leaves we take the one with the oldest own timestamp; evicting a leaf can
@@ -338,7 +338,9 @@ class PrefixCacheBlockState:
 
         return hashes
 
-    def on_release_compute_pool_returns(self, blocks: Tensor) -> Tuple[Tensor, List[int]]:
+    def on_release_compute_pool_returns(
+        self, blocks: Tensor, lru_clock: int
+    ) -> Tuple[Tensor, List[int]]:
         """Drop one reference per occurrence; return `(blocks_for_pool, hashes_to_drop)`.
 
         Duplicate ids (a shared block released by several finishing owners in one batch)
@@ -351,7 +353,9 @@ class PrefixCacheBlockState:
           from the registry, respectively.
         - LRU: only unregistered (`hash == -1`) zero-ref blocks are returned for
           the pool; their hashes are empty (already -1). Blocks with a registered
-          hash stay cached for later reuse and are evicted on demand.
+          hash stay cached for later reuse and are evicted on demand. Released
+          blocks are stamped with `lru_clock`, so a cached block's timestamp is the
+          step its last owner released it.
 
         The allocator pushes `blocks_for_pool` onto the block bag
         and forwards `hashes_to_drop` to the registry.
@@ -375,6 +379,10 @@ class PrefixCacheBlockState:
             zero_blocks = unique_blocks[zero_mask]
             hashes = self.deregister_blocks(zero_blocks)
             return zero_blocks, hashes
+
+        # LRU: a release is a use. Stamp it, so cached blocks are evicted least recently
+        # released first rather than least recently allocated or matched.
+        self.update_timestamps(unique_blocks, lru_clock)
 
         # LRU: return only unregistered (no-hash) zero-ref blocks; cached blocks remain
         # in the pool's eviction-eligible reservoir until `find_lru_evictable` claims them.
