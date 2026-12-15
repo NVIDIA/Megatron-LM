@@ -183,6 +183,35 @@ class TestSafeNumpyLoad:
 
 
 class TestSafeDCPMetadata:
+    def test_posix_paths_roundtrip(self):
+        # Regression test: Python 3.13 moved PosixPath/PurePosixPath to
+        # pathlib._local, so DCP .metadata pickles written there record that
+        # module. The allowlist must contain the classes' real module/name
+        # on the running interpreter (and keep the legacy pathlib entries).
+        import os
+        from pathlib import PosixPath, PurePosixPath
+
+        from megatron.core.safe_globals import SafeDCPUnpickler
+
+        for cls in (PosixPath, PurePosixPath):
+            assert (cls.__module__, cls.__name__) in SafeDCPUnpickler._SAFE_CLASSES
+            assert ("pathlib", cls.__name__) in SafeDCPUnpickler._SAFE_CLASSES
+            assert ("pathlib._local", cls.__name__) in SafeDCPUnpickler._SAFE_CLASSES
+
+        paths = [PurePosixPath("/tmp/shard")]
+        if os.name == "posix":
+            paths.append(PosixPath("/tmp/shard"))
+        for path in paths:
+            loaded = SafeDCPUnpickler(io.BytesIO(pickle.dumps(path))).load()
+            assert loaded == path
+
+        # Legacy pickles recorded under the old ``pathlib`` module still load,
+        # as do Python 3.13 pickles recorded under ``pathlib._local``.
+        legacy = b"cpathlib\nPurePosixPath\np0\n(V/tmp/shard\np1\ntp2\nRp3\n."
+        assert SafeDCPUnpickler(io.BytesIO(legacy)).load() == PurePosixPath("/tmp/shard")
+        py313 = b"cpathlib._local\nPurePosixPath\np0\n(V/tmp/shard\np1\ntp2\nRp3\n."
+        assert SafeDCPUnpickler(io.BytesIO(py313)).load() == PurePosixPath("/tmp/shard")
+
     def test_dcp_metadata_roundtrip_and_malicious(self, tmp_path_dist_ckpt):
         import os
 
