@@ -219,7 +219,6 @@ class MegatronAsyncLLM(_MegatronLLMBase):
             assert self._coord_runtime is not None
             # Set before the call to handle a shutdown() racing the startup from another thread.
             self._serve_started = True
-            self._cancel_shutdown_on_drop()
             # Blocks this loop until every replica is listening.
             start_text_gen_server(
                 coordinator_addr=self._coord_runtime.coord_addr,
@@ -245,6 +244,9 @@ class MegatronAsyncLLM(_MegatronLLMBase):
                     self._context.config.prefix_caching_coordinator_policy
                 ),
             )
+            # Detach the drop hook only once the frontend is up: if it failed to start, nothing
+            # serves from the runtime, and dropping this instance must still shut it down.
+            self._cancel_shutdown_on_drop()
             # shutdown() may have run while the replicas were coming up.
             if self._shutdown_called:
                 stop_text_gen_server()

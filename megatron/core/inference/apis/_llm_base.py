@@ -498,8 +498,9 @@ class _MegatronLLMBase:
         """Stop a later drop of this instance from shutting its runtime down.
 
         ``shutdown()`` calls it because it tears the runtime down itself. ``serve()`` calls it
-        because the HTTP frontend it starts serves from the runtime without referring to this
-        instance, so dropping the instance must not stop the engines under the frontend.
+        once its HTTP frontend is listening, because the frontend serves from the runtime
+        without referring to this instance, so dropping the instance must not stop the engines
+        under the frontend.
         """
         if self._shutdown_on_drop is not None:
             self._shutdown_on_drop.detach()

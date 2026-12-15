@@ -212,7 +212,6 @@ class MegatronLLM(_MegatronLLMBase):
             # Set before the call so a shutdown() that races the startup from another thread,
             # or follows a KeyboardInterrupt out of it, stops the frontend.
             self._serve_started = True
-            self._cancel_shutdown_on_drop()
             start_text_gen_server(
                 coordinator_addr=self._coord_runtime.coord_addr,
                 tokenizer=self._controller.tokenizer,
@@ -237,6 +236,9 @@ class MegatronLLM(_MegatronLLMBase):
                     self._context.config.prefix_caching_coordinator_policy
                 ),
             )
+            # Detach the drop hook only once the frontend is up: if it failed to start, nothing
+            # serves from the runtime, and dropping this instance must still shut it down.
+            self._cancel_shutdown_on_drop()
             # shutdown() may have run while the replicas were coming up.
             if self._shutdown_called:
                 stop_text_gen_server()

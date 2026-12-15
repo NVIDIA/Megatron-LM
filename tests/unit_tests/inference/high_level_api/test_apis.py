@@ -3,6 +3,7 @@
 """Unit tests for the high-level inference APIs."""
 
 import asyncio
+import gc
 import threading
 from unittest.mock import AsyncMock, MagicMock
 
@@ -343,7 +344,7 @@ class TestShutdownOnDrop:
     ``test_drop_without_shutdown.py``."""
 
     @staticmethod
-    def _build(monkeypatch, fake_model_and_tokenizer, *, primary):
+    def _build(monkeypatch, fake_model_and_tokenizer, *, primary, cls=MegatronLLM):
         async def setup(self, *, loop):
             # The primary rank's InferenceClient, without a coordinator behind it.
             self._client = MagicMock() if self._is_primary else None
@@ -351,7 +352,7 @@ class TestShutdownOnDrop:
         monkeypatch.setattr(base_mod._CoordinatorRuntime, "setup", setup)
         monkeypatch.setattr(base_mod.dist, "get_rank", lambda: 0 if primary else 1)
         model, tok = fake_model_and_tokenizer
-        llm = MegatronLLM(model=model, tokenizer=tok)
+        llm = cls(model=model, tokenizer=tok)
         llm.engine.wait_until = AsyncMock()
         if not primary:
             llm.engine.engine_loop_task = asyncio.sleep(0)  # an engine loop the primary stopped
@@ -374,8 +375,10 @@ class TestShutdownOnDrop:
             engine.wait_until.assert_awaited_with(base_mod.EngineState.STOPPED)
             client.stop.assert_called_once_with()
 
-    def test_serving_instance_keeps_running_when_dropped(
-        self, mock_pipeline, fake_model_and_tokenizer, monkeypatch
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls", [MegatronLLM, MegatronAsyncLLM])
+    async def test_serving_instance_keeps_running_when_dropped(
+        self, mock_pipeline, fake_model_and_tokenizer, monkeypatch, cls
     ):
         """The frontend serves from the runtime without referring to the instance, so
         dropping the instance after ``serve()`` must not stop the engines."""
@@ -384,14 +387,40 @@ class TestShutdownOnDrop:
             ".text_generation_server"
         )
         monkeypatch.setattr(tgs, "start_text_gen_server", lambda **kw: None)
-        llm = self._build(monkeypatch, fake_model_and_tokenizer, primary=True)
-        llm.serve(ServeConfig(), blocking=False)
+        llm = self._build(monkeypatch, fake_model_and_tokenizer, primary=True, cls=cls)
+        serving = llm.serve(ServeConfig(), blocking=False)
+        if cls is MegatronAsyncLLM:
+            await serving
         client, loop_manager = llm._coord_runtime.client, llm._loop_manager
         del llm
         loop_manager._thread.join(timeout=1)
         assert loop_manager._thread.is_alive()
         client.stop_engines.assert_not_called()
         loop_manager.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cls", [MegatronLLM, MegatronAsyncLLM])
+    async def test_instance_whose_serve_failed_shuts_down_when_dropped(
+        self, mock_pipeline, fake_model_and_tokenizer, monkeypatch, cls
+    ):
+        """A ``serve()`` whose frontend fails to start leaves nothing serving from the
+        runtime, so dropping the instance must still shut the runtime down."""
+        pytest.importorskip(
+            "megatron.core.inference.text_generation_server.dynamic_text_gen_server"
+            ".text_generation_server"
+        )
+        llm = self._build(monkeypatch, fake_model_and_tokenizer, primary=True, cls=cls)
+        with pytest.raises(ValueError, match="num_replicas must be >= 1"):
+            serving = llm.serve(ServeConfig(frontend_replicas=0), blocking=False)
+            if cls is MegatronAsyncLLM:
+                await serving
+        client, loop_thread = llm._coord_runtime.client, llm._loop_manager._thread
+        del llm
+        gc.collect()  # the failed call's traceback may still refer to the instance
+        loop_thread.join(timeout=10)
+        assert not loop_thread.is_alive(), "the runtime loop of the dropped instance still runs"
+        client.stop_engines.assert_called_once_with()
+        client.stop.assert_called_once_with()
 
 
 class TestNormalizePrompts:
