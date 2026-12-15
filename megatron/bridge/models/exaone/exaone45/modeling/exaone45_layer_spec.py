@@ -36,7 +36,7 @@ established by the shared post-normalization layer.
 
 from typing import TYPE_CHECKING
 
-from megatron.bridge.models.common.te_layers import TERowParallelLinearLayerNorm
+from megatron.bridge.models.common.layers import TERowParallelLinearLayerNorm
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.transformer import TransformerLayer, TransformerLayerSubmodules

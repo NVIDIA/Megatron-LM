@@ -58,6 +58,12 @@ FORWARDED = {
         "megatron.core.ops.ssm.mamba2.kernels.ssd_state_passing",
     ),
     "megatron.core.ssm.ops.gdp": ("megatron.core.ops.ssm.gdp.kernels",),
+    "megatron.core.ssm.ops.gdp.batch_invariant": (
+        "megatron.core.ops.ssm.gdp.kernels.batch_invariant",
+    ),
+    "megatron.core.ssm.ops.gdp.batch_invariant_mixer": (
+        "megatron.core.ops.ssm.gdp.kernels.batch_invariant_mixer",
+    ),
     "megatron.core.ssm.ops.gdp.chunk": ("megatron.core.ops.ssm.gdp.kernels.chunk",),
     "megatron.core.ssm.ops.gdp.chunk_h": ("megatron.core.ops.ssm.gdp.kernels.chunk_h",),
     "megatron.core.ssm.ops.gdp.chunk_o": ("megatron.core.ops.ssm.gdp.kernels.chunk_o",),

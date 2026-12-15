@@ -312,6 +312,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Copy with unique stores; bit-identical to Tensor.contiguous.",
     ),
     KernelEntry(
+        name="fused_float_upcast",
+        sources=("megatron/core/fusions/fused_float_upcast.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Elementwise BF16/FP16 to FP32 conversion with unique stores; bit-identical to "
+        "Tensor.float().",
+    ),
+    KernelEntry(
         name="fused_embedding_wgrad",
         sources=("megatron/core/fusions/fused_embedding_wgrad.py",),
         tests=(K + "test_tensor_parallel_kernels.py",),
@@ -480,7 +488,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replayed through packed SelfAttention in test_runtime_cp_attention.py. "
         "Batch-invariant all-gather CP attention on FA4 (sbhd and thd) is replayed at CP2/CP4 "
         "in test_te_wrappers.py. "
-        "QB-capable TE routing replays probabilities, gradients, and atomic histograms.",
+        "QB-capable TE routing replays probabilities, gradients, and atomic histograms. "
+        "Canonical cuDNN grouped MLP dispatch replays BF16 forward and MXFP8/NVFP4 "
+        "forward/backward; BF16 atomic dprob explicitly rejects deterministic backward.",
     ),
     KernelEntry(
         name="kitchen_extension",
@@ -497,7 +507,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "attention (replayed per backend); global layers use plain TE causal attention, covered by "
         "transformer_engine_wrappers. Explicit masks run as TE arbitrary masks, which TE runs "
         "unfused: a vision model's sliding layers open image blocks with the window composed in, "
-        "and a caller's padding reaches global layers the same way.",
+        "and a caller's padding reaches global layers the same way. DiffusionGemma's "
+        "per-layer-type masks (one complete mask per layer type, applied as given) also run "
+        "unfused.",
     ),
     # ---------------------------------------------------------------- MoE
     KernelEntry(
@@ -608,10 +620,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
+            K + "test_te_wrappers.py",
         ),
         kind="te-wrapper",
         notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
-        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
+        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial. "
+        "test_te_wrappers covers the canonical cuDNN grouped MLP selection and precision-specific "
+        "determinism contract with discrete expert parameters.",
     ),
     KernelEntry(
         name="moe_fused_a2a",
@@ -763,11 +778,33 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ops/ssm/common/kernels/intermediate_extraction.py",
             "megatron/core/ops/ssm/common/kernels/determinism.py",
         ),
-        tests=(K + "test_ssm_kernels.py", K + "test_inference_triton_pdl.py"),
+        tests=(
+            K + "test_ssm_kernels.py",
+            K + "test_gdp_batch_invariant.py",
+            K + "test_inference_triton_pdl.py",
+        ),
         kind="triton",
         notes="determinism.py provides ordered workspaces and re-exports the shared tuning "
         "policy; SSM replay checks that runtime pinning covers the module-level autotuners, "
         "with Triton's autotune cache enabled and disabled.",
+    ),
+    KernelEntry(
+        name="ssm_gdp_batch_invariant",
+        sources=("megatron/core/ops/ssm/gdp/kernels/batch_invariant.py",),
+        tests=(K + "test_gdp_batch_invariant.py",),
+        kind="triton",
+        notes="Shared canonical GDP forward and deterministic differentiated recurrence.",
+    ),
+    KernelEntry(
+        name="ssm_gdp_batch_invariant_mixer",
+        sources=("megatron/core/ops/ssm/gdp/kernels/batch_invariant_mixer.py",),
+        tests=(
+            K + "test_gdp_batch_invariant.py",
+            "tests/unit_tests/ssm/test_gdp_batch_invariant.py",
+            "tests/unit_tests/inference/engines/test_batch_invariant_mamba_prefix_caching.py",
+        ),
+        kind="dispatch",
+        notes="Shared normalization, convolution, cache, and recurrence paths for the GDP mixer.",
     ),
     KernelEntry(
         name="ssm_gdp_kernels",
@@ -870,6 +907,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
         "test_optimizer_kernels.py. "
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
+    ),
+    KernelEntry(
+        name="mfsdp_v2_grad_norm",
+        sources=("megatron/core/optimizer/fully_sharded_optimizer.py",),
+        tests=(K + "test_optimizer_kernels.py",),
+        kind="dispatch",
+        notes="FullyShardedOptimizer.get_grad_norm dispatches TE multi-tensor L2 for contiguous "
+        "unreplicated FP32, BF16, and FP16 shards, one batch per dtype. The global norm is "
+        "replayed under side-stream contention.",
     ),
     KernelEntry(
         name="param_norm_constraints",
@@ -1108,7 +1154,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ops/ssm/gdp/mixer.py",
             "megatron/core/ops/ssm/context_parallel/gdp_cudnn.py",
         ),
-        tests=(K + "test_ssm_kernels.py", R + 'test_ssm_replay.py'),
+        tests=(
+            K + "test_ssm_kernels.py",
+            K + "test_gdp_batch_invariant.py",
+            "tests/unit_tests/ssm/test_gdp_batch_invariant.py",
+            R + "test_ssm_replay.py",
+        ),
         kind="dispatch",
         notes="Dispatches FLA chunk_gated_delta_product / l2_norm, causal_conv1d and the Megatron "
         "GDP forks (chunk_gated_delta_product_varlen, fused_recurrent_gated_delta_rule_update), all "

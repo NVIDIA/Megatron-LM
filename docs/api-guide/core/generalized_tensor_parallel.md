@@ -150,7 +150,7 @@ Steady-state bwd (MXFP8 / BF16):
                           (columnwise view of the same FP8 shard; no quant)
 ```
 
-For the native-FP8 (MXFP8), native-NVFP4, and BF16 paths the forward all-gather is a **single** NCCL op per weight on the GTP_remat ncclStream, with no per-microbatch quantize or GTP_remat-group amax on the critical path (the standard DP-group FP8 amax allreduce in `reduce_and_update_fp8_tensors` is unchanged by GTP_remat). Only the `dist.all_gather` issue is wrapped in `with torch.cuda.stream(ag_stream)`; the NCCL kernel runs on c10d's private ncclStream and overlaps with the next GEMM until it reaches its wait.
+For the native-FP8 (MXFP8), native-NVFP4, and BF16 paths the forward all-gather is a **single** NCCL op per weight dispatched directly on GTP's dedicated high-priority `ag_stream` (`async_op=False` inside `with torch.cuda.stream(ag_stream)`), with no per-microbatch quantize or GTP_remat-group amax on the critical path (the standard DP-group FP8 amax allreduce in `reduce_and_update_fp8_tensors` is unchanged by GTP_remat). Because the NCCL kernel executes directly on `ag_stream` (overlapping with compute-stream GEMMs) and records a per-weight completion event immediately after issue, consumers order via a single `compute_stream.wait_event(ag_event)` with no c10d `ncclStream` bounce or second wait-time synchronization across eager, partial-CG, and full-iteration CUDA graphs.
 
 #### Communication volume breakdown
 
@@ -951,22 +951,25 @@ GTP supports both **full-iteration CUDA graphs** and **local/partial CUDA graphs
 
 #### Full-iteration collective dispatch
 
-Repeated GTP-to-NCCL stream handoffs can create dense dependencies during
-full-iteration CUDA graph capture. GTP automatically detects full-iteration
-capture and enqueues weight all-gathers and ordinary gradient reduce-scatters
-directly on its communication streams, which use the highest supported CUDA
-stream priority. No additional configuration is required.
+Repeated GTP-to-NCCL stream handoffs add unnecessary synchronization and can
+create dense dependencies during CUDA graph capture. Weight all-gathers always
+dispatch directly (`async_op=False`) on GTP's high-priority `ag_stream` (or on
+the caller stream for on-demand gathers) across eager, partial-capture, and
+full-iteration modes, recording `ag_event` immediately after issue with no
+asynchronous NCCL `Work` handle. For ordinary gradient reduce-scatters, GTP
+automatically detects full-iteration capture and enqueues them directly on
+`rs_stream`, which likewise uses the highest supported CUDA stream priority. No
+additional configuration is required.
 
-![All-gather completion with private NCCL dispatch versus automatic direct GTP-stream dispatch during full-iteration capture](../../images/generalized_tensor_parallel/gtp_full_iteration_collective_dispatch.png)
+![All-gather completion with private NCCL dispatch versus direct GTP-stream dispatch](../../images/generalized_tensor_parallel/gtp_full_iteration_collective_dispatch.png)
 
-Compute waits on `ag_event` in both paths. During full-iteration capture, GTP
-records this event after the collective on the same stream, preserving compute
-overlap without an asynchronous NCCL Work handle for that dependency.
+Compute waits on `ag_event` in every mode, preserving compute overlap without
+bouncing through c10d's private per-group NCCL stream.
 
-Eager and partial-capture collective dispatch, prefetch, completion events and
-asynchronous gradient finalization are unchanged. Deferred FP32-sum reduce-scatter
-retains its asynchronous Work lifecycle. Initial validation used PyTorch
-`2.13.0a0+9186a08b2c`, CUDA 13.3 and NCCL 2.31.2.
+Eager and partial-capture ordinary reduce-scatter dispatch, prefetch, completion
+events, and asynchronous gradient finalization are unchanged. Deferred FP32-sum
+reduce-scatter retains its asynchronous `Work` lifecycle. Initial validation
+used PyTorch `2.13.0a0+9186a08b2c`, CUDA 13.3 and NCCL 2.31.2.
 
 #### Cross-graph backward reduce-scatter overlap
 
