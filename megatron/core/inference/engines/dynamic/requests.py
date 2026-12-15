@@ -5,7 +5,7 @@ import logging
 import math
 import warnings
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -23,6 +23,7 @@ from megatron.core.inference.contexts.dynamic_context import (
 )
 from megatron.core.inference.inference_request import (
     RESUMED_GENERATION_FIELD,
+    DynamicInferenceEvent,
     DynamicInferenceEventType,
     DynamicInferenceRequest,
     DynamicInferenceRequestRecord,
@@ -30,7 +31,7 @@ from megatron.core.inference.inference_request import (
     ResumedGeneration,
     Status,
 )
-from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.inference.sampling_params import SamplingParams, is_no_op_top_k
 from megatron.core.utils import internal_api, nvtx_range_pop, nvtx_range_push
 
 logger = logging.getLogger(__name__)
@@ -45,31 +46,26 @@ logger.setLevel(logging.INFO)
 _PROMPT_PREPARATION_ERROR_FIELD = "_request_prompt_preparation_error"
 
 
-def _weight_scoped_salt(weight_epoch: int, media_cache_key: Optional[str]) -> Optional[str]:
-    """Scope a request's block hashes to the weight generation that will serve it.
+def _weight_scoped_salt(
+    weight_epoch: int, block_salt_index: Optional[dict[int, str]]
+) -> Optional[dict[int, str]]:
+    """Prevent prefix-cache reuse across weight refits.
 
-    Under KVCacheManagementMode.PERSIST the prefix cache survives a refit:
-    reinitialize_inference_state_buffers() only resets metadata on the RECOMPUTE
-    path, so the KV and Mamba hash tables outlive suspend/resume and a request
-    admitted afterwards can match blocks whose KV the previous weights computed.
-    Staleness is then bounded only by eviction pressure, since the engine-side
-    allocator has no TTL.
-
-    Mixing the weight generation into the salt makes chains from different
-    generations disjoint, so stale blocks become unmatchable rather than being
-    freed -- nothing is mutated at refit time, leaving live requests, chunked
-    prefill and pending Mamba restores untouched.
-
-    Composed with the media key rather than replacing it: multimodal requests
-    still need equal token placeholders backed by different media to stay
-    unmatchable. Epoch 0 returns the media key unchanged, so an engine that never
-    resumes hashes exactly as before.
+    A nonzero weight epoch salts the first block, changing its entire hash chain.
+    Existing media salts are preserved; epoch zero leaves them unchanged.
     """
     if weight_epoch == 0:
-        return media_cache_key
-    if media_cache_key is None:
-        return f"w{weight_epoch}"
-    return f"w{weight_epoch}\x00{media_cache_key}"
+        return block_salt_index
+    if block_salt_index is None:
+        # Salt the weight epoch at the very first block.
+        # All blocks are effectively invalid after refit.
+        return {0: f"weight_epoch_{weight_epoch}"}
+    else:
+        weight_epoch_key = f"weight_epoch_{weight_epoch}"
+        if 0 in block_salt_index:
+            # Merge the weight epoch with the block salt index at position 0.
+            weight_epoch_key += f",{block_salt_index[0]}"
+        return {0: weight_epoch_key, **{k: v for k, v in block_salt_index.items() if k != 0}}
 
 
 @dataclass(kw_only=True)
@@ -122,6 +118,50 @@ class RequestIntakeMixin:
         if reply_now and self.use_coordinator and self.is_mp_coordinator:
             self._send_requests_to_coordinator([finished_request])
         return finished_request
+
+    def _accept_prefilled_token(self, request: DynamicInferenceRequest, token: int) -> bool:
+        """Record the first token a prefill outside this engine's steps sampled, as a
+        prefill step would; returns whether it finishes the request.
+
+        Used by engines that admit prefilled requests straight into decode, such as the
+        KV-handoff decode role.
+        """
+        if request.sampling_params.num_tokens_to_generate > 0:
+            request.generated_tokens.append(token)
+            if self.track_generated_token_events:
+                event = request.add_event_generated_token(token)
+            else:
+                event = DynamicInferenceEvent(
+                    type=DynamicInferenceEventType.GENERATED_TOKEN, payload={"token_id": token}
+                )
+            request.ttft = event.timestamp - request.event_add_engine.timestamp
+            stop_word_hit = False
+            if request.stop_word_ids:
+                stop_word_hit, _, _ = self._check_stop_words_for_request_post_append(request)
+            # Match on every model-declared EOS, not just the request's termination_id, so
+            # a prefill that already produced e.g. `<|im_end|>` stops here.
+            if token in self._terminating_token_ids(request) or stop_word_hit:
+                # Preserve the cause even when the matched string was stripped.
+                request.finish_reason = "stop"
+            if self.context.num_speculative_tokens > 0 and request.generated_tokens:
+                # Recorded as a collocated engine would, after stop-word trimming, so
+                # acceptance_step_lengths sums to the generated length.
+                request.acceptance_step_lengths.append(1)
+        return request.finish_reason == "stop" or (
+            len(request.generated_tokens) >= request.sampling_params.num_tokens_to_generate
+        )
+
+    def _complete_without_forward(self, request_id: int) -> None:
+        """Complete a request that ends before it runs a decode step (e.g. its prefilled
+        first token already satisfies it)."""
+        request_entry = self.requests.pop(request_id)
+        request = request_entry.record[-1]
+        self._set_finish_reason(request)
+        request.generated_length = len(request.generated_tokens)
+        request.status = Status.COMPLETED
+        self._complete_request(request_entry, reply_now=True)
+        if self.use_coordinator and self.is_mp_coordinator:
+            self._partial_emit_lengths.pop(request_id, None)
 
     def _handle_failed_request(self, request_id: int, *, stage: str = "be added to the engine"):
         """Handle a failed request by sending the reply immediately.
@@ -385,6 +425,12 @@ class RequestIntakeMixin:
         if not self._resolve_generation_budget(request):
             request.status = Status.FAILED
             request.add_event_error_nontransient(MaxSequenceLengthOverflowError(request_id))
+        # A top_k at or above the vocabulary keeps every token: like top_p >= 1.0 in
+        # SamplingParams, it is the disabled filter. Only the engine knows the vocabulary, and
+        # the samplers apply a top_k only below it.
+        top_k = request.sampling_params.top_k
+        if not is_no_op_top_k(top_k) and top_k >= self.controller.vocab_size:
+            request.sampling_params.top_k = 0
         if request.sampling_params.termination_id is None:
             try:
                 eod = self.controller.tokenizer.eod
@@ -447,7 +493,7 @@ class RequestIntakeMixin:
         video_fps: Optional[List[float]] = None,
         media_tokens_preexpanded: bool = False,
         offload_params: Optional[Dict] = None,
-        media_cache_key: Optional[str] = None,
+        media_hash_keychain: Optional[Tuple[str, ...]] = None,
     ) -> asyncio.Future[DynamicInferenceRequest]:
         """Add request to inference context.
 
@@ -468,7 +514,8 @@ class RequestIntakeMixin:
             sampling_params (Optional[SamplingParams]): Sampling parameters for the request.
             precomputed_block_hashes (Optional[List[int]]): Prefix-cache hashes already
                 computed for the prompt's complete blocks. Values must match
-                ``compute_block_hashes_batched(prompt_tokens, block_size_tokens)``.
+                ``compute_block_hashes_batched`` over the final, media-expanded prompt tokens
+                with the request's ``block_hash_salt``.
             imgs (Optional[Tensor]): Image tensor [num_tiles, C, H, W] or
                 [1, total_patches, patch_features] (or None).
             num_tiles (Optional[Tensor]): Number of tiles per image (1-D tensor, or None).
@@ -484,7 +531,7 @@ class RequestIntakeMixin:
             media_tokens_preexpanded (bool): Whether prompt token IDs already contain
                 one model token per projected media embedding.
             offload_params (Optional[Dict]): Opaque metadata forwarded to the payload stager.
-            media_cache_key (Optional[str]): Media identity computed by the submitting
+            media_hash_keychain (Optional[Tuple[str, ...]]): Media identities computed by the submitting
                 inference client. Direct callers may omit it and let the engine derive
                 an identity from the resolved media tensors.
 
@@ -497,7 +544,7 @@ class RequestIntakeMixin:
             sampling_params = SamplingParams()
 
         input_modalities = ["text"]
-        cached_vision_entry = self._get_cached_vision_entry(media_cache_key)
+        cached_vision_entry = self._get_cached_vision_entry(media_hash_keychain)
         if cached_vision_entry is not None:
             input_modalities.append(cached_vision_entry.modality)
         elif num_frames is not None:
@@ -507,7 +554,7 @@ class RequestIntakeMixin:
         self.controller.inference_wrapped_model.validate_input_modalities(*input_modalities)
 
         prompt_str = None
-        # Tokenize prompt if text. Move prompt tokens to the CUDA device for inference.
+        # Tokenize text prompts. Token IDs stay on the host until the request is built.
         if isinstance(prompt, str):
             # Tokenize prompt if text. Support legacy single-arg mocks.
             prompt_str = prompt
@@ -519,12 +566,10 @@ class RequestIntakeMixin:
                 prompt_token_ids = self.controller.tokenize_prompt(
                     self.controller.tokenizer, prompt
                 )
-            tokens = torch.tensor(
-                prompt_token_ids, dtype=torch.int64, device=torch.cuda.current_device()
-            )
+            tokens = torch.tensor(prompt_token_ids, dtype=torch.int64)
         elif isinstance(prompt, list):
             # Convert List[int] -> Tensor.
-            tokens = torch.tensor(prompt, dtype=torch.int64, device=torch.cuda.current_device())
+            tokens = torch.tensor(prompt, dtype=torch.int64)
         elif isinstance(prompt, torch.Tensor):
             # Prompt already tokenized.
             assert prompt.dtype == torch.int64, prompt.dtype
@@ -542,7 +587,7 @@ class RequestIntakeMixin:
             or num_img_embeddings_per_tile != 0
             or imgs_sizes is not None
             or num_frames is not None
-            or media_cache_key is not None
+            or media_hash_keychain is not None
         ):
             nvtx_range = "megatron.inference.multimodal.build_vlm_request"
             nvtx_range_push(nvtx_range)
@@ -550,7 +595,7 @@ class RequestIntakeMixin:
                 request = self._build_vlm_request(
                     request_id=request_id,
                     prompt_str=prompt_str,
-                    tokens=tokens,
+                    tokens=tokens.to(torch.cuda.current_device()),
                     sampling_params=sampling_params,
                     imgs=imgs,
                     num_tiles=num_tiles,
@@ -562,7 +607,7 @@ class RequestIntakeMixin:
                     video_fps=video_fps,
                     media_tokens_preexpanded=media_tokens_preexpanded,
                     offload_params=offload_params,
-                    media_cache_key=media_cache_key,
+                    media_hash_keychain=media_hash_keychain,
                 )
             finally:
                 nvtx_range_pop(nvtx_range)
@@ -593,6 +638,12 @@ class RequestIntakeMixin:
                 # generation its sender hashed under.
                 block_hash_salt=_weight_scoped_salt(self._weight_epoch, None),
             )
+            if not tokens.is_cuda:
+                # Copy the prompt to the GPU without blocking. A plain copy, or hashing the
+                # tokens on the GPU, would wait for the step that is running.
+                request.prompt_tokens = request.remaining_prompt_tokens = tokens.pin_memory().to(
+                    torch.cuda.current_device(), non_blocking=True
+                )
         return self._admit_request(request)
 
     def _admit_request(
@@ -828,8 +879,8 @@ class RequestIntakeMixin:
 
         Walks the captured-CG list (sorted descending by token_count) and returns the largest chunk
         that falls within budget and produces an applicable batch_dim under the engine's matching
-        mode (strict for hybrid models). Callers must explicitly handle the None case rather than
-        scheduling eagerly.
+        mode (strict for hybrid models and speculative decoding). Callers must explicitly handle
+        the None case rather than scheduling eagerly.
         """
         active_tok = self.context.active_token_count
         active_p = self.context.num_prefill_requests
@@ -846,7 +897,9 @@ class RequestIntakeMixin:
                 prefill_req_count=active_p + 1,
                 decode_req_count=active_d,
             )
-            if cg.is_applicable_for_batch_dim(candidate, strict=strict):
+            if cg.is_applicable_for_batch_dim(
+                candidate, strict=strict, num_speculative_tokens=self.context.num_speculative_tokens
+            ):
                 if chunk == max_chunk_tokens:
                     return chunk
                 best_chunk = max(best_chunk or 0, chunk)
@@ -933,6 +986,7 @@ class RequestIntakeMixin:
             cuda_graph_batch_dimensions_list=self.context.cuda_graph_batch_dimensions_list,
             strict=self.context.is_hybrid_model,
             match_ep_token_counts=False,
+            num_speculative_tokens=self.context.num_speculative_tokens,
         )
         return matched is not None
 
