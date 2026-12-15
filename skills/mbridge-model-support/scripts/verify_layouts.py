@@ -17,6 +17,7 @@ from support_common import (
     positive,
     runtime_record,
     teardown,
+    token_error_summary,
     write_json,
 )
 
@@ -211,10 +212,16 @@ def compare(args):
             'max_absolute': (left - right).abs().max().item(),
         }
 
+    baseline_logits, candidate_logits = x[:, valid], y[:, valid]
+    tokens = token_error_summary(
+        (candidate_logits - baseline_logits).norm(dim=-1)[0],
+        baseline_logits.norm(dim=-1)[0],
+        valid.nonzero(as_tuple=True)[0],
+    )
     result = {
         'baseline': arun,
         'candidate': brun,
-        'logits': metrics(x[:, valid], y[:, valid]),
+        'logits': {**metrics(baseline_logits, candidate_logits), **tokens},
         'loss_absolute': abs(a['loss'] - b['loss']),
         'baseline_loss': a['loss'],
         'candidate_loss': b['loss'],

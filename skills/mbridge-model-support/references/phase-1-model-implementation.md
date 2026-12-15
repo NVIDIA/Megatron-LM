@@ -48,12 +48,17 @@ after these steps. Completing this guide completes Phase 1 only.
   Hybrid examples; legacy registrations elsewhere are not the target pattern.
 - Keep all model-specific directories under `megatron/bridge/models/<family>`:
   modules, config, builder, mappings, validation scripts, recipes, and examples.
+  For example, put custom layers in the family’s `modeling/` directory and recipes
+  in its `recipes/` directory. Keep all model-specific edits out of `examples/bridge`,
+  including flags, branches, and scripts added to existing shared examples.
   Focused tests belong in existing test directories. Do not create model-specific
   directories under `examples`, `megatron/core`, or `megatron/training`.
 - Express new computation as a Bridge `MegatronModule`, static spec, composition,
-  or narrow subclass first. Change Core only for a demonstrated general need
-  that Bridge composition cannot cleanly express; identify other callers that
-  benefit and test the shared behavior.
+  or narrow subclass first. If a demonstrated shared need warrants a change to
+  `megatron/core`, explain why the Bridge alternatives fall short, identify the
+  other callers that benefit, and describe the proposed Core change and how to
+  test it. **Wait for the user's explicit approval of that change before making
+  any Core edits.**
 - Construct modules before weight loading, distributed wrapping, and optimizer
   creation. Preserve initialization, device/dtype, explicit process groups,
   TP attributes, checkpoint keys, PP ownership, parameters versus buffers,
@@ -61,6 +66,13 @@ after these steps. Completing this guide completes Phase 1 only.
 - Expand attention/MLP schedules to Hybrid positions, and preserve global layer
   indices across PP. Configure positional embeddings explicitly; do not assume
   Hybrid defaults supply the reference RoPE behavior.
+- If attention or another layer reads tensors from temporary hooks or mutable
+  forward state, compare gradients with activation recomputation on and off on
+  identical proxy inputs. Check gradients on both sides of the dependency (for
+  example, encoder K/V and decoder parameters). Backward may replay a layer
+  after the hook has been removed. Pass the needed tensors into the replayed
+  computation, or reject the affected full/selective modes during config
+  finalization and test that guard.
 - Provide `estimate_flops` for custom computation and compose existing estimators.
   Use logical work and runtime sequence statistics; document approximations and
   verify that the training accounting path actually calls the intended estimator.
@@ -81,6 +93,14 @@ after these steps. Completing this guide completes Phase 1 only.
   transforms against independent expected tensors; a successful round trip alone
   can conceal matching import/export mistakes. Remove stale quantization metadata
   from plain-weight exports.
+- For every lossless mapping, check the tensor name, shape and dtype and require
+  `torch.equal(original, exported)` after restoring HF layout. This includes
+  direct copies, reversible reshapes/permutations, and reassembled TP shards.
+  Inspect a known intermediate mapping independently to catch inverse mistakes
+  that cancel on export. Use a separate reference and declared tolerance for
+  lossy conversions. Count and explain skipped tensors, including FP8. The
+  generic GPU conversion check uses `allclose` with `atol=0.1` and skips FP8
+  values, so collect this exact comparison explicitly.
 - Preserve FP32 exceptions, such as routing-correction biases, through export
   **and HF reload** even when bulk weights are BF16. Test nearby values with a
   large common offset that collapse in BF16. Inspect the reference loader's dtype

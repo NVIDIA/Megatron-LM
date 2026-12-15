@@ -19,6 +19,7 @@ from support_common import (
     positive,
     runtime_record,
     teardown,
+    token_error_summary,
     write_json,
 )
 
@@ -161,6 +162,8 @@ def compare(args: argparse.Namespace) -> None:
         raise ValueError("Invalid reference shape")
     counts = torch.zeros(expected.shape[1], dtype=torch.int)
     diff_sq = ref_sq = actual_sq = dot = maximum = 0.0
+    error_norms = torch.empty_like(counts, dtype=torch.float64)
+    reference_norms = torch.empty_like(error_norms)
     top1 = total = 0
     for cp_rank in range(cp_size):
         part = torch.load(args.megatron / f"cp-{cp_rank}.pt", map_location="cpu", weights_only=True)
@@ -181,11 +184,14 @@ def compare(args: argparse.Namespace) -> None:
             b = expected[:, index].double()
             if not torch.isfinite(a).all() or not torch.isfinite(b).all():
                 raise ValueError("Nonfinite logits")
-            diff_sq += (a - b).square().sum().item()
+            delta = a - b
+            error_norms[index] = delta.norm(dim=-1)[0]
+            reference_norms[index] = b.norm(dim=-1)[0]
+            diff_sq += delta.square().sum().item()
             ref_sq += b.square().sum().item()
             actual_sq += a.square().sum().item()
             dot += (a * b).sum().item()
-            maximum = max(maximum, (a - b).abs().max().item())
+            maximum = max(maximum, delta.abs().max().item())
             top1 += (a.argmax(-1) == b.argmax(-1)).sum().item()
             total += b.shape[0] * b.shape[1]
     if not torch.all(counts == 1) or ref_sq <= 0 or actual_sq <= 0:
@@ -199,6 +205,7 @@ def compare(args: argparse.Namespace) -> None:
         "cosine_similarity": dot / math.sqrt(ref_sq * actual_sq),
         "top1_agreement": top1 / total,
         "tokens_checked": total,
+        **token_error_summary(error_norms, reference_norms, torch.arange(counts.numel())),
         "reference": ref["record"],
         "megatron": run,
         "scope": "ordinary forward logits; router replay and backward are separate checks",

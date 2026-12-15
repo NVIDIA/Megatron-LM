@@ -49,8 +49,11 @@ coverage, and comparison on the proxy before the full model.
 
 Use the same loaded weights for native BF16 and higher-precision reference
 computation. Distinguish full-model FP32 computation from a local FP32 component
-check on BF16 inputs. Disable TF32 or other reduced-precision FP32 matmul modes
-when using FP32 math as the accuracy comparison, and record the setting.
+check on BF16 inputs. For an FP32 reference, launch **both** HF and Megatron
+with `NVIDIA_TF32_OVERRIDE=0`. Clear any inherited
+`TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1` and disable reduced-precision FP32 matmul
+in the framework. Record the settings on both runs. PyTorch flags alone may
+leave TE/library GEMMs using TF32, which can flip near-tied expert selections.
 
 Two useful controlled probes from model bring-up:
 

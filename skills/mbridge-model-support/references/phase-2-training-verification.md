@@ -15,6 +15,17 @@ loose tolerance for bitwise equality. Different kernels/reduction orders may
 change BF16 rounding. Investigate differences and obtain agreement on numerical
 acceptance before marking a failed exact comparison as accepted.
 
+Before interpreting last-bit differences, repeat the same layout in fresh
+processes. Record the selected kernels and lengths. For an external autotuner
+such as one in `mamba_ssm`, warm the compared shapes once with
+`TRITON_CACHE_AUTOTUNING=1` and reuse the same compatible `TRITON_CACHE_DIR`
+across runs if tuning chooses different kernels. Megatron deterministic mode
+already pins the autotuners in its configured scope. Respect site cache policy.
+The zigzag partition requires lengths divisible by `2*CP`. Kernel alignment
+can matter separately: Qwen3.5-0.8B was reported to match bitwise only with a
+packed token count divisible by four on one setup. At CP=1, try aligned and
+unaligned pack totals that still meet the CP constraint and record the backend.
+
 Use a proxy to iterate on CP and packing, preserving unusual attention features,
 head dimensions, windows, position handling, MoE routing, and relevant modules.
 The implementing agent owns proxy generation. Use the same saved weights, tokens,
@@ -122,6 +133,15 @@ first resumed step and several following steps. Report numerical differences
 and the declared spike criterion; a checkpoint file or successful load alone does
 not establish continuity. Verify all ranks exit successfully and the final saved
 checkpoint is complete.
+
+On a proxy, repeat the uninterrupted control with the same seed, topology, data,
+and `model.transformer.deterministic_mode=true` on a supported backend. Once
+the controls reproduce bitwise, require exact continuation metrics and exact
+final weights and optimizer tensors. Compare logical tensors by name across
+checkpoints. If controls already diverge, report that baseline, measure the
+resume differences, and investigate before choosing a tolerance. For a suspected
+partial restore, compare live parameters and optimizer moments immediately before
+save and immediately after reload, before another update.
 
 A storage failure after successful training does not establish checkpoint or
 resume correctness. Preserve the completed step records, mark the checkpoint

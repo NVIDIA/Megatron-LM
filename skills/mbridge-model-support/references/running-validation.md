@@ -67,7 +67,10 @@ as ordinary routing.
 
 `comparison.json` records relative L2, max absolute error, cosine similarity,
 top-token agreement, threshold, pass/fail, arguments, and installed package
-versions. Versions come from distribution metadata; also retain the container
+versions. It also reports `worst_token.relative_l2` and its original zero-based
+position so isolated errors at window or CP boundaries are visible. Inspect those
+positions alongside the existing 1% global gate. Tokens with a zero reference
+norm and nonzero error are listed separately. Versions come from distribution metadata; also retain the container
 revision and runtime logs.
 Comparison trims padded vocabulary, verifies identical token IDs and exactly-once
 CP coverage, and uses chunked FP64 reductions without rounding either source.
@@ -123,7 +126,6 @@ and maximum loss relative to the first step, and writes
 checkpoint reload remains a separate step-2 check. Logs and results distinguish
 proxy evidence from real-model evidence using the supplied paths and recipe.
 
-When a proxy is useful, have the implementing agent generate its config,
-checkpoint, tokenizer/data, and any adapter under the model directory. Point
-these same commands at that checkpoint and recipe; keep proxy generation out of
-the shared launchers.
+Keep the proxy generator and adapter source under the model family. Write the
+generated config, checkpoint, tokenizer files, and data to the run’s approved
+artifact storage outside the source tree. Point the shared commands at those paths.

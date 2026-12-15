@@ -8,6 +8,15 @@ metadata:
 
 # Bridge model support
 
+Keep model-specific code and scripts under `megatron/bridge/models/<family>`.
+**Do not make model-specific changes anywhere under `examples/bridge`, including
+inside existing files or directories.** Use its shared launchers as callers.
+
+**Changes to `megatron/core` are strongly discouraged.** Keep model-specific work
+in Bridge. Even when a shared need is demonstrated, explain why it warrants a
+Core change and obtain the user's explicit approval for the proposed change
+before editing any file under `megatron/core`.
+
 Model support is organized into three phases. This skill currently provides
 **Phase 1 and Phase 2**. Phase 3 will be added later; its scope and acceptance
 criteria have not been defined.

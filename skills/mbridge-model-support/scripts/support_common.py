@@ -95,6 +95,21 @@ def runtime_record(args: argparse.Namespace) -> dict:
     }
 
 
+def token_error_summary(error_norms, reference_norms, positions) -> dict:
+    """Summarize per-token vocabulary L2 errors in original sequence order."""
+    defined = reference_norms > 0
+    worst = None
+    if defined.any():
+        ratios = error_norms[defined] / reference_norms[defined]
+        i = ratios.argmax()
+        worst = {"relative_l2": ratios[i].item(), "position": int(positions[defined][i])}
+    undefined = ~defined & (error_norms > 0)
+    return {
+        "worst_token": worst,
+        "nonzero_error_at_zero_reference_positions": positions[undefined].tolist(),
+    }
+
+
 def write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
 

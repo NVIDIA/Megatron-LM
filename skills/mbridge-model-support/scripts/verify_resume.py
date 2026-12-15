@@ -162,6 +162,50 @@ def run(args):
     write_json(args.output / f"complete-rank-{rank}.json", {"rank": rank, "completed": True})
 
 
+def compare_checkpoint_tensors(control, resumed):
+    """Compare logical tensors from two trusted native torch_dist proxy checkpoints."""
+    import torch
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+
+    if control.samefile(resumed):
+        raise ValueError("Control and resumed checkpoints must be independent")
+    readers = [dcp.FileSystemReader(path) for path in (control, resumed)]
+    metadata = [reader.read_metadata().state_dict_metadata for reader in readers]
+    keys = [
+        {k for k, v in items.items() if isinstance(v, TensorStorageMetadata)} for items in metadata
+    ]
+    if keys[0] != keys[1]:
+        raise ValueError(f"Checkpoint tensor keys differ: {sorted(keys[0] ^ keys[1])}")
+    optimizer_count = sum(k.startswith("optimizer.") for k in keys[0])
+    if optimizer_count == 0 or optimizer_count == len(keys[0]):
+        raise ValueError("Expected both model and named optimizer tensors in torch_dist metadata")
+
+    differences = {}
+    for key in sorted(keys[0]):
+        a, b = (items[key] for items in metadata)
+        dtype = a.properties.dtype
+        if a.size != b.size or dtype != b.properties.dtype:
+            raise ValueError(f"Checkpoint tensor shape or dtype differs: {key}")
+        tensors = []
+        for reader in readers:
+            entry = {key: torch.empty(a.size, dtype=dtype, device="cpu")}
+            dcp.load(entry, storage_reader=reader, no_dist=True)
+            tensors.append(entry[key])
+        left, right = tensors
+        if dtype.is_floating_point and not (left.isfinite().all() and right.isfinite().all()):
+            raise ValueError(f"Nonfinite checkpoint tensor: {key}")
+        if not torch.equal(left.reshape(-1).view(torch.uint8), right.reshape(-1).view(torch.uint8)):
+            delta = (left.double() - right.double()).abs()
+            differences[key] = {"max_absolute": delta.max().item()}
+    return {
+        "tensor_count": len(keys[0]),
+        "optimizer_tensor_count": optimizer_count,
+        "exact": not differences,
+        "differences": differences,
+    }
+
+
 def compare(args):
     def scalars(directory):
         values = {}
@@ -274,8 +318,21 @@ def compare(args):
     if not a or a != b:
         raise ValueError("Resumed batch identities or rank/microbatch coverage differ")
     report["batch_records_identical"] = len(a)
+    if args.compare_checkpoint_tensors or args.require_exact:
+        checkpoints = [
+            Path(run["config"]["checkpoint"]["save"]) / f"iter_{args.final_step:07d}"
+            for run in (control_run, resumed_run)
+        ]
+        report["checkpoint_tensors"] = compare_checkpoint_tensors(*checkpoints)
+    if args.require_exact:
+        report["acceptance"] = "exact continuation metrics, batches, and checkpoint tensors"
+        report["passed"] = report["checkpoint_tensors"]["exact"] and all(
+            row["exact"] for row in report["metrics"].values()
+        )
     write_json(args.output, report)
     print(json.dumps(report, indent=2))
+    if args.require_exact and not report["passed"]:
+        raise SystemExit(1)
 
 
 def main():
@@ -289,6 +346,16 @@ def main():
     sub = subs.add_parser("compare")
     for name in ("control", "resumed", "output"):
         sub.add_argument(f"--{name}", type=Path, required=True)
+    sub.add_argument(
+        "--compare-checkpoint-tensors",
+        action="store_true",
+        help="Compare final native model and optimizer tensors on CPU (proxy-sized runs)",
+    )
+    sub.add_argument(
+        "--require-exact",
+        action="store_true",
+        help="Require exact continuation metrics and final checkpoint tensors",
+    )
     sub.add_argument("--resume-step", type=positive, required=True)
     sub.add_argument("--final-step", type=positive, required=True)
     args = parser.parse_args()

@@ -49,7 +49,9 @@ runs the examples separately; THD packs them into one singleton-batch forward.
 This is not a test of arbitrary padded batched masks or dynamic CP.
 
 The comparator reports bitwise equality and numerical differences without choosing
-acceptance thresholds. Inspect per-parameter gradients, not just a global norm.
+acceptance thresholds. Under `logits.worst_token` it reports the largest per-token
+relative L2 and the zero-based position in the original pack, excluding padding
+and, for isolation, the perturbed first example. Inspect per-parameter gradients, not just a global norm.
 The isolation comparison concerns later-example logits: its whole-pack loss and
 gradients may change because the first example changed.
 
@@ -108,6 +110,21 @@ python "$DRIVER" compare --control "$CONTROL/records" \
   --resumed "$RESUMED/records" --resume-step 4 --final-step 8 \
   --output "$RESUMED/comparison.json"
 ```
+
+For a native `torch_dist` proxy, also pass `--compare-checkpoint-tensors` to
+`compare`. It reads one logical tensor at a time from each final checkpoint on
+CPU, checks names, shapes and dtypes, and reports unequal model and optimizer
+tensors by name and maximum absolute difference. Budget RAM for the largest
+reconstructed tensor in both checkpoints and its FP64 comparison. The mode
+expects named optimizer tensors and covers tensor entries only. Use the native
+loader to check additional optimizer state serialized as objects, RNG, and
+other recipe-specific state. For a large checkpoint, compare distributed shards
+by logical key and offset on the training cluster.
+
+After confirming repeatability of two uninterrupted controls, use
+`--require-exact` for deterministic proxy resume. It enables the tensor check
+and exits with a failure if continuation metrics or final tensor contents differ.
+Keep the numerical comparison for workloads with measured nondeterminism.
 
 These short horizons exercise save/resume; adapt them and the warmup consistently
 to the workload. Compare the first resumed step and several following steps.
