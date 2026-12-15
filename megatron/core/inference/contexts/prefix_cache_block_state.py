@@ -346,33 +346,37 @@ class PrefixCacheBlockState:
             order = torch.sort(leaf_ts, stable=True).indices[:num_leaf_candidates]
         leaves = list(zip(leaf_ts[order].tolist(), leaf_ids[order].tolist()))
 
-        # Zero-copy views for O(1) per-block lookups while peeling.
-        cached_np = cached_mask.numpy()
-        parent_np = self.block_parent_id.numpy()
-        child_count_np = self.block_child_count.numpy()
-        timestamps_np = self.block_timestamps.numpy()
+        # Zero-copy views for O(1) per-block lookups while peeling; `.item` returns a Python
+        # scalar without creating a numpy one.
+        cached_at = cached_mask.numpy().item
+        parent_at = self.block_parent_id.numpy().item
+        child_count_at = self.block_child_count.numpy().item
+        timestamp_at = self.block_timestamps.numpy().item
+        heappush, heappop = heapq.heappush, heapq.heappop
 
         # Parents become evictable leaves once their last cached child is popped.
         # A parent that is not cached (root, or still in use) is simply skipped.
         unlocked: List[Tuple[int, int]] = []
         remaining_children: Dict[int, int] = {}
         evicted: List[int] = []
+        num_leaves = len(leaves)
         next_leaf = 0
         while len(evicted) < num_blocks_needed:
-            if next_leaf < len(leaves) and (not unlocked or leaves[next_leaf] < unlocked[0]):
-                _, block_id = leaves[next_leaf]
+            if next_leaf < num_leaves and (not unlocked or leaves[next_leaf] < unlocked[0]):
+                block_id = leaves[next_leaf][1]
                 next_leaf += 1
             elif unlocked:
-                _, block_id = heapq.heappop(unlocked)
+                block_id = heappop(unlocked)[1]
             else:
                 break
             evicted.append(block_id)
-            parent = int(parent_np[block_id])
-            if parent >= 0 and cached_np[parent]:
-                count = remaining_children.get(parent, int(child_count_np[parent])) - 1
+            parent = parent_at(block_id)
+            if parent >= 0 and cached_at(parent):
+                count = remaining_children.get(parent)
+                count = (child_count_at(parent) if count is None else count) - 1
                 remaining_children[parent] = count
                 if count == 0:
-                    heapq.heappush(unlocked, (int(timestamps_np[parent]), parent))
+                    heappush(unlocked, (timestamp_at(parent), parent))
 
         # A forest is always fully peelable, so the peel always exposes enough
         # leaves to collect num_blocks_needed (guaranteed by the num_cached check
@@ -420,8 +424,9 @@ class PrefixCacheBlockState:
         self.block_hashes[block_ids] = -1
         self.block_ref_counts[block_ids] = 0
         self.block_mtp_next_token[block_ids] = -1
-        for bid in block_ids.tolist():
-            self.block_prompt_logprobs.pop(bid, None)
+        if self.block_prompt_logprobs:
+            for bid in block_ids.tolist():
+                self.block_prompt_logprobs.pop(bid, None)
 
         return hashes
 
