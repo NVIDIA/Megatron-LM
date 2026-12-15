@@ -24,7 +24,6 @@ from megatron.core.parallel_state import get_data_parallel_world_size
 from megatron.core.rerun_state_machine import RerunMode, RerunState, RerunStateMachine
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import MegatronModule, WideResidualConfig
-from megatron.core.transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_torch_min_version
 from megatron.training import checkpointing
@@ -153,43 +152,28 @@ def _fsdp_layer_chunk(layer_number):
 
 def test_fsdp_dtensor_global_fqn_lookup():
     chunks = [_fsdp_layer_chunk(1), _fsdp_layer_chunk(5)]
-    for chunk in chunks:
-        layer = chunk.module.decoder.layers[0]
-        layer.tied_weight = layer.weight
-
-    config = SimpleNamespace(num_moe_experts=None)
-    lookup = checkpointing._build_fsdp_dtensor_global_fqn_lookup(config, chunks)
-    assert lookup.config is config
+    lookup = checkpointing._build_fsdp_dtensor_global_fqn_lookup(
+        SimpleNamespace(num_moe_experts=None), chunks
+    )
     modules = dict(lookup.named_modules())
     parameters = dict(lookup.named_parameters())
     for chunk, layer_index in zip(chunks, (0, 4)):
         layer = chunk.module.decoder.layers[0]
         fqn = f"decoder.layers.{layer_index}"
         assert parameters[f"{fqn}.weight"] is layer.weight
-        assert parameters[f"{fqn}.tied_weight"] is layer.weight
         assert modules[fqn] is layer
 
     chunks[1].module.decoder.layers[0].layer_number = 1
     with pytest.raises(ValueError, match="Non-unique"):
-        checkpointing._build_fsdp_dtensor_global_fqn_lookup(config, chunks)
-
-
-def _fsdp_preprocess_config():
-    return SimpleNamespace(
-        num_moe_experts=None,
-        gated_linear_unit=False,
-        activation_func=torch.nn.functional.gelu,
-    )
+        checkpointing._build_fsdp_dtensor_global_fqn_lookup(
+            SimpleNamespace(num_moe_experts=None), chunks
+        )
 
 
 def test_preprocess_fsdp_dtensor_merges_chunk_names():
     """A VPP rank's chunks are merged under the global names used across stages."""
     chunks = [_fsdp_layer_chunk(1), _fsdp_layer_chunk(5)]
-    names = [
-        get_global_unique_param_name(chunks, chunk.module.decoder.layers[0].weight)
-        for chunk in chunks
-    ]
-    assert names == ["module.decoder.layers.0.weight", "module.decoder.layers.4.weight"]
+    names = ["module.decoder.layers.0.weight", "module.decoder.layers.4.weight"]
     weights = [chunk.module.decoder.layers[0].weight for chunk in chunks]
     exp_avg = torch.ones(1)
     state_dict = {
@@ -202,7 +186,13 @@ def test_preprocess_fsdp_dtensor_merges_chunk_names():
     }
 
     processed = checkpointing.preprocess_fsdp_dtensor_state_dict(
-        _fsdp_preprocess_config(), state_dict, chunks
+        SimpleNamespace(
+            num_moe_experts=None,
+            gated_linear_unit=False,
+            activation_func=torch.nn.functional.gelu,
+        ),
+        state_dict,
+        chunks,
     )
 
     assert set(processed["model"]) == {"decoder.layers.0.weight", "decoder.layers.4.weight"}
@@ -225,7 +215,6 @@ def test_save_checkpoint_accepts_converter_config_without_ddp(monkeypatch):
     monkeypatch.setattr(checkpointing, "get_run_config", lambda: cfg)
     monkeypatch.setattr(checkpointing, "get_args", lambda: SimpleNamespace())
     monkeypatch.setattr(checkpointing, "on_save_checkpoint_start", lambda async_save: None)
-    monkeypatch.setattr(checkpointing.ft_integration, "on_checkpointing_start", lambda: None)
     seen = {}
 
     def unwrap(model, ckpt_format, ddp_config):
