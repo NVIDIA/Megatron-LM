@@ -37,11 +37,13 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
 )
 from megatron.core.transformer.enums import AttnBackend, AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.dsa import (
+    DSAIndexerLossLoggingHelper,
     _compute_index_scores,
     _dsa_index_share_carrier_scope,
     _dsa_weights_proj_forward_gemm,
     _DSAIndexShareCarrier,
     _DSAWeightsProjection,
+    compute_dsa_indexer_loss,
 )
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -545,6 +547,44 @@ class TestTEWrappers:
                 for name in expected:
                     assert bytes_equal(expected[name], actual[name]), name
         assert indexer._weights_proj_te_gemm_supported is te_gemm_supported
+
+    def test_dsa_layer_metrics_preserve_indexer_gradients(self, monkeypatch):
+        """Per-layer reporting must not change the indexer's loss or gradients."""
+        seeded()
+        helper = DSAIndexerLossLoggingHelper
+        monkeypatch.setattr(helper, "tracker", {})
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        q = torch.randn(8, 2, 4, 16, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn_like(q)
+        hidden = torch.randn(8, 2, 32, device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn(4, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        reference = None
+        for per_layer in (False, True):
+            projection = _DSAWeightsProjection.apply(
+                hidden,
+                weight,
+                SimpleNamespace(),
+                SimpleNamespace(_weights_proj_te_gemm_supported=False),
+            )
+            scores = _compute_index_scores(q, projection.bfloat16(), k[:, :, 0].contiguous())
+            loss = compute_dsa_indexer_loss(
+                scores, scores.topk(4).indices, q, k, 0.25, 1.0, False, groups
+            )
+            helper.save_loss_to_tracker(loss, layer_number=1, num_layers=1)
+            logged = {}
+            writer = SimpleNamespace(
+                add_scalar=lambda key, value, step: logged.update({key: value})
+            )
+            helper.track_indexer_metrics(1.0, 1, writer, groups, per_layer_logging=per_layer)
+            grad = torch.autograd.grad(loss, weight)[0]
+            assert torch.isfinite(grad).all()
+            if not per_layer:
+                assert "dsa/indexer loss_layer_0" not in logged
+                reference = loss.detach(), grad
+            else:
+                assert logged["dsa/indexer loss_layer_0"] == logged["indexer loss"].item()
+                assert bytes_equal(loss.detach(), reference[0])
+                assert bytes_equal(grad, reference[1])
 
     @pytest.mark.parametrize("use_relu", [False, True], ids=["no-relu", "relu"])
     @pytest.mark.parametrize("grad", [False, True], ids=["no-grad", "grad"])

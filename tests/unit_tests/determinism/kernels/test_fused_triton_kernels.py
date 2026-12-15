@@ -147,6 +147,34 @@ def test_csa_teacher_lse_replays():
     assert torch.isfinite(outputs["out"]).all()
 
 
+def test_dsa_layer_metrics_replay(monkeypatch):
+    """Fused indexer losses omit raw values and can skip non-indexer layers."""
+    from megatron.core.transformer.experimental_attention_variant.dsa import (
+        DSAIndexerLossLoggingHelper as helper,
+    )
+
+    monkeypatch.setattr(helper, "tracker", {})
+    monkeypatch.setattr(helper, "reduce_loss_in_tracker", lambda *args, **kwargs: None)
+    losses = torch.tensor([1.25, 3.5], device="cuda")
+
+    def report(values):
+        helper.save_loss_to_tracker(values[0], layer_number=1, num_layers=3)
+        helper.save_loss_to_tracker(values[1], layer_number=3, num_layers=3)
+        metrics = {}
+        writer = SimpleNamespace(log=lambda data, step: metrics.update(data))
+        helper.track_indexer_metrics(
+            0.5, 1, None, None, wandb_writer=writer, per_layer_logging=True, num_indexer_layers=2
+        )
+        return torch.tensor(
+            [metrics[f"dsa/indexer loss_layer_{i}"] for i in range(3)], device="cuda"
+        )
+
+    outputs, _ = assert_replays_bit_exact(
+        report, (losses,), backward=False, contention=True, what="DSA per-layer losses"
+    )
+    assert torch.equal(outputs["out"], losses.new_tensor([0.625, 0.0, 1.75]))
+
+
 def test_dsa_weights_projection_replays():
     """Replay the DSA weights projection GEMM dispatch under stream contention."""
     from megatron.core.transformer.experimental_attention_variant.dsa import (
