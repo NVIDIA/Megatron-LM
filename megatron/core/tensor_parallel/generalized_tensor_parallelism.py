@@ -82,7 +82,6 @@ try:
             f">= {_GTP_TE_MIN_VERSION} (found {_te_version})."
         )
 
-    import transformer_engine_torch as tex
     from transformer_engine.pytorch.constants import (
         MXFP8_BLOCK_SCALING_SIZE,
         NVFP4_BLOCK_SCALING_SIZE,
@@ -110,7 +109,7 @@ except (ImportError, ModuleNotFoundError):
     # module-level TE reference (a dataclass field annotation) from being evaluated.
     from unittest.mock import MagicMock
 
-    te = tex = MagicMock()
+    te = MagicMock()
     MXFP8_BLOCK_SCALING_SIZE = NVFP4_BLOCK_SCALING_SIZE = None
     _NVFP4AllGatherAsyncHandle = MagicMock()
     gather_along_first_dim = reduce_scatter_along_first_dim = MagicMock()
@@ -1983,46 +1982,42 @@ class GTPShardedParam(torch.nn.Parameter):
             ag_ctx = nullcontext()
 
         with ag_ctx:
-            # Keep prefetch scheduling, buffer ownership and stream placement asynchronous.
-            # On qualified backends, the sync collective API enqueues on this GTP stream.
+            # Enqueue directly on the active stream (ag_stream for async prefetch, caller for
+            # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
             if len(gather_weights) > 1:
                 nvtx_range_push(f"{nvtx_label}.batched_gtp_ag")
-                results, handle = grouped_gather_along_first_dim(
+                results, _ = grouped_gather_along_first_dim(
                     gather_weights,
                     gtp_remat_group,
-                    async_op=async_op and not should_dispatch_on_gtp_stream(),
+                    async_op=False,
                     quantizers=quantizers,
                     output_tensors=out_buffers,
                 )
                 nvtx_range_pop(f"{nvtx_label}.batched_gtp_ag")
             else:
                 nvtx_range_push(f"{nvtx_label}.gtp_ag")
-                weight_total, handle = gather_along_first_dim(
+                weight_total, _ = gather_along_first_dim(
                     gather_weights[0],
                     gtp_remat_group,
                     quantizer=quantizers[0],
-                    async_op=async_op and not should_dispatch_on_gtp_stream(),
+                    async_op=False,
                     output_tensor=out_buffers[0] if out_buffers is not None else None,
                 )
                 nvtx_range_pop(f"{nvtx_label}.gtp_ag")
                 results = [weight_total]
 
-            # Record each asynchronous gather's completion at issue time, before later
-            # prefetches append unrelated work to the AG stream. Work.wait() establishes
-            # the NCCL-to-AG-stream dependency before recording the consumer's event.
+            # Record each asynchronous gather's completion on ag_stream at issue time, before
+            # later prefetches append unrelated work to the AG stream.
             if async_op:
-                # TE synchronous fallbacks can return no Work even with async_op=True.
-                if handle is not None:
-                    handle.wait()
                 event = self._recompute_ag_event if recompute else self.ag_event
                 event.record()
-                handle = None
 
         result = results if self.is_routed_expert else results[0]
 
-        # 6. Wrap handle.
+        # 6. Wrap host-side AG lifecycle handle (no c10d Work; tracks _inflight_comm_params,
+        #    capture-comm registration, and optional check_param_states transitions).
         if async_op:
-            handle = GTPShardHandle(handle, weights)
+            handle = GTPShardHandle(None, weights)
         else:
             handle = None
 
@@ -2030,9 +2025,9 @@ class GTPShardedParam(torch.nn.Parameter):
         return result, handle
 
     def _wait_param_gather(self):
-        # The underlying Work wait and event record were issued on the AG stream
-        # with the gather. Retire host tracking here; the consumer still waits on
-        # ag_event. Never re-record it after unrelated prefetches have been queued.
+        # The gather and completion event were issued directly on ag_stream. Retire host
+        # tracking here; the consumer still waits on ag_event. Never re-record it after
+        # unrelated prefetches have been queued.
         if self._prefetch_handle is not None:
             self._prefetch_handle.wait()
             self._prefetch_handle = None
@@ -3094,7 +3089,7 @@ class _TicketSlot:
 
     key: tuple  # cache key (shape, dtype, ...)
     param: "GTPShardedParam"  # for lazy allocation metadata
-    dtype: object  # torch.dtype or tex.DType
+    dtype: object  # torch.dtype or te.pytorch.DType
     reduce_scatter: bool
     fwd: bool
     chain_id: str = GTPChain.GRAPHED.value  # chain this slot belongs to
@@ -3125,15 +3120,14 @@ class GTPWeightCache:
     """
 
     # Bytes per element for known dtypes (for logging). Add entries when GTP caches buffers of
-    # new quantized dtypes — only DType values the TE pybind bindings expose (verify via
-    # hasattr(tex.DType, ...) before adding speculative entries).
+    # new quantized dtypes supported by TE's public Python DType enum.
     _BYTES_PER_ELEMENT = {
         torch.bfloat16: 2,
         torch.float16: 2,
         torch.float32: 4,
-        tex.DType.kFloat4E2M1: 0.5,
-        tex.DType.kFloat8E4M3: 1,
-        tex.DType.kFloat8E5M2: 1,
+        te.pytorch.DType.kFloat4E2M1: 0.5,
+        te.pytorch.DType.kFloat8E4M3: 1,
+        te.pytorch.DType.kFloat8E5M2: 1,
     }
 
     def __init__(self):
@@ -3335,9 +3329,9 @@ def wait_async_comms(
 ):
     """Drain in-flight GTP asynchronous communication.
 
-    This drains AG and recompute-AG handles and, unless ``skip_rs`` is set, wgrad RS handles.
-    AG and recompute-AG issue their underlying Work wait and completion event at the gather
-    site; draining them here only retires host tracking. During CUDA graph capture, these
+    This drains AG and recompute-AG host tracking and, unless ``skip_rs`` is set, wgrad RS handles.
+    AG and recompute-AG dispatch directly on ``ag_stream`` and record their completion event at the
+    gather site; draining them here only retires host tracking. During CUDA graph capture, these
     operations belong to the producer graph. Partial graphs use ``external=True`` to emit
     event-record and event-wait nodes that preserve the dependency
     between separately captured graphs at replay. The host must launch the producer graph before
@@ -3504,6 +3498,17 @@ class GTPEmbeddingWeight(torch.autograd.Function):
     def backward(ctx, grad_output):
         """Reduce-scatter the gradient back to this rank's vocab-dim shard."""
         (weight,) = ctx.saved_tensors
+        # Autograd returns the embedding gradient in the parameter's dtype. Promote it
+        # before mean scaling and reduce-scatter when accumulating into FP32 main_grad.
+        main_grad = getattr(weight, "main_grad", None)
+        if (
+            main_grad is not None
+            and main_grad.dtype == torch.float32
+            and grad_output.dtype in (torch.float16, torch.bfloat16)
+        ):
+            grad_output = _wgrad_pool_get(
+                tuple(grad_output.shape), torch.float32, grad_output.device
+            ).copy_(grad_output)
         return weight.wgrad_reduce_scatter(grad_output)
 
 

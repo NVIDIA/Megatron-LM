@@ -745,6 +745,102 @@ def test_parse_step_keeps_its_matrix_definition_across_the_checkout_restore(
     assert json.loads(outputs[output]) == [{"bucket": case} for case in PRE_SHARD_BUCKETS]
 
 
+def _expression(text: str, **context) -> str:
+    """Render a workflow string or a bare expression, such as a step's ``if``.
+
+    Args:
+        text: Text with ``${{ expression }}`` parts, or one expression without them.
+        **context: The expression contexts; ``steps`` maps a step id to its outputs.
+
+    Returns:
+        The rendered text; a condition renders as ``True`` or ``False``.
+    """
+    text = re.sub(r"steps\.([\w-]+)\.outputs\.([\w-]+)", r'steps["\1"]["\2"]', text)
+    return _render(text if "${{" in text else "${{ " + text + " }}", **context)
+
+
+@pytest.mark.parametrize(
+    ("caller", "action_checks_out", "action_restores"),
+    [
+        ("current", False, False),
+        ("before-workflow-restore", True, True),
+        ("no-prepared-checkout", True, False),
+    ],
+)
+def test_prepared_checkout_is_restored_by_the_workflow_or_else_by_the_action(
+    caller, action_checks_out, action_restores
+):
+    """The GPU job pairs a workflow and an action from different commits.
+
+    The workflow is the PR branch's, and the action is read from the checkout. So a PR branch
+    from before the workflow restored the prepared checkout calls the current action, and the
+    current workflow calls the action of a Testmon baseline from before that change.
+    """
+    original, generation = "a" * 40, "123-1"
+    identity = {"sha": "b" * 40, "baseline_sha": "c" * 40, "generation": generation}
+    skipped = dict.fromkeys(identity, "")
+    workflow = yaml.safe_load((ROOT / ".github/workflows/_unit-tests.yml").read_text())
+    job = {step["name"]: step for step in workflow["jobs"]["run"]["steps"]}
+    names = list(job)
+    restore, run = "Restore prepared unit-test checkout", "Run unit-test bucket"
+    # The runner reads ./.github/actions when that step starts and again in post-job cleanup.
+    assert names.index("Checkout") < names.index(restore) < names.index(run)
+    artifact = "" if caller == "no-prepared-checkout" else "42"
+    inputs = SimpleNamespace(sha=original, unit_testmon_checkout_artifact_id=artifact)
+    passed = ["sha", "unit_testmon_checkout_artifact_id"]
+    if caller == "before-workflow-restore":
+        # That workflow had no restore step and passed only the two inputs above.
+        workflow_restores = False
+    else:
+        workflow_restores = _expression(job[restore]["if"], inputs=inputs) == "True"
+        passed += [
+            f"unit_testmon_{name}" for name in ("prepared_sha", "baseline_sha", "generation")
+        ]
+    assert workflow_restores == (caller == "current")
+    steps = {"testmon-checkout": identity if workflow_restores else skipped}
+    call = {
+        name: _expression(job[run]["with"][name], inputs=inputs, steps=steps) for name in passed
+    }
+    # An action from before unit_testmon_prepared_sha ignores the new inputs. It checks out
+    # sha, which must exist on the remote, and restores the artifact again itself.
+    assert call["sha"] == original
+    assert call["unit_testmon_checkout_artifact_id"] == artifact
+
+    action = yaml.safe_load((ROOT / ".github/actions/action.yml").read_text())
+    action_steps = {step["name"]: step for step in action["runs"]["steps"]}
+    context = {
+        "inputs": SimpleNamespace(
+            **{name: spec.get("default", "") for name, spec in action["inputs"].items()}
+            | {"is_unit_test": "true", **call}
+        ),
+        "steps": {"testmon-checkout": skipped, "unit-testmon-identity": {"cache_prefix": "key-"}},
+        "github": SimpleNamespace(sha=original, run_id="7", run_attempt="1"),
+    }
+    assert (
+        _expression(action_steps["Checkout repository"]["if"], **context) == "True"
+    ) == action_checks_out
+    assert (_expression(action_steps[restore]["if"], **context) == "True") == action_restores
+    # Exactly one of the two restores a prepared checkout.
+    assert [workflow_restores, action_restores].count(True) == (1 if artifact else 0)
+    if action_restores:
+        context["steps"]["testmon-checkout"] = identity
+    environment = action_steps["Resolve unit Testmon mode"]["env"]
+    cache = action_steps["Restore unit Testmon baseline"]["with"]
+    resolved = {
+        "sha": _expression(environment["TESTED_SHA"], **context),
+        "baseline_sha": _expression(environment["TESTMON_BASE_SHA"], **context),
+        "generation": _expression(environment["TESTMON_GENERATION"], **context),
+    }
+    if artifact:
+        assert resolved == identity
+        assert _expression(cache["key"], **context) == f"key-{generation}"
+        assert _expression(cache["restore-keys"], **context) == ""
+    else:
+        assert resolved == {**skipped, "sha": original}
+        assert _expression(cache["key"], **context) == "key-lookup-7-1"
+        assert _expression(cache["restore-keys"], **context) == "key-"
+
+
 @pytest.mark.parametrize("tree", ["pre-shard", "current"])
 def test_action_helpers_get_the_shard_option_only_for_a_sharded_bucket(tmp_path, tree):
     """The identity and plan steps run the restored tree's helpers, which may predate shards."""
@@ -1321,13 +1417,12 @@ def test_functional_scope_and_repetitions(
         ["Run tests"],
         ["Run functional tests"],
         ["container::lts"],
-        ["Run NeMoRL tests", "Run MBridge tests"],
+        ["Run NeMoRL tests"],
         [
             "Run tests",
             "Run functional tests",
             "container::lts",
             "Run NeMoRL tests",
-            "Run MBridge tests",
             "Run selective unit tests",
         ],
     ],
@@ -1370,8 +1465,6 @@ def test_merge_queue_label_matches_merge_group_configuration(
         "cadence": "mergegroup",
         "cadence_bypass": "false",
         "unit_testmon_eligible": "false",
-        "run_mbridge": "true",
-        "mbridge_suite": "L1",
         "run_nemo_rl": "false",
         "h100_cloud": "aws-h100",
         "h100_build_runner": "nvidia-ci-aws-cpu",
