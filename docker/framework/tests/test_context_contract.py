@@ -83,7 +83,8 @@ class ContextTests(unittest.TestCase):
             self.assertIn(f"ARG {argument}", bridge)
         self.assertIn(
             "uv sync --locked --no-default-groups --extra bridge "
-            "--extra dev --extra inference --extra training --extra te --group test --inexact",
+            "--extra bridge-training --extra dev --extra inference --extra training "
+            "--extra te --group test --inexact",
             " ".join(" ".join(instructions(FRAMEWORK / "Dockerfile.bridge")).split()),
         )
         sync = next(
@@ -247,7 +248,7 @@ class ContextTests(unittest.TestCase):
                 self.assertNotIn(f"/{REVISION}/docker/framework/", text)
 
     def test_root_project_and_existing_docker_inputs_are_unchanged(self):
-        """The migration must not replace MLM's own packaging or existing builders."""
+        """Only the dedicated Bridge runtime extra may extend root packaging."""
         base = subprocess.check_output(
             ["git", "-C", str(ROOT), "merge-base", "HEAD", "origin/main"], text=True
         ).strip()
@@ -266,8 +267,69 @@ class ContextTests(unittest.TestCase):
             ],
             text=True,
         ).splitlines()
-        self.assertTrue(all(path.startswith("docker/framework/") for path in changed), changed)
+        self.assertTrue(
+            all(
+                path in ("pyproject.toml", "uv.lock") or path.startswith("docker/framework/")
+                for path in changed
+            ),
+            changed,
+        )
         root_project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+        baseline = tomllib.loads(
+            subprocess.check_output(
+                ["git", "-C", str(ROOT), "show", f"{base}:pyproject.toml"], text=True
+            )
+        )
+        runtime = root_project["project"]["optional-dependencies"].pop("bridge-training")
+        self.assertEqual(
+            set(runtime),
+            {
+                "comet-ml>=3.50.0",
+                "diffusers>=0.36.0",
+                "flash-linear-attention==0.5.1",
+                "flashinfer-cubin==0.7.6; sys_platform == 'linux'",
+                "hydra-core>=1.3.4,<1.4",
+                "librosa",
+                "mistral-common>=1.10.0",
+                "mlflow>=3.16.0",
+                "open-clip-torch>=3.2.0",
+                "opencv-python-headless>=4.7.0.72",
+                "peft>=0.20.0,<=0.21.0",
+                "qwen-vl-utils",
+                "timm",
+            },
+        )
+        self.assertEqual(
+            root_project["tool"]["uv"]["sources"].pop("flashinfer-cubin"), {"index": "flashinfer"}
+        )
+        flashinfer_index = {
+            "name": "flashinfer",
+            "url": "https://flashinfer.ai/whl/",
+            "explicit": True,
+        }
+        self.assertIn(flashinfer_index, root_project["tool"]["uv"]["index"])
+        root_project["tool"]["uv"]["index"].remove(flashinfer_index)
+        # The comparison base can already contain this extra after the PR merges.
+        baseline_runtime = baseline["project"]["optional-dependencies"].pop("bridge-training", None)
+        if baseline_runtime is not None:
+            self.assertEqual(baseline_runtime, runtime)
+        baseline_source = baseline["tool"]["uv"]["sources"].pop("flashinfer-cubin", None)
+        if baseline_source is not None:
+            self.assertEqual(baseline_source, {"index": "flashinfer"})
+        if flashinfer_index in baseline["tool"]["uv"]["index"]:
+            baseline["tool"]["uv"]["index"].remove(flashinfer_index)
+        self.assertEqual(root_project, baseline)
+        lock = tomllib.loads((ROOT / "uv.lock").read_text())
+        locked_root = next(
+            package for package in lock["package"] if package["name"] == "megatron-core"
+        )
+        self.assertEqual(
+            {
+                dependency["name"]
+                for dependency in locked_root["optional-dependencies"]["bridge-training"]
+            },
+            {re.split(r"[<>=;]", requirement)[0] for requirement in runtime},
+        )
         self.assertIn(
             "megatron.bridge", root_project["tool"]["setuptools"]["packages"]["find"]["include"]
         )

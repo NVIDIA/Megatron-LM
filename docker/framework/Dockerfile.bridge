@@ -48,7 +48,7 @@ RUN TMS_CUDA_MAJOR="$("${CUDA_HOME:-/usr/local/cuda}"/bin/nvcc --version | sed -
             --no-install-package transformer-engine --no-install-package transformer-engine-torch); \
     fi && \
     uv sync --locked --no-default-groups --extra bridge \
-        --extra dev --extra inference --extra training --extra te \
+        --extra bridge-training --extra dev --extra inference --extra training --extra te \
         --group test --inexact "${BASE_RUNTIME_UV_ARGS[@]}" && \
     FA4_BASE_PYTHON=$(python -c 'import sys; print(sys._base_executable)') && \
     uv --no-config pip uninstall --python "${FA4_BASE_PYTHON}" --break-system-packages flash-attn-4 && \

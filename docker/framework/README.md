@@ -19,9 +19,14 @@ docker build -f docker/framework/Dockerfile.bridge \
 
 `Dockerfile.bridge` installs the selected root project and lock in
 `/opt/Megatron-LM`, with the `bridge`, `dev`, `inference`, `training` and `te`
-extras. These include the MCore runtime dependencies that standalone Bridge
-requests, such as Energon from `dev`. `training` is the current name of the
-standalone project's deprecated `mlm` extra.
+extras, plus `bridge-training` for standalone Bridge recipe dependencies absent
+from those extras. The dedicated extra includes diffusion, multimodal, audio and
+experiment-tracking dependencies without expanding the conversion-only `bridge`
+extra. `dev` supplies Energon, and `training` is the current name of the
+standalone project's deprecated `mlm` extra. The Linux FlashInfer cubin pin stays
+in lockstep with the inference extra's FlashInfer Python pin. Regenerate the
+root lock after changing these declarations. Resolution can update pins shared
+with other extras; validate those resolved dependencies in the intended runtime.
 The sync derives `TMS_CUDA_MAJOR` from the image's `nvcc` before building
 `torch-memory-saver`. With `MBRIDGE_PRESERVE_BASE_RUNTIME=True`, it excludes
 `nvidia-cudnn-frontend`, `transformer-engine` and `transformer-engine-torch`
@@ -69,6 +74,9 @@ writable job paths.
 
 The final image excludes Export-Deploy, Evaluator and `nvidia-lm-eval`, matching
 Bridge's Framework assembly. The base example skips the unused vLLM wheel.
+Final assembly removes `opencv-python-headless` under its existing security
+policy, so declaring the Bagel dependency does not establish final-image Bagel
+coverage. Validate those workloads in their intended runtime.
 Ray's optional Java archive is removed, so Java workers and Python-to-Java
 cross-language calls are unsupported. Python Ray workloads keep their runtime.
 Framework sync preserves the inherited wandb, protobuf, sentencepiece and
@@ -130,4 +138,6 @@ at `88c69034ade976b6fa21e9851c4d56b1274cb2ee`, licensed under Apache-2.0.
 Final assembly dependency and security alignment is adapted from
 [Bridge commit `ac435bacf28ebce7227946efb11db05544988715`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/ac435bacf28ebce7227946efb11db05544988715).
 Each migrated file retains its original notices and identifies its source path.
-MLM's root project, root lock and existing Dockerfiles are unchanged.
+The root project adds the opt-in `bridge-training` extra. Its generated root
+lock must include that extra before building. Existing extras and builders keep
+their dependency declarations.
