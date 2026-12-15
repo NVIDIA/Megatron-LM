@@ -21,10 +21,13 @@ experimental:
   basepath-aware: true
 
 versions:
-  - display-name: "Nightly"
+  - display-name: "0.21.0 (latest) · 26.12"
     path: ../docs/index.yml
-    slug: nightly
+    slug: "0.21.0"
     default: true
+  - display-name: "Nightly"
+    ref: main
+    slug: nightly
   - display-name: "Archives"
     path: versions/archives.yml
     slug: archives
