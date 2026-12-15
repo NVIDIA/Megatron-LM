@@ -259,6 +259,7 @@ def _inherit_custom_fc2_recipe():
     )
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not te_extension.HAVE_TE, reason="Transformer Engine is not installed")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize(
@@ -276,6 +277,8 @@ def _inherit_custom_fc2_recipe():
 def test_global_mxfp8_storage_rejects_inheriting_per_module_custom_recipe(storage_kwargs, rejected):
     """The per-module custom-recipe storage check covers inherited global MXFP8 storage."""
     _skip_unless_fp8_available()
+    # MXFP8 parameter storage needs Blackwell; launch_on_gb200 runs this on GB200 in CI.
+    _skip_unless_mxfp8_available()
     Utils.initialize_model_parallel(1, 1)
     try:
         model_parallel_cuda_manual_seed(123)
@@ -480,6 +483,16 @@ def _skip_unless_fp8_available():
     else:
         fp8_available, reason = availability, "FP8 execution is unavailable"
     if not fp8_available:
+        pytest.skip(reason)
+
+
+def _skip_unless_mxfp8_available():
+    availability = te_extension.te.pytorch.is_mxfp8_available()
+    if isinstance(availability, tuple):
+        mxfp8_available, reason = availability
+    else:
+        mxfp8_available, reason = availability, "MXFP8 needs Blackwell"
+    if not mxfp8_available:
         pytest.skip(reason)
 
 
