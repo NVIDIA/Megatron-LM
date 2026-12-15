@@ -3,11 +3,12 @@
 """DeepSeek-V4.1 tensor arithmetic against per-query reference loops. Runs on the CPU."""
 
 import math
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from megatron.bridge.models.deepseek.deepseek_v41.modeling import engram_hash, ops
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import engram_hash, kernels, ops
 
 INT64_MASK = (1 << 64) - 1
 
@@ -386,3 +387,14 @@ def test_selected_positions_mask_marks_the_kept_positions():
     selected = torch.tensor([[[7, 9, -1], [-1, -1, -1]]])
     mask = ops.selected_positions_mask(selected, offset=6, positions=5)
     assert mask.tolist() == [[[False, True, False, True, False], [False] * 5]]
+
+
+def test_kernels_are_not_chosen_unasked_below_the_tested_gpu_generation(monkeypatch):
+    """A FlashMLA build may have no kernels for Hopper: there a model has to ask for them."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (9, 0))
+    config = SimpleNamespace(v_head_dim=256, num_attention_heads=8, params_dtype=torch.bfloat16)
+
+    assert "compute capability 10.x" in kernels.unavailable_reason(config)
+    # Asked for by name, the model's own requirements decide: here the head width.
+    assert "256" in kernels.unavailable_reason(config, requested=True)

@@ -28,7 +28,7 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
 
     The inherited ``dsa_kernel_backend`` selects how the sparse attention and the sparse indexer
     loss run: ``"cudnn"`` on Megatron Core's fused FlashMLA/cuDNN kernels, ``"none"`` in plain
-    PyTorch. Left unset, the kernels are used wherever they can run (see
+    PyTorch. Left unset, the kernels are used where they can run and are tested (see
     :func:`~.modeling.kernels.unavailable_reason`).
 
     Activation recomputation is ``recompute_granularity="full"``, or ``"selective"`` with
@@ -134,7 +134,9 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
             self.recompute_modules = [name for name in self.recompute_modules if name not in own]
         super().finalize()
         self.recompute_modules = [*self.recompute_modules, *own]
-        reason = None if requested == "none" else kernels.unavailable_reason(self)
+        reason = None
+        if requested != "none":
+            reason = kernels.unavailable_reason(self, requested=requested == "cudnn")
         if requested == "cudnn" and reason is not None:
             raise ValueError(f"dsa_kernel_backend='cudnn' cannot run here: {reason}.")
         self.dsa_kernel_backend = "none" if requested == "none" or reason is not None else "cudnn"

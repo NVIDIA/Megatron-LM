@@ -14,9 +14,12 @@ copies for the backward pass; :func:`hyper_connection_mixes`, :func:`aggregate_s
 :func:`mix_streams` run the same mixing on Megatron Core's fused mHC operations, which keep the
 streams in their own dtype.
 
-The kernels need a CUDA device of compute capability 9.0 or later, BF16 activations and 512-wide
-attention heads; :func:`unavailable_reason` says whether a model can use them. Importing the
-module needs PyTorch only: Megatron Core's wrappers are loaded on first use.
+The kernels need a CUDA device, BF16 activations and 512-wide attention heads;
+:func:`unavailable_reason` says whether a model can use them. A FlashMLA build carries kernels
+for some GPU generations only, and nothing but running one tells which. A model that leaves the
+choice open therefore gets the kernels on compute capability 10.x (Blackwell), where they are
+tested, and plain PyTorch elsewhere; asking for them by name also takes them on 9.0 (Hopper).
+Importing the module needs PyTorch only: Megatron Core's wrappers are loaded on first use.
 """
 
 from collections.abc import Callable
@@ -34,19 +37,30 @@ HEAD_DIM = 512
 INDEX_HEAD_DIM = 128
 """Width of an indexer head that cuDNN's sparse indexer backward is built for."""
 
+TESTED_CAPABILITY = 10
+"""Major CUDA compute capability (Blackwell) that the kernel path is tested on."""
+
 _BACKWARD_BLOCK = 128
 """Selected positions per block of cuDNN's sparse indexer backward."""
 
 
-def unavailable_reason(config: Any) -> str | None:
+def unavailable_reason(config: Any, requested: bool = False) -> str | None:
     """Why the fused kernels cannot run a model here, or None when they can.
 
     Args:
         config: Transformer config with ``v_head_dim``, ``num_attention_heads`` and
             ``params_dtype``.
+        requested: Whether the model asks for the kernels by name. Unasked, they are used on
+            the GPU generation they are tested on only.
     """
     if not torch.cuda.is_available():
         return "no CUDA device is available"
+    capability = torch.cuda.get_device_capability()
+    if capability[0] < TESTED_CAPABILITY and not requested:
+        return (
+            f"the kernels are tested on compute capability {TESTED_CAPABILITY}.x, and the "
+            f"installed FlashMLA may have none for {capability[0]}.{capability[1]}"
+        )
     if getattr(config, "deterministic_mode", False):
         return "deterministic_mode is not supported by the DeepSeek-V4.1 kernel path yet"
     if config.v_head_dim != HEAD_DIM:
@@ -62,7 +76,7 @@ def unavailable_reason(config: Any) -> str | None:
     if dsa_cudnn_kernels._flash_mla_head_padding(config.num_attention_heads) is None:
         return (
             f"FlashMLA cannot run {config.num_attention_heads} attention heads on a device of "
-            f"compute capability {torch.cuda.get_device_capability()}"
+            f"compute capability {capability[0]}.{capability[1]}"
         )
     return None
 

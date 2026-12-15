@@ -2,7 +2,8 @@
 
 """DeepSeek-V4.1 on Megatron Core's fused kernels against its plain PyTorch arithmetic.
 
-Needs a GPU on which FlashMLA and the cuDNN sparse-attention kernels run; skipped elsewhere.
+Needs a GPU of the generation that the kernel path is tested on, with FlashMLA and the cuDNN
+sparse-attention kernels installed; skipped elsewhere.
 """
 
 from types import SimpleNamespace
@@ -11,6 +12,9 @@ import pytest
 import torch
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, ops, sparse_attention
+
+# The H100 runners' FlashMLA has no kernels for their GPUs: these tests run on GB200.
+pytestmark = pytest.mark.launch_on_gb200
 
 HEADS, HIDDEN, STREAMS = 8, 64, 4
 
