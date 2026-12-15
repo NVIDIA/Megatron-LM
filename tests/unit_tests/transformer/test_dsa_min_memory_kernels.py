@@ -613,10 +613,6 @@ def test_triton_sparse_attention_tile_matches_fp64_reference(dtype, rtol, atol):
 
     torch.testing.assert_close(actual.double(), expected, rtol=rtol, atol=atol)
 
-    # The launch is deterministic: the same inputs give the same bits.
-    repeated = triton_sparse_attention_tile(query, key, value, topk_indices, softmax_scale, q_start)
-    assert torch.equal(actual, repeated)
-
 
 @pytest.mark.skipif(not torch.cuda.is_available() or not HAVE_TRITON, reason="CUDA Triton only")
 def test_triton_indexer_loss_grad_matches_reference():

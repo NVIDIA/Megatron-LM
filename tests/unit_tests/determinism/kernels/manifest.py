@@ -1478,11 +1478,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         sources=(
             "megatron/core/transformer/experimental_attention_variant/dsa_min_memory_triton.py",
         ),
-        tests=("tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",),
+        tests=(
+            "tests/unit_tests/transformer/test_dsa_min_memory_kernels.py",
+            K + "test_dsa_min_memory_sparse_attention.py",
+        ),
         kind="triton",
         notes="Streaming top-k routing, selected-score forward/backward, scatter of the selected "
         "gradient and the normalized weight gradient. The tests assert torch.equal against the "
-        "torch reference on the rows top-k orders stably.",
+        "torch reference on the rows top-k orders stably. The sparse attention forward replays "
+        "bit-exactly in test_dsa_min_memory_sparse_attention.py.",
     ),
     KernelEntry(
         name="dsa_min_memory_torch",
