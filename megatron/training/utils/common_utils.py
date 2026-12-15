@@ -10,10 +10,14 @@ from datetime import datetime
 from typing import Optional
 
 import torch
+from torch.distributed.tensor import DTensor
 
 from megatron.core._rank_utils import safe_get_rank as _safe_get_rank
 from megatron.core._slurm_utils import resolve_slurm_local_rank
 from megatron.core.dist_checkpointing.strategies.nvrx import has_nvrx_async_support
+from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
+    get_containing_parameter_group,
+)
 from megatron.core.msc_utils import MultiStorageClientFeature
 
 try:
@@ -102,22 +106,15 @@ def calc_params_l2_norm(
     cfg = get_run_config()
 
     if cfg.ddp.use_megatron_fsdp:
-        # All Megatron FSDP parameters are expected to be PyTorch DTensor.
-        # params_data is a dict of device_mesh -> list of local tensors.
         params = []
         for model_chunk in model:
             model_chunk.stop_communication()
-            for name, param in model_chunk.named_parameters():
+            for param in model_chunk.parameters():
                 if trainable_only and not param.requires_grad:
                     continue
-                if not hasattr(param, "_local_tensor"):
-                    raise RuntimeError(
-                        f"Megatron FSDP requires parameters are PyTorch DTensor. "
-                        f"Parameter {name} is not a DTensor."
-                    )
                 params.append(param)
 
-        return calc_dtensor_params_l2_norm(
+        return _calculate_sharded_params_l2_norm(
             params, return_squared_tensor=return_squared_tensor
         )
 
@@ -306,15 +303,22 @@ def _calc_mimo_params_l2_norm(
     return total_norm_sq if return_squared_tensor else total_norm_sq.sqrt().item()
 
 
-def calc_dtensor_params_l2_norm(params, return_squared_tensor=False):
-    """Calculate l2 norm of DTensor parameters."""
-    params_data = defaultdict(list)
+def _calculate_sharded_params_l2_norm(params, return_squared_tensor=False):
+    """Calculate L2 norm using DTensor or owning-buffer sharding metadata."""
+    params_by_sharding = defaultdict(list)
     for param in params:
-        params_data[param._spec].append(param._local_tensor)
+        if isinstance(param, DTensor):
+            mesh, placements = param.device_mesh, param.placements
+            local_param = param.to_local()
+        else:
+            buffer = get_containing_parameter_group(param).main_weight
+            mesh, placements = buffer.mesh, buffer.placements
+            local_param = param
+        params_by_sharding[(mesh, placements, local_param.dtype)].append(local_param)
 
     total_norm_2 = torch.zeros((1,), dtype=torch.float32, device='cuda')
     dummy_overflow_buf = torch.zeros((1,), dtype=torch.int, device='cuda')
-    for dtensor_spec, local_tensors in params_data.items():
+    for (mesh, placements, _), local_tensors in params_by_sharding.items():
         local_tensors = [t for t in local_tensors if t.numel() > 0]
         if len(local_tensors) == 0:
             norm = torch.zeros((1,), dtype=torch.float32, device='cuda')
@@ -323,10 +327,7 @@ def calc_dtensor_params_l2_norm(params, return_squared_tensor=False):
                 multi_tensor_l2norm, dummy_overflow_buf, [local_tensors], False  # no per-parameter norm.
             )
         norm_2 = norm * norm
-        for pg, placement in zip(
-            dtensor_spec.device_mesh.get_all_groups(),
-            dtensor_spec.placements,
-        ):
+        for pg, placement in zip(mesh.get_all_groups(), placements):
             if placement.is_shard():
                 torch.distributed.all_reduce(
                     norm_2, op=torch.distributed.ReduceOp.SUM, group=pg

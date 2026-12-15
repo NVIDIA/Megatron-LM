@@ -37,7 +37,22 @@ from collections.abc import Iterable
 from torch.distributed.tensor import Shard
 from torch.distributed.tensor.placement_types import Placement
 
-__all__ = ["BlockAtomic", "RowAtomic", "ShardLayout", "TensorAtomic", "changed_mesh_axis"]
+__all__ = [
+    "BlockAtomic",
+    "RowAtomic",
+    "ShardLayout",
+    "TensorAtomic",
+    "changed_mesh_axis",
+    "to_dtensor_placements",
+]
+
+
+def to_dtensor_placements(placements: Iterable[Placement]) -> tuple[Placement, ...]:
+    """Convert packed buffer shard placements to plain DTensor shard placements."""
+    return tuple(
+        Shard(placement.dim) if isinstance(placement, Shard) else placement
+        for placement in placements
+    )
 
 
 class ShardLayout(enum.Enum):

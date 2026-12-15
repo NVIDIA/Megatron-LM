@@ -27,7 +27,7 @@ from torch.distributed.tensor.placement_types import Placement
 
 from . import layout_builder
 from .layout import GlobalLayout, Shape, non_leading_numel
-from .placement import BlockAtomic, ShardLayout, TensorAtomic
+from .placement import BlockAtomic, ShardLayout, TensorAtomic, to_dtensor_placements
 from .range import Range, intersect_ranges
 
 if TYPE_CHECKING:
@@ -663,17 +663,11 @@ class DBuffer:
     def get_dtensor(self, index: int) -> DTensor:
         """Return logical tensor ``index`` as a DTensor."""
         local_tensor = self.get_tensor_view(index)
-        tensor_shape = self.layout.tensor_shapes[index]
-        # Keep internal storage details (e.g. RowAtomic and BlockAtomic) out of DTensor placements.
-        dtensor_placements = tuple(
-            Shard(placement.dim) if isinstance(placement, Shard) else placement
-            for placement in self.placements
-        )
         return DTensor.from_local(
             local_tensor=local_tensor,
             device_mesh=self.mesh,
-            placements=dtensor_placements,
+            placements=to_dtensor_placements(self.placements),
             run_check=False,
-            shape=tensor_shape,
+            shape=self.layout.tensor_shapes[index],
             stride=local_tensor.stride(),
         )
