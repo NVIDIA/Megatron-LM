@@ -1575,20 +1575,18 @@ class RowParallelLinear(torch.nn.Module):
         self.is_expert = is_expert
         self.expert_parallel = config.expert_model_parallel_size > 1
         self.gradient_accumulation_fusion = config.gradient_accumulation_fusion
-        self.sequence_parallel = config.sequence_parallel
-        self.tp_group = tp_group
-
-        if self.sequence_parallel and not self.input_is_parallel:
-            raise RuntimeError("To enable `sequence_parallel`, `input_is_parallel` must be `True`")
 
         # Divide the weight matrix along the last dimension.
-        self.tp_group = get_tensor_model_parallel_group_if_none(
-            self.tp_group, is_expert=self.is_expert
-        )
-
+        self.tp_group = get_tensor_model_parallel_group_if_none(tp_group, is_expert=self.is_expert)
         world_size = get_pg_size(self.tp_group)
         rank = get_pg_rank(self.tp_group)
         self.explicit_expert_comm = self.is_expert and (world_size > 1 or self.expert_parallel)
+
+        # The MoE dispatcher handles expert communication. Only dense row projections
+        # that reduce-scatter their output need to sum bias gradients across attention TP.
+        self.sequence_parallel = config.sequence_parallel and world_size > 1 and not self.is_expert
+        if self.sequence_parallel and not self.input_is_parallel:
+            raise RuntimeError("To enable `sequence_parallel`, `input_is_parallel` must be `True`")
 
         self.input_size_per_partition = divide(input_size, world_size)
 
