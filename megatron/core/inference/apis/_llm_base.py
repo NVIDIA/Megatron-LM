@@ -34,7 +34,9 @@ class _EventLoopManager:
     """Per-instance background daemon thread + persistent asyncio event loop.
 
     Bridges sync and async user-thread callers to coroutines that run on the
-    background loop via ``asyncio.run_coroutine_threadsafe``.
+    background loop via ``asyncio.run_coroutine_threadsafe``. If the loop dies
+    on an unhandled error, such as a failed engine loop, every waiting and
+    later call fails with ``RuntimeError`` instead of blocking forever.
     """
 
     def __init__(self) -> None:
@@ -42,6 +44,11 @@ class _EventLoopManager:
         self._thread: Optional[threading.Thread] = None
         self._started: bool = False
         self._stopped: bool = False
+        # Futures of submitted coroutines that are not done yet, and the error
+        # that ended the loop if one did. Both are guarded by the lock.
+        self._futures_lock = threading.Lock()
+        self._pending_futures: set[concurrent.futures.Future] = set()
+        self._loop_error: Optional[BaseException] = None
 
     def start(self) -> None:
         """Spawn the daemon thread and start the event loop. Idempotent."""
@@ -70,7 +77,16 @@ class _EventLoopManager:
             # callers blocked on loop_ready.wait() resume only after the
             # loop is actually running.
             loop.call_soon(loop_ready.set)
-            loop.run_forever()
+            try:
+                loop.run_forever()
+            except BaseException as error:
+                # An error that escapes run_forever ends the loop for good. The
+                # usual one is the SystemExit with which trace_async_exceptions
+                # ends a failed engine loop: threading ignores it, so it ends only
+                # this thread. Fail the calls waiting on the loop instead of
+                # leaving them blocked.
+                self._fail_pending_futures(error)
+                raise
 
         self._thread = threading.Thread(target=_run_loop, daemon=True)
         self._thread.start()
@@ -89,11 +105,48 @@ class _EventLoopManager:
 
         The caller decides how to wait on the returned future (e.g.
         ``.result()`` for blocking sync, ``asyncio.wrap_future(...)`` for
-        awaiting from another loop).
+        awaiting from another loop). Once the loop has died on an unhandled
+        error, the future fails with ``RuntimeError``, as does every future
+        still waiting when it died.
         """
         if not self._started or self._loop is None:
             raise RuntimeError("_EventLoopManager.start() must be called before submit().")
-        return asyncio.run_coroutine_threadsafe(coro, self._loop)
+        with self._futures_lock:
+            loop_error = self._loop_error
+            if loop_error is None:
+                future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+                self._pending_futures.add(future)
+        if loop_error is not None:
+            coro.close()
+            future = concurrent.futures.Future()
+            future.set_exception(self._loop_died_error(loop_error))
+            return future
+        future.add_done_callback(self._discard_future)
+        return future
+
+    def _discard_future(self, future: concurrent.futures.Future) -> None:
+        with self._futures_lock:
+            self._pending_futures.discard(future)
+
+    def _fail_pending_futures(self, error: BaseException) -> None:
+        """Record the error that ended the loop and fail every waiting future."""
+        with self._futures_lock:
+            self._loop_error = error
+            pending, self._pending_futures = self._pending_futures, set()
+        for future in pending:
+            try:
+                future.set_exception(self._loop_died_error(error))
+            except concurrent.futures.InvalidStateError:
+                pass  # Its caller cancelled it meanwhile.
+
+    @staticmethod
+    def _loop_died_error(error: BaseException) -> RuntimeError:
+        died = RuntimeError(
+            "The inference runtime loop stopped on an unhandled error, such as a "
+            "failed engine step; this instance can no longer serve requests."
+        )
+        died.__cause__ = error
+        return died
 
     def run_sync(self, coro: Coroutine):
         """Schedule ``coro`` on the background loop and block on its result.
