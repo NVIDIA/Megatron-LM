@@ -52,15 +52,28 @@ def reshard_fsdp_modules(module: nn.Module) -> None:
 
 def register_fsdp_module_hooks(module: FsdpModule) -> None:
     """Register PyTorch hooks for on-demand unshard and eval-time reshard."""
+    # Keep this import local to avoid a cycle through pipeline_parallel.
+    from megatron.core.transformer.moe.experts import TEGroupedMLP
 
     def register_hooks(submodule, owner):
         if isinstance(submodule, FsdpModule):
             owner = submodule  # BEFORE registering: an FSDP unit owns itself
-        if len(list(submodule.parameters(recurse=False))) > 0:
+        is_expert_unit = isinstance(submodule, TEGroupedMLP) and isinstance(submodule, FsdpModule)
+        has_nested_fsdp_unit = False
+        if is_expert_unit:
+            for descendant in submodule.modules():
+                if descendant is not submodule and isinstance(descendant, FsdpModule):
+                    has_nested_fsdp_unit = True
+                    break
+        intact_expert = is_expert_unit and not has_nested_fsdp_unit
+        if intact_expert or len(list(submodule.parameters(recurse=False))) > 0:
             submodule.register_forward_pre_hook(
                 _make_unshard_forward_hook(owner), prepend=True, with_kwargs=True
             )
             submodule.register_full_backward_pre_hook(_make_unshard_backward_hook(owner))
+        # The schedule calls this expert intact; its fused FC1/FC2 bypass child hooks.
+        if intact_expert:
+            return
         for child in submodule.children():
             register_hooks(child, owner)
 
@@ -80,18 +93,36 @@ def register_fsdp_ep_overlap_schedule_hooks(
 
     Assign shared units in forward order so they finish at their last backward use.
     Units outside the layer plans, such as the root, finish after pre-process backward.
+    A schedule group calls its backward callback once per physical layer, so each
+    call completes only that layer's units.
     """
+    # Keep this import local: the schedule plan module imports this one.
+    from megatron.core.models.common.model_chunk_schedule_plan import LayerScheduleGroup
+
     remaining = dict.fromkeys(unit for unit in model.modules() if isinstance(unit, FsdpModule))
     if not remaining:
         return None
-    for plan in layer_plans:
-        units = tuple(unit for unit in plan.layer.modules() if unit in remaining)
+
+    def claim_units(module):
+        units = tuple(unit for unit in module.modules() if unit in remaining)
         for unit in units:
             del remaining[unit]
+        return units
 
-        def finish_layer(_module, units=units):
-            for unit in units:
-                complete_fsdp_unit_backward(unit)
+    for plan in layer_plans:
+        if isinstance(plan.layer, LayerScheduleGroup):
+            units_by_layer = {layer: claim_units(layer) for layer in plan.layer.layers}
+
+            def finish_layer(layer, units_by_layer=units_by_layer):
+                for unit in units_by_layer[layer]:
+                    complete_fsdp_unit_backward(unit)
+
+        else:
+            units = claim_units(plan.layer)
+
+            def finish_layer(_module, units=units):
+                for unit in units:
+                    complete_fsdp_unit_backward(unit)
 
         plan.set_fsdp_schedule_callbacks(reshard_fsdp_modules, finish_layer)
 

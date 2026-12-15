@@ -2,6 +2,7 @@
 
 """MCore optimizer wrapper for experimental Megatron-FSDP v2."""
 
+from functools import partial
 from typing import Any, Callable, List, Optional, override
 
 import torch
@@ -15,11 +16,19 @@ from ..distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     sync_model_weights_from_main_weights,
 )
 from ..transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
-from ..transformer.module import MegatronModule
+from ..transformer.module import MegatronModule, param_is_not_shared
 from ..utils import is_te_min_version
 from .grad_scaler import MegatronGradScaler
-from .optimizer import MixedPrecisionOptimizer
+from .optimizer import ChainedOptimizer, MixedPrecisionOptimizer
 from .optimizer_config import OptimizerConfig
+from .param_norm_constraints import get_param_norm_recipe
+
+try:
+    from transformer_engine.pytorch.optimizers import multi_tensor_applier, multi_tensor_l2norm
+except ImportError:
+    _te_l2_norm = None
+else:
+    _te_l2_norm = partial(multi_tensor_applier, multi_tensor_l2norm)
 
 
 def count_replication(tensor: DTensor) -> int:
@@ -132,6 +141,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             raise ValueError(
                 "MFSDP v2 does not currently support layer-wise distributed optimizer."
             )
+        # MFSDP v2 rebinds parameters without the word-embedding marker, as v1 does.
+        if get_param_norm_recipe(config) is not None:
+            raise ValueError("embedding_min_norm is not supported with Megatron FSDP")
 
     @override
     def state_dict(self):
@@ -254,11 +266,12 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         :meth:`DistributedOptimizer.load_state_dict`.
         """
         param_groups = self._param_groups_from_group_meta(state_dict["param_to_group_meta"])
-        state = state_dict["state"]
-        if not is_te_min_version("2.18.0"):
-            # Empty-shard placeholders are not owned by the older TE optimizer.
-            owned_fqns = {fqn for group in param_groups for fqn in group["params"]}
-            state = {fqn: param_state for fqn, param_state in state.items() if fqn in owned_fqns}
+        # A chain shares one FQN-keyed checkpoint, so take only this optimizer's parameters.
+        state = {}
+        for group in param_groups:
+            for fqn in group["params"]:
+                if fqn in state_dict["state"]:
+                    state[fqn] = state_dict["state"][fqn]
         self.optimizer.load_state_dict({"state": state, "param_groups": param_groups})
 
     @override
@@ -342,7 +355,17 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         total_norm_squared = torch.zeros(
             (), dtype=torch.float32, device=torch.cuda.current_device()
         )
+        # One batch per dtype: the kernel dispatches on the first tensor and returns one FP32 norm.
+        fused_grads_by_dtype: dict[torch.dtype, list[torch.Tensor]] = {
+            torch.float32: [],
+            torch.bfloat16: [],
+            torch.float16: [],
+        }
         for parameter in parameters:
+            # Match MegatronOptimizer's shared-parameter filtering so pipeline-shared
+            # weights are not counted more than once.
+            if not param_is_not_shared(parameter):
+                continue
             # MFSDP v2 reduces into parameter.grad; it never populates decoupled_grad,
             # which is a v1 param-and-grad-buffer concept.
             grad = parameter.grad
@@ -350,8 +373,34 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
                 continue
             replication = count_replication(grad)
             local_grad = grad.to_local()
-            if local_grad.numel() > 0:
+            numel = local_grad.numel()
+            if not numel:
+                continue
+            fused_batch = fused_grads_by_dtype.get(local_grad.dtype)
+            # A replicated shard needs its own divisor; the fused kernel returns one unweighted
+            # norm for the batch. TE before 2.17 also indexes elements with a signed 32-bit int:
+            # https://github.com/NVIDIA/TransformerEngine/commit/5d1dddfe23971a776d8cde9c1e942040b9171cb2
+            if (
+                _te_l2_norm is not None
+                and replication == 1
+                and fused_batch is not None
+                and local_grad.device == total_norm_squared.device
+                and local_grad.is_contiguous()
+                and numel < 2**31
+            ):
+                fused_batch.append(local_grad)
+            else:
                 total_norm_squared += local_grad.float().pow(2).sum() / replication
+
+        if _te_l2_norm is not None:
+            for fused_batch in fused_grads_by_dtype.values():
+                if not fused_batch:
+                    continue
+                unused_overflow_flag = torch.zeros(
+                    1, dtype=torch.int32, device=total_norm_squared.device
+                )
+                local_norm, _ = _te_l2_norm(unused_overflow_flag, [fused_batch], False)
+                total_norm_squared += local_norm.reshape(()).square()
 
         torch.distributed.all_reduce(
             total_norm_squared,
@@ -453,3 +502,31 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
 
     def _copy_model_params_to_main_params(self, state_dict=None) -> None:
         """No-op: model loads already write into MFSDP v2's main weights."""
+
+
+class FullyShardedChainedOptimizer(ChainedOptimizer):
+    """Chains FullyShardedOptimizers, whose states share one FQN-keyed checkpoint.
+
+    Each member owns disjoint parameters, so their ``fsdp_dtensor`` states merge into one mapping,
+    and on load each member selects its own FQNs from it.
+    """
+
+    @override
+    def sharded_state_dict(
+        self, model_sharded_state_dict: ShardedStateDict, is_loading: bool = False, **kwargs
+    ) -> ShardedStateDict:
+        self._synchronize_steps()
+        sharded_state_dict = {"state": {}, "param_to_group_meta": {}}
+        for optimizer in self.chained_optimizers:
+            optim_state_dict = optimizer.sharded_state_dict(
+                model_sharded_state_dict, is_loading, **kwargs
+            )
+            for key, value in optim_state_dict.items():
+                sharded_state_dict[key].update(value)
+        return sharded_state_dict
+
+    @override
+    def load_state_dict(self, state_dict):
+        for optimizer in self.chained_optimizers:
+            optimizer.load_state_dict(state_dict)
+        self._synchronize_steps()

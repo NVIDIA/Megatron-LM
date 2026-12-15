@@ -10,7 +10,6 @@ from abc import ABC
 from typing import TYPE_CHECKING, Any
 
 from megatron.core.dist_checkpointing.strategies.nvrx import make_nvrx_async_request
-from megatron.training import get_args
 from megatron.training.global_vars import get_run_config
 from megatron.training.utils import print_rank_0
 
@@ -114,6 +113,8 @@ def maybe_finalize_async_save(blocking: bool = False, terminate=False):
         terminate (bool, optional): if True, the asynchronous queue will
                 be closed as the last action of this function.
     """
+    global _async_calls_queue
+
     if not get_run_config().checkpoint.async_save:
         return
 
@@ -130,6 +131,8 @@ def maybe_finalize_async_save(blocking: bool = False, terminate=False):
 
     if terminate and async_calls_queue is not None:
         async_calls_queue.close()
+        # Drop the closed queue so a repeated terminate call is a no-op.
+        _async_calls_queue = None
 
 
 def is_empty_async_queue() -> bool:

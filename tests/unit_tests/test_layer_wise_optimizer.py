@@ -76,6 +76,7 @@ class MuonExcludedMatrixModel(nn.Module):
         self.scalar = nn.Linear(10, 8)
         self.muon = nn.Linear(8, 5)
         self.scalar.weight.use_muon = False
+        self.scalar.weight.is_word_embedding_parameter = True
 
     def forward(self, x):
         return self.muon(F.relu(self.scalar(x)))
@@ -158,6 +159,7 @@ def _create(
     use_layer_wise=True,
     overlap_param_gather=False,
     optimizer_overlap_param_gather=None,
+    embedding_min_norm=None,
     grad_reduce_in_fp32=False,
     bucket_size=None,
     copy_from=None,
@@ -210,6 +212,7 @@ def _create(
             use_distributed_optimizer=False,
             clip_grad=1.0,
             overlap_param_gather=optimizer_overlap_param_gather,
+            embedding_min_norm=embedding_min_norm,
             muon_tp_mode="duplicated",
             use_layer_wise_distributed_optimizer=use_layer_wise,
             layer_wise_param_layout=(param_layout if use_layer_wise else 'padded'),
@@ -320,12 +323,21 @@ class TestLayerWiseOptimizer:
         _, optimizer, _ = _create(param_layout=param_layout, frozen=True)
         assert not any(group['params'] for group in _layer_wise(optimizer).param_groups)
 
-    def test_explicit_muon_exclusion_updates_with_param_layout(self):
+    @pytest.mark.parametrize('embedding_min_norm', [None, 2.0])
+    def test_explicit_muon_exclusion_updates_with_param_layout(self, embedding_min_norm):
         """An excluded 2D matrix is updated and synchronized by the scalar DistOpt."""
-        model, optimizer, _ = _create(MuonExcludedMatrixModel)
-        initial_weight = model.module.scalar.weight.detach().clone()
+        model, optimizer, _ = _create(
+            MuonExcludedMatrixModel, embedding_min_norm=embedding_min_norm
+        )
+        weight = model.module.scalar.weight
+        initial_weight = weight.detach().clone()
         _train_step(model, optimizer, step=0)
-        assert not torch.equal(model.module.scalar.weight, initial_weight)
+        assert not torch.equal(weight, initial_weight)
+        if embedding_min_norm is not None:
+            row_norms = weight.float().norm(dim=1)
+            torch.testing.assert_close(
+                row_norms, torch.full_like(row_norms, 4.0), rtol=0.004, atol=0
+            )
         _assert_replicas_equal(model)
 
     @pytest.mark.parametrize(

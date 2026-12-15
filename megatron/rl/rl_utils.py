@@ -843,6 +843,20 @@ def colocated_inference(
     train_state = get_train_state()
     nvtx_range = get_nvtx_range()
 
+    if optimizer is not None:
+        # An optimizer step leaves the overlapped parameter all-gathers to the next training
+        # forward. Finish them before the offload below, which takes away what some of them
+        # need. Once: neither the refit nor the inference mode repeats it.
+        with torch.no_grad(), nvtx_range("rl/synchronize-inference-parameters", time=True):
+            optimizer.prepare_model_params_for_param_sync()
+            for model_chunk in model:
+                # Non-overlapped gathers already completed in optimizer.step().
+                if (
+                    isinstance(model_chunk, DistributedDataParallel)
+                    and model_chunk.ddp_config.overlap_param_gather
+                ):
+                    model_chunk.start_param_sync(force_sync=True)
+
     if cfg.rl.rl_offload_optimizer_during_inference:
         with nvtx_range("rl/offload-optimizer-before-inference", time=True):
             if not cfg.rl.rl_training_cuda_graphs:
@@ -874,15 +888,11 @@ def colocated_inference(
     else:
         inference_model = model
 
-    inference_pg_collection = get_attr_wrapped_model(inference_model[0], "pg_collection")
-    pg_size = get_pg_size(inference_pg_collection.ep)
-    assert (n_prompts % pg_size == 0), f"{n_prompts=} must be divisible by {pg_size=}"
-
     with nvtx_range("rl/rollout-collection", time=True):
         loop = get_asyncio_loop()
         with megatron_rl_inference_mode(
             inference_model,
-            optimizer,
+            None,  # synchronized and offloaded above
             args.cuda_graph_impl,
             False, # offload optimizer during rollout collection is handled above
             training_model=model if has_separate_inference_model else None,
@@ -2336,8 +2346,8 @@ def prepare_trajectories(
         seq_length:  Maximum sequence length to pad to.
 
     Returns:
-        Trajectories, their generation masks, and per-row inference logprobs
-        (unpadded tensor per real row, None per PAD row).
+        Trajectories, their generation masks, per-row inference logprobs
+        (unpadded tensor per real row, None per PAD row), and pre-padding lengths (zero for PAD rows).
     """
     # Track counts for each environment ID
     env_id_counts = Counter()
@@ -2346,7 +2356,7 @@ def prepare_trajectories(
 
     if tokenizer.library == "huggingface":
         tokenizer : HuggingFaceTokenizer
-        if not tokenizer.pad:
+        if tokenizer.pad is None:
             for pad_token in DEFAULT_PAD_TOKENS:
                 if pad_token in tokenizer._tokenizer.tokenizer.get_vocab():
                     log_single_rank(
@@ -2375,6 +2385,7 @@ def prepare_trajectories(
     trajs = []
     generation_masks = []
     inference_logprobs = []
+    seq_lengths = []
     single_turn_rows = []  # for the single-turn-only "one eod" sanity check below
     for row in rows:
         if row is None:
@@ -2383,6 +2394,7 @@ def prepare_trajectories(
             trajs.append([tokenizer.pad] * seq_length)
             generation_masks.append([False] * seq_length)
             inference_logprobs.append(None)
+            seq_lengths.append(0)
             single_turn_rows.append(False)
             continue
 
@@ -2419,6 +2431,7 @@ def prepare_trajectories(
 
         length = len(trajectory)
         assert length <= seq_length, "Rollout too long, how did this happen?"
+        seq_lengths.append(length)
         # Single-turn completions under seq_length must end in one of the model's end tokens or
         # exactly at their stamped generation cap (enforced upstream in compute_group_stats);
         # multi-turn turns may stop on a tool-call boundary.
@@ -2461,15 +2474,11 @@ def prepare_trajectories(
     # A multi-turn row legitimately contains one eod per turn (each turn can end on eod),
     # so the "single eod" sanity check only applies to single-turn rows.
     single_turn = torch.tensor(single_turn_rows, dtype=torch.bool)
+    generated_eod = (trajs[single_turn] == tokenizer.eod) & generation_masks[single_turn]
     assert (
-        (trajs[single_turn] * generation_masks[single_turn].int() == tokenizer.eod).sum(axis=1)
-        <= 1
+        generated_eod.sum(axis=1) <= 1
     ).all(), "Only one eod per trajectory in single-turn generated tokens."
-    # TODO(rkirby):
-    # We should avoid the tokenizer pad token being the same as the eod token for proper loss masking,
-    # But now the deepseek tokenizer has the pad token set to eod, we need to handle this.
-    # assert (tokenizer.pad != tokenizer.eod), "Pad and eod should be different"
-    return trajs, generation_masks, inference_logprobs
+    return trajs, generation_masks, inference_logprobs, seq_lengths
 
 
 def logprobs_forward_step(data_iterator, model, is_correction, packing_context=None):
@@ -2668,8 +2677,11 @@ def prepare_data_for_update(
             # Sequence packing and reporting needs it global but non-packing wants it local.
 
         with nvtx_range("rl/prepare-trajectories", time=True):
-            trajs, generation_masks, inference_logprobs = prepare_trajectories(
-                rows, tokenizer, cfg.model.transformer.max_seq_length_per_sample, cfg.rl.rl_skip_bos_token,
+            trajs, generation_masks, inference_logprobs, seq_lengths = prepare_trajectories(
+                rows,
+                tokenizer,
+                cfg.model.transformer.max_seq_length_per_sample,
+                cfg.rl.rl_skip_bos_token,
             )
         if not has_inference_logprobs:
             inference_logprobs = None
@@ -2689,8 +2701,9 @@ def prepare_data_for_update(
                     global_advantages,
                     cfg.model.transformer.max_seq_length_per_sample,
                     cfg.rl.rl_sequence_packing_max_sequences_per_bin,
-                    cfg.rl.rl_sequence_packing_algo
-                    )
+                    cfg.rl.rl_sequence_packing_algo,
+                    seq_lengths=seq_lengths,
+                )
 
                 compute_trajs = packing_context.packed_trajs
                 compute_position_ids = packing_context.packed_position_ids
@@ -2711,7 +2724,7 @@ def prepare_data_for_update(
                     args.reset_position_ids,
                     reset_attention_mask=False,
                     eod_mask_loss=False,
-                    pad_mask_loss=True,
+                    pad_mask_loss=False,
                     create_attention_mask=False,
                 )
                 original_loss_mask[~generation_masks] = 0.0
@@ -2774,6 +2787,8 @@ def prepare_data_for_update(
 
             if is_batch_invariant_mode_enabled():
                 dtype = torch.float32
+            elif getattr(args, "logit_dtype", None) is not None:
+                dtype = args.logit_dtype
             else:
                 dtype = (
                     torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
@@ -3147,6 +3162,16 @@ def evaluate_rollouts(
         # Swap the training weights onto the inference model first.
         inf_core = unwrap_model(inference_model[0])
         _maybe_prefetch_separate_inference_model_weights(inf_core, to_cpu=False)
+        if optimizer is not None:
+            # The refit reads the training weights: finish their overlapped gathers first.
+            with torch.no_grad():
+                optimizer.prepare_model_params_for_param_sync()
+                for model_chunk in model:
+                    if (
+                        isinstance(model_chunk, DistributedDataParallel)
+                        and model_chunk.ddp_config.overlap_param_gather
+                    ):
+                        model_chunk.start_param_sync(force_sync=True)
         refit_inference_model(model, inference_model, get_args())
         eval_model, training_model = inference_model, model
     evaluate_and_print_results_rl(
@@ -3255,7 +3280,7 @@ def calculate_grpo_loss(
 @contextmanager
 def megatron_rl_inference_mode(
     model: list[LanguageModule],
-    optimizer: MegatronOptimizer,
+    optimizer: Optional[MegatronOptimizer],
     cuda_graph_impl: str,
     offload_optimizer_during_inference: bool,
     training_model: Optional[list[LanguageModule]] = None,
@@ -3264,7 +3289,8 @@ def megatron_rl_inference_mode(
 
     Args:
         model: model to prepare for inference (may be separate inference model).
-        optimizer: optimizer used to train the model.
+        optimizer: optimizer used to train the model; None when the caller has synchronized
+            its parameters and offloaded it.
         cuda_graph_impl: which cuda graph implementation to use.
         offload_optimizer_during_inference: move optimizer to cpu during inference or not.
         training_model: training model (if separate from inference model). Used to offload
@@ -3356,7 +3382,7 @@ def megatron_rl_inference_mode(
         logger.debug(f"[{dist.get_rank()}] Entered inference mode")
         yield inference_interface
 
-        with nvtx_range("rl/suspend-engine", time=True):
+        with nvtx_range("rl/suspend-engine", time=dist.get_rank() == 0):
             loop.run_until_complete(inference_interface.suspend())
 
         if cuda_graph_impl != "none" and not cfg.rl.rl_training_cuda_graphs:

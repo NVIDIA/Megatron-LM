@@ -125,10 +125,10 @@ def test_get_param_groups_scopes_alignment_to_explicit_process_group(mocker):
     def world_size(*, group=None):
         return 1 if group is module_group else 2
 
-    def gather(output, local_keys, *, group=None):
-        output[0] = local_keys
+    def gather(output, local_report, *, group=None):
+        output[0] = local_report  # Parameter-group keys and the norm check state (none here).
         if group is None:
-            output[1] = [foreign_key]
+            output[1] = ([foreign_key], None)
 
     get_world_size.side_effect = world_size
     all_gather_object.side_effect = gather
