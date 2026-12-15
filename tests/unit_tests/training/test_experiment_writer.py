@@ -24,24 +24,6 @@ from megatron.training.logging.experiment_writer import ExperimentWriter
 from megatron.training.state import TrainState
 
 
-@pytest.fixture(autouse=True)
-def clean_logger_environment(monkeypatch):
-    """Only the environment settings declared by each test may affect its logger."""
-    for variable in (
-        "MLFLOW_EXPERIMENT_NAME",
-        "MLFLOW_EXPERIMENT_ID",
-        "MLFLOW_RUN_NAME",
-        "MLFLOW_RUN_ID",
-        "WANDB_PROJECT",
-        "WANDB_NAME",
-        "WANDB_ENTITY",
-        "WANDB_RUN_ID",
-        "WANDB_DIR",
-        "WANDB_RESUME",
-    ):
-        monkeypatch.delenv(variable, raising=False)
-
-
 @pytest.fixture
 def tracking_sdks(monkeypatch):
     mlflow = Mock()
