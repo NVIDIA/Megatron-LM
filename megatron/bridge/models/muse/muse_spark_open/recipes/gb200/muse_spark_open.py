@@ -38,7 +38,7 @@ group inside one NVL72 NVLink domain (16 nodes of 4 GPUs); allocate nodes in 16-
 Launch with MLM's examples/bridge/recipes/run_recipe.py on the recipe's GPU count. For the 192-GPU
 recipe, on each of the 48 nodes, for example:
 
-    MODULE=megatron.bridge.models.muse.recipes.gb200.muse_spark_open
+    MODULE=megatron.bridge.models.muse.muse_spark_open.recipes.gb200.muse_spark_open
     python -m torch.distributed.run --nnodes=48 --nproc-per-node=4 --node-rank=<rank> \\
         --master-addr=<first node> --master-port=<port> \\
         examples/bridge/recipes/run_recipe.py \\
