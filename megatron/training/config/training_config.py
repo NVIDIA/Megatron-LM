@@ -440,10 +440,10 @@ class LoggerConfig:
     """Enable world size logging to tensorboard."""
 
     wandb_project: str | None = None
-    """W&B project name. Falls back to WANDB_PROJECT; no project disables W&B."""
+    """W&B project name. Setting it enables W&B; unset disables W&B (WANDB_PROJECT is ignored)."""
 
     wandb_exp_name: str | None = None
-    """W&B run display name. Falls back to WANDB_NAME."""
+    """W&B run name; also derives the run id. Required with wandb_project (WANDB_NAME is ignored)."""
 
     wandb_save_dir: str | None = None
     """Path to save the wandb results locally."""
@@ -462,14 +462,14 @@ class LoggerConfig:
     """W&B resume policy. Falls back to WANDB_RESUME, then allow."""
 
     mlflow_experiment: str | None = None
-    """MLflow experiment name. Falls back to MLFLOW_EXPERIMENT_NAME."""
+    """MLflow experiment name. Setting it (or mlflow_experiment_id) enables MLflow; MLFLOW_EXPERIMENT_NAME is ignored."""
 
     mlflow_experiment_id: str | None = None
-    """Existing experiment ID; falls back to MLFLOW_EXPERIMENT_ID. Explicit name or ID
-    overrides both environment selectors."""
+    """Existing experiment ID. Setting it (or mlflow_experiment) enables MLflow;
+    MLFLOW_EXPERIMENT_ID is ignored."""
 
     mlflow_run_name: str | None = None
-    """Display name for the MLflow run. Falls back to MLFLOW_RUN_NAME."""
+    """Display name for the MLflow run. Falls back to MLFLOW_RUN_NAME once MLflow is enabled."""
 
     mlflow_tracking_uri: str | None = None
     """MLflow tracking URI. Unset uses the SDK's environment/configuration."""
@@ -583,28 +583,31 @@ class LoggerConfig:
     """
 
     def _environment_defaults(self) -> dict[str, str | None]:
-        """Read effective settings without changing the recipe or importing tracking SDKs."""
+        """Read effective settings without changing the recipe or importing tracking SDKs.
+
+        Environment variables never enable a backend or choose what a run is called: W&B
+        needs an explicit ``wandb_project`` and ``wandb_exp_name``, MLflow an explicit
+        ``mlflow_experiment`` or ``mlflow_experiment_id``, and Comet a ``comet_project``.
+        (``WANDB_PROJECT`` often lives in a shell profile, and ``WANDB_NAME`` used to set only
+        W&B's display name.) Once a backend is enabled, the variables below only fill in
+        secondary settings that were left unset.
+        """
+        wandb_enabled = bool(self.wandb_project)
+        mlflow_enabled = bool(self.mlflow_experiment or self.mlflow_experiment_id)
+        candidates = []
+        if wandb_enabled:
+            candidates += [
+                ("wandb_entity", "WANDB_ENTITY"),
+                ("wandb_run_id", "WANDB_RUN_ID"),
+                ("wandb_save_dir", "WANDB_DIR"),
+                ("wandb_resume", "WANDB_RESUME"),
+            ]
+        if mlflow_enabled:
+            candidates.append(("mlflow_run_name", "MLFLOW_RUN_NAME"))
         settings = {}
-        for name, variable in (
-            ("wandb_project", "WANDB_PROJECT"),
-            ("wandb_exp_name", "WANDB_NAME"),
-            ("wandb_entity", "WANDB_ENTITY"),
-            ("wandb_run_id", "WANDB_RUN_ID"),
-            ("wandb_save_dir", "WANDB_DIR"),
-            ("wandb_resume", "WANDB_RESUME"),
-            ("mlflow_run_name", "MLFLOW_RUN_NAME"),
-        ):
+        for name, variable in candidates:
             value = getattr(self, name)
             settings[name] = value if value is not None else os.environ.get(variable) or None
-
-        # Name and ID select the same experiment. Never mix an explicit selection
-        # with a launcher's potentially unrelated environment selection.
-        experiment_name, experiment_id = self.mlflow_experiment, self.mlflow_experiment_id
-        if experiment_name is None and experiment_id is None:
-            experiment_name = os.environ.get("MLFLOW_EXPERIMENT_NAME") or None
-            experiment_id = os.environ.get("MLFLOW_EXPERIMENT_ID") or None
-        settings["mlflow_experiment"] = experiment_name
-        settings["mlflow_experiment_id"] = experiment_id
         return settings
 
     def resolved(self) -> "LoggerConfig":
@@ -618,17 +621,15 @@ class LoggerConfig:
 
     def validate(self) -> None:
         """Check logging requirements shared by CLI and native configurations."""
-        settings = self._environment_defaults()
-        mlflow_enabled = settings["mlflow_experiment"] or settings["mlflow_experiment_id"]
+        settings = self.resolved()
+        mlflow_enabled = self.mlflow_experiment or self.mlflow_experiment_id
         if self.log_memory_interval is not None:
             assert self.log_memory_interval % self.log_interval == 0
-        if settings["wandb_resume"] not in (None, "allow", "must", "never", "auto"):
+        if settings.wandb_resume not in (None, "allow", "must", "never", "auto"):
             raise ValueError("logger.wandb_resume / WANDB_RESUME must be allow, must, never, or auto.")
-        if settings["wandb_project"] and not settings["wandb_exp_name"]:
-            raise ValueError(
-                "Set logger.wandb_exp_name (or WANDB_NAME) when enabling W&B logging."
-            )
-        if mlflow_enabled and not settings["mlflow_run_name"]:
+        if self.wandb_project and not self.wandb_exp_name:
+            raise ValueError("Set logger.wandb_exp_name when enabling W&B logging.")
+        if mlflow_enabled and not settings.mlflow_run_name:
             raise ValueError("Set logger.mlflow_run_name when enabling MLflow logging.")
         if self.comet_project and not self.comet_experiment_name:
             raise ValueError("Set logger.comet_experiment_name when enabling Comet logging.")

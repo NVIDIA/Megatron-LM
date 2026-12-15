@@ -83,56 +83,30 @@ def initialize_logging(monkeypatch, run_config, tracking_sdks):
 
 
 @pytest.mark.parametrize(
-    "variable,value",
+    "variable",
     [
-        pytest.param("MLFLOW_EXPERIMENT_NAME", "launcher-experiment", id="select-by-name"),
-        pytest.param("MLFLOW_EXPERIMENT_ID", "42", id="select-by-id"),
+        "MLFLOW_EXPERIMENT_NAME",
+        "MLFLOW_EXPERIMENT_ID",
+        "MLFLOW_RUN_NAME",
+        "WANDB_PROJECT",
+        "WANDB_NAME",
+        "WANDB_ENTITY",
+        "WANDB_RUN_ID",
+        "WANDB_DIR",
+        "WANDB_RESUME",
     ],
 )
-def test_mlflow_environment_alone_enables_tracking(
-    monkeypatch, initialize_logging, tracking_sdks, variable, value
-):
-    monkeypatch.setenv(variable, value)
-    monkeypatch.setenv("MLFLOW_RUN_NAME", "launcher-run")
-
-    writer = initialize_logging()  # No Megatron CLI flags are needed.
-
-    mlflow, _ = tracking_sdks
-    assert writer is not None
-    if variable == "MLFLOW_EXPERIMENT_NAME":
-        mlflow.set_experiment.assert_called_once_with("launcher-experiment")
-    else:
-        mlflow.set_experiment.assert_called_once_with(experiment_id="42")
-    assert mlflow.tracking.MlflowClient.return_value.create_run.call_args.kwargs["run_name"] == (
-        "launcher-run"
-    )
+def test_environment_alone_never_enables_a_backend(monkeypatch, initialize_logging, variable):
+    # Shell profiles commonly export these; they must not start tracking on their own.
+    monkeypatch.setenv(variable, "1" if variable == "MLFLOW_EXPERIMENT_ID" else "ambient")
+    assert initialize_logging() is None
 
 
-@pytest.mark.parametrize("selector", ["--mlflow-experiment", "--mlflow-experiment-id"])
-def test_explicit_mlflow_selection_overrides_both_environment_selectors(
-    monkeypatch, initialize_logging, tracking_sdks, run_config, selector
+def test_mlflow_explicit_experiment_takes_run_name_from_environment(
+    monkeypatch, initialize_logging, tracking_sdks
 ):
     monkeypatch.setenv("MLFLOW_EXPERIMENT_NAME", "ignored-name")
     monkeypatch.setenv("MLFLOW_EXPERIMENT_ID", "ignored-id")
-    monkeypatch.setenv("MLFLOW_RUN_NAME", "ignored-run")
-
-    initialize_logging([selector, "explicit-selection", "--mlflow-run-name", "explicit-run"])
-
-    mlflow, _ = tracking_sdks
-    if selector == "--mlflow-experiment":
-        mlflow.set_experiment.assert_called_once_with("explicit-selection")
-        assert run_config.logger.mlflow_experiment_id is None
-    else:
-        mlflow.set_experiment.assert_called_once_with(experiment_id="explicit-selection")
-        assert run_config.logger.mlflow_experiment is None
-    assert mlflow.tracking.MlflowClient.return_value.create_run.call_args.kwargs["run_name"] == (
-        "explicit-run"
-    )
-
-
-def test_explicit_mlflow_experiment_keeps_environment_run_name(
-    monkeypatch, initialize_logging, tracking_sdks
-):
     monkeypatch.setenv("MLFLOW_RUN_NAME", "launcher-run")
 
     initialize_logging(["--mlflow-experiment", "explicit-experiment"])
@@ -144,28 +118,42 @@ def test_explicit_mlflow_experiment_keeps_environment_run_name(
     )
 
 
+def test_explicit_mlflow_run_name_beats_environment(monkeypatch, initialize_logging, tracking_sdks):
+    monkeypatch.setenv("MLFLOW_RUN_NAME", "ignored-run")
+    initialize_logging(["--mlflow-experiment-id", "42", "--mlflow-run-name", "explicit-run"])
+
+    mlflow, _ = tracking_sdks
+    mlflow.set_experiment.assert_called_once_with(experiment_id="42")
+    assert mlflow.tracking.MlflowClient.return_value.create_run.call_args.kwargs["run_name"] == (
+        "explicit-run"
+    )
+
+
 @pytest.mark.parametrize(
     "matching_name", [True, False], ids=["same-experiment", "different-experiments"]
 )
-def test_mlflow_environment_name_and_id_must_agree(
-    monkeypatch, initialize_logging, tracking_sdks, matching_name
-):
-    monkeypatch.setenv("MLFLOW_EXPERIMENT_NAME", "requested-experiment")
-    monkeypatch.setenv("MLFLOW_EXPERIMENT_ID", "42")
-    monkeypatch.setenv("MLFLOW_RUN_NAME", "launcher-run")
+def test_mlflow_name_and_id_must_agree(initialize_logging, tracking_sdks, matching_name):
     mlflow, _ = tracking_sdks
     client = mlflow.tracking.MlflowClient.return_value
     client.get_experiment.return_value = SimpleNamespace(
         experiment_id="42", name="requested-experiment" if matching_name else "another-experiment"
     )
+    args = [
+        "--mlflow-experiment",
+        "requested-experiment",
+        "--mlflow-experiment-id",
+        "42",
+        "--mlflow-run-name",
+        "run",
+    ]
 
     if matching_name:
-        initialize_logging()
+        initialize_logging(args)
         mlflow.set_experiment.assert_called_once_with(experiment_id="42")
         client.create_run.assert_called_once()
     else:
         with pytest.raises(ValueError, match="name and ID must select the same experiment"):
-            initialize_logging()
+            initialize_logging(args)
         mlflow.set_experiment.assert_not_called()
         client.create_run.assert_not_called()
 
@@ -187,27 +175,27 @@ def test_logger_validation_reads_environment_without_changing_the_recipe(monkeyp
     assert logger_config.mlflow_run_name is None
 
 
-def test_wandb_environment_alone_enables_tracking_and_beats_generated_defaults(
+def test_wandb_environment_fills_only_secondary_settings(
     monkeypatch, initialize_logging, run_config, tmp_path
 ):
-    monkeypatch.setenv("WANDB_PROJECT", "launcher-project")
-    monkeypatch.setenv("WANDB_NAME", "launcher-run")
+    monkeypatch.setenv("WANDB_PROJECT", "ignored-project")
+    monkeypatch.setenv("WANDB_NAME", "ignored-name")
     monkeypatch.setenv("WANDB_ENTITY", "launcher-team")
     monkeypatch.setenv("WANDB_RUN_ID", "existing-run-id")
     monkeypatch.setenv("WANDB_DIR", str(tmp_path / "environment"))
     monkeypatch.setenv("WANDB_RESUME", "must")
     run_config.checkpoint.save = str(tmp_path / "checkpoints")
 
-    writer = initialize_logging()
+    writer = initialize_logging(["--wandb-project", "project", "--wandb-exp-name", "run"])
 
     kwargs = writer.wandb.init.call_args.kwargs
-    assert kwargs["project"] == "launcher-project"
-    assert kwargs["name"] == "launcher-run"
+    assert kwargs["project"] == "project"  # WANDB_PROJECT neither enables nor names the project.
+    assert kwargs["name"] == "run"  # WANDB_NAME does not define the run.
     assert kwargs["entity"] == "launcher-team"
     assert kwargs["id"] == "existing-run-id"  # Not an ID derived from the display name.
     assert kwargs["dir"] == str(tmp_path / "environment")  # Not checkpoint.save / wandb.
     assert kwargs["resume"] == "must"
-    assert kwargs["config"]["logger"]["wandb_project"] == "launcher-project"
+    assert kwargs["config"]["logger"]["wandb_entity"] == "launcher-team"
 
 
 def test_mlflow_metrics_are_chunked_and_flushed(run_config, tracking_sdks):
@@ -263,19 +251,18 @@ def test_system_metrics_can_be_disabled(run_config, tracking_sdks, monkeypatch):
 
 
 def test_wandb_requires_an_experiment_name(monkeypatch, run_config):
-    monkeypatch.delenv("WANDB_NAME", raising=False)
+    monkeypatch.setenv("WANDB_NAME", "ignored-environment-name")
     logger_config = LoggerConfig(wandb_project="project")
     with pytest.raises(ValueError, match="wandb_exp_name"):
         logger_config.validate()
     run_config.logger = logger_config
     with pytest.raises(ValueError, match="experiment name"):
         ExperimentWriter(run_config)
-    monkeypatch.setenv("WANDB_NAME", "launcher-run")
-    logger_config.validate()
+    LoggerConfig(wandb_project="project", wandb_exp_name="run").validate()
 
 
 def test_explicit_wandb_settings_override_environment(monkeypatch, initialize_logging, tmp_path):
-    for variable in ("WANDB_PROJECT", "WANDB_NAME", "WANDB_ENTITY", "WANDB_RUN_ID", "WANDB_DIR"):
+    for variable in ("WANDB_ENTITY", "WANDB_RUN_ID", "WANDB_DIR"):
         monkeypatch.setenv(variable, "ignored-environment")
     monkeypatch.setenv("WANDB_RESUME", "must")
 
