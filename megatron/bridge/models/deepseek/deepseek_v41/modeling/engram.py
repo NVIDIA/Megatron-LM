@@ -67,6 +67,15 @@ class V41EngramTable(nn.Module):
             torch.empty(self.row_end - self.row_start, embedding_dim, device=device)
         )
 
+    def forward(self) -> Tensor:
+        """Return this rank's rows.
+
+        Lookups call the table instead of reading ``weight``, so that the module's forward
+        pre-hooks run: Megatron's data-parallel wrapper finishes a pending parameter all-gather
+        of the rows there.
+        """
+        return self.weight
+
 
 class _RowExchange(torch.autograd.Function):
     """Return served table rows to their requesters; send row gradients back to the owners."""
@@ -182,8 +191,7 @@ class V41EngramEmbedding(nn.Module):
             )
         if self.ep_size == 1:
             return torch.stack(
-                [F.embedding(rows[..., i], table.weight) for i, table in enumerate(self.tables)],
-                dim=-2,
+                [F.embedding(rows[..., i], table()) for i, table in enumerate(self.tables)], dim=-2
             )
         return self._lookup_from_owners(rows)
 
@@ -231,7 +239,7 @@ class V41EngramEmbedding(nn.Module):
             asked_order[by_table] = torch.arange(by_table.numel(), device=by_table.device)
             rows = rows.index_select(0, by_table).split(per_table)
         return torch.cat(
-            [table.weight.index_select(0, mine) for table, mine in zip(self.tables, rows)]
+            [table().index_select(0, mine) for table, mine in zip(self.tables, rows)]
         ).index_select(0, asked_order)
 
     def _lookup_from_owners(self, rows: Tensor) -> Tensor:

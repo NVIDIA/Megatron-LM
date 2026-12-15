@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, ops, sparse_attention
+from tests.unit_tests.bridge.deepseek.deepseek_v41_utils import uncalled_parameter_owners
 
 # The H100 runners' FlashMLA has no kernels for their GPUs: these tests run on GB200.
 pytestmark = pytest.mark.launch_on_gb200
@@ -113,11 +114,16 @@ def test_attention_layer_matches_plain_pytorch(recompute):
 
     results = []
     for module in (fused, plain):
-        state = sparse_attention.CSA2State(valid_tokens=valid)
-        output = module(x, state)
-        seed = torch.randn(output.shape, generator=torch.Generator().manual_seed(1)).cuda()
-        ((output.float() * seed).sum() + state.indexer_loss).backward()
-        results.append((output, state.indexer_loss, dict(module.named_parameters())))
+
+        def step(module=module):
+            state = sparse_attention.CSA2State(valid_tokens=valid)
+            output = module(x, state)
+            seed = torch.randn(output.shape, generator=torch.Generator().manual_seed(1)).cuda()
+            ((output.float() * seed).sum() + state.indexer_loss).backward()
+            results.append((output, state.indexer_loss, dict(module.named_parameters())))
+
+        # The kernels take weights as tensors; they are still read in their owners' forward.
+        assert uncalled_parameter_owners(module, step) == []
     (output, loss, parameters), (expected, expected_loss, expected_parameters) = results
 
     assert output.dtype == torch.bfloat16
@@ -167,12 +173,16 @@ def test_hyper_connection_matches_plain_pytorch():
 
     results = []
     for module in (fused, plain):
-        mixed, next_pre = module(streams, pre_mix, branch)
-        generator = torch.Generator().manual_seed(1)
-        seeds = [torch.randn(t.shape, generator=generator).cuda() for t in (mixed, next_pre)]
-        inputs = [streams, pre_mix, *module.parameters()]
-        scalar = (mixed.float() * seeds[0]).sum() + (next_pre * seeds[1]).sum()
-        results.append((mixed, next_pre, torch.autograd.grad(scalar, inputs)))
+
+        def step(module=module):
+            mixed, next_pre = module(streams, pre_mix, branch)
+            generator = torch.Generator().manual_seed(1)
+            seeds = [torch.randn(t.shape, generator=generator).cuda() for t in (mixed, next_pre)]
+            inputs = [streams, pre_mix, *module.parameters()]
+            scalar = (mixed.float() * seeds[0]).sum() + (next_pre * seeds[1]).sum()
+            results.append((mixed, next_pre, torch.autograd.grad(scalar, inputs)))
+
+        assert uncalled_parameter_owners(module, step) == []
     (mixed, next_pre, grads), (expected, expected_pre, expected_grads) = results
 
     assert mixed.dtype == torch.bfloat16 and next_pre.dtype == torch.float32

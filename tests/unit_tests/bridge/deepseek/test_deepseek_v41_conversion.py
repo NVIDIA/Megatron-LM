@@ -35,6 +35,7 @@ from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 from tests.unit_tests.bridge.deepseek import deepseek_v41_reference as reference
+from tests.unit_tests.bridge.deepseek.deepseek_v41_utils import uncalled_parameter_owners
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
 
@@ -642,6 +643,16 @@ class TestDeepSeekV41ToyConversion:
         gradients = [p.grad.float().flatten() for p in model.parameters() if p.grad is not None]
         assert len(gradients) > 50
         return logits.detach().float(), torch.cat(gradients)
+
+    def test_every_parameter_is_read_in_its_owners_forward(self, tmp_path_dist_ckpt):
+        """The data-parallel wrapper syncs a parameter in its owner's forward pre-hook."""
+        with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_owners") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            model = self._toy_model(bridge, quantized=False)
+        assert uncalled_parameter_owners(model, lambda: self._step(model)) == []
 
     @pytest.mark.launch_on_gb200
     def test_mxfp8_quantizes_the_attention_projections(self, tmp_path_dist_ckpt, monkeypatch):

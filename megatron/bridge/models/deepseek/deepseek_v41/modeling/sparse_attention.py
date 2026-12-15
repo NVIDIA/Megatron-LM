@@ -37,7 +37,7 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, ops
-from megatron.bridge.models.deepseek.deepseek_v41.modeling.projection import linear, project
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.projection import linear, project, weight
 
 
 @dataclass(frozen=True)
@@ -192,10 +192,12 @@ class V41Compressor(nn.Module):
     ) -> None:
         super().__init__()
         self.compress_ratio = compress_ratio
-        self.linear_wkv = linear(config.hidden_size, config.v_head_dim, init_method)
-        # One token per group needs no gate.
+        # One token per group is projected in the model's dtype and needs no gate; the softmax
+        # pooling of several tokens runs in FP32 on weights cast for it.
+        build = weight if compress_ratio > 1 else linear
+        self.linear_wkv = build(config.hidden_size, config.v_head_dim, init_method)
         self.linear_wgate = (
-            linear(config.hidden_size, config.v_head_dim, init_method)
+            weight(config.hidden_size, config.v_head_dim, init_method)
             if compress_ratio > 1
             else None
         )
@@ -207,8 +209,8 @@ class V41Compressor(nn.Module):
             return self.norm(self.linear_wkv(x))
         # The softmax pooling runs in FP32, as do the projections that feed it.
         hidden = x.float()
-        kv = F.linear(hidden, self.linear_wkv.weight.float())
-        gate = F.linear(hidden, self.linear_wgate.weight.float())
+        kv = F.linear(hidden, self.linear_wkv().float())
+        gate = F.linear(hidden, self.linear_wgate().float())
         return self.norm(ops.pool_compressed_kv(kv, gate, self.compress_ratio).to(x.dtype))
 
 
@@ -361,6 +363,10 @@ class V41CoreAttention(nn.Module):
         )
         self.indexer = V41Indexer(config, role, init_method) if role.is_index_source else None
 
+    def forward(self) -> Tensor:
+        """Return the ``[heads]`` sink logits (a call, so that forward pre-hooks run)."""
+        return self.attn_sink
+
     def compressed_inputs(
         self, x: Tensor, query_latent: Tensor, freqs: Tensor, state: CSA2State, offset: int
     ) -> tuple[Tensor, Tensor, IndexerSupervision | None]:
@@ -509,7 +515,7 @@ class V41SelfAttention(nn.Module):
             kv = torch.cat([kv, compressed], dim=1)
             indices = torch.cat([indices, selected], dim=-1)
 
-        sink, lse = self.core_attention.attn_sink, None
+        sink, lse = self.core_attention(), None
         # The output loses the query's rotation again, so every position's is in one frame.
         if self.fused:
             output, lse = kernels.sparse_attention(query, kv, sink, indices, self.scale, freqs)
@@ -542,7 +548,7 @@ class V41SelfAttention(nn.Module):
         state: CSA2State,
     ) -> None:
         """Add this layer's indexer loss, per real token and scaled, to the shared state."""
-        scores, sink = supervision.scores, self.core_attention.attn_sink
+        scores, sink = supervision.scores, self.core_attention()
         if supervision.selected is not None:
             loss = kernels.sparse_indexer_loss(
                 supervision.index_query,
@@ -611,8 +617,7 @@ class V41HyperConnection(nn.Module):
         self.sinkhorn_iterations = config.mhc_sinkhorn_iterations
         self.fused = uses_fused_kernels(config)
         num_mixes = self.n * self.n + 2 * self.n
-        self.mapping_proj = nn.Linear(self.n * config.hidden_size, num_mixes, bias=False)
-        nn.init.xavier_uniform_(self.mapping_proj.weight)
+        self.mapping_proj = weight(self.n * config.hidden_size, num_mixes, nn.init.xavier_uniform_)
         init_alpha = config.mhc_init_gating_factor
         self.alpha_pre = nn.Parameter(torch.full((1,), init_alpha))
         self.alpha_post = nn.Parameter(torch.full((1,), init_alpha))
@@ -646,7 +651,7 @@ class V41HyperConnection(nn.Module):
         impl = kernels if self.fused else ops
         next_pre, post, comb = impl.hyper_connection_mixes(
             streams,
-            self.mapping_proj.weight,
+            self.mapping_proj(),
             self.bias,
             self.alpha_pre,
             self.alpha_post,
