@@ -120,3 +120,29 @@ def test_no_context_eval_still_chunks_dense_and_dropless_mlp(is_moe):
         actual = layer._forward_mlp(inputs)
     assert layer.mlp.lengths == [2, 2, 2, 2]
     torch.testing.assert_close(actual, inputs.square(), rtol=0, atol=0)
+
+
+@pytest.mark.single_rank
+def test_no_context_eval_accepts_empty_dense_input():
+    """A dense layer with no local rows must avoid splitting into zero chunks."""
+    layer = _make_layer()
+    layer.is_moe_layer = False
+    inputs = torch.empty(0, 1, 4)
+    with torch.no_grad():
+        actual = layer._forward_mlp(inputs)
+    assert layer.mlp.lengths == [0]
+    torch.testing.assert_close(actual, inputs)
+
+
+@pytest.mark.single_rank
+@pytest.mark.parametrize("seq_len", [3, 8])
+def test_no_context_eval_keeps_quantile_routing_on_one_call(seq_len):
+    """Short and long EP ranks must agree on one call without masked padding."""
+    layer = _make_layer()
+    layer.config.moe_router_load_balancing_type = "quantile_balancing"
+    layer.mlp.router = SimpleNamespace(routing_type="quantile_balancing")
+    inputs = torch.randn(seq_len, 1, 4)
+    with torch.no_grad():
+        actual = layer._forward_mlp(inputs)
+    assert layer.mlp.lengths == [seq_len]
+    torch.testing.assert_close(actual, inputs.square(), rtol=0, atol=0)

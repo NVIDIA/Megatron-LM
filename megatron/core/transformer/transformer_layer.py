@@ -1548,6 +1548,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     inference_context is None
                     and not self.training
                     and not torch.is_grad_enabled()
+                    # Dense layers cap the chunk count at the local sequence length.
+                    and (self.is_moe_layer or pre_mlp_layernorm_output.size(0) > 0)
                     # Per-chunk capacity would change which real tokens the router drops.
                     and (
                         not self.is_moe_layer
@@ -1556,6 +1558,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                             and self.config.moe_expert_rank_capacity_factor is None
                             # MoonEP binds its runtime to the whole-call token count.
                             and not self.config.moe_virtual_expert_load_balance
+                            # Quantile routing cannot mask padding on short ranks.
+                            # Choose one call on every EP rank regardless of local length.
+                            and self.config.moe_router_load_balancing_type != "quantile_balancing"
                         )
                     )
                 )
