@@ -134,6 +134,30 @@ def test_dsa_gqa_reference_rope_replays_with_cp_none():
         second = _run_once()
         for a, b in zip(first, second):
             assert torch.equal(a, b)
+
+        # When sequence parallelism is off, forward_qk must not receive the gather_sp kwarg
+        # so custom ModuleSpec indexers with the legacy 3-argument signature keep working.
+        orig_forward_qk = core.indexer.forward_qk
+
+        def _legacy_forward_qk(hidden_states, use_rope=False, packed_seq_params=None):
+            return orig_forward_qk(
+                hidden_states, use_rope=use_rope, packed_seq_params=packed_seq_params
+            )
+
+        core.indexer.forward_qk = _legacy_forward_qk
+        assert torch.equal(_run_once()[0], first[0])
+        core.eval()
+        with torch.no_grad():
+            eval_out = core(
+                q0,
+                k0,
+                v0,
+                attention_mask=None,
+                hidden_states=h0,
+                use_indexer_rope=True,
+                attn_mask_type=AttnMaskType.causal,
+            )
+        assert torch.equal(eval_out, first[0])
     finally:
         Utils.destroy_model_parallel()
 

@@ -1117,6 +1117,7 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         cache_indexer_k: bool = False,
         use_triton: bool = True,
         sequence_parallel: bool = False,
+        gathered_hidden_states: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run the sparse forward, streaming index scores so the full score matrix is never held."""
         key_chunk_size = _plan_execution(
@@ -1126,8 +1127,12 @@ class DSASimplifiedMinMemoryGQAFn(torch.autograd.Function):
         selected_scores_cache = [] if cache_selected_scores else None
         with _triton_dispatch_enabled(use_triton):
             with torch.no_grad():
-                full_hidden_states = _gather_sequence_parallel_hidden_states(
-                    hidden_states, pg_collection, sequence_parallel
+                full_hidden_states = (
+                    gathered_hidden_states
+                    if gathered_hidden_states is not None
+                    else _gather_sequence_parallel_hidden_states(
+                        hidden_states, pg_collection, sequence_parallel
+                    )
                 )
                 # Project the indexer K once for the whole sequence. Routing would otherwise
                 # reproject the causal prefix inside every query tile: at sequence 131072 with a
@@ -1730,11 +1735,16 @@ class DSASimplifiedDenseIndexerLossFn(torch.autograd.Function):
         simplified_input_norm=None,
         use_triton: bool = True,
         sequence_parallel: bool = False,
+        gathered_hidden_states: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute the dense indexer KL loss without materializing the full score matrix."""
         with torch.no_grad(), _triton_dispatch_enabled(use_triton):
-            full_hidden_states = _gather_sequence_parallel_hidden_states(
-                hidden_states, pg_collection, sequence_parallel
+            full_hidden_states = (
+                gathered_hidden_states
+                if gathered_hidden_states is not None
+                else _gather_sequence_parallel_hidden_states(
+                    hidden_states, pg_collection, sequence_parallel
+                )
             )
             loss = _simplified_dense_indexer_kl_loss_impl(
                 query,
@@ -2077,6 +2087,7 @@ def dsa_dense_indexer_loss(
     use_triton: bool = True,
     simplified_input_norm=None,
     sequence_parallel: bool = False,
+    gathered_hidden_states: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Run tiled dense DSA indexer KL for dense-attention warmup."""
     _plan = _plan_dense_warmup(
@@ -2108,6 +2119,7 @@ def dsa_dense_indexer_loss(
             simplified_input_norm,
             use_triton,
             sequence_parallel,
+            gathered_hidden_states,
         )
 
 
@@ -2130,6 +2142,7 @@ def dsa_min_memory_gqa(
     use_triton: bool = True,
     simplified_input_norm=None,
     sequence_parallel: bool = False,
+    gathered_hidden_states: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Run the minimum-activation DSA-GQA training backend."""
     _plan = _plan_execution(
@@ -2166,4 +2179,5 @@ def dsa_min_memory_gqa(
             cache_indexer_k,
             use_triton,
             sequence_parallel,
+            gathered_hidden_states,
         )

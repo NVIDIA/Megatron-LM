@@ -25,6 +25,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
 )
 from megatron.core.transformer.experimental_attention_variant.dsa_min_memory import (
     _apply_rope_at_positions,
+    _gather_sequence_parallel_hidden_states,
     dsa_dense_indexer_loss,
     dsa_min_memory_gqa,
     dsa_min_memory_gqa_forward_only,
@@ -747,13 +748,16 @@ class DSGQACoreAttention(MegatronModule):
             sparse_attention_mask = routing_mask
 
         indexer_loss_coeff = getattr(self.config, 'dsa_indexer_loss_coeff', 0.0) or 0.0
+        forward_qk_kwargs = (
+            {"gather_sp": sp_sharded} if getattr(self.config, "sequence_parallel", False) else {}
+        )
         if self.training and torch.is_grad_enabled():
             sparse_indexer_loss = getattr(self.config, "dsa_indexer_use_sparse_loss", False)
             q_index, k_index = self.indexer.forward_qk(
                 hidden_states,
                 use_rope=use_indexer_rope,
                 packed_seq_params=packed_seq_params,
-                gather_sp=sp_sharded,
+                **forward_qk_kwargs,
             )
             index_scores, topk_indices = _simplified_qk_topk_naive(
                 q_index, k_index, self.indexer.index_topk, self.indexer.softmax_scale, routing_mask
@@ -794,7 +798,7 @@ class DSGQACoreAttention(MegatronModule):
             hidden_states,
             use_rope=use_indexer_rope,
             packed_seq_params=packed_seq_params,
-            gather_sp=sp_sharded,
+            **forward_qk_kwargs,
         )
         _, topk_indices = _simplified_qk_topk_naive(
             q_index, k_index, self.indexer.index_topk, self.indexer.softmax_scale, routing_mask
@@ -987,11 +991,20 @@ class DSGQACoreAttention(MegatronModule):
         indexer_loss_coeff = configured_indexer_loss_coeff
 
         sparse_loss_coeff = indexer_loss_coeff if sparse_indexer_loss else 0.0
+        detached_hidden_states = hidden_states.detach()
+        gathered_kwargs = {}
+        if sequence_parallel and sparse_fwd_dense_loss:
+            # Share one transient SP all-gather across sparse attention and dense indexer loss
+            # while each autograd Function still saves only the local SP shard for backward.
+            with torch.no_grad():
+                gathered_kwargs["gathered_hidden_states"] = _gather_sequence_parallel_hidden_states(
+                    detached_hidden_states, self.indexer.pg_collection, True
+                )
         output, indexer_loss = dsa_min_memory_gqa(
             query=query,
             key=key,
             value=value,
-            hidden_states=hidden_states.detach(),
+            hidden_states=detached_hidden_states,
             indexer=self.indexer,
             softmax_scale=self.softmax_scale,
             loss_coeff=sparse_loss_coeff,
@@ -1002,12 +1015,13 @@ class DSGQACoreAttention(MegatronModule):
             cache_selected_scores=_dsa_caches_selected_scores(self.config),
             use_triton=dsa_kernel_backend == "min-memory-triton",
             sequence_parallel=sequence_parallel,
+            **gathered_kwargs,
         )
         if sparse_fwd_dense_loss:
             indexer_loss = dsa_dense_indexer_loss(
                 query=query.detach(),
                 key=key.detach(),
-                hidden_states=hidden_states.detach(),
+                hidden_states=detached_hidden_states,
                 indexer=self.indexer,
                 softmax_scale=self.softmax_scale,
                 loss_coeff=indexer_loss_coeff,
@@ -1015,7 +1029,9 @@ class DSGQACoreAttention(MegatronModule):
                 simplified_input_norm=indexer_input_norm,
                 use_triton=dsa_kernel_backend == "min-memory-triton",
                 sequence_parallel=sequence_parallel,
+                **gathered_kwargs,
             )
+        gathered_kwargs.clear()
         DSAIndexerLossLoggingHelper.save_loss_to_tracker(
             loss=indexer_loss,
             raw_loss=indexer_loss / indexer_loss_coeff,

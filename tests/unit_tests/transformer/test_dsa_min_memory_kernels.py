@@ -818,7 +818,7 @@ def test_min_memory_sequence_parallel_gathers_sharded_hidden_states(monkeypatch)
 
     def _fake_gather(tensor, group=None):
         gather_calls.append(tensor.shape)
-        return full_hidden if tensor is sharded_hidden else tensor
+        return full_hidden if tensor.size(0) == sharded_hidden.size(0) else tensor
 
     monkeypatch.setattr(dsa_min_memory, "gather_from_sequence_parallel_region", _fake_gather)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: tensor)
@@ -984,5 +984,83 @@ def test_min_memory_sequence_parallel_gathers_sharded_hidden_states(monkeypatch)
         (q_cached.grad, q_ref.grad),
         (k_cached.grad, k_ref.grad),
         (v_cached.grad, v_ref.grad),
+    ):
+        assert torch.equal(a, b)
+
+    # Sparse forward + default dense indexer loss reuses one forward SP gather across both calls
+    # while still saving only the local shard for backward (1 gather in fwd, 1 in bwd).
+    from megatron.core.transformer.enums import AttnMaskType
+    from megatron.core.transformer.experimental_attention_variant import dsa_gqa
+
+    gather_calls.clear()
+    for idx in (ref_indexer, sp_indexer):
+        idx.linear_q.weight.grad = None
+        idx.linear_k.weight.grad = None
+    core_cfg = SimpleNamespace(
+        num_layers=1,
+        dsa_kernel_backend="min-memory-torch",
+        dsa_fwd_use_dense_attn=False,
+        dsa_indexer_use_sparse_loss=False,
+        dsa_indexer_loss_coeff=0.2,
+        recompute_granularity=None,
+        recompute_modules=None,
+    )
+    core_ref = SimpleNamespace(
+        config=core_cfg,
+        indexer=ref_indexer,
+        softmax_scale=attention_dim**-0.5,
+        training=True,
+        layer_number=1,
+    )
+    core_sp = SimpleNamespace(
+        config=core_cfg,
+        indexer=sp_indexer,
+        softmax_scale=attention_dim**-0.5,
+        training=True,
+        layer_number=1,
+    )
+    monkeypatch.setattr(
+        dsa_gqa.DSAIndexerLossLoggingHelper, "save_loss_to_tracker", staticmethod(lambda **_: None)
+    )
+    q_full = query.detach().clone().requires_grad_()
+    k_full = key.detach().clone().requires_grad_()
+    v_full = value.detach().clone().requires_grad_()
+    full_out = dsa_gqa.DSGQACoreAttention._forward_min_memory(
+        core_ref,
+        q_full,
+        k_full,
+        v_full,
+        None,
+        full_hidden,
+        use_indexer_rope=False,
+        attn_mask_type=AttnMaskType.causal,
+        sequence_parallel=False,
+    )
+    (full_out * up).sum().backward()
+
+    q_shared = query.detach().clone().requires_grad_()
+    k_shared = key.detach().clone().requires_grad_()
+    v_shared = value.detach().clone().requires_grad_()
+    shared_out = dsa_gqa.DSGQACoreAttention._forward_min_memory(
+        core_sp,
+        q_shared,
+        k_shared,
+        v_shared,
+        None,
+        sharded_hidden,
+        use_indexer_rope=False,
+        attn_mask_type=AttnMaskType.causal,
+        sequence_parallel=True,
+    )
+    assert len(gather_calls) == 1
+    (shared_out * up).sum().backward()
+    assert len(gather_calls) == 2
+    assert torch.equal(shared_out, full_out)
+    for a, b in (
+        (q_shared.grad, q_full.grad),
+        (k_shared.grad, k_full.grad),
+        (v_shared.grad, v_full.grad),
+        (sp_indexer.linear_q.weight.grad, ref_indexer.linear_q.weight.grad),
+        (sp_indexer.linear_k.weight.grad, ref_indexer.linear_k.weight.grad),
     ):
         assert torch.equal(a, b)
