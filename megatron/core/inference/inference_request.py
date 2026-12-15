@@ -1062,6 +1062,9 @@ class DynamicInferenceRequest(InferenceRequest):
     # match rather than computed. Accumulated across prefill chunks by the context,
     # which uses it to avoid rewriting KV into blocks that already hold it.
     num_matched_prefix_blocks: int = 0
+    # Whether the context has counted this request's prefill in its prefix_cache_hits.
+    # A request can match cached blocks in several prefill chunks, but it is one hit.
+    prefix_cache_hit_counted: bool = False
     # First block kept private after MTP declines a cached prefix block. Neither it nor
     # its descendants may be registered or inherited by a later chunk: the request does
     # not own the canonical ancestor. Persists across prefill chunks.
