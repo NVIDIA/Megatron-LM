@@ -17,12 +17,16 @@ class DeepSeekR1ReasoningParser(BaseParser):
         When the request disables thinking (`enable_thinking=False`) and the text has
         neither `<think>` nor `</think>`, the whole text is content and there is no
         reasoning: chat templates such as Qwen3's close the reasoning block in the
-        prompt, so the reply is the answer.
+        prompt, so the reply is the answer. Mid-stream (`finished=False`), text that is
+        only whitespace, or whitespace and then the start of a tag split across tokens,
+        is held back: once the tag completes, that text is no longer content.
 
         Args:
             text (str): The text to parse.
             chat_template_kwargs (dict, optional): The request's
                 `chat_template_kwargs`, read for `enable_thinking`.
+            finished (bool, optional): Whether generation has finished. Defaults
+                to True.
 
         Returns:
             tuple[str, dict[str, str]]: A tuple containing the unprocessed text
@@ -34,6 +38,11 @@ class DeepSeekR1ReasoningParser(BaseParser):
             and "<think>" not in text
             and "</think>" not in text
         ):
+            opening = text.lstrip()
+            if not kwargs.get("finished", True) and any(
+                tag.startswith(opening) for tag in ("<think>", "</think>")
+            ):
+                return "", {}
             return text, {}
 
         # Discard anything before the first `<think>`.

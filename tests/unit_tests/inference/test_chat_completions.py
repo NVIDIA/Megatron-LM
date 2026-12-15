@@ -2251,6 +2251,41 @@ async def test_chat_stream_deepseek_r1_thinking_disabled_answer_is_content(monke
     assert not any("reasoning_content" in delta for delta in deltas)
 
 
+@pytest.mark.parametrize("parser_name", ["deepseek-r1-reasoning", "nemotron-v3-reasoning"])
+@pytest.mark.parametrize(
+    ("pieces", "expected"),
+    [
+        # The model wrote the tags anyway, and a tokenizer without them as tokens split them.
+        (["<", "think", ">", "</think>", "answer"], ("", "answer")),
+        (["\n", "<", "think>", "</think>", "answer"], ("", "answer")),
+        (["</", "think", ">", "answer"], ("", "answer")),
+        # Text that only starts like a tag is the answer.
+        (["<", "b> is bold."], ("", "<b> is bold.")),
+        (["<", "think", "ing about it"], ("", "<thinking about it")),
+        (["\n", "<", "think"], ("", "\n<think")),
+    ],
+    ids=["split-think", "newline-split-think", "split-end-think", "bold", "thinking", "ends-held"],
+)
+def test_chat_stream_thinking_disabled_reply_with_split_tag_parses_as_whole(
+    parser_name, pieces, expected
+):
+    options = chat_completions_module._ChatRequestOptions.from_request(_THINKING_DISABLED, {})
+    (parser,) = chat_completions_module._streaming_chat_parsers([parser_name], options, 1)
+    text, deltas = "", []
+    for piece in pieces:
+        text += piece
+        deltas.extend(parser.parse(text))
+    deltas.extend(parser.parse(text, finished=True))
+    streamed = tuple(
+        "".join(delta.get(key, "") for delta in deltas) for key in ("reasoning_content", "content")
+    )
+    content, metadata = chat_completions_module.apply_parsers(
+        text, None, [parser_name], False, chat_template_kwargs=options.chat_template_kwargs
+    )
+
+    assert streamed == (metadata.get("reasoning", ""), content) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "marker_prefixes", "named_tool_choice"),
