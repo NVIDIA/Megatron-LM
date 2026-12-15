@@ -12,7 +12,7 @@ from megatron.bridge.models.nemotron.nemotron_3_puzzle.puzzle_bridge import Nemo
 from megatron.bridge.models.nemotron.nemotron_3_puzzle.puzzle_hf_pretrained import (
     puzzle_75b_a9b_config,
 )
-from megatron.bridge.models.nemotron.recipes.gb200.puzzle import (
+from megatron.bridge.models.nemotron.nemotron_3_puzzle.recipes.puzzle import (
     nemotron_3_puzzle_pretrain_16gpu_gb200_bf16_config,
 )
 from megatron.core.models.hybrid import MTPSplit
