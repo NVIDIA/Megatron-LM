@@ -113,7 +113,10 @@ Trailing native `KEY=VALUE` overrides can select the tested topology, sequence
 length, optimizer, and other recipe settings. The runner enforces checkpoint
 loading, a fresh optimizer/iteration counter, the requested step/global batch
 count, per-step logging, and a synchronous final distributed checkpoint save.
-It disables validation iterations and batch-size ramp-up for this short check.
+Run both commands in the training environment with TensorBoard installed. The
+checker reads the per-step `grad-norm` scalar because native stdout rounds
+gradient norms to three decimals.
+The runner disables validation iterations and batch-size ramp-up for this short check.
 Preserve the resolved native config in the rank logs. Keep ordinary routing and
 arithmetic; no diagnostic adapter is installed during training.
 

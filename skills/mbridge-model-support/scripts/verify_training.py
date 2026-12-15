@@ -29,6 +29,7 @@ def run(args: argparse.Namespace) -> None:
     record = runtime_record(args)
     record["rank"] = rank
     record["world_size"] = world
+    record["gradient_norm_source"] = "tensorboard"
     # Exclusive files prevent stale results from being accepted as a new run.
     with (args.output / f"rank-{rank}.log").open("x") as log:
         with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
@@ -49,6 +50,7 @@ def run(args: argparse.Namespace) -> None:
                 f"train.global_batch_size={args.global_batch_size}",
                 "train.rampup_batch_size=null",
                 "logger.log_interval=1",
+                "logger.tensorboard_log_interval=1",
                 f"logger.tensorboard_dir={json.dumps(str((args.output / 'tensorboard').resolve()))}",
                 "validation.eval_iters=0",
             ]
@@ -61,6 +63,20 @@ def check(args: argparse.Namespace) -> None:
     record = json.loads((args.output / "run.json").read_text())
     options = record["arguments"]
     steps, batch = options["steps"], options["global_batch_size"]
+    # Native stdout rounds gradient norms to three decimals. Read the optimizer's
+    # scalar before applying the nonzero check, including when stdout says 0.000.
+    event_dir = args.output / "tensorboard"
+    grad_norms = {}
+    require_scalars = record.get("gradient_norm_source") == "tensorboard"
+    if any(event_dir.glob("events.out.tfevents.*")):
+        from tensorboard.backend.event_processing.event_accumulator import SCALARS, EventAccumulator
+
+        events = EventAccumulator(str(event_dir), size_guidance={SCALARS: 0}).Reload()
+        if "grad-norm" in events.Tags()["scalars"]:
+            for event in events.Scalars("grad-norm"):
+                if event.step in grad_norms and grad_norms[event.step] != event.value:
+                    raise ValueError(f"Conflicting TensorBoard gradient norms at step {event.step}")
+                grad_norms[event.step] = event.value
     texts, rows = [], {}
     for rank in range(record["world_size"]):
         done = json.loads((args.output / f"rank-{rank}-complete.json").read_text())
@@ -87,6 +103,10 @@ def check(args: argparse.Namespace) -> None:
                 if not field:
                     raise ValueError(f"Missing {key} at iteration {iteration}")
                 fields[key] = float(field.group(1).strip())
+            if iteration in grad_norms:
+                fields["grad norm"] = grad_norms[iteration]
+            elif require_scalars or fields["grad norm"] == 0:
+                raise ValueError(f"Missing TensorBoard grad-norm at iteration {iteration}")
             if not all(math.isfinite(v) for v in fields.values()):
                 raise ValueError(f"Nonfinite training metrics: {fields}")
             if fields["grad norm"] <= 0 or fields["lm loss"] <= 0:
