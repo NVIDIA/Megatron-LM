@@ -29,6 +29,9 @@ _MLFLOW_MAX_METRICS_PER_BATCH = 1000
 # thread that is abandoned after this long. W&B's own exit handler still gets a chance.
 _WANDB_FINISH_TIMEOUT_S = 60.0
 
+# Default W&B target of _log_scalars: the training run (as opposed to a run, or None).
+_TRAINING_RUN = object()
+
 
 def _guarded(description: str, action) -> None:
     """Run one shutdown step, never letting its failure (or Ctrl+C) skip the later steps.
@@ -77,6 +80,10 @@ class ExperimentWriter:
         self._previous_excepthook = None
         self._failure_hook = None
         self._atexit_finish = None
+        # RL runs inference and training in one process; see _inference_wandb_run().
+        self._wandb_inference_run = None
+        self._wandb_inference_unavailable = False
+        self._wandb_run_settings = None
         # Environment defaults are resolved here, on a copy, instead of being stored in cfg.
         logger_cfg = cfg.logger.resolved()
         config = serialize_config_for_logging(cfg)
@@ -114,6 +121,15 @@ class ExperimentWriter:
                     resume=logger_cfg.wandb_resume or "allow",
                 )
                 self.wandb = wandb
+                self._wandb_run_settings = {
+                    "dir": save_dir,
+                    "project": logger_cfg.wandb_project,
+                    "entity": logger_cfg.wandb_entity,
+                    "resume": logger_cfg.wandb_resume or "allow",
+                    "config": config,
+                    "id": run_id,
+                    "name": logger_cfg.wandb_exp_name,
+                }
             if logger_cfg.mlflow_experiment or logger_cfg.mlflow_experiment_id:
                 params = _flatten_config(config)
                 try:
@@ -230,16 +246,28 @@ class ExperimentWriter:
         self._log_scalars(metrics, step)
 
     def _log_scalars(
-        self, metrics: dict[str, Any], step: int, *, independent_step: bool = False
+        self,
+        metrics: dict[str, Any],
+        step: int,
+        *,
+        independent_step: bool = False,
+        wandb_run=_TRAINING_RUN,
     ) -> None:
-        """Dispatch scalars, adapting independent axes to each backend's step API."""
+        """Dispatch scalars, adapting independent axes to each backend's step API.
+
+        ``wandb_run`` redirects the W&B copy to a run of its own (see
+        ``_inference_wandb_run``) instead of the training run; ``None`` sends nothing to W&B.
+        """
         if self._closed:
             return
         scalars = {name: float(value) for name, value in metrics.items()}
-        if self.wandb is not None:
+        if wandb_run is not _TRAINING_RUN:
+            if wandb_run is not None:
+                wandb_run.log(scalars, step=step)
+        elif self.wandb is not None:
             if independent_step:
                 # Custom axes carry their step in the metrics. Keep W&B's internal
-                # sequence monotonic when inference or older-checkpoint eval runs.
+                # sequence monotonic when older-checkpoint eval runs.
                 self.wandb.log(scalars, commit=True)
             else:
                 self.wandb.log(scalars, step)
@@ -287,18 +315,56 @@ class ExperimentWriter:
         if self.supports_media and metrics:
             self.wandb.log(metrics, step=step)
 
+    def _inference_wandb_run(self):
+        """Return the W&B run that receives inference metrics, creating it on first use.
+
+        W&B steps are per run and must never decrease. In RL, inference and training log
+        from one process: inference has its own step counter, and an uncommitted or
+        stepless ``wandb.log`` advances the training run's step, after which W&B drops the
+        training metrics logged at lower steps. Inference therefore gets a second run in
+        the same group, whose step is the inference step.
+        """
+        if self.wandb is None or self._wandb_inference_unavailable:
+            return None
+        if self._wandb_inference_run is None:
+            settings = self._wandb_run_settings
+            try:
+                self._wandb_inference_run = self.wandb.init(
+                    dir=settings["dir"],
+                    id=f"{settings['id']}-inference",
+                    name=f"{settings['name']}-inference",
+                    group=settings["name"],
+                    job_type="inference",
+                    project=settings["project"],
+                    entity=settings["entity"],
+                    config=settings["config"],
+                    resume=settings["resume"],
+                    # Keep the training run as wandb.run; requires a recent wandb.
+                    reinit="create_new",
+                )
+            except Exception:
+                self._wandb_inference_unavailable = True
+                logger.warning(
+                    "Could not start a separate W&B run for inference metrics; they will not "
+                    "be sent to W&B.",
+                    exc_info=True,
+                )
+        return self._wandb_inference_run
+
     def start_inference_logging(self) -> int:
-        """Configure the inference axis and return its last recorded step on resume."""
+        """Return the last recorded inference step on resume (0 for a new run)."""
         offset = 0
-        if self.wandb is not None:
-            self.wandb.define_metric("inference/*", step_metric="inference/inference_step")
-            run = self.wandb.run
-            if run is not None:
+        run = self._inference_wandb_run()
+        if run is not None:
+            try:
                 history = self.wandb.Api().run(f"{run.entity}/{run.project}/{run.id}")
                 for row in history.scan_history(keys=["inference/inference_step"]):
                     value = row.get("inference/inference_step")
                     if isinstance(value, (int, float)):
                         offset = max(offset, int(value))
+            except Exception:
+                # A brand-new run may not be queryable yet; start counting from zero.
+                logger.warning("Could not read the W&B inference step history.", exc_info=True)
         if self.mlflow is not None:
             for metric in self.mlflow.get_metric_history(
                 self._mlflow_run_id, "inference/inference_step"
@@ -310,7 +376,13 @@ class ExperimentWriter:
         """Use an independent inference step without advancing the training axis."""
         if self._closed:
             return
-        self._log_scalars(metrics, int(metrics["inference/inference_step"]), independent_step=True)
+        step = int(metrics["inference/inference_step"])
+        self._log_scalars(
+            metrics,
+            step,
+            independent_step=True,
+            wandb_run=self._inference_wandb_run(),
+        )
 
     def log_evaluation(self, metrics: dict[str, Any], iteration: int, standalone=False) -> None:
         """Log evaluation scalars, including evaluations of older checkpoints."""
@@ -443,11 +515,19 @@ class ExperimentWriter:
             )
             _guarded("finish Comet experiment", self.comet.end)
 
+    def _finish_wandb_runs(self, exit_code: int) -> None:
+        if self._wandb_inference_run is not None:
+            _guarded(
+                "finish W&B inference run",
+                lambda: self._wandb_inference_run.finish(exit_code=exit_code),
+            )
+        self.wandb.finish(exit_code=exit_code)
+
     def _finish_wandb(self, exit_code: int) -> None:
         """Close the W&B run without blocking shutdown indefinitely."""
         thread = Thread(
             target=_guarded,
-            args=("finish W&B run", lambda: self.wandb.finish(exit_code=exit_code)),
+            args=("finish W&B runs", lambda: self._finish_wandb_runs(exit_code)),
             name="wandb-finish",
             daemon=True,
         )

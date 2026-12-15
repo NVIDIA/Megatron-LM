@@ -551,8 +551,14 @@ def test_scalar_logging_with_independent_backend_selection(
         # Closing the writer must suppress all subsequent scalar delivery.
         writer.finish()
         emit()
-        if wandb_enabled:
-            if mode in ("standalone_evaluation", "inference"):
+        if wandb_enabled and mode == "inference":
+            # Inference has its own W&B run, so its step cannot disturb the training run.
+            wandb.log.assert_not_called()
+            inference_run = wandb.init.return_value
+            inference_run.log.assert_called_once_with(expected, step=7)
+            assert all(type(v) is float for v in inference_run.log.call_args.args[0].values())
+        elif wandb_enabled:
+            if mode == "standalone_evaluation":
                 wandb.log.assert_called_once_with(expected, commit=True)
             else:
                 wandb.log.assert_called_once_with(expected, 7)
@@ -1014,14 +1020,45 @@ def test_inference_axis_and_resume_reach_all_backends(experiment_writer, trackin
         SimpleNamespace(value=4),
     ]
     assert experiment_writer.start_inference_logging() == 12
-    experiment_writer.wandb.define_metric.assert_called_once_with(
-        "inference/*", step_metric="inference/inference_step"
-    )
     metrics = {"inference/inference_step": 13, "inference/active_request_count": 2}
     experiment_writer.log_inference(metrics)
-    experiment_writer.wandb.log.assert_called_once_with(metrics, commit=True)
+    experiment_writer.wandb.init.return_value.log.assert_called_once_with(metrics, step=13)
+    experiment_writer.wandb.log.assert_not_called()
     assert_mlflow_metric(tracking_sdks[0], "inference/active_request_count", 2, 13)
     comet_experiment(tracking_sdks).log_metrics.assert_called_once_with(metrics, step=13)
+
+
+def test_inference_and_training_log_to_separate_wandb_runs(experiment_writer):
+    """Inference steps must not advance the training run, or W&B drops training metrics."""
+    wandb = experiment_writer.wandb
+    wandb.init.reset_mock()
+    experiment_writer.log_inference({"inference/inference_step": 40, "inference/latency": 1.0})
+    experiment_writer.log({"loss": 2.0}, step=3)  # Lower than the inference step.
+
+    assert wandb.init.call_count == 1  # One extra run, created on first use.
+    kwargs = wandb.init.call_args.kwargs
+    assert kwargs["id"] == "run-inference"
+    assert kwargs["name"] == "run-inference"
+    assert kwargs["group"] == "run"
+    assert kwargs["reinit"] == "create_new"
+    wandb.log.assert_called_once_with({"loss": 2.0}, 3)  # Never committed out of order.
+    wandb.init.return_value.log.assert_called_once_with(
+        {"inference/inference_step": 40.0, "inference/latency": 1.0}, step=40
+    )
+
+    experiment_writer.finish()
+    assert wandb.init.return_value.finish.call_count == 1
+    wandb.finish.assert_called_once_with(exit_code=0)
+
+
+def test_failed_inference_run_never_falls_back_to_the_training_run(experiment_writer):
+    wandb = experiment_writer.wandb
+    wandb.init.side_effect = RuntimeError("old wandb has no reinit='create_new'")
+    experiment_writer.log_inference({"inference/inference_step": 1, "inference/latency": 1.0})
+    experiment_writer.log_inference({"inference/inference_step": 2, "inference/latency": 1.0})
+
+    wandb.log.assert_not_called()
+    assert wandb.init.call_count == 2  # The writer's own init, then one failed attempt only.
 
 
 def test_keyboard_interrupt_in_one_backend_does_not_skip_the_others(

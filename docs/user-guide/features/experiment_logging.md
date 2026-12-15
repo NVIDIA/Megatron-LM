@@ -99,7 +99,13 @@ controls experiment-backend timers despite its historical name. MLflow metric
 names replace unsupported characters with `_`; W&B/Comet names stay unchanged.
 Training tensor-metric observers, RL scalar metrics, and inference metrics also
 use these backends. The existing `--inference-wandb-logging` flag enables
-inference reporting to any configured experiment backend. Basic W&B training
+inference reporting to any configured experiment backend. In W&B, inference
+metrics go to a second run in the same group (`<run name>-inference`, stepped by
+`inference/inference_step`), because W&B steps are per run and never decrease: in RL,
+where inference and training log from one process, sharing a run would make W&B drop
+training metrics. This needs a W&B version that supports `reinit="create_new"`; if the
+second run cannot start, inference metrics are skipped for W&B rather than sent to the
+training run. MLflow and Comet keep a single run. Basic W&B training
 and evaluation scalars now log without TensorBoard, including when evaluation
 sets `write_to_tensorboard=False`; TensorBoard output remains unchanged.
 Standalone evaluation (`--skip-train` or no training data) logs `eval_only/*`
