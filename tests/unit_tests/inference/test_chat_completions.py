@@ -2225,6 +2225,7 @@ async def test_chat_streaming_builds_a_parser_per_choice(
 ):
     parser = _parser(("<12><13>", {}))
     parser.streaming_markers = ("<tool_call>",)
+    parser.reasoning_start_markers = ("<think>",)
     monkeypatch.setattr(chat_completions_module, "PARSER_MAPPING", {"p": parser})
     streaming_parser = mock.Mock(wraps=chat_completions_module.StreamingChatParser)
     monkeypatch.setattr(chat_completions_module, "StreamingChatParser", streaming_parser)
@@ -2238,7 +2239,9 @@ async def test_chat_streaming_builds_a_parser_per_choice(
     _, done = await sse_payloads(response)
     assert done
     assert streaming_parser.call_count == 2
+    # Reasoning start markers are held with or without tools.
     assert streaming_parser.call_args.kwargs == {
         "marker_prefixes": marker_prefixes,
+        "reasoning_start_markers": ("<think>",),
         "named_tool_choice": named_tool_choice,
     }

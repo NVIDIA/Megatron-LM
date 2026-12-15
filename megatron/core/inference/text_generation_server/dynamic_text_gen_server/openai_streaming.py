@@ -133,12 +133,21 @@ def _safe_content_prefix(content, markers):
     return content[:safe_end]
 
 
+def _may_open_with_marker(text, markers):
+    """Whether `text` is only whitespace, or whitespace and then the start of one of `markers`."""
+    opening = text.lstrip()
+    return any(len(opening) < len(marker) and marker.startswith(opening) for marker in markers)
+
+
 class StreamingChatParser:
     """Convert accumulated parser output into stable OpenAI chat deltas."""
 
-    def __init__(self, parse, *, marker_prefixes=(), named_tool_choice=False):
+    def __init__(
+        self, parse, *, marker_prefixes=(), reasoning_start_markers=(), named_tool_choice=False
+    ):
         self._parse = parse
         self._marker_prefixes = tuple(marker_prefixes)
+        self._reasoning_start_markers = tuple(reasoning_start_markers)
         self._named_tool_choice = named_tool_choice
         # Retain emitted content/reasoning prefixes and stable per-tool IDs and emission flags.
         self._content_sent = ""
@@ -161,6 +170,10 @@ class StreamingChatParser:
 
     def parse(self, text, *, finished=False):
         """Parse accumulated text and return zero or more structured deltas."""
+        # A reasoning parser drops any text before its start marker, such as `<think>`, so hold
+        # a reply that may still open with one: whitespace, or part of the marker.
+        if not finished and _may_open_with_marker(text, self._reasoning_start_markers):
+            return []
         try:
             content, metadata = self._parse(text, finished=finished)
         except Exception:
