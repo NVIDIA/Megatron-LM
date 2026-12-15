@@ -40,6 +40,14 @@ Hugging Face Hub (or its cache) and writes the packed data under data.dataset.hf
 checkpoint.pretrained_checkpoint to an imported Muse Spark Open checkpoint to fine-tune it; without
 one, training starts from random weights.
 
+The ``*_sft_*_multimodal`` recipe also follows Bridge at c935cf1354b6b5e953b5fddc2d031e6237374be6.
+It fine-tunes the language model, the vision tower and the projection, with the audio tower
+frozen, on CORD-v2 receipt images (naver-clova-ix/cord-v2) processed into chat turns; training
+loads the processor from the model repository and downloads CORD-v2. Bridge's direct Hugging Face
+dataset repeats the training split's rows to the schedule's sample count before its cyclic sampler
+shuffles them, while MLM's cyclic loader reshuffles the 800 training rows every epoch: the rows and
+batch shapes match, but the sample order differs from the first step.
+
 As in Bridge, the recipes run MLM's VLM forward step: the Muse model takes full sequences and
 partitions them for context parallelism itself, and text batches carry no visual inputs. The step
 reads its own batch on every rank, so MLM's config entry point builds the GPT datasets on every
@@ -59,7 +67,7 @@ recipe, on each of the 48 nodes, for example:
 Native configs carry no process environment. Bridge launches these recipes with the variables
 below; export them before launching, with NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN set to the
 recipe's expert-parallel size: 32 as shown for the pretraining and the 32K and 64K SFT recipes, 64
-for the 4K and 8K SFT recipes, and 16 for the proxy.
+for the 4K, 8K and image-text SFT recipes, and 16 for the proxy.
 
     NCCL_GRAPH_REGISTER=0 NCCL_NVLS_ENABLE=0 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     TORCH_NCCL_AVOID_RECORD_STREAMS=1 TORCH_NCCL_HIGH_PRIORITY=1
@@ -80,6 +88,7 @@ from megatron.training.config import PretrainConfigContainer
 _MODEL_ID = "meta-models/Muse-Spark-Open-816B-A42B"
 _TULU3_REVISION = "b14afda60f1bbebe55d5d2fa1e4df5042f97f8be"
 _CODERFORGE_REVISION = "060fca96cf723b2ebab3181e9e59fafd273df3cb"
+_CORD_V2_REVISION = "7f0115a4b758a71d6473b8d085751692da2fef98"
 
 
 def muse_spark_open_pretrain_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
@@ -614,6 +623,84 @@ def muse_spark_open_sft_192gpu_gb200_bf16_coderforge_64k_config() -> PretrainCon
     cfg.tokenizer.tokenizer_model = _MODEL_ID
     cfg.logger.log_throughput = True
     cfg.checkpoint.save_interval = 20
+    cfg.checkpoint.load = None
+    cfg.checkpoint.save_optim = False
+    cfg.checkpoint.save_rng = False
+    cfg.forward_step = "megatron.training.forward_steps.vlm_step:forward_step"
+    return cfg
+
+
+def muse_spark_open_sft_192gpu_gb200_bf16_multimodal_config() -> PretrainConfigContainer:
+    """Return a 100-step Muse Spark Open full SFT recipe on image-text CORD-v2 data for 192 GB200
+    GPUs.
+
+    TP4/PP3/EP64 with sequence parallelism makes each pipeline stage one EP64 HybridEP group in one
+    NVL72 domain and leaves 16 data-parallel replicas, four samples each per step. The stages hold
+    21, 22 and 19 decoder blocks; the first also holds the embedding with the perception towers and
+    the last the output layer. Backward recomputes full layers: the first stage also trains the
+    vision tower, and without recompute it runs out of memory. The audio tower stays frozen because
+    the image-text dataset never exercises it.
+    """
+    from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
+    from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(_MODEL_ID).get_model_config()
+    cfg.model.seq_length = 4096
+    cfg.model.hybrid_layer_pattern = "|".join("*E" * blocks for blocks in (21, 22, 19))
+    cfg.model.freeze_audio_model = True
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 4
+    transformer.pipeline_model_parallel_size = 3
+    transformer.expert_model_parallel_size = 64
+    transformer.cp_comm_type = "a2a"
+    transformer.sequence_parallel = True
+    transformer.cross_entropy_loss_fusion = True
+    # The model config leaves these Megatron Core fusions and pipeline-output deallocation off;
+    # they shorten the step and lower peak memory.
+    transformer.bias_activation_fusion = True
+    transformer.gradient_accumulation_fusion = True
+    transformer.apply_rope_fusion = True
+    transformer.moe_router_fusion = True
+    transformer.deallocate_pipeline_outputs = True
+    # Recomputing only the MoE layers is about 5% faster but leaves the first stage much less
+    # memory headroom.
+    transformer.recompute_granularity = "full"
+    transformer.recompute_method = "uniform"
+    transformer.recompute_num_layers = 1
+    # HybridEP: each EP64 group is one pipeline stage's 64 contiguous ranks (16 nodes).
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_permute_fusion_into_hybridep = True
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.train.train_iters = 100
+    cfg.train.global_batch_size = 64
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 10
+    cfg.validation.eval_interval = 0
+    cfg.validation.eval_iters = 0
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.scheduler.lr_warmup_iters = 10
+    # As in Bridge, overriding train_iters keeps this decay horizon.
+    cfg.scheduler.lr_decay_iters = 100
+    cfg.ddp.average_in_collective = True
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(
+            dataset_name="cord_v2", split="train", load_kwargs={"revision": _CORD_V2_REVISION}
+        ),
+        hf_processor_path=_MODEL_ID,
+        hf_processor_kwargs={"max_image_tokens": 256},
+        do_validation=False,
+        do_test=False,
+    )
+    cfg.data.dataloader.num_workers = 4
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_throughput = True
     cfg.checkpoint.load = None
     cfg.checkpoint.save_optim = False
     cfg.checkpoint.save_rng = False
