@@ -2830,6 +2830,8 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
         self.kept_packed_seq_params.discard("seq_idx")
         self.kept_packed_seq_params.discard("tokens_per_sample")
         self.kept_packed_seq_params.discard("cp_scatter_cache")
+        self.kept_packed_seq_params.discard("cp_partition_mode")
+        self.kept_packed_seq_params.discard("cp_layout_views")
         # Runtime groups belong to MCore layout conversion and CP binding, not TE's forward API.
         self.kept_packed_seq_params.difference_update({"cp_group", "local_cp_size", "tp_cp_group"})
 
@@ -3880,12 +3882,16 @@ if HAVE_TE and is_te_min_version("1.13.0"):
             if op is not None:
                 fused_impl.append(op)
 
-            # Activation op
-            op = _make_te_ops_activation(
-                self.activation_func,
-                self.config.gated_linear_unit,
-                self.config.activation_func_fp8_input_store,
-            )
+            # Activation op. With use_te_activation_func, the spec's TEActivationOp has
+            # already built a TE op (e.g. te.pytorch.ops.SwiGLU); use it as is.
+            if isinstance(self.activation_func, te.pytorch.ops.FusibleOperation):
+                op = self.activation_func
+            else:
+                op = _make_te_ops_activation(
+                    self.activation_func,
+                    self.config.gated_linear_unit,
+                    self.config.activation_func_fp8_input_store,
+                )
             fused_impl.append(op)
 
             # FC2 linear op
@@ -4585,10 +4591,9 @@ try:
                 "An MXFP8 cross entropy gradient (cross_entropy_mxfp8_grad) requires a "
                 "Transformer Engine whose parallel_cross_entropy accepts grad_quantizer."
             )
-        import transformer_engine_torch as tex
         from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
 
-        fp8_dtypes = {"e4m3": tex.DType.kFloat8E4M3, "e5m2": tex.DType.kFloat8E5M2}
+        fp8_dtypes = {"e4m3": te.pytorch.DType.kFloat8E4M3, "e5m2": te.pytorch.DType.kFloat8E5M2}
         if grad_fp8_format not in fp8_dtypes:
             raise ValueError(f"grad_fp8_format must be 'e4m3' or 'e5m2', got {grad_fp8_format!r}")
         return MXFP8Quantizer(fp8_dtypes[grad_fp8_format], rowwise=True, columnwise=True)
@@ -4667,7 +4672,6 @@ try:
             layout=layout,
             out=out,
             bias=bias,
-            use_split_accumulator=False,
             grad=grad,
             ub=None,
             ub_type=None,

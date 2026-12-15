@@ -514,6 +514,35 @@ def test_llava_requires_the_language_execution_width():
 
 
 @pytest.mark.parametrize(
+    "cp,global_layout,linear_layout,rejected",
+    [
+        (1, "contiguous", "auto", False),
+        (2, "zigzag", "auto", False),
+        (2, "contiguous", "auto", True),
+        (2, "auto", "contiguous", True),
+    ],
+)
+def test_llava_config_keeps_its_legacy_cp_boundary(cp, global_layout, linear_layout, rejected):
+    transformer = TransformerConfig(
+        num_layers=2,
+        hidden_size=32,
+        num_attention_heads=4,
+        context_parallel_size=cp,
+        global_cp_layout=global_layout,
+        linear_attention_cp_layout=linear_layout,
+        max_seq_length_per_sample=32,
+    )
+    model = LLaVAModelConfig(transformer=transformer, seq_length=32)
+    if rejected:
+        with pytest.raises(
+            ValueError, match="LLaVA context parallelism.*global_cp_layout='zigzag'"
+        ):
+            model.validate()
+    else:
+        model.validate()
+
+
+@pytest.mark.parametrize(
     "bound,capacity,error", [(33, 64, "alignment"), (64, 32, "position capacity"), (32, 64, None)]
 )
 def test_sft_pack_validates_physical_shape(run_config, bound, capacity, error):
@@ -614,6 +643,34 @@ def test_validation_is_read_only_and_finalization_runs_once(
     model_finalize.assert_called_once_with()
     assert "_finalized" not in after
     assert copy.deepcopy(cfg)._finalized
+
+
+@pytest.mark.parametrize(
+    "eval_interval,eval_iters,rl_training_cuda_graphs,expected",
+    [
+        (10, 100, False, True),
+        (10, 0, False, False),
+        (None, 100, False, False),
+        (None, 0, True, True),
+    ],
+    ids=["periodic-validation", "no-eval-iters", "final-validation-only", "rl-training-graphs"],
+)
+def test_finalization_captures_eval_cuda_graphs_only_when_replayed(
+    monkeypatch, run_config, eval_interval, eval_iters, rl_training_cuda_graphs, expected
+):
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", None)
+    run_config.model.transformer.cuda_graph_impl = "local"
+    run_config.train.micro_batch_size = 1
+    run_config.train.global_batch_size = 8
+    run_config.validation.eval_interval = eval_interval
+    run_config.validation.eval_iters = eval_iters
+    run_config.rl = RLConfig(
+        perform_rl_step=rl_training_cuda_graphs, rl_training_cuda_graphs=rl_training_cuda_graphs
+    )
+
+    run_config.finalize()
+
+    assert run_config.model.transformer.cuda_graph_capture_eval is expected
 
 
 @pytest.mark.parametrize(

@@ -9,6 +9,10 @@ on:
         description: JSON-encoded recipe bucket list
         type: string
         required: true
+      scope:
+        description: Recipe scope of the buckets
+        type: string
+        default: unit-tests
       platform:
         type: string
         default: dgx_h100
@@ -173,11 +177,25 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ inputs.sha }}
+      # Restore before ./.github/actions loads, so the runner reads that action from the tree
+      # it will find again in post-job cleanup. Restoring inside the action replaced its own
+      # file and could fail the cleanup with "Index was out of range".
+      - name: Restore prepared unit-test checkout
+        id: testmon-checkout
+        if: inputs.unit_testmon_checkout_artifact_id != ''
+        uses: ./.github/actions/testmon-checkout
+        with:
+          artifact-id: ${{ inputs.unit_testmon_checkout_artifact_id }}
+          original-sha: ${{ inputs.sha }}
+      # The prepared checkout carries the action of its Testmon baseline, which can predate
+      # unit_testmon_prepared_sha. Such an action checks out sha and restores the artifact
+      # again itself, so sha stays the original commit and the artifact is still passed.
       - name: Run unit-test bucket
         uses: ./.github/actions
         with:
           script: ""
           test_case: ${{ matrix.bucket }}
+          unit_test_scope: ${{ inputs.scope }}
           unit_test_shard: ${{ matrix.shard || '' }}
           tag: latest
           timeout: ${{ matrix.timeout || 30 }}
@@ -185,6 +203,9 @@ jobs:
           container-image: ${{ inputs.container-image }}
           platform: ${{ inputs.platform }}
           sha: ${{ inputs.sha }}
+          unit_testmon_prepared_sha: ${{ steps.testmon-checkout.outputs.sha }}
+          unit_testmon_baseline_sha: ${{ steps.testmon-checkout.outputs.baseline_sha }}
+          unit_testmon_generation: ${{ steps.testmon-checkout.outputs.generation }}
           unit_testmon_mode: ${{ matrix.mode != 'testmon-disabled' && (inputs.unit_testmon_mode == 'enforce' || inputs.unit_testmon_mode == 'baseline') && inputs.unit_testmon_target_branch == 'main' && inputs.unit_testmon_mode || 'full' }}
           unit_testmon_target_branch: ${{ inputs.unit_testmon_target_branch }}
           unit_test_pr_files_artifact_id: ${{ inputs.unit_test_pr_files_artifact_id }}

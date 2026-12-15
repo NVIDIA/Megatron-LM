@@ -30,7 +30,7 @@ import torch
 from rich.console import Console
 
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.conversion.utils import weights_verification_table
+from megatron.bridge.conversion.utils import weights_verification_table
 from megatron.core import parallel_state
 
 console = Console()

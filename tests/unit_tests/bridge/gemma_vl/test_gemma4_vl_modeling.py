@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model import (
+from megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model import (
     Gemma4VLModel,
     _keep_hf_precision_buffers_in_fp32,
     _SimpleAudioEmbedder,
@@ -51,7 +51,9 @@ def _make_model(image_token_id=IMAGE_TOKEN_ID, use_bidirectional_attention="visi
 
     # Patch out __init__ dependencies that require distributed env
     with (
-        patch("megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.AutoModel") as mock_am,
+        patch(
+            "megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model.AutoModel"
+        ) as mock_am,
         patch.object(Gemma4VLModel, "_init_embed_vision"),
         patch.object(Gemma4VLModel, "config", config, create=True),
     ):
@@ -635,7 +637,7 @@ class TestScatterModalityFeatures:
             return tensor + 1.0
 
         with patch(
-            "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.scatter_to_sequence_parallel_region",
+            "megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model.scatter_to_sequence_parallel_region",
             fake_scatter,
         ):
             out = Gemma4VLModel.forward(model, input_ids=input_ids, inputs_embeds=inputs_embeds)
@@ -784,9 +786,9 @@ class TestBuilderConstruction:
         pg_collection = SimpleNamespace(tp="tp-group")
 
         with (
-            patch("megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.AutoModel"),
+            patch("megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model.AutoModel"),
             patch(
-                "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.hook_hf_module_setattr_for_tp_grad_sync"
+                "megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model.hook_hf_module_setattr_for_tp_grad_sync"
             ),
             patch.object(Gemma4VLModel, "_init_embed_vision"),
         ):
@@ -834,11 +836,11 @@ class TestBuilderConstruction:
 
         with (
             patch(
-                "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.slice_batch_for_context_parallel",
+                "megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model.slice_batch_for_context_parallel",
                 fake_slice,
             ),
             patch(
-                "megatron.bridge.models.gemma_vl.modeling_gemma4_vl.model.scatter_to_sequence_parallel_region",
+                "megatron.bridge.models.gemma.gemma_vl.modeling_gemma4_vl.model.scatter_to_sequence_parallel_region",
                 fake_scatter,
             ),
         ):
