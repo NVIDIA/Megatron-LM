@@ -59,7 +59,7 @@ class RowShardPlacement:
                 weights[0].group,
                 async_op=async_op,
                 quantizer=quantizers[0],
-                output_tensor=outputs[0],
+                output_tensor=outputs[0] if outputs is not None else None,
             )
             gathered = [gathered]
         return GTPCollectiveResult(gathered, handle)

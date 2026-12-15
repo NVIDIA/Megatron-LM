@@ -1880,15 +1880,13 @@ class GTPShardedParam(torch.nn.Parameter):
             for w in weights:
                 w._set_state(new_state)
 
-        # 2. Cache dtypes describe storage, independently of the placement's payload order.
-        quantizers = [getattr(w, "_gtp_gather_quantizer", None) for w in weights]
-
-        # 3. Cache checkout — use pooled buffers for both async and sync gathers
+        # 2. Cache checkout — use pooled buffers for both async and sync gathers
         #    to avoid allocating fresh memory each iteration. gather-buffer dtypes are stable
         #    post-construction (FP8 quantizer dtype for native-FP8 shards, else the BF16 dtype),
         #    so cache them on the anchor (self == weights[0]) instead of rebuilding each call.
         dtypes = self._cached_dtypes
         if dtypes is None:
+            quantizers = [getattr(w, "_gtp_gather_quantizer", None) for w in weights]
             dtypes = [q.dtype if q is not None else w.dtype for q, w in zip(quantizers, weights)]
             self._cached_dtypes = dtypes
         out_buffers = []
@@ -2657,26 +2655,23 @@ class GTPShardedParam(torch.nn.Parameter):
             # Deferred FP32 sums still need their asynchronous Work lifecycle. Ordinary RS
             # always dispatches directly on the active stream (rs_stream when async, caller
             # stream when sync) while preserving asynchronous finalization.
-            dispatch_on_gtp_stream = async_op and not fp32_accumulation
-            if dispatch_on_gtp_stream:
-                # Padding may create temporary input tensors. Without a Work handle to
-                # keep them alive, record their RS-stream use so the allocator cannot
-                # reuse their memory before reduce-scatter finishes.
-                for tensor in wgrads:
-                    tensor.record_stream(rs_stream)
             placement = get_gtp_placement(self)
             nvtx_range_push(f"{nvtx_label}.{placement.name}_rs")
             collective = placement.reduce_scatter(
                 self._weights,
                 wgrads,
                 out_buffers,
-                async_op=async_op and not dispatch_on_gtp_stream,
+                async_op=async_op and fp32_accumulation,
                 fp32_accumulation=fp32_accumulation,
             )
             nvtx_range_pop(f"{nvtx_label}.{placement.name}_rs")
             if collective.scratch:
                 self._rs_a2a_bufs = (self._rs_a2a_bufs or []) + list(collective.scratch)
             if async_op and collective.handle is None:
+                # Without a Work handle to keep non-pooled or padded send tensors alive,
+                # record their RS-stream use so the allocator cannot reuse them early.
+                for tensor in wgrads:
+                    tensor.record_stream(rs_stream)
                 # The entire operation, including unpacking, is already stream-ordered.
                 # Record before a later weight's RS can extend this stream's tail.
                 self._record_wgrad_ring_slots_ready()

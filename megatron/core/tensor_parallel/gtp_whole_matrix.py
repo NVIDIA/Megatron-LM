@@ -30,6 +30,11 @@ def is_whole_matrix(param) -> bool:
 def _owned(weights) -> slice:
     """Experts whose complete matrices this rank stores."""
     group = weights[0].group
+    if len(weights) % group.size():
+        raise ValueError(
+            f"whole_matrix requires local experts ({len(weights)}) divisible by "
+            f"EGTP size ({group.size()})."
+        )
     per_rank = len(weights) // group.size()
     return slice(group.rank() * per_rank, (group.rank() + 1) * per_rank)
 
@@ -48,10 +53,6 @@ def _initial_value(weight):
 
 def _make_storage_parameter(old, value):
     """Construct one owner parameter or empty placeholder in the original representation."""
-    from megatron.core.extensions.te_batched_linear import (
-        _clear_high_precision_init_val,
-        _get_high_precision_init_val,
-    )
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
         GTPShardedParam,
         _gtp_reclass_native_fp8_shard,
@@ -61,6 +62,11 @@ def _make_storage_parameter(old, value):
     if not getattr(old, "_gtp_native_fp8", False):
         tensor = old.new_empty(shape) if value is None else value
         return GTPShardedParam(tensor, requires_grad=old.requires_grad)
+
+    from megatron.core.extensions.te_batched_linear import (
+        _clear_high_precision_init_val,
+        _get_high_precision_init_val,
+    )
 
     # Consumer views need compact scales, while owners retain both GEMM orientations.
     quantizer = old._gtp_gather_quantizer.copy()
