@@ -998,6 +998,17 @@ async def test_streaming_usage_counts_cached_tokens_per_prompt(path, monkeypatch
 # --- engine requests per HTTP request ---------------------------------------------------------
 
 
+class _CountingTokenizer(Tokenizer):
+    """Counts `tokenize` calls, so a test can show a prompt was rejected before tokenizing."""
+
+    def __init__(self):
+        self.tokenize_calls = 0
+
+    def tokenize(self, prompt):
+        self.tokenize_calls += 1
+        return super().tokenize(prompt)
+
+
 def _fan_out_body(path, count):
     """A request for ``count`` engine requests: ``count`` chat choices or completions prompts."""
     return {**CHAT_BODY, "n": count} if path == CHAT_PATH else {"prompt": ["a"] * count}
@@ -1012,11 +1023,17 @@ async def test_engine_requests_past_the_per_request_cap_are_rejected_before_subm
     """The in-flight limiter counts HTTP requests, but each chat choice or completions prompt is
     its own engine request, so one small request could otherwise flood the engine."""
     client = ReplyingClient()
-    app = build_streaming_app(path, client, monkeypatch, max_engine_requests_per_http_request=3)
+    tokenizer = _CountingTokenizer()
+    app = build_streaming_app(
+        path, client, monkeypatch, tokenizer=tokenizer, max_engine_requests_per_http_request=3
+    )
 
     at_cap = await app.test_client().post(path, json={**_fan_out_body(path, 3), "stream": stream})
     assert at_cap.status_code == 200, await at_cap.get_data(as_text=True)
     assert len(client.prompt_tokens) == 3
+    tokenize_calls = tokenizer.tokenize_calls
+    if path != CHAT_PATH:
+        assert tokenize_calls == 3  # one call per string prompt
 
     past_cap = await app.test_client().post(path, json={**_fan_out_body(path, 4), "stream": stream})
     assert past_cap.status_code == 400
@@ -1026,3 +1043,4 @@ async def test_engine_requests_past_the_per_request_cap_are_rejected_before_subm
         else "'prompt' must have at most 3 prompts, got 4"
     )
     assert len(client.prompt_tokens) == 3  # the rejected request reached no engine
+    assert tokenizer.tokenize_calls == tokenize_calls  # nor the tokenizer

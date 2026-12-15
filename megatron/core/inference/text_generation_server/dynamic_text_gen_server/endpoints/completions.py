@@ -232,7 +232,7 @@ try:
             prompts_as_tokens, prompts_as_strings = parse_prompt(
                 req.get("prompt"),
                 tokenizer,
-                current_app.config.get('max_engine_requests_per_http_request'),
+                current_app.config.get("max_engine_requests_per_http_request"),
             )
         except ValueError as e:
             return str(e), 400
