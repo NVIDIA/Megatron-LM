@@ -651,6 +651,59 @@ def test_stop_ids_round_trip_and_normalize_without_mutating_input():
     assert SamplingParams.deserialize(params.serialize()).stop_token_ids == [7, 9]
 
 
+# The engine checks every stop word and stop id on every step of the request, so their number
+# and size is a per-step cost for the whole batch. One past each default limit is refused.
+@pytest.mark.parametrize(
+    "stop_lists,message",
+    [
+        pytest.param(
+            {"stop_words": [f"w{i}" for i in range(257)]},
+            "stop_words must hold at most 256 strings, got 257",
+            id="stop-word-count",
+        ),
+        pytest.param(
+            {"stop_words": ["x" * 4000, "y" * 97]},
+            "stop_words must hold at most 4096 characters in total, got 4097",
+            id="stop-word-characters",
+        ),
+        pytest.param(
+            {"stop_token_ids": list(range(1025))},
+            "stop_token_ids must hold at most 1024 ids, got 1025",
+            id="stop-token-id-count",
+        ),
+    ],
+)
+def test_stop_lists_past_the_default_limits_are_rejected(stop_lists, message):
+    with pytest.raises(ValueError, match=message):
+        SamplingParams(**stop_lists)
+
+
+def test_stop_lists_at_the_default_limits_are_accepted():
+    words = [f"{i:016d}" for i in range(256)]  # 256 stop words, 4096 characters
+    params = SamplingParams(stop_words=words, stop_token_ids=list(range(1024)))
+    assert params.stop_words == words
+    assert params.stop_token_ids == list(range(1024))
+
+
+def test_stop_list_limits_are_configurable(monkeypatch):
+    monkeypatch.setattr(SamplingParams, "max_stop_words", 2)
+    monkeypatch.setattr(SamplingParams, "max_stop_words_total_chars", 3)
+    monkeypatch.setattr(SamplingParams, "max_stop_token_ids", 1)
+    with pytest.raises(ValueError, match="at most 2 strings, got 3"):
+        SamplingParams(stop_words=["a", "b", "c"])
+    with pytest.raises(ValueError, match="at most 3 characters in total, got 4"):
+        SamplingParams(stop_words=["ab", "cd"])
+    with pytest.raises(ValueError, match="at most 1 ids, got 2"):
+        SamplingParams(stop_token_ids=[1, 2])
+
+    # None removes a limit.
+    for name in ("max_stop_words", "max_stop_words_total_chars", "max_stop_token_ids"):
+        monkeypatch.setattr(SamplingParams, name, None)
+    params = SamplingParams(stop_words=["x" * 4097] * 300, stop_token_ids=list(range(2048)))
+    assert len(params.stop_words) == 300
+    assert len(params.stop_token_ids) == 2048
+
+
 @pytest.mark.parametrize(
     "tokens,budget,expected,kept,resume",
     [

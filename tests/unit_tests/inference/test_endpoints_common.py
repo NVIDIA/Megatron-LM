@@ -537,6 +537,35 @@ async def test_every_sampling_params_field_is_classified(path):
     assert {name: getattr(sampling_params, name) for name in frontend_owned} == frontend_owned
 
 
+@pytest.mark.asyncio
+@PATHS
+@pytest.mark.parametrize(
+    "body,error",
+    [
+        pytest.param(
+            {"stop": [f"w{i}" for i in range(257)]},
+            "stop_words must hold at most 256 strings, got 257",
+            id="stop",
+        ),
+        pytest.param(
+            {"stop_token_ids": list(range(1025))},
+            "stop_token_ids must hold at most 1024 ids, got 1025",
+            id="stop_token_ids",
+        ),
+    ],
+)
+async def test_stop_lists_past_the_limits_are_rejected_before_submission(path, body, error):
+    """The engine checks every stop word and stop id on every step, slowing the whole batch."""
+    client = ReplyingClient()
+    app = build_app(path, client)
+
+    response = await app.test_client().post(path, json={**BODIES[path], **body})
+
+    assert response.status_code == 400
+    assert await response.get_data(as_text=True) == f"Invalid sampling parameter: {error}"
+    assert client.prompt_tokens == []  # nothing reached the engine
+
+
 class _StoppingClient(ReplyingClient):
     """Ends each generation on ``stop_tokens`` and trims them the way the engine does.
 
