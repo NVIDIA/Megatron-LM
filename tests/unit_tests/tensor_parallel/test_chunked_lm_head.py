@@ -475,8 +475,14 @@ def test_falls_back_when_the_configuration_is_not_covered(tp_env, monkeypatch):
     assert layer.supports_chunked_loss(None, False)
     # Gathering the output across TP ranks applies to logits, not to a loss.
     assert layer.supports_chunked_loss(None, True) == (tp_size == 1)
-    # A frozen (or detached) weight takes linear_with_frozen_weight, which is not chunked.
-    assert not layer.supports_chunked_loss(layer.weight.detach(), False)
+    # A bias-free frozen head is supported, except when its weight is GTP-sharded.
+    assert layer.supports_chunked_loss(layer.weight.detach(), False)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(layer, "gtp_remat_size", 2)
+        assert not layer.supports_chunked_loss(layer.weight.detach(), False)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(layer, "bias", torch.nn.Parameter(torch.zeros_like(layer.weight[:, 0])))
+        assert not layer.supports_chunked_loss(layer.weight.detach(), False)
 
     # Off by default, and then it has nothing to report.
     monkeypatch.setattr(layers, "_lm_head_chunking_messages", set())
@@ -497,9 +503,11 @@ def test_falls_back_when_the_configuration_is_not_covered(tp_env, monkeypatch):
     # A requested chunked head that cannot run names the reason.
     assert not LanguageModule.can_chunk_lm_head_loss(module, labels, None, None, None)
     assert any("NOT chunked" in m and "loss mask" in m for m in messages)
-    assert not LanguageModule.can_chunk_lm_head_loss(
-        module, labels, mask, layer.weight.detach(), None
-    )
+    with monkeypatch.context() as scoped:
+        scoped.setattr(layer, "gtp_remat_size", 2)
+        assert not LanguageModule.can_chunk_lm_head_loss(
+            module, labels, mask, layer.weight.detach(), None
+        )
     assert any("NOT chunked" in m and "output layer" in m for m in messages)
 
     # Config logger dumps full logits to disk, so the main head stays plain.
@@ -775,3 +783,77 @@ def test_gpt_model_postprocess_chunks_main_and_mtp_heads(tp_env, mtp_metrics):
     assert_matches(reference[0], result[0], torch.float32, "GPT main loss")
     assert_matches(reference[1], result[1], torch.float32, "GPT input gradient")
     assert_matches(reference[2], result[2], torch.float32, "GPT weight gradient")
+
+
+@pytest.mark.parametrize("sequence_parallel", SEQUENCE_PARALLEL)
+@pytest.mark.parametrize("dtypes", DTYPES)
+def test_frozen_head_keeps_input_gradients_without_saving_activations(
+    tp_env, sequence_parallel, dtypes, monkeypatch
+):
+    """Frozen heads chunk the loss while preserving dX and skipping weight-gradient storage."""
+    tp_size, tp_group, data_lane = tp_env
+    _skip_unless_sequence_parallel_applies(tp_size, sequence_parallel)
+    in_dtype, out_dtype = dtypes
+    config = make_head_config(tp_size, sequence_parallel, lm_head_loss_num_chunks=5)
+    config.grad_scale_func = lambda loss: loss * 0.25
+    layer = _make_layer(config, in_dtype, out_dtype)
+    layer.weight.requires_grad_(False)
+    layer.weight.main_grad = torch.full_like(layer.weight, 0.5, dtype=torch.float32)
+    original_weight = layer.weight.detach().clone()
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    compute_loss = make_cross_entropy(tp_group)
+    hidden, labels, mask = make_batch(31 + data_lane, 1, tp_size, sequence_parallel, in_dtype)
+    module = _head_module(config, layer, compute_loss)
+    assert LanguageModule.can_chunk_lm_head_loss(module, labels, mask, None, None)
+
+    # Independent full-vocabulary FP64 reference, including the TP/SP communication.
+    weights = [torch.empty_like(layer.weight) for _ in range(tp_size)]
+    dist.all_gather(weights, layer.weight, group=tp_group)
+    full_weight = torch.cat(weights).double()
+    full_hidden = hidden.detach()
+    if sequence_parallel:
+        inputs = [torch.empty_like(hidden) for _ in range(tp_size)]
+        dist.all_gather(inputs, full_hidden, group=tp_group)
+        full_hidden = torch.cat(inputs)
+    oracle_hidden = full_hidden.double().requires_grad_()
+    oracle_logits = torch.nn.functional.linear(oracle_hidden, full_weight)
+    oracle_loss = (
+        torch.nn.functional.cross_entropy(
+            oracle_logits.flatten(0, 1), labels.T.reshape(-1), reduction="none"
+        )
+        .reshape_as(labels.T)
+        .T
+    )
+    ((oracle_loss * mask).sum() * 0.25).backward()
+    oracle_grad = oracle_hidden.grad
+    if sequence_parallel:
+        oracle_grad = oracle_grad.chunk(tp_size)[ps.get_tensor_model_parallel_rank()]
+
+    logits, _ = layer(hidden)
+    reference = compute_loss(labels, logits)
+    config.grad_scale_func((reference * mask).sum()).backward()
+    reference_grad = hidden.grad.clone()
+    hidden.grad = None
+
+    result = LanguageModule.compute_chunked_lm_head_loss(module, hidden, labels, mask, None)
+    # Frozen chunking retains hidden-size gradients, without activations, weights or dlogits.
+    node = result.grad_fn
+    assert not node.saved_tensors
+    assert node.dlogits is None
+    full_sequence = hidden.size(0) * (tp_size if sequence_parallel else 1)
+    assert node.grad_input.shape == (full_sequence, *hidden.shape[1:])
+    assert node.grad_input.dtype == hidden.dtype
+    config.grad_scale_func((result * mask).sum()).backward()
+    assert node.grad_input is None and node.upstream is None
+    assert_matches(reference.detach(), result.detach(), torch.float32, "loss")
+    assert_matches(reference_grad, hidden.grad, in_dtype, "input gradient")
+    assert_matches(oracle_loss.detach(), result.detach(), torch.float32, "FP64 loss")
+    assert_matches(oracle_grad, hidden.grad, in_dtype, "FP64 input gradient")
+    # The per-element absolute bound alone is loose for these small gradients.
+    relative_error = (hidden.grad.double() - oracle_grad).norm() / oracle_grad.norm()
+    assert relative_error < (1e-5 if in_dtype == torch.float32 else 5e-3)
+    assert layer.weight.grad is None
+    torch.testing.assert_close(layer.weight, original_weight, rtol=0, atol=0)
+    torch.testing.assert_close(
+        layer.weight.main_grad, torch.full_like(layer.weight.main_grad, 0.5), rtol=0, atol=0
+    )

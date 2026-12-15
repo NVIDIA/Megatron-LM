@@ -1123,7 +1123,10 @@ class LinearCrossEntropyChunked(torch.autograd.Function):
     gradient is kept for the whole sequence, in the input dtype, and backward hands it to the
     unchanged linear backward as its ``grad_output``. So the weight is gathered once per
     direction and the weight gradient is computed and accumulated by a single backward call,
-    as for the plain path.
+    as for the plain path. For a frozen weight, each logits gradient is instead projected back
+    to the hidden dimension immediately. Only that input gradient is retained, without the
+    weight or input activations. Its tensor-parallel reduction still runs during backward.
+    Sequence-parallel communication wraps this function, as for the plain frozen head.
 
     The gradient to the logits is computed during forward, so the gradient of the final loss
     with respect to the returned per-token loss must be known there: ``upstream``. Backward
@@ -1166,11 +1169,13 @@ class LinearCrossEntropyChunked(torch.autograd.Function):
         """
         # Same bookkeeping as LinearWithGradAccumulationAndAsyncCommunication.forward, whose
         # backward this function reuses.
-        if gradient_accumulation_fusion and hasattr(weight, "main_grad"):
+        ctx.frozen_weight = not weight.requires_grad
+        if not ctx.frozen_weight and gradient_accumulation_fusion and hasattr(weight, "main_grad"):
             main_grad = weight.main_grad
         else:
             main_grad = None
-        ctx.save_for_backward(input, weight)
+        if not ctx.frozen_weight:
+            ctx.save_for_backward(input, weight)
 
         if gtp_remat_size > 1:
             weight = weight.all_gather_and_prefetch(fwd=True)
@@ -1196,6 +1201,7 @@ class LinearCrossEntropyChunked(torch.autograd.Function):
 
         losses = []
         dlogits = None
+        grad_input = None
         for start, end in lm_head_chunk_bounds(total_input.shape[0], num_chunks):
             logits = _linear_forward(total_input[start:end], weight, bias, output_dtype)
             if upstream is None:
@@ -1205,29 +1211,48 @@ class LinearCrossEntropyChunked(torch.autograd.Function):
                 logits.requires_grad_(True)
                 loss = chunk_loss_fn(logits, start, end)
                 (grad,) = torch.autograd.grad(loss, logits, upstream[:, start:end].to(loss.dtype))
-            if dlogits is None:
-                dlogits = torch.empty(
-                    (total_input.shape[0], *grad.shape[1:]), dtype=input.dtype, device=grad.device
+            if ctx.frozen_weight:
+                if grad_input is None:
+                    grad_input = torch.empty(
+                        total_input.shape, dtype=input.dtype, device=input.device
+                    )
+                # Match LinearWithFrozenWeight: round the logits derivative before the GEMM.
+                # Compute while the forward's weight is available, so backward needs neither
+                # the weight nor a full sequence-by-vocabulary derivative allocation.
+                torch.mm(
+                    grad.to(input.dtype).reshape(-1, grad.size(-1)),
+                    weight,
+                    out=grad_input[start:end].view(-1, weight.size(1)),
                 )
-            # Casts to the input dtype, which the linear backward would otherwise do itself.
-            dlogits[start:end].copy_(grad)
+            else:
+                if dlogits is None:
+                    dlogits = torch.empty(
+                        (total_input.shape[0], *grad.shape[1:]),
+                        dtype=input.dtype,
+                        device=grad.device,
+                    )
+                # Casts to the input dtype, which the linear backward would otherwise do itself.
+                dlogits[start:end].copy_(grad)
             losses.append(loss.detach())
             del logits, loss, grad
 
         # Not through save_for_backward: these are dropped as soon as backward has read them,
         # rather than when the graph is freed.
         ctx.dlogits = dlogits
+        ctx.grad_input = grad_input
         ctx.upstream = upstream
         return torch.cat(losses, dim=1)
 
     @staticmethod
     @custom_bwd
     def backward(ctx, grad_loss):
-        """Run the plain linear backward on the logits gradient computed in forward."""
+        """Return the precomputed frozen dX, or run the plain trainable linear backward."""
         dlogits, upstream = ctx.dlogits, ctx.upstream
+        grad_input = ctx.grad_input
         ctx.dlogits = None
+        ctx.grad_input = None
         ctx.upstream = None
-        if dlogits is None:
+        if dlogits is None and grad_input is None:
             raise RuntimeError("LinearCrossEntropyChunked: backward without a forward gradient.")
         cls = LinearCrossEntropyChunked
         if cls.checks_left > 0 and not torch.cuda.is_current_stream_capturing():
@@ -1238,9 +1263,14 @@ class LinearCrossEntropyChunked(torch.autograd.Function):
                     "the one its forward used. The loss is not reduced the way the chunked head "
                     "assumes; set lm_head_loss_num_chunks back to 1."
                 )
-        grad_input, grad_weight, grad_bias, *_ = (
-            LinearWithGradAccumulationAndAsyncCommunication.backward(ctx, dlogits)
-        )
+        if ctx.frozen_weight:
+            if ctx.allreduce_dgrad:
+                torch.distributed.all_reduce(grad_input, group=ctx.tp_group)
+            grad_weight, grad_bias = None, None
+        else:
+            grad_input, grad_weight, grad_bias, *_ = (
+                LinearWithGradAccumulationAndAsyncCommunication.backward(ctx, dlogits)
+            )
         return (grad_input, grad_weight, grad_bias) + (None,) * 9
 
 
@@ -1501,7 +1531,12 @@ class ColumnParallelLinear(torch.nn.Module):
         offloading = self.config._cpu_offloading_context
         return (
             weight is not None
-            and weight.requires_grad
+            # Frozen heads only prepare dX, without differentiating bias.
+            # Keep GTP's gathered-weight lifetime on its existing plain path.
+            and (
+                weight.requires_grad
+                or (self.gtp_remat_size == 1 and (self.bias is None or self.skip_bias_add))
+            )
             and not self.explicit_expert_comm
             and not self.config.defer_embedding_wgrad_compute
             and not (offloading is not None and offloading.inside_context)
@@ -1553,6 +1588,14 @@ class ColumnParallelLinear(torch.nn.Module):
             input_parallel = input_
         else:
             input_parallel = copy_to_tensor_model_parallel_region(input_, group=self.tp_group)
+        sequence_parallel = self.sequence_parallel
+        if not weight.requires_grad and sequence_parallel:
+            # The frozen backward needs no input activations. Let the existing gather's
+            # autograd node reduce-scatter dX, exactly as linear_with_frozen_weight does.
+            input_parallel = gather_from_sequence_parallel_region(
+                input_parallel, tensor_parallel_output_grad=True, group=self.tp_group
+            )
+            sequence_parallel = False
         if self.gtp_remat_size > 1:
             # One use of the weight and one backward, however many chunks: count it the way
             # linear_with_grad_accumulation_and_async_allreduce does for the plain head, or
@@ -1564,7 +1607,7 @@ class ColumnParallelLinear(torch.nn.Module):
             bias,
             self.gradient_accumulation_fusion,
             self.allreduce_dgrad,
-            self.sequence_parallel,
+            sequence_parallel,
             self.tp_group,
             self.gtp_remat_size,
             self.output_dtype,

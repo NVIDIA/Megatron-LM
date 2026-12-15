@@ -395,7 +395,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "accumulation of gradient_accumulation_fusion), local Column/RowParallelLinear "
         "incl. apex fused_weight_gradient_mlp_cuda gradient-accumulation fusion, and the chunked "
         "LM head (LinearCrossEntropyChunked: per-chunk mixed-output GEMM and cross entropy, one "
-        "linear backward on the assembled logits gradient).",
+        "linear backward on the assembled logits gradient for trainable weights, or "
+        "prepared input gradients for frozen weights).",
     ),
     KernelEntry(
         name="muse_glimmer_vision_position_table",
