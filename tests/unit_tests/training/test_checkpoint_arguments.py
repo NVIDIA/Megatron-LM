@@ -22,6 +22,8 @@ LEGACY = json.loads((Path(__file__).parent / "legacy_checkpoint_arguments.json")
 # Arguments added after the legacy snapshot: they are not in the JSON, with their expected defaults.
 ADDED_AFTER_SNAPSHOT = {
     "async_write_results_mp_mode": "fork",
+    "custom_manager_class": None,
+    "save_rng_state_per_dp_rank": False,
     "msc_stream_part_size_bytes": None,
     "msc_stream_max_inflight_parts": 8,
 }
