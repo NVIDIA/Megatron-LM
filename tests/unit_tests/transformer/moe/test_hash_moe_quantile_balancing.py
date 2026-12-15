@@ -139,6 +139,32 @@ class TestHashMoEQuantileBalancing:
             assert learned_router.qb_beta_accum is not None
             assert learned_router.qb_beta_count is not None
 
+    @pytest.mark.parametrize(
+        "scope,bias_space,key",
+        [
+            ("micro_batch", "score", "qb_beta"),
+            ("global_batch", "score", "qb_bin_bounds"),
+            ("global_batch", "logit", "logit_qb_bin_bounds"),
+        ],
+    )
+    def test_strict_load_legacy_hash_qb_state(self, scope, bias_space, key):
+        config = _qb_hash_config(
+            moe_router_quantile_balancing_estimation_scope=scope,
+            moe_router_qb_bias_space=bias_space,
+        )
+        routers = torch.nn.ModuleList([self._build_router(config, i) for i in (1, 2)])
+        state = routers.state_dict()
+        learned_key = f"1.{key}"
+        state[f"0.{key}"] = torch.ones_like(state[learned_key])
+        state[learned_key] = torch.full_like(state[learned_key], 2)
+        routers.load_state_dict(state, strict=True)
+        saved = routers.state_dict()
+        assert f"0.{key}" not in saved
+        torch.testing.assert_close(saved[learned_key], state[learned_key])
+        state["0.unexpected"] = torch.zeros(1)
+        with pytest.raises(RuntimeError, match="0.unexpected"):
+            routers.load_state_dict(state, strict=True)
+
     @pytest.mark.parametrize("bias_space", ["score", "logit"])
     def test_global_batch_qb_finalize_mixed_and_all_hash_stages(self, bias_space):
         """Mixed hash+learned stages and all-hash PP stages must finalize cleanly."""
@@ -164,7 +190,7 @@ class TestHashMoEQuantileBalancing:
 
         torch.manual_seed(123)
         hidden = torch.randn(8, 2, 16, device="cuda", requires_grad=True)
-        input_ids = torch.randint(0, config.hash_moe_vocab_size, (8, 2), device="cuda")
+        input_ids = torch.randint(0, config.hash_moe_vocab_size, (2, 8), device="cuda")
 
         probs_h, _ = hash_router(hidden, input_ids=input_ids)
         probs_l, _ = learned_router(hidden)
@@ -205,7 +231,7 @@ class TestHashMoEQuantileBalancing:
 
         torch.manual_seed(456)
         hidden = torch.randn(8, 2, 16, device="cuda", requires_grad=True)
-        input_ids = torch.randint(0, config.hash_moe_vocab_size, (8, 2), device="cuda")
+        input_ids = torch.randint(0, config.hash_moe_vocab_size, (2, 8), device="cuda")
 
         # Diagnostics observation on a hash layer under micro-batch QB must not raise TypeError.
         target = "megatron.core.transformer.moe.router"

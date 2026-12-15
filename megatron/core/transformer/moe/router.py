@@ -1583,6 +1583,10 @@ class TopKRouter(Router):
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         """Load the state dict of the router."""
         self._maintain_float32_expert_bias()  # switch to float32 before loading
+        if self.is_hash_layer:
+            # Older checkpoints saved unused quantile-balancing buffers on hash layers.
+            for name in ("qb_beta", "qb_bin_bounds", "logit_qb_bin_bounds"):
+                state_dict.pop(prefix + name, None)
         # Bias units are not interchangeable. Distinct keys also protect Core callers
         # and distributed checkpoints, which need not carry Megatron training args.
         if self.qb_bias_space == "logit":
