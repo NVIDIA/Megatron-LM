@@ -25,8 +25,8 @@ def pretrain(
     Supports builder-backed GPT/Hybrid models (including their VLM subclasses)
     with datasets and dataloaders described by ``config.data``. Custom
     model providers use ``megatron.training.training.pretrain`` directly.
-    Config-only checkpoint save/resume currently supports ``torch_dist``;
-    legacy CLI MoE upcycling is not supported by this entrypoint.
+    Checkpoint save/resume supports ``torch_dist`` and Megatron FSDP v2's
+    ``fsdp_dtensor`` format. Legacy CLI MoE upcycling is unsupported.
     Online/offline distillation requires a custom forward step; the built-in
     LLM and VLM steps support ordinary language-model loss only.
 
@@ -42,8 +42,14 @@ def pretrain(
         raise TypeError("This entrypoint requires a GPTModelConfig or HybridModelConfig")
     if config.data.dataset is None:
         raise ValueError("Config-driven pretraining requires config.data.dataset")
-    if config.checkpoint.ckpt_format != "torch_dist":
-        raise ValueError("Config-only pretraining currently supports torch_dist checkpoints")
+    if config.checkpoint.ckpt_format != "torch_dist" and not (
+        config.checkpoint.ckpt_format == "fsdp_dtensor"
+        and config.ddp.use_megatron_fsdp
+        and config.ddp.megatron_fsdp_version == 2
+    ):
+        raise ValueError(
+            "Config-only pretraining supports torch_dist or fsdp_dtensor with Megatron FSDP v2"
+        )
     if config.distillation is not None or config.offline_distillation is not None:
         from megatron.training.forward_steps.llm_step import forward_step as llm_step
         from megatron.training.forward_steps.vlm_step import forward_step as vlm_step

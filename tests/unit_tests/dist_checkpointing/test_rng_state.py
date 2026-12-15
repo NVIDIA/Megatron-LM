@@ -104,7 +104,9 @@ def test_fsdp_rng_roundtrip_with_expert_parallelism(
         pp = mpu.get_pipeline_model_parallel_group()
 
         def local_state():
-            return checkpointing.get_rng_state('fsdp_dtensor', tp, pp, dp_cp_group=dp_cp, dp_group=dp)
+            return checkpointing.get_rng_state(
+                'fsdp_dtensor', tp, pp, dp_cp_group=dp_cp, dp_group=dp
+            )
 
         # Old pair keys contain at most one list entry for each DP rank across all CP
         # and EP ranks. Use distinct CPU streams per DP rank to verify list selection.
@@ -126,7 +128,12 @@ def test_fsdp_rng_roundtrip_with_expert_parallelism(
             tensor_parallel.model_parallel_cuda_manual_seed(456)
             metadata = dcp.FileSystemReader(ckpt_dir).read_metadata().state_dict_metadata
             template = checkpointing._fsdp_rng_load_template(
-                local_state(), metadata, 0, 0, (1, 1, dp_cp.size()), dp.size() if dp_random_init else 1
+                local_state(),
+                metadata,
+                0,
+                0,
+                (1, 1, dp_cp.size()),
+                dp.size() if dp_random_init else 1,
             )
             assert template is not None
             state = {'rng_state': template}
@@ -152,7 +159,9 @@ def test_fsdp_rng_skips_resharded_grid():
     assert checkpointing._fsdp_rng_load_template(state, legacy, 0, 0, (1, 2, 4), 4) is None
 
 
-@pytest.mark.parametrize('field', ['context_parallel_size', 'expert_model_parallel_size', 'world_size'])
+@pytest.mark.parametrize(
+    'field', ['context_parallel_size', 'expert_model_parallel_size', 'world_size']
+)
 def test_fsdp_rng_checks_saved_topology(field):
     current = SimpleNamespace(context_parallel_size=2, expert_model_parallel_size=2)
     saved_args = SimpleNamespace(world_size=4)

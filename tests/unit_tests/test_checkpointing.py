@@ -1033,6 +1033,29 @@ def test_load_base_checkpoint(
     assert ckpt_type == expected_ckpt_type
 
 
+@pytest.mark.parametrize("with_args", [False, True])
+def test_fsdp_checkpoint_metadata_with_optional_cli_args(
+    init_model_parallel, tmp_path_dist_ckpt, with_args
+):
+    """Native recipes omit the CLI namespace, while older checkpoints still expose it."""
+    metadata = {"iteration": 1, "checkpoint_version": 3.1}
+    if with_args:
+        metadata["args"] = SimpleNamespace(hidden_size=128)
+    with TempNamedDir(tmp_path_dist_ckpt / "fsdp_metadata") as load_dir:
+        torch.distributed.checkpoint.save(
+            {**metadata, "model": {"weight": torch.ones(1)}},
+            checkpoint_id=load_dir / "iter_0000001",
+        )
+        state, _, _, kind = _load_base_checkpoint(
+            load_dir,
+            rank0=True,
+            use_megatron_fsdp=True,
+            checkpoint=CheckpointConfig(ckpt_format="fsdp_dtensor", ckpt_step=1),
+        )
+    assert kind == CheckpointType.FSDP_DTENSOR
+    assert state == metadata
+
+
 @pytest.mark.parametrize("ckpt_format", ["torch", "torch_dcp", "fsdp_dtensor"])
 @pytest.mark.parametrize("iteration", [0, 123])
 def test_save_checkpoint(
