@@ -4279,6 +4279,16 @@ class TransformerConfig(ModelParallelConfig):
                 "Dense MLP GLU interleave is not supported with GTP weight sharding. "
                 "Disable dense MLP GLU interleave or GTP weight sharding."
             )
+        if (
+            self.gated_linear_unit
+            and self.moe_mlp_glu_interleave_size is not None
+            and self.transformer_impl == "inference_optimized"
+        ):
+            raise ValueError(
+                "moe_mlp_glu_interleave_size is not supported with transformer_impl="
+                "'inference_optimized': its inference kernels read the expert FC1 gate and up "
+                "rows as halves, not as interleaved blocks. Set moe_mlp_glu_interleave_size=None."
+            )
         if self.gated_linear_unit and self.moe_mlp_glu_interleave_size is not None:
             assert self.expert_gtp_weight_remat_size == 1, (
                 "Routed expert GLU interleave is not supported with GTP weight sharding. "
