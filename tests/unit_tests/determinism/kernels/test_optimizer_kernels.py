@@ -74,6 +74,9 @@ class TestGradNormAndClip:
     def test_get_grad_norm_fp32_replays(self, norm_type):
         seeded()
         grads = _grads()
+        if norm_type == float("inf"):
+            # Shards with no elements contribute zero even when adjacent to real shards.
+            grads = [grads[0].new_empty(0), *grads, grads[-1].new_empty(0)]
 
         def fn(*grads):
             return torch.tensor(
