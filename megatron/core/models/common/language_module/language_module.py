@@ -7,6 +7,7 @@ from typing import Optional, Tuple, Union
 import torch
 from torch import Tensor
 
+from megatron.core.config_logger import has_config_logger_enabled
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.inference.utils import lm_head_can_emit
 from megatron.core.models.backends import backend_slot, get_backend_from_config
@@ -246,6 +247,8 @@ class LanguageModule(MegatronModule):
             )
         elif is_observing_tensor("output_logits"):
             reason = "the output logits are being observed"
+        elif has_config_logger_enabled(self.config):
+            reason = "the config logger is recording logits"
         elif not self.config.calculate_per_token_loss and torch.is_grad_enabled():
             # The other reductions divide by counts that only the schedule has.
             reason = "calculate_per_token_loss is off"

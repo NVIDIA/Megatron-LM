@@ -24,6 +24,7 @@ from megatron.core import parallel_state as ps
 from megatron.core import tensor_parallel
 from megatron.core.extensions.transformer_engine import te_general_gemm
 from megatron.core.models.common.language_module.language_module import LanguageModule
+from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.ops.loss.backends import select_cross_entropy
 from megatron.core.tensor_parallel import layers
 from megatron.core.transformer import multi_token_prediction as mtp
@@ -501,6 +502,12 @@ def test_falls_back_when_the_configuration_is_not_covered(tp_env, monkeypatch):
     )
     assert any("NOT chunked" in m and "output layer" in m for m in messages)
 
+    # Config logger dumps full logits to disk, so the main head stays plain.
+    config.config_logger_dir = "/tmp/config_logger"
+    assert not LanguageModule.can_chunk_lm_head_loss(module, labels, mask, None, None)
+    assert any("NOT chunked" in m and "config logger" in m for m in messages)
+    config.config_logger_dir = ""
+
     # Without the per-token loss the upstream gradient depends on counts only the schedule
     # has, so training falls back; evaluation needs no gradient and may still chunk.
     config.calculate_per_token_loss = False
@@ -699,3 +706,72 @@ def test_cuda_graph_replay_matches_eager_unchunked(
         assert_matches(
             reference[2], captured[2], torch.bfloat16, f"replayed weight gradient (seed {seed})"
         )
+
+
+def test_gpt_model_postprocess_chunks_main_and_mtp_heads(tp_env, mtp_metrics):
+    """``GPTModel._postprocess`` chunks both the MTP heads and the main head."""
+    tp_size, tp_group, data_lane = tp_env
+    config = make_head_config(tp_size, False)
+    layer = _make_layer(config, *FP32, seed=400)
+    compute_loss = make_cross_entropy(tp_group)
+    hidden, labels, mask = make_batch(29 + data_lane, 1 + MTP_LAYERS, tp_size, False, FP32[0])
+
+    chunked_calls = []
+    forward_chunked_loss = layer.forward_chunked_loss
+
+    def counting_forward_chunked_loss(*args, **kwargs):
+        chunked_calls.append(1)
+        return forward_chunked_loss(*args, **kwargs)
+
+    layer.forward_chunked_loss = counting_forward_chunked_loss
+
+    model = types.SimpleNamespace(
+        config=config,
+        output_layer=layer,
+        share_embeddings_and_output_weights=False,
+        post_process=True,
+        training=True,
+        tp_group=tp_group,
+        pg_collection=types.SimpleNamespace(cp=None, dp_cp=object()),
+        lm_head_can_emit_fp32=False,
+        _scale_logits=lambda logits: logits,
+        compute_language_model_loss=compute_loss,
+    )
+    model.can_chunk_lm_head_loss = types.MethodType(LanguageModule.can_chunk_lm_head_loss, model)
+    model.compute_chunked_lm_head_loss = types.MethodType(
+        LanguageModule.compute_chunked_lm_head_loss, model
+    )
+
+    def run(chunks: int):
+        set_lm_head_loss_chunks(config, chunks)
+        mtp_metrics.clear()
+        chunked_calls.clear()
+        layer.weight.grad = None
+        hidden.grad = None
+        loss = GPTModel._postprocess(
+            model,
+            hidden_states=hidden * 1.5,
+            input_ids=None,
+            position_ids=None,
+            labels=labels,
+            rotary_pos_emb=None,
+            rotary_pos_cos=None,
+            rotary_pos_sin=None,
+            mtp_in_postprocess=False,
+            loss_mask=mask,
+        )
+        torch.sum(loss.view(-1).float() * mask.view(-1)).backward()
+        return (
+            (loss.detach().clone(), hidden.grad.clone(), layer.weight.grad.clone()),
+            len(chunked_calls),
+        )
+
+    reference, reference_calls = run(1)
+    result, result_calls = run(4)
+
+    assert reference_calls == 0
+    assert result_calls == 1 + MTP_LAYERS
+    assert layers.LinearCrossEntropyChunked.checks_left == 8 - (1 + MTP_LAYERS)
+    assert_matches(reference[0], result[0], torch.float32, "GPT main loss")
+    assert_matches(reference[1], result[1], torch.float32, "GPT input gradient")
+    assert_matches(reference[2], result[2], torch.float32, "GPT weight gradient")
