@@ -41,7 +41,7 @@ def mesh_axis_index(mesh: DeviceMesh, axis: MeshAxis) -> int:
 
 
 @functools.cache
-def _barrier_channels(shape: tuple[int, ...]) -> tuple[int, ...]:
+def _barrier_channels(mesh_shape: tuple[int, ...]) -> tuple[int, ...]:
     """Assign each mesh axis a symmetric-memory barrier channel with disjoint signal slots.
 
     All process groups that rendezvous on the same symmetric-memory buffer share one
@@ -51,14 +51,14 @@ def _barrier_channels(shape: tuple[int, ...]) -> tuple[int, ...]:
     channels ``(0, 2, 2)``, slots ``[0, 2)``, ``[2, 3)``, ``[4, 6)``).
     """
     channels, start = [], 0
-    for size in shape:
-        channel = math.ceil(start / size)
+    for dim_size in mesh_shape:
+        channel = math.ceil(start / dim_size)
         channels.append(channel)
-        start = (channel + 1) * size
+        start = (channel + 1) * dim_size
     return tuple(channels)
 
 
-def barrier_channel(mesh: DeviceMesh, axis: MeshAxis) -> int:
+def barrier_channel(mesh: DeviceMesh, axis: int) -> int:
     """Symmetric-memory barrier channel of ``axis``; see ``_barrier_channels``."""
     return _barrier_channels(tuple(mesh.shape))[mesh_axis_index(mesh, axis)]
 
