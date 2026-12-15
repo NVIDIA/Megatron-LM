@@ -98,8 +98,9 @@ fi
 
 # Exit earlier to leave time for properly saving checkpoint
 if [[ "${IS_RECIPE_TEST:-false}" == "true" ]]; then
-    # Native recipe: --recipe module:function, optionally --forward-step module:function,
-    # then each MODEL_ARGS entry as one dotted KEY=VALUE config override argument.
+    # Native recipe: --recipe module:function, then each MODEL_ARGS entry as one dotted
+    # KEY=VALUE config override argument. The recipe names its forward step in
+    # cfg.forward_step; a forward_step MODEL_ARGS entry replaces it.
     PARAMS=()
     RECIPE=$(/usr/local/bin/yq '.RECIPE // ""' "$TRAINING_PARAMS_PATH")
     if [[ -z "$RECIPE" ]]; then
@@ -107,10 +108,6 @@ if [[ "${IS_RECIPE_TEST:-false}" == "true" ]]; then
         exit 1
     fi
     TRAINING_PARAMS_ARRAY=(--recipe "$RECIPE")
-    FORWARD_STEP=$(/usr/local/bin/yq '.FORWARD_STEP // ""' "$TRAINING_PARAMS_PATH")
-    if [[ -n "$FORWARD_STEP" ]]; then
-        TRAINING_PARAMS_ARRAY+=(--forward-step "$FORWARD_STEP")
-    fi
     OVERRIDES=$(/usr/local/bin/yq '... comments="" | .MODEL_ARGS | to_entries | .[] | .key + "=" + (.value | tostring)' "$TRAINING_PARAMS_PATH")
     while IFS= read -r OVERRIDE; do
         if [[ -n "$OVERRIDE" ]]; then

@@ -8,9 +8,7 @@ ENV_VARS:
   CUBLAS_WORKSPACE_CONFIG: :4096:8
   HF_HUB_OFFLINE: 1
 TEST_TYPE: regular
-RECIPE: megatron.bridge.recipes.llama:llama3_8b_pretrain_config
-# AutoBridge builds a BridgeGPTModelConfig, which run_recipe.py would otherwise send to the VLM step.
-FORWARD_STEP: megatron.training.forward_steps.llm_step:forward_step
+RECIPE: megatron.bridge.models.llama.recipes.h100.llama:llama3_8b_pretrain_config
 MODEL_ARGS:
   model.transformer.num_layers: 2
   model.transformer.max_seq_length_per_sample: 1024

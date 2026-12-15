@@ -99,8 +99,8 @@ ROOT_DIR=$(realpath $SCRIPT_DIR/../../../)
 IS_NEMO_TEST=$([[ $(echo "$TRAINING_SCRIPT_PATH" | tr '[:upper:]' '[:lower:]') == *nemo* ]] && echo "true" || echo "false")
 export IS_NEMO_TEST
 
-# Native recipe tests run scripts/run_recipe.py with a recipe and dotted KEY=VALUE config
-# overrides instead of Megatron-LM arguments (see tests/test_utils/recipes/h100/native-recipes.yaml).
+# Native recipe tests run examples/bridge/recipes/run_recipe.py with a recipe and dotted KEY=VALUE
+# config overrides instead of Megatron-LM arguments (see tests/test_utils/recipes/h100/native-recipes.yaml).
 IS_RECIPE_TEST=$([[ $(basename "$TRAINING_SCRIPT_PATH") == "run_recipe.py" ]] && echo "true" || echo "false")
 export IS_RECIPE_TEST
 if [[ "$IS_RECIPE_TEST" == "true" && ("$MODE" != "pretraining" || "$TEST_TYPE" != "regular") ]]; then
