@@ -23,6 +23,8 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 from tests.unit_tests.test_utilities import Utils
 
+pytestmark = pytest.mark.single_rank
+
 _SKIP_REASON = "TEFusedMLPWithGroupedLinear requires Transformer Engine >= 2.14.0"
 _SKIP = not HAVE_TE or not is_te_min_version("2.14.0")
 _SKIP_NO_GROUPED_CLASS = TEFusedMLPWithGroupedLinear is None

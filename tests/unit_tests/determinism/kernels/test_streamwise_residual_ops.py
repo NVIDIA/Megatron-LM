@@ -12,10 +12,13 @@ from tests.unit_tests.determinism.kernels.harness import (
     seeded,
 )
 
-pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and streamwise_residual_ops.HAVE_STREAMWISE_TRITON),
-    reason="needs a GPU and Triton",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        not (torch.cuda.is_available() and streamwise_residual_ops.HAVE_STREAMWISE_TRITON),
+        reason="needs a GPU and Triton",
+    ),
+    pytest.mark.single_rank,
+]
 
 
 def _padded_controller_logits(values: tuple[float, ...]) -> torch.Tensor:

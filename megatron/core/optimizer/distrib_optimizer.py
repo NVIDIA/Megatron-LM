@@ -7,13 +7,14 @@ import itertools
 import logging
 import re
 from collections import ChainMap, defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from logging import getLogger
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.functional
 
+from megatron.core.fusions.fused_float_upcast import upcast_storage_range_to_fp32
 from megatron.core.utils import get_model_config, log_single_rank
 
 from ..dist_checkpointing.optimizer import KEEP_VARS_HINT
@@ -64,8 +65,13 @@ from ..fp8_utils import (
     quantize_param_shard,
 )
 from ..full_cuda_graph import FullIterationGradCopy
-from ..transformer.fsdp_dtensor_checkpoint import handle_experts_in_state_dict
+from ..transformer.fsdp_dtensor_checkpoint import (
+    get_pp_global_layer_prefixes,
+    handle_experts_in_state_dict,
+    rename_pp_layer_keys,
+)
 from ..transformer.module import MegatronModule
+from . import rounding
 from .grad_scaler import MegatronGradScaler
 from .optimizer import (
     MixedPrecisionOptimizer,
@@ -77,6 +83,7 @@ from .optimizer import (
 )
 from .optimizer_config import OptimizerConfig
 from .param_layout import FullParamLayout, PerBufferParamLayout, pad_bucket_end, pad_param_start
+from .param_norm_constraints import ParamNormCheck, ParamNormPlan, get_param_norm_recipe
 
 logger = getLogger(__name__)
 
@@ -143,45 +150,6 @@ def _is_trailing_padding_only_shard(
 ) -> bool:
     """Whether a DP-local bucket shard starts after the checkpointed buffer payload."""
     return data_parallel_rank * gbuf_local_numel >= gbuf_world_numel_unpadded
-
-
-def _add_row_square_sums(
-    row_sums: torch.Tensor, values: torch.Tensor, start: int, row_width: int
-) -> None:
-    """Add the squares of a contiguous flat range of a row-major matrix to its row sums.
-
-    ``values`` holds flat elements ``[start, start + values.numel())``. A DP shard can begin
-    and end inside a row, so the range splits into a partial head row, whole rows and a
-    partial tail row. Plain reductions keep the result bit-exact, unlike an atomic scatter.
-    """
-    row = start // row_width
-    position = 0
-    offset = start % row_width
-    if offset:
-        head = min(row_width - offset, values.numel())
-        row_sums[row] += values[:head].square().sum()
-        position = head
-        row += 1
-    num_full_rows = (values.numel() - position) // row_width
-    if num_full_rows:
-        full_end = position + num_full_rows * row_width
-        row_sums[row : row + num_full_rows] += (
-            values[position:full_end].view(num_full_rows, row_width).square().sum(dim=1)
-        )
-        position = full_end
-        row += num_full_rows
-    if position < values.numel():
-        row_sums[row] += values[position:].square().sum()
-
-
-@dataclass
-class _EmbeddingMinNormState:
-    """Invariant layout and reusable workspace for one input embedding."""
-
-    model_param: torch.nn.Parameter
-    row_width: int
-    num_rows: int
-    row_sums: torch.Tensor
 
 
 class Range:
@@ -827,6 +795,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         data_parallel_group_gloo: Optional[torch.distributed.ProcessGroup],
         data_parallel_group_idx: int,
         distributed_optimizer_instance_id: int,
+        param_norm_check: Optional[ParamNormCheck] = None,
     ):
         """Initializes the distributed optimizer for FP16, BF16, and FP32.
 
@@ -858,6 +827,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 used by distributed checkpointing logic.
             distributed_optimizer_instance_id (int): Unique identifier for the
                 distributed optimizer instance.
+            param_norm_check (ParamNormCheck, optional): Receives local plan setup errors so
+                get_megatron_optimizer can raise them on every construction peer. Direct callers
+                receive binding errors immediately and must supply matching configs, parameter
+                groups and buffers on DP peers.
         """
 
         if has_config_logger_enabled(config):
@@ -870,6 +843,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             assert self.ddp_config == model_chunk.ddp_config
         _check_reuse_grad_buf_config(self.ddp_config, config)
         self.distributed_optimizer_instance_id = distributed_optimizer_instance_id
+        self._param_norm_plan = None
         # Retained only between loading-template creation and load_state_dict().
         self._checkpoint_version_for_load = None
 
@@ -890,7 +864,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         self.is_stub_optimizer = False
         if self.ddp_config.use_megatron_fsdp:
-            if config.embedding_min_norm is not None:
+            if get_param_norm_recipe(config) is not None:
                 raise ValueError("embedding_min_norm is not supported with Megatron FSDP")
             # Megatron-FSDP will manage optimizer weights and gradients.
             return
@@ -946,28 +920,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.gbuf_ranges.append(self._build_gbuf_range_map(buffer))
         self.model_param_gbuf_map = self._build_model_param_gbuf_map(self.gbuf_ranges)
 
-        self._word_embedding_params = []
-        self._embedding_min_norm_stats = None
-        if config.embedding_min_norm is not None:
-            if config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-                raise ValueError(
-                    "embedding_min_norm requires optimizer-managed FP32 master parameters"
-                )
-            optimized_params = {
-                param
-                for param_group in self.optimizer.param_groups
-                for param in param_group["params"]
-            }
-            seen_params = set()
-            for buffer in self.buffers:
-                for param in buffer.params:
-                    if (
-                        getattr(param, "is_word_embedding_parameter", False)
-                        and param in optimized_params
-                        and param not in seen_params
-                    ):
-                        seen_params.add(param)
-                        self._word_embedding_params.append(param)
+        self._configure_param_norm_constraints(param_norm_check)
 
         # Add main_param field to each parameter. We will use this fp32 copy to compute
         # the param norm.
@@ -1006,8 +959,6 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
 
-        self._embedding_min_norm_states = self._build_embedding_min_norm_states()
-
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
         Given a model param, get the index sub-range of the param that this
@@ -1018,113 +969,54 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         param_range_map = gbuf_range_map["param_map"][param]
         return param_range_map
 
-    def _build_embedding_min_norm_states(self) -> List[_EmbeddingMinNormState]:
-        """Cache embedding layouts and reduction workspaces shared by optimizer steps."""
-        states = []
-        for model_param in self._word_embedding_params:
-            if model_param.ndim != 2:
-                raise ValueError("embedding_min_norm requires a two-dimensional embedding weight")
+    def _local_param_range(self, param: torch.nn.Parameter) -> Tuple[int, int]:
+        """Return this rank's flat [start, end) within a model parameter, or (0, 0) if none."""
+        if param not in self.model_param_gbuf_map:
+            return 0, 0
+        param_range = self._get_model_param_range_map(param)["param"]
+        return param_range.start, param_range.end
 
-            row_width = model_param.shape[1]
-            padding_numel = tensor_parallel.gtp_local_pad_zero_count(
-                model_param, 0, model_param.numel()
-            )
-            if padding_numel % row_width != 0:
-                raise RuntimeError("GTP embedding padding must contain complete rows")
-            num_rows = model_param.shape[0] - padding_numel // row_width
-            if num_rows > 0:
-                states.append(
-                    _EmbeddingMinNormState(
-                        model_param=model_param,
-                        row_width=row_width,
-                        num_rows=num_rows,
-                        row_sums=torch.zeros(
-                            num_rows, dtype=torch.float32, device=model_param.device
-                        ),
+    def _configure_param_norm_constraints(self, param_norm_check: Optional[ParamNormCheck]) -> None:
+        """Build the local plan and report setup errors to the factory check, if supplied."""
+        recipe = get_param_norm_recipe(self.config)
+        if recipe is not None:
+            try:
+                if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+                    raise ValueError(
+                        "embedding_min_norm requires optimizer-managed FP32 master parameters"
                     )
+                buffered = {param for buffer in self.buffers for param in buffer.params}
+                owned = [
+                    p
+                    for group in self.optimizer.param_groups
+                    for p in group["params"]
+                    if p in buffered
+                ]
+                self._param_norm_plan = ParamNormPlan.build(
+                    recipe,
+                    self.model_chunks,
+                    owned,
+                    local_range=self._local_param_range,
+                    data_parallel_group=self.data_parallel_group,
+                    report_metrics=self.distributed_optimizer_instance_id == 0,
                 )
-        return states
+            except Exception as error:  # Peers wait for this rank in the factory's check.
+                if param_norm_check is None:
+                    raise
+                param_norm_check.record_error(error)
 
     @torch.no_grad()
     def _post_optimizer_step(self) -> None:
-        """Rescale sub-threshold input-embedding rows to twice the configured threshold."""
-        min_norm = self.config.embedding_min_norm
-        if min_norm is None:
-            return
-
-        target_norm = 2.0 * min_norm
-        for state in self._embedding_min_norm_states:
-            model_param = state.model_param
-            row_width = state.row_width
-            num_rows = state.num_rows
-            row_sums = state.row_sums
-            row_sums.zero_()
-            main_param = None
-            row_indices = None
-
-            # A DP rank may own no part of this embedding, but must still enter the collective.
-            if model_param in self.model_param_gbuf_map:
-                param_range = self._get_model_param_range_map(model_param)["param"]
-                valid_end = min(param_range.end, num_rows * row_width)
-                valid_numel = max(0, valid_end - param_range.start)
-                if valid_numel > 0:
-                    if model_param.dtype in (torch.float16, torch.bfloat16):
-                        if model_param.main_param is None:
-                            raise RuntimeError(
-                                "embedding_min_norm could not find this rank's FP32 master shard"
-                            )
-                        main_param = model_param.main_param[:valid_numel]
-                    elif model_param.dtype == torch.float32:
-                        main_param = model_param.view(-1)[
-                            param_range.start : param_range.start + valid_numel
-                        ]
-                    else:
-                        raise TypeError(
-                            "embedding_min_norm requires an FP32, FP16, or BF16 embedding weight"
-                        )
-                    row_indices = torch.arange(
-                        param_range.start, valid_end, dtype=torch.int64, device=main_param.device
-                    ).div_(row_width, rounding_mode="floor")
-                    _add_row_square_sums(row_sums, main_param, param_range.start, row_width)
-
-            torch.distributed.all_reduce(row_sums, group=self.data_parallel_group)
-
-            row_norms = row_sums.sqrt()
-            rows_to_scale = (row_norms > 0.0) & (row_norms < min_norm)
-            row_scales = torch.where(
-                rows_to_scale,
-                target_norm / row_norms.clamp_min(torch.finfo(row_norms.dtype).tiny),
-                1.0,
-            )
-            # Tied copies on other pipeline stages get the same transform but are not
-            # counted again, so the statistics describe the logical input table.
-            if (
-                self.data_parallel_group.rank() == 0
-                and self.distributed_optimizer_instance_id == 0
-                and not getattr(model_param, "shared", False)
-            ):
-                if self._embedding_min_norm_stats is None:
-                    # Rows scaled, rows checked, squared norm delta, exact-zero rows.
-                    self._embedding_min_norm_stats = torch.zeros(
-                        4, dtype=torch.float64, device=row_norms.device
-                    )
-                stats = self._embedding_min_norm_stats
-                stats[0].add_(rows_to_scale.sum())
-                stats[1].add_(num_rows)
-                norm_delta = torch.where(rows_to_scale, target_norm - row_norms, 0.0)
-                stats[2].add_(norm_delta.square().sum())
-                stats[3].add_((row_norms == 0.0).sum())
-            if main_param is not None:
-                main_param.mul_(row_scales[row_indices])
+        """Apply parameter norm constraints before the updated parameters are published."""
+        if self._param_norm_plan is not None:
+            self._param_norm_plan.apply_()
 
     @torch.no_grad()
     def _consume_embedding_min_norm_stats(self) -> Optional[torch.Tensor]:
         """Return and clear ``[scaled, checked, delta squared, zero]`` interval stats."""
-        stats = getattr(self, "_embedding_min_norm_stats", None)
-        if stats is None:
+        if self._param_norm_plan is None:
             return None
-        self._embedding_min_norm_stats = None
-        return stats
+        return self._param_norm_plan.consume_stats()
 
     def get_grad_stats_parallel_group(self) -> torch.distributed.ProcessGroup:
         """
@@ -1802,11 +1694,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.optimizer.zero_grad()
 
     def _param_name(self, param: torch.nn.Parameter) -> str:
-        """Get the name of the parameter."""
+        """Get the name of the parameter.
+
+        Names use global pipeline-parallel layer and expert indices, like
+        :func:`~megatron.core.transformer.fsdp_dtensor_checkpoint.get_global_unique_param_name`,
+        so that they are unique across ranks.
+        """
         if not hasattr(self, "param_to_name"):
             name_to_param = {}
             for model_chunk in self.model_chunks:
-                _name_to_param = dict(model_chunk.named_parameters())
+                _name_to_param = rename_pp_layer_keys(
+                    dict(model_chunk.named_parameters()), get_pp_global_layer_prefixes(model_chunk)
+                )
                 common_keys = name_to_param.keys() & _name_to_param.keys()
                 if common_keys:
                     raise ValueError(
@@ -3276,9 +3175,85 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
             copy_group_grads(self.model_float16_groups, self.shard_float16_groups)
             copy_group_grads(self.model_fp32_groups, self.shard_fp32_groups)
+        elif getattr(self.config, "fused_main_grad_copy", False):
+            self._copy_model_grads_to_main_grads_by_run()
         else:
             copy_group_grads(self.model_float16_groups, self.shard_fp32_from_float16_groups)
             copy_group_grads(self.model_fp32_groups, self.shard_fp32_groups)
+
+    # Largest gap, in elements, between two gradient shards converted by one kernel.
+    _MAX_RUN_GAP = 65536
+
+    def _main_grad_copy_runs(self):
+        """Group this rank's gradient shards into runs of nearby shards of one grad buffer.
+
+        Returns a list of ``(model_param, start, end, members)``. ``start`` and ``end`` are
+        element offsets into the storage of ``model_param.main_grad``, and ``members`` lists
+        ``(shard_main_param, start, numel)`` for the shards in the run. BF16 and FP16 shards up
+        to ``_MAX_RUN_GAP`` elements apart join one run, so normally each bucket's shard is one
+        run. Other gradients form one run per parameter.
+        """
+        entries = []
+        for model_groups, shard_main_groups in (
+            (self.model_float16_groups, self.shard_fp32_from_float16_groups),
+            (self.model_fp32_groups, self.shard_fp32_groups),
+        ):
+            for model_group, shard_main_group in zip(model_groups, shard_main_groups):
+                for model_param, shard_main_param in zip(model_group, shard_main_group):
+                    param_range = self._get_model_param_range_map(model_param)["param"]
+                    assert param_range.size == shard_main_param.nelement()
+                    model_grad = model_param.main_grad
+                    assert model_grad.is_contiguous()
+                    entries.append(
+                        (
+                            model_grad.untyped_storage().data_ptr(),
+                            str(model_grad.dtype),
+                            model_grad.storage_offset() + param_range.start,
+                            param_range.size,
+                            model_param,
+                            shard_main_param,
+                        )
+                    )
+        entries.sort(key=lambda e: e[:3])
+        runs = []
+        last_key = None
+        for storage, dtype, start, numel, model_param, shard_main_param in entries:
+            groupable = model_param.main_grad.dtype in (torch.bfloat16, torch.float16)
+            if (
+                groupable
+                and last_key == (storage, dtype)
+                and 0 <= start - runs[-1][2] <= self._MAX_RUN_GAP
+            ):
+                runs[-1][2] = start + numel
+                runs[-1][3].append((shard_main_param, start, numel))
+            else:
+                runs.append([model_param, start, start + numel, [(shard_main_param, start, numel)]])
+            last_key = (storage, dtype) if groupable else None
+        return [tuple(run) for run in runs]
+
+    def _copy_model_grads_to_main_grads_by_run(self):
+        """Same FP32 main grads as ``shard_main_param.grad = shard_model_grad.float()``, with
+        one vectorized conversion per run of nearby gradient shards (see
+        ``_main_grad_copy_runs``) instead of one cast kernel per parameter. Each main grad is a
+        view of its run's FP32 tensor. The conversion is exact, so the values are identical."""
+        runs = getattr(self, "_main_grad_runs", None)
+        if runs is None or any(
+            model_param.main_grad.untyped_storage().data_ptr() != storage
+            for model_param, _, _, _, storage in runs
+        ):
+            runs = [
+                (*run, run[0].main_grad.untyped_storage().data_ptr())
+                for run in self._main_grad_copy_runs()
+            ]
+            self._main_grad_runs = runs
+        for model_param, start, end, members, _ in runs:
+            grad = model_param.main_grad
+            if grad.dtype in (torch.bfloat16, torch.float16):
+                flat = upcast_storage_range_to_fp32(grad, start, end)
+            else:
+                flat = grad.as_strided((end - start,), (1,), start).float()
+            for shard_main_param, shard_start, numel in members:
+                shard_main_param.grad = flat[shard_start - start : shard_start - start + numel]
 
     def _copy_main_params_to_model_params(self):
         """
@@ -3364,7 +3339,12 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                         # function.
                         continue
                     else:
-                        shard_model_param.data.copy_(shard_main_param)
+                        rounding.round(
+                            shard_model_param.data,
+                            shard_main_param,
+                            self.config.main_params_rounding,
+                            self.config.main_params_rounding_seed,
+                        )
 
         # Copy shard groups to model groups.
         copy_group_params(self.shard_fp32_from_float16_groups, self.model_float16_groups)
