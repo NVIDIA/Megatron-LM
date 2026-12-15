@@ -3235,10 +3235,8 @@ def load_checkpoint(
             model_config, ckpt_format=ckpt_format,
             skip_load_to_model_and_opt=skip_load_to_model_and_opt
         )
-        if not skip_load_to_model_and_opt:
-            validate_glu_dense_rows(
-                checkpoint_state, model_config, checkpoint_config=checkpoint_config
-            )
+        # FSDP2 loads tensors in place (skip_load_to_model_and_opt), so check rows before either.
+        validate_glu_dense_rows(checkpoint_state, model_config, checkpoint_config=checkpoint_config)
         # Whether the checkpoint holds optimizer state follows its saved checkpoint section (the
         # saved arguments only without one), as the optimizer load template below does.
         holds_optimizer = _saved_checkpoint_policy(

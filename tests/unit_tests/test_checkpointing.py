@@ -2046,6 +2046,46 @@ def test_the_glu_optimizer_guard_follows_the_saved_checkpoint_section(
     assert decisions == [expected]
 
 
+def test_in_place_fsdp_load_refuses_older_grouped_dense_fc1_rows(
+    init_model_parallel, monkeypatch, run_config
+):
+    """FSDP2 loads tensors in place (skip_load_to_model_and_opt) with no optimizer here, and a
+    grouped dense checkpoint saved before its FC1 rows were stored as [gate; up] holds them
+    interleaved, so a plain MLP must refuse it before any tensor is read."""
+    args = SimpleNamespace(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        world_size=1,
+        data_parallel_size=1,
+        swiglu=True,
+        use_distributed_optimizer=False,
+    )
+    saved_args = SimpleNamespace(
+        **vars(args), use_grouped_gemm_for_dense_mlp=True, use_transformer_engine_op_fuser=True
+    )
+    state = {"args": saved_args, "model": {}}  # No glu_dense_fc1_rows marker.
+    run_config.checkpoint.load = "/synthetic"
+    run_config.checkpoint.load_rng = False
+    monkeypatch.setattr(checkpointing, "get_args", lambda: args)
+    monkeypatch.setattr(checkpointing, "unwrap_model", lambda value: value)
+    monkeypatch.setattr(
+        checkpointing, "_otel_managed_span", lambda *a, **k: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        checkpointing,
+        "_load_base_checkpoint",
+        lambda *a, **k: (state, "/synthetic/iter_0000001", False, CheckpointType.GLOBAL),
+    )
+    monkeypatch.setattr(checkpointing, "_read_checkpoint_run_config", lambda *a, **k: None)
+    monkeypatch.setattr(
+        checkpointing, "_maybe_setup_gpt_to_hybrid_load", lambda *a, **k: (None, False)
+    )
+    monkeypatch.setattr(checkpointing, "validate_glu_checkpoint_backend", mock.Mock())
+
+    with pytest.raises(ValueError, match="FC1 rows interleaved"):
+        load_checkpoint([object()], None, None, skip_load_to_model_and_opt=True)
+
+
 def test_the_pretrained_fallback_makes_the_load_weights_only(
     init_model_parallel, monkeypatch, run_config
 ):
