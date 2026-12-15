@@ -103,8 +103,10 @@ class TestTensorParallelLayers:
                 return VocabParallelEmbedding(
                     128, 64, config=config, init_method=init_method_normal(0.02)
                 )
-            cls = ColumnParallelLinear if layer == "column" else RowParallelLinear
-            return cls(64, 64, config=config, init_method=init_method_normal(0.02), bias=True)
+            kwargs = dict(config=config, init_method=init_method_normal(0.02), bias=True)
+            if layer == "column":
+                return ColumnParallelLinear(64, 64, **kwargs)
+            return RowParallelLinear(64, 64, input_is_parallel=True, skip_bias_add=False, **kwargs)
 
         eager = build(False)
         with torch.no_grad():

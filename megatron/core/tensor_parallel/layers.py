@@ -346,7 +346,33 @@ class EmbeddingWithGradAccumulationFusion(torch.autograd.Function):
         return None, None
 
 
-class VocabParallelEmbedding(torch.nn.Module):
+class _TensorParallelLayer(torch.nn.Module):
+    """Local TP layers whose parameters may be materialized by Megatron-FSDP."""
+
+    def __init__(self, config: ModelParallelConfig, init_method: Callable):
+        super().__init__()
+        self.config = config
+        if getattr(config, "init_model_with_meta_device", False):
+            self._init_method = init_method
+
+    def _parameter_device(self):
+        """Device for non-CPU initialization, including checkpoint-only meta models."""
+        if getattr(self.config, "init_model_with_meta_device", False):
+            return "meta"
+        return torch.cuda.current_device()
+
+    @torch.no_grad()
+    def _reset_parameters(self):
+        """Initialize materialized parameters inside FSDP's RNG context."""
+        if not self.config.perform_initialization:
+            return
+        if self.weight is not None:
+            self._init_method(self.weight)
+        if getattr(self, "bias", None) is not None:
+            self.bias.zero_()
+
+
+class VocabParallelEmbedding(_TensorParallelLayer):
     """Embedding parallelized in the vocabulary dimension.
 
     This is mainly adapted from torch.nn.Embedding and all the default
@@ -372,7 +398,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         tp_group: Optional[torch.distributed.ProcessGroup] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
-        super(VocabParallelEmbedding, self).__init__()
+        super().__init__(config, init_method)
         # Keep the input dimensions.
         self.num_embeddings = num_embeddings
         self.embedding_dim = embedding_dim
@@ -388,7 +414,6 @@ class VocabParallelEmbedding(torch.nn.Module):
         )
         self.num_embeddings_per_partition = self.vocab_end_index - self.vocab_start_index
         self.deterministic_mode = config.deterministic_mode
-        self.config = config
 
         self.use_inference_optimized_reduce_scatter = (
             getattr(config, 'transformer_impl', None) == 'inference_optimized'
@@ -422,11 +447,7 @@ class VocabParallelEmbedding(torch.nn.Module):
                 torch.empty(
                     self.num_embeddings_per_partition,
                     self.embedding_dim,
-                    device=(
-                        "meta"
-                        if config.init_model_with_meta_device
-                        else torch.cuda.current_device()
-                    ),
+                    device=self._parameter_device(),
                     dtype=config.params_dtype,
                 )
             )
@@ -1090,7 +1111,7 @@ def linear_with_grad_accumulation_and_async_allreduce(
 linear_with_grad_accumulation_and_async_allreduce.warned = False
 
 
-class ColumnParallelLinear(torch.nn.Module):
+class ColumnParallelLinear(_TensorParallelLayer):
     """Linear layer with column parallelism.
 
     The linear layer is defined as Y = XA + b. A is parallelized along
@@ -1168,7 +1189,7 @@ class ColumnParallelLinear(torch.nn.Module):
         output_dtype: Optional[torch.dtype] = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
-        super(ColumnParallelLinear, self).__init__()
+        super().__init__(config, init_method)
 
         # Keep input parameters
         self.input_size = input_size
@@ -1180,7 +1201,6 @@ class ColumnParallelLinear(torch.nn.Module):
         self.expert_parallel = config.expert_model_parallel_size > 1
         self.embedding_activation_buffer = embedding_activation_buffer
         self.grad_output_buffer = grad_output_buffer
-        self.config = config
         self.disable_grad_reduce = disable_grad_reduce
         self.tp_group = tp_group
         self.output_dtype = output_dtype
@@ -1231,11 +1251,7 @@ class ColumnParallelLinear(torch.nn.Module):
                     torch.empty(
                         self.output_size_per_partition,
                         self.input_size,
-                        device=(
-                            "meta"
-                            if config.init_model_with_meta_device
-                            else torch.cuda.current_device()
-                        ),
+                        device=self._parameter_device(),
                         dtype=config.params_dtype,
                     )
                 )
@@ -1281,11 +1297,7 @@ class ColumnParallelLinear(torch.nn.Module):
                 self.bias = Parameter(
                     torch.empty(
                         self.output_size_per_partition,
-                        device=(
-                            "meta"
-                            if config.init_model_with_meta_device
-                            else torch.cuda.current_device()
-                        ),
+                        device=self._parameter_device(),
                         dtype=config.params_dtype,
                     )
                 )
@@ -1522,7 +1534,7 @@ class ColumnParallelLinear(torch.nn.Module):
         )
 
 
-class RowParallelLinear(torch.nn.Module):
+class RowParallelLinear(_TensorParallelLayer):
     """Linear layer with row parallelism.
 
     The linear layer is defined as Y = XA + b. A is parallelized along its first dimension and X
@@ -1576,14 +1588,13 @@ class RowParallelLinear(torch.nn.Module):
         name: str | None = None,
         pg_collection: Optional[ProcessGroupCollection] = None,
     ):
-        super(RowParallelLinear, self).__init__()
+        super().__init__(config, init_method)
 
         # Keep input parameters
         self.input_size = input_size
         self.output_size = output_size
         self.input_is_parallel = input_is_parallel
         self.skip_bias_add = skip_bias_add
-        self.config = config
         self.is_expert = is_expert
         self.expert_parallel = config.expert_model_parallel_size > 1
         self.gradient_accumulation_fusion = config.gradient_accumulation_fusion
@@ -1637,11 +1648,7 @@ class RowParallelLinear(torch.nn.Module):
                 torch.empty(
                     self.output_size,
                     self.input_size_per_partition,
-                    device=(
-                        "meta"
-                        if config.init_model_with_meta_device
-                        else torch.cuda.current_device()
-                    ),
+                    device=self._parameter_device(),
                     dtype=config.params_dtype,
                 )
             )
@@ -1686,13 +1693,7 @@ class RowParallelLinear(torch.nn.Module):
             else:
                 self.bias = Parameter(
                     torch.empty(
-                        self.output_size,
-                        device=(
-                            "meta"
-                            if config.init_model_with_meta_device
-                            else torch.cuda.current_device()
-                        ),
-                        dtype=config.params_dtype,
+                        self.output_size, device=self._parameter_device(), dtype=config.params_dtype
                     )
                 )
 
