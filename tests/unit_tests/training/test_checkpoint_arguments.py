@@ -24,6 +24,11 @@ ADDED_AFTER_SNAPSHOT = {
     "async_write_results_mp_mode": "fork",
     "custom_manager_class": None,
     "save_rng_state_per_dp_rank": False,
+    "also_save_hf_checkpoint": False,
+    "hf_source_path": None,
+    "hf_trust_remote_code": False,
+    "hf_distributed_save": False,
+    "hf_save_every_n_ranks": 1,
 }
 PROMOTED = ("dist_ckpt_workers", "override_ckpt_iteration", "ckpt_drop_redundant_extra_state")
 DEPRECATED = (

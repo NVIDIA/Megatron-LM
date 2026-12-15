@@ -961,6 +961,19 @@ def save_checkpoint(
         return_base_dir=return_base_dir,
     )
 
+    # --also-save-hf-checkpoint adds an HF export under <iter>/hf/; the native checkpoint is
+    # written as without it. A conversion save (``save`` override), a weights-free dump and an
+    # adapter-only checkpoint (the HF export would be the full model) do not export.
+    hf_save_dir = None
+    if ckpt_type == CheckpointType.GLOBAL and checkpoint.also_save_hf_checkpoint and model:
+        if adapter_key_filter is not None:
+            warn_rank_0(
+                'WARNING: --also-save-hf-checkpoint does not export adapter-only checkpoints; '
+                'skipping the HF export.'
+            )
+        elif save is None and not skip_weight_ckpt:
+            hf_save_dir = _hf_weights_dir(checkpoint_name)
+
     # Save distributed optimizer's custom parameter state.
     can_save_optim = optimizer is not None and hasattr(cfg, "optimizer")
     if (
@@ -1271,6 +1284,11 @@ def save_checkpoint(
         cp_group=cp_group,
     )
 
+    # A synchronous save exports before the barrier and the tracker update below, so the
+    # latest checkpoint always has a complete hf/ directory.
+    if hf_save_dir is not None and not checkpoint.async_save:
+        _save_hf_weights(model, hf_save_dir)
+
     start_misc = time()
     if ckpt_type != CheckpointType.LOCAL:
         if not checkpoint.async_save:
@@ -1499,6 +1517,10 @@ def save_checkpoint(
             f'  [{datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")}] scheduled '
             f'an async checkpoint save at iteration {iteration:7d} to {save_dir}'
         )
+        # The export needs collectives, so it runs here on the main thread while the native
+        # save proceeds in the background.
+        if hf_save_dir is not None:
+            _save_hf_weights(model, hf_save_dir)
 
     end_misc = time()
     logger.debug(f'rank: {rank}, takes {end_misc - start_misc} to finalize ckpt save ')
@@ -1511,6 +1533,159 @@ def save_checkpoint(
 
         if on_saved is not None:
             on_saved()
+
+
+# ----------------------------------------------------------------------------
+# HuggingFace sidecar export (--also-save-hf-checkpoint)
+# ----------------------------------------------------------------------------
+
+HF_WEIGHTS_SUBDIR = 'hf'
+
+_AUTO_BRIDGE_CACHE: dict = {}
+
+
+def _clear_auto_bridge_cache() -> None:
+    """Drop cached AutoBridge instances (tests, or several runs in one process)."""
+    _AUTO_BRIDGE_CACHE.clear()
+
+
+def _hf_weights_dir(iter_dir: str) -> str:
+    """Sub-directory of an ``iter_*`` checkpoint that holds the exported HF checkpoint."""
+    return os.path.join(iter_dir, HF_WEIGHTS_SUBDIR)
+
+
+def _recorded_hf_source(model_config) -> tuple:
+    """``(hf_model_id, hf_model_revision)`` that AutoBridge recorded on a model config."""
+    metadata = getattr(model_config, 'extra_checkpoint_metadata', None) or {}
+    if metadata.get('hf_model_id'):
+        return metadata['hf_model_id'], metadata.get('hf_model_revision')
+    hf_model_id = getattr(model_config, 'hf_model_id', None)
+    if hf_model_id:
+        return hf_model_id, getattr(model_config, 'hf_model_revision', None)
+    return None, None
+
+
+def _resolve_hf_source(cfg) -> Optional[str]:
+    """The HF model id or local path that templates the exported config and tokenizer.
+
+    First non-empty wins: ``checkpoint.hf_source_path``; the source AutoBridge recorded on the
+    model config; ``tokenizer.tokenizer_model`` (a fallback, it may name tokenizer assets only).
+    """
+    if cfg is None:
+        return None
+    if getattr(cfg.checkpoint, 'hf_source_path', None):
+        return cfg.checkpoint.hf_source_path
+    recorded_id, _ = _recorded_hf_source(getattr(cfg, 'model', None))
+    if recorded_id:
+        return recorded_id
+    return getattr(getattr(cfg, 'tokenizer', None), 'tokenizer_model', None) or None
+
+
+def _build_auto_bridge_for_save(cfg, hf_source: Optional[str] = None):
+    """Build, or fetch from the cache, the ``AutoBridge`` of the resolved HF source."""
+    from megatron.bridge.conversion.auto_bridge import AutoBridge
+
+    source = hf_source or _resolve_hf_source(cfg)
+    if not source:
+        raise ValueError(
+            '--also-save-hf-checkpoint requires an HF source to template the config and '
+            'tokenizer files. Set --hf-source-path, build the model from AutoBridge (which '
+            'records the source), or set --tokenizer-model to an HF model id.'
+        )
+    trust_remote_code = bool(cfg.checkpoint.hf_trust_remote_code)
+    text_only = getattr(cfg.model, 'hf_model_text_only', False) is True
+    # The recorded revision belongs to the recorded id only, not to an explicit override.
+    recorded_id, recorded_revision = _recorded_hf_source(cfg.model)
+    revision = recorded_revision if str(source) == str(recorded_id) else None
+    cache_key = (str(source), trust_remote_code)
+    if text_only:
+        cache_key += (text_only, revision)
+    bridge = _AUTO_BRIDGE_CACHE.get(cache_key)
+    if bridge is None:
+        kwargs = {'trust_remote_code': trust_remote_code}
+        if text_only:
+            kwargs.update(text_only=True, revision=revision)
+        bridge = AutoBridge.from_hf_pretrained(source, **kwargs)
+        _AUTO_BRIDGE_CACHE[cache_key] = bridge
+    return bridge
+
+
+def _save_hf_weights(model: list, iter_dir: str) -> None:
+    """Export the model as a HuggingFace checkpoint into ``iter_dir``.
+
+    Every rank takes part: the bridge's streaming export generator gathers the TP/PP/EP shards
+    with collectives. Rank 0 writes the safetensors shards while it consumes the generator, one
+    shard in memory at a time; the other ranks only drain it. With ``hf_distributed_save`` the
+    ranks share the writing. Runs synchronously on the calling thread, which the collectives
+    require, so it is on the save critical path even for an asynchronous native save.
+    """
+    cfg = get_run_config()
+    checkpoint = cfg.checkpoint
+    hf_source = _resolve_hf_source(cfg)
+    bridge = _build_auto_bridge_for_save(cfg, hf_source=hf_source)
+    model_bridge = bridge._model_bridge
+    if not model_bridge.SUPPORTS_HF_PRETRAINED_EXPORT:
+        raise NotImplementedError(
+            f'{type(model_bridge).__name__} does not support standalone Hugging Face '
+            'checkpoint export.'
+        )
+    state_source = getattr(getattr(bridge.hf_pretrained, 'state', None), 'source', None)
+    if state_source is None or not hasattr(state_source, 'save_generator'):
+        raise RuntimeError(
+            'The HF source does not expose a SafeTensorsStateSource; cannot save weights in '
+            "'hf' format."
+        )
+
+    distributed_save = bool(checkpoint.hf_distributed_save)
+    save_every_n_ranks = int(checkpoint.hf_save_every_n_ranks)
+    is_distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+    rank = torch.distributed.get_rank() if is_distributed else 0
+
+    if rank == 0:
+        ensure_directory_exists(iter_dir, check_parent=False)
+        logger.warning(
+            '--also-save-hf-checkpoint exports the full model synchronously on the checkpoint '
+            'save critical path. This can slow down checkpoint saving considerably and is meant '
+            'for small models or debugging. For large models, run a separate background '
+            'conversion job on the native checkpoints.'
+        )
+        logger.info(
+            'Saving HuggingFace weights to %s (hf_source=%s, distributed_save=%s, '
+            'hf_save_every_n_ranks=%s)',
+            iter_dir,
+            hf_source,
+            distributed_save,
+            save_every_n_ranks,
+        )
+    if is_distributed:
+        torch.distributed.barrier()
+
+    start = time()
+    weights = bridge.export_hf_weights(model, cpu=True, show_progress=False)
+    if distributed_save:
+        # save_generator splits the writing over the ranks, each of which also drives the
+        # generator, so this cannot be moved to a background thread.
+        state_source.save_generator(
+            weights,
+            iter_dir,
+            strict=False,
+            distributed_save=True,
+            save_every_n_ranks=save_every_n_ranks,
+        )
+        if rank == 0:
+            bridge.hf_pretrained.save_artifacts(iter_dir, original_source_path=hf_source)
+    elif rank == 0:
+        state_source.save_generator(weights, iter_dir, strict=False)
+        bridge.hf_pretrained.save_artifacts(iter_dir, original_source_path=hf_source)
+    else:
+        for _ in weights:
+            pass
+    if is_distributed:
+        torch.distributed.barrier()
+    if rank == 0:
+        logger.info(
+            'Finished HuggingFace weight save in %.2fs -> %s', time() - start, iter_dir
+        )
 
 
 def save_tokenizer_assets(
