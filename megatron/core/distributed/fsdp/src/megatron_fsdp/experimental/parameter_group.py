@@ -389,7 +389,6 @@ class FsdpParameterGroup:
         self.main_grad = None
         self.partial_grad = None
         self.pre_optimizer_main_grad = None
-        self._main_grad_is_fresh_if_grads = True
         grad_dtype = mixed_precision_policy.main_grads_dtype or parameters[0].dtype
         self.grad_comm_dtype = mixed_precision_policy.grad_comm_dtype or grad_dtype
         if not self.requires_grad:
@@ -407,6 +406,8 @@ class FsdpParameterGroup:
             dtype=grad_dtype,
             device=self.main_weight.device,
         )
+        # main_grad is uninitialized, so the first backward must overwrite it, not add to it.
+        self._main_grad_is_fresh_if_grads = False
         self.pre_optimizer_main_grad = self.main_grad.view(main_weight_placements)
 
     def _build_fsdp_parameters(
