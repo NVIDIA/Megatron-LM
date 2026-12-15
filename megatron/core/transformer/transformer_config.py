@@ -152,7 +152,7 @@ class TransformerConfig(ModelParallelConfig):
     is still computed by a single GEMM over the whole sequence, so the result is unchanged up
     to rounding and no work is repeated. With a large vocabulary the logits are the largest
     allocation of a training step and set its peak memory.
-    Applies to the hybrid model's main head and MTP heads. The gradient to the logits is
+    Applies to the GPT and hybrid models' main head and MTP heads. The gradient to the logits is
     computed during the forward pass, which needs the loss reduction to be known there, so
     this requires ``calculate_per_token_loss=True`` and, with MTP, ``mtp_loss_early_backward``
     and ``mtp_normalize_loss_by_main_tokens`` with cross entropy as the only MTP loss and
