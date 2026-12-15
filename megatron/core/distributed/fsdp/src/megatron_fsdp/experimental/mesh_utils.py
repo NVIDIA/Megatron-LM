@@ -50,11 +50,12 @@ def _barrier_channels(mesh_shape: tuple[int, ...]) -> tuple[int, ...]:
     channel whose slot range does not overlap earlier axes (e.g. ``(2, 1, 2)`` ->
     channels ``(0, 2, 2)``, slots ``[0, 2)``, ``[2, 3)``, ``[4, 6)``).
     """
-    channels, start = [], 0
+    channels, next_available_slot = [], 0
     for dim_size in mesh_shape:
-        channel = math.ceil(start / dim_size)
+        # To make sure channel * dim_size >= next_available_slot
+        channel = math.ceil(next_available_slot / dim_size)
         channels.append(channel)
-        start = (channel + 1) * dim_size
+        next_available_slot = channel * dim_size + dim_size
     return tuple(channels)
 
 
