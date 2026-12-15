@@ -105,3 +105,47 @@ def test_native_replay_checks_schedule_but_accepts_replacement_directories(monke
     checkpointing.check_checkpoint_args(
         saved_args, checkpoint_config=saved, check_training_state=False
     )
+
+
+@pytest.mark.parametrize(
+    "saved_load,should_pass",
+    [
+        ({"directory": "/orig", "format": 3, "shuffle_shards": 0}, True),
+        ({"directory": "/orig", "inputs": True, "shuffle_shards": 0}, True),
+        ({"corpus_blend": ["/orig"], "shuffle_shards": 0}, True),
+        ({"directory": "/orig", "format": 2, "shuffle_shards": 0}, False),
+        ({"directory": "/orig", "inputs": False, "shuffle_shards": 0}, False),
+    ],
+)
+def test_check_checkpoint_args_accepts_pre_format_field_v3_checkpoints(
+    monkeypatch, saved_load, should_pass
+):
+    transformer = SimpleNamespace(
+        num_layers=2,
+        hidden_size=8,
+        num_attention_heads=2,
+        gdp_num_householder=3,
+        wide_residual=None,
+        max_seq_length_per_sample=64,
+    )
+    cfg = SimpleNamespace(
+        model=SimpleNamespace(transformer=transformer, seq_length=128),
+        checkpoint=SimpleNamespace(ckpt_format="torch_dist"),
+        tokenizer=SimpleNamespace(vocab_file=None),
+        rng=SimpleNamespace(data_parallel_random_init=False),
+        offline_distillation=OfflineDistillationConfig(
+            student_load=LogitsLoadConfig(directory="/replacement", shuffle_shards=0)
+        ),
+    )
+    saved = {
+        "model": {"seq_length": 128, "transformer": dict(vars(transformer))},
+        "offline_distillation": {"student_load": saved_load},
+    }
+    monkeypatch.setattr(checkpointing, "get_args", lambda: None)
+    monkeypatch.setattr(checkpointing, "get_run_config", lambda: cfg)
+    monkeypatch.setattr(checkpointing, "get_checkpoint_version", lambda: 3.0)
+    if should_pass:
+        checkpointing.check_checkpoint_args(None, checkpoint_config=saved)
+    else:
+        with pytest.raises(AssertionError, match="logits_load_inputs"):
+            checkpointing.check_checkpoint_args(None, checkpoint_config=saved)

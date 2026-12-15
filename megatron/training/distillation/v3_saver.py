@@ -54,7 +54,10 @@ class PairedLogitsSaver(LogitsSaverHooks):
         transformer = get_run_config().model.transformer
         ce = getattr(transformer, "mtp_ce_loss_weight", 1.0) > 0
         kl = getattr(transformer, "mtp_kl_loss_weight", 0.0) > 0
-        self._mtp_outputs = self._mtp_num_layers + kl if self._mtp_num_layers and (ce or kl) else 0
+        self._configured_mtp_outputs = (
+            self._mtp_num_layers + int(kl) if self._mtp_num_layers and (ce or kl) else 0
+        )
+        self._mtp_outputs = self._configured_mtp_outputs
         # Hooks are installed before load_checkpoint restores the sample cursor.
         # Initialize the cache generation only when training is about to start.
         self._initialized = False
@@ -68,6 +71,15 @@ class PairedLogitsSaver(LogitsSaverHooks):
         self._results = self._result_manager.dict() if self._result_manager else None
         self._last_flush = None
         self._shared_buffer = None
+
+    def attach_hooks(self, model: Any) -> None:
+        """Attach output hooks and skip MTP outputs only when this stage runs MTP."""
+        super().attach_hooks(model)
+        # Under custom PP layouts, MTP can live on an earlier stage while the main
+        # output_layer runs here with mtp_process=False (see GPTModel/HybridModel.forward).
+        self._mtp_outputs = (
+            self._configured_mtp_outputs if getattr(model, "mtp_process", False) else 0
+        )
 
     def initialize(self) -> None:
         """Initialize metadata after checkpoint restoration, once per run."""
@@ -256,6 +268,16 @@ class PairedLogitsSaver(LogitsSaverHooks):
             self._iteration_records = None
         self._topp_kept_counts.clear()
 
+    def _flush_completed(self, key: str) -> bool:
+        """Whether the worker has reported a completed upload for ``key``."""
+        results = getattr(self, "_results", None)
+        if results is None:
+            return False
+        try:
+            return key in results
+        except (EOFError, OSError):
+            return False
+
     def _buffer_record(self, record: dict) -> None:
         """Keep iteration data in shared memory and only sample cursors in Python."""
         batch = record["batch"]
@@ -268,6 +290,7 @@ class PairedLogitsSaver(LogitsSaverHooks):
                     budget if budget is not None else shared_memory_budget(1),
                     failure_event=getattr(self, "_failure_event", None),
                     worker_alive=_checkpoint_worker_alive,
+                    flush_done=self._flush_completed,
                 )
             self._shared_buffer.append(batch)
         self._pending_writes[(record["start"], record["end"])] = {
@@ -292,7 +315,7 @@ class PairedLogitsSaver(LogitsSaverHooks):
                 "writer_mbs": get_args().micro_batch_size,
             }
         buffer = getattr(self, "_shared_buffer", None)
-        shared = buffer.take() if task is not None and buffer is not None else None
+        shared = buffer.take(key=task["key"]) if task is not None and buffer is not None else None
         self._last_flush = task
         return self.save_dir, shared, self._meta_bytes, task, self._results, self._failure_event
 
@@ -327,6 +350,11 @@ class PairedLogitsSaver(LogitsSaverHooks):
                 path = part_name(task["writer"])
                 Storage(root).upload_file(f"{task['directory']}/{path}", staged["local_path"])
                 part = {"path": path, **staged["index"]}
+                try:
+                    os.unlink(staged["local_path"])
+                except OSError as error:
+                    print(f"WARNING: could not remove offline KD staging file: {error}", flush=True)
+                staged = None
             results[task["key"]] = {**task, "part": part}
         except Exception:
             if staged is not None:
@@ -334,11 +362,6 @@ class PairedLogitsSaver(LogitsSaverHooks):
             if failure_event is not None:
                 failure_event.set()
             raise
-        if shared is not None:
-            try:
-                os.unlink(staged["local_path"])
-            except OSError as error:
-                print(f"WARNING: could not remove offline KD staging file: {error}", flush=True)
 
     def _publish_flush(self, start: int, end: int, reports: list[dict]) -> None:
         """Publish a replay flush's index once every writer has uploaded its part."""
@@ -389,6 +412,9 @@ class PairedLogitsSaver(LogitsSaverHooks):
                         local = self._results.pop(task["key"], None)
                         if local is None:
                             raise RuntimeError("Offline KD v3 writer exited without a report")
+                        buffer = getattr(self, "_shared_buffer", None)
+                        if buffer is not None:
+                            buffer.mark_completed(task["key"])
                 except Exception as error:
                     local = {"error": f"{type(error).__name__}: {error}"}
             leader = group is None or dist.get_rank() == src

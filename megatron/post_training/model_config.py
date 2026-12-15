@@ -264,6 +264,43 @@ _LAUNCH_SETTINGS = {
     "use_cpu_initialization": "use_cpu_initialization",
 }
 
+# Training-only or layout-coupled fields cleared when re-sharding a saved training checkpoint
+# for inference/PTQ so ModelParallelConfig/TransformerConfig.__post_init__ does not reject
+# the new layout (e.g. PP 2->1 with defer_embedding_wgrad_compute, EP 8->1 with EP overlap,
+# or TP/PP changes with stale derived shard/microbatch counts).
+_INFERENCE_TRAINING_RESETS = {
+    "defer_embedding_wgrad_compute": False,
+    "microbatch_group_size_per_vp_stage": None,
+    "gtp_weight_remat_size": 1,
+    "expert_gtp_weight_remat_size": 1,
+    "cpu_offloading": False,
+    "fine_grained_activation_offloading": False,
+    "fine_grained_offloading_buffer_size_gib": 0.0,
+    "recompute_granularity": None,
+    "recompute_method": None,
+    "recompute_num_layers": None,
+    "recompute_modules": None,
+    "moe_layer_recompute": False,
+    "distribute_saved_activations": False,
+    "residual_stream_recompute_num_layers": None,
+    "mhc_recompute_attn_cuda_graph_split": False,
+    "moe_training_matches_inference": False,
+    "overlap_moe_expert_parallel_comm": False,
+    "delay_wgrad_compute": False,
+    "overlap_dispatch_backward_with_experts_wgrad": False,
+    "ep_overlap_early_attn_memory_release": False,
+    "ep_overlap_unpaired_layer_post_process": False,
+    "moe_virtual_expert_load_balance": False,
+    "tp_comm_overlap": False,
+    "dynamic_context_parallel": False,
+    "sequence_packing_scheduler": None,
+    "pad_packed_seq_alignment": None,
+    "enable_cuda_graph": False,
+    "external_cuda_graph": False,
+    "cuda_graph_scope": None,
+    "cuda_graph_thd_max_packed_sequences": None,
+}
+
 
 def _saved_model_config(args: Namespace) -> GPTModelConfig | HybridModelConfig | None:
     """Return the model config saved with the ``--load`` checkpoint, or ``None`` if it has none.
@@ -319,7 +356,23 @@ def modelopt_inference_config_from_args(args: Namespace, *, disable_moe_grouped_
         )
         return inference_cfg_container_from_args(args, model_cfg=model_cfg)
 
-    launch = {field: getattr(args, arg) for field, arg in _LAUNCH_SETTINGS.items()}
+    launch = {**_INFERENCE_TRAINING_RESETS, "offload_modules": []}
+    for field, arg in _LAUNCH_SETTINGS.items():
+        launch[field] = getattr(args, arg)
+    for field in (
+        "microbatch_group_size_per_vp_stage",
+        "tensor_parallel_num_weight_shards",
+        "expert_tensor_parallel_num_weight_shards",
+    ):
+        launch[field] = getattr(args, field, None)
+    launch["cuda_graph_impl"] = getattr(args, "cuda_graph_impl", "none")
+    launch["cuda_graph_modules"] = list(getattr(args, "cuda_graph_modules", None) or [])
+    launch["inference_cuda_graph_scope"] = getattr(args, "inference_cuda_graph_scope", None)
+    if (
+        launch["pipeline_model_parallel_size"] > 1
+        and model_cfg.transformer.pipeline_dtype is None
+    ):
+        launch["pipeline_dtype"] = model_cfg.transformer.params_dtype
     launch["max_seq_length_per_sample"] = (
         getattr(args, "max_seq_length_per_sample", None) or args.seq_length
     )

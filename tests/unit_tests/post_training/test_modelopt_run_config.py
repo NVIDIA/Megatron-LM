@@ -145,6 +145,64 @@ def test_saved_model_config_keeps_its_architecture_at_the_launch_layout(tmp_path
     assert cfg.model.transformations.default_te_spec
 
 
+def test_saved_model_config_reshards_pp_and_clears_training_settings(tmp_path):
+    import torch
+
+    # Case 1: PP=1 checkpoint with pipeline_dtype=None and cpu_offloading=True launched at PP=2.
+    saved_pp1 = mc.modelopt_inference_config_from_args(
+        make_modelopt_test_args(num_layers=4, hidden_size=256)
+    )
+    saved_pp1.model.transformer.bf16 = True
+    saved_pp1.model.transformer.params_dtype = torch.bfloat16
+    saved_pp1.model.transformer.pipeline_dtype = None
+    saved_pp1.model.transformer.cpu_offloading = True
+    pp1_dir = tmp_path / "pp1"
+    _save_checkpoint(pp1_dir, saved_pp1)
+
+    pp2_args = make_modelopt_test_args(
+        num_layers=4, pipeline_model_parallel_size=2, world_size=2
+    )
+    pp2_args.load = str(pp1_dir)
+    cfg_pp2 = mc.modelopt_inference_config_from_args(pp2_args)
+    assert cfg_pp2.model.transformer.pipeline_model_parallel_size == 2
+    assert cfg_pp2.model.transformer.pipeline_dtype == torch.bfloat16
+    assert cfg_pp2.model.transformer.microbatch_group_size_per_vp_stage == 2
+    assert cfg_pp2.model.transformer.cpu_offloading is False
+
+    # Case 2: PP=2, TP=2 training checkpoint with training-only/derived settings launched at PP=1, TP=1.
+    saved_train = mc.modelopt_inference_config_from_args(
+        make_modelopt_test_args(num_layers=4, hidden_size=256)
+    )
+    saved_train.model.transformer.pipeline_model_parallel_size = 2
+    saved_train.model.transformer.tensor_model_parallel_size = 2
+    saved_train.model.transformer.defer_embedding_wgrad_compute = True
+    saved_train.model.transformer.gradient_accumulation_fusion = True
+    saved_train.model.transformer.microbatch_group_size_per_vp_stage = 2
+    saved_train.model.transformer.tensor_parallel_num_weight_shards = 4
+    saved_train.model.transformer.gtp_weight_remat_size = 2
+    saved_train.model.transformer.recompute_granularity = "full"
+    saved_train.model.transformer.recompute_method = "uniform"
+    saved_train.model.transformer.recompute_num_layers = 1
+    saved_train.model.transformer.distribute_saved_activations = True
+    pp2_dir = tmp_path / "pp2"
+    _save_checkpoint(pp2_dir, saved_train)
+
+    pp1_args = make_modelopt_test_args(
+        num_layers=4, pipeline_model_parallel_size=1, tensor_model_parallel_size=1
+    )
+    pp1_args.load = str(pp2_dir)
+    cfg_pp1 = mc.modelopt_inference_config_from_args(pp1_args)
+    t = cfg_pp1.model.transformer
+    assert t.pipeline_model_parallel_size == 1
+    assert t.tensor_model_parallel_size == 1
+    assert t.microbatch_group_size_per_vp_stage == 1
+    assert t.defer_embedding_wgrad_compute is False
+    assert t.gtp_weight_remat_size == 1
+    assert t.tensor_parallel_num_weight_shards == 1
+    assert t.recompute_granularity is None
+    assert t.distribute_saved_activations is False
+
+
 def test_checkpoints_without_a_saved_model_config_are_built_from_the_cli(tmp_path):
     args = make_modelopt_test_args()
     args.load = str(tmp_path)

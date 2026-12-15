@@ -1004,6 +1004,15 @@ def finish_dump() -> None:
         saver.finish()
 
 
+def close_dump() -> None:
+    """Release an active teacher saver's hooks, shared memory, and manager on failure."""
+    from .logits_saver import get_logits_saver
+
+    saver = get_logits_saver()
+    if saver is not None and hasattr(saver, "close"):
+        saver.close()
+
+
 def reset_runtime() -> None:
     """Clear replay state when Megatron is torn down or restarted in-process."""
     global _PLAN, _HYBRID_LAYOUT, _PENDING_TARGETS, _STAGED_TARGETS

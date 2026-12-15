@@ -400,6 +400,10 @@ class Qwen35VLBridge(MegatronModelBridge):
         """Open only the language tensors through the standalone Qwen3.5 text bridge."""
         config = copy.deepcopy(hf_pretrained.config.text_config)
         config.architectures = ["Qwen3_5ForCausalLM"]
+        # For VLMs, tie_word_embeddings lives on the top-level config, not text_config.
+        config.tie_word_embeddings = getattr(hf_pretrained.config, "tie_word_embeddings", False)
+        if hasattr(config, "auto_map"):
+            del config.auto_map
         kwargs = dict(hf_pretrained.init_kwargs)
         if kwargs.get("subfolder"):
             raise ValueError("Qwen3.5 text projection requires a checkpoint without subfolder.")
@@ -429,6 +433,8 @@ class Qwen35VLBridge(MegatronModelBridge):
                 include_mtp=True,
             )
         )
+        text._processor = None
+        text._image_processor = None
         text.custom_file_patterns = []
         return text
 

@@ -227,3 +227,92 @@ def test_storage_uploads_files_without_reading_them_into_bytes(tmp_path):
     local.upload_file("flush/part.arrow", str(source))
     assert Path(local.path("flush/part.arrow")).read_bytes() == source.read_bytes()
     assert not list((tmp_path / "output/flush").glob("*.tmp"))
+
+
+def test_append_stream_error_preserves_original_exception_and_cleans_segment(monkeypatch):
+    batch = _batch([0])
+    buffer = v3_buffer.SharedFlushBuffer(max_bytes=1 << 20)
+    real_new_stream = pa.ipc.new_stream
+    calls = [0]
+
+    def fail_on_write(sink, schema):
+        calls[0] += 1
+        if calls[0] == 2:  # First call sizes into MockOutputStream; second writes into /dev/shm.
+            raise RuntimeError("stream init failed")
+        return real_new_stream(sink, schema)
+
+    monkeypatch.setattr(pa.ipc, "new_stream", fail_on_write)
+    created = []
+    real_shm = v3_buffer.SharedMemory
+
+    def track_shm(*args, **kwargs):
+        seg = real_shm(*args, **kwargs)
+        created.append(seg.name)
+        return seg
+
+    monkeypatch.setattr(v3_buffer, "SharedMemory", track_shm)
+    try:
+        with pytest.raises(RuntimeError, match="stream init failed"):
+            buffer.append(batch)
+        assert len(created) == 1
+        assert not Path("/dev/shm", created[0]).exists()
+    finally:
+        buffer.close()
+
+
+def test_reap_unregisters_worker_consumed_segments(monkeypatch):
+    unregistered = []
+    real_unregister = v3_buffer._unregister_tracked
+
+    def record(name):
+        unregistered.append(name)
+        real_unregister(name)
+
+    monkeypatch.setattr(v3_buffer, "_unregister_tracked", record)
+    buffer = v3_buffer.SharedFlushBuffer(max_bytes=1 << 20)
+    try:
+        buffer.append(_batch([0]))
+        descriptor = buffer.take()
+        names = [part["name"] for part in descriptor["batches"]]
+        # Simulate another process (the async checkpoint worker) unlinking the segment.
+        for name in names:
+            os.unlink("/dev/shm/" + name)
+        buffer._reap()
+        assert unregistered == names
+    finally:
+        buffer.close()
+
+
+def test_in_flight_bound_waits_for_upload_completion_not_only_staging(tmp_path, monkeypatch):
+    monkeypatch.setattr(v3_buffer.tempfile, "tempdir", str(tmp_path))
+    batch = _batch([0, 1])
+    uploaded = set()
+    buffer = v3_buffer.SharedFlushBuffer(max_bytes=1 << 20, flush_done=lambda k: k in uploaded)
+    done = threading.Event()
+    staged_path = None
+    try:
+        buffer.append(batch)
+        first = buffer.take(key="flush-1")
+        buffer.append(batch)
+        buffer.take(key="flush-2")
+        # Staging unlinks flush-1's /dev/shm segments, freeing its byte budget,
+        # but the flush must remain counted as in-flight while its upload runs.
+        staged = v3_buffer.stage_shared_file(first, "{}")
+        staged_path = staged["local_path"]
+        producer = threading.Thread(target=lambda: (buffer.append(batch), done.set()))
+        producer.start()
+        assert not done.wait(0.25)
+        assert len(buffer.outstanding) == 2
+        uploaded.add("flush-1")
+        assert done.wait(5)
+        producer.join()
+        assert len(buffer.outstanding) == 1 and len(buffer.current) == 1
+    finally:
+        uploaded.update({"flush-1", "flush-2"})
+        for name in list(buffer.owned):
+            v3_buffer._unlink(name)
+        if "producer" in locals():
+            producer.join(5)
+        if staged_path and os.path.exists(staged_path):
+            os.unlink(staged_path)
+        buffer.close()

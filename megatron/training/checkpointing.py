@@ -445,7 +445,12 @@ def check_checkpoint_args(
         if checkpoint_config is not None and "offline_distillation" in checkpoint_config:
             saved_offline = checkpoint_config.get("offline_distillation") or {}
             saved_load = saved_offline.get("student_load") or {}
-            saved_inputs = saved_load.get("format") == 3
+            saved_format = saved_load.get("format")
+            saved_inputs = (
+                saved_format == 3
+                if saved_format is not None
+                else bool(saved_load.get("inputs") or saved_load.get("corpus_blend"))
+            )
             saved_shuffle = saved_load.get("shuffle_shards")
         else:
             saved_inputs = getattr(checkpoint_args, "logits_load_inputs", False)

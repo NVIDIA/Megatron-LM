@@ -495,3 +495,133 @@ def test_v3_async_write_failure_sets_shared_event(runtime_environment, monkeypat
             event,
         )
     assert failures == [True]
+
+
+@pytest.mark.parametrize(
+    "mtp_layers,ce_weight,kl_weight,mtp_process,expected_mtp_calls",
+    [
+        (2, 1.0, 0.0, True, 2),
+        (2, 1.0, 0.5, True, 3),
+        (2, 0.0, 0.0, True, 0),
+        (2, 1.0, 0.5, False, 0),
+    ],
+)
+def test_attach_hooks_skips_mtp_outputs_only_when_stage_runs_mtp(
+    runtime_environment,
+    monkeypatch,
+    tmp_path,
+    mtp_layers,
+    ce_weight,
+    kl_weight,
+    mtp_process,
+    expected_mtp_calls,
+):
+    from megatron.core import parallel_state
+    from megatron.training import global_vars
+
+    args = runtime_environment
+    args.global_batch_size = 2
+    monkeypatch.setattr(v3_saver, "get_num_microbatches", lambda: 1)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_group", lambda: None)
+    monkeypatch.setattr(parallel_state, "get_tensor_model_parallel_src_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_context_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_context_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(parallel_state, "get_context_parallel_group", lambda: None)
+    monkeypatch.setattr(parallel_state, "get_data_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parallel_state, "get_data_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(dist, "get_global_rank", lambda group, rank: 0)
+    monkeypatch.setattr(logits_saver, "compute_dataset_hash", lambda cfg: ("h", {}))
+    monkeypatch.setattr(logits_saver, "is_packed_sequence_run", lambda data: False)
+    fake_manager = lambda: types.SimpleNamespace(
+        Event=lambda: types.SimpleNamespace(is_set=lambda: False, set=lambda: None),
+        dict=dict,
+        shutdown=lambda: None,
+    )
+    monkeypatch.setattr(logits_saver.mp, "Manager", fake_manager)
+    monkeypatch.setattr(v3_saver.mp, "Manager", fake_manager)
+
+    run_cfg = types.SimpleNamespace(
+        train=types.SimpleNamespace(
+            micro_batch_size=2, global_batch_size=2, freeze_all_layers=False
+        ),
+        model=types.SimpleNamespace(
+            transformer=types.SimpleNamespace(
+                mtp_num_layers=mtp_layers,
+                mtp_ce_loss_weight=ce_weight,
+                mtp_kl_loss_weight=kl_weight,
+            )
+        ),
+        data=types.SimpleNamespace(),
+    )
+    monkeypatch.setattr(global_vars, "get_run_config", lambda: run_cfg)
+    monkeypatch.setattr(logits_saver, "get_run_config", lambda: run_cfg)
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.output_layer = torch.nn.Identity()
+            self.mtp_process = mtp_process
+
+    saver = v3_saver.PairedLogitsSaver(save_dir=str(tmp_path), k=1)
+    try:
+        model = _DummyModel()
+        model.train()
+        saver.attach_hooks(model)
+        assert saver._mtp_outputs == expected_mtp_calls
+        saver._initialized = True
+        saver.metadata_dict = {"contract": {"attention_mode": "causal"}}
+        saver._real_vocab_size = 1 << 17
+        saver._process_single_microbatch = lambda logits: (
+            logits.half(),
+            logits.long(),
+            torch.zeros(logits.shape[:2]),
+        )
+        source = inputs([0, 1])
+        saver.begin_attempt()
+        saver.capture(source)
+        for _ in range(expected_mtp_calls):
+            model.output_layer(torch.zeros_like(source["tokens"].T.unsqueeze(-1)))
+        model.output_layer(source["tokens"].T.unsqueeze(-1))
+        batch = saver._iteration_records["batch"]
+        saver.commit_attempt()
+        _, indices, _ = batch_targets(batch)
+        restored, _ = arrow.decode_block(batch.select(list(arrow.INPUT_COLUMNS)))
+        assert torch.equal(
+            restored["tokens"].long()[restored["loss_mask"] != 0], indices.squeeze(-1)
+        )
+    finally:
+        saver.close()
+        logits_saver._ACTIVE_LOGITS_SAVER = None
+
+
+@pytest.mark.parametrize(
+    "queue,expected",
+    [
+        (None, True),
+        (types.SimpleNamespace(persistent_caller=None), True),
+        (types.SimpleNamespace(persistent_caller=types.SimpleNamespace(process=None)), True),
+        (
+            types.SimpleNamespace(
+                persistent_caller=types.SimpleNamespace(
+                    process=types.SimpleNamespace(is_alive=lambda: True)
+                )
+            ),
+            True,
+        ),
+        (
+            types.SimpleNamespace(
+                persistent_caller=types.SimpleNamespace(
+                    process=types.SimpleNamespace(is_alive=lambda: False)
+                )
+            ),
+            False,
+        ),
+    ],
+)
+def test_checkpoint_worker_alive_inspects_persistent_caller(monkeypatch, queue, expected):
+    from megatron.training import async_utils
+
+    monkeypatch.setattr(async_utils, "_async_calls_queue", queue)
+    assert v3_saver._checkpoint_worker_alive() is expected
