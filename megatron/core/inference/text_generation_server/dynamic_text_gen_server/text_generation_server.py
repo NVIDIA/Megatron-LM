@@ -427,8 +427,9 @@ def start_text_gen_server(
         sock: A socket the caller already bound, used only to fix the port.
             Replicas bind that port themselves, so it is closed here rather than
             shared with them.
-        chat_template: Chat template to apply, as a file path or an inline
-            template string. None falls back to the tokenizer's own template.
+        chat_template: Chat template text to apply. None falls back to the
+            tokenizer's own template. A ``--chat-template`` value, which may name
+            a file, is resolved to its text with ``load_chat_template`` first.
         max_inflight_requests: Per replica, the most HTTP requests handled at
             once. Requests beyond it get 503. The default (2**20) is far above any
             realistic load and only bounds the worst case. None leaves it unlimited.

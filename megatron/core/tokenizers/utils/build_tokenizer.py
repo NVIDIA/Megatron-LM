@@ -2,6 +2,8 @@
 
 import logging
 import math
+import os
+from typing import Optional
 
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.tokenizers import MegatronTokenizer
@@ -22,6 +24,30 @@ SUPPORTED_TOKENIZERS = [
 ]
 
 logger = logging.getLogger(__name__)
+
+
+def load_chat_template(chat_template: Optional[str]) -> Optional[str]:
+    """Resolve a ``--chat-template`` value into the template text.
+
+    A value that names an existing file is read from that file. Any other value is the
+    inline Jinja template itself, so it must contain Jinja markup ('{', '}' or a newline):
+    one without markup is almost certainly a mistyped path, and installing it as the
+    template would make that text the whole prompt of every conversation.
+
+    Raises:
+        ValueError: the value names no file and has no Jinja markup.
+    """
+    if chat_template is None:
+        return None
+    if os.path.isfile(chat_template):
+        with open(chat_template) as f:
+            return f.read()
+    if not any(c in chat_template for c in "{}\n"):
+        raise ValueError(
+            f"Chat template {chat_template!r} is not an existing file and has no Jinja markup "
+            "('{', '}' or a newline), so it is neither a template path nor an inline template."
+        )
+    return chat_template
 
 
 def build_tokenizer(args, **kwargs):
@@ -52,14 +78,14 @@ def build_tokenizer(args, **kwargs):
     elif args.tokenizer_type in SP_TOKENIZERS:
         tokenizer_library = 'sentencepiece'
         tokenizer_path = args.tokenizer_model
-        kwargs['chat_template'] = args.chat_template
+        kwargs['chat_template'] = load_chat_template(args.chat_template)
         kwargs['ignore_extra_whitespaces'] = args.tokenizer_sentencepiece_ignore_extra_whitespaces
         kwargs['legacy'] = args.tokenizer_sentencepiece_legacy
         kwargs['special_tokens'] = args.special_tokens
     elif args.tokenizer_type == 'TikTokenizer':
         tokenizer_library = 'tiktoken'
         tokenizer_path = args.tokenizer_model
-        kwargs['chat_template'] = args.chat_template
+        kwargs['chat_template'] = load_chat_template(args.chat_template)
         if args.tiktoken_pattern:
             kwargs['pattern'] = args.tiktoken_pattern
         if args.vocab_size:
@@ -69,7 +95,7 @@ def build_tokenizer(args, **kwargs):
     elif args.tokenizer_type == 'HuggingFaceTokenizer':
         tokenizer_library = 'huggingface'
         tokenizer_path = args.tokenizer_model
-        kwargs['chat_template'] = args.chat_template
+        kwargs['chat_template'] = load_chat_template(args.chat_template)
         kwargs['vocab_file'] = args.vocab_file
         kwargs['merges_file'] = args.merge_file
         kwargs['additional_special_tokens'] = args.special_tokens if args.special_tokens else []
