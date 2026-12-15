@@ -2,9 +2,19 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
-from megatron.core.inference.utils import Counter, detokenize_tokens, get_language_model
+from megatron.core.inference import utils as inference_utils
+from megatron.core.inference.utils import (
+    Counter,
+    check_flashinfer_jit_cache_installed,
+    detokenize_tokens,
+    get_language_model,
+    lm_head_can_emit,
+)
+from megatron.core.models.common.language_module.language_module import LanguageModule
+from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 
 
 class _Wrapper(torch.nn.Module):
@@ -13,6 +23,17 @@ class _Wrapper(torch.nn.Module):
     def __init__(self, language_model):
         super().__init__()
         self.language_model = language_model
+
+
+class _MXFP8Head(torch.nn.Module):
+    """Stands in for `TELMHeadColumnParallelLinear`, which emits only its input dtype."""
+
+
+def _lm_head(head_cls, params_dtype):
+    """An LM head of `head_cls` reduced to the config the predicate reads."""
+    head = object.__new__(head_cls)
+    head.config = SimpleNamespace(params_dtype=params_dtype)
+    return head
 
 
 def _tokenizer(generation_config=None):
@@ -62,3 +83,106 @@ class TestInferenceUtils:
     def test_detokenize_without_generation_config_strips_only_eod(self):
         tokenizer = _tokenizer()
         assert detokenize_tokens(tokenizer, [5, 11, 2]) == "5 11"
+
+    def test_moe_cache_follows_the_current_model(self, monkeypatch):
+        """Metadata sync and decode padding act on a replacement model, not a stale cache."""
+        from megatron.core.inference import utils as inference_utils
+        from megatron.core.transformer.moe import moe_layer as moe_layer_module
+
+        class FakeMoELayer(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self._inference_token_dispatcher = SimpleNamespace(_runs_metadata_sync=True)
+                self.token_dispatcher = SimpleNamespace(drop_and_pad=False)
+                self.router = SimpleNamespace()
+
+        class FakeModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.config = SimpleNamespace()
+                self.layers = torch.nn.ModuleList([FakeMoELayer(), FakeMoELayer()])
+
+        monkeypatch.setattr(moe_layer_module, "MoELayer", FakeMoELayer)
+        monkeypatch.setattr(inference_utils, "moe_layer_cache", None)
+        monkeypatch.setattr(inference_utils, "_moe_layer_cache_owner", None)
+        monkeypatch.setattr(inference_utils, "_moe_metadata_sync_initialized", False)
+
+        first, replacement = FakeModel(), FakeModel()
+        for model in (first, replacement):
+            inference_utils.set_moe_metadata_sync(model)
+            flags = [
+                layer._inference_token_dispatcher._runs_metadata_sync for layer in model.layers
+            ]
+            assert flags == [True, False]
+        assert inference_utils._moe_layer_cache_owner() is replacement
+        assert inference_utils.moe_layer_cache == list(replacement.layers)
+
+        inference_utils.set_decode_expert_padding(replacement, set_to=True, capacity_factor=2)
+        assert all(layer.token_dispatcher.drop_and_pad for layer in replacement.layers)
+        assert not any(layer.token_dispatcher.drop_and_pad for layer in first.layers)
+
+    @staticmethod
+    def _head_capabilities(monkeypatch, general_gemm, batch_invariant=False):
+        monkeypatch.setattr(
+            "megatron.core.extensions.transformer_engine.te_general_gemm",
+            object() if general_gemm else None,
+        )
+        monkeypatch.setattr(
+            "megatron.core.transformer.custom_layers.batch_invariant_kernels."
+            "is_batch_invariant_mode_enabled",
+            lambda: batch_invariant,
+        )
+
+    @pytest.mark.parametrize(
+        "params_dtype, head_cls, general_gemm, batch_invariant, expected",
+        [
+            (torch.bfloat16, ColumnParallelLinear, True, False, True),  # general_gemm emits fp32
+            (torch.float32, ColumnParallelLinear, False, False, True),  # an fp32 head needs nothing
+            (torch.bfloat16, ColumnParallelLinear, False, False, False),  # no general_gemm
+            (torch.bfloat16, _MXFP8Head, True, False, False),  # MXFP8 head emits its input dtype
+            (torch.bfloat16, ColumnParallelLinear, True, True, False),  # BI keeps training's bf16
+            (torch.float32, ColumnParallelLinear, False, True, True),  # fp32 short-circuit under BI
+        ],
+    )
+    def test_lm_head_can_emit_fp32(
+        self, monkeypatch, params_dtype, head_cls, general_gemm, batch_invariant, expected
+    ):
+        """The GEMM input dtype is always available; fp32 from a half-precision head needs TE
+        general_gemm, which only the plain `ColumnParallelLinear` head routes through, and is
+        skipped under batch-invariant mode (whose guarantee is bitwise parity with the training
+        forward)."""
+        self._head_capabilities(monkeypatch, general_gemm, batch_invariant)
+        head = _lm_head(head_cls, params_dtype)
+        assert lm_head_can_emit(head, torch.float32) is expected
+        assert lm_head_can_emit(head, params_dtype) is True
+
+    def test_lm_head_can_emit_fp32_follows_batch_invariant_mode(self, monkeypatch):
+        """Enabling batch-invariant mode after a model's first inference step must switch the
+        head back to training's bf16 logits, so the model-level property is read live."""
+        self._head_capabilities(monkeypatch, general_gemm=True)
+        mode = {"enabled": False}
+        monkeypatch.setattr(
+            "megatron.core.transformer.custom_layers.batch_invariant_kernels."
+            "is_batch_invariant_mode_enabled",
+            lambda: mode["enabled"],
+        )
+        model = object.__new__(LanguageModule)
+        torch.nn.Module.__init__(model)
+        model.output_layer = _lm_head(ColumnParallelLinear, torch.bfloat16)
+
+        assert model.lm_head_can_emit_fp32 is True
+        mode["enabled"] = True
+        assert model.lm_head_can_emit_fp32 is False
+        mode["enabled"] = False
+        assert model.lm_head_can_emit_fp32 is True
+
+    @pytest.mark.parametrize(
+        "cuda_version, expected",
+        [("13.0", "uv sync --extra inference"), ("12.9", "whl/cu129"), (None, "is not installed")],
+    )
+    def test_flashinfer_jit_cache_missing_hint(self, monkeypatch, cuda_version, expected):
+        monkeypatch.setattr(inference_utils, "FLASHINFER_JIT_CACHE_VERSION", None)
+        monkeypatch.setattr(torch.version, "cuda", cuda_version)
+        with pytest.raises(RuntimeError, match="flashinfer-jit-cache") as excinfo:
+            check_flashinfer_jit_cache_installed()
+        assert expected in str(excinfo.value)

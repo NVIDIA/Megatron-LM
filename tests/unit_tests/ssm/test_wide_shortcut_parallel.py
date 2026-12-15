@@ -13,6 +13,7 @@ from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, validate_segment_layers
 from megatron.core.models.hybrid.hybrid_layer_specs import wide_residual_hybrid_stack_spec
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -70,6 +71,7 @@ def _build_stack(
     cp_size,
     gtp_size,
     wide_input=False,
+    boundary_layout="zigzag",
 ):
     config = TransformerConfig(
         hidden_size=_HIDDEN,
@@ -80,6 +82,7 @@ def _build_stack(
         fp32_residual_connection=fp32_residual,
         tensor_model_parallel_size=tp_size,
         context_parallel_size=cp_size,
+        global_cp_layout=boundary_layout,
         sequence_parallel=tp_size > 1,
         expert_model_parallel_size=2,
         expert_tensor_parallel_size=1,
@@ -122,8 +125,10 @@ def _build_stack(
         .to(dtype=config.params_dtype)
     )
     assert model._residual_stream_atomic_layer_pairs == ((0, 1),)
-    if cp_size > 1:
-        assert model._cp_layout_manager is not None
+    assert model.boundary_layout == config.global_cp_layout
+    # Replay keeps Mamba sequence-first; pin every arm to it so parity compares one reduction order.
+    for mixer in (module for module in model.modules() if isinstance(module, MambaMixer)):
+        mixer._use_batch_first_ssm = lambda inference_mode: False
     return model
 
 
@@ -201,15 +206,14 @@ def _run_forward_backward(module, pg_collection):
     read_count = 0
 
     def record_write(_module, _args, kwargs, output):
-        if kwargs.get("operation") == "write":
-            write_dtypes.append(output.dtype)
+        write_dtypes.append(output.dtype)
 
     def record_shortcut_read(_module, _args, _output):
         nonlocal read_count
         read_count += 1
 
     pair = module.layers[0]
-    write_handle = pair.moe_layer.residual_connection_mlp.register_forward_hook(
+    write_handle = pair.moe_layer.residual_write_mlp.register_forward_hook(
         record_write, with_kwargs=True
     )
     read_handle = pair.shortcut_residual_read.register_forward_hook(record_shortcut_read)
@@ -238,7 +242,7 @@ def _run_forward_backward(module, pg_collection):
                 assert parameter.main_grad is not None, name
                 assert torch.isfinite(parameter.main_grad).all(), name
                 gradients[name] = parameter.main_grad
-                if "residual_connection" in name or "shortcut_residual_read" in name:
+                if "residual_read" in name or "residual_write" in name:
                     assert not _is_gtp_parameter(parameter), name
                     active = parameter.main_grad.flatten()[:_STREAMS]
                     assert torch.count_nonzero(active) > 0, name
@@ -307,7 +311,7 @@ def _assert_parity(actual, expected, *, gtp=False):
     ("tp_size", "cp_size"), [(1, 1), (2, 1), (1, 2)], ids=["ep2", "tp2-ep2", "cp2-ep2"]
 )
 def test_wide_shortcut_forward_backward_matches_eager_serial(
-    compute_symbol, fp32_residual, tp_size, cp_size
+    compute_symbol, fp32_residual, tp_size, cp_size, boundary_layout="zigzag"
 ):
     if _WORLD_SIZE < 2 * tp_size * cp_size or _WORLD_SIZE % (2 * tp_size * cp_size):
         pytest.skip("Requires WORLD_SIZE divisible by 2 * TP * CP")
@@ -333,6 +337,7 @@ def test_wide_shortcut_forward_backward_matches_eager_serial(
                 tp_size=tp_size,
                 cp_size=cp_size,
                 gtp_size=1,
+                boundary_layout=boundary_layout,
             )
             if saved is None:
                 _synchronize_weights(module, pg_collection)
@@ -347,6 +352,13 @@ def test_wide_shortcut_forward_backward_matches_eager_serial(
     finally:
         torch.cuda.synchronize()
         Utils.destroy_model_parallel()
+
+
+def test_wide_mamba_shortcut_restores_contiguous_residual():
+    """CP2 mixer conversion restores the wide residual in serial, overlap and replay."""
+    test_wide_shortcut_forward_backward_matches_eager_serial(
+        Symbols.MAMBA, False, 1, 2, boundary_layout="contiguous"
+    )
 
 
 def _run_wide_shortcut_gtp_parity(compute_symbol):
