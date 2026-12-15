@@ -2013,7 +2013,10 @@ _FINISH_CALL = (
     "</tool_call>"
 )
 _REASONING_PARSERS = ["nemotron-v3-reasoning", "qwen3-coder-tool"]
+_DEEPSEEK_R1_PARSERS = ["deepseek-r1-reasoning", "qwen3-coder-tool"]
 _THINKING = {"chat_template_kwargs": {"enable_thinking": True}}
+# Qwen3's template closes an empty reasoning block in the prompt, so the reply is the answer.
+_THINKING_DISABLED = {"chat_template_kwargs": {"enable_thinking": False}}
 # Either opts the request out of reasoning-only replies: the reasoning comes back as content.
 _EXPLICIT_FALLBACKS = {
     "thinking-disabled": {"chat_template_kwargs": {"enable_thinking": False}},
@@ -2091,6 +2094,25 @@ _REAL_PARSER_ROWS = [
             id=f"reasoning-only-{label}-is-content",
         )
         for label, body in _EXPLICIT_FALLBACKS.items()
+    ),
+    # With thinking disabled, an untagged reply is the answer, and a tool call in it is parsed.
+    pytest.param(
+        "answer",
+        _DEEPSEEK_R1_PARSERS,
+        _THINKING_DISABLED,
+        _STOP,
+        {"content": "answer"},
+        "stop",
+        id="deepseek-r1-thinking-disabled-answer",
+    ),
+    pytest.param(
+        _qwen_call("execute"),
+        _DEEPSEEK_R1_PARSERS,
+        {**_THINKING_DISABLED, **_EXECUTE_TOOLS},
+        _STOP,
+        {"content": "", "tool_calls": _EXECUTE_CALL},
+        "tool_calls",
+        id="deepseek-r1-thinking-disabled-tool-call",
     ),
     pytest.param(
         "thinking</think>answer",
@@ -2207,6 +2229,26 @@ async def test_chat_real_parsers_shape_the_message(
 
 
 # --- HTTP: streaming ----------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_chat_stream_deepseek_r1_thinking_disabled_answer_is_content(monkeypatch):
+    client = ReplyingClient([completed_reply("forced", [10, 11], **_STOP)])
+    app = build_streaming_app(
+        CHAT_PATH, client, monkeypatch, parsers=_DEEPSEEK_R1_PARSERS, tokenizer=_DecodesTo("answer")
+    )
+
+    response = await app.test_client().post(
+        CHAT_PATH,
+        json={**CHAT_BODY, "max_completion_tokens": 2, "stream": True, **_THINKING_DISABLED},
+    )
+
+    assert response.status_code == 200, await response.get_data(as_text=True)
+    payloads, done = await sse_payloads(response)
+    assert done
+    deltas = [choice["delta"] for payload in payloads for choice in payload["choices"]]
+    assert "".join(delta.get("content", "") for delta in deltas) == "answer"
+    assert not any("reasoning_content" in delta for delta in deltas)
 
 
 @pytest.mark.asyncio

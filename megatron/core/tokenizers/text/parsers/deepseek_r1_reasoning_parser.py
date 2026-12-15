@@ -14,13 +14,28 @@ class DeepSeekR1ReasoningParser(BaseParser):
         unless a configured implicit end marker (such as `<tool_call>`) appears.
         Otherwise the text is split at the first reasoning boundary.
 
+        When the request disables thinking (`enable_thinking=False`) and the text has
+        neither `<think>` nor `</think>`, the whole text is content and there is no
+        reasoning: chat templates such as Qwen3's close the reasoning block in the
+        prompt, so the reply is the answer.
+
         Args:
             text (str): The text to parse.
+            chat_template_kwargs (dict, optional): The request's
+                `chat_template_kwargs`, read for `enable_thinking`.
 
         Returns:
             tuple[str, dict[str, str]]: A tuple containing the unprocessed text
             and a dictionary with the extracted reasoning content.
         """
+        chat_template_kwargs = kwargs.get("chat_template_kwargs") or {}
+        if (
+            chat_template_kwargs.get("enable_thinking") is False
+            and "<think>" not in text
+            and "</think>" not in text
+        ):
+            return text, {}
+
         # Discard anything before the first `<think>`.
         before, think_open, after = text.partition("<think>")
         remaining = after if think_open else before
