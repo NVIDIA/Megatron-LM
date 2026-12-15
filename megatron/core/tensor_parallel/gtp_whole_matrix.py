@@ -34,12 +34,6 @@ def _owned(weights) -> slice:
     return slice(group.rank() * per_rank, (group.rank() + 1) * per_rank)
 
 
-def _check_supported(weights) -> None:
-    """Check runtime storage support; layout constraints are checked in TransformerConfig."""
-    if any(getattr(weight, "_gtp_gather_quantizer", None) is None for weight in weights):
-        raise ValueError("whole_matrix requires native MXFP8 grouped expert parameters")
-
-
 @torch.no_grad()
 def initialize_whole_matrix_storage(module) -> None:
     """Replace a grouped module's initialized row shards with whole-matrix storage.
@@ -60,7 +54,8 @@ def initialize_whole_matrix_storage(module) -> None:
     from megatron.core.tensor_parallel.layers import copy_tensor_model_parallel_attributes
 
     old_weights = list(module.weight0.weight_list)
-    _check_supported(old_weights)
+    if any(getattr(weight, "_gtp_gather_quantizer", None) is None for weight in old_weights):
+        raise ValueError("whole_matrix requires native MXFP8 grouped expert parameters")
     group = old_weights[0].group
     rows, cols = old_weights[0]._unsharded_shape
     initial = []
