@@ -1,6 +1,7 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from megatron.core import parallel_state
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
@@ -128,6 +129,110 @@ def test_fsdp2_constructor_with_process_group(init_model_parallel):
     assert _is_fsdp_wrapped_module(fsdp_model.module.module.linear)
     assert _is_fsdp_wrapped_module(fsdp_model.module.module.column_parallel_linear)
     assert not _is_fsdp_wrapped_module(fsdp_model.module.module.conv)
+
+
+@pytest.mark.parametrize("recompute", [False, True])
+@pytest.mark.parametrize("shared", [False, True], ids=["separate", "shared"])
+def test_fsdp2_nested_groups_preserve_parameter_dtypes(init_model_parallel, recompute, shared):
+    """Nested declarations must shard children before assigning the parent's remainder."""
+    if not is_torch_min_version("2.4.0"):
+        pytest.skip("FSDP2 requires PyTorch >= 2.4")
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=8,
+        num_attention_heads=2,
+        gradient_accumulation_fusion=False,
+        recompute_granularity="selective" if recompute else None,
+    )
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(8, 8, bias=False, dtype=torch.bfloat16, device="cuda")
+            self.scale = torch.nn.Parameter(torch.arange(8, device="cuda").float() / 16 + 0.5)
+            with torch.no_grad():
+                self.linear.weight.copy_(
+                    (torch.arange(64, device="cuda").reshape(8, 8) % 7 - 3) / 64
+                )
+
+        def forward(self, x):
+            return self.linear(x.bfloat16()).float() * self.scale
+
+    class Model(MegatronModule):
+        def __init__(self):
+            super().__init__(config)
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            if shared:
+                self.blocks[1].linear = self.blocks[0].linear
+            self.shift = torch.nn.Parameter(torch.zeros(8, device="cuda"))
+            # Including the root must not apply fully_shard twice.
+            self._fsdp_modules = [Model, Block, torch.nn.Linear]
+
+        def forward(self, x):
+            for block in self.blocks:
+                x = checkpoint(block, x, use_reentrant=False) if recompute else block(x)
+            return x + self.shift
+
+    core = Model()
+    state_keys = tuple(core.state_dict())
+    names_and_dtypes = {name: p.dtype for name, p in core.named_parameters()}
+    model = TorchFullyShardedDataParallel(
+        config, DistributedDataParallelConfig(), core, process_group=groups.dp_cp
+    )
+    assert tuple(model.state_dict()) == state_keys
+    assert {name: p.dtype for name, p in core.named_parameters()} == names_and_dtypes
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.125)
+    for step in range(2):
+        optimizer.zero_grad(set_to_none=True)
+        reference = {
+            name: p.full_tensor().detach().double().requires_grad_()
+            for name, p in core.named_parameters()
+        }
+        x = (
+            (
+                (
+                    (torch.arange(32, device="cuda").reshape(4, 8) + groups.dp_cp.rank() + step)
+                    % 11
+                    - 5
+                )
+                / 8
+            )
+            .bfloat16()
+            .requires_grad_()
+        )
+        expected_x = x.detach().double().requires_grad_()
+        expected = expected_x
+        for index in range(2):
+            projection_index = 0 if shared else index
+            expected = (
+                torch.nn.functional.linear(
+                    expected.bfloat16().double(),
+                    reference[f"blocks.{projection_index}.linear.weight"],
+                )
+                .bfloat16()
+                .double()
+            )
+            expected = (expected * reference[f"blocks.{index}.scale"]).float().double()
+        expected = expected + reference["shift"]
+        (expected.sum() / 16).backward()
+        output = model(x)
+        (output.sum() / 16).backward()
+        torch.testing.assert_close(output.double(), expected, rtol=5e-3, atol=1e-4)
+        torch.testing.assert_close(x.grad.double(), expected_x.grad, rtol=5e-3, atol=1e-4)
+        for name, parameter in core.named_parameters():
+            # FSDP averages the locally rounded parameter gradients across ranks.
+            expected_grad = reference[name].grad.to(parameter.dtype).double()
+            torch.distributed.all_reduce(expected_grad, group=groups.dp_cp)
+            expected_grad /= groups.dp_cp.size()
+            torch.testing.assert_close(
+                parameter.grad.full_tensor().double(), expected_grad, rtol=5e-3, atol=1e-4
+            )
+        before = core.shift.to_local().detach().clone()
+        gradient = core.shift.grad.to_local().detach().clone()
+        optimizer.step()
+        torch.testing.assert_close(core.shift.to_local(), before - 0.125 * gradient, rtol=0, atol=0)
+        assert not torch.equal(core.shift.to_local(), before)
 
 
 @pytest.mark.skipif(not is_torch_min_version("2.4.0"), reason="FSDP2 requires PyTorch >= 2.4")
