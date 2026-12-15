@@ -87,12 +87,15 @@ class HuggingFaceFastIncrementalDetokenizer:
         text does not end in U+FFFD (a cut character, or a literal one); otherwise its first
         fragment would repeat that text. A start in the middle of a character can turn a whole
         run of byte-fallback tokens into U+FFFD, so the context starts on a whole character too.
+
+        The context stops at a negative id: a media position of a pre-expanded prompt (LLaVA's
+        image sentinel is -200), which the tokenizer cannot decode. The text after it decodes
+        on its own, as Megatron's multimodal tokenizer decodes it.
         """
-        kept = (
-            token_id
-            for token_id in reversed(prompt_token_ids)
-            if token_id not in self._skipped_token_ids
+        text_token_ids = itertools.takewhile(
+            lambda token_id: token_id >= 0, reversed(prompt_token_ids)
         )
+        kept = (token_id for token_id in text_token_ids if token_id not in self._skipped_token_ids)
         context = list(itertools.islice(kept, _PROMPT_CONTEXT_TOKENS))[::-1]
         while context and self._decode_text(context).startswith("\ufffd"):
             context.pop(0)

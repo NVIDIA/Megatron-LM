@@ -736,6 +736,29 @@ def test_finalize_text_reads_as_after_the_prompt(tmp_path):
     assert request.finalize_text(tokenizer).generated_text == " world world"
 
 
+@pytest.mark.parametrize(
+    "prompt, text",
+    [
+        pytest.param([-200, -200, 3], " world world", id="text-after-image"),
+        pytest.param([3, -200, -200], "world world", id="image-before-generation"),
+    ],
+)
+def test_finalize_text_after_a_preexpanded_image_prompt(tmp_path, prompt, text):
+    """A pre-expanded image prompt holds the model's image sentinel (LLaVA's -200), no token id.
+
+    The text is decoded after the prompt's text right before the generation. Right after an
+    image, the generated tokens are decoded alone, as Megatron's multimodal tokenizer decodes
+    the text after an image.
+    """
+    tokenizer = make_llama_style_tokenizer(tmp_path)
+    world = 4
+    request = _make_dynamic_request(
+        prompt_tokens=torch.tensor(prompt), generated_tokens=[world, world, tokenizer.eod]
+    )
+
+    assert request.finalize_text(tokenizer).generated_text == text
+
+
 def test_vlm_checkpoint_preserves_video_timing_metadata_and_mask():
     image_token_mask = torch.tensor([0, 1, -1])
     request = DynamicVLMInferenceRequest(
