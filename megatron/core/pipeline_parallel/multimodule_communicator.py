@@ -14,6 +14,7 @@ from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 
 # Types
 Shape = Union[List[int], torch.Size]
+_GradDict = Dict[str, Union[torch.Tensor, List[torch.Tensor], None]]
 
 
 @dataclass
@@ -43,6 +44,22 @@ class RankModuleInfo:
     bridge_comms_as_dest_module: Optional[List[BridgeCommunicator]]
     is_source_stage: Optional[bool] = True
     is_terminal_stage: Optional[bool] = True
+
+
+def _add_bridge_grad(
+    total: Optional[torch.Tensor], grad: Optional[torch.Tensor], module_name: str
+) -> Optional[torch.Tensor]:
+    """Sum outgoing bridge gradients without mutating buffers or broadcasting shapes."""
+    if total is None:
+        return grad
+    if grad is None:
+        return total
+    if total.shape != grad.shape:
+        raise ValueError(
+            f"Mismatched gradient shapes for module {module_name!r}: "
+            f"{tuple(total.shape)} and {tuple(grad.shape)}"
+        )
+    return total + grad
 
 
 def _prepare_tensor_for_comm(
@@ -134,6 +151,7 @@ class MultiModulePipelineCommunicator:
                         'generator': generator_grid
                     }
             topology (dict): A dictionary mapping module names to lists of outgoing modules.
+                Destinations of the same source must have disjoint first-stage ranks.
                 Example:
                     topology = {
                         'image_encoder': ['llm'],
@@ -182,6 +200,7 @@ class MultiModulePipelineCommunicator:
                 raise NotImplementedError(
                     "bridge_requires_backward=False requires a graph source module"
                 )
+        self._validate_fanout_receivers()
         self._schedule_forward_only = False
         self._next_bridge_recv_shapes: Dict[BridgeCommunicator, Tuple[int, ...]] = {}
         self.current_rank = dist.get_rank()
@@ -192,6 +211,22 @@ class MultiModulePipelineCommunicator:
 
         self.rank_module_map = {}
         self._build_rank_module_info_map()
+
+    def _validate_fanout_receivers(self) -> None:
+        """Reject colocated first-stage fan-out receivers that collide on source-keyed dicts."""
+        for source, destinations in self.topology.items():
+            if len(destinations) < 2:
+                continue
+            receivers: Dict[int, str] = {}
+            for destination in destinations:
+                for group in self.module_to_grid_map[destination].get_rank_enum("pp"):
+                    rank = group[0]
+                    if rank in receivers:
+                        raise ValueError(
+                            f"rank {rank} cannot receive from {source!r} for both "
+                            f"{receivers[rank]!r} and {destination!r}"
+                        )
+                    receivers[rank] = destination
 
     def _bridge_comm_dtype(self, src_module_name: str) -> Optional[torch.dtype]:
         """Return the communication dtype for a bridge source."""
@@ -460,7 +495,7 @@ class MultiModulePipelineCommunicator:
         output_dict: Dict[str, torch.Tensor],
         tensor_shape: Optional[Shape] = None,
         is_last_stage: bool = False,
-    ) -> Dict[str, torch.Tensor]:
+    ) -> _GradDict:
         """Send forward activation tensor and receive backward activation tensor.
 
         Args:
@@ -468,16 +503,20 @@ class MultiModulePipelineCommunicator:
             tensor_shape: Expected gradient tensor shape
 
         Returns:
-            A dictionary mapping module names to tensors.
+            A dictionary mapping module names to gradients, summed across outgoing
+            bridges (or None if all outgoing bridges skip backward).
         """
-        grad_dict = {}
+        grad_dict: _GradDict = {}
         for module_name, rank_module_info in self.rank_module_map.items():
             if rank_module_info.pp_rank == rank_module_info.pp_size - 1:
                 # If last stage, and has outgoing modules, send forward activation and
                 # receive backward gradient by using bridge communicator.
-                for bridge_comm in rank_module_info.bridge_comms_as_src_module:
-                    grad = bridge_comm.send_forward_recv_backward(output_dict[module_name])
-                    grad_dict[bridge_comm.src_module_name] = grad
+                if rank_module_info.bridge_comms_as_src_module:
+                    total_grad: Optional[torch.Tensor] = None
+                    for bridge_comm in rank_module_info.bridge_comms_as_src_module:
+                        grad = bridge_comm.send_forward_recv_backward(output_dict[module_name])
+                        total_grad = _add_bridge_grad(total_grad, grad, module_name)
+                    grad_dict[module_name] = total_grad
             else:
                 # If not last stage, send forward activation and receive backward gradient
                 # by using P2P communicator.
@@ -526,14 +565,15 @@ class MultiModulePipelineCommunicator:
 
     def recv_backward(
         self, tensor_shape: Optional[Shape] = None, is_last_stage: bool = False
-    ) -> Dict[str, torch.Tensor]:
+    ) -> _GradDict:
         """Receive backward activation tensor.
 
         Args:
             tensor_shape: Expected gradient tensor shape
 
         Returns:
-            A dictionary mapping module names to tensors.
+            A dictionary mapping module names to gradients, summed across outgoing
+            bridges (or None if all outgoing bridges skip backward).
         """
         if logging.getLogger().isEnabledFor(logging.DEBUG):
             logging.debug(
@@ -543,14 +583,16 @@ class MultiModulePipelineCommunicator:
                 tensor_shape,
                 is_last_stage,
             )
-        grad_dict = {}
+        grad_dict: _GradDict = {}
         for module_name, rank_module_info in self.rank_module_map.items():
             if rank_module_info.pp_rank == rank_module_info.pp_size - 1:
-                # If last stage, and has incoming modules, receive backward gradient
-                # by using bridge communicator.
-                for bridge_comm in rank_module_info.bridge_comms_as_src_module:
-                    grad = bridge_comm.recv_backward()
-                    grad_dict[bridge_comm.src_module_name] = grad
+                # Each downstream module contributes to the same output gradient.
+                if rank_module_info.bridge_comms_as_src_module:
+                    total_grad: Optional[torch.Tensor] = None
+                    for bridge_comm in rank_module_info.bridge_comms_as_src_module:
+                        grad = bridge_comm.recv_backward()
+                        total_grad = _add_bridge_grad(total_grad, grad, module_name)
+                    grad_dict[module_name] = total_grad
             else:
                 # If not last stage, receive backward gradient by using P2P communicator.
                 grad = rank_module_info.p2p_communicator.recv_backward(
