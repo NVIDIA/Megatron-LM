@@ -356,6 +356,32 @@ def indexer_supervision_loss(
     return total
 
 
+class _GatherRows(torch.autograd.Function):
+    """``kv.gather`` along the rows, with a backward pass that adds up in FP32.
+
+    Many queries read the same row. Autograd would add their gradients in the dtype of the
+    row, and a BF16 sum keeps eight bits of it and depends on the order of the additions.
+    """
+
+    @staticmethod
+    def forward(ctx: Any, kv: Tensor, rows: Tensor) -> Tensor:
+        """Gather ``[batch, n]`` ``rows`` of the ``[batch, rows, dim]`` ``kv``."""
+        ctx.save_for_backward(rows)
+        ctx.shape, ctx.dtype = kv.shape, kv.dtype
+        return kv.gather(1, rows.unsqueeze(-1).expand(-1, -1, kv.size(-1)))
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, None]:
+        """Add the gradients of every read of a row, then round once."""
+        (rows,) = ctx.saved_tensors
+        batch, num_rows, dim = ctx.shape
+        # One table for all batch rows: index_add_ is deterministic when PyTorch is asked to be.
+        table = rows + torch.arange(batch, device=rows.device).unsqueeze(1) * num_rows
+        total = grad.new_zeros(batch * num_rows, dim, dtype=torch.float32)
+        total.index_add_(0, table.reshape(-1), grad.reshape(-1, dim).float())
+        return total.view(ctx.shape).to(ctx.dtype), None
+
+
 def sparse_attention(
     query: Tensor, kv: Tensor, attn_sink: Tensor, indices: Tensor, scale: float
 ) -> Tensor:
@@ -384,7 +410,7 @@ def sparse_attention(
     for start in range(0, seq_len, chunk):
         ids = indices[:, start : start + chunk]
         length = ids.size(1)
-        gathered = kv.gather(1, ids.clamp(min=0).reshape(batch, -1, 1).expand(-1, -1, dim))
+        gathered = _GatherRows.apply(kv, ids.clamp(min=0).reshape(batch, -1))
         gathered = gathered.view(batch, length, slots, dim)
         logits = torch.einsum("bshd,bskd->bshk", query[:, start : start + chunk], gathered)
         logits = (logits.float() * scale).masked_fill((ids < 0).unsqueeze(2), -torch.inf)

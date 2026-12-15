@@ -1569,6 +1569,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "all_to_all exchange moves rows and row gradients without arithmetic.",
     ),
     KernelEntry(
+        name="deepseek_v41_sparse_attention_rows",
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/ops.py",),
+        tests=(K + "test_deepseek_v41_attention_rows.py",),
+        kind="torch-op",
+        notes="The plain PyTorch sparse attention gathers the key/value rows that every query "
+        "attends to; its backward adds the gradients of all reads of a row with index_add_, in "
+        "FP32, and rounds once. The replay covers the attention output and the gradients of the "
+        "queries and of the rows under torch.use_deterministic_algorithms(True), as "
+        "--deterministic-mode sets it.",
+    ),
+    KernelEntry(
         name="deepseek_v41_fused_kernel_dispatch",
         sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/kernels.py",),
         kind="dispatch",
