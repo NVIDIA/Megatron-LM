@@ -2559,6 +2559,9 @@ class GTPShardedParam(torch.nn.Parameter):
         if rs_stream is None:
             rs_stream = get_rs_stream(self.chain_id, self.group)
             self._cached_rs_stream = rs_stream
+        caller_stream = torch.cuda.current_stream()
+        finalized_weights = None
+        grads_ready_event = None
         with torch.cuda.stream(rs_stream):
             if self._wgrad_rs_handle is not None:
                 waited = True
@@ -2572,13 +2575,22 @@ class GTPShardedParam(torch.nn.Parameter):
                         wgrad_rs = cache.get(w._rs_ticket)
                         w.main_grad.add_(wgrad_rs)
                         cache.release(w._rs_ticket)
-                    # Fire grad-ready AFTER all adds (separate loop so a bucket-completing
-                    # grad-ready can't dispatch the RS before a sibling's add). With autograd
-                    # grad-ready suppressed for GTP params (DDP register_grad_accum_hook), this
-                    # is the only grad-ready for a weight finalized here; else the bucket orphans.
-                    for w in self._weights:
-                        self._handle_megatron_grad_accum(w)
+                    # The adds above run on rs_stream; fence before firing grad-ready below.
+                    grads_ready_event = torch.cuda.Event()
+                    grads_ready_event.record(rs_stream)
+                    finalized_weights = list(self._weights)
                     self._already_finalized = True
+        if finalized_weights is not None:
+            caller_stream.wait_event(grads_ready_event)
+            # Fire grad-ready AFTER all adds (separate loop so a bucket-completing
+            # grad-ready can't dispatch the RS before a sibling's add). With autograd
+            # grad-ready suppressed for GTP params (DDP register_grad_accum_hook), this
+            # is the only grad-ready for a weight finalized here; else the bucket orphans.
+            # Fire on the caller stream: under --overlap-grad-reduce the hook allocates via
+            # torch.empty_like without record_stream(), so an rs_stream-associated block
+            # could be recycled while caller-stream consumers still use it.
+            for w in finalized_weights:
+                self._handle_megatron_grad_accum(w)
         self._release_wgrad_scratch(stream=rs_stream, ready_event=self.rs_event)
         return waited
 

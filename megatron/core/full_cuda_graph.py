@@ -185,13 +185,20 @@ def clone_tensors_in_struct(tgt, src):
         raise Exception(f"Unsupported copy for tuple yet: {type(src)}")
     elif isinstance(src, list):
         for i in range(len(src)):
-            if isinstance(src[i], (tuple, list, dict, torch.Tensor)):
+            if tgt[i] is None:
+                tgt[i] = copy_tensors_in_struct(src[i])
+            elif isinstance(src[i], (tuple, list, dict, torch.Tensor)):
                 clone_tensors_in_struct(tgt[i], src[i])
             else:
                 tgt[i] = src[i]
     elif isinstance(src, dict):
         for k in src:
-            if isinstance(src[k], (tuple, list, dict, torch.Tensor)):
+            if tgt.get(k) is None:
+                # The slot was None when the buffers were made, so there is nothing to copy
+                # into. Give it its own copy, as for the first batch: later copies then land
+                # in that buffer, not in this caller's tensor.
+                tgt[k] = copy_tensors_in_struct(src[k])
+            elif isinstance(src[k], (tuple, list, dict, torch.Tensor)):
                 clone_tensors_in_struct(tgt[k], src[k])
             else:
                 tgt[k] = src[k]

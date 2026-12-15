@@ -176,7 +176,9 @@ class LayerScheduleGroup:
     """Schedule slots supplied by a model for a contiguous group of physical layers.
 
     The callables enter each layer's quantization context. The terminal layer config
-    controls dispatch and activation storage for an MoE group.
+    controls dispatch and activation storage for an MoE group. A group that runs one
+    MTP depth names its ``MultiTokenPredictionLayer`` in ``mtp_layer``; its callables
+    already include that depth's pre- and post-processing.
     """
 
     layers: tuple[torch.nn.Module, ...]
@@ -184,6 +186,7 @@ class LayerScheduleGroup:
     backward_dw: dict
     is_moe: bool
     num_local_experts: Optional[int]
+    mtp_layer: Optional[torch.nn.Module] = None
 
 
 class TransformerLayerSchedulePlan:
@@ -300,7 +303,9 @@ class TransformerLayerSchedulePlan:
             fwd_callables, bwd_dw_callable_map = build_layer_callables(self.layer)
             is_moe, num_local_experts = get_layer_moe_metadata(self.layer)
 
-        is_mtp = isinstance(self.layer, MultiTokenPredictionLayer)
+        is_mtp = isinstance(self.layer, MultiTokenPredictionLayer) or (
+            isinstance(self.layer, LayerScheduleGroup) and self.layer.mtp_layer is not None
+        )
 
         extra_args["config"] = self.config
         extra_args["is_moe"] = is_moe
@@ -477,8 +482,14 @@ class TransformerLayerSchedulePlan:
         )
 
     def get_low_precision_context(self):
-        """A group enters each physical layer's context within its own callables."""
+        """A group enters each physical layer's context within its own callables.
+
+        An MTP depth also runs inside its MTP layer's context, as in eager
+        ``MultiTokenPredictionLayer._proj_and_transformer_layer``.
+        """
         if isinstance(self.layer, LayerScheduleGroup):
+            if self.layer.mtp_layer is not None:
+                return self.layer.mtp_layer.get_inner_quantization_context()
             return nullcontext()
         return self.layer.get_inner_quantization_context()
 
@@ -642,6 +653,7 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         output_processor: Optional[Callable[..., Any]] = None,
         output_processor_context: Optional[Any] = None,
         decoder_layer_groups: Optional[list[LayerScheduleGroup]] = None,
+        mtp_layer_groups: Optional[list[LayerScheduleGroup]] = None,
     ):
         """Initialize the schedule plan of all Transformer layers' sub-modules.
 
@@ -669,6 +681,8 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
             output_processor_context (Any): User-defined context object forwarded to
                 `output_processor`.
             decoder_layer_groups: Model-supplied schedule slots over the decoder layers.
+            mtp_layer_groups: Model-supplied schedule slots, one per MTP depth, in depth
+                order. Defaults to ``model.mtp.depth_layers()``.
 
         Returns:
             The model chunk schedule plan.
@@ -729,8 +743,11 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
         # Segmentation applies different rules to the decoder and MTP; mark the split.
         self._num_decoder_layers = len(self._transformer_layers)
         mtp = getattr(model, "mtp", None)
-        if mtp is not None:
-            self._build_layer_schedule_plan(mtp.layers, get_comp_stream, get_comm_stream)
+        if mtp_layer_groups is not None:
+            self._build_layer_schedule_plan(mtp_layer_groups, get_comp_stream, get_comm_stream)
+        elif mtp is not None:
+            # One plan per depth: a repeated layer gets a plan for every depth it runs.
+            self._build_layer_schedule_plan(mtp.depth_layers(), get_comp_stream, get_comm_stream)
 
         # build post process
         if model.post_process:
@@ -824,6 +841,16 @@ class TransformerModelChunkSchedulePlan(AbstractSchedulePlan):
 
     def register_fsdp_hooks(self, model: torch.nn.Module) -> None:
         """Configure FSDP completion using this chunk's outer model and wrappers."""
+        depth_modules = [
+            plan.layer.mtp_layer if isinstance(plan.layer, LayerScheduleGroup) else plan.layer
+            for plan in self._transformer_layers[self._num_decoder_layers :]
+        ]
+        if len({id(module) for module in depth_modules}) != len(depth_modules):
+            # Each depth's forward would release the shared parameters the next one needs.
+            raise ValueError(
+                "An MTP layer shared across depths does not support FSDP with "
+                "overlap_moe_expert_parallel_comm."
+            )
         self._on_backward_complete = register_fsdp_ep_overlap_schedule_hooks(
             model, self._transformer_layers
         )

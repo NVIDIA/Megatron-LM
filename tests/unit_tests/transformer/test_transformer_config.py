@@ -2,12 +2,16 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from megatron.core.activations import squared_relu
-from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.core.transformer.transformer_config import (
+    TransformerConfig,
+    repeated_mtp_overlap_conflicts,
+)
 from megatron.core.utils import is_te_min_version
 
 pytestmark = pytest.mark.single_rank
@@ -150,7 +154,10 @@ def test_ep_a2a_overlap_rejects_negative_mtp_layer_count():
 @pytest.mark.parametrize(
     "overrides,match",
     [
-        ({"mtp_use_repeated_layer": True}, "mtp_use_repeated_layer with mtp_num_layers > 1"),
+        (
+            {"mtp_use_repeated_layer": True, "delay_wgrad_compute": True},
+            "mtp_use_repeated_layer with mtp_num_layers > 1 .* delay_wgrad_compute",
+        ),
         ({"mtp_hsm": True}, "mtp_hsm is not yet supported"),
         ({"enable_mhc_connections": True}, "enable_mhc_connections with mtp_num_layers > 1"),
         (_FULL_RECOMPUTE_OVERRIDES, "full recompute with mtp_num_layers > 1"),
@@ -191,6 +198,37 @@ def test_ep_overlap_unpaired_layer_post_process_rejects_te_cuda_graphs():
         _make_overlap_config(
             None, cuda_graph_impl="transformer_engine", ep_overlap_unpaired_layer_post_process=True
         )
+
+
+@pytest.mark.parametrize("mtp_num_layers", [2, 3])
+def test_ep_a2a_overlap_accepts_repeated_mtp_layer(mtp_num_layers: int):
+    """The schedule builds one plan per depth, so a shared layer runs every depth."""
+    config = _make_overlap_config(mtp_num_layers, mtp_use_repeated_layer=True)
+
+    assert config.mtp_use_repeated_layer and config.mtp_num_layers == mtp_num_layers
+
+
+def test_repeated_mtp_overlap_conflicts_lists_per_module_state():
+    supported = SimpleNamespace(
+        delay_wgrad_compute=False,
+        fine_grained_activation_offloading=False,
+        moe_paged_stash=False,
+        cuda_graph_impl="full_iteration",
+    )
+    assert repeated_mtp_overlap_conflicts(supported) == []
+
+    unsupported = SimpleNamespace(
+        delay_wgrad_compute=True,
+        fine_grained_activation_offloading=True,
+        moe_paged_stash=True,
+        cuda_graph_impl="transformer_engine",
+    )
+    assert repeated_mtp_overlap_conflicts(unsupported) == [
+        "delay_wgrad_compute",
+        "fine_grained_activation_offloading",
+        "moe_paged_stash",
+        "cuda_graph_impl='transformer_engine'",
+    ]
 
 
 def test_batch_invariant_backend_rejects_unknown_value_at_construction():
