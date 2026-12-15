@@ -51,7 +51,7 @@ def test_split_checkpointable_tensor():
     shard = torch.arange(20.0).view(5, 4)
     set_checkpoint_coordinates(shard, (16, 4), 6)
 
-    first, second = split_checkpointable_tensor(shard, (8, 8), 0)
+    first, second = split_checkpointable_tensor(shard, (8, 8))
 
     assert first.data_ptr() == shard[0:2].data_ptr()
     torch.testing.assert_close(first, shard[0:2], rtol=0, atol=0)
@@ -67,16 +67,16 @@ def test_split_checkpointable_tensor_section_outside_shard():
     shard = torch.zeros(3, 4)
     set_checkpoint_coordinates(shard, (16, 4), 0)
 
-    first, second = split_checkpointable_tensor(shard, (8, 8), 0)
+    first, second = split_checkpointable_tensor(shard, (8, 8))
 
     assert first.shape == (3, 4)
     assert second.shape == (0, 4)
     assert _coordinates(second) == ((8, 4), (), (), ())
 
 
-def test_split_checkpointable_tensor_rejects_uncovered_dimension():
-    """Split sizes must add up to the logical tensor's size along the split dimension."""
+def test_split_checkpointable_tensor_rejects_uncovered_rows():
+    """Split sizes must add up to the logical tensor's rows."""
     shard = torch.zeros(3, 4)
     set_checkpoint_coordinates(shard, (16, 4), 0)
     with pytest.raises(ValueError):
-        split_checkpointable_tensor(shard, (8, 4), 0)
+        split_checkpointable_tensor(shard, (8, 4))

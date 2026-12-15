@@ -86,9 +86,9 @@ def copy_checkpoint_coordinates(parameter: torch.Tensor, tensor: torch.Tensor) -
 
 
 def split_checkpointable_tensor(
-    tensor: torch.Tensor, split_sizes: Sequence[int], dim: int
+    tensor: torch.Tensor, split_sizes: Sequence[int]
 ) -> list[torch.Tensor]:
-    """Split a checkpointable shard into storage-sharing views, one per logical section.
+    """Split a checkpointable shard by rows into storage-sharing views, one per logical section.
 
     This exists only for checkpoint compatibility. Megatron-FSDP v2 itself could save a fused
     parameter whole: its coordinates already describe it. But the ``fsdp_dtensor`` checkpoint
@@ -111,36 +111,29 @@ def split_checkpointable_tensor(
     A section the shard does not reach gets an empty view. The views alias the shard, so a
     checkpoint load writes straight into the fused parameter.
 
+    Sections are always rows: Megatron-FSDP v2 shards rows, and every fused parameter it
+    splits is fused along dim 0.
+
     Args:
         tensor: A shard annotated by :func:`set_checkpoint_coordinates`.
-        split_sizes: Section sizes along ``dim`` of the logical tensor. They must sum to its
-            size there.
-        dim: The dimension to split.
+        split_sizes: Section sizes in rows of the logical tensor. They must sum to its rows.
 
     Returns:
         One annotated view per section, in order.
     """
     shape = tensor.global_shape
-    if sum(split_sizes) != shape[dim]:
-        raise ValueError(f"Split sizes {split_sizes} do not cover dimension {dim} of {shape}.")
+    if sum(split_sizes) != shape[0]:
+        raise ValueError(f"Split sizes {split_sizes} do not cover the {shape[0]} rows of {shape}.")
 
-    offsets = tensor.global_offsets[0] if tensor.global_offsets else (0,) * len(shape)
-    shard_start = offsets[dim]
-    shard_end = shard_start + tensor.size(dim)
+    shard_start = tensor.global_offsets[0][0] if tensor.global_offsets else 0
+    shard_end = shard_start + tensor.size(0)
     sections = []
     section_start = 0
     for size in split_sizes:
         start = max(shard_start, section_start)
         stop = max(start, min(shard_end, section_start + size))
-        view = tensor.narrow(dim, start - shard_start if stop > start else 0, stop - start)
-        section_shape = (*shape[:dim], size, *shape[dim + 1 :])
-        view.global_shape = section_shape
-        if view.numel() == 0:
-            view.global_offsets, view.local_offsets, view.local_sizes = (), (), ()
-        else:
-            view.global_offsets = ((*offsets[:dim], start - section_start, *offsets[dim + 1 :]),)
-            view.local_offsets = ((0,) * view.ndim,)
-            view.local_sizes = (tuple(view.shape),)
+        view = tensor[start - shard_start : stop - shard_start]
+        set_checkpoint_coordinates(view, (size, *shape[1:]), start - section_start)
         sections.append(view)
         section_start += size
     return sections
