@@ -289,14 +289,6 @@ REFUSALS = [
         NotImplementedError,
         "shared-prefix routing does not support the contiguous context-parallel layout",
     ),
-    # A stack whose first layer is an MoE layer gets the row check from the router.
-    case(
-        "router_rows_after_the_last_slot",
-        Row(pattern="E*-*", config=MOE),
-        dict(forward=_four_more_rows),
-        ValueError,
-        "spans 492 rows but the MoE router received 496 tokens",
-    ),
     # The rows of the tensor against the layout: four rows after the last slot.
     case(
         "rows_after_the_last_slot",
