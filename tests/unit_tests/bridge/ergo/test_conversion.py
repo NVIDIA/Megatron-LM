@@ -9,7 +9,8 @@ import torch
 from safetensors.torch import save_file
 
 from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
-from megatron.bridge.models.ergo.conversion import copy_ergo_rows
+from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge, copy_ergo_rows, validate_source_keys
+from megatron.bridge.models.ergo.ergo_config import ErgoConfig
 
 
 @pytest.fixture
@@ -117,8 +118,6 @@ def test_reject_incomplete_or_malformed_expert_layout(config):
 
 @pytest.mark.parametrize("requested", [None, torch.bfloat16])
 def test_bf16_export_retains_fp32_router_and_gains(requested):
-    from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge
-
     keys = (
         "layers.1.attention.wqkv.weight",
         "layers.1.feed_forward.up_proj",
@@ -135,8 +134,6 @@ def test_bf16_export_retains_fp32_router_and_gains(requested):
 
 @pytest.mark.parametrize("ep", [1, 2, 4])
 def test_export_stacks_experts_by_global_id_in_checkpoint_dtype(ep):
-    from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge
-
     bridge = ErgoBridge()
     key = "layers.1.feed_forward.down_proj"
     config = SimpleNamespace(num_moe_experts=8)
@@ -190,8 +187,6 @@ def test_compact_hf_metadata_restores_dense_prefix_and_local_window(tmp_path):
 
 
 def test_mxfp4_source_manifest_detects_missing_scale_and_unused_weight():
-    from megatron.bridge.models.ergo.conversion import validate_source_keys
-
     name = "layers.1.feed_forward.up_proj"
     tasks = [SimpleNamespace(mapping=SimpleNamespace(hf_param=name))]
     assert validate_source_keys(tasks, [name, name + "_scale"], mxfp4=True) == 2
@@ -202,8 +197,6 @@ def test_mxfp4_source_manifest_detects_missing_scale_and_unused_weight():
 def test_full_ergo_config_round_trips_through_128_hybrid_layers():
     from megatron.bridge import AutoBridge
     from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelConfig
-    from megatron.bridge.models.ergo.ergo_bridge import ErgoBridge
-    from megatron.bridge.models.ergo.hf_config import ErgoConfig
 
     # Full release geometry; this test builds only metadata, with no parameters.
     source = ErgoConfig(

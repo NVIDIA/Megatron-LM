@@ -2,6 +2,7 @@
 
 """Compare the production Bridge import and export to independently generated HF logits."""
 
+import json
 import os
 import subprocess
 import sys
@@ -16,6 +17,7 @@ from megatron.bridge.conversion.checkpoint import temporary_distributed_context
 from megatron.bridge.conversion.utils import unwrap_model
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
+from tests.unit_tests.bridge.ergo.parallel_fixture import write_fixture
 
 
 @pytest.fixture(autouse=True)
@@ -25,12 +27,25 @@ def enable_model_attention_backend(set_env, monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-@pytest.mark.skipif(
-    not os.environ.get("ERGO_REFERENCE_DIR"),
-    reason="requires generated Hugging Face oracle fixture",
+requires_oracle = pytest.mark.skipif(
+    not os.environ.get("ERGO_ORACLE_PYTHONPATH"), reason="requires the independent HF Ergo runtime"
 )
+
+
+def run_oracle(*args):
+    """Run a separate Transformers installation with native Ergo support."""
+    script = Path(__file__).with_name("hf_reference.py")
+    env = {**os.environ, "PYTHONPATH": os.environ["ERGO_ORACLE_PYTHONPATH"], "HF_HUB_OFFLINE": "1"}
+    subprocess.run([sys.executable, script, *args], env=env, check=True)
+
+
+@requires_oracle
 def test_published_reference_and_export(tmp_path):
-    source = Path(os.environ["ERGO_REFERENCE_DIR"])
+    if reference_dir := os.environ.get("ERGO_REFERENCE_DIR"):
+        source = Path(reference_dir)
+    else:
+        source = tmp_path / "source"
+        run_oracle("generate", source)
     reference = load_file(str(source / "reference.sft"))
     ids = reference["tokens"].cuda()
     positions = torch.arange(ids.size(1), device=ids.device).expand_as(ids)
@@ -49,22 +64,13 @@ def test_published_reference_and_export(tmp_path):
         exported = tmp_path / "bf16"
         bridge.save_hf_pretrained([model], exported, strict=True)
 
-    oracle = Path(__file__).resolve().parents[4] / "examples/bridge/ergo/reference.py"
-    env = {**os.environ, "PYTHONPATH": os.environ["ERGO_ORACLE_PYTHONPATH"], "HF_HUB_OFFLINE": "1"}
-    subprocess.run([sys.executable, str(oracle), "check", str(exported)], env=env, check=True)
+    run_oracle("check", exported)
 
 
-@pytest.mark.skipif(
-    not os.environ.get("ERGO_ORACLE_PYTHONPATH"), reason="requires the independent HF Ergo runtime"
-)
+@requires_oracle
 def test_strict_packed_export_reloads_as_bf16(tmp_path):
-    import json
-
     from tokenizers import Tokenizer
     from tokenizers.models import BPE
-
-    from examples.bridge.ergo.parallel_fixture import write_fixture
-    from examples.bridge.ergo.verify_export import verify
 
     packed, expected = write_fixture(tmp_path / "source")
     (packed / "generation_config.json").write_text(
@@ -111,10 +117,24 @@ def test_strict_packed_export_reloads_as_bf16(tmp_path):
     assert "quantization_config" not in metadata
     assert metadata["torch_dtype"] == "bfloat16"
     assert metadata.get("dtype", "bfloat16") == "bfloat16"
-    assert verify(packed, exported)["shards"] == 2
+    original = json.loads((packed / "config.json").read_text())
+    for key in (
+        "architectures",
+        "model_type",
+        "num_hidden_layers",
+        "hidden_size",
+        "vocab_size",
+        "max_position_embeddings",
+    ):
+        assert metadata[key] == original[key]
+    generation = json.loads((exported / "generation_config.json").read_text())
+    assert generation["max_new_tokens"] == 32
+    assert generation["do_sample"] is True
+    assert generation.get("temperature", 1.0) == 1.0
 
     reference = load_file(str(expected / "model.safetensors"))
     index = json.loads((exported / "model.safetensors.index.json").read_text())
+    assert len(set(index["weight_map"].values())) == 2
     assert set(index["weight_map"]) == set(reference)
     assert index["metadata"]["total_size"] == sum(
         t.numel() * t.element_size() for t in reference.values()
@@ -127,17 +147,18 @@ def test_strict_packed_export_reloads_as_bf16(tmp_path):
             assert weight.dtype == reference[key].dtype, key
             torch.testing.assert_close(weight, reference[key], atol=0, rtol=0, msg=key)
 
-    script = Path(__file__).resolve().parents[4] / "examples/bridge/ergo/reference.py"
-    env = {**os.environ, "PYTHONPATH": os.environ["ERGO_ORACLE_PYTHONPATH"], "HF_HUB_OFFLINE": "1"}
-    subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "check-dequantized",
-            str(exported),
-            "--expected",
-            str(expected),
-        ],
-        env=env,
-        check=True,
-    )
+    run_oracle("check-dequantized", exported, "--expected", expected)
+
+
+@pytest.mark.skipif(
+    int(os.environ.get("WORLD_SIZE", "1")) != 4, reason="requires four GPU ranks for CP2/EP2"
+)
+def test_sharded_packed_import_export_and_gradients(tmp_path_dist_ckpt):
+    from tests.unit_tests.bridge.ergo.parallel_parity import check_parallel
+    from tests.unit_tests.test_utilities import Utils
+
+    Utils.initialize_distributed()
+    try:
+        check_parallel(tmp_path_dist_ckpt / "ergo-parity")
+    finally:
+        Utils.destroy_model_parallel()

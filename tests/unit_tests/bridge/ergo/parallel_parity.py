@@ -2,11 +2,8 @@
 
 """Compare a post-wrap MXFP4 import at CP2/EP2 to its independently decoded BF16 twin."""
 
-import argparse
 import gc
 import json
-import os
-from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -14,7 +11,6 @@ from safetensors.torch import load_file
 from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
-from examples.bridge.ergo.parallel_fixture import write_fixture
 from megatron.bridge import AutoBridge
 from megatron.bridge.conversion.model_bridge import _megatron_local_name_to_global
 from megatron.core import parallel_state as mpu
@@ -27,6 +23,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtenso
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.utils import unwrap_model
+from tests.unit_tests.bridge.ergo.parallel_fixture import write_fixture
 
 SEQ_LEN = 1024
 FAMILIES = ("embedding", "attention", "dense", "router", "routed", "shared", "gate", "norm", "head")
@@ -157,7 +154,6 @@ def check_shards(model, values, gradients=None):
     ratios = (errors[:, 0] / errors[:, 1]).sqrt().tolist()
     result = dict(zip(FAMILIES, ratios, strict=True))
     assert max(ratios) <= 0.08, f"Relative gradient L2 error exceeds 0.08: {result}"
-    return result
 
 
 def check_parallel(work):
@@ -206,33 +202,4 @@ def check_parallel(work):
     expected = logits[local_positions.cpu()]
     actual = local_logits.detach().cpu()
     torch.testing.assert_close(actual, expected, rtol=0.02, atol=0.035)
-    max_logit_error = (actual - expected).abs().max().cuda()
-    dist.all_reduce(max_logit_error, op=dist.ReduceOp.MAX)
-    relative_errors = check_shards(model, values, gradients)
-    if rank == 0:
-        result = {
-            "sequence_length": SEQ_LEN,
-            "model_class": type(unwrap_model(model)).__name__,
-            "attention_window": 512,
-            "context_parallel_size": 2,
-            "expert_model_parallel_size": 2,
-            "max_absolute_logit_error": max_logit_error.item(),
-            "relative_gradient_l2_error": relative_errors,
-        }
-        (work / "parity.json").write_text(json.dumps(result, indent=2) + "\n")
-        print(json.dumps(result), flush=True)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args()
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("nccl")
-    if dist.get_world_size() != 4:
-        raise ValueError("Run this parity check with four GB200 ranks on one node.")
-    try:
-        check_parallel(args.work_dir)
-    finally:
-        mpu.destroy_model_parallel()
-        dist.destroy_process_group()
+    check_shards(model, values, gradients)

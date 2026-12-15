@@ -1,6 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Generate equivalent, synthetic packed and BF16 checkpoints for the four-rank test."""
+"""Generate equivalent, synthetic packed and BF16 checkpoints for Ergo conversion tests."""
 
 import json
 from pathlib import Path
@@ -10,7 +10,7 @@ from safetensors.torch import save_file
 
 
 def write_fixture(work_dir: Path) -> tuple[Path, Path]:
-    """Write both releases on rank zero. No external checkpoint is needed."""
+    """Write the packed and independently decoded BF16 releases. No external checkpoint is needed."""
     hidden, heads, kv_heads, head_dim = 256, 4, 2, 64
     expert_width, shared_width, dense_width = 128, 256, 384
     vocab, num_experts, layers = 512, 8, 4

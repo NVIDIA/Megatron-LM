@@ -7,19 +7,16 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from megatron.bridge.models.ergo.layers import (
-    ErgoExperts,
-    ErgoMoE,
-    ErgoResidual,
-    ErgoRMSNorm,
+from megatron.bridge.models.ergo.modeling.attention import (
+    ErgoRotaryEmbedding,
     ErgoSelfAttention,
-    _ExpertOutput,
     _RotaryDotProductAttention,
     _RotaryInputNorm,
     _ScaledQKNorm,
-    ergo_stack_spec,
 )
-from megatron.bridge.models.ergo.model import ErgoRotaryEmbedding
+from megatron.bridge.models.ergo.modeling.layer_specs import ergo_stack_spec
+from megatron.bridge.models.ergo.modeling.moe import ErgoExperts, ErgoMoE, _ExpertOutput
+from megatron.bridge.models.ergo.modeling.norms import ErgoResidual, ErgoRMSNorm
 from megatron.core.distributed.fsdp.mcore_adapter_v2 import _materialize_meta_module
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
 from megatron.core.models.hybrid.hybrid_block import HybridStack

@@ -304,7 +304,7 @@ def _resolve_pretrained_wrapper_cls(
     """
     architectures = getattr(config, "architectures", None) or []
     if "ErgoForCausalLM" in architectures:
-        from megatron.bridge.models.ergo.ergo_pretrained import ErgoPretrained
+        from megatron.bridge.models.ergo.ergo_bridge import ErgoPretrained
 
         return ErgoPretrained
     if "NemotronH_Omni_Reasoning_V3" in architectures:

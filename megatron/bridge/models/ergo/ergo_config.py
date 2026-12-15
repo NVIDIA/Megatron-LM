@@ -1,18 +1,49 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-"""Serializable decoder configuration and pipeline-stage builder for Amazon Ergo."""
+"""Hugging Face metadata and declarative HybridModel configuration for Amazon Ergo."""
 
-import math
 from dataclasses import dataclass
 from typing import ClassVar
 
-import torch
+from transformers import AutoConfig, PretrainedConfig
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
-from megatron.bridge.models.common.hybrid import BridgeHybridModelBuilder, BridgeHybridModelConfig
+from megatron.bridge.models.common.hybrid import BridgeHybridModelConfig
 from megatron.bridge.models.common.transformer_config import TransformerConfig
-from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
-from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.utils import is_layer_window_attention
+
+if "ergo" in CONFIG_MAPPING:
+    ErgoConfig = CONFIG_MAPPING["ergo"]
+else:
+
+    class ErgoConfig(PretrainedConfig):
+        """Metadata-only configuration for the Amazon-FMR Ergo safetensors format."""
+
+        model_type = "ergo"
+        attribute_map = {"local_attention_window": "sliding_window"}
+
+        # HF save_pretrained omits default-valued entries. These are the public
+        # ErgoConfig defaults, including its shorter pre-extension context.
+        vocab_size: int = 262144
+        hidden_size: int = 8192
+        num_hidden_layers: int = 64
+        num_attention_heads: int = 64
+        num_key_value_heads: int = 8
+        first_dense_intermediate_size: int = 32768
+        num_dense_blocks: int = 1
+        moe_intermediate_size: int = 4096
+        shared_intermediate_size: int = 8192
+        num_experts: int = 256
+        num_experts_per_tok: int = 8
+        moe_routed_scaling_factor: float = 8**0.5
+        max_position_embeddings: int = 524288
+        initializer_range: float = 0.02
+        rms_norm_eps: float = 1e-12
+        sliding_window: int = 512
+        global_attention_every_n_layers: int = 4
+        global_attention_scale: float | None = None
+
+    AutoConfig.register("ergo", ErgoConfig)
 
 
 @dataclass
@@ -27,7 +58,7 @@ class ErgoModelConfig(BridgeHybridModelConfig):
     """Build each Ergo block as consecutive attention and feed-forward Hybrid layers."""
 
     transformer_config_class: ClassVar[type] = ErgoTransformerConfig
-    builder: ClassVar[str] = "megatron.bridge.models.ergo.model.ErgoModelBuilder"
+    builder: ClassVar[str] = "megatron.bridge.models.ergo.ergo_builder.ErgoModelBuilder"
 
     def finalize(self):
         cfg = self.transformer
@@ -60,42 +91,3 @@ class ErgoModelConfig(BridgeHybridModelConfig):
             raise ValueError(
                 "Ergo requires normalized top-k routing after expert output normalization."
             )
-
-
-class ErgoRotaryEmbedding(RotaryEmbedding):
-    """Preserve long-context phase accuracy while feeding FP32 angles to TE."""
-
-    def get_freqs_non_repeated(self, max_seq_len: int, offset: int = 0):
-        positions = torch.arange(
-            offset, offset + max_seq_len, dtype=torch.float64, device=self.inv_freq.device
-        )
-        # Casting an unreduced angle to FP32 loses the low bits at long positions.
-        # Reducing modulo 2π in FP64 preserves the reference sin/cos to FP32 accuracy.
-        return torch.outer(positions, self.inv_freq.double()).remainder(2 * math.pi).float()
-
-
-class ErgoModelBuilder(BridgeHybridModelBuilder):
-    """Build a Core HybridModel with Ergo's rotary precision and FP32 embeddings."""
-
-    def _resolve_hybrid_stack_spec(self):
-        from megatron.bridge.models.ergo.layers import ergo_stack_spec
-
-        return ergo_stack_spec(self._model_config.transformer)
-
-    def build_model(self, pg_collection, pre_process=None, post_process=None, vp_stage=None):
-        model_config = self._model_config
-        cfg = model_config.transformer
-        model = super().build_model(pg_collection, pre_process, post_process, vp_stage)
-        model.rotary_pos_emb = ErgoRotaryEmbedding(
-            kv_channels=cfg.kv_channels,
-            rotary_percent=model_config.rotary_percent,
-            rotary_interleaved=True,
-            rotary_base=model_config.rotary_base,
-            use_cpu_initialization=cfg.use_cpu_initialization,
-            cp_group=pg_collection.cp,
-        )
-        if model.pre_process:
-            embedding = model.embedding.word_embeddings.weight
-            embedding.data = embedding.data.float()
-            mark_keep_in_fp32(embedding)
-        return model
