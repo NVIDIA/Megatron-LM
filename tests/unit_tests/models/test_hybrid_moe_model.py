@@ -134,6 +134,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "ep_overlap_unpaired_layer_post_process": False,
     "experimental_attention_variant": None,
     "experimental_attention_variant_loss_scale_func": None,
+    "expert_gtp_storage_placement": "row_shard",
     "expert_model_parallel_size": 4,
     "expert_gtp_weight_remat_size": 1,
     "expert_tensor_parallel_num_weight_shards": 1,
