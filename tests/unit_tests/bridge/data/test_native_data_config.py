@@ -493,6 +493,207 @@ def test_short_native_batches_broadcast_and_flatten(tmp_path, packed):
         assert flattened["cu_seqlens"][0, -1].item() == mbs * width
 
 
+_LLM_STEP_BATCH_KEYS = (
+    "tokens",
+    "labels",
+    "loss_mask",
+    "position_ids",
+    "cu_seqlens",
+    "cu_seqlens_padded",
+    "max_seqlen",
+    "padding_mask",
+)
+_ATTENTION_PARAM_FIELDS = (
+    "qkv_format",
+    "cu_seqlens_q",
+    "cu_seqlens_kv",
+    "cu_seqlens_q_padded",
+    "cu_seqlens_kv_padded",
+    "max_seqlen_q",
+    "max_seqlen_kv",
+    "pad_between_seqs",
+)
+
+
+def _llm_step_tp_rank(rank, world_size, store_path, source_path, pack_path, result_queue):
+    """One rank of a gloo group running llm_step.get_batch at TP2 with SP, PP1 and CP1."""
+    import datetime
+    import io
+    import traceback
+    from pathlib import Path
+    from unittest.mock import patch
+
+    import torch.distributed as dist
+
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+    from megatron.core.optimizer import OptimizerConfig
+    from megatron.training import global_vars
+    from megatron.training.config import (
+        CheckpointConfig,
+        LoggerConfig,
+        SchedulerConfig,
+        TrainingConfig,
+    )
+    from megatron.training.forward_steps import llm_step
+
+    try:
+        dist.init_process_group(
+            backend="gloo",
+            store=dist.FileStore(store_path, world_size),
+            rank=rank,
+            world_size=world_size,
+            timeout=datetime.timedelta(seconds=60),
+        )
+        source = torch.load(source_path, weights_only=True)
+        width = source["tokens"].shape[1]
+        # Every rank creates every single-rank group, in the same order.
+        single_rank_groups = [dist.new_group([other]) for other in range(world_size)]
+        own_group = single_rank_groups[rank]
+        groups = ProcessGroupCollection(
+            tp=dist.group.WORLD, pp=own_group, cp=own_group, tp_cp=dist.group.WORLD
+        )
+        dataset = GPTSFTDatasetConfig(
+            dataset_root=str(Path(pack_path).parent),
+            seq_length=width,
+            enable_offline_packing=True,
+            offline_packing_specs=PackedSequenceSpecs(
+                packed_sequence_size=width, packed_train_data_path=pack_path, pad_seq_to_mult=2
+            ),
+            do_validation=False,
+            do_test=False,
+        )
+        global_vars.set_run_config(
+            PretrainConfigContainer(
+                train=TrainingConfig(micro_batch_size=1),
+                model=GPTModelConfig(
+                    transformer=TransformerConfig(
+                        num_layers=2,
+                        hidden_size=32,
+                        num_attention_heads=4,
+                        tensor_model_parallel_size=world_size,
+                        sequence_parallel=True,
+                    ),
+                    seq_length=width,
+                    vocab_size=128,
+                ),
+                optimizer=OptimizerConfig(),
+                scheduler=SchedulerConfig(),
+                logger=LoggerConfig(),
+                checkpoint=CheckpointConfig(),
+                data=DataConfig(dataset=dataset),
+            )
+        )
+        # TP rank 0 moves the loader batch with .cuda(); keep every tensor on CPU for gloo.
+        with patch("torch.cuda.current_device", return_value="cpu"):
+            with patch.object(torch.Tensor, "cuda", lambda tensor, *args, **kwargs: tensor):
+                cp_batch = llm_step.get_batch(
+                    iter([dict(source)]) if rank == 0 else None, pg_collection=groups, vp_stage=None
+                )
+        batch, params = cp_batch.get_batch(), cp_batch.get_packed_seq_params()
+        result = {key: batch.get(key) for key in _LLM_STEP_BATCH_KEYS}
+        for field in _ATTENTION_PARAM_FIELDS:
+            result[f"params.{field}"] = getattr(params, field)
+        buffer = io.BytesIO()
+        torch.save(result, buffer)
+        result_queue.put(("ok", rank, buffer.getvalue()))
+    except Exception:  # pragma: no cover - reported to the parent
+        result_queue.put(("err", rank, traceback.format_exc()))
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_llm_step_gives_every_tp_rank_the_same_padded_pack(tmp_path):
+    """Every TP rank must get the same batch and attention metadata from llm_step.get_batch.
+
+    With pad_seq_to_mult > 1 a pack has padding between its sequences, so its logical and
+    physical boundaries differ. This runs llm_step at TP2 with sequence parallelism and CP1.
+    """
+    import io
+    import queue
+
+    import torch.multiprocessing as mp
+
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+
+    # Two sequences packed with pad_seq_to_mult=2: 8 input positions of which 7 are real
+    # (one zero-loss EOS pads it), then 4 real positions; the row is padded to width 16.
+    width = 16
+    path = tmp_path / "train.idx.parquet"
+    write_packed_parquet(
+        [
+            {
+                "input_ids": [11, 12, 13, 14, 15, 16, 17, 18, 0, 21, 22, 23, 24, 25],
+                "loss_mask": [1] * 7 + [0, 0] + [1] * 4 + [0],
+                "seq_start_id": [0, 9],
+                "seq_lengths": [7, 4],
+            }
+        ],
+        path,
+    )
+    config = GPTSFTDatasetConfig(
+        dataset_root=str(tmp_path),
+        seq_length=width,
+        enable_offline_packing=True,
+        offline_packing_specs=PackedSequenceSpecs(
+            packed_sequence_size=width, packed_train_data_path=str(path), pad_seq_to_mult=2
+        ),
+        do_validation=False,
+        do_test=False,
+    )
+    tokenizer = SimpleNamespace(eos_id=0, eod=0, pad_id=0)
+    dataset, _, _ = config.build_datasets(DatasetBuildContext(1, 0, 0, tokenizer=tokenizer))
+    collated = config.collate_batch(dataset, [dataset[0]])
+    assert collated["cu_seqlens"].tolist() == [[0, 7, 11, 11]]
+    assert collated["cu_seqlens_padded"].tolist() == [[0, 8, 12, 16]]
+    source_path = tmp_path / "batch.pt"
+    torch.save({key: collated[key] for key in _LLM_STEP_BATCH_KEYS}, source_path)
+
+    # Build the pack here: building it inside the spawned ranks can hang.
+    world_size = 2
+    ctx = mp.get_context("spawn")
+    result_queue = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_llm_step_tp_rank,
+            args=(
+                rank,
+                world_size,
+                str(tmp_path / "store"),
+                str(source_path),
+                str(path),
+                result_queue,
+            ),
+        )
+        for rank in range(world_size)
+    ]
+    for proc in procs:
+        proc.start()
+    by_rank = {}
+    try:
+        for _ in procs:
+            status, rank, payload = result_queue.get(timeout=300)
+            assert status == "ok", f"rank {rank} failed:\n{payload}"
+            by_rank[rank] = torch.load(io.BytesIO(payload), weights_only=True)
+    except queue.Empty:
+        pytest.fail("llm_step ranks did not report within 300 s")
+    finally:
+        for proc in procs:
+            proc.join(timeout=60)
+            if proc.is_alive():
+                proc.terminate()
+
+    # Which boundaries attention uses at CP1 is up to llm_step; every TP rank must use the same.
+    for key, value in by_rank[0].items():
+        other = by_rank[1][key]
+        if isinstance(value, torch.Tensor) and isinstance(other, torch.Tensor):
+            assert torch.equal(other, value), (key, value, other)
+        else:
+            assert other == value, (key, value, other)
+    assert by_rank[1]["cu_seqlens_padded"].tolist() == [[0, 8, 12, 16]]
+    assert by_rank[1]["params.cu_seqlens_q_padded"].tolist() == [0, 8, 12, 16]
+
+
 @pytest.mark.parametrize("extension", ["npy", "idx.parquet"])
 def test_supplied_offline_pack_loads_without_metadata(tmp_path, extension):
     """Supplied packs need no packing metadata unless pad_cu_seqlens reads it."""
