@@ -101,7 +101,11 @@ def test_batch_invariant_output_contract():
 def _check_terminal_contract(run, options, baseline, terminal):
     skip_prompt = options["skip_prompt_log_probs"]
     tokens = baseline[0].generated_tokens
-    prefix = next((i for i in range(1, len(tokens)) if tokens[i] not in tokens[:i]), None)
+    # Stop words match the text, so the stop-prefix token's text must not occur earlier.
+    prefix = next(
+        (i for i in range(1, len(tokens)) if str(tokens[i]) not in " ".join(map(str, tokens[:i]))),
+        None,
+    )
     if terminal == "stop-prefix":
         assert prefix is not None, "need a real later token with no earlier stop match"
     if terminal == "eos":

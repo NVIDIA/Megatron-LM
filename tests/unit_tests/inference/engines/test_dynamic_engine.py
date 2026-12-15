@@ -4807,6 +4807,21 @@ def test_streaming_partials_buffer_until_token_interval():
     assert engine._partial_emit_lengths == {7: 3}
 
 
+def _bracketed_text(tokens, **_kwargs):
+    """Decode each token id as ``<id>``, so a stop word's text spans only whole tokens."""
+    return "".join(f"<{token}>" for token in tokens)
+
+
+def _stop_word_engine(num_speculative_tokens=0, detokenize=_bracketed_text):
+    """An engine with only the state stop-word matching reads."""
+    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine.num_speculative_tokens = num_speculative_tokens
+    engine.controller = types.SimpleNamespace(
+        tokenizer=types.SimpleNamespace(detokenize=detokenize)
+    )
+    return engine
+
+
 def _collect_streamed_partials(engine, streamed):
     """Run `_try_send_streaming_partials` and accumulate its frames per request id."""
     engine.socket_for_receiving_requests.send_multipart.reset_mock()
@@ -4833,7 +4848,7 @@ def test_streaming_partials_continue_across_checkpoint(streaming_interval, stop_
     record, so indexing only the latest segment with it skips the first
     `already` tokens generated after the resume.
     """
-    engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
+    engine = _stop_word_engine()
     engine._partial_emit_lengths = {}
     engine.socket_for_receiving_requests = mock.Mock()
 
@@ -4847,8 +4862,9 @@ def test_streaming_partials_continue_across_checkpoint(streaming_interval, stop_
             streaming_interval=streaming_interval,
             return_log_probs=True,
             skip_prompt_log_probs=True,
+            # The last token, 120, begins this stop word, so it stays held back.
+            stop_words=["<120><121>"] if stop_word_holdback else None,
         ),
-        stop_word_ids=[[900, 901, 902]] if stop_word_holdback else None,
     )
     record = DynamicInferenceRequestRecord.from_request(request)
     engine.requests = {7: RequestEntry(record=record, future=None)}
@@ -4883,8 +4899,10 @@ def test_streaming_partials_continue_across_checkpoint(streaming_interval, stop_
     sent = len(out["tokens"])
     assert out["tokens"] == merged.generated_tokens[:sent]
     # Holdback / interval may keep a tail unsent; the final reply carries it.
-    holdback = 2 if stop_word_holdback else 0
+    holdback = 1 if stop_word_holdback else 0
     assert sent >= len(merged.generated_tokens) - holdback - (streaming_interval - 1)
+    if stop_word_holdback:
+        assert sent < len(merged.generated_tokens)
     assert sent == engine._partial_emit_lengths[7]
     assert out["log_probs"] == merged.generated_log_probs[:sent]
     assert out["top_n"] == merged.generated_top_n_logprobs[:sent]
@@ -4909,8 +4927,8 @@ def test_stop_word_strip_across_decode_steps_trims_stored_metadata():
             top_n_logprobs=1,
             skip_prompt_log_probs=True,
             detokenize_stop_sequence=False,
+            stop_words=["<8><9>"],
         ),
-        stop_word_ids=[[8, 9]],
         generated_tokens=[10, 8],
         generated_log_probs=[-0.1, -0.2],
         generated_top_n_logprobs=[{"10": -0.1}, {"8": -0.2}],
@@ -4921,7 +4939,7 @@ def test_stop_word_strip_across_decode_steps_trims_stored_metadata():
     request.generated_tokens.append(9)
     request.add_event_generated_token(9)
     record = DynamicInferenceRequestRecord.from_request(request)
-    engine = types.SimpleNamespace(num_speculative_tokens=0)
+    engine = _stop_word_engine()
 
     hit, pending_trim, prompt_score_trim = (
         DynamicInferenceEngine._check_stop_words_for_request_post_append(
@@ -4960,8 +4978,8 @@ def test_stop_word_checkpoint_boundary_preserves_result_alignment(
             top_n_logprobs=1,
             skip_prompt_log_probs=False,
             detokenize_stop_sequence=keep_stop,
+            stop_words=["<8><9>"],
         ),
-        stop_word_ids=[[8, 9]],
         generated_tokens=[10, 8],
         generated_log_probs=[-0.1, -0.2],
         generated_top_n_logprobs=[{"10": -0.1}, {"8": -0.2}],
@@ -4982,7 +5000,7 @@ def test_stop_word_checkpoint_boundary_preserves_result_alignment(
     current.add_event_generated_token(9)
     current.add_event_generated_token(99)
     original_current_prompt = current.prompt_tokens.clone()
-    engine = types.SimpleNamespace(num_speculative_tokens=1)
+    engine = _stop_word_engine(num_speculative_tokens=1)
 
     hit, pending_trim, prompt_score_trim = (
         DynamicInferenceEngine._check_stop_words_for_request_post_append(
@@ -5041,6 +5059,90 @@ def test_stop_word_checkpoint_boundary_preserves_result_alignment(
         if event["type"] == DynamicInferenceEventType.GENERATED_TOKEN.name
     ]
     assert serialized_event_tokens == merged.generated_tokens
+
+
+@pytest.mark.parametrize("streaming_interval", [1, 2])
+def test_streaming_withholds_stop_word_completed_later(streaming_interval):
+    """A stream sends no part of a stripped stop word whose first tokens arrive steps early.
+
+    "Observation:" begins in the token " Ob", three steps before the token that completes
+    it. Tokens that may begin a stop word are held back until the text rules it in or out.
+    """
+    pieces = [" Thought", ":", " look", " up", ".", " Ob", "serv", "ation", ":", " none"]
+    engine = _stop_word_engine(
+        detokenize=lambda tokens, **_: "".join(pieces[token] for token in tokens)
+    )
+    engine._partial_emit_lengths = {}
+    engine.socket_for_receiving_requests = mock.Mock()
+    request = DynamicInferenceRequest(
+        request_id=3,
+        prompt_tokens=torch.tensor([1, 2, 3], dtype=torch.int64),
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=len(pieces),
+            termination_id=-1,
+            streaming=True,
+            streaming_interval=streaming_interval,
+            stop_words=["Observation:"],
+        ),
+    )
+    record = DynamicInferenceRequestRecord.from_request(request)
+    engine.requests = {3: RequestEntry(record=record, future=None)}
+
+    streamed = {}
+    hit = False
+    for token in range(len(pieces)):
+        request.generated_tokens.append(token)
+        hit, _, _ = engine._check_stop_words_for_request_post_append(
+            request, record=record, num_new_tokens=1
+        )
+        _collect_streamed_partials(engine, streamed)
+        if hit:
+            break
+
+    assert hit, "the stop word never matched the generated text"
+    assert request.generated_tokens == [0, 1, 2, 3, 4]
+    sent = streamed.get(3, {"tokens": []})["tokens"]
+    assert sent == request.generated_tokens[: len(sent)]
+
+
+@pytest.mark.parametrize("keep_stop", [False, True], ids=["strip", "keep"])
+def test_stop_word_character_split_across_tokens(keep_stop):
+    """A stop word fires when the token that completes its split character arrives.
+
+    The stop word is one character, "e" with an acute accent, whose two UTF-8 bytes are two
+    tokens. The first alone decodes to a replacement character, which matches nothing; a
+    stripped stop word takes both.
+    """
+    pieces = [b"caf", b"\xc3", b"\xa9", b" ol", b"\xc3", b"\xa9"]
+    engine = _stop_word_engine(
+        detokenize=lambda tokens, **_: b"".join(pieces[token] for token in tokens).decode(
+            "utf-8", errors="replace"
+        )
+    )
+    request = DynamicInferenceRequest(
+        request_id=5,
+        prompt_tokens=torch.tensor([1, 2, 3], dtype=torch.int64),
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=len(pieces),
+            termination_id=-1,
+            stop_words=["\u00e9"],
+            detokenize_stop_sequence=keep_stop,
+        ),
+    )
+    record = DynamicInferenceRequestRecord.from_request(request)
+
+    hits = []
+    for token in range(len(pieces)):
+        request.generated_tokens.append(token)
+        hit, _, _ = engine._check_stop_words_for_request_post_append(
+            request, record=record, num_new_tokens=1
+        )
+        hits.append(hit)
+        if hit:
+            break
+
+    assert hits == [False, False, True]
+    assert request.generated_tokens == ([0, 1, 2] if keep_stop else [0])
 
 
 @pytest.mark.parametrize("in_running_loop", [True, False], ids=["running-loop", "no-loop"])
@@ -6658,17 +6760,14 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
 
         Args:
             test_config (DynamicEngineTestConfig): Engine configuration for the run.
-            stop_word (Optional[str]): Whitespace-delimited token IDs used as the stop word.
+            stop_word (Optional[str]): Stop word, in the text `_bracketed_text` decodes.
             detokenize_stop_sequence (bool): Whether the completed output retains the stop word.
 
         Returns:
             DynamicEngineTestEnv: Completed test environment.
         """
         env = self._build_test_env(test_config)
-        env.engine.controller.tokenizer.bos = None
-        env.engine.controller.tokenizer.tokenize = lambda text: [
-            int(token_id) for token_id in text.split()
-        ]
+        env.engine.controller.tokenizer.detokenize = _bracketed_text
 
         for request_idx, request in enumerate(env.requests):
             request.sampling_params.termination_id = -1
@@ -6729,7 +6828,7 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
             DynamicEngineTestConfig(async_sched_mode=AsyncScheduleMode.LEGACY, **common_config)
         )
         stop_word_ids = probe_env.requests[0].generated_tokens[2:4]
-        stop_word = " ".join(str(token_id) for token_id in stop_word_ids)
+        stop_word = _bracketed_text(stop_word_ids)
 
         legacy_env = self._run_stop_word_schedule(
             DynamicEngineTestConfig(async_sched_mode=AsyncScheduleMode.LEGACY, **common_config),
@@ -8747,9 +8846,10 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
             ),
         )
 
-        # Inject the parsed stop word IDs
+        # Stop words match the generated text. The sequence will generate 5, 6, 7, 8, 9, ...
+        env.engine.controller.tokenizer.detokenize = _bracketed_text
         tracked_req = env.engine.get_request(0)
-        tracked_req.stop_word_ids = [[8, 9]]  # The sequence will generate 5, 6, 7, 8, 9, ...
+        tracked_req.sampling_params.stop_words = ["<8><9>"]
 
         finished_requests = []
         while env.engine.has_unfinished_requests():
@@ -8842,8 +8942,9 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         )
 
         # Stop word length 3 > num_speculative_tokens (2)
+        env.engine.controller.tokenizer.detokenize = _bracketed_text
         tracked_req = env.engine.get_request(0)
-        tracked_req.stop_word_ids = [[7, 8, 9]]
+        tracked_req.sampling_params.stop_words = ["<7><8><9>"]
 
         finished_requests = []
         while env.engine.has_unfinished_requests():
@@ -8948,8 +9049,9 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
 
         # Stop word [6] will land in the middle of a speculative batch [5, 6, 7].
         # Token 7 should be truncated from the output.
+        env.engine.controller.tokenizer.detokenize = _bracketed_text
         tracked_req = env.engine.get_request(0)
-        tracked_req.stop_word_ids = [[6]]
+        tracked_req.sampling_params.stop_words = ["<6>"]
 
         finished_requests = []
         while env.engine.has_unfinished_requests():
@@ -8971,6 +9073,109 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
             f"Token 7 should have been truncated after stop word 6. "
             f"Full output: {finished_req.generated_tokens}"
         )
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @torch.inference_mode()
+    @pytest.mark.parametrize("num_speculative_tokens", [0, 2], ids=["no-mtp", "mtp-2"])
+    @pytest.mark.parametrize("detokenize_stop_sequence", [False, True], ids=["strip", "keep"])
+    @pytest.mark.parametrize(
+        "stop_word,stop_token",
+        [
+            # The text holds "here" only in the token " here".
+            pytest.param("here", 7, id="context-dependent"),
+            # "ledg" lies inside the token "ledge".
+            pytest.param("ledg", 10, id="inside-token"),
+        ],
+    )
+    def test_stop_word_matches_generated_text(
+        self, stop_word, stop_token, detokenize_stop_sequence, num_speculative_tokens
+    ):
+        """A stop word ends generation where the generated text contains it.
+
+        The output is cut at the token that holds the stop word: before it when the stop
+        word is stripped, after it when kept. With MTP, tokens after it in the same step are
+        dropped too.
+        """
+        test_config = DynamicEngineTestConfig(
+            num_requests=0,
+            min_prompt_length=4,
+            max_prompt_length=4,
+            num_tokens_to_generate=10,
+            num_speculative_tokens=num_speculative_tokens,
+            model_provider="gpt",
+        )
+        env = self._build_test_env(test_config)
+
+        unwrapped_model = env.engine.controller.inference_wrapped_model.model
+        hidden_size = unwrapped_model.config.hidden_size
+
+        # Mock forward to deterministically continue the prompt 1, 2, 3, 4 with 5, 6, 7, ...
+        def mock_deterministic_forward(*args, **kwargs):
+            tokens = kwargs.get("tokens", args[0] if args else kwargs.get("input_ids"))
+            b, s = tokens.shape
+            base_logits = torch.zeros(
+                b, s, test_config.vocab_size, device=tokens.device, dtype=torch.bfloat16
+            )
+            next_toks = (tokens + 1).clamp(max=test_config.vocab_size - 1)
+            base_logits.scatter_(2, next_toks.unsqueeze(-1), 100.0)
+            env.engine.context.mtp_decoder_hidden_states = torch.zeros(
+                s, 1, hidden_size, device=tokens.device, dtype=torch.bfloat16
+            )
+            if test_config.materialize_only_last_token_logits:
+                base_logits = env.engine.context.last_token_logits(base_logits).unsqueeze(0)
+            return base_logits
+
+        def mock_compute_mtp_single_step(
+            hidden_states, next_token_ids, position_ids, depth=None, eager=False, cache_key=None
+        ):
+            n = hidden_states.size(0)
+            pred_toks = (next_token_ids + 1).clamp(max=test_config.vocab_size - 1)
+            logits = torch.zeros(
+                n, 1, test_config.vocab_size, device=hidden_states.device, dtype=torch.bfloat16
+            )
+            logits.scatter_(2, pred_toks.transpose(0, 1).unsqueeze(-1), 100.0)
+            return hidden_states, logits
+
+        unwrapped_model.forward = mock_deterministic_forward
+        unwrapped_model.compute_mtp_single_step = mock_compute_mtp_single_step
+
+        # The generated text reads "They're here with knowledge." Like a byte-level BPE
+        # vocabulary, the tokenizer encodes each stop word on its own as tokens that never
+        # occur in that text.
+        pieces = {5: "They", 6: "'re", 7: " here", 8: " with", 9: " know", 10: "ledge", 11: "."}
+        tokenizer = env.engine.controller.tokenizer
+        tokenizer.detokenize = lambda tokens, **_: "".join(
+            pieces.get(token, f" <{token}>") for token in tokens
+        )
+        tokenizer.tokenize = lambda text: {"here": [40], "ledg": [41, 42]}[text]
+        tokenizer.bos = None
+
+        env.engine.add_request(
+            request_id=0,
+            prompt=torch.tensor([1, 2, 3, 4], device='cuda'),
+            sampling_params=SamplingParams(
+                num_tokens_to_generate=10,
+                termination_id=-1,
+                stop_words=[stop_word],
+                detokenize_stop_sequence=detokenize_stop_sequence,
+            ),
+        )
+
+        finished_requests = []
+        while env.engine.has_unfinished_requests():
+            finished_requests.extend(env.engine.step_modern()["finished_requests"])
+
+        (finished_req,) = finished_requests
+        assert finished_req.status == Status.COMPLETED
+        end = stop_token + 1 if detokenize_stop_sequence else stop_token
+        assert finished_req.generated_tokens == list(range(5, end)), (
+            f"Stop word {stop_word!r} did not end generation at token {stop_token}. "
+            f"Full output: {finished_req.generated_tokens}"
+        )
+        assert finished_req.finish_reason == "stop"
 
     @pytest.mark.internal
     @pytest.mark.skipif(
@@ -9124,7 +9329,7 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
     @pytest.mark.parametrize("detokenize_stop_sequence", [True, False])
     def test_detokenize_stop_sequence_flag(self, detokenize_stop_sequence):
         """The earliest speculative stop wins and is either retained or stripped."""
-        engine = types.SimpleNamespace(num_speculative_tokens=1)
+        engine = _stop_word_engine(num_speculative_tokens=1)
         check = DynamicInferenceEngine._check_stop_words_for_request_post_append
 
         request = types.SimpleNamespace(
@@ -9134,8 +9339,9 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
             generated_top_n_logprobs=None,
             events=[],
             tpot=[],
-            stop_word_ids=[[5], [4]],
-            sampling_params=SamplingParams(detokenize_stop_sequence=detokenize_stop_sequence),
+            sampling_params=SamplingParams(
+                detokenize_stop_sequence=detokenize_stop_sequence, stop_words=["<5>", "<4>"]
+            ),
         )
         hit, trimmed, prompt_score_trim = check(engine, request)
         assert hit
@@ -10480,8 +10686,9 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
             ),
         )
 
+        env.engine.controller.tokenizer.detokenize = _bracketed_text
         tracked_req = env.engine.get_request(0)
-        tracked_req.stop_word_ids = [[6]]
+        tracked_req.sampling_params.stop_words = ["<6>"]
 
         finished_requests = []
         while env.engine.has_unfinished_requests():

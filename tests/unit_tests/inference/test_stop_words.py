@@ -571,6 +571,7 @@ def _stop_metadata_engine():
     controller.extra_eos_token_id_set = controller._build_extra_eos_token_id_set(
         SimpleNamespace(eod=11, generation_config={"eos_token_id": [2, 11]})
     )
+    controller.tokenizer = SimpleNamespace(detokenize=lambda ids: " ".join(map(str, ids)))
     engine = DynamicInferenceEngine.__new__(DynamicInferenceEngine)
     engine.controller = controller
     engine.stop_word_being_finished_ids = set()
@@ -682,7 +683,7 @@ def test_postprocess_completion_and_deferred_stop(tokens, budget, expected, kept
             chunked_prefill_request_id=-1,
         )
         request = _stop_metadata_request([], stop_ids=[7])
-        request.stop_word_ids = [[8]]
+        request.sampling_params.stop_words = ["8"]
         if expected is None:
             request.sampling_params.do_kv_handoff = True
             engine._prepare_handoff_metadata_batch = mock.Mock(return_value={})
