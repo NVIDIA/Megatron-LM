@@ -167,6 +167,7 @@ class MegatronLLM(_MegatronLLMBase):
         if self._shutdown_called:
             return
         self._shutdown_called = True
+        self._cancel_shutdown_on_drop()
         self._stop_frontend_if_started()
         if not self._use_coordinator:
             return  # direct mode: nothing to tear down
@@ -211,6 +212,7 @@ class MegatronLLM(_MegatronLLMBase):
             # Set before the call so a shutdown() that races the startup from another thread,
             # or follows a KeyboardInterrupt out of it, stops the frontend.
             self._serve_started = True
+            self._cancel_shutdown_on_drop()
             start_text_gen_server(
                 coordinator_addr=self._coord_runtime.coord_addr,
                 tokenizer=self._controller.tokenizer,

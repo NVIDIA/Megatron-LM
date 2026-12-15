@@ -173,6 +173,7 @@ class MegatronAsyncLLM(_MegatronLLMBase):
         if self._shutdown_called:
             return
         self._shutdown_called = True
+        self._cancel_shutdown_on_drop()
 
         self._stop_frontend_if_started()
 
@@ -218,6 +219,7 @@ class MegatronAsyncLLM(_MegatronLLMBase):
             assert self._coord_runtime is not None
             # Set before the call to handle a shutdown() racing the startup from another thread.
             self._serve_started = True
+            self._cancel_shutdown_on_drop()
             # Blocks this loop until every replica is listening.
             start_text_gen_server(
                 coordinator_addr=self._coord_runtime.coord_addr,
