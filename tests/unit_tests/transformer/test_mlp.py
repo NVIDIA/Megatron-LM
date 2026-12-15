@@ -164,3 +164,66 @@ class TestSquaredReluClampDispatch:
         fused_out, _ = fused_mlp(hidden_states)
         unfused_out, _ = unfused_mlp(hidden_states)
         torch.testing.assert_close(fused_out, unfused_out, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+class TestTEFusedMLPWithTEActivation:
+    """use_te_activation_func together with the TE op fuser (TEFusedMLP)."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @staticmethod
+    def _build_mlp(use_te_op_fuser, activation_func):
+        from megatron.core.models.gpt.gpt_layer_specs import (
+            get_gpt_layer_with_transformer_engine_spec,
+        )
+        from megatron.core.transformer.transformer_layer import TransformerLayer
+
+        model_parallel_cuda_manual_seed(123)
+        config = TransformerConfig(
+            num_layers=1,
+            hidden_size=64,
+            ffn_hidden_size=128,
+            num_attention_heads=4,
+            activation_func=activation_func,
+            gated_linear_unit=True,
+            add_bias_linear=False,
+            bias_activation_fusion=False,
+            use_te_activation_func=True,
+            normalization="RMSNorm",
+        )
+        spec = get_gpt_layer_with_transformer_engine_spec(
+            use_te_op_fuser=use_te_op_fuser, use_te_activation_func=True
+        )
+        return TransformerLayer(config, spec.submodules).mlp.cuda()
+
+    @pytest.mark.parametrize(
+        "activation_func", [torch.nn.functional.silu, torch.nn.functional.gelu]
+    )
+    def test_fused_matches_unfused(self, activation_func):
+        te = pytest.importorskip("transformer_engine")
+        from megatron.core.extensions.transformer_engine import TEFusedMLP
+
+        if TEFusedMLP is None:
+            pytest.skip("TEFusedMLP requires Transformer Engine >= 1.13")
+        fused = self._build_mlp(True, activation_func)
+        unfused = self._build_mlp(False, activation_func)
+        assert isinstance(fused, TEFusedMLP) and not isinstance(unfused, TEFusedMLP)
+        # The spec built a TE activation op; TEFusedMLP must accept it, not raise.
+        assert isinstance(fused.activation_func, te.pytorch.ops.FusibleOperation)
+        unfused.load_state_dict(fused.state_dict())
+
+        torch.manual_seed(0)
+        x = torch.randn(8, 2, 64, device="cuda")
+        x_fused = x.clone().requires_grad_()
+        x_unfused = x.clone().requires_grad_()
+        out_fused, _ = fused(x_fused)
+        out_unfused, _ = unfused(x_unfused)
+        torch.testing.assert_close(out_fused, out_unfused)
+        out_fused.sum().backward()
+        out_unfused.sum().backward()
+        torch.testing.assert_close(x_fused.grad, x_unfused.grad)

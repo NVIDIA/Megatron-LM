@@ -304,6 +304,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Copy with unique stores; bit-identical to Tensor.contiguous.",
     ),
     KernelEntry(
+        name="fused_float_upcast",
+        sources=("megatron/core/fusions/fused_float_upcast.py",),
+        tests=(K + "test_fused_triton_kernels.py",),
+        kind="triton",
+        notes="Elementwise BF16/FP16 to FP32 conversion with unique stores; bit-identical to "
+        "Tensor.float().",
+    ),
+    KernelEntry(
         name="fused_embedding_wgrad",
         sources=("megatron/core/fusions/fused_embedding_wgrad.py",),
         tests=(K + "test_tensor_parallel_kernels.py",),
@@ -862,6 +870,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "per-head split-QKV Muon update (batched Newton-Schulz per head width) is replayed in "
         "test_optimizer_kernels.py. "
         "Hybrid CPU/GPU Adam replay also covers overlapped parameter and gradient copies.",
+    ),
+    KernelEntry(
+        name="mfsdp_v2_grad_norm",
+        sources=("megatron/core/optimizer/fully_sharded_optimizer.py",),
+        tests=(K + "test_optimizer_kernels.py",),
+        kind="dispatch",
+        notes="FullyShardedOptimizer.get_grad_norm dispatches TE multi-tensor L2 for contiguous "
+        "unreplicated FP32, BF16, and FP16 shards, one batch per dtype. The global norm is "
+        "replayed under side-stream contention.",
     ),
     KernelEntry(
         name="param_norm_constraints",
