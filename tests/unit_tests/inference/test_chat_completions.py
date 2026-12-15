@@ -10,7 +10,6 @@ import asyncio
 import base64
 import contextlib
 import copy
-import http.server
 import inspect
 import logging
 import re
@@ -102,10 +101,9 @@ class _FakeMediaResponse:
     def __exit__(self, *exc):
         return False
 
-    def read1(self, size):
+    def read(self, size=-1):
         self.read_sizes.append(size)
-        chunk, self._data = self._data[:size], self._data[size:]
-        return chunk
+        return self._data if size is None or size < 0 else self._data[:size]
 
 
 _PAYLOAD = b"x" * 64
@@ -121,17 +119,10 @@ _REMOTE_URL = "https://example.com/cat.png"
         pytest.param(
             _image_data_url(_PAYLOAD), 4, None, _PAYLOAD, [], None, id="data-url-ignores-limit"
         ),
-        # The body is read in chunks of at most 1 MiB until the server closes it.
         pytest.param(
-            _REMOTE_URL,
-            None,
-            _PUBLIC_ADDRESS,
-            b"image",
-            [2**20, 2**20],
-            None,
-            id="remote-unbounded",
+            _REMOTE_URL, None, _PUBLIC_ADDRESS, b"image", [-1], None, id="remote-unbounded"
         ),
-        pytest.param(_REMOTE_URL, 5, _PUBLIC_ADDRESS, b"image", [6, 1], None, id="remote-at-limit"),
+        pytest.param(_REMOTE_URL, 5, _PUBLIC_ADDRESS, b"image", [6], None, id="remote-at-limit"),
         # Reading one byte past the limit detects oversize without buffering the rest.
         pytest.param(
             _REMOTE_URL,
@@ -224,50 +215,98 @@ def test_extract_media_url_bytes(
     assert response.read_sizes == expected_read_sizes
 
 
+_CHUNKED_HEAD = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+
 @contextlib.contextmanager
-def _dripping_media_server(byte_count, interval_s):
-    """Serve a body on 127.0.0.1 one byte every ``interval_s``, each inside the socket timeout."""
+def _dripping_media_server(head, drip, tail, count=60, interval_s=0.05):
+    """Serve one response on 127.0.0.1: ``head``, then ``drip`` ``count`` times, one every
+    ``interval_s`` (each inside the socket timeout), then ``tail``."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    listener.settimeout(10)
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            try:
-                for _ in range(byte_count):
-                    self.wfile.write(b"x")
-                    self.wfile.flush()
+    def serve():
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(65536)  # The request.
+                connection.sendall(head)
+                for _ in range(count):
                     time.sleep(interval_s)
-            except OSError:
-                pass  # The client hung up.
+                    connection.sendall(drip)
+                connection.sendall(tail)
+        except OSError:
+            pass  # The client hung up.
 
-        def log_message(self, *args):
-            pass
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
     try:
-        yield f"http://127.0.0.1:{server.server_address[1]}/drip.png"
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}/drip.png"
     finally:
-        server.shutdown()
-        server.server_close()
+        server.join()
+        listener.close()
 
 
-def test_remote_media_fetch_fails_at_its_deadline(monkeypatch):
-    """Each byte of a dripped body arrives inside the socket timeout; the fetch must still end."""
-    monkeypatch.setattr(chat_completions_module, "_MEDIA_FETCH_TIMEOUT_S", 1.0)
+@pytest.mark.parametrize(
+    ("head", "drip", "tail"),
+    [
+        # The body, a byte at a time.
+        pytest.param(b"HTTP/1.1 200 OK\r\n\r\n", b"x", b"", id="body"),
+        # A header line, a byte at a time.
+        pytest.param(
+            b"HTTP/1.1 200 OK\r\nX-Drip: ",
+            b"x",
+            b"\r\nContent-Length: 1\r\n\r\nx",
+            id="header-line",
+        ),
+        # A chunk-size line's extension, a byte at a time.
+        pytest.param(_CHUNKED_HEAD + b"1;", b"x", b"\r\nx\r\n0\r\n\r\n", id="chunk-size-line"),
+        # Trailer lines after the last chunk, a line at a time.
+        pytest.param(
+            _CHUNKED_HEAD + b"1\r\nx\r\n0\r\n", b"X-Trailer: x\r\n", b"\r\n", id="trailers"
+        ),
+    ],
+)
+def test_remote_media_fetch_fails_at_its_deadline(monkeypatch, head, drip, tail):
+    """Each piece of a dripped response arrives inside the socket timeout; wherever in the
+    response the server drips, the fetch must still end at its deadline."""
+    monkeypatch.setattr(chat_completions_module, "_MEDIA_FETCH_TIMEOUT_S", 0.5)
     # The SSRF guard refuses loopback; let it pass, and reach the server directly, never by proxy.
     monkeypatch.setattr(
         chat_completions_module.socket, "gethostbyname", lambda host: _PUBLIC_ADDRESS
     )
     monkeypatch.setenv("no_proxy", "*")
 
-    with _dripping_media_server(byte_count=100, interval_s=0.05) as url:  # a 5 s drip
+    with _dripping_media_server(head, drip, tail) as url:  # a 3 s drip
         start = time.monotonic()
-        with pytest.raises(ValueError, match="took longer than 1.0 s to fetch"):
+        with pytest.raises(ValueError, match="took longer than 0.5 s to fetch"):
             _extract_media_url_bytes(url)
         elapsed = time.monotonic() - start
 
-    assert elapsed < 2.0  # The read in flight at the deadline ends with the next byte.
+    assert elapsed < 1.5, f"the fetch took {elapsed:.2f} s against its 0.5 s deadline"
+
+
+@pytest.mark.parametrize("max_fetch_bytes", [None, 5])
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nimage", id="content-length"),
+        pytest.param(b"HTTP/1.1 200 OK\r\n\r\nimage", id="until-close"),
+        pytest.param(
+            _CHUNKED_HEAD + b"2\r\nim\r\n3\r\nage\r\n0\r\nX-Trailer: x\r\n\r\n", id="chunked"
+        ),
+    ],
+)
+def test_remote_media_fetch_reads_the_whole_response(monkeypatch, response, max_fetch_bytes):
+    """A response sent at once comes back whole through the real fetch, however it is framed."""
+    # The SSRF guard refuses loopback; let it pass, and reach the server directly, never by proxy.
+    monkeypatch.setattr(
+        chat_completions_module.socket, "gethostbyname", lambda host: _PUBLIC_ADDRESS
+    )
+    monkeypatch.setenv("no_proxy", "*")
+
+    with _dripping_media_server(response, drip=b"", tail=b"", count=0) as url:
+        assert _extract_media_url_bytes(url, max_fetch_bytes=max_fetch_bytes) == b"image"
 
 
 @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
