@@ -37,6 +37,9 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling.state import (
     csa2_state,
     with_csa2,
 )
+from megatron.core.activation_policy.recompute.residual_recompute import (
+    ResidualStreamRecomputeContext,
+)
 from megatron.core.models.hybrid.hybrid_layer_allocation import PipelineSplit
 from megatron.core.models.hybrid.hybrid_layer_specs import (
     hybrid_stack_spec as default_hybrid_stack_spec,
@@ -193,13 +196,15 @@ class V41AttentionLayer(_V41HybridLayer):
         *,
         packed_seq_params: PackedSeqParams | None = None,
         padding_mask: Tensor | None = None,
+        recompute: ResidualStreamRecomputeContext | None = None,
     ) -> tuple[Tensor, V41State]:
         """Update the ``[sequence, batch, streams * hidden]`` residual streams and the state.
 
         The attention is causal within each document; ``padding_mask`` is not consulted, so
         padding must follow the real tokens of its document. With context parallelism the
         layer reads the last tokens of the previous rank and, when it compresses its input,
-        shares the result with every rank (see :mod:`.layout`).
+        shares the result with every rank (see :mod:`.layout`). ``recompute`` is this layer's
+        share of a selective ``mhc`` recompute block.
         """
         del packed_seq_params, padding_mask  # the layout already describes the documents
         if self.engram is not None:
@@ -212,7 +217,7 @@ class V41AttentionLayer(_V41HybridLayer):
         def attention(collapsed: Tensor) -> Tensor:
             return layout.sequence(self.inner_layer(layout.with_halo(collapsed), csa2))
 
-        streams, pre_mix = self.hyper_connection(streams, state.pre_mix, attention)
+        streams, pre_mix = self.hyper_connection(streams, state.pre_mix, attention, recompute)
         return streams, with_csa2(state, csa2)._replace(pre_mix=pre_mix)
 
 
@@ -267,8 +272,12 @@ class V41MoELayer(_V41HybridLayer):
         *,
         packed_seq_params: PackedSeqParams | None = None,
         padding_mask: Tensor | None = None,
+        recompute: ResidualStreamRecomputeContext | None = None,
     ) -> tuple[Tensor, V41State]:
-        """Update the ``[sequence, batch, streams * hidden]`` residual streams and the state."""
+        """Update the ``[sequence, batch, streams * hidden]`` residual streams and the state.
+
+        ``recompute`` is this layer's share of a selective ``mhc`` recompute block.
+        """
         del layout
 
         def moe(collapsed: Tensor) -> Tensor:
@@ -278,7 +287,7 @@ class V41MoELayer(_V41HybridLayer):
             )
             return output if bias is None else output + bias
 
-        streams, pre_mix = self.hyper_connection(streams, state.pre_mix, moe)
+        streams, pre_mix = self.hyper_connection(streams, state.pre_mix, moe, recompute)
         return streams, state._replace(pre_mix=pre_mix)
 
 

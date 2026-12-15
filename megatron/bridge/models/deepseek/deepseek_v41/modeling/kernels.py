@@ -10,8 +10,9 @@ runs the two through the kernels that Megatron Core's DeepSeek-V4 attention uses
 * cuDNN's teacher distribution and indexer gradients for the sparse indexer loss.
 
 The hyper connections of :mod:`.ops` mix the full-width residual streams in FP32 and keep those
-copies for the backward pass; :func:`hyper_connection` runs the same mixing on Megatron Core's
-fused mHC operations, which keep the streams in their own dtype.
+copies for the backward pass; :func:`hyper_connection_mixes`, :func:`aggregate_streams` and
+:func:`mix_streams` run the same mixing on Megatron Core's fused mHC operations, which keep the
+streams in their own dtype.
 
 The kernels need a CUDA device of compute capability 9.0 or later, BF16 activations and 512-wide
 attention heads; :func:`unavailable_reason` says whether a model can use them. Importing the
@@ -67,7 +68,12 @@ def unavailable_reason(config: Any) -> str | None:
 
 
 def sparse_attention(
-    query: Tensor, kv: Tensor, attn_sink: Tensor, indices: Tensor, scale: float
+    query: Tensor,
+    kv: Tensor,
+    attn_sink: Tensor,
+    indices: Tensor,
+    scale: float,
+    unrotate: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """:func:`.ops.sparse_attention` on FlashMLA, differentiable through cuDNN's backward.
 
@@ -77,16 +83,36 @@ def sparse_attention(
         attn_sink: ``[heads]`` FP32.
         indices: ``[batch, sequence, slots]`` row numbers into ``kv``; -1 marks an empty slot.
         scale: Multiplier of the attention logits.
+        unrotate: Complex rotations of the query positions, ``[sequence, rotary // 2]`` or
+            ``[batch, sequence, rotary // 2]``. Given, they are removed from the last
+            ``rotary`` channels of every output head, as :func:`.ops.rotate_tail` does with
+            ``inverse=True``. Megatron Core's Triton kernel does it in the tensor that the
+            attention keeps for its backward pass, which saves a copy of the output.
 
     Returns:
         The ``[batch, sequence, heads, dim]`` output, and the FP32 ``[batch, sequence, heads]``
         log-sum-exp of each head's logits over its keys, the sink excluded and detached.
     """
+    from megatron.core.ops.attention.csa import output_rope
     from megatron.core.transformer.experimental_attention_variant.csa_utils import (
         packed_sparse_attention,
     )
 
     batch, seq_len, heads, dim = query.shape
+    in_kernel = None
+    if unrotate is not None and output_rope.HAVE_TRITON:
+        rotations = unrotate.reshape(-1, unrotate.size(-1))
+        position = torch.arange(batch * seq_len, dtype=torch.int32, device=query.device)
+        in_kernel = output_rope.OutputRopeParams(
+            # One table row per position; the two halves hold the pairs' first and second factor.
+            cos=torch.cat([rotations.real, rotations.real], dim=-1).contiguous(),
+            sin=torch.cat([rotations.imag, rotations.imag], dim=-1).contiguous(),
+            nope_dim=dim - 2 * unrotate.size(-1),
+            pos_dim=2 * unrotate.size(-1),
+            # The rows are one flat run of queries whose table rows are named one by one.
+            cu_seqlens_q=position.new_tensor([0, batch * seq_len]),
+            position_ids=position if unrotate.ndim == 3 else position % seq_len,
+        )
     rows = kv.size(1)
     # The kernels address the keys of all rows as one table.
     first_row = torch.arange(batch, device=indices.device).view(batch, 1, 1) * rows
@@ -101,8 +127,14 @@ def sparse_attention(
         used,
         scale,
         0,
+        None,
+        None,
+        in_kernel,
     )
-    return output.view(batch, seq_len, heads, -1), lse.detach().view(batch, seq_len, heads).float()
+    output = output.view(batch, seq_len, heads, -1)
+    if unrotate is not None and in_kernel is None:
+        output = ops.rotate_tail(output, unrotate, 2 * unrotate.size(-1), inverse=True)
+    return output, lse.detach().view(batch, seq_len, heads).float()
 
 
 class _SparseIndexerLoss(torch.autograd.Function):
@@ -263,10 +295,8 @@ def sparse_indexer_loss(
     )
 
 
-def hyper_connection(
+def hyper_connection_mixes(
     streams: Tensor,
-    pre_mix: Tensor,
-    branch: Callable[[Tensor], Tensor],
     weight: Tensor,
     bias: Tensor,
     alpha_pre: Tensor,
@@ -276,16 +306,11 @@ def hyper_connection(
     norm_eps: float,
     eps: float,
     sinkhorn_iterations: int,
-) -> tuple[Tensor, Tensor]:
-    """One single-pass hyper connection on Megatron Core's fused mHC operations.
-
-    The arithmetic is :func:`.ops.hyper_connection_mixes`, :func:`.ops.aggregate_streams` and
-    :func:`.ops.mix_streams` around ``branch``.
+) -> tuple[Tensor, Tensor, Tensor]:
+    """:func:`.ops.hyper_connection_mixes` with Megatron Core's fused Sinkhorn iterations.
 
     Args:
         streams: ``[..., num_streams * dim]`` residual streams.
-        pre_mix: ``[..., num_streams]`` FP32 collapse weights of this sublayer.
-        branch: The sublayer, mapping ``[..., dim]`` to the same shape.
         weight: ``[num_streams ** 2 + 2 * num_streams, num_streams * dim]`` projection.
         bias: ``[num_streams ** 2 + 2 * num_streams]``.
         alpha_pre: Scalar scale of the ``pre`` logits.
@@ -297,22 +322,45 @@ def hyper_connection(
         sinkhorn_iterations: Number of column normalizations of ``comb``.
 
     Returns:
-        The updated streams and the FP32 collapse weights for the next sublayer.
+        FP32 ``pre`` and ``post`` shaped ``[..., num_streams]`` and ``comb`` shaped
+        ``[..., num_streams, num_streams]``.
     """
     from megatron.core.fusions import fused_mhc_kernels as fused
 
     n = num_streams
     mixes = ops.project_streams(streams, weight, norm_eps)
     bias = bias.float()
-    next_pre = torch.sigmoid(mixes[..., :n] * alpha_pre.float() + bias[:n]) + eps
+    pre = torch.sigmoid(mixes[..., :n] * alpha_pre.float() + bias[:n]) + eps
     post = 2 * torch.sigmoid(mixes[..., n : 2 * n] * alpha_post.float() + bias[n : 2 * n])
     comb = mixes[..., 2 * n :] * alpha_res.float() + bias[2 * n :]
     # The fused operations take [sequence, batch, ...]: every token is its own sequence entry.
-    split = streams.reshape(-1, 1, n, streams.size(-1) // n)
     comb = fused.fused_sinkhorn(comb.reshape(-1, 1, n, n), sinkhorn_iterations, eps)
-    collapsed = fused.fused_h_aggregate(split, pre_mix.reshape(-1, 1, n))
-    output = branch(collapsed.view(*streams.shape[:-1], -1))
+    return pre, post, comb.reshape(*mixes.shape[:-1], n, n)
+
+
+def aggregate_streams(streams: Tensor, pre: Tensor, num_streams: int) -> Tensor:
+    """:func:`.ops.aggregate_streams` on Megatron Core's fused aggregation."""
+    from megatron.core.fusions import fused_mhc_kernels as fused
+
+    n = num_streams
+    split = streams.reshape(-1, 1, n, streams.size(-1) // n)
+    collapsed = fused.fused_h_aggregate(split, pre.reshape(-1, 1, n))
+    return collapsed.reshape(*streams.shape[:-1], -1)
+
+
+def mix_streams(
+    branch: Tensor, streams: Tensor, post: Tensor, comb: Tensor, num_streams: int
+) -> Tensor:
+    """:func:`.ops.mix_streams` on Megatron Core's fused write-back."""
+    from megatron.core.fusions import fused_mhc_kernels as fused
+
+    n = num_streams
     mixed = fused.fused_h_post_bda(
-        comb, split, post.reshape(-1, 1, n), output.reshape(-1, 1, output.size(-1)), None
+        comb.reshape(-1, 1, n, n),
+        streams.reshape(-1, 1, n, streams.size(-1) // n),
+        post.reshape(-1, 1, n),
+        branch.reshape(-1, 1, branch.size(-1)),
+        None,
     )
-    return mixed.to(streams.dtype).view_as(streams), next_pre
+    # The Triton write-back returns FP32.
+    return mixed.to(streams.dtype).reshape(streams.shape)

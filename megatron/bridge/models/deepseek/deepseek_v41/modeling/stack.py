@@ -3,6 +3,7 @@
 """The DeepSeek-V4.1 layer loop: explicit state through recomputation and pipeline stages."""
 
 import math
+from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -14,11 +15,16 @@ from megatron.bridge.models.deepseek.deepseek_v41.modeling.layout import (
     ContextParallelLink,
     DocumentLayout,
 )
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.sparse_attention import recomputes
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.state import (
     V41State,
     initial_state,
     pack_boundary,
     unpack_boundary,
+)
+from megatron.core.activation_policy.recompute.residual_recompute import (
+    ResidualStreamRecomputeContext,
+    build_residual_stream_recompute_plan,
 )
 from megatron.core.models.hybrid.hybrid_block import HybridStack
 from megatron.core.models.hybrid.hybrid_layer_specs import (
@@ -44,6 +50,8 @@ class DeepSeekV41Stack(HybridStack):
 
     * full activation recomputation saves the tuple with the residual streams and replays the
       layers from it;
+    * selective recomputation of ``mhc`` groups the layers into blocks that keep only the
+      residual streams they end with;
     * a stage that is not the last one packs the tuple into the tensor it sends on, and the next
       stage unpacks it (see :mod:`.state`).
 
@@ -88,16 +96,22 @@ class DeepSeekV41Stack(HybridStack):
         layout: DocumentLayout,
         packed_seq_params: PackedSeqParams | None,
         padding_mask: Tensor | None,
+        plan: Sequence[ResidualStreamRecomputeContext | None] | None = None,
     ) -> tuple[Tensor, ...]:
         current = V41State(*state)
-        for layer in self.layers[start:end]:
-            streams, current = layer(
+        for index in range(start, end):
+            recompute = plan[index] if plan is not None else None
+            streams, current = self.layers[index](
                 streams,
                 current,
                 layout,
                 packed_seq_params=packed_seq_params,
                 padding_mask=padding_mask,
+                recompute=recompute,
             )
+            if recompute is not None:
+                # At the end of a block this releases what the block's sublayers checkpointed.
+                recompute.finalize(streams)
         return (streams, *current)
 
     def forward(
@@ -187,11 +201,19 @@ class DeepSeekV41Stack(HybridStack):
         chunk = config.recompute_num_layers if full else len(self.layers)
         if full and (not chunk or chunk < 1):
             raise ValueError("recompute_num_layers must be positive.")
+        plan = None
+        if self.training and recomputes(config, "mhc") and streams.requires_grad:
+            # Blocks of mhc_recompute_layer_num layers keep the streams they end with; the
+            # streams and collapsed inputs inside a block are recomputed in backward.
+            plan = build_residual_stream_recompute_plan(
+                num_layers=len(self.layers), block_size=config.mhc_recompute_layer_num
+            )
         run = partial(
             self._run_layers,
             layout=layout,
             packed_seq_params=packed_seq_params,
             padding_mask=padding_mask,
+            plan=plan,
         )
         start = 0
         while start < len(self.layers):

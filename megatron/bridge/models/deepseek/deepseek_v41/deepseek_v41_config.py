@@ -9,6 +9,9 @@ from megatron.bridge.models.common.hybrid.model_config import BridgeHybridModelC
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels
 
+LAYER_RECOMPUTE_MODULES = ("mla_up_proj", "mhc")
+"""Selective ``recompute_modules`` that the DeepSeek-V4.1 layers implement."""
+
 
 @dataclass
 class DeepSeekV41TransformerConfig(TransformerConfig):
@@ -27,6 +30,11 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     loss run: ``"cudnn"`` on Megatron Core's fused FlashMLA/cuDNN kernels, ``"none"`` in plain
     PyTorch. Left unset, the kernels are used wherever they can run (see
     :func:`~.modeling.kernels.unavailable_reason`).
+
+    Activation recomputation is ``recompute_granularity="full"``, or ``"selective"`` with
+    ``recompute_modules`` out of ``"mla_up_proj"`` (the attention query is projected again in
+    backward) and ``"mhc"`` (blocks of ``mhc_recompute_layer_num`` layers keep only the residual
+    streams they end with; unset, a pipeline stage is one block).
     """
 
     q_lora_rank: int = 1280
@@ -111,11 +119,21 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     def finalize(self) -> None:
         """Run the deferred Megatron Core post-init, then settle ``dsa_kernel_backend``.
 
+        The selective recompute modules that the DeepSeek-V4.1 layers implement stay in
+        ``recompute_modules``.
+
         Raises:
             ValueError: If the fused kernels are requested but cannot run this model here.
         """
         requested = self.dsa_kernel_backend
+        own: list[str] = []
+        if self.recompute_granularity == "selective" and self.recompute_modules:
+            # Megatron Core ties these names to its own MLA and mHC modules, which this model
+            # does not build. Keep them out of Core's checks; the layers here implement them.
+            own = [name for name in self.recompute_modules if name in LAYER_RECOMPUTE_MODULES]
+            self.recompute_modules = [name for name in self.recompute_modules if name not in own]
         super().finalize()
+        self.recompute_modules = [*self.recompute_modules, *own]
         reason = None if requested == "none" else kernels.unavailable_reason(self)
         if requested == "cudnn" and reason is not None:
             raise ValueError(f"dsa_kernel_backend='cudnn' cannot run here: {reason}.")
@@ -199,8 +217,16 @@ class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
             )
         if self.cuda_graph_impl != "none":
             raise NotImplementedError("DeepSeek-V4.1 CUDA graphs are not supported yet.")
-        if self.recompute_granularity not in (None, "full"):
-            raise NotImplementedError("DeepSeek-V4.1 supports full activation recomputation only.")
+        if self.recompute_granularity == "selective":
+            modules = list(self.recompute_modules or [])
+            if not modules or set(modules) - set(LAYER_RECOMPUTE_MODULES):
+                raise NotImplementedError(
+                    "DeepSeek-V4.1 selective recomputation covers recompute_modules "
+                    f"{list(LAYER_RECOMPUTE_MODULES)}, not {self.recompute_modules}."
+                )
+            block = self.mhc_recompute_layer_num
+            if block is not None and (isinstance(block, bool) or block < 1):
+                raise ValueError("mhc_recompute_layer_num must be a positive number of layers.")
         if self.mtp_num_layers or self.fp8 or self.fp4:
             raise NotImplementedError("DeepSeek-V4.1 MTP, FP8 and FP4 are not supported yet.")
         if self.enable_mhc_connections:

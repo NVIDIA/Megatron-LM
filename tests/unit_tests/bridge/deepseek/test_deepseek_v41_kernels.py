@@ -10,12 +10,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, sparse_attention
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, ops, sparse_attention
 
 HEADS, HIDDEN, STREAMS = 8, 64, 4
 
 
-def _config(backend):
+def _config(backend, **overrides):
     return SimpleNamespace(
         hidden_size=HIDDEN,
         num_attention_heads=HEADS,
@@ -51,6 +51,7 @@ def _config(backend):
         mhc_epsilon=1e-6,
         mhc_sinkhorn_iterations=20,
         mhc_init_gating_factor=0.01,
+        **overrides,
     )
 
 
@@ -66,13 +67,15 @@ def _relative_error(actual, expected):
     return ((actual - expected).norm() / expected.norm().clamp_min(1e-12)).item()
 
 
-def _pair(build, fp32=lambda name: True):
+def _pair(build, fp32=lambda name: True, **fused_settings):
     """The same module on the fused kernels and in plain PyTorch, with equal parameters.
 
     Parameters are BF16 except those that ``fp32`` names, which Megatron keeps in FP32.
+    ``fused_settings`` are config fields of the fused module only.
     """
     torch.manual_seed(0)
-    fused, plain = build(_config("cudnn")).cuda(), build(_config("none")).cuda()
+    fused = build(_config("cudnn", **fused_settings)).cuda()
+    plain = build(_config("none")).cuda()
     for name, parameter in fused.named_parameters():
         if name.endswith("attn_sink"):
             torch.nn.init.normal_(parameter, std=0.5)
@@ -84,13 +87,21 @@ def _pair(build, fp32=lambda name: True):
     return fused, plain
 
 
-def test_attention_layer_matches_plain_pytorch():
-    """Output, indexer loss and every parameter gradient of a Full layer, halo and padding included."""
+@pytest.mark.parametrize("recompute", [False, True], ids=["kept", "recomputed"])
+def test_attention_layer_matches_plain_pytorch(recompute):
+    """Output, indexer loss and every parameter gradient of a Full layer, halo and padding included.
+
+    With ``recompute`` the fused layer releases its query after the forward pass and projects
+    it again in backward (selective recomputation of ``mla_up_proj``).
+    """
     role = sparse_attention.csa2_layer_role(_config("none"), 1)
+    settings = dict(recompute_granularity="selective", recompute_modules=["mla_up_proj"])
     fused, plain = _pair(
         lambda config: sparse_attention.V41AttentionBranch(config, role),
         fp32=lambda name: name.endswith("attn_sink"),
+        **(settings if recompute else {}),
     )
+    assert fused.self_attention.recompute_up_proj == recompute
     x = torch.randn(2, 37, HIDDEN, device="cuda").bfloat16()
     valid = torch.ones(2, 37, dtype=torch.bool, device="cuda")
     valid[:, :3] = False
@@ -111,6 +122,36 @@ def test_attention_layer_matches_plain_pytorch():
     for name, parameter in parameters.items():
         assert parameter.grad is not None, name
         assert _relative_error(parameter.grad, expected_parameters[name].grad) < 5e-2, name
+
+
+@pytest.mark.parametrize("per_row", [False, True], ids=["rows-from-zero", "rows-from-anywhere"])
+def test_output_rotation_in_the_kernel_matches_rotate_tail(per_row):
+    """The fused attention removes the query's rotation as ``ops.rotate_tail`` does.
+
+    With context parallelism or packed documents a row starts anywhere in its document, so
+    every row brings its own rotations.
+    """
+    torch.manual_seed(0)
+    batch, seq, rows, slots, rotary, scale = 2, 9, 12, 6, 64, 0.05
+    query = torch.randn(batch, seq, HEADS, kernels.HEAD_DIM, device="cuda").bfloat16()
+    kv = torch.randn(batch, rows, kernels.HEAD_DIM, device="cuda").bfloat16()
+    query.requires_grad_(), kv.requires_grad_()
+    sink = torch.randn(HEADS, device="cuda")
+    indices = torch.rand(batch, seq, rows, device="cuda").argsort(dim=-1)[..., :slots]
+    indices[..., -2:] = -1
+    table = ops.rope_frequencies(rotary, 40, base=10000.0, device="cuda")
+    freqs = table[torch.randint(0, 40, (batch, seq), device="cuda")] if per_row else table[:seq]
+
+    output, _ = kernels.sparse_attention(query, kv, sink, indices, scale, freqs)
+    expected = ops.sparse_attention(query, kv, sink, indices, scale)
+    expected = ops.rotate_tail(expected, freqs, rotary, inverse=True)
+    seed = torch.randn(output.shape, generator=torch.Generator().manual_seed(1)).cuda()
+    grads = torch.autograd.grad((output.float() * seed).sum(), [query, kv])
+    expected_grads = torch.autograd.grad((expected.float() * seed).sum(), [query, kv])
+
+    assert _relative_error(output, expected) < 2e-2
+    for grad, expected_grad in zip(grads, expected_grads):
+        assert _relative_error(grad, expected_grad) < 5e-2
 
 
 def test_hyper_connection_matches_plain_pytorch():
@@ -135,3 +176,48 @@ def test_hyper_connection_matches_plain_pytorch():
     torch.testing.assert_close(next_pre, expected_pre, rtol=1e-4, atol=1e-6)
     for grad, expected_grad in zip(grads, expected_grads):
         assert _relative_error(grad, expected_grad) < 2e-2
+
+
+def test_mhc_recompute_blocks_reproduce_the_gradients():
+    """Three chained fused sublayers with and without selective ``mhc`` recomputation.
+
+    Blocks of two sublayers: the first block releases its collapsed inputs and the streams
+    between its sublayers and recomputes them in backward; the last sublayer is a block of its
+    own.
+    """
+    from megatron.core.activation_policy.recompute.residual_recompute import (
+        build_residual_stream_recompute_plan,
+    )
+
+    torch.manual_seed(0)
+    module = sparse_attention.V41HyperConnection(_config("cudnn")).cuda()
+    branch = torch.nn.Linear(HIDDEN, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    parameters = [*module.parameters(), *branch.parameters()]
+
+    results = []
+    for recompute in (False, True):
+        generator = torch.Generator().manual_seed(1)
+        streams = torch.randn(11, 2, STREAMS * HIDDEN, generator=generator).cuda().bfloat16()
+        pre_mix = torch.rand(11, 2, STREAMS, generator=generator).cuda()
+        streams.requires_grad_(), pre_mix.requires_grad_()
+        plan = [None] * 3
+        if recompute:
+            plan = build_residual_stream_recompute_plan(num_layers=3, block_size=2)
+            assert [context.is_block_end for context in plan] == [False, True, True]
+        mixed, next_pre = streams, pre_mix
+        for context in plan:
+            mixed, next_pre = module(mixed, next_pre, branch, context)
+            if context is not None:
+                context.finalize(mixed)
+        seeds = [torch.randn(t.shape, generator=generator).cuda() for t in (mixed, next_pre)]
+        for parameter in parameters:
+            parameter.grad = None
+        ((mixed.float() * seeds[0]).sum() + (next_pre * seeds[1]).sum()).backward()
+        gradients = [streams.grad, pre_mix.grad, *(p.grad.clone() for p in parameters)]
+        results.append((mixed.detach().clone(), next_pre.detach().clone(), gradients))
+    (expected, expected_pre, expected_grads), (mixed, next_pre, grads) = results
+
+    # The recomputation runs the same kernels on the same inputs.
+    assert torch.equal(mixed, expected) and torch.equal(next_pre, expected_pre)
+    for grad, expected_grad in zip(grads, expected_grads):
+        assert _relative_error(grad, expected_grad) < 1e-4

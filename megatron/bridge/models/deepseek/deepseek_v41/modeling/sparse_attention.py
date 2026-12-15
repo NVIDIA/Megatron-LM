@@ -29,6 +29,7 @@ compresses with the ranks that hold the rest.
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -155,6 +156,13 @@ class IndexerSupervision:
 
     head_weights: Tensor | None = None
     """Fused loss only: ``[batch, sequence, index_heads]`` scaled head weights."""
+
+
+def recomputes(config: Any, module: str) -> bool:
+    """Whether selective activation recomputation covers ``module`` of the layers."""
+    return getattr(config, "recompute_granularity", None) == "selective" and module in (
+        getattr(config, "recompute_modules", None) or ()
+    )
 
 
 def uses_fused_kernels(config: Any) -> bool:
@@ -424,6 +432,7 @@ class V41SelfAttention(nn.Module):
         self.window = config.csa_window_size
         self.scale = self.head_dim**-0.5
         self.fused = uses_fused_kernels(config)
+        self.recompute_up_proj = recomputes(config, "mla_up_proj")
         self.per_token_loss = bool(getattr(config, "calculate_per_token_loss", False))
         if self.n_heads % self.n_groups:
             raise ValueError("The attention heads must divide evenly into output groups.")
@@ -483,8 +492,16 @@ class V41SelfAttention(nn.Module):
             freqs = table[positions]
 
         query_latent = self.q_layernorm(self.linear_q_down_proj(x))
-        query = self.linear_q_up_proj(query_latent).unflatten(-1, (self.n_heads, self.head_dim))
-        query = ops.rotate_tail(query, freqs, self.rope_dim)
+        up_projection = None
+        if self.recompute_up_proj and self.training:
+            # The query is by far the widest tensor of the layer: release it after the forward
+            # pass and project the latent again in backward.
+            from megatron.core.tensor_parallel.random import CheckpointWithoutOutput
+
+            up_projection = CheckpointWithoutOutput()
+            query = up_projection.checkpoint(self._up_project, query_latent, freqs)
+        else:
+            query = self._up_project(query_latent, freqs)
 
         kv = self.kv_layernorm(self.linear_kv_proj(x))
         kv = ops.rotate_tail(kv, freqs, self.rope_dim)
@@ -498,18 +515,26 @@ class V41SelfAttention(nn.Module):
             indices = torch.cat([indices, selected], dim=-1)
 
         sink, lse = self.core_attention.attn_sink, None
+        # The output loses the query's rotation again, so every position's is in one frame.
         if self.fused:
-            output, lse = kernels.sparse_attention(query, kv, sink, indices, self.scale)
+            output, lse = kernels.sparse_attention(query, kv, sink, indices, self.scale, freqs)
         else:
             output = ops.sparse_attention(query, kv, sink, indices, self.scale)
+            output = ops.rotate_tail(output, freqs, self.rope_dim, inverse=True)
         if supervision is not None:
             self._supervise_indexer(supervision, query, window_kv, compressed, lse, state)
-        # Remove the query's rotation again, so every position's output is in one frame.
-        output = ops.rotate_tail(output, freqs, self.rope_dim, inverse=True)
+        if up_projection is not None:
+            # Backward reaches the attention output before it needs the query.
+            up_projection.discard_output_and_register_recompute(output)
         output = output.reshape(batch, seq_len, self.n_groups, -1)
         group_weight = self.linear_o_group_proj.view(self.n_groups, self.o_lora_rank, -1)
         output = torch.einsum("bsgd,grd->bsgr", output, group_weight)
         return self.linear_proj(output.flatten(2))
+
+    def _up_project(self, query_latent: Tensor, freqs: Tensor) -> Tensor:
+        """``[batch, sequence, rank]`` latent to rotated ``[batch, sequence, heads, head_dim]``."""
+        query = self.linear_q_up_proj(query_latent).unflatten(-1, (self.n_heads, self.head_dim))
+        return ops.rotate_tail(query, freqs, self.rope_dim)
 
     def _supervise_indexer(
         self,
@@ -599,7 +624,11 @@ class V41HyperConnection(nn.Module):
         self.bias = nn.Parameter(torch.zeros(num_mixes))
 
     def forward(
-        self, streams: Tensor, pre_mix: Tensor | None, branch: Callable[[Tensor], Tensor]
+        self,
+        streams: Tensor,
+        pre_mix: Tensor | None,
+        branch: Callable[[Tensor], Tensor],
+        recompute: Any = None,
     ) -> tuple[Tensor, Tensor]:
         """Run ``branch`` on the collapsed streams and mix its output back.
 
@@ -608,28 +637,18 @@ class V41HyperConnection(nn.Module):
             pre_mix: ``[..., streams]`` collapse weights left by the previous sublayer, or None
                 for the first sublayer.
             branch: The sublayer, mapping ``[..., hidden]`` to ``[..., hidden]``.
+            recompute: This sublayer's share of a selective ``mhc`` recompute block (Megatron
+                Core's ``ResidualStreamRecomputeContext``), or None. With it, the collapsed
+                input and the mixed streams are released once the block's forward pass ends
+                and are recomputed in backward; the streams that end a block are kept.
 
         Returns:
             The updated streams and the collapse weights for the next sublayer.
         """
         if pre_mix is None:
             pre_mix = ops.initial_pre_mix(streams, self.n)
-        if self.fused:
-            return kernels.hyper_connection(
-                streams,
-                pre_mix,
-                branch,
-                self.mapping_proj.weight,
-                self.bias,
-                self.alpha_pre,
-                self.alpha_post,
-                self.alpha_res,
-                self.n,
-                self.norm_eps,
-                self.eps,
-                self.sinkhorn_iterations,
-            )
-        next_pre, post, comb = ops.hyper_connection_mixes(
+        impl = kernels if self.fused else ops
+        next_pre, post, comb = impl.hyper_connection_mixes(
             streams,
             self.mapping_proj.weight,
             self.bias,
@@ -641,5 +660,12 @@ class V41HyperConnection(nn.Module):
             self.eps,
             self.sinkhorn_iterations,
         )
-        output = branch(ops.aggregate_streams(streams, pre_mix, self.n))
-        return ops.mix_streams(output, streams, post, comb, self.n), next_pre
+        aggregate = partial(impl.aggregate_streams, num_streams=self.n)
+        mix = partial(impl.mix_streams, num_streams=self.n)
+        if recompute is None:
+            return mix(branch(aggregate(streams, pre_mix)), streams, post, comb), next_pre
+        output = branch(recompute.checkpoint(aggregate, streams, pre_mix))
+        if recompute.is_block_end:
+            # These streams stay: backward starts the block's recomputation from them.
+            return mix(output, streams, post, comb), next_pre
+        return recompute.checkpoint(mix, output, streams, post, comb), next_pre

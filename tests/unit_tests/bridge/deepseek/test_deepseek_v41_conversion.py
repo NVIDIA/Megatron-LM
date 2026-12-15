@@ -252,6 +252,17 @@ class TestDeepSeekV41Config:
         assert config.hybrid_layer_pattern is None
         config.validate()
 
+    def test_selective_recompute_accepts_the_modules_of_the_layers(self):
+        """Core ties ``mla_up_proj`` and ``mhc`` to modules this model does not build."""
+        config = self._config()
+        config.recompute_granularity = "selective"
+        config.recompute_modules = ["mla_up_proj", "mhc"]
+        config.finalize()
+        assert sorted(config.recompute_modules) == ["mhc", "mla_up_proj"]
+        config.recompute_modules = ["mhc", "core_attn"]
+        with pytest.raises(NotImplementedError, match="core_attn"):
+            config.validate()
+
     @pytest.mark.parametrize(
         ("field", "value", "error"),
         [
@@ -537,6 +548,59 @@ class TestDeepSeekV41ToyConversion:
         assert set(recomputed) == set(plain) and len(plain) > 50
         for name, gradient in plain.items():
             # The replay repeats the same operations, up to Transformer Engine's GEMM noise.
+            assert _relative_max_diff(recomputed[name].float(), gradient.float()) < 1e-3, name
+
+    @pytest.mark.parametrize(
+        ("modules", "block_layers"),
+        [(["mla_up_proj"], None), (["mhc"], None), (["mla_up_proj", "mhc"], 3)],
+        ids=["up-proj", "mhc", "both-blocks-of-3"],
+    )
+    def test_selective_recompute_reproduces_the_gradients(
+        self, tmp_path_dist_ckpt, monkeypatch, modules, block_layers
+    ):
+        """Releasing the query and the streams inside a block changes no gradient.
+
+        Blocks of three layers end inside a released block, between its attention and its
+        MoE; the indexer loss adds a second gradient path through the released tensors.
+        """
+        monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
+        name = f"deepseek_v41_selective_{len(modules)}{block_layers}"
+        with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            gradients = []
+            for selective in (False, True):
+                config = bridge.get_model_config()
+                config.params_dtype = torch.float32
+                config.bf16 = config.fp16 = False
+                config.pipeline_dtype = config.autocast_dtype = torch.float32
+                config.gradient_accumulation_fusion = False
+                config.dsa_indexer_loss_coeff = 0.5
+                if selective:
+                    config.recompute_granularity = "selective"
+                    config.recompute_modules = list(modules)
+                    config.mhc_recompute_layer_num = block_layers
+                model = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)[
+                    0
+                ].train()
+                torch.manual_seed(7)
+                input_ids = torch.randint(0, VOCAB, (2, 21), device="cuda")
+                position_ids = torch.arange(21, device="cuda").unsqueeze(0).expand(2, -1)
+                logits = model(input_ids, position_ids, None, runtime_gather_output=True)
+                logits.float().square().mean().backward()
+                gradients.append(
+                    {
+                        name: parameter.grad
+                        for name, parameter in model.named_parameters()
+                        if parameter.grad is not None
+                    }
+                )
+        plain, recomputed = gradients
+        assert set(recomputed) == set(plain) and len(plain) > 50
+        for name, gradient in plain.items():
+            # The recomputation repeats the same operations, up to Transformer Engine's GEMM noise.
             assert _relative_max_diff(recomputed[name].float(), gradient.float()) < 1e-3, name
 
     @pytest.mark.parametrize("recompute", [False, True], ids=["plain", "recompute"])
