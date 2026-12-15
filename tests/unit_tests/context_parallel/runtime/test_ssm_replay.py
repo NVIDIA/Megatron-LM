@@ -107,7 +107,12 @@ def test_runtime_cp_gdn_module_replays(variant):
                 original_cp_mode = module.config.linear_cp_mode
                 module.config.linear_cp_mode = "chunkwise"
                 try:
-                    with pytest.raises(ValueError, match="linear_cp_layout='zigzag'"):
+                    expected_error = (
+                        "GDN2 runtime context parallelism requires linear_cp_mode='headwise'"
+                        if variant == "gdn2"
+                        else "linear_cp_layout='zigzag'"
+                    )
+                    with pytest.raises(ValueError, match=expected_error):
                         module.forward_pre_attn_and_core_attn(
                             hidden, None, packed_seq_params=packed
                         )
