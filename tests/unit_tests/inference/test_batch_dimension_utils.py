@@ -248,6 +248,44 @@ class TestGenerateCUDAGraphEdgeCases:
                 assert g.token_count == g.decode_req_count * (num_spec + 1)
                 assert g.decode_req_count <= 32
 
+    @pytest.mark.parametrize("num_cuda_graphs", [4, 16, -1])
+    @pytest.mark.parametrize("num_speculative_tokens", [2, 3])
+    def test_speculative_decode_bound_above_max_tokens(
+        self, num_cuda_graphs, num_speculative_tokens
+    ):
+        """64 requests of 3 or 4 tokens each need more than a 128-token step holds. The context
+        then passes max_tokens as the ceiling, and a decode step schedules at most
+        max_tokens // (num_speculative_tokens + 1) requests. Graph generation must accept this
+        sizing, keep every graph within max_tokens, and give every decode step the scheduler
+        can form a graph."""
+        max_requests, max_tokens = 64, 128
+        tokens_per_request = num_speculative_tokens + 1
+        graph_list, _ = CUDAGraphBatchDimensionBuilder.generate_cuda_graph_batch_dimensions_list(
+            tp_size=1,
+            num_cuda_graphs=num_cuda_graphs,
+            cuda_graph_max_tokens=max_tokens,
+            cuda_graph_mixed_prefill_request_count=MIXED_PREFILL_COUNT,
+            max_requests=max_requests,
+            max_tokens=max_tokens,
+            max_sequence_length=MAX_SEQ_LEN,
+            use_cuda_graphs_for_non_decode_steps=True,
+            num_speculative_tokens=num_speculative_tokens,
+        )
+        assert graph_list and all(g.token_count <= max_tokens for g in graph_list)
+
+        max_decode_requests = max_tokens // tokens_per_request
+        for decode_req_count in range(1, max_decode_requests + 1):
+            matched = CUDAGraphBatchDimensionBuilder.match_graph_config(
+                real_batch_dim=BD(decode_req_count * tokens_per_request, 0, decode_req_count),
+                cuda_graph_batch_dimensions_list=graph_list,
+                match_ep_token_counts=False,
+                num_speculative_tokens=num_speculative_tokens,
+            )
+            assert matched is not None and matched.prefill_req_count == 0, (
+                f"no decode-only graph for {decode_req_count} decode requests: "
+                f"{sorted(str(g) for g in graph_list if g.prefill_req_count == 0)}"
+            )
+
     @pytest.mark.parametrize("batch_invariant", [False, True])
     def test_extra_prefill_token_counts_are_captured(self, monkeypatch, batch_invariant):
         """A prefill budget below the step capacity gets its own graph instead of padding

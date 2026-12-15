@@ -10944,6 +10944,72 @@ class TestDynamicInferenceEngine(KVHandoffTestMixin, DynamicInferenceEngineTestB
         not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
     )
     @torch.inference_mode()
+    def test_speculative_cuda_graphs_when_decode_bound_exceeds_max_tokens(self):
+        """An MTP engine with CUDA graphs starts and serves requests when max_requests *
+        (num_speculative_tokens + 1) exceeds max_tokens.
+
+        With 3 speculative tokens, 16 request slots and a 32-token step, a decode step holds
+        at most 8 requests, and the scheduler pauses the rest. Twelve 2-token prompts prefill
+        in one step and then decode at most 8 at a time. No captured graph may exceed
+        max_tokens, every decode-only step must replay a graph that holds it, and every
+        request must finish.
+        """
+        test_config = DynamicEngineTestConfig(
+            num_requests=12,
+            min_prompt_length=2,
+            max_prompt_length=2,
+            num_tokens_to_generate=6,
+            num_gap_steps=0,
+            num_speculative_tokens=3,
+            model_provider="gpt",
+            context_max_requests=16,
+            context_max_tokens=32,
+            num_cuda_graphs=4,
+            force_build_cuda_graphs=True,
+        )
+        env = self._build_test_env(test_config)
+        context = env.engine.context
+        max_decode_requests = context.max_tokens // (context.num_speculative_tokens + 1)
+        assert context.max_requests > max_decode_requests
+        graphs = context.cuda_graph_batch_dimensions_list
+        assert graphs and all(graph.token_count <= context.max_tokens for graph in graphs)
+
+        # Record each decode-only step's decode count, whether it replays a graph, and which.
+        initialize = context.initialize_attention_state
+        decode_steps = []
+
+        def record_decode_steps(*args, **kwargs):
+            result = initialize(*args, **kwargs)
+            if context.num_prefill_requests == 0:
+                decode_steps.append(
+                    (
+                        context.num_decode_requests,
+                        context.using_cuda_graph_this_step(),
+                        context.padded_batch_dimensions,
+                    )
+                )
+            return result
+
+        context.initialize_attention_state = record_decode_steps
+
+        for request in env.requests:
+            request.sampling_params.termination_id = -1
+            env.engine._add_request(request)
+        while env.engine.has_unfinished_requests():
+            self._run_step(env)
+
+        assert all(request.status == Status.COMPLETED for request in env.requests)
+        assert all(len(request.generated_tokens) == 6 for request in env.requests)
+        assert max(num_decode for num_decode, _, _ in decode_steps) == max_decode_requests
+        for num_decode, graphed, padded in decode_steps:
+            assert graphed and padded in graphs, decode_steps
+            assert padded.prefill_req_count == 0 and padded.decode_req_count >= num_decode
+
+    @pytest.mark.internal
+    @pytest.mark.skipif(
+        not is_fa_min_version("2.7.3"), reason="need latest flash attn for dynamic batching"
+    )
+    @torch.inference_mode()
     def test_speculative_logprobs_alignment_under_length_truncation(self):
         """Test that log probs count matches generated_tokens when speculative
         tokens are trimmed by num_tokens_to_generate (not by stop words).
