@@ -361,6 +361,19 @@ class _TensorParallelLayer(torch.nn.Module):
             return "meta"
         return torch.cuda.current_device()
 
+    def _apply(self, fn, recurse=True):
+        # Both to_empty and FSDP materialization replace meta Parameters. The
+        # replacement must retain the partition and gradient reduction metadata.
+        meta = {name: p for name, p in self.named_parameters(recurse=False) if p.is_meta}
+        result = super()._apply(fn, recurse=recurse)
+        for name, old in meta.items():
+            param = getattr(self, name)
+            copy_tensor_model_parallel_attributes(param, old)
+            for attr in ("allreduce", "sequence_parallel"):
+                if hasattr(old, attr):
+                    setattr(param, attr, getattr(old, attr))
+        return result
+
     @torch.no_grad()
     def _reset_parameters(self):
         """Initialize materialized parameters inside FSDP's RNG context."""

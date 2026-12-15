@@ -115,6 +115,15 @@ class TestTensorParallelLayers:
         materialized = build(True)
         assert all(param.is_meta for param in materialized.parameters())
         materialized.to_empty(device="cuda")
+        for actual, ref in zip(materialized.parameters(), eager.parameters(), strict=True):
+            for attr in (
+                "tensor_model_parallel",
+                "partition_dim",
+                "partition_stride",
+                "allreduce",
+                "sequence_parallel",
+            ):
+                assert getattr(actual, attr, None) == getattr(ref, attr, None)
         materialized.load_state_dict(eager.state_dict())
         if layer == "embedding":
             x = torch.randint(0, 128, (8, 64), device="cuda")
