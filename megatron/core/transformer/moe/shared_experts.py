@@ -22,6 +22,7 @@ from megatron.core.fp8_utils import get_fp8_recipe
 from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
+from megatron.core.inference.coresident.green_context import sibling_stream
 from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,
@@ -115,6 +116,22 @@ class SharedExpertMLP(MLP):
     # This stream is used when '--moe-shared-expert-overlap' is set.
     # The shared experts are scheduled into this stream to be overlapped with the dispatcher.
     stream = None
+    _inference_streams = {}
+
+    @classmethod
+    def inference_stream(cls) -> torch.cuda.Stream:
+        """Keep NVLS overlap on the calling worker's SMs during capture and eager runs.
+
+        Prefill captures a graph per SM partition on the same host thread. Key by
+        caller stream so each partition and decode get independent side streams.
+        Ordinary inference keeps the shared stream used by training.
+        """
+        current = torch.cuda.current_stream()
+        key = current.cuda_stream
+        if key not in cls._inference_streams:
+            cls._inference_streams[key] = sibling_stream(current)
+        side = cls._inference_streams[key]
+        return cls.stream if side is None else side
 
     def __init__(
         self,

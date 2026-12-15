@@ -544,7 +544,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # Set in dispatch_preprocess; consumed by token_dispatch and token_combine.
         self._local_tokens: int = 0
         # When shared_expert_overlap is enabled, the shared expert forward is launched
-        # on SharedExpertMLP.stream in dispatch_preprocess and joined in combine_postprocess.
+        # on the side stream in dispatch_preprocess and joined in combine_postprocess.
         self._shared_expert_output: Optional[torch.Tensor] = None
         # When True, the layer (not the dispatcher) is responsible for launching the
         # shared expert and adding its output. Used for the latent-MoE inference path
@@ -561,7 +561,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
 
         If shared_expert_overlap is enabled (set_shared_experts has been called)
         AND _external_shared_expert_launch is False, launch the entire shared-
-        expert forward on SharedExpertMLP.stream so it runs concurrently with
+        expert forward on the side stream so it runs concurrently with
         AGV dispatch, expert GEMMs, and RSV combine.
 
         When _external_shared_expert_launch is True (latent-MoE inference path),
@@ -570,7 +570,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         """
         self.hidden_shape = hidden_states.shape
         if self.shared_experts is not None and not self._external_shared_expert_launch:
-            stream = SharedExpertMLP.stream
+            stream = SharedExpertMLP.inference_stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 self._shared_expert_output = apply_module(self.shared_experts)(hidden_states)
@@ -730,7 +730,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         """Restore original input shape (e.g. [S/TP, B, H] from [S*B/TP, H]).
 
         If shared_expert_overlap is enabled AND _external_shared_expert_launch
-        is False, join SharedExpertMLP.stream and add the shared-expert output
+        is False, join the side stream and add the shared-expert output
         produced concurrently during dispatch+combine.
 
         When _external_shared_expert_launch is True (latent-MoE inference path),
@@ -739,7 +739,7 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         """
         output = hidden_states.view(self.hidden_shape)
         if self._shared_expert_output is not None:
-            torch.cuda.current_stream().wait_stream(SharedExpertMLP.stream)
+            torch.cuda.current_stream().wait_stream(SharedExpertMLP.inference_stream())
             output = output + self._shared_expert_output
             self._shared_expert_output = None
         return output

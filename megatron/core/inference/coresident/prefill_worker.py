@@ -183,10 +183,6 @@ def check_supported(
         raise ValueError(
             "Co-resident prefill does not support MoE routing replay with tensor parallelism"
         )
-    if model_config.moe_shared_expert_overlap:
-        # Its side stream (`SharedExpertMLP.stream`) is shared by the whole process and lies
-        # outside the threads' green contexts.
-        raise ValueError("Co-resident prefill does not support moe_shared_expert_overlap")
     if (
         model_config.batch_invariant_mode
         or batch_invariant.enabled()

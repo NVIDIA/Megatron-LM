@@ -63,7 +63,7 @@ VOCAB = 65536
 MAX_SEQ_LEN = 2048
 
 
-def _model(tp, num_experts=4, inference_rng_tracker=True, mtp=False):
+def _model(tp, num_experts=4, inference_rng_tracker=True, mtp=False, overlap=False):
     # A training run with local CUDA graphs, such as Megatron-RL's, uses the training tracker
     # with graph-safe RNG states.
     model_parallel_cuda_manual_seed(
@@ -83,6 +83,7 @@ def _model(tp, num_experts=4, inference_rng_tracker=True, mtp=False):
         num_moe_experts=num_experts,
         moe_ffn_hidden_size=128,
         moe_shared_expert_intermediate_size=128,
+        moe_shared_expert_overlap=overlap,
         moe_router_topk=2,
         moe_grouped_gemm=True,
         moe_router_dtype="fp32",
@@ -298,8 +299,14 @@ def test_coresident_mtp_serving(expert_parallel_env):
     asyncio.run(_serve_expert_parallel(expert_parallel_env, mtp=True))
 
 
-async def _serve_expert_parallel(tp, inference_rng_tracker=True, mtp=False):
-    model = _model(tp, inference_rng_tracker=inference_rng_tracker, mtp=mtp)
+@pytest.mark.internal
+@pytest.mark.parametrize("mtp", [False, True])
+def test_coresident_shared_expert_overlap(expert_parallel_env, mtp):
+    asyncio.run(_serve_expert_parallel(expert_parallel_env, mtp=mtp, overlap=True))
+
+
+async def _serve_expert_parallel(tp, inference_rng_tracker=True, mtp=False, overlap=False):
+    model = _model(tp, inference_rng_tracker=inference_rng_tracker, mtp=mtp, overlap=overlap)
     nccl_calls = {}
     serving = threading.Event()
     with _count_nccl_collectives(nccl_calls, serving):

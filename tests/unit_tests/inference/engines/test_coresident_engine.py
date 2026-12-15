@@ -26,6 +26,7 @@ from megatron.core.inference.coresident.expert_sharing import check_shareable
 from megatron.core.inference.coresident.green_context import (
     green_contexts_supported,
     release_partitions,
+    sm_partitions,
     whole_device_partition,
 )
 from megatron.core.inference.coresident.prefill_worker import (
@@ -52,6 +53,7 @@ from megatron.core.transformer.cuda_graphs import (
     delete_cuda_graphs,
     forget_cuda_graphs,
 )
+from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.inference.engines.ssm_test_helpers import (
     hybrid_mixer_kwargs,
@@ -479,6 +481,28 @@ def test_coresident_shutdown_frees_the_prefill_copy(coresident_env):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+def test_shared_expert_stream_per_partition(coresident_env, monkeypatch):
+    """A single host thread captures decode and multiple prefill partitions."""
+    ordinary = torch.cuda.Stream()
+    monkeypatch.setattr(SharedExpertMLP, "stream", ordinary)
+    partitions = [whole_device_partition(), *sm_partitions([8, 16])]
+    try:
+        sides = []
+        for partition in partitions:
+            with torch.cuda.stream(partition.stream):
+                side = SharedExpertMLP.inference_stream()
+                assert side != partition.stream and side != ordinary
+                assert side not in sides
+                sides.append(side)
+        for partition, side in zip(partitions, sides):
+            with torch.cuda.stream(partition.stream):
+                assert SharedExpertMLP.inference_stream() is side
+        assert SharedExpertMLP.inference_stream() is ordinary
+    finally:
+        release_partitions(partitions)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @torch.inference_mode()
 def test_coresident_engine_records_first_token_before_decode(coresident_env):
     """Checks that a prompt's first token is recorded as soon as its prefill ends.
@@ -643,9 +667,8 @@ def test_rejects_unsupported_configurations():
         check_supported(
             types.SimpleNamespace(**{**vars(supported), "transformer_impl": "local"}), config, pgs
         )
-    with pytest.raises(ValueError, match="moe_shared_expert_overlap"):
-        overlapped = types.SimpleNamespace(**{**vars(supported), "moe_shared_expert_overlap": True})
-        check_supported(overlapped, config, pgs)
+    overlapped = types.SimpleNamespace(**{**vars(supported), "moe_shared_expert_overlap": True})
+    check_supported(overlapped, speculative, parallel)
     for change in (
         dict(batch_invariant_mode=True),
         dict(batch_invariant_tp_shards=2),

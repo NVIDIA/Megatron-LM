@@ -933,6 +933,11 @@ request needs one input row plus one row per proposal. With tensor or expert par
 use `--cuda-graph-impl local` and enable graphs for both prefill and decode. Warmup loads
 the verification kernels before either thread can block on a peer GPU.
 
+**Shared experts.** With the NVLS dispatcher, `--moe-shared-expert-overlap` runs
+the shared expert alongside the routed experts. Decode and each prefill SM partition
+use separate side streams on their own green contexts. This also works with MTP
+and latent MoE projections.
+
 **SM shares.** Each prefill round runs on one of a few green-context partitions. By default
 they are derived from the GPU. You can set them with `CoresidentConfig.prefill_sms`
 (`--inference-coresident-prefill-sms`). The defaults are the largest partition that still
