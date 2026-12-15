@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import torch
 import torch.nn.functional
 
+from megatron.core.fusions.fused_float_upcast import upcast_storage_range_to_fp32
 from megatron.core.utils import get_model_config, log_single_rank
 
 from ..dist_checkpointing.optimizer import KEEP_VARS_HINT
@@ -64,7 +65,11 @@ from ..fp8_utils import (
     quantize_param_shard,
 )
 from ..full_cuda_graph import FullIterationGradCopy
-from ..transformer.fsdp_dtensor_checkpoint import handle_experts_in_state_dict
+from ..transformer.fsdp_dtensor_checkpoint import (
+    get_pp_global_layer_prefixes,
+    handle_experts_in_state_dict,
+    rename_pp_layer_keys,
+)
 from ..transformer.module import MegatronModule
 from . import rounding
 from .grad_scaler import MegatronGradScaler
@@ -332,10 +337,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         Build mapping between params and their grad buffers.
 
         This method does the initial setup for the method above. This setup
-        includes determining the shard ranges into the param_and_grad_buffer
-        for each data-parallel (DP) rank. Each DP rank keeps range info for
-        all other DP ranks, for the purpose of creating args for
-        reduce-scatter and all-gather.
+        includes determining this data-parallel (DP) rank's shard range into
+        the param_and_grad_buffer. The range comes from
+        _ParamAndGradBucket.get_shard_range, which also gives the local views
+        for the reduce-scatter and all-gather.
         """
 
         data_parallel_rank = param_and_grad_buffer.data_parallel_group.rank()
@@ -353,27 +358,13 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             f"by the group the optimizer shards over."
         )
 
+        # Local DP rank's shard of this bucket; the reduce-scatter and all-gather use the same one.
         bucket = param_and_grad_buffer.buckets[bucket_index]
-        gbuf_size = bucket.grad_data.numel()
-        assert (
-            gbuf_size % data_parallel_world_size == 0
-        ), f"Each bucket's buffer size should be divisible by {data_parallel_world_size}"
-        max_gbuf_range_size = gbuf_size // data_parallel_world_size
-
-        # All world ranges (i.e., across all data parallel ranks).
-        gbuf_world_all_ranges = []
-        for r in range(data_parallel_world_size):
-            # Compute start of chunk in this bucket.
-            gbuf_world_start = r * max_gbuf_range_size
-            gbuf_world_end = min(gbuf_size, gbuf_world_start + max_gbuf_range_size)
-            # Add bucket's offset in grad buffer.
-            gbuf_world_range = Range(
-                gbuf_world_start + bucket.offset, gbuf_world_end + bucket.offset
-            )
-            gbuf_world_all_ranges.append(gbuf_world_range)
-
-        # Local DP's ranges.
-        gbuf_world_range = gbuf_world_all_ranges[data_parallel_rank]
+        gbuf_world_start, gbuf_world_end = bucket.get_shard_range(
+            data_parallel_rank, data_parallel_world_size
+        )
+        # Add bucket's offset in grad buffer.
+        gbuf_world_range = Range(gbuf_world_start + bucket.offset, gbuf_world_end + bucket.offset)
 
         # Get each param's ranges.
         param_range_map = cls._build_model_gbuf_param_range_map(
@@ -1689,11 +1680,18 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         self.optimizer.zero_grad()
 
     def _param_name(self, param: torch.nn.Parameter) -> str:
-        """Get the name of the parameter."""
+        """Get the name of the parameter.
+
+        Names use global pipeline-parallel layer and expert indices, like
+        :func:`~megatron.core.transformer.fsdp_dtensor_checkpoint.get_global_unique_param_name`,
+        so that they are unique across ranks.
+        """
         if not hasattr(self, "param_to_name"):
             name_to_param = {}
             for model_chunk in self.model_chunks:
-                _name_to_param = dict(model_chunk.named_parameters())
+                _name_to_param = rename_pp_layer_keys(
+                    dict(model_chunk.named_parameters()), get_pp_global_layer_prefixes(model_chunk)
+                )
                 common_keys = name_to_param.keys() & _name_to_param.keys()
                 if common_keys:
                     raise ValueError(
@@ -3163,9 +3161,85 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
             copy_group_grads(self.model_float16_groups, self.shard_float16_groups)
             copy_group_grads(self.model_fp32_groups, self.shard_fp32_groups)
+        elif getattr(self.config, "fused_main_grad_copy", False):
+            self._copy_model_grads_to_main_grads_by_run()
         else:
             copy_group_grads(self.model_float16_groups, self.shard_fp32_from_float16_groups)
             copy_group_grads(self.model_fp32_groups, self.shard_fp32_groups)
+
+    # Largest gap, in elements, between two gradient shards converted by one kernel.
+    _MAX_RUN_GAP = 65536
+
+    def _main_grad_copy_runs(self):
+        """Group this rank's gradient shards into runs of nearby shards of one grad buffer.
+
+        Returns a list of ``(model_param, start, end, members)``. ``start`` and ``end`` are
+        element offsets into the storage of ``model_param.main_grad``, and ``members`` lists
+        ``(shard_main_param, start, numel)`` for the shards in the run. BF16 and FP16 shards up
+        to ``_MAX_RUN_GAP`` elements apart join one run, so normally each bucket's shard is one
+        run. Other gradients form one run per parameter.
+        """
+        entries = []
+        for model_groups, shard_main_groups in (
+            (self.model_float16_groups, self.shard_fp32_from_float16_groups),
+            (self.model_fp32_groups, self.shard_fp32_groups),
+        ):
+            for model_group, shard_main_group in zip(model_groups, shard_main_groups):
+                for model_param, shard_main_param in zip(model_group, shard_main_group):
+                    param_range = self._get_model_param_range_map(model_param)["param"]
+                    assert param_range.size == shard_main_param.nelement()
+                    model_grad = model_param.main_grad
+                    assert model_grad.is_contiguous()
+                    entries.append(
+                        (
+                            model_grad.untyped_storage().data_ptr(),
+                            str(model_grad.dtype),
+                            model_grad.storage_offset() + param_range.start,
+                            param_range.size,
+                            model_param,
+                            shard_main_param,
+                        )
+                    )
+        entries.sort(key=lambda e: e[:3])
+        runs = []
+        last_key = None
+        for storage, dtype, start, numel, model_param, shard_main_param in entries:
+            groupable = model_param.main_grad.dtype in (torch.bfloat16, torch.float16)
+            if (
+                groupable
+                and last_key == (storage, dtype)
+                and 0 <= start - runs[-1][2] <= self._MAX_RUN_GAP
+            ):
+                runs[-1][2] = start + numel
+                runs[-1][3].append((shard_main_param, start, numel))
+            else:
+                runs.append([model_param, start, start + numel, [(shard_main_param, start, numel)]])
+            last_key = (storage, dtype) if groupable else None
+        return [tuple(run) for run in runs]
+
+    def _copy_model_grads_to_main_grads_by_run(self):
+        """Same FP32 main grads as ``shard_main_param.grad = shard_model_grad.float()``, with
+        one vectorized conversion per run of nearby gradient shards (see
+        ``_main_grad_copy_runs``) instead of one cast kernel per parameter. Each main grad is a
+        view of its run's FP32 tensor. The conversion is exact, so the values are identical."""
+        runs = getattr(self, "_main_grad_runs", None)
+        if runs is None or any(
+            model_param.main_grad.untyped_storage().data_ptr() != storage
+            for model_param, _, _, _, storage in runs
+        ):
+            runs = [
+                (*run, run[0].main_grad.untyped_storage().data_ptr())
+                for run in self._main_grad_copy_runs()
+            ]
+            self._main_grad_runs = runs
+        for model_param, start, end, members, _ in runs:
+            grad = model_param.main_grad
+            if grad.dtype in (torch.bfloat16, torch.float16):
+                flat = upcast_storage_range_to_fp32(grad, start, end)
+            else:
+                flat = grad.as_strided((end - start,), (1,), start).float()
+            for shard_main_param, shard_start, numel in members:
+                shard_main_param.grad = flat[shard_start - start : shard_start - start + numel]
 
     def _copy_main_params_to_model_params(self):
         """

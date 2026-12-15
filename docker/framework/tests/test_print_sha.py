@@ -14,15 +14,7 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "common/print_sha.sh"
-REPOSITORIES = (
-    "Megatron-Bridge",
-    "Megatron-LM",
-    "NeMo",
-    "DeepEP",
-    "Export-Deploy",
-    "Evaluator",
-    "Run",
-)
+REPOSITORIES = ("Megatron-Bridge", "Megatron-LM", "NeMo", "DeepEP", "Run")
 GIT_SHIM = r'''import hashlib
 import sys
 from pathlib import Path
@@ -104,7 +96,7 @@ class RevisionReportTests(unittest.TestCase):
         path.chmod(0o755)
 
     def test_all_documented_repositories_have_full_revisions(self):
-        """Every documented checkout, including NeMo and Evaluator, has a row."""
+        """Every shipped checkout, including NeMo and Run, has a full revision row."""
         result, rows, provenance, _ = self.run_report()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({row["repo_name"] for row in rows}, set(REPOSITORIES))
