@@ -86,7 +86,6 @@ _Wrapped = TypeVar('_Wrapped', bound=Callable)
 """A function or class which has been wrapped by a decorator."""
 
 
-@contextmanager
 def null_decorator(*args, **kwargs):
     """
     No-op decorator.
