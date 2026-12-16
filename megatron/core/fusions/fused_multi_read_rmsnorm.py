@@ -14,7 +14,7 @@ The sum is rounded once, so the input gradient is not bitwise identical to autog
 sequential adds. The weight gradient comes from a fixed-order reduction and is deterministic.
 """
 
-from typing import Tuple
+from typing import Optional, Tuple
 from unittest.mock import MagicMock
 
 import torch
@@ -246,14 +246,47 @@ def multi_read_rmsnorm(
     )
 
 
-def reference_rmsnorm(
-    x: torch.Tensor, weight: torch.Tensor, eps: float, zero_centered_gamma: bool = False
-) -> torch.Tensor:
-    """Plain PyTorch RMSNorm in FP32 (for tests)."""
-    w = weight.float() + 1.0 if zero_centered_gamma else weight.float()
-    xf = x.float()
-    rstd = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
-    return (xf * rstd * w).to(x.dtype)
+def rmsnorm_module_supports_multi_read(norm: torch.nn.Module) -> bool:
+    """True if ``norm`` is an RMSNorm module whose forward ``multi_read_rmsnorm`` can replace:
+    a 1-D weight, no bias and a float ``eps``."""
+    weight = getattr(norm, "weight", None)
+    return (
+        isinstance(weight, torch.Tensor)
+        and weight.dim() == 1
+        and getattr(norm, "bias", None) is None
+        and isinstance(getattr(norm, "eps", None), float)
+    )
 
 
-__all__ = ["multi_read_rmsnorm", "can_use_multi_read_rmsnorm", "reference_rmsnorm"]
+def multi_read_rmsnorm_module(
+    norm: torch.nn.Module,
+    x: torch.Tensor,
+    num_reads: int,
+    zero_centered_gamma: bool = False,
+    return_residual: bool = False,
+) -> Optional[Tuple[torch.Tensor, ...]]:
+    """``multi_read_rmsnorm`` with the weight and ``eps`` of the RMSNorm module ``norm``.
+
+    ``norm`` must pass ``rmsnorm_module_supports_multi_read``. Its ``zero_centered_gamma``
+    attribute, if it has one, overrides the argument. Returns ``None`` if the kernels do not
+    support this input (the caller then runs ``norm`` itself).
+    """
+    weight = norm.weight
+    if weight.dtype != x.dtype or not can_use_multi_read_rmsnorm(x, weight, num_reads):
+        return None
+    return multi_read_rmsnorm(
+        x,
+        weight,
+        norm.eps,
+        num_reads,
+        zero_centered_gamma=getattr(norm, "zero_centered_gamma", zero_centered_gamma),
+        return_residual=return_residual,
+    )
+
+
+__all__ = [
+    "multi_read_rmsnorm",
+    "multi_read_rmsnorm_module",
+    "can_use_multi_read_rmsnorm",
+    "rmsnorm_module_supports_multi_read",
+]

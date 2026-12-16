@@ -121,15 +121,43 @@ class TestMoEFuseInputGrad:
         layer(x.clone().requires_grad_(), attention_mask=mask)
         assert spy.calls == []
 
-    def test_not_used_with_moe_layer_recompute(self, monkeypatch):
-        layer = self._build(
-            moe_fuse_input_grad=True, recompute_granularity="selective", recompute_modules=["moe"]
+    @pytest.mark.parametrize(
+        "options, message",
+        [
+            ({"normalization": "LayerNorm"}, "normalization='LayerNorm'"),
+            ({"fp32_residual_connection": True}, "fp32_residual_connection"),
+            (
+                {"recompute_granularity": "selective", "recompute_modules": ["moe"]},
+                "'moe' in recompute_modules",
+            ),
+            (
+                {"recompute_granularity": "selective", "recompute_modules": ["layernorm"]},
+                "'layernorm' in recompute_modules",
+            ),
+            ({"mlp_chunks_for_training": 2}, "mlp_chunks_for_training > 1"),
+        ],
+    )
+    def test_config_rejects_unsupported_settings(self, options, message):
+        kwargs = dict(
+            num_layers=1,
+            hidden_size=256,
+            num_attention_heads=4,
+            normalization="RMSNorm",
+            num_moe_experts=4,
+            moe_router_topk=2,
+            moe_ffn_hidden_size=256,
+            moe_token_dispatcher_type="alltoall",
         )
-        spy = _Spy(monkeypatch)
-        torch.manual_seed(0)
-        x = torch.randn(16, 2, 256, device="cuda", dtype=torch.bfloat16)
-        self._run(layer, x, torch.randn_like(x))
-        assert spy.calls == []
+        kwargs.update(options)
+        with pytest.raises(ValueError, match="moe_fuse_input_grad is not supported with") as e:
+            TransformerConfig(moe_fuse_input_grad=True, **kwargs)
+        assert message in str(e.value)
+        TransformerConfig(**kwargs)  # the same settings are valid without the option
+
+    def test_layer_reads(self):
+        assert self._build(moe_fuse_input_grad=True)._moe_input_num_reads == 3
+        assert self._build(moe_fuse_input_grad=True, shared=None)._moe_input_num_reads == 2
+        assert self._build()._moe_input_num_reads == 0
 
     def test_moe_layer_rejects_reads_with_recompute(self):
         layer = self._build(recompute_granularity="selective", recompute_modules=["moe"])

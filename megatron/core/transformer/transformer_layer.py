@@ -587,6 +587,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                     self.recompute_mlp = True
 
         self._set_offload_modules()
+        self._moe_input_num_reads = self._moe_input_multi_read_num_reads()
         self.off_interface = _get_offloading_interface()
         self.mlp_norm_manager = None
         # @jcasper how should we handle nvfuser?
@@ -1402,69 +1403,68 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             return output
         return output.transpose(0, 1).reshape(mbs * packed_seq_params.tokens_per_sample, 1, -1)
 
+    def _moe_input_multi_read_num_reads(self) -> int:
+        """Number of pre-MLP norm outputs for ``moe_fuse_input_grad`` (0: not used).
+
+        TransformerConfig rejects the settings the option does not support. This checks what
+        only the built layer knows: an MoE MLP, an RMSNorm module the fused kernel can replace,
+        and no subclass that changes the pre-MLP norm or residual.
+        """
+        from megatron.core.fusions.fused_multi_read_rmsnorm import (
+            rmsnorm_module_supports_multi_read,
+        )
+        from megatron.core.transformer.moe.moe_layer import MoELayer
+
+        if not (
+            self.config.moe_fuse_input_grad
+            and isinstance(self.mlp, MoELayer)
+            and not isinstance(self.pre_mlp_layernorm, IdentityOp)
+            and rmsnorm_module_supports_multi_read(self.pre_mlp_layernorm)
+            and type(self)._pre_mlp_layernorm_and_residual
+            is _TransformerLayer._pre_mlp_layernorm_and_residual
+            and not self.recompute_pre_mlp_layernorm
+            and not self.offload_mlp_norm
+            and not self.mlp.moe_layer_recompute
+        ):
+            return 0
+        # Dispatch and router; the shared experts read too unless they overlap the dispatch.
+        return 3 if self.mlp.use_shared_expert and not self.mlp.shared_expert_overlap else 2
+
     def _moe_input_multi_read(
         self,
         hidden_states: Tensor,
         inference_context: BaseInferenceContext | None,
         packed_seq_params: Optional[PackedSeqParams],
     ) -> Optional[tuple[Tensor, Tensor, Optional[Tensor], Tensor]]:
-        """Pre-MLP RMSNorm with one output per MoE input consumer (``moe_fuse_input_grad``).
+        """Pre-MLP RMSNorm with one output per MoE input reader (``moe_fuse_input_grad``).
 
-        The token dispatch, the router and the shared experts each get their own output of
-        ``multi_read_rmsnorm`` (one storage), so their input gradients come back separately
-        and the norm backward kernel adds them. Returns ``(dispatch_input, router_input,
-        shared_expert_input, residual)``, or ``None`` where the default pre-MLP path must run.
+        Returns ``(dispatch_input, router_input, shared_expert_input, residual)``, or ``None``
+        where the default pre-MLP path must run.
         """
-        from megatron.core.fusions.fused_multi_read_rmsnorm import (
-            can_use_multi_read_rmsnorm,
-            multi_read_rmsnorm,
-        )
-        from megatron.core.transformer.moe.moe_layer import MoELayer
+        from megatron.core.fusions.fused_multi_read_rmsnorm import multi_read_rmsnorm_module
 
-        norm, mlp, config = self.pre_mlp_layernorm, self.mlp, self.config
-        weight = getattr(norm, "weight", None)
+        num_reads = self._moe_input_num_reads
         if not (
-            config.moe_fuse_input_grad
+            num_reads
             and self.training
             and torch.is_grad_enabled()
             and hidden_states.requires_grad
             and inference_context is None
-            and isinstance(mlp, MoELayer)
-            and config.normalization == "RMSNorm"
-            and not config.fp32_residual_connection
-            and not isinstance(norm, IdentityOp)
-            and isinstance(weight, torch.Tensor)
-            and getattr(norm, "bias", None) is None
-            and isinstance(getattr(norm, "eps", None), float)
-            and weight.dtype == hidden_states.dtype
-            and not self.recompute_pre_mlp_layernorm
-            and not getattr(self, "offload_mlp_norm", False)
-            and not self.recompute_mlp
-            and config.mlp_chunks_for_training <= 1
-            and not mlp.moe_layer_recompute
-            and not config.moe_training_matches_inference
-            and config.moe_megakernel_backend is None
             and self._get_residual_connection_for_mlp(operation="read") is None
-            # Subclasses that change the pre-MLP norm or residual keep their own path.
-            and type(self)._pre_mlp_layernorm_and_residual
-            is _TransformerLayer._pre_mlp_layernorm_and_residual
             and getattr(packed_seq_params, "tokens_per_sample", None) is None
         ):
             return None
-        num_reads = 3 if mlp.use_shared_expert and not mlp.shared_expert_overlap else 2
-        if not can_use_multi_read_rmsnorm(hidden_states, weight, num_reads):
-            return None
-        outputs = multi_read_rmsnorm(
+        returns_residual = self._pre_mlp_layernorm_returns_residual
+        outputs = multi_read_rmsnorm_module(
+            self.pre_mlp_layernorm,
             hidden_states,
-            weight,
-            norm.eps,
             num_reads,
-            zero_centered_gamma=getattr(
-                norm, "zero_centered_gamma", config.layernorm_zero_centered_gamma
-            ),
-            return_residual=self._pre_mlp_layernorm_returns_residual,
+            zero_centered_gamma=self.config.layernorm_zero_centered_gamma,
+            return_residual=returns_residual,
         )
-        residual = outputs[num_reads] if self._pre_mlp_layernorm_returns_residual else hidden_states
+        if outputs is None:
+            return None
+        residual = outputs[num_reads] if returns_residual else hidden_states
         shared_expert_input = outputs[2] if num_reads == 3 else None
         return outputs[0], outputs[1], shared_expert_input, residual
 

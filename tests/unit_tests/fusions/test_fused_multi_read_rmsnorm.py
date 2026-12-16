@@ -9,7 +9,8 @@ from megatron.core.fusions.fused_multi_read_rmsnorm import (
     HAVE_TRITON,
     can_use_multi_read_rmsnorm,
     multi_read_rmsnorm,
-    reference_rmsnorm,
+    multi_read_rmsnorm_module,
+    rmsnorm_module_supports_multi_read,
 )
 
 pytestmark = pytest.mark.skipif(
@@ -19,6 +20,14 @@ pytestmark = pytest.mark.skipif(
 
 def _rel(actual, expected):
     return ((actual.float() - expected).norm() / expected.norm()).item()
+
+
+def reference_rmsnorm(x, weight, eps, zero_centered_gamma=False):
+    """Plain PyTorch RMSNorm in FP32."""
+    w = weight.float() + 1.0 if zero_centered_gamma else weight.float()
+    xf = x.float()
+    rstd = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    return (xf * rstd * w).to(x.dtype)
 
 
 def _reference(x, weight, eps, zero_centered, read_grads, residual_grad):
@@ -126,3 +135,29 @@ def test_unsupported_inputs():
     assert not can_use_multi_read_rmsnorm(x, torch.ones(9, device="cuda"), 2)
     with pytest.raises(ValueError, match="unsupported input"):
         multi_read_rmsnorm(x, weight, 1e-6, 4)
+
+
+class _Norm(torch.nn.Module):
+    def __init__(self, hidden, dtype, bias=False, zero_centered_gamma=None):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.randn(hidden, device="cuda", dtype=dtype))
+        self.bias = torch.nn.Parameter(torch.zeros_like(self.weight)) if bias else None
+        self.eps = 1e-5
+        if zero_centered_gamma is not None:
+            self.zero_centered_gamma = zero_centered_gamma
+
+
+def test_rmsnorm_module_helpers():
+    """The module helpers use the module's weight, eps and zero_centered_gamma."""
+    torch.manual_seed(5)
+    x = torch.randn(16, 2, 512, device="cuda", dtype=torch.bfloat16)
+    assert rmsnorm_module_supports_multi_read(_Norm(512, torch.bfloat16))
+    assert not rmsnorm_module_supports_multi_read(_Norm(512, torch.bfloat16, bias=True))
+    assert not rmsnorm_module_supports_multi_read(torch.nn.Linear(4, 4))
+    for zero_centered in (False, True):
+        norm = _Norm(512, torch.bfloat16, zero_centered_gamma=zero_centered)
+        outs = multi_read_rmsnorm_module(norm, x, 2, zero_centered_gamma=not zero_centered)
+        expected = multi_read_rmsnorm(x, norm.weight, norm.eps, 1, zero_centered)[0]
+        assert len(outs) == 2 and torch.equal(outs[0], expected) and torch.equal(outs[1], expected)
+    # A weight dtype that differs from the input: the caller runs the module itself.
+    assert multi_read_rmsnorm_module(_Norm(512, torch.float32), x, 2) is None

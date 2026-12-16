@@ -947,12 +947,13 @@ class TransformerConfig(ModelParallelConfig):
     ``fused_residual_rmsnorm``, adds the residual gradient. This removes both adds and the
     write and re-read of their sum.
 
-    It applies to RMSNorm MoE layers in training when the pre-MLP norm is a separate module
-    and is not recomputed or offloaded, and the MLP is called directly (no MLP or MoE layer
-    recompute, MLP chunking, residual connection module, packed-sequence un-flattening,
-    moe_training_matches_inference or partial MoE CUDA graphs); otherwise the layer uses the
-    default path. The sum and the norm backward round once, so the input gradient is not
-    bitwise identical to the default path.
+    The config rejects the settings it does not support: no MoE, a norm other than RMSNorm,
+    fp32_residual_connection, full recompute, 'layernorm' or 'moe' in recompute_modules,
+    'mlp_norm' in offload_modules, mlp_chunks_for_training > 1, moe_training_matches_inference,
+    moe_megakernel_backend, mHC connections, wide_residual and moe_shortcut_connection. Layers
+    whose MLP is not an MoE layer, a residual connection module, packed-sequence un-flattening,
+    partial MoE CUDA graphs and evaluation use the default path. The sum and the norm backward round once, so the input
+    gradient is not bitwise identical to the default path.
     """
 
     use_grouped_gemm_for_shared_expert: bool = False
@@ -5862,6 +5863,39 @@ class TransformerConfig(ModelParallelConfig):
                         "moe_hybridep_pad_uneven_dispatch_inputs=True because packed token "
                         "counts can differ across dispatcher ranks"
                     )
+
+        if self.moe_fuse_input_grad:
+            self._validate_moe_fuse_input_grad()
+
+    def _validate_moe_fuse_input_grad(self):
+        """Reject the settings that ``moe_fuse_input_grad`` does not support."""
+        selective = self.recompute_granularity == "selective"
+        recompute_modules = (self.recompute_modules or []) if selective else []
+        offload_modules = (
+            (self.offload_modules or []) if self.fine_grained_activation_offloading else []
+        )
+        unsupported = {
+            "num_moe_experts is not set": self.num_moe_experts is None,
+            f"normalization={self.normalization!r} (needs 'RMSNorm')": (
+                self.normalization != "RMSNorm"
+            ),
+            "fp32_residual_connection": self.fp32_residual_connection,
+            "full recompute": self.recompute_granularity == "full",
+            "'layernorm' in recompute_modules": "layernorm" in recompute_modules,
+            "'moe' in recompute_modules": "moe" in recompute_modules,
+            "'mlp_norm' in offload_modules": "mlp_norm" in offload_modules,
+            "mlp_chunks_for_training > 1": self.mlp_chunks_for_training > 1,
+            "moe_training_matches_inference": self.moe_training_matches_inference,
+            "moe_megakernel_backend": self.moe_megakernel_backend is not None,
+            "enable_mhc_connections": self.enable_mhc_connections,
+            # The wide-residual seams fuse this norm and its gradient reads themselves.
+            "wide_residual": self.wide_residual is not None,
+            # The shortcut router reads another layer's output, not this norm's.
+            "moe_shortcut_connection": self.moe_shortcut_connection,
+        }
+        found = [name for name, bad in unsupported.items() if bad]
+        if found:
+            raise ValueError("moe_fuse_input_grad is not supported with: " + ", ".join(found) + ".")
 
 
 @dataclass
