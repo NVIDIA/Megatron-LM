@@ -25,10 +25,19 @@ skill keyword — infer it from the artifact you read.
 - All PRs must be created as **drafts**. Use `gh pr create --draft` or the GitHub UI draft option.
 - Never push branches directly to `https://github.com/NVIDIA/Megatron-LM`. You must push your branch to a personal fork (e.g. `https://github.com/<your-username>/Megatron-LM`), then open a PR from the fork's branch against `NVIDIA/Megatron-LM`.
 - When rebasing, cherry-picking or committing, sign the commits with both `-s` and `-S`: `-s` adds the required
-  `Signed-off-by` trailer, and `-S` signs the commit so copy-pr-bot and
-  `/ok to test` can verify the pushed commit without manually specifying the SHA.
-  `/ok to test` is not required for PR authors in `NVIDIA/mcore-engineers` as long as
-  they sign their commits with `-S`.
+  `Signed-off-by` trailer, and `-S` signs the commit so copy-pr-bot can verify it and copy
+  it to `pull-request/<PR number>`, where CI runs.
+- To start CI, comment `/ci <full-sha>` on the PR with its current head
+  (`git rev-parse HEAD`). Every new commit needs a new `/ci`. Without it, costly
+  jobs wait at `cicd-wait-for-ci-command`, even for an automatically copied ready PR.
+  PRs whose head is in `svcnemo-autobot/Megatron-LM` need no `/ci`: Autobot
+  releases the gate itself and ignores a `/ci` from that account.
+- To request an Autobot review, comment `/review <full-sha>`, or
+  `/review-approve <full-sha>` for an approval verdict. Pass the SHA: drafts aren't
+  copied to `pull-request/<PR number>` automatically.
+- Both commands copy the head to `pull-request/<PR number>` first when needed. Don't
+  post `/ok to test`; it only copies the head and starts no costly CI. See
+  [docs/developer/submit.md](./docs/developer/submit.md).
 - Authors in `NVIDIA/mcore-engineers` should sign using their NVIDIA emails so they
   are automatically added to the right user groups on the internal Slack
   workspace.

@@ -1,0 +1,240 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""CPU context/interface checks, not Docker build or runtime validation."""
+
+import re
+import shlex
+import subprocess
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+FRAMEWORK = ROOT / "docker/framework"
+REVISION = "88c69034ade976b6fa21e9851c4d56b1274cb2ee"
+
+
+def instructions(path):
+    """Join Docker continuation lines without interpreting stage references."""
+    lines = []
+    pending = ""
+    for raw in path.read_text().splitlines():
+        if raw.lstrip().startswith("#"):
+            continue
+        continuation = raw.endswith("\\")
+        pending += raw[:-1] + " " if continuation else raw
+        if not continuation:
+            if pending.strip():
+                lines.append(pending.strip())
+            pending = ""
+    if pending:
+        raise ValueError(f"Unterminated Docker continuation in {path}")
+    return lines
+
+
+class ContextTests(unittest.TestCase):
+    """Check the relocated files have a complete local build-input closure."""
+
+    def test_run_shell_syntax(self):
+        """Check joined shell RUN commands without executing installation steps."""
+        for dockerfile in FRAMEWORK.glob("Dockerfile.*"):
+            for line in instructions(dockerfile):
+                if line.startswith("RUN "):
+                    command = line[4:]
+                    while command.startswith("--mount="):
+                        command = command.split(None, 1)[1]
+                    with self.subTest(file=dockerfile.name, command=command[:60]):
+                        subprocess.run(["bash", "-n", "-c", command], check=True)
+
+    def test_copy_and_bind_sources_exist(self):
+        """Ignore stage mounts; require every source from the local context."""
+        for dockerfile in FRAMEWORK.glob("Dockerfile.*"):
+            for line in instructions(dockerfile):
+                if line.startswith("COPY "):
+                    fields = shlex.split(line)[1:]
+                    if any(field.startswith("--from=") for field in fields):
+                        continue
+                    sources = [field for field in fields[:-1] if not field.startswith("--")]
+                    for source in sources:
+                        with self.subTest(file=dockerfile.name, source=source):
+                            self.assertTrue((ROOT / source).exists())
+                for mount in re.findall(r"--mount=([^\s]+)", line):
+                    options = dict(item.split("=", 1) for item in mount.split(",") if "=" in item)
+                    if options.get("type") == "bind" and "from" not in options:
+                        source = options.get("source", ".")
+                        with self.subTest(file=dockerfile.name, source=source):
+                            self.assertTrue((ROOT / source).exists())
+
+    def test_relocation_does_not_use_legacy_context_paths(self):
+        """Source URL comments may name old paths; executable lines must not."""
+        for dockerfile in FRAMEWORK.glob("Dockerfile.*"):
+            for line in instructions(dockerfile):
+                if not line.startswith("#"):
+                    self.assertNotIn("docker/common/", line)
+                    self.assertNotIn("docker/patches/", line)
+                    self.assertNotIn("prepare_mcore", line)
+                    self.assertNotIn("3rdparty/Megatron-LM", line)
+
+    def test_sync_and_provenance_contract(self):
+        """The conversion layer retains the selected full revision and import source."""
+        bridge = (FRAMEWORK / "Dockerfile.bridge").read_text()
+        for argument in ("MCORE_SHA", "MCORE_REF", "MBRIDGE_SHA"):
+            self.assertIn(f"ARG {argument}", bridge)
+        self.assertIn(
+            "uv sync --locked --no-default-groups --extra bridge --group test --inexact", bridge
+        )
+        self.assertNotIn("--recursive", bridge)
+        self.assertNotIn("PYTHONPATH=", bridge)
+        self.assertIn("com.nvidia.mcore.revision", bridge)
+        self.assertIn('com.nvidia.bridge.source="NVIDIA/Megatron-LM"', bridge)
+        self.assertIn("cd /opt/Megatron-Bridge &&", bridge)
+
+    def test_driverless_checks_are_run_local(self):
+        """Every provenance import uses the build-only helper without persisting it."""
+        wrapper = "bash /tmp/with_driverless_cuda.sh "
+        source = "source=docker/framework/common/with_driverless_cuda.sh"
+        for name in ("Dockerfile.bridge", "Dockerfile.fw_final"):
+            dockerfile = FRAMEWORK / name
+            commands = [line for line in instructions(dockerfile) if line.startswith("RUN ")]
+            for command in commands:
+                if "python /opt/NeMo-FW/bridge_source.py" not in command:
+                    continue
+                with self.subTest(file=name, command=command[:100]):
+                    self.assertIn(source, command)
+                    self.assertNotIn("&& python /opt/NeMo-FW/bridge_source.py", command)
+                    self.assertEqual(
+                        command.count("python /opt/NeMo-FW/bridge_source.py"),
+                        command.count(wrapper + "python /opt/NeMo-FW/bridge_source.py"),
+                    )
+                    if "./print_sha.sh" in command:
+                        self.assertIn(wrapper + "./print_sha.sh", command)
+                    if "python /opt/check_flash_attn_4.py" in command:
+                        self.assertIn(wrapper + "python /opt/check_flash_attn_4.py", command)
+            text = dockerfile.read_text()
+            self.assertNotIn("ENV LD_LIBRARY_PATH", text)
+            self.assertNotIn("COPY docker/framework/common/with_driverless_cuda.sh", text)
+        subprocess.run(
+            ["bash", "-n", str(FRAMEWORK / "common/with_driverless_cuda.sh")], check=True
+        )
+
+    def test_final_assembly_has_only_shipped_framework_sources(self):
+        """Removed evaluation projects cannot enter clone, sync or revision reporting."""
+        final = (FRAMEWORK / "Dockerfile.fw_final").read_text()
+        report = (FRAMEWORK / "common/print_sha.sh").read_text()
+        for removed in ("Export-Deploy", "Evaluator"):
+            with self.subTest(repository=removed):
+                self.assertNotIn(removed, final)
+                self.assertNotIn(removed, report)
+        for argument in ("NEMO_EXPORT_DEPLOY_COMMIT", "NEMO_EVALUATOR_COMMIT"):
+            self.assertNotIn(argument, final)
+        for repository in ("NeMo", "Run"):
+            self.assertIn(f"https://github.com/NVIDIA-NeMo/{repository}", final)
+            self.assertIn(f"{repository},/opt/{repository}", report)
+        self.assertIn('git -C /opt/NeMo fetch origin "$NEMO_COMMIT"', final)
+        self.assertIn("git fetch origin $NEMO_RUN_COMMIT", final)
+        self.assertIn(
+            "--no-install-package megatron-core --no-install-package megatron-bridge", final
+        )
+        self.assertIn('com.nvidia.bridge.source="NVIDIA/Megatron-LM"', final)
+
+    def test_final_assembly_preserves_runtime_wandb_and_security_steps(self):
+        """The inherited wandb keeps its patched build without a new virtualenv copy."""
+        final = (FRAMEWORK / "Dockerfile.fw_final").read_text()
+        self.assertIn('WANDB_VERSION=$(/usr/bin/python3 -c "import wandb;', final)
+        self.assertNotIn("WANDB_CORE_BIN=/opt/venv/", final)
+        for pin in (
+            "CRYPTO_VERSION=0.58.0",
+            "NET_VERSION=0.62.0",
+            "GRPC_VERSION=1.84.0",
+            "GO_VERSION=1.27.4",
+        ):
+            self.assertEqual(final.count(pin), 1, pin)
+        self.assertEqual(final.count("golang.org/x/net@v${NET_VERSION}"), 1)
+        self.assertIn("opencv-python-headless nvidia-dali-cuda130 pynvvideocodec", final)
+        self.assertNotIn("pynvvideocodec==", final)
+        self.assertIn('"fsspec[http]>=2026.6.0"', final)
+        self.assertIn("rm -f /opt/venv/lib/python3.12/site-packages/ray/jars/ray_dist.jar", final)
+        self.assertIn("uv cache clean", final)
+        for unneeded in ("xgrammar", "prometheus-fastapi-instrumentator", "python-multipart"):
+            self.assertNotIn(unneeded, final)
+
+    def test_numba_preparation_preserves_the_selected_numpy(self):
+        """Repair inherited Numba after locked sync without resolving other packages."""
+        bridge = (FRAMEWORK / "Dockerfile.bridge").read_text()
+        sync = bridge.index("uv sync --locked")
+        install = bridge.index("uv pip install --python /opt/venv/bin/python --no-deps")
+        check = bridge.index("python -c 'import numba; import llvmlite'")
+        provenance = bridge.index("bash /tmp/with_driverless_cuda.sh python")
+        self.assertLess(sync, install)
+        self.assertLess(install, check)
+        self.assertLess(check, provenance)
+        self.assertIn('"numba==0.68.1" "llvmlite==0.50.0"', bridge)
+        self.assertNotIn("--no-install-package numpy", bridge)
+        self.assertNotIn("pip install numpy", bridge)
+
+    def test_target_architecture_is_declared_before_use(self):
+        """Automatic platform arguments need stage-local declarations before RUN."""
+        declared = False
+        for line in instructions(FRAMEWORK / "Dockerfile.fw_final"):
+            if line.startswith("FROM "):
+                declared = False
+            elif line == "ARG TARGETARCH" or line.startswith("ARG TARGETARCH="):
+                declared = True
+            elif "${TARGETARCH}" in line:
+                self.assertTrue(declared, line)
+
+    def test_base_stage_interface_is_preserved(self):
+        """Existing stage selection remains compatible with the migrated base."""
+        base = (FRAMEWORK / "Dockerfile.fw_base").read_text()
+        for stage in (
+            "base",
+            "vllm_wheel_build",
+            "vllm_wheel_none",
+            "vllm_wheel",
+            "fw_dep_builder",
+            "fw_toolkit_builder",
+            "nemo_fw_base_final",
+        ):
+            self.assertIn(f" AS {stage}\n", base)
+
+    def test_attribution_paths_are_real_source_paths(self):
+        """Every copied input names its original public source revision and license."""
+        for path in FRAMEWORK.rglob("*"):
+            if not path.is_file() or path.suffix == ".pyc":
+                continue
+            text = path.read_text()
+            if "Adapted from https://" in text:
+                self.assertIn(REVISION, text)
+                self.assertIn("Apache-2.0", text)
+                self.assertNotIn(f"/{REVISION}/docker/framework/", text)
+
+    def test_root_project_and_existing_docker_inputs_are_unchanged(self):
+        """The migration must not replace MLM's own packaging or existing builders."""
+        base = subprocess.check_output(
+            ["git", "-C", str(ROOT), "merge-base", "HEAD", "origin/main"], text=True
+        ).strip()
+        changed = subprocess.check_output(
+            [
+                "git",
+                "-C",
+                str(ROOT),
+                "diff",
+                "--name-only",
+                base,
+                "--",
+                "pyproject.toml",
+                "uv.lock",
+                "docker",
+            ],
+            text=True,
+        ).splitlines()
+        self.assertTrue(all(path.startswith("docker/framework/") for path in changed), changed)
+        root_project = tomllib.loads((ROOT / "pyproject.toml").read_text())
+        self.assertIn(
+            "megatron.bridge", root_project["tool"]["setuptools"]["packages"]["find"]["include"]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

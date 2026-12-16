@@ -4,7 +4,7 @@ name: Force Draft PR
 
 on:
   pull_request_target:
-    types: [opened, ready_for_review]
+    types: [opened, ready_for_review, labeled]
     branches:
       - main
 
@@ -12,15 +12,23 @@ permissions:
   contents: read
   pull-requests: write
 
+concurrency:
+  # Serialize the guide update and assignment across the gate and community label events.
+  group: >-
+    draft-gate-${{ (github.event.action != 'labeled' || github.event.label.name == 'community-request')
+    && github.event.pull_request.number || format('ignored-{0}', github.run_id) }}
+  queue: max
+
 jobs:
   force-draft:
     runs-on: ubuntu-latest
-    if: github.repository == 'NVIDIA/Megatron-LM'
-    concurrency:
-      group: draft-gate-${{ github.event.pull_request.number }}-${{ github.event.action }}
-      cancel-in-progress: false
+    if: >-
+      github.repository == 'NVIDIA/Megatron-LM' &&
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.action != 'labeled'
     outputs:
       decision: ${{ steps.gate.outputs.decision }}
+      ready_event_id: ${{ steps.gate.outputs.ready_event_id }}
     env:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       PR_ACTION: ${{ github.event.action }}
@@ -37,8 +45,12 @@ jobs:
           MEMBERS_TOKEN: ${{ secrets.PAT }}
           PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
         run: |
-          decision=$(bash .github/scripts/pr_draft_gate.sh)
-          echo "decision=$decision" | tee -a "$GITHUB_OUTPUT"
+          gate_result=$(bash .github/scripts/pr_draft_gate.sh)
+          IFS=$'\t' read -r decision ready_event_id <<< "$gate_result"
+          {
+            printf 'decision=%s\n' "$decision"
+            printf 'ready_event_id=%s\n' "$ready_event_id"
+          } | tee -a "$GITHUB_OUTPUT"
 
       - name: Convert PR to draft
         if: ${{ !cancelled() && (steps.gate.outputs.decision == 'draft' || steps.gate.outcome == 'failure') }}
@@ -51,13 +63,17 @@ jobs:
         if: ${{ !cancelled() && github.event.action == 'opened' }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
-            existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" \
-              --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- megatron-lm-draft-review -->"))) | .id')
-            if [[ -n "$existing" ]]; then exit 0; fi
-          fi
-          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file .github/autobot/draft-review.md
+        run: bash .github/scripts/pr_ready_marker.sh explain
+
+      - name: Record accepted ready transition
+        if: >-
+          github.event.action == 'ready_for_review' &&
+          steps.gate.outputs.decision == 'ready' &&
+          steps.gate.outputs.ready_event_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          READY_EVENT_ID: ${{ steps.gate.outputs.ready_event_id }}
+        run: bash .github/scripts/pr_ready_marker.sh record "$READY_EVENT_ID"
 
       - name: Explain why the PR returned to draft
         if: github.event.action == 'ready_for_review' && steps.gate.outputs.decision == 'draft'
@@ -65,14 +81,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MESSAGE: >-
             Returned to draft. Request Autobot approval on the latest commit with
-            `/review-approve` or `/review-approve reset=true`, or apply
-            `skip-bot-approval`, then mark the PR ready again.
+            `/review-approve <sha>` or `/review-approve <sha> reset=true`, or apply
+            the `skip-bot-approval` label, then mark the PR ready again.
         run: |
           gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body "$MESSAGE"
 
-  assign-reviewer:
+  assign-oncall:
     needs: force-draft
-    if: needs.force-draft.outputs.decision == 'ready'
+    if: >-
+      ${{ !cancelled() &&
+      github.repository == 'NVIDIA/Megatron-LM' &&
+      github.event.pull_request.base.ref == 'main' &&
+      ((github.event.action == 'ready_for_review' &&
+        needs.force-draft.result == 'success' &&
+        needs.force-draft.outputs.decision == 'ready' &&
+        needs.force-draft.outputs.ready_event_id != '') ||
+       (github.event.action == 'labeled' &&
+        github.event.label.name == 'community-request')) }}
     uses: ./.github/workflows/oncall-assign.yml
+    with:
+      ready_event_id: ${{ needs.force-draft.outputs.ready_event_id }}
     secrets:
       PAT: ${{ secrets.PAT }}
