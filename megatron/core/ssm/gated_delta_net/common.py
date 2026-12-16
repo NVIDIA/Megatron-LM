@@ -10,7 +10,6 @@
 import logging
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Optional, Protocol, Union
 
 import torch
@@ -32,6 +31,7 @@ from megatron.core.ssm.mamba_context_parallel import (
 from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.transformer import TransformerConfig
+from megatron.core.transformer.cuda_graphs import capture_constant_cache
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -838,7 +838,7 @@ def _build_thd_cp_a2a_perm(
     return idx, inv
 
 
-@lru_cache(maxsize=8)
+@capture_constant_cache(maxsize=8)
 def _build_head_perm_for_split_sections(
     split_sections: tuple[int, ...], cp_size: int, device: torch.device
 ) -> torch.Tensor:

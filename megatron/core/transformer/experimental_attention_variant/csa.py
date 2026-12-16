@@ -2,7 +2,6 @@
 
 import copy
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Optional, Protocol, Tuple, Union
 
 import torch
@@ -15,6 +14,7 @@ from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import async_gather_from_sequence_parallel_region
+from megatron.core.transformer.cuda_graphs import capture_constant_cache
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
@@ -61,7 +61,7 @@ CSA_OPERATION_DETERMINISM: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
-@lru_cache(maxsize=8)
+@capture_constant_cache(maxsize=8)
 def _get_window_topk_idxs_cached(window_size: int, seqlen: int, device_str: str) -> torch.Tensor:
     """Compute sliding-window indices for a single sequence (cached).
 
@@ -83,7 +83,7 @@ def get_window_topk_idxs(
     return matrix.unsqueeze(0).expand(batch_size, -1, -1)
 
 
-@lru_cache(maxsize=8)
+@capture_constant_cache(maxsize=8)
 def _get_compress_topk_idxs_cached(
     ratio: int, seqlen: int, offset: int, device_str: str
 ) -> torch.Tensor:
@@ -107,7 +107,7 @@ def get_compress_topk_idxs(
     return matrix.unsqueeze(0).expand(batch_size, -1, -1)
 
 
-@lru_cache(maxsize=8)
+@capture_constant_cache(maxsize=8)
 def _get_compress_causal_mask_cached(
     ratio: int, seqlen: int, n_compressed: int, device_str: str
 ) -> torch.Tensor:
@@ -117,7 +117,7 @@ def _get_compress_causal_mask_cached(
     return torch.where(compressed_positions >= valid_counts, float("-inf"), 0.0)
 
 
-@lru_cache(maxsize=8)
+@capture_constant_cache(maxsize=8)
 def _get_compress_valid_counts_cached(ratio: int, seqlen: int, device_str: str) -> torch.Tensor:
     """Return the number of causally valid compressed positions per query (cached)."""
     return torch.arange(1, seqlen + 1, device=device_str).unsqueeze(1) // ratio

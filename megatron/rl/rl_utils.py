@@ -60,7 +60,6 @@ from megatron.core.inference.utils import (
     model_eos_token_ids,
     set_decode_expert_padding,
 )
-from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
 from megatron.core.models.common.language_module.language_module import LanguageModule
 from megatron.core.num_microbatches_calculator import reconfigure_num_microbatches_calculator
 from megatron.core.optimizer import MegatronOptimizer
@@ -72,7 +71,10 @@ from megatron.core.rerun_state_machine import RerunDataIterator
 from megatron.core.resharding import prepare_swap_model_weights, swap_model_weights
 from megatron.core.tokenizers import MegatronTokenizer
 from megatron.core.tokenizers.text.libraries.huggingface_tokenizer import HuggingFaceTokenizer
-from megatron.core.transformer.cuda_graphs import _CudagraphGlobalRecord
+from megatron.core.transformer.cuda_graphs import (
+    _CudagraphGlobalRecord,
+    clear_all_capture_constant_caches,
+)
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
@@ -3344,14 +3346,9 @@ def megatron_rl_inference_mode(
                 ):
                     model_chunk.start_param_sync(force_sync=True)
 
-    rotary_modules = (
-        getattr(lang_module, "rotary_pos_emb", None),
-        getattr(training_lang_module, "rotary_pos_emb", None),
-    )
-    # Release ordinary embeddings while retaining constants used by live CUDA graphs.
-    for rotary_module in rotary_modules:
-        if isinstance(rotary_module, RotaryEmbedding):
-            rotary_module.clear_cache()
+    # Release ordinary cached constants (RoPE, YaRN, CSA, GDN, etc.) while retaining
+    # constants pinned by live CUDA graphs.
+    clear_all_capture_constant_caches()
 
     with torch.no_grad():
 
@@ -3433,9 +3430,7 @@ def megatron_rl_inference_mode(
         # Set training model back to train mode (not inference model if they're separate)
         training_lang_module.train()
 
-        for rotary_module in rotary_modules:
-            if isinstance(rotary_module, RotaryEmbedding):
-                rotary_module.clear_cache()
+        clear_all_capture_constant_caches()
 
         logger.debug(f"[{dist.get_rank()}] Exiting inference mode")
 
