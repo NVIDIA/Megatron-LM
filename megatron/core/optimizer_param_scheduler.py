@@ -507,12 +507,6 @@ class OptimizerParamScheduler:
                 "step LR rescale warmup samples",
             )
 
-        if 'num_iters' in state_dict:
-            num_steps = state_dict['num_iters']
-        else:
-            num_steps = state_dict['num_steps']
-        self.step(increment=num_steps)
-
         if 'start_wd' in state_dict:
             self.start_wd = self._check_and_set(
                 self.start_wd, state_dict['start_wd'], "start weight decay"
@@ -526,3 +520,9 @@ class OptimizerParamScheduler:
             self.wd_incr_style = self._check_and_set(
                 self.wd_incr_style, state_dict['wd_incr_style'], "weight decay incr style"
             )
+
+        if 'num_iters' in state_dict:
+            num_steps = state_dict['num_iters']
+        else:
+            num_steps = state_dict['num_steps']
+        self.step(increment=num_steps)
