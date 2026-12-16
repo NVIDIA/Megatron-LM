@@ -4,6 +4,7 @@
 
 import contextlib
 import copy
+import functools
 import os
 import random
 import re
@@ -49,6 +50,7 @@ from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
 from megatron.core.optimizer import DistributedOptimizer
 from megatron.core.optimizer.distrib_optimizer import get_legacy_grad_dtypes
 from megatron.core.post_training.modelopt.checkpointing import (
+    forget_modelopt_checkpoint_layout,
     save_modelopt_state,
     save_sharded_modelopt_state,
 )
@@ -2846,6 +2848,9 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
     if not hasattr(checkpoint_args, 'gdp_num_householder'):
         setattr(checkpoint_args, 'gdp_num_householder', 3)
     _set_arg('gdp_num_householder', force=True)
+    # Batch-invariant GDP rounds its state at block boundaries, so serving must use the
+    # trained block size. Checkpoints without the argument keep the launch value.
+    _set_arg("gdp_batch_invariant_block_size", force=True)
     # Restore the saved numerical policy when using checkpoint args, but allow an
     # explicit CLI value to enable or adjust it when resuming an older checkpoint.
     _set_arg('gdp_g_clamp_value')
@@ -2991,6 +2996,25 @@ def _maybe_setup_gpt_to_hybrid_load(
     return layer_maps, load_optim
 
 
+def _forget_modelopt_checkpoint_layout_after(load):
+    """Have the model save in its own layout again once ``load`` loaded its weights or failed.
+
+    ModelOpt's restore (load_modelopt_state) reads how the checkpoint laid out the model's
+    quantizer state, for the weight load to request it alike.
+    """
+
+    @functools.wraps(load)
+    def load_then_forget(*args, **kwargs):
+        try:
+            return load(*args, **kwargs)
+        finally:
+            if has_nvidia_modelopt:
+                forget_modelopt_checkpoint_layout(args[0] if args else kwargs["ddp_model"])
+
+    return load_then_forget
+
+
+@_forget_modelopt_checkpoint_layout_after
 def load_checkpoint(
     ddp_model,
     optimizer,
@@ -3642,12 +3666,12 @@ def load_checkpoint(
         state_dict['_model'] = model
         load_kwargs['sharded_state_dict'] = state_dict
 
-    adapter_resume = _is_adapter_resume(adapter_key_filter, finetune, loading_pretrained_checkpoint)
-    if adapter_resume and load_kwargs.get('sharded_state_dict') is not None:
+    adapter_load = _is_adapter_load(adapter_key_filter, loading_pretrained_checkpoint)
+    if adapter_load and load_kwargs.get('sharded_state_dict') is not None:
         load_kwargs['sharded_state_dict'] = apply_peft_adapter_filter_to_state_dict(
             load_kwargs['sharded_state_dict'], adapter_key_filter
         )
-    if adapter_resume:
+    if adapter_load:
         # The checkpoint holds only adapters, so base-model keys are legitimately absent.
         strict = False
 
@@ -4278,17 +4302,18 @@ def _match_rng_state_metadata(
         global_offset=stored.global_offset,
         replica_id=dp_rank if len(stored.global_offset) == 2 else 0,
     )
-def _is_adapter_resume(
+
+
+def _is_adapter_load(
     adapter_key_filter: Optional[Callable[[str], bool]],
-    finetune: bool,
     loading_pretrained_checkpoint: bool,
 ) -> bool:
-    """Whether this load resumes an adapter-only checkpoint.
+    """Whether this load reads an adapter-only checkpoint after loading the base.
 
-    True only when an adapter filter is set and the load reads the run's own ``load``
-    checkpoint (not the pretrained base checkpoint) with full resume semantics.
+    Weights-only loads (including fully frozen runs) still need adapter filtering;
+    finetune controls training-state restoration, not which model weights were saved.
     """
-    return adapter_key_filter is not None and not finetune and not loading_pretrained_checkpoint
+    return adapter_key_filter is not None and not loading_pretrained_checkpoint
 
 
 def apply_peft_adapter_filter_to_state_dict(
@@ -4298,11 +4323,10 @@ def apply_peft_adapter_filter_to_state_dict(
 
     Takes a complete state dict (from ``generate_state_dict``) and filters its model sections
     to the keys selected by ``key_filter`` for adapter-only checkpoint saving and loading.
-    MoE router expert biases are always kept: MCore updates these buffers during gradient
-    finalization even when every router parameter is frozen. Transformer Engine
-    ``._extra_state`` entries are excluded even under adapter modules, because adapter
-    checkpoint loading already tolerates missing extra-state keys and the objects can collide
-    under expert-parallel shared-adapter layouts.
+    Persistent MoE router balancing buffers are always kept: MCore updates these during
+    training even when every router parameter is frozen. The caller also selects
+    any FP8 extra state needed for resume; it must distinguish real quantizer history
+    from dummy Core-linear entries whose expert replicas can collide.
 
     Args:
         state_dict: Complete state dict from generate_state_dict().
@@ -4310,9 +4334,20 @@ def apply_peft_adapter_filter_to_state_dict(
             parameter.
 
     Returns:
-        State dict whose model sections hold only adapter parameters and router expert biases;
+        State dict whose model sections hold adapter parameters and router balancing buffers;
         all non-model sections (optimizer, iteration, checkpoint_version, ...) are unchanged.
     """
+    router_buffer_keys = tuple(
+        f"router.{name}"
+        for name in (
+            "expert_bias",
+            "qb_beta",
+            "qb_bin_bounds",
+            "logit_expert_bias",
+            "logit_qb_bin_bounds",
+        )
+    )
+    router_buffer_suffixes = tuple(f".{key}" for key in router_buffer_keys)
     return {
         checkpoint_section_key: (
             {
@@ -4320,10 +4355,9 @@ def apply_peft_adapter_filter_to_state_dict(
                 for parameter_name, parameter_value in checkpoint_section_value.items()
                 if (
                     key_filter(parameter_name)
-                    or parameter_name == "router.expert_bias"
-                    or parameter_name.endswith(".router.expert_bias")
+                    or parameter_name in router_buffer_keys
+                    or parameter_name.endswith(router_buffer_suffixes)
                 )
-                and "_extra_state" not in parameter_name
             }
             if _is_model_section(checkpoint_section_key)
             else checkpoint_section_value
