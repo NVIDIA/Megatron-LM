@@ -652,10 +652,31 @@ class V41HyperConnection(nn.Module):
         """
         if pre_mix is None:
             pre_mix = ops.initial_pre_mix(streams, self.n)
+        weight = self.mapping_proj()
+        if (
+            self.fused
+            and recompute is None
+            and kernels.single_pass_supported(streams, weight, self.n)
+        ):
+            collapsed, next_pre, post, comb, stash = kernels.single_pass_collapse(
+                streams,
+                pre_mix,
+                weight,
+                self.bias,
+                self.alpha_pre,
+                self.alpha_post,
+                self.alpha_res,
+                self.n,
+                self.norm_eps,
+                self.eps,
+                self.sinkhorn_iterations,
+            )
+            mixed = kernels.single_pass_mix(branch(collapsed), streams, post, comb, self.n, stash)
+            return mixed, next_pre
         impl = kernels if self.fused else ops
         next_pre, post, comb = impl.hyper_connection_mixes(
             streams,
-            self.mapping_proj(),
+            weight,
             self.bias,
             self.alpha_pre,
             self.alpha_post,

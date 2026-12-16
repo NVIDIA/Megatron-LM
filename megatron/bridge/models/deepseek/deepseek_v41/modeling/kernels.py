@@ -13,7 +13,10 @@ runs the two through the kernels that Megatron Core's DeepSeek-V4 attention uses
 The hyper connections of :mod:`.ops` mix the full-width residual streams in FP32 and keep those
 copies for the backward pass; :func:`hyper_connection_mixes`, :func:`aggregate_streams` and
 :func:`mix_streams` run the same mixing on Megatron Core's fused mHC operations, which keep the
-streams in their own dtype.
+streams in their own dtype. Where the streams have a width they are built for,
+:func:`single_pass_collapse` and :func:`single_pass_mix` run a whole sublayer's mixing on the
+fused single-pass kernels (``megatron.core.fusions.fused_mhc_single_pass``) instead: three
+kernels forward, and one pass over the streams for all of their gradients.
 
 The kernels need a CUDA device, BF16 activations and 512-wide attention heads;
 :func:`unavailable_reason` says whether a model can use them. A FlashMLA build carries kernels
@@ -431,6 +434,100 @@ def hyper_connection_mixes(
     # The fused operations take [sequence, batch, ...]: every token is its own sequence entry.
     comb = fused.fused_sinkhorn(comb.reshape(-1, 1, n, n), sinkhorn_iterations, eps)
     return pre, post, comb.reshape(*mixes.shape[:-1], n, n)
+
+
+def single_pass_supported(streams: Tensor, weight: Tensor, num_streams: int) -> bool:
+    """Whether the fused single-pass kernels take these streams and this projection.
+
+    They are built for BF16 streams of ``[batch, sequence, num_streams * dim]`` with four
+    streams, an FP32 projection and widths that their launch tiles divide.
+    """
+    from megatron.core.fusions import fused_mhc_single_pass
+
+    return fused_mhc_single_pass.single_pass_fast_supports(streams, num_streams, weight)
+
+
+def single_pass_collapse(
+    streams: Tensor,
+    pre_mix: Tensor,
+    weight: Tensor,
+    bias: Tensor,
+    alpha_pre: Tensor,
+    alpha_post: Tensor,
+    alpha_res: Tensor,
+    num_streams: int,
+    norm_eps: float,
+    eps: float,
+    sinkhorn_iterations: int,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Any]:
+    """Collapse the streams for a sublayer and derive its mixes, in one fused function.
+
+    :func:`.ops.aggregate_streams` and :func:`.ops.hyper_connection_mixes` of the same streams.
+    The streams' gradient is returned whole by this function's backward pass: that of
+    :func:`single_pass_mix`, which must follow on the same streams, reaches it through the
+    returned stash instead of autograd.
+
+    Args:
+        streams: ``[batch, sequence, num_streams * dim]`` BF16 residual streams.
+        pre_mix: ``[batch, sequence, num_streams]`` FP32 collapse weights.
+        weight: ``[num_streams ** 2 + 2 * num_streams, num_streams * dim]`` FP32 projection.
+        bias: ``[num_streams ** 2 + 2 * num_streams]`` FP32.
+        alpha_pre: Scalar scale of the ``pre`` logits.
+        alpha_post: Scalar scale of the ``post`` logits.
+        alpha_res: Scalar scale of the ``comb`` logits.
+        num_streams: Number of residual streams.
+        norm_eps: Epsilon inside the square root of the stream normalization.
+        eps: Epsilon of the ``pre`` weights and of the Sinkhorn normalizations.
+        sinkhorn_iterations: Number of column normalizations of ``comb``.
+
+    Returns:
+        The collapsed ``[batch, sequence, dim]`` input, FP32 ``pre`` for the next sublayer,
+        ``post`` and ``comb`` of this one, and the stash for :func:`single_pass_mix`.
+    """
+    from megatron.core.fusions.fused_mhc_single_pass import ResidualGradStash, SinglePassPreFunction
+
+    stash = ResidualGradStash() if torch.is_grad_enabled() and streams.requires_grad else None
+    collapsed, pre, post, comb = SinglePassPreFunction.apply(
+        streams,
+        pre_mix,
+        weight,
+        alpha_pre,
+        alpha_post,
+        alpha_res,
+        bias,
+        num_streams,
+        norm_eps,
+        eps,
+        eps,
+        sinkhorn_iterations,
+        stash,
+        None,
+    )
+    return collapsed, pre, post, comb, stash
+
+
+def single_pass_mix(
+    branch: Tensor, streams: Tensor, post: Tensor, comb: Tensor, num_streams: int, stash: Any
+) -> Tensor:
+    """:func:`.ops.mix_streams` on the fused single-pass kernel.
+
+    Args:
+        branch: ``[batch, sequence, dim]`` BF16 sublayer output.
+        streams: The streams that :func:`single_pass_collapse` read.
+        post: ``post`` of that call.
+        comb: ``comb`` of that call.
+        num_streams: Number of residual streams.
+        stash: The stash of that call.
+
+    Returns:
+        ``[batch, sequence, num_streams * dim]`` BF16 streams.
+    """
+    from megatron.core.fusions.fused_mhc_single_pass import SinglePassBDAFunction
+
+    if stash is not None:
+        # The collapse's backward pass, which runs next, adds this gradient in its own pass.
+        stash.active = True
+    return SinglePassBDAFunction.apply(comb, streams, post, branch, num_streams, stash, None)
 
 
 def aggregate_streams(streams: Tensor, pre: Tensor, num_streams: int) -> Tensor:

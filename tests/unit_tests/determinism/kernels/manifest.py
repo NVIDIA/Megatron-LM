@@ -1580,6 +1580,19 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "--deterministic-mode sets it.",
     ),
     KernelEntry(
+        name="fused_mhc_single_pass",
+        sources=(
+            "megatron/core/fusions/fused_mhc_single_pass.py",
+            "megatron/core/fusions/fused_mhc_single_pass_cute.py",
+        ),
+        tests=(K + "test_fused_mhc_single_pass.py",),
+        kind="triton",
+        notes="One DeepSeek-V4.1 hyper-connection sublayer on the fused single-pass kernels of "
+        "the open DeepSeek-V4.1 kernel work: collapse with the mixing coefficients, write-back, "
+        "and the gradients of the streams summed in one pass (CuTe DSL write-back backward on "
+        "compute capability 10.x).",
+    ),
+    KernelEntry(
         name="deepseek_v41_fused_kernel_dispatch",
         sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/kernels.py",),
         kind="dispatch",

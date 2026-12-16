@@ -211,12 +211,19 @@ def test_output_rotation_in_the_kernel_matches_rotate_tail(per_row):
         assert _relative_error(grad, expected_grad) < 5e-2
 
 
-def test_hyper_connection_matches_plain_pytorch():
-    """Updated streams, the next collapse weights and every gradient of one sublayer."""
-    fused, plain = _pair(sparse_attention.V41HyperConnection)
-    streams = torch.randn(11, 2, STREAMS * HIDDEN, device="cuda").bfloat16().requires_grad_()
+@pytest.mark.parametrize("hidden", [HIDDEN, 1024], ids=["fused-ops", "single-pass-kernels"])
+def test_hyper_connection_matches_plain_pytorch(hidden):
+    """Updated streams, the next collapse weights and every gradient of one sublayer.
+
+    Streams of a width that the fused single-pass kernels are built for run on those; others
+    on Megatron Core's fused mHC operations.
+    """
+    fused, plain = _pair(sparse_attention.V41HyperConnection, shared=dict(hidden_size=hidden))
+    streams = torch.randn(11, 2, STREAMS * hidden, device="cuda").bfloat16().requires_grad_()
     pre_mix = torch.rand(11, 2, STREAMS, device="cuda").requires_grad_()
-    branch = torch.nn.Linear(HIDDEN, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    branch = torch.nn.Linear(hidden, hidden, device="cuda", dtype=torch.bfloat16)
+    single_pass = kernels.single_pass_supported(streams, fused.mapping_proj.weight, STREAMS)
+    assert single_pass == (hidden == 1024)
 
     results = []
     for module in (fused, plain):
