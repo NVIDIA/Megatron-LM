@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
+from megatron.core.models.mimo.optimizer import MimoOptimizer, ModuleOptimizerInfo
 from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
 from megatron.core.optimizer.clip_grads import clip_grad_by_total_norm_fp32
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
@@ -150,6 +151,47 @@ def model_parallel():
 
 
 @pytest.mark.parametrize("clip_grad", [1.0, 0.0])
+def test_flat_bucket_adam_through_mimo_optimizer(model_parallel):
+    # MimoOptimizer clips with the global norm itself; the clip must reach the flat path through
+    # the optimizer's clip hook, so the result equals the default path.
+    def wrap(optimizer):
+        info = ModuleOptimizerInfo(
+            optimizer=optimizer, grid=None, pg_collection=None, is_active=True
+        )
+        return MimoOptimizer({"llm": info}, optimizer.config)
+
+    ref_model, ref_optimizer = _build(False, 1.0, None)
+    model, optimizer = _build(True, 1.0, None)
+    ref_norms = _train(ref_model, wrap(ref_optimizer), steps=2, loss_scale=1000.0)
+    norms = _train(model, wrap(optimizer), steps=2, loss_scale=1000.0)
+    assert ref_norms == norms
+    _assert_bitwise_equal(ref_model, ref_optimizer, model, optimizer)
+
+
+def test_flat_bucket_adam_offload_restore(model_parallel):
+    # offload_to_cpu must release the flat FP32 main-param and moment buffers (RL inference needs
+    # the memory), and restore_from_cpu must bring them back unchanged.
+    ref_model, ref_optimizer = _build(False, 1.0, None)
+    model, optimizer = _build(True, 1.0, None)
+    for m, o in ((ref_model, ref_optimizer), (model, optimizer)):
+        _train(m, o, steps=2, loss_scale=1000.0)
+    flat_bytes = sum(
+        3 * flat_bucket.main_param.numel() * 4
+        for opt in _dist_optimizers(optimizer)
+        for flat_bucket in opt._flat_adam_buckets
+    )
+    torch.cuda.synchronize()
+    allocated = torch.cuda.memory_allocated()
+    optimizer.offload_to_cpu()
+    torch.cuda.synchronize()
+    assert allocated - torch.cuda.memory_allocated() >= flat_bytes
+    optimizer.restore_from_cpu()
+    _assert_bitwise_equal(ref_model, ref_optimizer, model, optimizer)
+    for m, o in ((ref_model, ref_optimizer), (model, optimizer)):
+        _train(m, o, steps=2, loss_scale=1000.0, first_step=2)
+    _assert_bitwise_equal(ref_model, ref_optimizer, model, optimizer)
+
+
 @pytest.mark.parametrize("bucket_size", [None, 2000])
 def test_flat_bucket_adam_matches_default_path(model_parallel, clip_grad, bucket_size):
     ref_model, ref_optimizer = _build(False, clip_grad, bucket_size)
@@ -255,6 +297,8 @@ def test_flat_bucket_adam_embedding_min_norm(model_parallel, bucket_size):
         dict(use_distributed_optimizer=False),
         # Separate DSA indexer clipping bypasses the clip hook the flat path relies on.
         dict(use_distributed_optimizer=True, dsa_indexer_clip_grad=1.0),
+        # The flat kernel rounds the 16-bit params to nearest.
+        dict(use_distributed_optimizer=True, main_params_rounding='stochastic'),
     ],
 )
 def test_flat_bucket_adam_rejects_unsupported_config(config_kwargs):
