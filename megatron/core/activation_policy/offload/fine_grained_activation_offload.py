@@ -2,6 +2,7 @@
 
 import logging
 import math
+import threading
 from collections import defaultdict, deque
 from contextlib import nullcontext
 from typing import Any, Dict, Optional, Tuple
@@ -454,6 +455,53 @@ class OffloadTensorPool:
         self.clear()
 
 
+class _SharedSavedTensor:
+    """One offload tag shared by the backward functions that read the same input."""
+
+    def __init__(self, tag):
+        self.tag = tag
+        self.value = None
+        self.rebuild = None
+        self.producer_stream = None
+        self.lock = threading.Lock()
+
+    def unpack(self, chunk):
+        with self.lock:
+            stream = torch.cuda.current_stream()
+            if self.value is None:
+                if self.rebuild is None:
+                    self.value = chunk.tensor_pop(self.tag)
+                else:
+                    with torch.no_grad():
+                        self.value = self.rebuild()
+                    self.rebuild = None
+                self.producer_stream = stream
+            elif stream != self.producer_stream:
+                stream.wait_stream(self.producer_stream)
+                self.value.record_stream(stream)
+            return self.value
+
+
+class _ReadOnlyInput:
+    """Match exactly the same unmodified view within one offload group."""
+
+    def __init__(self, tensor, rebuild):
+        self.tensor = tensor
+        self.version = tensor._version
+        self.saved = None
+        self.rebuild = rebuild
+
+    def matches(self, tensor):
+        source = self.tensor
+        return (
+            source.dtype == tensor.dtype
+            and tensor.is_set_to(source)
+            and tensor._version == self.version
+            and tensor.is_conj() == source.is_conj()
+            and tensor.is_neg() == source.is_neg()
+        )
+
+
 class OffloadTensorGroup:
     """
     A group of tensors to be offloaded together.
@@ -462,6 +510,8 @@ class OffloadTensorGroup:
     def __init__(self, name):
         self._name = name
         self._tensors = {}
+        self._read_only_inputs = []
+        self._pending_rebuilds = {}
         self._offload_event = torch.cuda.Event()
         self._reload_event = torch.cuda.Event()
         self.offload = True
@@ -485,9 +535,52 @@ class OffloadTensorGroup:
         """Push a tensor to the group."""
         self._tensors[tag] = tensor
 
+    def register_read_only_input(self, tensor: torch.Tensor, rebuild=None) -> None:
+        """Share this input and optionally rebuild it when the group would offload it."""
+        if type(tensor) is not torch.Tensor or tensor.is_inference():
+            return
+        self._read_only_inputs.append(_ReadOnlyInput(tensor, rebuild))
+
+    def save_tensor(self, tag, tensor, is_offloadable):
+        """Pack a backward input and return its unpack handle."""
+        if type(tensor) is torch.Tensor:
+            for entry in self._read_only_inputs:
+                if not entry.matches(tensor) or not is_offloadable(tensor):
+                    continue
+                if entry.saved is None:
+                    self.push_tensor(tag, tensor)
+                    entry.saved = _SharedSavedTensor(tag)
+                    if entry.rebuild is not None:
+                        self._pending_rebuilds[tag] = (entry.saved, entry.rebuild, entry.version)
+                return entry.saved
+        self.push_tensor(tag, tensor)
+        return tag
+
+    def finish_recording(self):
+        """Release the forward references before starting device-to-host transfers."""
+        self._read_only_inputs.clear()
+
+    def enable_rebuilds(self, is_offloadable):
+        """Substitute a reconstruction only for values that would be copied to the host."""
+        for tag, (saved, rebuild, version) in self._pending_rebuilds.items():
+            tensor = self._tensors.get(tag)
+            if tensor is not None and tensor._version == version and is_offloadable(tensor):
+                del self._tensors[tag]
+                saved.rebuild = rebuild
+        self._pending_rebuilds.clear()
+
     def pop_tensor(self, tag):
         """Pop a tensor from the group."""
         return self._tensors.pop(tag)
+
+    def keep_output_storage(self, output: torch.Tensor) -> None:
+        """Keep saved views of a group output whose next consumer already retains its storage."""
+        for tag, saved in self._tensors.items():
+            if type(saved) is torch.Tensor and torch._C._is_alias_of(saved, output):
+                # Attach the offload preference to this group's reference only.
+                resident = saved.detach()
+                resident._do_not_offload = True
+                self._tensors[tag] = resident
 
     def record_offload_event(self, stream):
         """Record the offload event."""
@@ -1154,12 +1247,14 @@ class ChunkOffloadHandler:
         # Assign unique tag based on group index and position within group
         tensor_tag = (self._offloaded_group_index, self._tensor_count_current_group)
         self._tensor_count_current_group += 1
-        self.offload_groups[self._offloaded_group_index - 1].push_tensor(tensor_tag, tensor)
+        group = self.offload_groups[self._offloaded_group_index - 1]
         debug_rank(f"--------tensor_push {tensor_tag}")
-        return tensor_tag
+        return group.save_tensor(tensor_tag, tensor, self.tensor_need_offloading_checker)
 
     def tensor_pop(self, tensor_tag):
         """Pop tensor from the offload handler."""
+        if isinstance(tensor_tag, _SharedSavedTensor):
+            return tensor_tag.unpack(self)
         if isinstance(tensor_tag, torch.Tensor):
             debug_rank(f"--------tensor_pop passthrough tensor {tensor_tag.shape}")
             return tensor_tag
@@ -1195,6 +1290,7 @@ class ChunkOffloadHandler:
         debug_rank("------bulk_offload_group")
         nvtx_msg = "activation offloading " + group_to_offload._name
         nvtx_range_push(nvtx_msg)
+        group_to_offload.enable_rebuilds(self.tensor_need_offloading_checker)
         with torch.cuda.stream(self.d2h_stream):
             if self.is_warmup:
                 self._collect_offload_info(group_to_offload)
@@ -1232,7 +1328,10 @@ class ChunkOffloadHandler:
                 "transferred_bytes": 0,
             }
         )
-        for tensor in group._tensors.values():
+        for tag, tensor in group._tensors.items():
+            pending = group._pending_rebuilds.get(tag)
+            if pending is not None and tensor._version == pending[2]:
+                continue
             if not self.tensor_need_offloading_checker(tensor):
                 continue
             storage = tensor.untyped_storage()
@@ -1344,7 +1443,7 @@ class ChunkOffloadHandler:
                 (previous_count + 1) * self._activation_offload_fraction
             ) > math.ceil(previous_count * self._activation_offload_fraction)
             self._collect_offload_info(group)
-            return selected and group.total_offload_bytes > 0
+            return selected and (group.total_offload_bytes > 0 or bool(group._pending_rebuilds))
         # Don't offload if the group is marked as not offloadable
         if not group.offload:
             return False
@@ -1368,6 +1467,7 @@ class ChunkOffloadHandler:
         # commit runs, so match by name instead of assuming LIFO order.
         group_to_offload = self.find_group_with_name(self._groups_to_offload, name)
         assert group_to_offload is not None, f"Group {name} not found in {self._groups_to_offload}"
+        group_to_offload.finish_recording()
         # Fraction/PP-delta resident groups retain slots to prevent early reloads.
         # Margin groups instead provide the initial prefetch opportunities. Their
         # backward markers still trigger reloads, but their slots must not consume
@@ -1384,6 +1484,8 @@ class ChunkOffloadHandler:
                         # Ensure tensor is not in use before freeing
                         release_tensor.record_stream(cur_stream)
                         release_tensor.untyped_storage().resize_(0)
+        else:
+            group_to_offload._pending_rebuilds.clear()
         # A group commit is consumed even when policy keeps its tensors on GPU.
         self._groups_to_offload.remove(group_to_offload)
 
@@ -1673,9 +1775,31 @@ class FineGrainedActivationOffloadingInterface:
         """Get the fine-grained offload context"""
         return PipelineOffloadManager.get_instance() if flag else nullcontext()
 
-    def group_offload(self, tensor, forced_released_tensors=None, delay_offload=False):
+    @staticmethod
+    def share_read_only_input(tensor: torch.Tensor, *, rebuild=None) -> None:
+        """Share an immutable input or reconstruct it once from an existing backward source."""
+        manager = PipelineOffloadManager.get_instance()
+        chunk = manager.cur_forward_chunk()
+        if chunk is not None and chunk.do_offload and getattr(manager, "inside_context", False):
+            group = chunk.offload_groups[chunk._offloaded_group_index - 1]
+            group.register_read_only_input(tensor, rebuild)
+
+    def group_offload(
+        self,
+        tensor,
+        forced_released_tensors=None,
+        delay_offload=False,
+        *,
+        keep_output_resident=False,
+    ):
         """Group offload the tensors."""
         if self.offload:
+            if keep_output_resident:
+                chunk = PipelineOffloadManager.get_instance().cur_forward_chunk()
+                if chunk is not None and chunk.do_offload:
+                    group = chunk.find_group_with_name(chunk._groups_to_offload, self.name)
+                    if group is not None:
+                        group.keep_output_storage(tensor)
             return fine_grained_offloading_group_offload(
                 tensor, self.name, forced_released_tensors, delay_offload
             )

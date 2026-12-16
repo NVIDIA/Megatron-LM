@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Tuple
 import pytest
 import torch
 import torch.nn.functional as F
+from tests.unit_tests.test_utilities import Utils
 
 from megatron.core._rank_utils import safe_get_rank
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
@@ -34,7 +35,6 @@ from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.moe.fused_a2a import reset_hybrid_ep_buffer
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.utils import is_te_min_version
-from tests.unit_tests.test_utilities import Utils
 
 # Tolerance for memory expectation check (GPU allocator jitter etc).
 EPSILON = 0.30
@@ -215,6 +215,35 @@ def test_partial_offload_backward_does_not_accumulate_reloaded_groups(monkeypatc
         torch.cuda.synchronize()
         off_interface.reset_instance()
         Utils.destroy_model_parallel()
+
+
+def test_packed_compressor_rebuild_keeps_original_document_boundaries(monkeypatch):
+    from megatron.core.transformer.experimental_attention_variant import csa
+
+    hidden = torch.randn(32, 1, 16, dtype=torch.bfloat16)
+    boundary = torch.randn(8, 1, 16, dtype=torch.bfloat16)
+    lengths = torch.tensor([0, 20, 64], dtype=torch.int32)
+    compact = csa.cp_utils.prepare_cp_compressor_input(hidden, boundary, lengths, 32, 2, 4)[0]
+    callbacks = []
+    monkeypatch.setattr(
+        off_interface, "share_read_only_input", lambda t, *, rebuild: callbacks.append(rebuild)
+    )
+    csa._share_packed_compressor_input(
+        compact,
+        hidden,
+        boundary,
+        lengths,
+        32,
+        2,
+        4,
+        lambda: (hidden.squeeze(1), boundary.squeeze(1)),
+    )
+    lengths[1] = 47
+    assert not torch.equal(
+        csa.cp_utils.prepare_cp_compressor_input(hidden, boundary, lengths, 32, 2, 4)[0], compact
+    )
+    assert torch.equal(callbacks[0]().view(torch.int16), compact.view(torch.int16))
+    assert callbacks[1]().is_set_to(hidden)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
@@ -646,6 +675,168 @@ def test_post_warmup_callback_warns_on_duplicated_storage_offload(caplog, monkey
         assert groups[0].total_tensor_count == len(views)
     finally:
         Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
+@pytest.mark.parametrize("preload", [False, True])
+def test_shared_read_only_input_uses_one_backup_with_lazy_or_bulk_reload(preload):
+    source = torch.arange(1024, device="cuda", dtype=torch.float32).view(32, 32)
+    group = OffloadTensorGroup("core_attn")
+    group.register_read_only_input(source)
+    chunk = _make_warmup_chunk([group])
+    chunk._offloaded_group_index = 1
+    tags = [chunk.tensor_push(x) for x in (source, source.detach(), source.view_as(source))]
+    transposed = chunk.tensor_push(source.T)
+    independent = chunk.tensor_push(source.clone())
+    assert tags[0] is tags[1] is tags[2]
+    assert len(group._tensors) == 3
+
+    chunk._groups_to_offload = [group]
+    chunk.bulk_offload("core_attn", [])
+    assert not group._read_only_inputs
+    assert sum(isinstance(value, tuple) for value in group._tensors.values()) == 3
+    torch.cuda.current_stream().wait_stream(chunk.d2h_stream)
+    if preload:
+        chunk.bulk_reload_group()
+        torch.cuda.current_stream().wait_stream(chunk.h2d_stream)
+    first = chunk.tensor_pop(tags[0])
+    other_stream = torch.cuda.Stream()
+    with torch.cuda.stream(other_stream):
+        second = chunk.tensor_pop(tags[1])
+        second_copy = second.clone()
+    torch.cuda.current_stream().wait_stream(other_stream)
+    assert first.is_set_to(second) and first.is_set_to(chunk.tensor_pop(tags[2]))
+    torch.testing.assert_close(second_copy, source, atol=0, rtol=0)
+    torch.testing.assert_close(chunk.tensor_pop(transposed), source.T, atol=0, rtol=0)
+    torch.testing.assert_close(chunk.tensor_pop(independent), source, atol=0, rtol=0)
+    assert not group._tensors
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
+def test_shared_read_only_input_preserves_detached_and_trainable_gradient_consumers():
+    x_base = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+    weights = [torch.randn(64, 16, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+    incoming = [torch.randn(32, 16, device="cuda", dtype=torch.bfloat16) for _ in range(2)]
+
+    def calculate(share):
+        group = OffloadTensorGroup("core_attn")
+        chunk = _make_warmup_chunk([group])
+        chunk._offloaded_group_index = 1
+        x = x_base.detach().requires_grad_()
+        left, right = (weight.detach().requires_grad_() for weight in weights)
+        if share:
+            group.register_read_only_input(x)
+        with torch.autograd.graph.saved_tensors_hooks(chunk.tensor_push, chunk.tensor_pop):
+            outputs = (x @ left, x.detach() @ right)
+        chunk._groups_to_offload = [group]
+        chunk.bulk_offload("core_attn", [])
+        chunk.bulk_reload_group()
+        torch.cuda.current_stream().wait_stream(chunk.h2d_stream)
+        grads = torch.autograd.grad(outputs, (x, left, right), grad_outputs=incoming)
+        return [*outputs, *grads]
+
+    reference = calculate(False)
+    candidate = calculate(True)
+    for actual, expected in zip(candidate, reference):
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
+def test_shared_read_only_input_rejects_changed_version():
+    source = torch.ones(32, 32, device="cuda")
+    group = OffloadTensorGroup("core_attn")
+    group.register_read_only_input(source)
+    chunk = _make_warmup_chunk([group])
+    chunk._offloaded_group_index = 1
+    original = chunk.tensor_push(source)
+    source.add_(1)
+    assert chunk.tensor_push(source) != original
+    assert len(group._tensors) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
+@pytest.mark.parametrize("selected,changed", [(True, False), (True, True), (False, False)])
+def test_read_only_rebuild_obeys_group_policy_and_saved_version(selected, changed):
+    value = torch.arange(128, dtype=torch.float32, device="cuda")
+    source = value.clone()
+    calls = []
+
+    def restore():
+        calls.append(True)
+        return source.clone()
+
+    group = OffloadTensorGroup("core_attn")
+    group.register_read_only_input(value, rebuild=restore)
+    chunk = _make_warmup_chunk([group])
+    chunk._offloaded_group_index = 1
+    first = chunk.tensor_push(value)
+    second = chunk.tensor_push(value.detach())
+    if changed:
+        value.add_(1)
+    chunk._groups_to_offload = [group]
+    chunk.should_bulk_offload = lambda _: selected
+    chunk.bulk_offload("core_attn", [])
+    torch.cuda.current_stream().wait_stream(chunk.d2h_stream)
+    assert not group._pending_rebuilds
+    assert bool(group._tensors) == (not selected or changed)
+    result = chunk.tensor_pop(first)
+    assert chunk.tensor_pop(second).is_set_to(result)
+    torch.testing.assert_close(result, value, atol=0, rtol=0)
+    assert len(calls) == int(selected and not changed)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for checkpoint check.")
+def test_checkpoint_input_reader_survives_the_backward_and_plain_calls_skip_it():
+    Utils.initialize_model_parallel()
+    try:
+        model_parallel_cuda_manual_seed(123)
+        hidden = torch.randn(64, 16, device="cuda", requires_grad=True)
+        boundary = torch.randn_like(hidden, requires_grad=True)
+        checkpoint = CheckpointWithoutOutput(fp8=None)
+        with torch.autograd.graph.saved_tensors_hooks(lambda x: x.detach().clone(), lambda x: x):
+            output = checkpoint.checkpoint(lambda a, _, b: a + b, hidden, None, boundary)
+        reader = checkpoint.restored_inputs(2, 0)
+        loss = output.square().sum()
+        checkpoint.discard_output_and_register_recompute(loss)
+        loss.backward()
+        assert reader is not None
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            restored = [x.clone() for x in reader()]
+        torch.cuda.current_stream().wait_stream(stream)
+        for actual, expected in zip(restored, (boundary, hidden)):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(hidden.grad, 2 * (hidden + boundary))
+        torch.testing.assert_close(boundary.grad, hidden.grad)
+        with torch.no_grad():
+            checkpoint.checkpoint(lambda x: x + 1, hidden)
+        assert checkpoint.restored_inputs(0) is None
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
+def test_resident_output_only_skips_saved_views_in_its_group():
+    output = torch.arange(1024, device="cuda", dtype=torch.float32)
+    saved = output.view(32, 32).transpose(0, 1)
+    independent = saved.clone()
+    group = OffloadTensorGroup("core_attn")
+    other_group = OffloadTensorGroup("other")
+    group.push_tensor((1, 0), saved)
+    group.push_tensor((1, 1), independent)
+    other_group.push_tensor((2, 0), saved)
+    chunk = _make_warmup_chunk([group, other_group])
+
+    group.keep_output_storage(output.view(128, 8))
+    chunk.bulk_offload_group(group)
+    chunk.bulk_offload_group(other_group)
+    torch.cuda.synchronize()
+
+    resident = group.pop_tensor((1, 0))
+    assert resident.is_set_to(saved)
+    assert isinstance(group.pop_tensor((1, 1)), tuple)
+    assert isinstance(other_group.pop_tensor((2, 0)), tuple)
+    assert group.total_offload_bytes == independent.numel() * independent.element_size()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offload check.")
@@ -1358,11 +1549,12 @@ def test_fine_grained_activation_offload_with_ep_a2a_overlap_compatibility(
     The EP A2A overlap initialization pattern is aligned with
     `tests/unit_tests/a2a_overlap/test_schedule_chunk_1f1b.py`.
     """
+    from tests.unit_tests.a2a_overlap.utils import deterministic_mode
+
     from megatron.core.models.common.model_chunk_schedule_plan import (
         TransformerModelChunkSchedulePlan,
     )
     from megatron.core.pipeline_parallel.utils import set_streams
-    from tests.unit_tests.a2a_overlap.utils import deterministic_mode
 
     # EP overlap requires distributed initialization with EP groups.
     ep_size = 4

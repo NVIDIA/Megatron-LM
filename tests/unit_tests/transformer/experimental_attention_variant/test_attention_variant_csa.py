@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from tests.unit_tests.test_utilities import Utils
 
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -22,6 +23,7 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
     _get_compress_causal_mask_cached,
     _get_compress_valid_counts_cached,
     _pool_compressor_values,
+    _pool_compressor_values_for_offload,
     get_compress_topk_idxs,
     get_window_topk_idxs,
     unfused_compressed_sparse_attn,
@@ -32,7 +34,6 @@ from megatron.core.transformer.experimental_attention_variant.dsa import (
     fused_qk_topk_naive,
 )
 from megatron.core.transformer.transformer_config import MLATransformerConfig
-from tests.unit_tests.test_utilities import Utils
 
 try:
     from fast_hadamard_transform import hadamard_transform as _hadamard_transform
@@ -562,6 +563,53 @@ def test_compressor_pooling_matches_fp32_forward_and_backward_oracle():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     torch.testing.assert_close(actual_grads[0], kv_ref.grad, rtol=0, atol=0)
     torch.testing.assert_close(actual_grads[1], score_ref.grad, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "value_grad,score_grad,double_backward",
+    [(True, True, False), (True, False, False), (False, True, False), (True, True, True)],
+)
+def test_compressor_pooling_for_offload_preserves_gradients(
+    value_grad, score_grad, double_backward
+):
+    torch.manual_seed(91)
+    values = torch.randn(9, 8, 1, 16, dtype=torch.bfloat16, device="cuda")
+    scores = torch.randn_like(values, dtype=torch.float32)
+    scores[0, 0, :, ::2] = -torch.inf
+    values.requires_grad_(value_grad)
+    scores.requires_grad_(score_grad)
+    incoming = torch.randn_like(values[:, 0])
+    leaves = tuple(tensor for tensor in (values, scores) if tensor.requires_grad)
+    tangents = tuple(torch.randn_like(leaf) for leaf in leaves)
+
+    def evaluate(pool):
+        out = pool(values, scores, values.dtype)
+        gradients = torch.autograd.grad(out, leaves, incoming, create_graph=double_backward)
+        if double_backward:
+            return (out, *gradients, *torch.autograd.grad(gradients, leaves, tangents))
+        return (out, *gradients)
+
+    native = evaluate(_pool_compressor_values)
+    compact = evaluate(_pool_compressor_values_for_offload)
+    for actual, expected in zip(compact, native):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_compressor_pooling_for_offload_saves_one_weight_and_the_original_values():
+    values = torch.zeros(9, 8, 1, 16, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+    scores = torch.zeros_like(values, dtype=torch.float32, requires_grad=True)
+    packed = []
+
+    def pack(tensor):
+        packed.append(tensor)
+        return tensor.detach()
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda saved: saved):
+        output = _pool_compressor_values_for_offload(values, scores, values.dtype)
+    assert len(packed) == 2
+    assert packed[0].dtype == torch.float32 and packed[0].shape == scores.shape
+    assert torch._C._is_alias_of(packed[1], values)
+    output.sum().backward()
 
 
 def _make_mla_config(
