@@ -144,6 +144,76 @@ class TestTensorParallelLayers:
             gtp.reset_gtp_state()
             gtp._GTP_PARAMS.clear()
 
+    def test_gtp_vocab_parallel_embedding_lookup_replays(self, monkeypatch):
+        """GTP VocabParallelEmbedding accumulates duplicate-ID fused embedding wgrads across
+        repeated uses and replays bit-exactly."""
+        from megatron.core.fusions.fused_embedding_wgrad import can_accumulate_embedding_wgrad
+        from megatron.core.process_groups_config import ProcessGroupCollection
+        from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
+
+        group = torch.distributed.group.WORLD
+        if not gtp.HAVE_TE or group.size() < 2:
+            pytest.skip("Requires GTP and at least two ranks")
+        seeded(4321 + group.rank())
+        monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", False)
+        monkeypatch.setattr(gtp.GTP_CONFIG, "weight_prefetch", False)
+
+        vocab_size = 128 * group.size()
+        hidden_size = 64
+        config = _config(deterministic_mode=False)
+        pg_collection = ProcessGroupCollection(
+            tp=parallel_state.get_tensor_model_parallel_group(), gtp_remat=group
+        )
+        model = torch.nn.Module()
+        model.word_embeddings = VocabParallelEmbedding(
+            vocab_size,
+            hidden_size,
+            init_method=init_method_normal(0.02),
+            config=config,
+            pg_collection=pg_collection,
+        ).cuda()
+        gtp.classify_gtp_remat_chains(model)
+        weight = model.word_embeddings.weight
+        assert weight._wgrad_accum_enabled
+        weight.main_grad = torch.zeros_like(weight, dtype=torch.float32)
+
+        # 4096 tokens with 8 distinct IDs per rank exercises fused accumulate_embedding_wgrad
+        # with heavy duplicates across every GTP shard.
+        ids = torch.randint(0, 8 * group.size(), (1, 4096), device="cuda") * 16
+        upstream = torch.randn(1, 4096, hidden_size, device="cuda", dtype=torch.bfloat16)
+        assert can_accumulate_embedding_wgrad(
+            ids, upstream, torch.empty(vocab_size, hidden_size, device="cuda", dtype=torch.float32)
+        )
+
+        def run_lookup(token_ids, grad_out):
+            weight.main_grad.zero_()
+            weight.grad = None
+            outputs = []
+            for scale in (1.0, 2.0):
+                out = model.word_embeddings(token_ids)
+                outputs.append(out.detach().clone())
+                if scale == 2.0:
+                    gtp.finalize_gtp_forward_counts(model)
+                out.backward(grad_out * scale)
+            gtp.wait_for_gtp_grad_reduction_on_current_stream()
+            outputs.append(weight.main_grad.detach().clone())
+            return outputs
+
+        try:
+            outputs, _ = assert_replays_bit_exact(
+                run_lookup,
+                (ids, upstream),
+                backward=False,
+                replays=3,
+                contention=True,
+                what="GTP VocabParallelEmbedding lookup",
+            )
+            assert all(torch.count_nonzero(value) > 0 for value in outputs.values())
+        finally:
+            gtp.reset_gtp_state()
+            gtp._GTP_PARAMS.clear()
+            gtp.get_global_GTP_cache().clear()
+
     @pytest.mark.parametrize(
         "deterministic_branch", [True, False], ids=["weight_index", "F.embedding"]
     )
