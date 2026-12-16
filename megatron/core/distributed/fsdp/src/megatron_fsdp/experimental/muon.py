@@ -25,7 +25,7 @@ from emerging_optimizers import utils as eo_utils
 from emerging_optimizers.orthogonalized_optimizers.muon import Muon
 
 from .dbuffer import DBuffer
-from .gather_scatter import gather, get_sorted_rank_ranges, scatter
+from .gather_scatter import gather, scatter
 from .owner_planning import assign_owner_work
 from .parameter_group import FsdpParameterGroup, get_containing_parameter_group
 from .range import intersect_ranges
@@ -44,7 +44,7 @@ class _FsdpGroupAssignment:
         """Whether any of the optimized tensors has shards on several ranks."""
         buffer = self.fsdp_group.main_weight
         layout = buffer.layout
-        rank_ranges = get_sorted_rank_ranges(layout, buffer.mesh, buffer.placements)
+        rank_ranges = layout.get_sorted_rank_ranges(buffer.mesh, buffer.placements)
         return any(
             sum(
                 intersect_ranges(layout.get_tensor_range(i), rank_range).numel > 0

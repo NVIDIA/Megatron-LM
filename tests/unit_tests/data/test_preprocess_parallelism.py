@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 
 
+# Partition subprocesses intermittently exceed 60 seconds: NVIDIA/Megatron-LM#10741.
+@pytest.mark.flaky_in_dev
 @pytest.mark.skipif(os.name != "posix", reason="requires process-group cleanup")
 @pytest.mark.parametrize("start_method", multiprocessing.get_all_start_methods())
 @pytest.mark.parametrize(
