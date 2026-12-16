@@ -206,21 +206,21 @@ def get_compute_units():
     return NUM_SMS
 
 
-_cudnn_linear: Optional[Callable] = None
+_cudnn_gemm: Optional[Callable] = None
 
 
-def get_batch_invariant_cudnn_linear(
+def get_batch_invariant_cudnn_gemm(
     a: torch.Tensor, b: torch.Tensor, k: int, n: int
 ) -> Optional[Callable]:
-    """Return the active TE linear for dense BF16 operands with supported feature sizes."""
+    """Return the active TE GEMM for dense BF16 operands with supported feature sizes."""
     if (
-        _cudnn_linear is not None
+        _cudnn_gemm is not None
         and a.is_cuda
         and a.dtype == b.dtype == torch.bfloat16
         and k % 8 == 0
         and n % 8 == 0
     ):
-        return _cudnn_linear
+        return _cudnn_gemm
     return None
 
 
@@ -246,9 +246,9 @@ def matmul_persistent(
     dtype = a.dtype
     if out is not None:
         assert out.shape == (M, N) and out.dtype == dtype, "out must be [M, N] of a's dtype"
-    linear = get_batch_invariant_cudnn_linear(a, b, K, N)
-    if linear is not None and (bias is None or bias.dtype == dtype):
-        result = linear(a, b.T, bias, batch_invariant=True)
+    gemm = get_batch_invariant_cudnn_gemm(a, b, K, N)
+    if gemm is not None and (bias is None or bias.dtype == dtype):
+        result = gemm(b.T, a, bias=bias, batch_invariant=True)[0]
         return result if out is None else out.copy_(result)
 
     NUM_SMS = get_compute_units()
@@ -1052,6 +1052,10 @@ def _te_general_gemm_patched(*args, **kwargs) -> List[torch.Tensor]:
     if _TE_GENERAL_GEMM_ORIG is None:
         raise RuntimeError("TE general_gemm original not captured; patching order issue")
 
+    if kwargs.get("batch_invariant", False):
+        # An explicit cuDNN request already selected TE. Avoid re-entering this override.
+        return _TE_GENERAL_GEMM_ORIG(*args, **kwargs)
+
     A, B, out_dtype, layout, out, bias, grad = _extract_te_gemm_args(args, kwargs)
     extra_output = kwargs.get("extra_output", None)
     ub = kwargs.get("ub", None)
@@ -1417,7 +1421,7 @@ def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "o
             run on cuBLASLt with a starved workspace.
     """
     global _batch_invariant_MODE, _batch_invariant_LIB, _BATCH_INVARIANT_BACKEND
-    global _BATCH_INVARIANT_COLLECTIVE, _cudnn_linear
+    global _BATCH_INVARIANT_COLLECTIVE, _cudnn_gemm
     if _batch_invariant_MODE:
         return
     assert collective in ("ordered", "multimem"), f"Unknown collective {collective!r}"
@@ -1428,9 +1432,11 @@ def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "o
             f"expected one of {_BATCH_INVARIANT_BACKENDS}."
         )
     if backend == "triton" and os.environ.get("MCORE_BI_CUDNN_GEMM") == "1":
-        from transformer_engine.pytorch.functional import linear
+        from megatron.core.extensions.transformer_engine import te_general_gemm
 
-        _cudnn_linear = linear
+        if te_general_gemm is None:
+            raise RuntimeError("The cuDNN BF16 GEMM requires Transformer Engine")
+        _cudnn_gemm = te_general_gemm
     _BATCH_INVARIANT_COLLECTIVE = collective
     _BATCH_INVARIANT_BACKEND = backend
     dispatch_key = getattr(torch.accelerator.current_accelerator(), "type", "cpu").upper()
@@ -1471,8 +1477,8 @@ def enable_batch_invariant_mode(backend: str = "te_native", collective: str = "o
 
 def disable_batch_invariant_mode():
     """Disable global batch-invariant mode and restore original kernels."""
-    global _batch_invariant_MODE, _batch_invariant_LIB, _cudnn_linear
-    _cudnn_linear = None
+    global _batch_invariant_MODE, _batch_invariant_LIB, _cudnn_gemm
+    _cudnn_gemm = None
     if _batch_invariant_LIB is not None:
         _batch_invariant_LIB._destroy()
     _batch_invariant_MODE = False
