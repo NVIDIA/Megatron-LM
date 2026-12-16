@@ -2868,6 +2868,10 @@ def _add_training_args(parser):
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',
                        help='Enable CUDA graph for optimizer step')
+    group.add_argument('--fused-main-grad-copy', action='store_true',
+                       help='Distributed optimizer: convert the BF16/FP16 gradient shards to the '
+                       'FP32 main grads with one vectorized kernel per run of adjacent shards '
+                       'instead of one cast per parameter (same values).')
     group.add_argument('--optimizer-offload-fraction', type=float, default=1.0,
                           help='Ratio of optimizer state to offload to CPU')
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
@@ -3092,6 +3096,11 @@ def _add_distributed_args(parser):
                        dest='align_param_gather')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
+    group.add_argument('--shard-embedding-grad-allreduce', action='store_true',
+                       default=False,
+                       help='With the distributed optimizer, all-reduce the tied embedding gradient '
+                       'across pipeline stages only over the distributed-optimizer shards that '
+                       'are read afterwards, instead of the whole gradient.')
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
     group.add_argument('--overlap-outer-communication', action='store_true',
@@ -3577,7 +3586,9 @@ def _add_experimental_args(parser):
                        help='Specify a hybrid layer pattern using M (mamba), G (gdn), '
                        '* (attention), D (dsa), - (mlp), E (moe). Use | to define pipeline '
                        'stage boundaries for flexible virtual pipeline parallel (fVPP). '
-                       'Use / to separate MTP patterns. '
+                       'Use / to separate MTP patterns. Use [...] to group layers into one '
+                       'logical layer, e.g. "[M*E][M*E]" (see the "Bracketed layer groups" '
+                       'section of docs/user-guide/hybrid-model-migration.md). '
                        'Example: "M-M-|M-M*-|M-M-|M-M*-" or "M-M-|M-M*-/MM/MM". '
                        'When this flag is used, it is the sole indicator that a hybrid model '
                        'is being run.')

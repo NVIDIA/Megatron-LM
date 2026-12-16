@@ -154,6 +154,8 @@ def _train(
     return losses
 
 
+# CUDA 999 during MoE token-dispatch all-gather: https://github.com/NVIDIA/Megatron-LM/issues/9572
+@pytest.mark.flaky_in_dev
 @pytest.mark.parametrize(
     "dense_placements",
     [_NO_SHARD, _ZERO1_SHARD, _ZERO2_SHARD, _ZERO3_SHARD],
