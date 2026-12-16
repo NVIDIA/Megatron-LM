@@ -44,6 +44,7 @@ from megatron.training.argument_utils import (  # noqa: F401 # pylint: disable=u
 )
 from megatron.training.utils import (
     get_device_arch_version,
+    is_hybrid_model,
     print_rank_0,
     setup_multi_storage_client,
     update_use_dist_ckpt,
@@ -157,7 +158,10 @@ def parse_args(extra_args_provider=None, ignore_unknown_args=False):
                 'Triton autotune CLI arguments cannot be combined with --yaml-cfg; '
                 'set triton_autotune in the YAML configuration instead.'
             )
-        if _wide_residual_config_from_args(args) is not None:
+        if (
+            _wide_residual_config_from_args(args) is not None
+            or args.moe_shortcut_wide_residual_norm_fusion
+        ):
             raise ValueError(
                 'Wide-residual CLI arguments cannot be combined with --yaml-cfg because '
                 'YAML model configuration replaces argparse model arguments.'
@@ -482,7 +486,7 @@ def validate_args(args, defaults={}):
         * args.context_parallel_size
     )
 
-    from megatron.training.config import InferenceSetupConfig, RLConfig
+    from megatron.training.config import InferenceSetupConfig, LoggerConfig, RLConfig
 
     rl_cfg = _default_config_from_args(RLConfig, args)
     _default_config_from_args(InferenceSetupConfig, args).validate()
@@ -829,6 +833,12 @@ def validate_args(args, defaults={}):
             args.virtual_pipeline_model_parallel_size = None
     elif args.num_layers_per_virtual_pipeline_stage is not None or args.num_virtual_stages_per_pipeline_rank is not None:
         if args.num_virtual_stages_per_pipeline_rank is None:
+            if is_hybrid_model(args):
+                raise ValueError(
+                    "Python-defined HybridModel config lists must configure VPP explicitly with "
+                    "--num-virtual-stages-per-pipeline-rank; "
+                    "--num-layers-per-virtual-pipeline-stage would infer VPP from a layer count."
+                )
             assert args.decoder_first_pipeline_num_layers is None and args.decoder_last_pipeline_num_layers is None, \
                 'please use --num-virtual-stages-per-pipeline-rank to specify virtual pipeline parallel degree when enable uneven pipeline parallelism'
             if args.num_layers is not None:
@@ -855,14 +865,13 @@ def validate_args(args, defaults={}):
         if args.virtual_pipeline_model_parallel_size == 1:
             args.virtual_pipeline_model_parallel_size = None
     else:
-        # Only set VPP to None if it wasn't already derived from --hybrid-layer-pattern
-        if args.hybrid_layer_pattern is None:
+        # CLI patterns and Python configs may already provide the VPP topology.
+        if not is_hybrid_model(args) or not hasattr(args, 'virtual_pipeline_model_parallel_size'):
             args.virtual_pipeline_model_parallel_size = None
 
         if args.decoder_first_pipeline_num_layers is None and args.decoder_last_pipeline_num_layers is None:
-            # Divisibility check not applicable for T5 models which specify encoder_num_layers
-            # and decoder_num_layers, or for hybrid models using --hybrid-layer-pattern.
-            if args.num_layers is not None and args.hybrid_layer_pattern is None:
+            # HybridModel validates its pipeline splits when it builds the architecture.
+            if args.num_layers is not None and not is_hybrid_model(args):
                 num_layers = args.num_layers
 
                 if args.account_for_embedding_in_pipeline_split:
@@ -910,6 +919,8 @@ def validate_args(args, defaults={}):
         "per-layer FSDP parameter all-gather hooks, leaving the paired attention and MoE layer "
         "parameters sharded. Use DDP or --use-distributed-optimizer instead."
     )
+    if args.moe_shortcut_wide_residual_norm_fusion:
+        _default_config_from_args(LoggerConfig, args).validate_shortcut_fusion_metrics()
 
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), \
@@ -2869,6 +2880,10 @@ def _add_training_args(parser):
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',
                        help='Enable CUDA graph for optimizer step')
+    group.add_argument('--fused-main-grad-copy', action='store_true',
+                       help='Distributed optimizer: convert the BF16/FP16 gradient shards to the '
+                       'FP32 main grads with one vectorized kernel per run of adjacent shards '
+                       'instead of one cast per parameter (same values).')
     group.add_argument('--optimizer-offload-fraction', type=float, default=1.0,
                           help='Ratio of optimizer state to offload to CPU')
     group.add_argument('--use-torch-optimizer-for-cpu-offload', action='store_true',
@@ -3093,6 +3108,11 @@ def _add_distributed_args(parser):
                        dest='align_param_gather')
     group.add_argument('--use-distributed-optimizer', action='store_true',
                        help='Use distributed optimizer.')
+    group.add_argument('--shard-embedding-grad-allreduce', action='store_true',
+                       default=False,
+                       help='With the distributed optimizer, all-reduce the tied embedding gradient '
+                       'across pipeline stages only over the distributed-optimizer shards that '
+                       'are read afterwards, instead of the whole gradient.')
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
     group.add_argument('--overlap-outer-communication', action='store_true',
@@ -3578,7 +3598,9 @@ def _add_experimental_args(parser):
                        help='Specify a hybrid layer pattern using M (mamba), G (gdn), '
                        '* (attention), D (dsa), - (mlp), E (moe). Use | to define pipeline '
                        'stage boundaries for flexible virtual pipeline parallel (fVPP). '
-                       'Use / to separate MTP patterns. '
+                       'Use / to separate MTP patterns. Use [...] to group layers into one '
+                       'logical layer, e.g. "[M*E][M*E]" (see the "Bracketed layer groups" '
+                       'section of docs/user-guide/hybrid-model-migration.md). '
                        'Example: "M-M-|M-M*-|M-M-|M-M*-" or "M-M-|M-M*-/MM/MM". '
                        'When this flag is used, it is the sole indicator that a hybrid model '
                        'is being run.')

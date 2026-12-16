@@ -135,6 +135,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
     """MFSDP v2 wrapper for the Megatron model.
 
     Supports MXFP8 compute with either high-precision or MXFP8 parameter gathers.
+    FP4 is not supported.
     For MXFP8 gathers, enable both ``config.fp8_param`` and ``ddp_config.fp8_param_gather``;
     MCore's model initialization preserves the high-precision values used for main weights.
     """
@@ -303,8 +304,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 and active_context.prefetch_order is not PrefetchOrder.RECORDED
             ):
                 raise ValueError(
-                    "Ordinary PP/VPP MFSDP v2 schedules require "
-                    "RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)."
+                    "The active FSDP context supplied by the caller uses prefetch order "
+                    f"{active_context.prefetch_order}, but the model configuration requires "
+                    f"{prefetch_order}."
                 )
             if active_context.autograd_completes_execution:
                 raise ValueError(
@@ -337,10 +339,11 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
 
     @staticmethod
     def prefetch_order_for(config: TransformerConfig) -> "PrefetchOrder":
-        """Record ordinary pipeline schedules; combined 1F1B gathers only on demand."""
+        """Record ordinary pipeline schedules and repeated shared-MTP execution."""
         if not config.overlap_moe_expert_parallel_comm and (
             config.pipeline_model_parallel_size > 1
             or config.virtual_pipeline_model_parallel_size is not None
+            or config.mtp_use_repeated_layer
         ):
             return PrefetchOrder.RECORDED
         return PrefetchOrder.REGISTRATION
@@ -382,6 +385,11 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 "full-gradient buffers for native and replica contributions, and completing "
                 "replica-gradient accumulation before FSDP packs/reduce-scatters gradients "
                 "or releases their buffers."
+            )
+        if config.moe_single_grouped_weight or config.moe_single_grouped_bias:
+            raise ValueError(
+                "MFSDP v2 grouped experts require per-expert weights and biases; set "
+                "moe_single_grouped_weight=False and moe_single_grouped_bias=False."
             )
         if disable_bucketing:
             raise ValueError("MFSDP v2 does not support disabling bucketing.")
