@@ -587,6 +587,8 @@ class PretrainConfigContainer(ConfigContainerBase):
             ordinary_idm=effective.data.use_per_sequence_balancing(),
             micro_batch_size=effective.train.micro_batch_size,
         )
+        if transformer.moe_shortcut_wide_residual_norm_fusion:
+            effective.logger.validate_shortcut_fusion_metrics()
         if (
             transformer.max_seq_length_per_sample is not None
             and transformer.max_seq_length_per_sample <= 0
