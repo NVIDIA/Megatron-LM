@@ -21,6 +21,7 @@ from typing import Sequence
 
 import torch
 
+from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
@@ -32,14 +33,18 @@ from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.moe.experts import InferenceGroupedMLP
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
-from megatron.core.transformer.moe.router import InferenceTopKRouter
 from megatron.core.transformer.moe.shared_experts import set_tensor_grad_fn_sequence_sr
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.spec_utils import build_module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
-from megatron.core.transformer.wide_residual import StreamwiseSigmoidWideResidualRead
+from megatron.core.transformer.wide_residual import (
+    DeferredWrite,
+    WriteReadNorm,
+    build_shortcut_residual_read,
+    load_residual_state,
+)
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_pg_size
 
@@ -144,7 +149,8 @@ class ShortcutMoEBlock(MegatronModule):
             cls._parallel_stream = torch.cuda.Stream(priority=-1)
         return cls._parallel_stream
 
-    # Inference uses all-gather/reduce-scatter on the same MoE stream.
+    # Inference reuses this stream only for routed expert compute; its collectives stay on
+    # the calling stream.
     _get_moe_overlap_stream = _get_a2a_overlap_stream
 
     def __init__(
@@ -192,18 +198,26 @@ class ShortcutMoEBlock(MegatronModule):
                 "A ShortcutMoE pair must agree on whether it carries a wide residual stream."
             )
 
+        self.fuses_residual_seams = False
+        self.fused_shortcut_read = False
         self.shortcut_residual_read = None
+        shortcut_norm_spec = TENorm
         if moe_layer.config.wide_residual is not None and not self.is_mtp_layer:
-            self.shortcut_residual_read = StreamwiseSigmoidWideResidualRead(
-                config=moe_layer.config,
-                layer_number=moe_layer.layer_number,
-                branch_name="shortcut_routed",
-            )
             outer_read = moe_layer._get_residual_connection_for_mlp(operation="read")
             if outer_read is None:
                 raise ValueError(
                     "A wide-residual shortcut read requires an outer MoE residual connection."
                 )
+            self.fuses_residual_seams = isinstance(outer_read, WriteReadNorm)
+            self.shortcut_residual_read = build_shortcut_residual_read(
+                compute_layer, moe_layer, self.fuses_residual_seams, shortcut_norm_spec
+            )
+            self.fused_shortcut_read = isinstance(self.shortcut_residual_read, WriteReadNorm)
+            if self.fused_shortcut_read:
+                self.sharded_state_dict_keys_map = {
+                    "shortcut_residual_read.norm.": "shortcut_pre_mlp_layernorm."
+                }
+                self.register_load_state_dict_pre_hook(load_residual_state)
             if (
                 self.shortcut_residual_read.residual_stream_hidden_size
                 != outer_read.residual_stream_hidden_size
@@ -219,9 +233,8 @@ class ShortcutMoEBlock(MegatronModule):
                     "residual-stream width."
                 )
 
-        shortcut_norm_spec = TENorm
         self.shortcut_pre_mlp_layernorm = build_module(
-            shortcut_norm_spec,
+            IdentityOp if self.fused_shortcut_read else shortcut_norm_spec,
             config=self.config,
             hidden_size=self.config.hidden_size,
             eps=self.config.layernorm_epsilon,
@@ -243,33 +256,40 @@ class ShortcutMoEBlock(MegatronModule):
     def setup_inference_overlap(self) -> None:
         """Create synchronization state and check stream ownership before graph capture.
 
-        At TP>1 the shortcut stream must not issue any TP-group collective (see
-        `_forward_inference_overlap`). The inference router and grouped experts communicate
-        only through the NVLS dispatcher, so require them rather than trusting a custom spec.
+        The shortcut stream must not issue any collective (see `_forward_inference_overlap`).
+        It runs only the routed experts. At TP>1 require the inference grouped experts, which
+        communicate only through the NVLS dispatcher on the main stream, rather than trusting
+        a custom spec.
         """
         if self.route_ready_event is None:
             self.route_ready_event = torch.cuda.Event()
-        if get_pg_size(self.tp_group) > 1:
-            mlp = self.moe_layer.mlp
-            if not isinstance(getattr(mlp, "router", None), InferenceTopKRouter) or not (
-                isinstance(getattr(mlp, "experts", None), InferenceGroupedMLP)
-            ):
-                raise RuntimeError(
-                    "Shortcut MoE inference overlap at TP>1 requires InferenceTopKRouter and "
-                    "InferenceGroupedMLP, which issue no TP-group collectives"
-                )
+        if get_pg_size(self.tp_group) > 1 and not isinstance(
+            getattr(self.moe_layer.mlp, "experts", None), InferenceGroupedMLP
+        ):
+            raise RuntimeError(
+                "Shortcut MoE inference overlap at TP>1 requires InferenceGroupedMLP experts, "
+                "which issue no TP-group collectives"
+            )
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        state = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        if self.fused_shortcut_read:
+            apply_prefix_mapping(
+                state, {prefix + k: prefix + v for k, v in self.sharded_state_dict_keys_map.items()}
+            )
+        return state
 
     def _read_shortcut_hidden(
         self,
         hidden_states: torch.Tensor,
         *,
         recompute_context: ResidualStreamRecomputeContext | None,
-    ) -> torch.Tensor:
-        """Read the pair input used only by shortcut routing."""
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Read the shortcut input, including the dispatcher operand when fused."""
 
         if self.shortcut_residual_read is None:
             return hidden_states
-        if recompute_context is not None:
+        if recompute_context is not None and not self.fused_shortcut_read:
             return recompute_context.checkpoint(
                 apply_module(self.shortcut_residual_read), hidden_states
             )
@@ -283,7 +303,10 @@ class ShortcutMoEBlock(MegatronModule):
         recompute_context: ResidualStreamRecomputeContext | None = None,
     ):
         """Run shortcut normalization, routing, and dispatch preprocessing."""
-        if recompute_context is not None:
+        preprocess_input = None
+        if self.fused_shortcut_read:
+            shortcut_input, preprocess_input = shortcut_hidden
+        elif recompute_context is not None:
             shortcut_input = recompute_context.checkpoint(
                 apply_module(self.shortcut_pre_mlp_layernorm), shortcut_hidden
             )
@@ -297,12 +320,27 @@ class ShortcutMoEBlock(MegatronModule):
         if recompute_context is not None and self.config.fine_grained_activation_offloading:
             # Replay reconstructs this norm output; exclude it from saved-tensor offloading.
             self.off_interface.mark_not_offload(shortcut_input)
-        shortcut_input, padding_mask, _, _ = self.moe_layer._maybe_unflatten_for_moe(
+        router_input, router_mask, _, mbs = self.moe_layer._maybe_unflatten_for_moe(
             shortcut_input, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
         )
         probs, routing_map = self.moe_layer.mlp.route(
-            shortcut_input, padding_mask, packed_seq_params=packed_seq_params
+            router_input, router_mask, packed_seq_params=packed_seq_params
         )
+        if mbs is not None and self.fuses_residual_seams:
+            # Fused residual returns outputs in packed format when mbs > 1
+            # Reorder the router's [seq, batch] outputs to match the packed expert input.
+            # Keeping activations packed avoids transposing full-width gradients and replaying
+            # MXFP8 columns separately for the latent projection's weight gradient.
+            seq = router_input.size(0)
+            probs = probs.reshape(seq, mbs, -1).transpose(0, 1).reshape_as(probs)
+            routing_map = routing_map.reshape(seq, mbs, -1).transpose(0, 1).reshape_as(routing_map)
+            if padding_mask is not None:
+                padding_mask = padding_mask.reshape(1, -1)
+        else:
+            shortcut_input, padding_mask = router_input, router_mask
+
+        if preprocess_input is not None:
+            shortcut_input = preprocess_input
         return self.moe_layer.mlp.preprocess(
             shortcut_input, probs, routing_map, padding_mask, packed_seq_params=packed_seq_params
         )
@@ -327,9 +365,13 @@ class ShortcutMoEBlock(MegatronModule):
             pre_mlp_output, residual, mlp_state = self.moe_layer._pre_mlp_layernorm_and_residual(
                 hidden_states, residual_stream_recompute_context=recompute_context
             )
-        pre_mlp_output, _, _, moe_unflatten_mbs = self.moe_layer._maybe_unflatten_for_moe(
-            pre_mlp_output, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
-        )
+        moe_unflatten_mbs = None
+        if not self.fuses_residual_seams:
+            # The shared expert preserves token order in either layout. Use the routed branch's
+            # [seq, batch] order here so mlp.postprocess adds outputs for the same token.
+            pre_mlp_output, _, _, moe_unflatten_mbs = self.moe_layer._maybe_unflatten_for_moe(
+                pre_mlp_output, padding_mask, input_ids=None, packed_seq_params=packed_seq_params
+            )
         shared_expert_output = self.moe_layer.mlp.shared_experts_compute(pre_mlp_output)
         return shared_expert_output, moe_unflatten_mbs, residual, mlp_state
 
@@ -344,6 +386,17 @@ class ShortcutMoEBlock(MegatronModule):
         recompute_context: ResidualStreamRecomputeContext | None = None,
     ):
         """Join routed/shared output, apply shortcut post-norm, and finish residual/BDA."""
+        if self.fuses_residual_seams and isinstance(
+            self.moe_layer.residual_write_mlp, DeferredWrite
+        ):
+            routed = self.moe_layer.mlp.postprocess(combined_output, None)
+            return self.moe_layer.residual_write_mlp(
+                (routed, None),
+                state=mlp_state,
+                shared=shared_expert_output,
+                dropout_probability=0.0,
+                training=self.training,
+            )
         output = self.moe_layer.mlp.postprocess(combined_output, shared_expert_output)
         post_norm_input = output
         post_norm_manager = self.off_interface(
@@ -485,32 +538,20 @@ class ShortcutMoEBlock(MegatronModule):
         attn_recompute_context,
         moe_recompute_context,
     ):
-        """Run independent mixer and routed-expert branches until their outputs join.
+        """Run the routed experts on a side stream while the mixer runs on the main stream.
 
-        Every phase uses the predecessor's ordinary cache-aware forward on the
-        main stream. Routing, dispatch, experts and combine run on the MoE
-        stream. CUDA graphs capture the input-ready fork and the join before
-        the residual write.
+        Every collective stays on the main stream, in the same program order on every rank:
+        the predecessor's and the shared expert's TP / sequence-parallel collectives, and the
+        NVLS dispatcher's metadata exchange, AllGather-V and ReduceScatter-V. These kernels
+        spin-wait on their peers, so if two streams could each have one in flight, two GPUs
+        that schedule them in different orders would wait on each other forever. Only local
+        compute forks to the shortcut stream: the routed experts' grouped GEMMs.
 
-        Collective ownership, which makes TP>1 safe without ordering the two streams:
-
-        - Main stream: every TP-group collective. That is the predecessor's and the shared
-          expert's sequence-parallel all-gathers and reduce-scatters, on the "tp" symmetric
-          buffer or, when a tensor does not fit it, on the NCCL TP communicator.
-        - Shortcut stream: only the NVLS dispatcher's metadata exchange, AllGather-V and
-          ReduceScatter-V over the tp_ep group, on its own "ep_*" symmetric buffers. Each
-          buffer has its own signal pad, so the two streams share no buffer, barrier slot
-          or communicator. The shortcut norm, inference router, latent projections
-          ("duplicated") and grouped experts are local. With sequence parallelism each rank
-          routes its own token shard, and the experts receive tokens only through the
-          AllGather-V, so no TP gather is needed first. Expert-TP partial sums are added by
-          the ReduceScatter-V.
-
-        Each stream therefore issues its collectives in program order, which is the same on
-        every rank, and nothing on the main stream waits on the shortcut stream before the
-        join. Configurations that would break this (shared-expert overlap, fused TP
-        communication, batch-invariant collectives, non-NVLS dispatch) are rejected by
-        `InferenceConfig.validate_shortcut_moe_model` and `setup_inference_overlap`.
+        Main stream: shortcut read, norm, router and latent projection, then dispatch. Fork the
+        experts, then run the mixer and the shared expert. Join, combine, residual write.
+        The experts read the AllGather-V buffers and may write the ReduceScatter-V buffer; no
+        main-stream work between fork and join touches either, and the next dispatch or
+        combine on them runs after the join.
         """
         if attn_recompute_context is not None or moe_recompute_context is not None:
             raise RuntimeError("Shortcut MoE inference cannot use residual-stream recomputation")
@@ -530,32 +571,29 @@ class ShortcutMoEBlock(MegatronModule):
 
         main_stream = torch.cuda.current_stream()
         shortcut_stream = self._get_moe_overlap_stream()
-        # Fork before the shortcut read/router. Protect the original pair input
-        # and padding mask until side-stream routing has consumed them.
+        with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+            shortcut_hidden = self._read_shortcut_hidden(shortcut_hidden, recompute_context=None)
+            route_input, route_probs = self._moe_router_preprocess(
+                shortcut_hidden=shortcut_hidden,
+                padding_mask=padding_mask,
+                packed_seq_params=packed_seq_params,
+                recompute_context=None,
+            )
+            # Dispatch runs on the calling (main) stream, like every other collective.
+            dispatched_input, dispatched_probs = self.moe_layer.mlp.dispatch(
+                route_input, route_probs
+            )
+
+        # Fork after the dispatch: only the experts' local compute runs on the shortcut stream.
         self.route_ready_event.record(main_stream)
         shortcut_stream.wait_event(self.route_ready_event)
-        shortcut_hidden.record_stream(shortcut_stream)
-        if isinstance(padding_mask, torch.Tensor) and padding_mask.is_cuda:
-            padding_mask.record_stream(shortcut_stream)
+        dispatched_input.record_stream(shortcut_stream)
+        dispatched_probs.record_stream(shortcut_stream)
         with torch.cuda.stream(shortcut_stream):
             with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
-                shortcut_hidden = self._read_shortcut_hidden(
-                    shortcut_hidden, recompute_context=None
-                )
-                route_input, route_probs = self._moe_router_preprocess(
-                    shortcut_hidden=shortcut_hidden,
-                    padding_mask=padding_mask,
-                    packed_seq_params=packed_seq_params,
-                    recompute_context=None,
-                )
-                dispatched_input, dispatched_probs = self._launch_dispatch(
-                    route_input, route_probs, async_op=False
-                )
-
                 routed_output, _ = self.moe_layer.mlp.routed_experts_compute(
                     dispatched_input, dispatched_probs
                 )
-                combined_output = self._launch_combine(routed_output, async_op=False)
 
         with quant_context_factory(self.compute_layer.config, self.attn_layer_idx):
             compute_output = self._forward_compute_atomic(
@@ -575,7 +613,10 @@ class ShortcutMoEBlock(MegatronModule):
                 packed_seq_params=packed_seq_params,
                 recompute_context=None,
             )
-            combined_output = self._wait_combine(combined_output)
+            # Join the routed experts' compute back onto the main stream, then combine there.
+            main_stream.wait_stream(shortcut_stream)
+            routed_output.record_stream(main_stream)
+            combined_output = self.moe_layer.mlp.combine(routed_output)
             return self._postprocess(
                 residual=residual,
                 combined_output=combined_output,
@@ -596,11 +637,9 @@ class ShortcutMoEBlock(MegatronModule):
         packed_seq_params,
         padding_mask,
         quant_context_factory,
-        cp_layout_state=None,
         packed_sequence_cp_metadata=None,
         attn_recompute_context: ResidualStreamRecomputeContext | None = None,
         moe_recompute_context: ResidualStreamRecomputeContext | None = None,
-        padding_mask_by_layout=None,
     ):
         """Run the eager schedule with each physical layer's quantization context.
 
@@ -613,10 +652,7 @@ class ShortcutMoEBlock(MegatronModule):
         if select_token_dispatcher is not None:
             select_token_dispatcher()
         inference = InferenceMode.is_active()
-        if inference:
-            if cp_layout_state is not None:
-                raise RuntimeError("Shortcut-MoE inference does not support context parallelism.")
-        else:
+        if not inference:
             assert inference_context is None, (
                 "Shortcut-MoE received an inference context outside inference mode; the two-stage "
                 "schedule does not update KV-cache or recurrent inference state."
@@ -651,21 +687,9 @@ class ShortcutMoEBlock(MegatronModule):
 
         attn_config = self.compute_layer.config
         moe_config = self.moe_layer.config
-        if cp_layout_state is not None:
-            assert self.attn_local_idx is not None and self.moe_local_idx is not None
-            hidden_states, packed_seq_params = cp_layout_state.prepare_layer(
-                self.attn_local_idx, hidden_states
-            )
         moe_hidden_states = hidden_states
         moe_packed_seq_params = packed_seq_params
         moe_padding_mask = padding_mask
-        if cp_layout_state is not None:
-            moe_hidden_states, moe_packed_seq_params = cp_layout_state.prepare_layer(
-                self.moe_local_idx, moe_hidden_states
-            )
-            moe_padding_mask = cp_layout_state.get_layer_padding_mask(
-                self.moe_local_idx, padding_mask, padding_mask_by_layout
-            )
 
         # Launch the moe_router
         with quant_context_factory(moe_config, self.moe_layer_idx):
@@ -735,11 +759,6 @@ class ShortcutMoEBlock(MegatronModule):
                 if isinstance(attn_layer_output, tuple):
                     attn_layer_output = attn_layer_output[0]
 
-        if cp_layout_state is not None:
-            attn_layer_output, moe_packed_seq_params = cp_layout_state.prepare_layer(
-                self.moe_local_idx, attn_layer_output
-            )
-
         # launch the moe shared experts and combine attn and moe layer outputs
         with quant_context_factory(moe_config, self.moe_layer_idx):
             shared_expert_output, moe_unflatten_mbs, mlp_residual, mlp_state = (
@@ -764,6 +783,10 @@ class ShortcutMoEBlock(MegatronModule):
                 mlp_state=mlp_state,
                 recompute_context=moe_recompute_context,
             )
-        if cp_layout_state is not None:
-            output = cp_layout_state.finalize_layer(self.moe_local_idx, output)
+        if (
+            moe_recompute_context is not None
+            and self.config.residual_stream_recompute_num_layers == 1
+        ):
+            # Finalize both halves inside the block's FSDP backward boundary.
+            moe_recompute_context.finalize(output)
         return output

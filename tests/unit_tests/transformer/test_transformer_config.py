@@ -10,6 +10,8 @@ from megatron.core.activations import squared_relu
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 
+pytestmark = pytest.mark.single_rank
+
 
 def _make_glu_interleave_config(**overrides):
     kwargs = dict(
@@ -25,17 +27,21 @@ def _make_glu_interleave_config(**overrides):
     return TransformerConfig(**kwargs)
 
 
-@pytest.mark.parametrize("kind", ["routed", "shared"])
+@pytest.mark.parametrize("kind", ["routed", "shared", "dense"])
 def test_glu_interleave_rejects_fp32_model_parameters(kind):
-    interleave_kwargs = (
-        {"moe_mlp_glu_interleave_size": 32}
-        if kind == "routed"
-        else {
+    interleave_kwargs = {
+        "routed": {"moe_mlp_glu_interleave_size": 32},
+        "shared": {
             "use_grouped_gemm_for_shared_expert": True,
             "moe_shared_expert_intermediate_size": 256,
             "moe_shared_expert_glu_interleave_size": 32,
-        }
-    )
+        },
+        "dense": {
+            "use_grouped_gemm_for_dense_mlp": True,
+            "use_transformer_engine_op_fuser": True,
+            "mlp_glu_interleave_size": 32,
+        },
+    }[kind]
     with pytest.raises(
         ValueError, match="GLU interleave is not supported with FP32 model parameters"
     ):
@@ -50,15 +56,66 @@ def test_glu_interleave_accepts_low_precision_model_parameters(params_dtype):
         use_grouped_gemm_for_shared_expert=True,
         moe_shared_expert_intermediate_size=256,
         moe_shared_expert_glu_interleave_size=32,
+        use_grouped_gemm_for_dense_mlp=True,
+        use_transformer_engine_op_fuser=True,
+        mlp_glu_interleave_size=32,
     )
 
     assert config.params_dtype == params_dtype
+
+
+def test_gtp_canonical_grouped_gemm_requires_discrete_weights():
+    kwargs = dict(
+        moe_grouped_gemm=True,
+        use_transformer_engine_op_fuser=True,
+        expert_gtp_weight_remat_size=2,
+        params_dtype=torch.bfloat16,
+    )
+    with pytest.raises(ValueError, match="GTP weight sharding requires"):
+        _make_glu_interleave_config(moe_single_grouped_weight=True, **kwargs)
+    config = _make_glu_interleave_config(moe_single_grouped_weight=False, **kwargs)
+    assert config.moe_mlp_glu_interleave_size is None
+
+
+def test_dense_grouped_interleave_rejects_gtp_weight_sharding():
+    with pytest.raises(AssertionError, match="Dense MLP GLU interleave.*GTP"):
+        _make_glu_interleave_config(
+            use_grouped_gemm_for_dense_mlp=True,
+            use_transformer_engine_op_fuser=True,
+            mlp_glu_interleave_size=32,
+            gtp_weight_remat_size=2,
+            params_dtype=torch.bfloat16,
+        )
 
 
 @pytest.mark.parametrize(
     "overrides",
     [
         pytest.param({}, id="interleave-disabled"),
+        pytest.param({"mlp_glu_interleave_size": 32}, id="dense-without-grouped-gemm"),
+        pytest.param(
+            {"use_grouped_gemm_for_dense_mlp": True, "mlp_glu_interleave_size": 32},
+            id="dense-without-op-fuser",
+        ),
+        pytest.param(
+            {
+                "use_grouped_gemm_for_dense_mlp": True,
+                "use_transformer_engine_op_fuser": True,
+                "transformer_impl": "local",
+                "mlp_glu_interleave_size": 32,
+            },
+            id="dense-local-backend",
+        ),
+        pytest.param(
+            {
+                "use_grouped_gemm_for_dense_mlp": True,
+                "use_transformer_engine_op_fuser": True,
+                "mlp_glu_interleave_size": 32,
+                "tensor_model_parallel_size": 2,
+                "expert_tensor_parallel_size": 1,
+            },
+            id="dense-tp-fallback",
+        ),
         pytest.param(
             {"gated_linear_unit": False, "moe_mlp_glu_interleave_size": 32}, id="non-glu-routed"
         ),
@@ -164,6 +221,31 @@ def test_ep_a2a_overlap_keeps_single_mtp_layer_features(overrides: dict):
     config = _make_overlap_config(1, **overrides)
 
     assert config.mtp_num_layers == 1
+
+
+def test_ep_overlap_unpaired_layer_post_process_requires_ep_overlap():
+    with pytest.raises(AssertionError, match="overlap_moe_expert_parallel_comm must be enabled"):
+        _make_overlap_config(
+            None,
+            overlap_moe_expert_parallel_comm=False,
+            ep_overlap_unpaired_layer_post_process=True,
+        )
+
+
+def test_ep_overlap_unpaired_layer_post_process_accepts_eager_ep_overlap():
+    config = _make_overlap_config(None, ep_overlap_unpaired_layer_post_process=True)
+
+    assert config.ep_overlap_unpaired_layer_post_process
+
+
+def test_ep_overlap_unpaired_layer_post_process_rejects_te_cuda_graphs():
+    # TE partial CUDA graphs capture the layers in the paired 1F1B order; the flag reorders
+    # the unpaired layers, so a graph replay could reuse an input buffer still in use.
+    assert _make_overlap_config(None, cuda_graph_impl="transformer_engine")
+    with pytest.raises(AssertionError, match="not supported with cuda_graph_impl"):
+        _make_overlap_config(
+            None, cuda_graph_impl="transformer_engine", ep_overlap_unpaired_layer_post_process=True
+        )
 
 
 def test_batch_invariant_backend_rejects_unknown_value_at_construction():
@@ -782,6 +864,52 @@ def test_sequence_packing_requires_max_seqlen_per_dp_cp_rank():
         _make_packing_config(max_seqlen_per_dp_cp_rank=None)
 
 
+_PADDED_ROUTING_MOE_KWARGS = dict(
+    num_layers=2,
+    hidden_size=128,
+    num_attention_heads=8,
+    num_moe_experts=8,
+    moe_router_dtype="fp32",
+    fp4="e2m1",
+    moe_token_dispatcher_type="alltoall",
+)
+
+# The canonical flag and its deprecated alias must be validated identically.
+_PADDING_FLAGS = ["moe_router_padding_for_quantization", "moe_router_padding_for_fp8"]
+
+
+def test_moe_router_padding_for_fp8_enables_padding_for_quantization():
+    with pytest.warns(UserWarning, match="moe-router-padding-for-fp8"):
+        config = TransformerConfig(**_PADDED_ROUTING_MOE_KWARGS, moe_router_padding_for_fp8=True)
+
+    assert config.moe_router_padding_for_quantization
+
+
+@pytest.mark.parametrize("padding_flag", _PADDING_FLAGS)
+def test_padded_routing_rejects_moe_preprocess_cuda_graph(padding_flag: str):
+    with pytest.raises(AssertionError, match="moe_preprocess cuda graph is not supported"):
+        TransformerConfig(
+            **_PADDED_ROUTING_MOE_KWARGS,
+            cuda_graph_impl="local",
+            cuda_graph_modules=["moe_router", "moe_preprocess"],
+            **{padding_flag: True},
+        )
+
+
+@pytest.mark.parametrize("padding_flag", _PADDING_FLAGS)
+def test_inference_optimized_moe_rejects_padded_routing(padding_flag: str):
+    with pytest.raises(ValueError, match="do not support padded routing map"):
+        TransformerConfig(
+            **_PADDED_ROUTING_MOE_KWARGS,
+            transformer_impl="inference_optimized",
+            gated_linear_unit=False,
+            normalization="RMSNorm",
+            add_bias_linear=False,
+            moe_router_score_function="sigmoid",
+            **{padding_flag: True},
+        )
+
+
 class TestTransformerConfig:
     def test_num_query_groups_divides_num_attention_heads(self):
         config = TransformerConfig(
@@ -813,8 +941,7 @@ class TestTransformerConfig:
 
 
 def test_offload_modules_fused_group_mlp_excludes_unfused_expert_knobs():
-    """fused_group_mlp and expert_fc1 + moe_act are equivalent spellings, so combining them is
-    rejected as redundant."""
+    """Native expert offloading rejects redundant selections and the TE-only MoE option."""
     common = dict(
         num_layers=1,
         hidden_size=8,
@@ -828,6 +955,8 @@ def test_offload_modules_fused_group_mlp_excludes_unfused_expert_knobs():
     TransformerConfig(offload_modules=["expert_fc1", "moe_act"], **common)
     with pytest.raises(ValueError, match="cannot be combined with expert_fc1 or moe_act"):
         TransformerConfig(offload_modules=["fused_group_mlp", "moe_act"], **common)
+    with pytest.raises(ValueError, match="requires moe_megakernel_backend='te'"):
+        TransformerConfig(offload_modules=["fused_moe_op"], **common)
 
 
 @requires_te_2_9
