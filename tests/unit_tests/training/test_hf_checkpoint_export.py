@@ -122,7 +122,6 @@ def _bridge(supports_export=True, has_save_generator=True):
     bridge = mock.Mock()
     bridge._model_bridge.SUPPORTS_HF_PRETRAINED_EXPORT = supports_export
     bridge.hf_pretrained.state.source = source
-    bridge.export_hf_weights.return_value = iter([("w", object())])
     return bridge, source
 
 
@@ -142,9 +141,17 @@ def test_rank_zero_streams_the_weights_into_safetensors_and_saves_the_artifacts(
     cfg = _cfg(hf_source_path="org/model", also_save_hf_checkpoint=True)
     ensure = _run_export(bridge, cfg)
     ensure.assert_called_once_with("/ckpt/iter_1/hf", check_parent=False)
-    bridge.export_hf_weights.assert_called_once_with(["chunk"], cpu=True, show_progress=False)
-    (_, path), kwargs = source.save_generator.call_args
-    assert path == "/ckpt/iter_1/hf" and kwargs == {"strict": False}
+    # The bridge's own save keeps weights that are absent from the source checkpoint (such as a
+    # trained router bias); a direct save_generator call would drop them.
+    bridge.save_hf_weights.assert_called_once_with(
+        ["chunk"],
+        "/ckpt/iter_1/hf",
+        show_progress=False,
+        strict=False,
+        distributed_save=False,
+        save_every_n_ranks=1,
+    )
+    source.save_generator.assert_not_called()
     bridge.hf_pretrained.save_artifacts.assert_called_once_with(
         "/ckpt/iter_1/hf", original_source_path="org/model"
     )
@@ -159,11 +166,11 @@ def test_a_distributed_save_hands_the_shard_writing_to_the_ranks():
         hf_save_every_n_ranks=4,
     )
     _run_export(bridge, cfg)
-    _, kwargs = source.save_generator.call_args
-    assert kwargs == {"strict": False, "distributed_save": True, "save_every_n_ranks": 4}
+    _, kwargs = bridge.save_hf_weights.call_args
+    assert kwargs["distributed_save"] is True and kwargs["save_every_n_ranks"] == 4
 
 
-def test_other_ranks_only_drain_the_export_generator():
+def test_other_ranks_join_the_collective_save_without_saving_artifacts():
     bridge, source = _bridge()
     cfg = _cfg(hf_source_path="org/model", also_save_hf_checkpoint=True)
     with (
@@ -177,9 +184,8 @@ def test_other_ranks_only_drain_the_export_generator():
     ):
         checkpointing._save_hf_weights(["chunk"], "/ckpt/iter_1/hf")
     ensure.assert_not_called()
-    source.save_generator.assert_not_called()
+    bridge.save_hf_weights.assert_called_once()
     bridge.hf_pretrained.save_artifacts.assert_not_called()
-    assert next(iter(bridge.export_hf_weights.return_value), None) is None  # drained
 
 
 def test_a_bridge_without_hf_export_support_is_reported():
