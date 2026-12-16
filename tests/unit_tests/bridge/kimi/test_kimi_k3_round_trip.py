@@ -255,13 +255,13 @@ class TestKimiK3WeightRoundTrip:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds a Megatron model on GPU.")
 class TestKimiK3KVCacheExport:
-    """ModelOpt K/V-cache scales of K3's MLA layer export under the names vLLM's K3 model loads."""
+    """ModelOpt K/V-cache scales of K3's MLA layer export under the names vLLM's K3 / K3.1 load."""
 
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize("tensor_parallel_size", [1, 2])
-    def test_mla_kv_cache_scales_export_on_the_attention(
+    def test_mla_kv_cache_scales_export_on_attention_and_kv_projections(
         self, tmp_path_dist_ckpt, tensor_parallel_size
     ):
         mtq = pytest.importorskip("modelopt.torch.quantization")
@@ -311,4 +311,6 @@ class TestKimiK3KVCacheExport:
             f"{attention}.q_scale": 1.0,
             f"{attention}.k_scale": 2.0,
             f"{attention}.v_scale": 4.0,
+            f"{attention}.k_proj.k_scale": 2.0,
+            f"{attention}.v_proj.v_scale": 4.0,
         }

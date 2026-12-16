@@ -25,7 +25,11 @@ from typing import Any
 
 import torch
 
-from megatron.bridge.conversion.model_bridge import HFWeightTuple, WeightConversionTask
+from megatron.bridge.conversion.model_bridge import (
+    HFWeightTuple,
+    KVScaleNames,
+    WeightConversionTask,
+)
 from megatron.bridge.conversion.quant_mapping import derive_kv_bmm_amax_map
 from megatron.bridge.conversion.utils import get_module_and_param_from_name
 
@@ -86,8 +90,8 @@ class _KVExportHook:
     hf_parent: str
     spec: tuple[str, bool] | None
     values: torch.Tensor | None = None
-    # Name the K/V scales after k_proj / v_proj instead of the attention.
-    on_kv_projections: bool = False
+    # Whether K/V scales are named after the attention, k_proj / v_proj, or both.
+    kv_scale_names: KVScaleNames = "attention"
     # Checkpoints follow ModelOpt's exporters: no Q scale unless Q is calibrated.
     checkpoint: bool = False
     # Raise FP8 K/V scales to at least one, as ModelOpt's exporters do by default.
@@ -166,14 +170,23 @@ class _KVExportHook:
         for name, value in zip(("q", "k", "v"), (q_scale, values[1], values[2]), strict=True):
             if name == "q" and self.checkpoint and not self.spec[1]:
                 continue
-            parent = self.hf_parent
-            if self.on_kv_projections and name != "q":
-                parent = f"{parent}.{name}_proj"
-            yield HFWeightTuple(f"{parent}.{name}_scale", value.clone())
+            parents = [self.hf_parent]
+            if name != "q":
+                projection = f"{self.hf_parent}.{name}_proj"
+                parents = {
+                    "attention": parents,
+                    "kv_projections": [projection],
+                    "both": [self.hf_parent, projection],
+                }[self.kv_scale_names]
+            # One copy per name: safetensors refuses tensors that share storage.
+            for parent in parents:
+                yield HFWeightTuple(f"{parent}.{name}_scale", value.clone())
 
 
 def _local_kv_hooks(
-    tasks: list[WeightConversionTask], model: list[torch.nn.Module], on_kv_projections: bool = False
+    tasks: list[WeightConversionTask],
+    model: list[torch.nn.Module],
+    kv_scale_names: KVScaleNames = "attention",
 ) -> dict[str, _KVExportHook]:
     hooks: dict[str, _KVExportHook] = {}
     mapped_attention_ids = set()
@@ -211,7 +224,7 @@ def _local_kv_hooks(
         spec = _kv_spec(attention)
         hf_parent = mappings[0].hf_param.removesuffix(".k_bmm_quantizer._amax")
         hooks[task.global_param_name] = _KVExportHook(
-            task, attention, hf_parent, spec, on_kv_projections=on_kv_projections
+            task, attention, hf_parent, spec, kv_scale_names=kv_scale_names
         )
 
     for module_id, name in quantized_attention.items():
@@ -226,7 +239,7 @@ def _attach_kv_hooks(
     tasks: list[WeightConversionTask],
     local_hooks: dict[str, _KVExportHook],
     group: Any,
-    on_kv_projections: bool = False,
+    kv_scale_names: KVScaleNames = "attention",
 ) -> dict[str, _KVExportHook]:
     from megatron.bridge.conversion.modelopt_utils import _all_gather_objects
 
@@ -251,6 +264,6 @@ def _attach_kv_hooks(
                 else None
             )
             hooks[task.global_param_name] = _KVExportHook(
-                task, attention, parent, spec, on_kv_projections=on_kv_projections
+                task, attention, parent, spec, kv_scale_names=kv_scale_names
             )
     return hooks

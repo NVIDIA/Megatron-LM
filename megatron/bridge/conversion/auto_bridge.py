@@ -1054,7 +1054,7 @@ class AutoBridge(Generic[MegatronModelT]):
             conversion_tasks,
             model=model,
             tied_weight_aliases=tied_weight_aliases,
-            kv_scales_on_kv_projections=bridge.KV_SCALES_ON_KV_PROJECTIONS,
+            kv_scale_names=bridge.KV_SCALE_NAMES,
         )
 
     def export_hf_weight_groups_modelopt(
@@ -1275,11 +1275,11 @@ class AutoBridge(Generic[MegatronModelT]):
         """Save a ModelOpt-quantized Megatron model as a quantized HuggingFace checkpoint.
 
         Quantized weights are packed with their scales (e.g. NVFP4 ``weight``, ``weight_scale``,
-        ``weight_scale_2`` and ``input_scale``), KV-cache quantizers add the attention's
-        ``k_scale`` and ``v_scale``, and ``config.json`` carries the ``quantization_config`` that
-        vLLM, SGLang and TensorRT-LLM read. Any quantization config of the source checkpoint is
-        replaced. Unlike :meth:`save_hf_pretrained`, which exports fake-quantized BF16 weights
-        with quantizer sidecars, this writes the deployment format.
+        ``weight_scale_2`` and ``input_scale``), KV-cache quantizers add ``k_scale`` and ``v_scale``
+        (named per the bridge's ``KV_SCALE_NAMES``), and ``config.json`` carries the
+        ``quantization_config`` that vLLM, SGLang and TensorRT-LLM read. Any quantization config of
+        the source checkpoint is replaced. Unlike :meth:`save_hf_pretrained`, which exports
+        fake-quantized BF16 weights with quantizer sidecars, this writes the deployment format.
 
         Args:
             model: Megatron model instance or list of instances.

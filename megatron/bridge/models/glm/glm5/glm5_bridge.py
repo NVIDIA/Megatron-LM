@@ -134,6 +134,9 @@ class GLM5Bridge(MegatronModelBridge):
     # The FP8 releases' inverse scales are consumed on import and never exported, so strict saving
     # does not expect them; the router biases keep their FP32 dtype without an export dtype override.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv",)
+    # vLLM loads GLM-5's K/V-cache scales only under the attention, SGLang only under k_proj /
+    # v_proj.
+    KV_SCALE_NAMES = "both"
 
     @classmethod
     def megatron_to_hf_config(cls, provider: GLM5ModelConfig) -> dict:

@@ -561,16 +561,22 @@ def _load(path: Path) -> tuple[dict[str, torch.Tensor], dict]:
     return weights, json.loads((path / "config.json").read_text())
 
 
-# ModelOpt's HF-side exporter attaches KV-cache scales to k_proj / v_proj, Megatron's export to the
-# attention, unless the bridge's deployment reads only ModelOpt's names (DeepSeek-V3's MLA).
-_KV_SCALE = re.compile(r"\.([kv])_proj\.\1_scale$")
+# ModelOpt's HF-side exporter names KV-cache scales after k_proj / v_proj, and for some models also
+# after the attention; Megatron's export names them per the bridge's KV_SCALE_NAMES.
+_KV_SCALE = re.compile(r"(?:\.([kv])_proj)?\.([kv])_scale$")
 
 
-def _kv_scale_name(name: str, on_kv_projections: bool) -> str:
+def _kv_scale_names(name: str, kv_scale_names: str) -> list[str]:
     match = _KV_SCALE.search(name)
-    if match is None or on_kv_projections:
-        return name
-    return f"{name[: match.start()]}.{match.group(1)}_scale"
+    if match is None or match.group(1) not in (None, match.group(2)):
+        return [name]
+    parent, axis = name[: match.start()], match.group(2)
+    attention, projection = f"{parent}.{axis}_scale", f"{parent}.{axis}_proj.{axis}_scale"
+    return {
+        "attention": [attention],
+        "kv_projections": [projection],
+        "both": [attention, projection],
+    }[kv_scale_names]
 
 
 def _bits(tensor: torch.Tensor) -> torch.Tensor:
@@ -818,7 +824,7 @@ def _compare(
     baseline: Path,
     excluded: str | None,
     family: Family,
-    kv_scales_on_kv_projections: bool,
+    kv_scale_names: str,
     hf_only: str | None = None,
 ) -> list[str]:
     """Differences of ``export`` from ``baseline``, apart from the ``excluded`` tensors."""
@@ -851,8 +857,9 @@ def _compare(
     if quantization != expected_quantization:
         return list(_config_differences(quantization, expected_quantization))
     expected = {
-        _kv_scale_name(name, kv_scales_on_kv_projections): tensor
+        renamed: tensor
         for name, tensor in expected.items()
+        for renamed in _kv_scale_names(name, kv_scale_names)
     }
     if weights.keys() != expected.keys():
         return [
@@ -984,7 +991,7 @@ def test_export_matches_modelopt_hf_export(hf_side_exports, model_parallel, tmp_
                 hf_side_exports / family / recipe,
                 EXCLUDED.get((family, recipe)),
                 FAMILIES[family],
-                bridge._model_bridge.KV_SCALES_ON_KV_PROJECTIONS,
+                bridge._model_bridge.KV_SCALE_NAMES,
                 HF_ONLY.get((family, recipe)),
             )
         except Exception:  # The other ranks wait for the outcome.
