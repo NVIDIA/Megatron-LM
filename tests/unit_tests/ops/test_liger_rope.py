@@ -34,6 +34,18 @@ def test_in_place_only_release_is_not_selected(monkeypatch):
         select_paired_rope(True)
 
 
+def test_liger_rope_requires_strided_release(monkeypatch):
+    # A pre-release source checkout can export the symbol before its version is bumped.
+    monkeypatch.setitem(sys.modules, "liger_kernel", SimpleNamespace(__version__="0.8.6"))
+    monkeypatch.setitem(
+        sys.modules,
+        "liger_kernel.ops.rope",
+        SimpleNamespace(LigerStridedRopeFunction=torch.autograd.Function),
+    )
+    with pytest.raises(ImportError, match=r"liger_kernel\.ops\.rope>=0\.8\.7"):
+        select_paired_rope(True)
+
+
 def test_shared_projection_views_and_fp32_tables():
     q, k, _ = torch.randn(1, 3, 8, 16, dtype=torch.bfloat16).split([4, 2, 2], dim=2)
     angles = torch.randn(1, 1, 1, 4, dtype=torch.bfloat16)
