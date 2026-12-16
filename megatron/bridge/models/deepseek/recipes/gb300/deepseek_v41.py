@@ -11,9 +11,13 @@ for random tokens. Model weights are not downloaded. Constructing the recipe rea
 Face model config and tokenizer of deepseek-ai/DeepSeek-V4.1-Flash (or their cached copies):
 the Engram hashes are derived from the tokenizer.
 
-All layers are recomputed in backward. The model keeps its BF16 weights next to their MXFP8
-copies, the FP32 gradient buffers and the optimizer state, which leaves a 277 GiB GPU too little
-room for the activations of a pass without recomputation.
+The weights of the quantized layers are kept in MXFP8 (fp8_param), and the first 16 of the 80
+layers are recomputed in backward: next to the FP32 gradient buffers and the optimizer state, a
+277 GiB GPU has no room for the activations of a pass without any recomputation. A step of 32
+microbatches then takes 57 to 59 s on 16 GB300 and allocates up to 230 GiB per GPU. With the
+MoK package installed, Megatron Core's megakernel runs the MoE layers and the step takes 47 to
+49 s: model.transformer.moe_megakernel_backend=mok
+model.transformer.gradient_accumulation_fusion=true model.transformer.recompute_num_layers=24.
 
 For the released model on 128 GPUs (not run), scale the experts, the expert-parallel size, the
 Engram tables and the batch together: model.transformer.num_moe_experts=384
@@ -53,6 +57,7 @@ def deepseek_v41_flash_pretrain_16gpu_config() -> PretrainConfigContainer:
     transformer.params_dtype = torch.bfloat16
     transformer.fp8 = "e4m3"
     transformer.fp8_recipe = "mxfp8"
+    transformer.fp8_param = True
 
     # One packed document per microbatch, cut into consecutive slices of 4,096 tokens.
     transformer.context_parallel_size = CONTEXT_PARALLEL_SIZE
@@ -80,9 +85,10 @@ def deepseek_v41_flash_pretrain_16gpu_config() -> PretrainConfigContainer:
     transformer.dsa_indexer_loss_coeff = 1e-2
     transformer.dsa_indexer_use_sparse_loss = True
 
+    # One chunk: its activations exist during its own backward only, after the other layers'.
     transformer.recompute_granularity = "full"
-    transformer.recompute_method = "uniform"
-    transformer.recompute_num_layers = 2
+    transformer.recompute_method = "block"
+    transformer.recompute_num_layers = 16
 
     cfg.train.train_iters = 50
     cfg.train.global_batch_size = 32
@@ -112,6 +118,9 @@ def deepseek_v41_flash_pretrain_16gpu_config() -> PretrainConfigContainer:
     cfg.optimizer.adam_beta2 = 0.95
     cfg.optimizer.adam_eps = 1e-20
     cfg.optimizer.overlap_param_gather = True
+    # MXFP8 weights are gathered as such, through the gradient buffer.
+    cfg.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
+    cfg.ddp.fp8_param_gather = True
     cfg.scheduler.lr_warmup_init = 2e-5
     # The loss is a sum over tokens, divided by their number over all ranks afterwards.
     cfg.ddp.average_in_collective = False
