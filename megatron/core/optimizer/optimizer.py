@@ -821,21 +821,16 @@ class MegatronOptimizer(ABC):
                 yield state_dict, k
 
     def offload_to_cpu(self):
-        """Function used for RL training.
-        Move optimizer state tensors to CPU to free GPU memory during inference."""
+        """Move optimizer-owned parameters and state to CPU without touching gradients."""
         if getattr(self, 'optimizer', None) is not None and not getattr(
             self, 'is_stub_optimizer', False
         ):
             log_single_rank(logger, logging.INFO, '[OFFLOAD] moving optimizer state to CPU')
             # Move only optimizer-owned main params (not live model params or DDP views).
             for p in self._iter_offloadable_params():
-                if isinstance(p, torch.Tensor):
-                    # Drop stale main-param grads so they do not stay resident during inference;
-                    # the next training step repopulates them before optimizer.step().
-                    p.grad = None
-                    if p.is_cuda:
-                        self._offloaded_main_params.append((p, p.device))
-                        p.data = p.data.cpu()
+                if isinstance(p, torch.Tensor) and p.is_cuda:
+                    self._offloaded_main_params.append((p, p.device))
+                    p.data = p.data.cpu()
 
             for state_dict, k in self._iter_offloadable_state_entries():
                 v = state_dict.get(k)

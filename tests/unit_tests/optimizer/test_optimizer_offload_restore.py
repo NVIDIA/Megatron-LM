@@ -155,6 +155,7 @@ def _build_setup(
     use_distributed_optimizer: bool,
     bf16: bool = True,
     fp32_norm: bool = False,
+    grad_reduce_in_fp32: bool = True,
     use_precision_aware_optimizer: bool = False,
     optimizer_cpu_offload: bool = False,
     optimizer_offload_fraction: float = 0.5,
@@ -168,7 +169,8 @@ def _build_setup(
     ddp = DistributedDataParallel(
         TransformerConfig(num_layers=1, num_attention_heads=1),
         DistributedDataParallelConfig(
-            grad_reduce_in_fp32=True, use_distributed_optimizer=use_distributed_optimizer
+            grad_reduce_in_fp32=grad_reduce_in_fp32,
+            use_distributed_optimizer=use_distributed_optimizer,
         ),
         model,
     )
@@ -346,10 +348,8 @@ def test_distributed_optimizer_offload_restore_parity(
                         if p in inner.fp32_param_to_orig_param:
                             found_cloned_gpu_master = True
                             assert not p.is_cuda, f"{case_name}: HDO GPU FP32 master stayed on CUDA"
-                            assert (
-                                p.grad is None
-                            ), f"{case_name}: HDO GPU FP32 master grad not cleared"
                             orig_p = inner.fp32_param_to_orig_param[p]
+                            assert p.grad is not None and p.grad is orig_p.decoupled_grad
                             assert inner.state[orig_p]["master_param"] is p
                         else:
                             # Native FP32 parameter without a cloned copy aliases DDP buffer.
@@ -454,6 +454,42 @@ def test_nondistributed_and_fp32_optimizer_offload_restore_parity(initialized_mp
     for k in base_weights:
         torch.testing.assert_close(weights_after_step3[k], base_weights[k], rtol=0, atol=0)
     _assert_state_parity(actual_state, base_state)
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.parametrize("grad_reduce_in_fp32", [False, True])
+def test_offload_between_prepare_and_step(initialized_mp, distributed, grad_reduce_in_fp32):
+    """Leave both independent FP32 casts and shared DDP gradients untouched."""
+
+    def prepare():
+        model, ddp, opt = _build_setup(
+            use_distributed_optimizer=distributed, grad_reduce_in_fp32=grad_reduce_in_fp32
+        )
+        ddp.zero_grad_buffer()
+        opt.zero_grad()
+        x = torch.randn(16, 256, device="cuda", dtype=torch.bfloat16)
+        ddp(x).float().square().mean().backward()
+        ddp.finish_grad_sync()
+        assert not opt.prepare_grads()
+        return model, opt
+
+    baseline, base_opt = prepare()
+    assert base_opt.step_with_ready_grads()
+    model, opt = prepare()
+    grads = [(p, p.grad, p.grad.clone()) for p in opt.get_parameters()]
+    assert grads
+    with torch.no_grad():
+        opt.offload_to_cpu()
+        for p, grad, _ in grads:
+            assert p.device.type == "cpu" and p.grad is grad and grad.is_cuda
+        opt.restore_from_cpu()
+    for p, grad, expected in grads:
+        assert p.grad is grad
+        torch.testing.assert_close(p.grad, expected, rtol=0, atol=0)
+    assert opt.step_with_ready_grads()
+    for actual, reference in zip(model.parameters(), baseline.parameters()):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    _assert_state_parity(_snapshot_optimizer_state(opt), _snapshot_optimizer_state(base_opt))
 
 
 @pytest.mark.parametrize(
