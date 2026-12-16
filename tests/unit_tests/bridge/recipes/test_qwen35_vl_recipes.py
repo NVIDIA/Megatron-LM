@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+import torch
 from transformers import Qwen3_5Config, Qwen3_5MoeConfig
 
 from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
@@ -123,6 +124,23 @@ PIPELINE_STAGES = {
 }
 # Native LoRA loads the frozen base from here; recipes cannot know its location.
 BASE_CHECKPOINT = "/checkpoints/base"
+# Projections of each kind of block that LoRA adapts, by their module paths.
+ATTENTION_PROJECTIONS = ("self_attention.linear_qkv", "self_attention.linear_proj")
+DENSE_MLP_PROJECTIONS = ("mlp.linear_fc1", "mlp.linear_fc2")
+MOE_PROJECTIONS = (
+    "mlp.experts.linear_fc1",
+    "mlp.experts.linear_fc2",
+    "mlp.shared_experts.linear_fc1",
+    "mlp.shared_experts.linear_fc2",
+)
+VISION_PROJECTIONS = {
+    *(
+        f"vision_model.decoder.layers.0.{name}"
+        for name in ATTENTION_PROJECTIONS + DENSE_MLP_PROJECTIONS
+    ),
+    "vision_model.merger.linear_fc1",
+    "vision_model.merger.linear_fc2",
+}
 
 
 @pytest.fixture(autouse=True)
@@ -302,6 +320,76 @@ def test_16gpu_lora_keeps_the_4gpu_objective(monkeypatch):
     assert sixteen.data.dataloader == four.data.dataloader
     assert sixteen.rng.seed == four.rng.seed
     assert sixteen.model.peft == four.model.peft
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Builds Transformer Engine layers")
+@pytest.mark.parametrize(
+    "name,pattern,mlp",
+    [
+        ("qwen35_vl_800m_peft_1gpu_h100_bf16_config", "G-G-G-*-/*-", DENSE_MLP_PROJECTIONS),
+        ("qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config", "GEGEGE*E/*E", MOE_PROJECTIONS),
+    ],
+)
+def test_lora_recipes_adapt_every_attention_and_mlp_projection(
+    name, pattern, mlp, tmp_path, monkeypatch
+):
+    """LoRA adapts the decoder, MTP and vision projections and keeps Gated DeltaNet frozen.
+
+    Bridge's LoRA adapts the same modules: both match these names. Routed experts share one
+    adapter, as with Bridge's default share_expert_adapters.
+    """
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.peft.adapters import ParallelLinearAdapter
+    from megatron.core.transformer.peft.wrappers import AdapterWrapper
+    from megatron.training.peft.transform import apply_lora
+    from tests.unit_tests.test_utilities import Utils
+
+    monkeypatch.setattr(container, "safe_get_world_size", lambda: 1)
+    cfg = getattr(h100_recipes, name)()
+    cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    # Three Gated DeltaNet blocks and an attention block, the MTP layer, one vision block, eight
+    # experts and a small vocabulary, on one GPU.
+    cfg.model.hybrid_layer_pattern = pattern
+    cfg.model.vocab_size = 1024
+    cfg.model.vision_config.depth = 1
+    transformer = cfg.model.transformer
+    transformer.num_layers = 8
+    transformer.tensor_model_parallel_size = 1
+    transformer.sequence_parallel = False
+    transformer.expert_model_parallel_size = 1
+    if transformer.num_moe_experts:
+        transformer.num_moe_experts = 8
+    cfg.finalize()
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(123)
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        model = cfg.model.get_builder_cls()(cfg.model).build_model(
+            groups, pre_process=True, post_process=True
+        )
+        apply_lora(model, cfg.model.peft, pg_collection=groups)
+        adapted = {
+            path for path, module in model.named_modules() if isinstance(module, AdapterWrapper)
+        }
+        decoder, mtp = (
+            "language_model.decoder.layers",
+            "language_model.mtp.layers.0.mtp_model_layer",
+        )
+        expected = {f"{decoder}.{layer}.{proj}" for layer in (1, 3, 5, 7) for proj in mlp}
+        expected |= {f"{decoder}.6.{proj}" for proj in ATTENTION_PROJECTIONS}
+        expected |= {f"{mtp}.layers.0.{proj}" for proj in ATTENTION_PROJECTIONS}
+        expected |= {f"{mtp}.layers.1.{proj}" for proj in mlp}
+        assert adapted == expected | VISION_PROJECTIONS
+        assert {model.get_submodule(path).adapter.dim for path in adapted} == {32}
+        if transformer.num_moe_experts:
+            experts = model.language_model.decoder.layers[1].mlp.experts
+            assert type(experts.linear_fc1.adapter) is ParallelLinearAdapter
+            assert type(experts.linear_fc2.adapter) is ParallelLinearAdapter
+        trainable = [name for name, param in model.named_parameters() if param.requires_grad]
+        assert trainable and all(".adapter." in name for name in trainable)
+    finally:
+        Utils.destroy_model_parallel()
 
 
 def test_mxfp8_recipe_changes_only_precision_and_kernels(monkeypatch):
