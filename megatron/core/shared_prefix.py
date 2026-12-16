@@ -118,7 +118,8 @@ def check_shared_prefix_support(model: torch.nn.Module) -> None:
 
     Call it on the module that receives the pack, after it is built. It covers that module and
     every module it holds. It raises for the reasons that these modules state in
-    `shared_prefix_unsupported`. The forward refuses the rest: a consumer that does not handle
+    `shared_prefix_unsupported`, and for the dropout of a LoRA adapter, which is not a
+    `MegatronModule`. The forward refuses the rest: a consumer that does not handle
     the fields, and what depends on the batch or on the call (docs/developer/shared_prefix.md).
 
     A model such as `LLaVAModel` hands the pack on to a language model it holds. Call the check
@@ -126,6 +127,7 @@ def check_shared_prefix_support(model: torch.nn.Module) -> None:
     forward of `LLaVAModel` runs the check on the language model only."""
     # Imported here: megatron.core.transformer imports this module when it is imported.
     from megatron.core.transformer.module import MegatronModule
+    from megatron.core.transformer.peft.wrappers import AdapterWrapper
 
     modules = [module for module in model.modules() if isinstance(module, MegatronModule)]
     # A call that raises leaves these flags cleared. A forward that calls
@@ -133,6 +135,15 @@ def check_shared_prefix_support(model: torch.nn.Module) -> None:
     for module in modules:
         module.shared_prefix_support_checked = False
     unsupported = [reason for module in modules for reason in module.shared_prefix_unsupported()]
+    # A LoRA adapter is not a MegatronModule, so it states nothing. One draw of its dropout on
+    # a reused row would serve every sequence that reads it.
+    if any(
+        isinstance(dropout, torch.nn.Dropout) and dropout.p > 0
+        for wrapper in model.modules()
+        if isinstance(wrapper, AdapterWrapper)
+        for dropout in wrapper.adapter.modules()
+    ):
+        unsupported.append("LoRA adapter dropout")
     if unsupported:
         # Every layer of one type gives the same reasons.
         raise NotImplementedError(

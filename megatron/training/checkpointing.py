@@ -4,6 +4,7 @@
 
 import contextlib
 import copy
+import functools
 import os
 import random
 import re
@@ -49,6 +50,7 @@ from megatron.core.msc_utils import MultiStorageClientFeature, maybe_msc
 from megatron.core.optimizer import DistributedOptimizer
 from megatron.core.optimizer.distrib_optimizer import get_legacy_grad_dtypes
 from megatron.core.post_training.modelopt.checkpointing import (
+    forget_modelopt_checkpoint_layout,
     save_modelopt_state,
     save_sharded_modelopt_state,
 )
@@ -69,6 +71,7 @@ from megatron.training.global_vars import get_run_config, get_tokenizer, get_tra
 from megatron.training.utils.checkpoint_utils import (
     file_exists,
     get_checkpoint_train_state_filename,
+    join_paths,
     read_train_state,
 )
 
@@ -94,7 +97,9 @@ try:
         handle_fp8_extra_state_case,
         handle_mla_down_proj_in_state_dict,
         handle_mtp_in_state_dict,
+        handle_pp_layers_in_state_dict,
         handle_swiglu_in_state_dict,
+        localize_pp_layers_in_optimizer_state_dict,
         print_diff_in_state_dicts,
         validate_fsdp_dtensor_model_load,
     )
@@ -635,8 +640,10 @@ def get_rng_state(
 ) -> Union[List[Dict[str, Any]], ShardedObject]:
     """Collect rng state across data parallel ranks.
 
-    dp_group threads the data-parallel group used for RNG gather/indexing.
-    dp_cp_group threads the data-parallel (with context-parallel) group used for the rng shard key.
+    dp_cp_group is the data-parallel (with context-parallel) group, gtp_remat-inclusive when GTP is
+    active. It is used for the per-rank RNG gather, the rng shard key and (on load) the index into
+    the gathered list, so all three stay in the same rank order.
+    dp_group is accepted for backward compatibility and no longer used.
     key_prefix namespaces the rng ShardedObject key so disjoint grids avoid a key collision (default '').
     """
     cfg = get_run_config()
@@ -648,26 +655,29 @@ def get_rng_state(
         'rng_tracker_states': tensor_parallel.get_cuda_rng_tracker().get_states(),
     }
 
-    dp_world_size = (
-        get_pg_size(dp_group) if dp_group is not None else mpu.get_data_parallel_world_size()
-    )
-    rng_state_list = None
-    if cfg.rng.data_parallel_random_init and torch.distributed.is_initialized() and dp_world_size > 1:
-        rng_state_list = [None for i in range(dp_world_size)]
-        torch.distributed.all_gather_object(
-            rng_state_list,
-            rng_state,
-            group=dp_group if dp_group is not None else mpu.get_data_parallel_group(),
-        )
-    else:
-        rng_state_list = [rng_state]
-
     dp_cp_group = (
         dp_cp_group
         if dp_cp_group is not None
         else mpu.get_data_parallel_group(with_context_parallel=True)
     )
     dp_cp_rank = get_pg_rank(dp_cp_group)
+    dp_world_size = get_pg_size(dp_cp_group)
+    rng_state_list = None
+    # One RNG state per DP rank is stored when ranks are seeded differently
+    # (data_parallel_random_init) or when the checkpoint layout asks for it explicitly.
+    per_dp_rank_rng = (
+        cfg.rng.data_parallel_random_init or cfg.checkpoint.save_rng_state_per_dp_rank
+    )
+    if per_dp_rank_rng and torch.distributed.is_initialized() and dp_world_size > 1:
+        rng_state_list = [None for i in range(dp_world_size)]
+        torch.distributed.all_gather_object(
+            rng_state_list,
+            rng_state,
+            group=dp_cp_group,
+        )
+    else:
+        rng_state_list = [rng_state]
+
     if ckpt_format == 'torch_dist':
         pp_rank = get_pg_rank(pp_group)
         pp_size = get_pg_size(pp_group)
@@ -2140,6 +2150,9 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
         if 'optimizer' in state_dict:
             state_dict['optimizer'] = optimizer_state_dict
 
+    # The handlers below resolve keys against live module paths, which number each pipeline
+    # stage's layers from 0. Optimizer FQNs use global layer indices, so localize them first.
+    apply(localize_pp_layers_in_optimizer_state_dict)
     if (
         config.gated_linear_unit
         and config.activation_func is torch.nn.functional.silu
@@ -2152,9 +2165,12 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
         state_dict['model'] = handle_experts_in_state_dict(
             state_dict['model'], config.num_moe_experts
         )
-    # Rename the MTP inner layer to the name used on disk. Runs last because the handlers
-    # above resolve keys against live module paths, which still use the new name.
+    # Rename the MTP inner layer to the name used on disk. Runs after the handlers above
+    # because they resolve keys against live module paths, which still use the new name.
     apply(handle_mtp_in_state_dict)
+    # Rename stage-local layer indices to the global ones used on disk, so pipeline stages
+    # do not overwrite each other's layers. Runs last for the same reason as the MTP rename.
+    apply(handle_pp_layers_in_state_dict)
     preprocess_state_dict_for_uneven_dtensor(state_dict)
 
     return state_dict
@@ -2832,6 +2848,9 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
     if not hasattr(checkpoint_args, 'gdp_num_householder'):
         setattr(checkpoint_args, 'gdp_num_householder', 3)
     _set_arg('gdp_num_householder', force=True)
+    # Batch-invariant GDP rounds its state at block boundaries, so serving must use the
+    # trained block size. Checkpoints without the argument keep the launch value.
+    _set_arg("gdp_batch_invariant_block_size", force=True)
     # Restore the saved numerical policy when using checkpoint args, but allow an
     # explicit CLI value to enable or adjust it when resuming an older checkpoint.
     _set_arg('gdp_g_clamp_value')
@@ -2977,6 +2996,25 @@ def _maybe_setup_gpt_to_hybrid_load(
     return layer_maps, load_optim
 
 
+def _forget_modelopt_checkpoint_layout_after(load):
+    """Have the model save in its own layout again once ``load`` loaded its weights or failed.
+
+    ModelOpt's restore (load_modelopt_state) reads how the checkpoint laid out the model's
+    quantizer state, for the weight load to request it alike.
+    """
+
+    @functools.wraps(load)
+    def load_then_forget(*args, **kwargs):
+        try:
+            return load(*args, **kwargs)
+        finally:
+            if has_nvidia_modelopt:
+                forget_modelopt_checkpoint_layout(args[0] if args else kwargs["ddp_model"])
+
+    return load_then_forget
+
+
+@_forget_modelopt_checkpoint_layout_after
 def load_checkpoint(
     ddp_model,
     optimizer,
@@ -3278,6 +3316,11 @@ def load_checkpoint(
             run_tp_pp, ckpt_tp_pp
         )
 
+        load_dp_rng_states = _checkpoint_has_per_dp_rng_states(
+            checkpoint_config,
+            default=True,
+        )
+
         # Determine if RNG state will be loaded
         # world_size must match too: the rng shard key includes dp_cp, so a DP rescale leaves this
         # rank with no shard to load.
@@ -3316,6 +3359,18 @@ def load_checkpoint(
             sharded_sd_metadata = dist_checkpointing.load_content_metadata(
                 preloaded_state_dict=state_dict
             )
+            # Global torch-dist checkpoints: adapt the RNG ShardedObject to the stored layout
+            # (legacy 2-D keys, DP/CP rescale). Local checkpoints have no global .metadata file.
+            if gen_sd_rng_state is not None:
+                gen_sd_rng_state = _align_rng_state_sharded_metadata(
+                    gen_sd_rng_state, checkpoint_name
+                )
+                if gen_sd_rng_state is None:
+                    ignore_rng_state = True
+                    print_rank_0(
+                        'RNG state cannot be restored for this DP/CP layout; '
+                        'using freshly initialized RNG state'
+                    )
         print_rank_0(
             f'sharded_state_dict metadata loaded from the checkpoint: {sharded_sd_metadata}'
         )
@@ -3498,6 +3553,12 @@ def load_checkpoint(
         if tp_group is None and pp_group is None:
             tp_group = mpu.get_tensor_model_parallel_group()
             pp_group = mpu.get_pipeline_model_parallel_group()
+        try:
+            dcp_state_dict_metadata = FileSystemReader(
+                get_load_checkpoint_path(load_dir, checkpoint)
+            ).read_metadata().state_dict_metadata
+        except FileNotFoundError:
+            dcp_state_dict_metadata = {}
         sharded_state_dict = {
             'model': model_sd,
             'args': None,
@@ -3506,8 +3567,11 @@ def load_checkpoint(
             'num_floating_point_operations_so_far': 0,
         }
         if load_rng:
-            sharded_state_dict['rng_state'] = get_rng_state(
-                load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+            sharded_state_dict['rng_state'] = _dcp_rng_state_load_template(
+                get_rng_state(
+                    load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+                ),
+                dcp_state_dict_metadata,
             )
         if restore_training_state:
             sharded_state_dict['optimizer'] = optimizer.state_dict(is_loading=True)
@@ -3515,6 +3579,12 @@ def load_checkpoint(
         load_kwargs['sharded_state_dict'] = sharded_state_dict
     elif load_format == 'fsdp_dtensor':
         reader = FileSystemReader(get_load_checkpoint_path(load_dir, checkpoint))
+        # Layout comes from the checkpoint's saved run config; checkpoints without one are read
+        # by stored list length (see _select_rng_state), never by the active save policy.
+        load_dp_rng_states = _checkpoint_has_per_dp_rng_states(
+            checkpoint_config,
+            default=True,
+        )
         try:
             state_dict_metadata = reader.read_metadata().state_dict_metadata
         except FileNotFoundError:
@@ -3530,8 +3600,11 @@ def load_checkpoint(
                     data_iterator=None, ckpt_format=ckpt_format, force=True
                 )
             if load_rng:
-                gen_sd_rng_state = get_rng_state(
-                    load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+                gen_sd_rng_state = _fsdp_rng_state_load_template(
+                    get_rng_state(
+                        load_format, tp_group, pp_group, dp_cp_group=dp_cp_group, dp_group=dp_group
+                    ),
+                    state_dict_metadata,
                 )
         if (
             restore_training_state
@@ -3593,12 +3666,12 @@ def load_checkpoint(
         state_dict['_model'] = model
         load_kwargs['sharded_state_dict'] = state_dict
 
-    adapter_resume = _is_adapter_resume(adapter_key_filter, finetune, loading_pretrained_checkpoint)
-    if adapter_resume and load_kwargs.get('sharded_state_dict') is not None:
+    adapter_load = _is_adapter_load(adapter_key_filter, loading_pretrained_checkpoint)
+    if adapter_load and load_kwargs.get('sharded_state_dict') is not None:
         load_kwargs['sharded_state_dict'] = apply_peft_adapter_filter_to_state_dict(
             load_kwargs['sharded_state_dict'], adapter_key_filter
         )
-    if adapter_resume:
+    if adapter_load:
         # The checkpoint holds only adapters, so base-model keys are legitimately absent.
         strict = False
 
@@ -3633,6 +3706,11 @@ def load_checkpoint(
     # --load-main-params-from-ckpt observes the same rows as model.load_state_dict.
     if not checkpoint_config_read:
         checkpoint_config = _read_checkpoint_run_config(state_dict, checkpoint_name, ckpt_type)
+    # Legacy ('torch') loads skip the torch_dist/fsdp_dtensor branches that set this earlier.
+    load_dp_rng_states = _checkpoint_has_per_dp_rng_states(
+        checkpoint_config,
+        default=True,
+    )
     validate_glu_layout(state_dict, release)
     state_dict = prepare_glu_checkpoint_for_load(
         state_dict, cfg.model.transformer if cfg.model is not None else args
@@ -3958,23 +4036,18 @@ def load_checkpoint(
                         else mpu.get_pipeline_model_parallel_rank()
                     )
                     if f'({pp_rank}, {tp_rank})' in state_dict['rng_state']:
-                        rng_state = state_dict['rng_state'][f'({pp_rank}, {tp_rank})']
+                        rng_state_list = state_dict['rng_state'][f'({pp_rank}, {tp_rank})']
                     else:
                         print_rank_0('WARNING: RNG state not found for current TP/PP rank')
-                        rng_state = next(iter(state_dict['rng_state'].values()))
-                else:
-                    rng_state = state_dict['rng_state']
-
-                # access rng_state for data parallel rank
-                if cfg.rng.data_parallel_random_init:
-                    dp_rank = (
-                        get_pg_rank(dp_group)
-                        if dp_group is not None
-                        else mpu.get_data_parallel_rank()
+                        rng_state_list = next(iter(state_dict['rng_state'].values()))
+                    rng_state = _select_rng_state(
+                        rng_state_list, load_dp_rng_states, dp_cp_group, dp_group
                     )
-                    rng_state = rng_state[dp_rank]
                 else:
-                    rng_state = rng_state[0]
+                    rng_state_list = state_dict['rng_state']
+                    rng_state = _select_rng_state(
+                        rng_state_list, load_dp_rng_states, dp_cp_group, dp_group
+                    )
                 random.setstate(rng_state['random_rng_state'])
                 np.random.set_state(rng_state['np_rng_state'])
                 torch.set_rng_state(rng_state['torch_rng_state'])
@@ -4075,17 +4148,172 @@ def _to_dtensor(wrapped_model, model_state_dict):
     return new_model_sd
 
 
-def _is_adapter_resume(
+def _select_rng_state(
+    rng_state_list: list[dict[str, Any]],
+    per_dp_rank: bool,
+    dp_cp_group: Optional[torch.distributed.ProcessGroup],
+    dp_group: Optional[torch.distributed.ProcessGroup] = None,
+) -> dict[str, Any]:
+    """Select the RNG state matching the saved checkpoint layout.
+
+    ``dp_cp_group`` must be the group ``get_rng_state`` gathers over (the DP x CP group,
+    gtp_remat-inclusive when GTP is active), so the index follows the gather order.
+
+    Checkpoints saved before the gather moved to DP x CP hold a list gathered over DP only. The
+    two lengths differ exactly when CP (or GTP) widens the group, so a list whose length is not
+    the DP x CP size is the old layout and is indexed by the plain DP rank.
+    """
+    if not per_dp_rank or len(rng_state_list) == 1:
+        return rng_state_list[0]
+    if dp_cp_group is None:
+        dp_cp_group = mpu.get_data_parallel_group(with_context_parallel=True)
+    if len(rng_state_list) == get_pg_size(dp_cp_group):
+        return rng_state_list[get_pg_rank(dp_cp_group)]
+    if dp_group is None:
+        dp_group = mpu.get_data_parallel_group()
+    return rng_state_list[get_pg_rank(dp_group)]
+
+
+def _fsdp_rng_state_load_template(
+    rng_state: dict[str, list[dict[str, Any]]], state_dict_metadata: dict[str, Any]
+) -> dict[str, list[dict[str, Any]]]:
+    """Resize the FSDP-DTensor RNG load template to the list length stored in the checkpoint.
+
+    DCP flattens the list of RNG dicts into indexed keys (``rng_state.(pp, tp).<i>.<name>``), so
+    the template must request exactly the saved entries, whatever the active save policy is.
+    The entry count comes from the DCP metadata; which entry a rank uses is decided afterwards by
+    ``_select_rng_state`` (DP x CP order, or DP order for old DP-only lists). Without stored RNG
+    keys the template is returned unchanged.
+    """
+    ((key, local_list),) = rng_state.items()
+    prefix = 'rng_state.'
+    counts: dict[str, int] = {}
+    for name in state_dict_metadata:
+        if not name.startswith(prefix):
+            continue
+        stored_key, _, rest = name[len(prefix) :].partition('.')
+        index = rest.partition('.')[0]
+        if index.isdigit():
+            counts[stored_key] = max(counts.get(stored_key, 0), int(index) + 1)
+    if not counts:
+        return rng_state
+    if key not in counts:
+        key = next(iter(counts))
+    # Entries only supply tensor shapes/dtypes, but DCP loads in place: each slot needs its own
+    # dict and tensor storage or later entries overwrite earlier ones.
+    return {key: [copy.deepcopy(local_list[0]) for _ in range(counts[key])]}
+
+
+def _dcp_rng_state_load_template(
+    rng_state: list[dict[str, Any]], state_dict_metadata: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Resize the torch_dcp RNG load template to the list length stored in the checkpoint.
+
+    DCP flattens the list into ``rng_state.<i>.<name>`` keys, so requesting more entries than
+    were saved fails. Without stored RNG keys the template is returned unchanged.
+    """
+    prefix = 'rng_state.'
+    count = 0
+    for name in state_dict_metadata:
+        if name.startswith(prefix):
+            index = name[len(prefix) :].partition('.')[0]
+            if index.isdigit():
+                count = max(count, int(index) + 1)
+    if count == 0:
+        return rng_state
+    # DCP loads in place: each slot needs independent storage.
+    return [copy.deepcopy(rng_state[0]) for _ in range(count)]
+
+
+def _checkpoint_has_per_dp_rng_states(run_config: Optional[dict[str, Any]], default: bool = False) -> bool:
+    """Return whether a checkpoint stores one RNG state per DP/CP rank.
+
+    ``run_config`` is the run config saved with the checkpoint (None for checkpoints written
+    before it was saved, in which case ``default`` is returned). Callers pass ``default=True``
+    there: the active run's save flags say nothing about an older checkpoint, and
+    ``_select_rng_state`` reads a singleton list as a single shared state either way.
+    """
+    if run_config is None:
+        return bool(default)
+    return bool(
+        (run_config.get("checkpoint") or {}).get("save_rng_state_per_dp_rank", False)
+        or (run_config.get("rng") or {}).get("data_parallel_random_init", False)
+    )
+
+
+def _align_rng_state_sharded_metadata(rng_state: ShardedObject, checkpoint_name: str) -> ShardedObject | None:
+    """Align RNG load metadata with the layout stored in a torch-dist checkpoint.
+
+    Newer MCore checkpoints shard RNG state across PP, TP, and DP/CP, while
+    older checkpoints encode DP as a replica ID. Keep the generated metadata
+    when its exact key exists; otherwise adopt a unique stored layout whose
+    PP/TP prefix matches this rank. Return ``None`` for new DP/CP ranks or when
+    shrinking the DP/CP world. A smaller world cannot request every saved RNG
+    shard required by checkpoint access validation; keep fresh RNG in that case.
+    """
+    checkpoint_path: str | Path
+    if MultiStorageClientFeature.is_enabled():
+        checkpoint_path = checkpoint_name
+        has_metadata = file_exists(join_paths(checkpoint_name, ".metadata"))
+    else:
+        checkpoint_path = Path(checkpoint_name)
+        has_metadata = (checkpoint_path / ".metadata").is_file()
+    if not has_metadata:
+        return rng_state
+
+    sharded_metadata = TorchDistLoadShardedStrategy().load_sharded_metadata(checkpoint_path)
+    return _match_rng_state_metadata(rng_state, sharded_metadata)
+
+
+def _match_rng_state_metadata(
+    rng_state: ShardedObject, sharded_metadata: dict[str, ShardedObject]
+) -> ShardedObject | None:
+    """Match current or legacy RNG coordinates without substituting another data rank."""
+    if rng_state.unique_key in sharded_metadata:
+        return rng_state
+    dp_rank = rng_state.global_offset[2] if len(rng_state.global_offset) == 3 else rng_state.replica_id
+    candidates = [
+        metadata
+        for metadata in sharded_metadata.values()
+        if isinstance(metadata, ShardedObject)
+        and metadata.key == rng_state.key
+        and metadata.global_offset[:2] == rng_state.global_offset[:2]
+        and metadata.replica_id == 0
+        and len(metadata.global_offset) in (2, 3)
+    ]
+    if len(rng_state.global_shape) == 3 and any(
+        len(metadata.global_shape) == 3 and metadata.global_shape[2] > rng_state.global_shape[2]
+        for metadata in candidates
+    ):
+        return None
+    matches = [
+        metadata for metadata in candidates if len(metadata.global_offset) == 2 or metadata.global_offset[2] == dp_rank
+    ]
+    if len(matches) != 1:
+        if candidates and all(
+            len(metadata.global_shape) == 3 and dp_rank >= metadata.global_shape[2] for metadata in candidates
+        ):
+            return None
+        return rng_state
+    stored = matches[0]
+    return replace(
+        rng_state,
+        global_shape=stored.global_shape,
+        global_offset=stored.global_offset,
+        replica_id=dp_rank if len(stored.global_offset) == 2 else 0,
+    )
+
+
+def _is_adapter_load(
     adapter_key_filter: Optional[Callable[[str], bool]],
-    finetune: bool,
     loading_pretrained_checkpoint: bool,
 ) -> bool:
-    """Whether this load resumes an adapter-only checkpoint.
+    """Whether this load reads an adapter-only checkpoint after loading the base.
 
-    True only when an adapter filter is set and the load reads the run's own ``load``
-    checkpoint (not the pretrained base checkpoint) with full resume semantics.
+    Weights-only loads (including fully frozen runs) still need adapter filtering;
+    finetune controls training-state restoration, not which model weights were saved.
     """
-    return adapter_key_filter is not None and not finetune and not loading_pretrained_checkpoint
+    return adapter_key_filter is not None and not loading_pretrained_checkpoint
 
 
 def apply_peft_adapter_filter_to_state_dict(
@@ -4095,11 +4323,10 @@ def apply_peft_adapter_filter_to_state_dict(
 
     Takes a complete state dict (from ``generate_state_dict``) and filters its model sections
     to the keys selected by ``key_filter`` for adapter-only checkpoint saving and loading.
-    MoE router expert biases are always kept: MCore updates these buffers during gradient
-    finalization even when every router parameter is frozen. Transformer Engine
-    ``._extra_state`` entries are excluded even under adapter modules, because adapter
-    checkpoint loading already tolerates missing extra-state keys and the objects can collide
-    under expert-parallel shared-adapter layouts.
+    Persistent MoE router balancing buffers are always kept: MCore updates these during
+    training even when every router parameter is frozen. The caller also selects
+    any FP8 extra state needed for resume; it must distinguish real quantizer history
+    from dummy Core-linear entries whose expert replicas can collide.
 
     Args:
         state_dict: Complete state dict from generate_state_dict().
@@ -4107,9 +4334,20 @@ def apply_peft_adapter_filter_to_state_dict(
             parameter.
 
     Returns:
-        State dict whose model sections hold only adapter parameters and router expert biases;
+        State dict whose model sections hold adapter parameters and router balancing buffers;
         all non-model sections (optimizer, iteration, checkpoint_version, ...) are unchanged.
     """
+    router_buffer_keys = tuple(
+        f"router.{name}"
+        for name in (
+            "expert_bias",
+            "qb_beta",
+            "qb_bin_bounds",
+            "logit_expert_bias",
+            "logit_qb_bin_bounds",
+        )
+    )
+    router_buffer_suffixes = tuple(f".{key}" for key in router_buffer_keys)
     return {
         checkpoint_section_key: (
             {
@@ -4117,10 +4355,9 @@ def apply_peft_adapter_filter_to_state_dict(
                 for parameter_name, parameter_value in checkpoint_section_value.items()
                 if (
                     key_filter(parameter_name)
-                    or parameter_name == "router.expert_bias"
-                    or parameter_name.endswith(".router.expert_bias")
+                    or parameter_name in router_buffer_keys
+                    or parameter_name.endswith(router_buffer_suffixes)
                 )
-                and "_extra_state" not in parameter_name
             }
             if _is_model_section(checkpoint_section_key)
             else checkpoint_section_value

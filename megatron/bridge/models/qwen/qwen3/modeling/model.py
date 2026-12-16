@@ -750,6 +750,7 @@ class Qwen3VLModel(MegatronModule):
             )
 
             vision_embeds = None
+            empty_vision_anchor = None
 
             if vision_grid_thw is not None and vision_grid_thw.shape[0] > 0:
                 if cp_size > 1 and self.config.vision_dp_when_cp:
@@ -768,8 +769,8 @@ class Qwen3VLModel(MegatronModule):
                         cp_size,
                     )
                     vision_grid_thw = collapse_thw(vision_grid_thw)
-                if vision_data.shape[0] > 0:
-                    if self.use_dist_train:
+                if self.use_dist_train:
+                    if vision_data.shape[0] > 0:
                         if self.vision_model is not None:
                             vision_data, vision_grid_thw = get_dist_train_vision_dp_data(
                                 vision_data,
@@ -788,25 +789,12 @@ class Qwen3VLModel(MegatronModule):
                         else:
                             vision_embeds = self.vision_embeds
                             deepstack_feature_lists = self.deepstack_feature_lists
-                    else:
-                        vision_embeds, deepstack_feature_lists = self.vision_model(
-                            hidden_states=vision_data, grid_thw=vision_grid_thw
-                        )
                 else:
-                    vision_embeds = torch.zeros(
-                        (0, self.config.hidden_size),
-                        device=vision_data.device,
-                        dtype=self.config.params_dtype,
+                    # Also handles empty CP shards (vision_grid_thw.shape[0] == 0) via
+                    # Qwen3VLVisionModel.forward() so DDP/FSDP hooks and CUDA graphs stay aligned.
+                    vision_embeds, deepstack_feature_lists = self.vision_model(
+                        hidden_states=vision_data, grid_thw=vision_grid_thw
                     )
-                    deepstack_feature_lists = []
-                    for _ in self.vision_transformer_config.deepstack_visual_indexes:
-                        deepstack_feature_lists.append(
-                            torch.zeros(
-                                (0, self.language_model.config.hidden_size),
-                                device=vision_data.device,
-                                dtype=self.config.params_dtype,
-                            )
-                        )
                 if cp_size > 1 and self.config.vision_dp_when_cp:
                     ensure_requires_grad_for_cp_collective(
                         (vision_embeds, *deepstack_feature_lists)
@@ -818,10 +806,25 @@ class Qwen3VLModel(MegatronModule):
                         deepstack_feature_lists[i] = AllGatherVisionEmbeddings.apply(
                             deepstack_feature_lists[i], seqlen_on_cp_ranks, self.pg_collection.cp
                         )
+            elif self.vision_model is not None and not self.use_dist_train:
+                # Text-only batch: run vision_model on empty grid_thw so DDP/FSDP hooks and
+                # vision CUDA graphs stay aligned with multimodal peers without vision injection.
+                empty_vision_embeds, empty_deepstack = self.vision_model(
+                    hidden_states=None, grid_thw=torch.empty((0, 3), dtype=torch.long)
+                )
+                empty_vision_anchor = sum(
+                    (feat.sum() for feat in empty_deepstack), empty_vision_embeds.sum()
+                )
 
             combined_embeddings = self.language_model.embedding(
                 input_ids=input_ids, position_ids=None  # NOTE: disable
-            ).clone()  # [text_seq_len, b, h_language]
+            )  # [text_seq_len, b, h_language]
+            if empty_vision_anchor is not None:
+                combined_embeddings = combined_embeddings + empty_vision_anchor.to(
+                    device=combined_embeddings.device, dtype=combined_embeddings.dtype
+                )
+            else:
+                combined_embeddings = combined_embeddings.clone()
 
             if vision_embeds is not None:
                 combined_embeddings = combined_embeddings.transpose(0, 1).contiguous()
