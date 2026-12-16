@@ -241,6 +241,9 @@ def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monke
 
 
 def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, run_config):
+    from unittest.mock import patch
+
+    from megatron.bridge.data import utils as data_utils
     from megatron.bridge.data.builders.gpt_sft import gpt_sft_train_valid_test_datasets_provider
     from megatron.training import api, global_vars
 
@@ -256,6 +259,9 @@ def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, r
     class Replacement(MockGPTSFTDatasetConfig):
         pass
 
+    class RecipeVariant(Replacement):
+        pass
+
     expected = SimpleNamespace()
 
     def replacement_provider(counts, dataset, *, native_context):
@@ -267,13 +273,16 @@ def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, r
 
     def pretrain_loop(cfg, provider, *args, dataset_rank_predicate, **kwargs):
         assert provider is gpt_sft_train_valid_test_datasets_provider
-        cfg.data.dataset = Replacement(seq_length=16, vocab_size=128)
-        build = bind_recipe_dataset_provider(
-            provider, type(config), cfg.data, dataset_rank_predicate
-        )
-        train, _, _ = build([8, 0, 0], vp_stage=1)
-        assert train is expected
-        assert train.index_split == Split.train
+        cfg.data.dataset = RecipeVariant(seq_length=16, vocab_size=128)
+        with patch.object(data_utils, "get_dataset_provider", wraps=get_dataset_provider) as lookup:
+            build = bind_recipe_dataset_provider(
+                provider, type(config), cfg.data, dataset_rank_predicate
+            )
+            for stage in (0, 1):
+                train, _, _ = build([8, 0, 0], vp_stage=stage)
+                assert train is expected
+                assert train.index_split == Split.train
+            lookup.assert_called_once_with(cfg.data.dataset)
 
     monkeypatch.setattr(api, "pretrain_loop", pretrain_loop)
     api.pretrain(run_config, lambda *args: None)

@@ -114,10 +114,8 @@ DATASET_PROVIDERS: dict[type, Callable] = {
 
 
 def get_dataset_provider(dataset_config: object) -> Callable:
-    """Return the registered provider, including for subclasses of a registered config."""
-    if type(dataset_config) in DATASET_PROVIDERS:
-        return DATASET_PROVIDERS[type(dataset_config)]
-    for cls, provider in DATASET_PROVIDERS.items():
-        if isinstance(dataset_config, cls):
-            return provider
+    """Return the provider for the nearest registered class in the config's MRO."""
+    for cls in type(dataset_config).__mro__:
+        if cls in DATASET_PROVIDERS:
+            return DATASET_PROVIDERS[cls]
     raise KeyError(type(dataset_config))

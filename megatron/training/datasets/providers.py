@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional
 from megatron.core import mpu
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
+from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
 
 
 def is_dataset_built_on_rank_explicit(
@@ -96,7 +97,6 @@ def build_gpt_datasets(
         data_config = get_run_config().data
     if built_on_rank is None:
         built_on_rank = is_dataset_built_on_rank
-    from megatron.training.datasets.base import CustomDatasetConfig
 
     if isinstance(data_config.dataset, CustomDatasetConfig):
         from megatron.bridge.data.utils import get_dataset_provider
@@ -126,10 +126,16 @@ def build_gpt_datasets(
 
 def bind_recipe_dataset_provider(provider, selected_type, data_config, built_on_rank):
     """Supply runtime inputs after startup callbacks have finalized the dataset selection."""
-    if type(data_config.dataset) is not selected_type:
-        # A startup callback replaced the dataset. Resolve the new family at build time.
-        provider = build_gpt_datasets
-    elif provider is not build_gpt_datasets:
+
+    dataset = data_config.dataset
+    if type(dataset) is not selected_type:
+        if isinstance(dataset, CustomDatasetConfig):
+            from megatron.bridge.data.utils import get_dataset_provider
+
+            provider = get_dataset_provider(dataset)
+        else:
+            provider = build_gpt_datasets
+    if provider is not build_gpt_datasets:
         provider = partial(call_dataset_provider, provider=provider)
     provider = partial(provider, data_config=data_config, built_on_rank=built_on_rank)
     provider.is_distributed = True
@@ -147,7 +153,6 @@ def call_dataset_provider(
     """Adapt a custom provider to the training loop's sample counts and virtual pipeline stage."""
     from megatron.core.datasets.utils import Split
     from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.training.datasets.base import DatasetBuildContext
     from megatron.training.global_vars import get_run_config, get_tokenizer
 
     dataset = data_config.dataset
