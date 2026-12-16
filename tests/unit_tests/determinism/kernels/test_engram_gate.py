@@ -10,7 +10,10 @@
 import pytest
 import torch
 
-from megatron.core.fusions.fused_engram_gate import HAVE_TRITON, fused_engram_gate
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.fused_engram_gate import (
+    HAVE_TRITON,
+    fused_engram_gate,
+)
 from tests.unit_tests.determinism.kernels.harness import (
     CONTENTION_TOKENS,
     assert_replays_bit_exact,

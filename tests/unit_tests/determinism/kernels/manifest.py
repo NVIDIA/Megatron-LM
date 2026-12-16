@@ -1582,8 +1582,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="fused_mhc_single_pass",
         sources=(
-            "megatron/core/fusions/fused_mhc_single_pass.py",
-            "megatron/core/fusions/fused_mhc_single_pass_cute.py",
+            "megatron/bridge/models/deepseek/deepseek_v41/modeling/fused_mhc_single_pass.py",
+            "megatron/bridge/models/deepseek/deepseek_v41/modeling/fused_mhc_single_pass_cute.py",
         ),
         tests=(K + "test_fused_mhc_single_pass.py",),
         kind="triton",
@@ -1594,7 +1594,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="fused_engram_gate",
-        sources=("megatron/core/fusions/fused_engram_gate.py",),
+        sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/fused_engram_gate.py",),
         tests=(K + "test_engram_gate.py",),
         kind="triton",
         notes="The DeepSeek-V4.1 Engram gate of the open DeepSeek-V4.1 kernel work: one program "

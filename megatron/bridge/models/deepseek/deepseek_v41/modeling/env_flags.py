@@ -2,7 +2,9 @@
 #
 # Taken unchanged from the open DeepSeek-V4.1 kernel work, to be dropped once it lands on main:
 # https://github.com/hxbai/Megatron-LM/pull/2 at 97df76bd3d, file megatron/core/env_flags.py
-# (a pull request against the branch of https://github.com/NVIDIA/Megatron-LM/pull/7224).
+# (a pull request against the branch of https://github.com/NVIDIA/Megatron-LM/pull/7224). It is
+# kept in this package, next to the kernels that read it, so that the port adds nothing to
+# Megatron Core.
 # License: the Megatron-LM license (see LICENSE at the repository root).
 
 """Parsing of boolean ``MCORE_*`` environment switches.

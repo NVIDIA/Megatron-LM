@@ -1,9 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
-# Taken unchanged from the open DeepSeek-V4.1 kernel work, to be dropped once it lands on main:
+# Taken from the open DeepSeek-V4.1 kernel work, to be dropped once it lands on main:
 # https://github.com/NVIDIA/Megatron-LM/pull/7224 at 922768fb76, file
-# megatron/core/models/deepseek_v41/engram_gate.py (kept here, next to the other fused kernels,
-# because main has no megatron/core/models/deepseek_v41 package).
+# megatron/core/models/deepseek_v41/engram_gate.py. It is kept in this package so that the port
+# adds nothing to Megatron Core. The code is unchanged apart from the path of the env_flags
+# import.
 # License: the Megatron-LM license (see LICENSE at the repository root).
 
 """Fused Engram context gate: Triton forward and backward for ``Engram.forward``'s gating.
@@ -49,7 +50,7 @@ from typing import Optional
 import torch
 from torch import Tensor
 
-from megatron.core.env_flags import env_flag
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.env_flags import env_flag
 
 try:
     import triton

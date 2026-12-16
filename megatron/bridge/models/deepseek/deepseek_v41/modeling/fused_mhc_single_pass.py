@@ -3,11 +3,10 @@
 # Taken from the open DeepSeek-V4.1 kernel work, to be dropped once it lands on main:
 # https://github.com/hxbai/Megatron-LM/pull/2 at 97df76bd3d, file
 # megatron/core/fusions/fused_mhc_single_pass.py (a pull request against the branch of
-# https://github.com/NVIDIA/Megatron-LM/pull/7224). The code is unchanged; the directive below
-# keeps this repository's lint job from asking for changes to it.
+# https://github.com/NVIDIA/Megatron-LM/pull/7224). It is kept in this package so that the port
+# adds nothing to Megatron Core. The code is unchanged apart from the paths of two imports
+# (env_flags and fused_mhc_single_pass_cute, which are in this package too).
 # License: the Megatron-LM license (see LICENSE at the repository root).
-#
-# pylint: disable=line-too-long,possibly-used-before-assignment,missing-function-docstring
 
 """Fast single-pass (V4.1) mHC: fewer passes over the residual and cheap launches.
 
@@ -66,8 +65,8 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
+from megatron.bridge.models.deepseek.deepseek_v41.modeling.env_flags import env_flag
 from megatron.core._rank_utils import log_single_rank
-from megatron.core.env_flags import env_flag
 
 logger = logging.getLogger(__name__)
 
@@ -1227,7 +1226,9 @@ def _cute_kernels():
     global _CUTE_KERNELS
     if _CUTE_KERNELS is None:
         try:
-            from megatron.core.fusions import fused_mhc_single_pass_cute
+            from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
+                fused_mhc_single_pass_cute,
+            )
 
             _CUTE_KERNELS = fused_mhc_single_pass_cute
         except Exception as e:  # pylint: disable=broad-except

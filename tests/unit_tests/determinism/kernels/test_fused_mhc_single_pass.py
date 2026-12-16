@@ -2,11 +2,12 @@
 
 """Bit-exact replay of the fused single-pass mHC kernels.
 
-``megatron/core/fusions/fused_mhc_single_pass.py`` runs one hyper-connection sublayer in a few
-Triton kernels: the collapse of the residual streams with their mixing coefficients, and the
-write-back of the sublayer output. Its backward sums every gradient of the streams in one pass,
-the write-back's reaching it through a stash. Shapes follow DeepSeek-V4.1: four streams, 4096
-tokens, and a stream width that the kernels' launch tiles divide.
+``fused_mhc_single_pass.py`` in ``megatron/bridge/models/deepseek/deepseek_v41/modeling`` runs
+one hyper-connection sublayer in a few Triton kernels: the collapse of the residual streams
+with their mixing coefficients, and the write-back of the sublayer output. Its backward sums
+every gradient of the streams in one pass, the write-back's reaching it through a stash. Shapes
+follow DeepSeek-V4.1: four streams, 4096 tokens, and a stream width that the kernels' launch
+tiles divide.
 """
 
 import pytest
@@ -28,7 +29,9 @@ STREAMS, DIM, MIXES = 4, 1024, 24
 
 def _sublayer(streams, pre_mix, weight, alpha_pre, alpha_post, alpha_res, bias, scale):
     """Collapse, a stand-in sublayer (a scaling), write-back; the outputs of a real sublayer."""
-    from megatron.core.fusions import fused_mhc_single_pass as kernels
+    from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
+        fused_mhc_single_pass as kernels,
+    )
 
     stash = kernels.ResidualGradStash()
     collapsed, pre, post, comb = kernels.SinglePassPreFunction.apply(
@@ -55,7 +58,9 @@ def _sublayer(streams, pre_mix, weight, alpha_pre, alpha_post, alpha_res, bias, 
 
 def test_single_pass_sublayer_replay():
     """Streams, next collapse weights and the gradients of every input of one sublayer."""
-    from megatron.core.fusions import fused_mhc_single_pass as kernels
+    from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
+        fused_mhc_single_pass as kernels,
+    )
 
     seeded()
     tokens = CONTENTION_TOKENS

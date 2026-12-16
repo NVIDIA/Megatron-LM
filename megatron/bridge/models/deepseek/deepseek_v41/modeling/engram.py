@@ -663,7 +663,7 @@ class V41Engram(nn.Module):
         memory = self.embedding(rows).flatten(-2).to(self.wkv.weight.dtype)
         key_value = project(self.wkv, memory)
         if self.fused and layout is not None and streams.dtype == torch.bfloat16:
-            from megatron.core.fusions import fused_engram_gate
+            from megatron.bridge.models.deepseek.deepseek_v41.modeling import fused_engram_gate
 
             if fused_engram_gate.HAVE_TRITON:
                 # One kernel forward and three backward on the sequence-major streams, where

@@ -15,7 +15,7 @@ copies for the backward pass; :func:`hyper_connection_mixes`, :func:`aggregate_s
 :func:`mix_streams` run the same mixing on Megatron Core's fused mHC operations, which keep the
 streams in their own dtype. Where the streams have a width they are built for,
 :func:`single_pass_collapse` and :func:`single_pass_mix` run a whole sublayer's mixing on the
-fused single-pass kernels (``megatron.core.fusions.fused_mhc_single_pass``) instead: three
+fused single-pass kernels (``modeling.fused_mhc_single_pass``) instead: three
 kernels forward, and one pass over the streams for all of their gradients.
 
 The kernels need a CUDA device, BF16 activations and 512-wide attention heads;
@@ -443,7 +443,7 @@ def single_pass_supported(streams: Tensor, weight: Tensor, num_streams: int) -> 
     They are built for BF16 streams of ``[batch, sequence, num_streams * dim]`` with four
     streams, an FP32 projection and widths that their launch tiles divide.
     """
-    from megatron.core.fusions import fused_mhc_single_pass
+    from megatron.bridge.models.deepseek.deepseek_v41.modeling import fused_mhc_single_pass
 
     return fused_mhc_single_pass.single_pass_fast_supports(streams, num_streams, weight)
 
@@ -485,7 +485,10 @@ def single_pass_collapse(
         The collapsed ``[batch, sequence, dim]`` input, FP32 ``pre`` for the next sublayer,
         ``post`` and ``comb`` of this one, and the stash for :func:`single_pass_mix`.
     """
-    from megatron.core.fusions.fused_mhc_single_pass import ResidualGradStash, SinglePassPreFunction
+    from megatron.bridge.models.deepseek.deepseek_v41.modeling.fused_mhc_single_pass import (
+        ResidualGradStash,
+        SinglePassPreFunction,
+    )
 
     stash = ResidualGradStash() if torch.is_grad_enabled() and streams.requires_grad else None
     collapsed, pre, post, comb = SinglePassPreFunction.apply(
@@ -523,7 +526,9 @@ def single_pass_mix(
     Returns:
         ``[batch, sequence, num_streams * dim]`` BF16 streams.
     """
-    from megatron.core.fusions.fused_mhc_single_pass import SinglePassBDAFunction
+    from megatron.bridge.models.deepseek.deepseek_v41.modeling.fused_mhc_single_pass import (
+        SinglePassBDAFunction,
+    )
 
     if stash is not None:
         # The collapse's backward pass, which runs next, adds this gradient in its own pass.
