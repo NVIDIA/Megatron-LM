@@ -631,8 +631,17 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
     def shared_prefix_unsupported(self) -> list[str]:
         """The cuDNN backend, which is the default: the mixer gives its kernel no initial state.
         The config is read, not `gdp_backend`: that property resolves the kernels when it is
-        first used."""
-        return [] if self.config.gdp_backend == "fla" else ["the cuDNN gated delta product backend"]
+        first used. Batch-invariant mode: the batch-invariant mixer reads a pack by its
+        boundaries only."""
+        config = self.config
+        return [
+            reason
+            for hit, reason in (
+                (config.gdp_backend != "fla", "the cuDNN gated delta product backend"),
+                (config.batch_invariant_mode, "batch-invariant mode"),
+            )
+            if hit
+        ]
 
     def forward(
         self,
@@ -748,6 +757,9 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         if runtime_cp is None:
             runtime_cp = self._resolve_runtime_cp(packed_seq_params)
         if self.config.batch_invariant_mode:
+            # The batch-invariant mixer reads a pack by its boundaries only. The mode is read on
+            # every call, also after the support check passed.
+            require_flat(packed_seq_params, "GatedDeltaProduct in batch-invariant mode")
             return batch_invariant_mixer.chunk_forward(
                 self, hidden_states, conv_state, ssm_state, packed_seq_params, runtime_cp=runtime_cp
             )
