@@ -1624,6 +1624,7 @@ class TestHybridBlock:
             num_layers=2,
             num_attention_heads=4,
             num_moe_experts=2,
+            moe_token_dispatcher_type="alltoall",
             use_cpu_initialization=True,
         )
         with pytest.raises(ValueError, match=match):

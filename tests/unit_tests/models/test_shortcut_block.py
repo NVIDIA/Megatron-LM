@@ -788,6 +788,7 @@ def _fused_config(**overrides):
         hidden_size=128,
         num_attention_heads=4,
         num_moe_experts=2,
+        moe_token_dispatcher_type="alltoall",
         moe_shared_expert_intermediate_size=128,
         wide_residual=WideResidualConfig(num_streams=3, learned_retention=True),
     )
