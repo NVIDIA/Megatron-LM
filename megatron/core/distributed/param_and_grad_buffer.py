@@ -83,6 +83,16 @@ def shard_buffer(buffer: torch.Tensor, data_parallel_world_size: int):
     return sharded_buffer
 
 
+def _shard_range(numel: int, shard_rank: int, num_shards: int) -> Tuple[int, int]:
+    """Element range [start, end) of the ``shard_rank``-th of ``num_shards`` equal shards of a
+    bucket buffer with ``numel`` elements. The only place that computes a bucket shard: the
+    reduce-scatter, the all-gather, the distributed optimizer and the sharded embedding-grad
+    all-reduce all get their shard from here."""
+    assert numel % num_shards == 0, f"Each bucket's buffer size should be divisible by {num_shards}"
+    shard_size = numel // num_shards
+    return (shard_rank * shard_size, (shard_rank + 1) * shard_size)
+
+
 def _param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
     """Return whether the parameter owns TE quantized storage instead of plain tensor storage."""
     # In TE2, is_float8tensor() checks QuantizedTensor, so it includes plain MXFP8Tensor.
@@ -153,6 +163,18 @@ class _ParamAndGradBucket:
         # MXFP8 / blockwise FP8), which the variable-size LayerWise gather moves as BF16, or
         # plain ones.
         self.layerwise_gather_quantized = bool(params) and _param_uses_quantized_storage(params[0])
+
+    def get_shard_range(
+        self, shard_rank: int, num_shards: int, buffer_type: BufferType = BufferType.GRAD
+    ) -> Tuple[int, int]:
+        """Bucket-local element range [start, end) of the ``shard_rank``-th of ``num_shards``
+        equal shards of this bucket's grad_data (or param_data).
+
+        This is the shard that the distributed optimizer of that rank owns, and the local view
+        that its reduce-scatter and all-gather use (see ``_shard_range``).
+        """
+        data = self.grad_data if buffer_type == BufferType.GRAD else self.param_data
+        return _shard_range(data.numel(), shard_rank, num_shards)
 
     @torch.no_grad()
     def _stage_layerwise_mxfp8_params(self, local_data_view: torch.Tensor, local_rank: int) -> None:
@@ -341,6 +363,22 @@ class _ParamAndGradBucketGroup:
         # or bucket.grad_data.
         self.cached_param_buffer_shard_list = [None] * len(self.buckets)
         self.cached_grad_buffer_shard_list = [None] * len(self.buckets)
+
+    def _local_shard_view(self, idx: int, buffer_type: BufferType) -> torch.Tensor:
+        """This rank's shard of bucket ``idx``'s param_data or grad_data (cached view), as given
+        by ``_shard_range`` (the same range as ``_ParamAndGradBucket.get_shard_range``)."""
+        if buffer_type == BufferType.GRAD:
+            cache, data = self.cached_grad_buffer_shard_list, self.buckets[idx].grad_data
+        else:
+            cache, data = self.cached_param_buffer_shard_list, self.buckets[idx].param_data
+        if cache[idx] is None:
+            start, end = _shard_range(
+                data.numel(),
+                self.intra_distributed_optimizer_instance_rank,
+                self.intra_distributed_optimizer_instance_size,
+            )
+            cache[idx] = data[start:end]
+        return cache[idx]
 
     @property
     def param_sync_via_bucket_group(self) -> bool:
@@ -551,13 +589,7 @@ class _ParamAndGradBucketGroup:
                 self.intra_distributed_optimizer_instance_group, async_ops=async_op
             ) as cm:
                 for idx, bucket in enumerate(self.buckets):
-                    if self.cached_param_buffer_shard_list[idx] is None:
-                        self.cached_param_buffer_shard_list[idx] = shard_buffer(
-                            bucket.param_data, self.intra_distributed_optimizer_instance_size
-                        )
-                    local_data_view = self.cached_param_buffer_shard_list[idx][
-                        self.intra_distributed_optimizer_instance_rank
-                    ]
+                    local_data_view = self._local_shard_view(idx, BufferType.PARAM)
                     if self.ddp_config.reuse_grad_buf_for_mxfp8_param_ag:
                         bucket._stage_layerwise_mxfp8_params(
                             local_data_view, self.intra_distributed_optimizer_instance_rank
@@ -731,13 +763,7 @@ class _ParamAndGradBucketGroup:
         with stream_context, _coalescing_manager(communication_group, async_ops=async_op) as cm:
             for idx, bucket in enumerate(self.buckets):
                 if self.num_optimizer_shards is not None and not force_all_reduce:
-                    if self.cached_grad_buffer_shard_list[idx] is None:
-                        self.cached_grad_buffer_shard_list[idx] = shard_buffer(
-                            bucket.grad_data, self.intra_distributed_optimizer_instance_size
-                        )
-                    local_data_view = self.cached_grad_buffer_shard_list[idx][
-                        self.intra_distributed_optimizer_instance_rank
-                    ]
+                    local_data_view = self._local_shard_view(idx, BufferType.GRAD)
                     grad_reduce_handle = dist_reduce_scatter_func(
                         local_data_view,
                         bucket.grad_data,
@@ -768,13 +794,7 @@ class _ParamAndGradBucketGroup:
                 ) as cm,
             ):
                 for idx, bucket in enumerate(self.buckets):
-                    if self.cached_grad_buffer_shard_list[idx] is None:
-                        self.cached_grad_buffer_shard_list[idx] = shard_buffer(
-                            bucket.grad_data, self.intra_distributed_optimizer_instance_size
-                        )
-                    local_data_view = self.cached_grad_buffer_shard_list[idx][
-                        self.intra_distributed_optimizer_instance_rank
-                    ]
+                    local_data_view = self._local_shard_view(idx, BufferType.GRAD)
 
                     torch.distributed.all_reduce(
                         local_data_view,
@@ -1122,6 +1142,8 @@ class _ParamAndGradBuffer:
         # Data structures to store underlying buckets and relevant indexing data.
         self.buckets = []
         self.param_to_bucket = {}  # Param -> bucket mapping.
+        # Param -> {process-group ranks: (lo, hi) or None}; caches get_grad_shard_range_union.
+        self.grad_shard_range_unions = {}
 
         # Use the provided layout if given, otherwise compute the default (no-padding) layout.
         if param_layout is None:
@@ -1667,6 +1689,68 @@ class _ParamAndGradBuffer:
         self.grad_data *= buffer_scale
         for grad in self.extra_main_grads:
             grad *= scaling_factor
+
+    def get_grad_shard_range(self, param: torch.nn.Parameter) -> Optional[Tuple[int, int]]:
+        """Element range of ``param``'s flattened grad inside this rank's distributed-optimizer
+        shard of its bucket ((0, 0) if no element is), or None if the buffer is not
+        reduce-scattered into optimizer shards (``num_optimizer_shards`` is None) or does not
+        hold ``param``."""
+        if self.num_optimizer_shards is None or param not in self.param_to_bucket:
+            return None
+        bucket = self.param_to_bucket[param]
+        start, end = bucket.param_to_index[param]
+        shard_start, shard_end = bucket.get_shard_range(
+            self.data_parallel_group.rank(), self.data_parallel_world_size
+        )
+        lo = max(start, shard_start)
+        hi = min(end, shard_end)
+        if hi <= lo:
+            return (0, 0)
+        return (lo - start, hi - start)
+
+    def get_grad_shard_range_union(
+        self, param: torch.nn.Parameter, grad: torch.Tensor, group: torch.distributed.ProcessGroup
+    ) -> Optional[Tuple[int, int]]:
+        """Union of the ranks' ``get_grad_shard_range(param)`` over ``group``.
+
+        ``group`` holds ranks with a copy of ``param`` in their own buffers, e.g. the embedding
+        group (same DP rank, different PP stages), and all of them call this together. Returns the
+        smallest element range of the flattened ``grad`` covering every rank's distributed-optimizer
+        shard ((0, 0) if no rank's shard overlaps ``param``), or None if any rank cannot tell (then
+        the whole grad has to be used).
+
+        The ranges depend only on the buffer layout. They are exchanged once with an all-gather
+        over ``group`` and cached; a first call inside a CUDA graph capture returns None and does
+        not cache.
+        """
+        group_ranks = tuple(torch.distributed.get_process_group_ranks(group))
+        cached = self.grad_shard_range_unions.setdefault(param, {})
+        if group_ranks in cached:
+            return cached[group_ranks]
+        if torch.cuda.is_current_stream_capturing():
+            return None
+
+        local = self.get_grad_shard_range(param) if grad.is_contiguous() else None
+        if local is not None and local[1] > local[0]:
+            assert grad.numel() >= local[1]
+        local_tensor = torch.tensor(
+            [local[0], local[1], 1] if local is not None else [0, 0, 0],
+            dtype=torch.int64,
+            device=grad.device,
+        )
+        gathered = [torch.empty_like(local_tensor) for _ in range(group.size())]
+        torch.distributed.all_gather(gathered, local_tensor, group=group)
+        ranges = [tuple(t.tolist()) for t in gathered]
+
+        result = None
+        if all(valid == 1 for _, _, valid in ranges):
+            nonempty = [(lo, hi) for lo, hi, _ in ranges if hi > lo]
+            if nonempty:
+                result = (min(lo for lo, _ in nonempty), max(hi for _, hi in nonempty))
+            else:
+                result = (0, 0)
+        cached[group_ranks] = result
+        return result
 
     def _get(self, shape: torch.Size, start_index: int, buffer_type: BufferType) -> torch.Tensor:
         """

@@ -69,8 +69,8 @@ class CapturingTransformerConfig:
         self.__dict__.update(kwargs)
 
 
-def _minimal_training_args(monkeypatch):
-    monkeypatch.setattr(sys, 'argv', ['test_argument_utils.py', '--freeze-base-model-for-mtp'])
+def _minimal_training_args(monkeypatch, flags=("--freeze-base-model-for-mtp",)):
+    monkeypatch.setattr(sys, 'argv', ['test_argument_utils.py', *flags])
     args = parse_args()
     args.num_layers = 2
     args.hidden_size = 128
@@ -421,6 +421,20 @@ def test_shortcut_connection_rejects_fsdp(monkeypatch, fsdp_flag):
         validate_args(args)
 
 
+@pytest.mark.parametrize(
+    "metric", ["layer-residual-accumulator-l2:10", "layer-residual-contribution-l2:5"]
+)
+def test_shortcut_fusion_rejects_residual_tensor_metrics(monkeypatch, metric):
+    """A fused layer returns its unwritten input residual, so its residual metrics are rejected."""
+    args = _minimal_training_args(
+        monkeypatch, ("--moe-shortcut-connection", "--moe-shortcut-wide-residual-norm-fusion")
+    )
+    args.tensor_metrics = ["global-param-l2:10", metric]
+
+    with pytest.raises(ValueError, match="does not support the tensor metrics"):
+        validate_args(args)
+
+
 @dataclass
 class ConfigWithOptional:
     """Config with optional fields."""
@@ -482,6 +496,17 @@ class TestDsv4HybridCsaCompressRatioNormalization:
 
         assert args.csa_compress_ratios == expected_config_ratios
         assert config_kwargs['csa_compress_ratios'] == expected_config_ratios
+
+    @pytest.mark.parametrize("provided", [None, [0, 4, 128], [0, 0, 4, 0, 128, 0]])
+    def test_layer_group_brackets_are_not_layers(self, provided):
+        """EP-overlap group brackets neither consume nor pad a ratio slot."""
+        args = Namespace(experimental_attention_variant='dsv4_hybrid', csa_compress_ratios=provided)
+        config_kwargs = {}
+
+        normalize_dsv4_hybrid_csa_compress_ratios(args, config_kwargs, "[WE]|[CE]/H-")
+
+        assert args.csa_compress_ratios == [0, 0, 4, 0, 128, 0]
+        assert config_kwargs['csa_compress_ratios'] == [0, 0, 4, 0, 128, 0]
 
     def test_normalizes_repeated_mtp_patterns(self):
         args = Namespace(experimental_attention_variant='dsv4_hybrid', csa_compress_ratios=None)

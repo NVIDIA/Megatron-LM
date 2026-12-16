@@ -476,7 +476,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
                 fp8_recipe = getattr(config.fp8_recipe, "value", config.fp8_recipe)
                 if config.fp8 and fp8_recipe == "mxfp8":
-                    if config.activation_func_tanh_clamp_scale is not None:
+                    if config.inference_flashinfer_backend == "cutlass":
                         require_flashinfer_cutlass_mxfp8()
                     else:
                         require_flashinfer_routed_mxfp8()
