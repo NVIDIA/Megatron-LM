@@ -13,13 +13,10 @@ the Engram hashes are derived from the tokenizer.
 
 The weights of the quantized layers are kept in MXFP8 (fp8_param), which leaves a 277 GiB GPU
 room for the activations of a pass without recomputation next to the FP32 gradient buffers and
-the optimizer state: a step of 32 microbatches takes 44 to 45 s on 16 GB300 and allocates up to
-245 GiB per GPU. With the MoK package installed, Megatron Core's megakernel runs the MoE
-layers, and the step takes 39 to 40 s if the first 24 layers are recomputed to make room for
-it: model.transformer.moe_megakernel_backend=mok
-model.transformer.gradient_accumulation_fusion=true
-model.transformer.recompute_granularity=full model.transformer.recompute_method=block
-model.transformer.recompute_num_layers=24.
+the optimizer state. On 16 GB300 a step of 32 microbatches takes 40.7 to 41.2 s and allocates
+up to 245 GiB per GPU. deepseek_v41_flash_pretrain_16gpu_megakernel_config runs the MoE layers
+on Megatron Core's MoK megakernel, which needs the MoK package: 30.2 to 30.5 s per step, up to
+227 GiB per GPU.
 
 For the released model on 128 GPUs (not run), scale the experts, the expert-parallel size, the
 Engram tables and the batch together: model.transformer.num_moe_experts=384
@@ -153,4 +150,28 @@ def deepseek_v41_flash_pretrain_16gpu_config() -> PretrainConfigContainer:
     cfg.checkpoint.load = None
     cfg.logger.log_interval = 1
     cfg.logger.log_throughput = True
+    return cfg
+
+
+def deepseek_v41_flash_pretrain_16gpu_megakernel_config() -> PretrainConfigContainer:
+    """Return the recipe with the MoE layers on Megatron Core's MoK megakernel.
+
+    Dispatch, experts and combine of an MoE layer run as one kernel over the expert-parallel
+    group instead of an all-to-all exchange around grouped GEMMs. Needs the MoK package (see
+    megatron/core/transformer/moe/README.md).
+    """
+    cfg = deepseek_v41_flash_pretrain_16gpu_config()
+    transformer = cfg.model.transformer
+    transformer.moe_megakernel_backend = "mok"
+    # The megakernel writes the experts' gradients into the gradient buffers itself.
+    transformer.gradient_accumulation_fusion = True
+    # The schedule capacity bounds the megakernel's buffers: the default keeps about 30 GiB more.
+    transformer.moe_megakernel_backend_config = {
+        "fwd_num_comm_sms": 34,
+        "bwd_num_comm_sms": 34,
+        "minibatch_size": 8192,
+        "macrobatch_size": 32768,
+        "schedule_capacity_multiplier": 0.0625,
+        "all_gather_top_experts_chunk_bytes": 2048,
+    }
     return cfg
