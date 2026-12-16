@@ -17,8 +17,6 @@ import torch
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
 from megatron.core.enums import ModelType
-from megatron.core.optimizer import OptimizerConfig
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.pipeline_parallel.schedules import (
     forward_backward_no_pipelining,
     forward_backward_pipelining_with_interleaving,
@@ -59,21 +57,6 @@ def _same_ranks(group):
     return new_group
 
 
-def _ranks(group):
-    return torch.distributed.get_process_group_ranks(group)
-
-
-class _DenseAndExpertLinear(torch.nn.Module):
-    """One dense and one expert-parallel weight, so the optimizer builds both of its groups."""
-
-    def __init__(self, config):
-        super().__init__()
-        self.config = config
-        self.dense = torch.nn.Linear(16, 16, bias=False, device="cuda")
-        self.experts = torch.nn.Linear(16, 16, bias=False, device="cuda")
-        self.experts.weight.allreduce = False
-
-
 class _OptimizerBuilt(Exception):
     """Stops setup_model_and_optimizer once it has built the optimizer."""
 
@@ -89,64 +72,19 @@ class TestTrainingPgCollection:
                 torch.distributed.destroy_process_group(_test_groups.pop())
         Utils.destroy_model_parallel()
 
-    @pytest.mark.usefixtures("run_config")
-    @pytest.mark.parametrize("use_gloo_process_groups", [True, False])
-    def test_collection_carries_the_grid_gloo_groups(self, use_gloo_process_groups):
-        Utils.initialize_model_parallel(create_gloo_process_groups=use_gloo_process_groups)
-
-        # The collection pretrain() falls back to without one from initialize_megatron().
+    def test_setup_builds_the_optimizer_on_the_collection(self, monkeypatch, run_config):
+        Utils.initialize_model_parallel()
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-
-        if not use_gloo_process_groups:
-            assert pg_collection.intra_dp_cp_gloo is None
-            assert pg_collection.intra_expt_dp_gloo is None
-            return
-        # The Gloo mirrors of the groups the distributed optimizer shards over.
-        assert pg_collection.intra_dp_cp_gloo is not None
-        assert pg_collection.intra_dp_cp_gloo is parallel_state.get_data_parallel_group_gloo(
-            with_context_parallel=True, partial_data_parallel=True
-        )
-        assert pg_collection.intra_expt_dp_gloo is not None
-        assert pg_collection.intra_expt_dp_gloo is (
-            parallel_state.get_expert_data_parallel_group_gloo(partial_expert_data_parallel=True)
-        )
-
-    @pytest.mark.parametrize("use_gloo_process_groups", [True, False])
-    def test_setup_builds_the_optimizer_on_the_collection(
-        self, monkeypatch, run_config, use_gloo_process_groups
-    ):
-        Utils.initialize_model_parallel(create_gloo_process_groups=use_gloo_process_groups)
-        run_config.dist.use_gloo_process_groups = use_gloo_process_groups
-        # The collection pretrain() falls back to and hands to setup_model_and_optimizer().
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        if use_gloo_process_groups:
-            # Distinct Gloo communicators over the data-parallel ranks (every rank on this grid),
-            # so the optimizer holds them only if it takes its Gloo groups from the collection.
-            # teardown_method destroys them with the other groups the tests create.
-            for name, group in (
-                ("intra_dp_cp_gloo", pg_collection.dp_cp),
-                ("intra_expt_dp_gloo", pg_collection.expt_dp),
-            ):
-                gloo_group = torch.distributed.new_group(ranks=_ranks(group), backend="gloo")
-                _test_groups.append(gloo_group)
-                setattr(pg_collection, name, gloo_group)
         config = TransformerConfig(num_layers=1, hidden_size=16, num_attention_heads=1)
         model = DistributedDataParallel(
             config,
-            DistributedDataParallelConfig(use_distributed_optimizer=True),
-            _DenseAndExpertLinear(config),
+            DistributedDataParallelConfig(),
+            _TinyModel(config).cuda(),
             pg_collection=pg_collection,
         )
         get_model = Mock(return_value=[model])
-        build_optimizer = training.get_megatron_optimizer
-        optimizer_calls = []
-        optimizers = []
-
-        def get_megatron_optimizer(*args, **kwargs):
-            optimizer_calls.append(kwargs)
-            optimizers.append(build_optimizer(*args, **kwargs))
-            return optimizers[-1]
-
+        # Stops setup_model_and_optimizer at the optimizer build.
+        get_megatron_optimizer = Mock(side_effect=_OptimizerBuilt)
         monkeypatch.setattr(
             training,
             "get_args",
@@ -159,15 +97,7 @@ class TestTrainingPgCollection:
         monkeypatch.setattr(training, "has_nvidia_modelopt", False)
         monkeypatch.setattr(training, "is_gtp_remat_active", lambda args: False)
         monkeypatch.setattr(training, "get_model", get_model)
-        monkeypatch.setattr(
-            run_config,
-            "optimizer",
-            OptimizerConfig(optimizer="adam", lr=1e-3, use_distributed_optimizer=True),
-        )
         monkeypatch.setattr(training, "get_megatron_optimizer", get_megatron_optimizer)
-        monkeypatch.setattr(
-            training, "get_optimizer_param_scheduler", Mock(side_effect=_OptimizerBuilt)
-        )
 
         with pytest.raises(_OptimizerBuilt):
             training.setup_model_and_optimizer(
@@ -177,16 +107,10 @@ class TestTrainingPgCollection:
                 pg_collection=pg_collection,
             )
 
-        # The model and its optimizer are built on the one collection, Gloo groups included.
+        # The model and the optimizer get the same collection; the optimizer takes its Gloo
+        # groups from it (test_optimizer.py covers that part).
         assert get_model.call_args.kwargs["pg_collection"] is pg_collection
-        (optimizer_kwargs,) = optimizer_calls
-        assert optimizer_kwargs["pg_collection"] is pg_collection
-        assert optimizer_kwargs["use_gloo_process_groups"] is use_gloo_process_groups
-        dense_optimizer, expert_optimizer = optimizers[0].chained_optimizers
-        assert isinstance(dense_optimizer, DistributedOptimizer)
-        assert isinstance(expert_optimizer, DistributedOptimizer)
-        assert dense_optimizer.data_parallel_group_gloo is pg_collection.intra_dp_cp_gloo
-        assert expert_optimizer.data_parallel_group_gloo is pg_collection.intra_expt_dp_gloo
+        assert get_megatron_optimizer.call_args.kwargs["pg_collection"] is pg_collection
 
     @pytest.mark.usefixtures("run_config")
     def test_get_model_wraps_ddp_with_the_given_collection(self, monkeypatch):

@@ -25,9 +25,11 @@ PP_SIZE = 2
 VOCAB_SIZE = 128
 SEQUENCE_LENGTH = 32
 
-# Three layers split 1 + 2 over two pipeline stages; the last layer has no MLP. For each
-# pipeline rank: (layer number, whether the layer has an MLP) of every layer it builds.
+# Three layers split 1 + 2 over two pipeline stages. For each pipeline rank: (layer number,
+# whether the layer has an MLP) of every layer it builds. In the heterogeneous config the last
+# layer has no MLP.
 STAGE_LAYERS = [[(1, True)], [(2, True), (3, False)]]
+DENSE_STAGE_LAYERS = [[(1, True)], [(2, True), (3, True)]]
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +59,19 @@ def _heterogeneous_config():
         use_cpu_initialization=True,
         perform_initialization=False,
         heterogeneous_layers_config_encoded_json=json.dumps({"block_configs": block_configs}),
+    )
+
+
+def _dense_config():
+    return TransformerConfig(
+        num_layers=3,
+        hidden_size=64,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=PP_SIZE,
+        num_layers_in_first_pipeline_stage=1,
+        pipeline_dtype=torch.bfloat16,
+        use_cpu_initialization=True,
+        perform_initialization=False,
     )
 
 
@@ -102,9 +117,47 @@ def _build_with_gpt_model_builder(config, pg_collection, monkeypatch):
     return GPTModelBuilder(model_config).build_model(pg_collection)
 
 
+def _build_with_modelopt_restore(config, pg_collection, monkeypatch):
+    from megatron.training.models.gpt import GPTModelBuilder, GPTModelConfig
+
+    model_config = GPTModelConfig(
+        transformer=config,
+        vocab_size=VOCAB_SIZE,
+        restore_modelopt_state=True,
+        use_arbitrary_attention_mask=False,
+    )
+    return GPTModelBuilder(model_config).build_model(pg_collection)
+
+
+def _build_with_modelopt_transformations(config, pg_collection, monkeypatch):
+    from megatron.training.models.gpt import GPTModelBuilder, GPTModelConfig
+    from megatron.training.models.transforms import ModelTransformConfig
+
+    model_config = GPTModelConfig(
+        transformer=config, vocab_size=VOCAB_SIZE, transformations=ModelTransformConfig()
+    )
+    return GPTModelBuilder(model_config).build_model(pg_collection)
+
+
+# (builder, config factory, layers each pipeline rank builds)
 BUILDERS = [
-    pytest.param(_build_with_gpt_builder, id="gpt_builder"),
-    pytest.param(_build_with_gpt_model_builder, id="GPTModelBuilder"),
+    pytest.param(_build_with_gpt_builder, _heterogeneous_config, STAGE_LAYERS, id="gpt_builder"),
+    pytest.param(
+        _build_with_gpt_model_builder, _heterogeneous_config, STAGE_LAYERS, id="GPTModelBuilder"
+    ),
+    # The ModelOpt GPT spec, through its two GPTModelBuilder entry points.
+    pytest.param(
+        _build_with_modelopt_restore,
+        _dense_config,
+        DENSE_STAGE_LAYERS,
+        id="GPTModelBuilder-modelopt-restore",
+    ),
+    pytest.param(
+        _build_with_modelopt_transformations,
+        _dense_config,
+        DENSE_STAGE_LAYERS,
+        id="GPTModelBuilder-modelopt-transformations",
+    ),
 ]
 
 
@@ -115,9 +168,9 @@ class TestBuildersOnTheirOwnPipelineGrid:
         Utils.destroy_model_parallel()
 
     @pytest.mark.parametrize("forbid_global_pipeline_rank", [True, False])
-    @pytest.mark.parametrize("build", BUILDERS)
+    @pytest.mark.parametrize("build, make_config, stage_layers", BUILDERS)
     def test_builder_builds_the_stage_of_its_collection(
-        self, monkeypatch, build, forbid_global_pipeline_rank
+        self, monkeypatch, build, make_config, stage_layers, forbid_global_pipeline_rank
     ):
         if Utils.world_size % PP_SIZE != 0:
             pytest.skip(f"needs a world size divisible by {PP_SIZE}")
@@ -137,13 +190,13 @@ class TestBuildersOnTheirOwnPipelineGrid:
                     raise RuntimeError("the global pipeline rank was read")
 
                 monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", forbidden)
-            model = build(_heterogeneous_config(), pg_collection, monkeypatch)
+            model = build(make_config(), pg_collection, monkeypatch)
 
             layers = [
                 (layer.layer_number, not isinstance(layer.mlp, IdentityOp))
                 for layer in model.decoder.layers
             ]
-            assert layers == STAGE_LAYERS[pp_rank], f"{pp_rank=}"
+            assert layers == stage_layers[pp_rank], f"{pp_rank=}"
         finally:
             grid.destroy()
 

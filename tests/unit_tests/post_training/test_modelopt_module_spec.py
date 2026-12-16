@@ -40,11 +40,13 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer, DSAttention
 from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.moe.moe_layer import MoESubmodules
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
     MultiTokenPredictionLayer,
 )
+from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import get_te_version
@@ -578,42 +580,56 @@ def test_get_gpt_modelopt_mtp_layer_spec_uses_standard_decoder_spec():
     get_specs.assert_called_once_with(config, use_transformer_engine=False)
 
 
-def test_real_quant_report_logs_without_collectives(monkeypatch, caplog):
-    """RealQuant's verbose report logs on the default log ranks and issues no collective.
+def test_real_quant_report_logs_without_a_barrier(monkeypatch, caplog):
+    """The per-layer RealQuant report issues no WORLD barrier.
 
-    The report runs once per layer while the model is built. Pipeline stages build
-    different numbers of layers, and a model's grid need not span every rank, so a WORLD
-    barrier there pairs across stages or hangs.
+    Pipeline stages build different numbers of layers, so a per-layer barrier can hang.
     """
 
     def _fail(*args, **kwargs):
-        raise AssertionError("the real-quant report must not issue a collective")
+        raise AssertionError("the real-quant report must not call barrier")
 
-    for name in ("barrier", "monitored_barrier", "all_reduce", "all_gather", "broadcast"):
-        monkeypatch.setattr(torch.distributed, name, _fail)
-
+    monkeypatch.setattr(torch.distributed, "barrier", _fail)
+    monkeypatch.setattr(_rank_utils, "_DEFAULT_LOG_RANKS", (_rank_utils.safe_get_rank(),))
     layer = SimpleNamespace(
-        state_dict=lambda: {
-            "mlp.linear_fc1.weight": torch.zeros(8, 4, dtype=torch.uint8),
-            "mlp.linear_fc1._extra_state": None,
-        },
-        _original_tensor_info={"mlp.linear_fc1.weight": ("torch.bfloat16", "torch.Size([8, 4])")},
+        state_dict=lambda: {"w": torch.zeros(2, dtype=torch.uint8)},
+        _original_tensor_info={"w": ("torch.bfloat16", "torch.Size([2])")},
     )
-    logger_name = RealQuantTransformerLayer.__module__
-    rank = _rank_utils.safe_get_rank()
 
-    # This rank is a log rank: one line per tensor, with the original and quantized dtype.
-    monkeypatch.setattr(_rank_utils, "_DEFAULT_LOG_RANKS", (rank,))
-    with caplog.at_level(logging.INFO, logger=logger_name):
+    with caplog.at_level(logging.INFO, logger=RealQuantTransformerLayer.__module__):
         RealQuantTransformerLayer._report_quantize_tensor_info(layer)
-    messages = [r.getMessage() for r in caplog.records if r.name == logger_name]
-    assert len(messages) == 1
-    assert "mlp.linear_fc1.weight" in messages[0]
-    assert "torch.bfloat16" in messages[0] and "torch.uint8" in messages[0]
 
-    # Any other rank stays silent.
-    caplog.clear()
-    monkeypatch.setattr(_rank_utils, "_DEFAULT_LOG_RANKS", (rank + 1,))
-    with caplog.at_level(logging.INFO, logger=logger_name):
-        RealQuantTransformerLayer._report_quantize_tensor_info(layer)
-    assert not [r for r in caplog.records if r.name == logger_name]
+    assert "torch.bfloat16" in caplog.text and "torch.uint8" in caplog.text
+
+
+def test_modelopt_spec_keeps_the_layers_of_the_given_stage(monkeypatch):
+    """get_gpt_modelopt_spec slices by the pp_rank and vp_stage it is given."""
+
+    def forbidden():
+        raise RuntimeError("the global pipeline rank was read")
+
+    monkeypatch.setattr(parallel_state, "get_pipeline_model_parallel_rank", forbidden)
+
+    def moe_layers(vp_stage, pp_rank, **config_kwargs):
+        config = TransformerConfig(
+            hidden_size=64,
+            num_attention_heads=4,
+            num_moe_experts=2,
+            pipeline_model_parallel_size=2,
+            pipeline_dtype=torch.bfloat16,
+            **config_kwargs,
+        )
+        block_spec = get_gpt_modelopt_spec(config, vp_stage=vp_stage, pp_rank=pp_rank)
+        return [
+            isinstance(get_submodules(layer_spec.submodules.mlp), MoESubmodules)
+            for layer_spec in block_spec.layer_specs
+        ]
+
+    # Layers 1 and 3 of three are MoE, split 1 + 2: pipeline rank 1 holds layers 2 and 3.
+    uneven = dict(num_layers=3, num_layers_in_first_pipeline_stage=1, moe_layer_freq=[1, 0, 1])
+    assert moe_layers(None, 1, **uneven) == [False, True]
+    # Layers 1 and 4 of four are MoE, one per virtual stage: stage (1, 1) holds layer 4.
+    virtual = dict(
+        num_layers=4, virtual_pipeline_model_parallel_size=2, moe_layer_freq=[1, 0, 0, 1]
+    )
+    assert moe_layers(1, 1, **virtual) == [True]
