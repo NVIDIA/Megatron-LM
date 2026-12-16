@@ -50,7 +50,7 @@ class _DummyPassthroughBridge(MegatronModelBridge):
         show_progress=True,
         conversion_tasks=None,
         merge_adapter_weights=True,
-        weight_dtype=None,
+        weight_dtype="source",
         with_megatron_names=False,
         current_pp_stage_only=False,
     ):
@@ -427,7 +427,7 @@ def _setup_nemotron_super_vl_export(
             cpu=True,
             show_progress=True,
             conversion_tasks=None,
-            weight_dtype=None,
+            weight_dtype="source",
             with_megatron_names=False,
             current_pp_stage_only=False,
         ):
@@ -682,7 +682,7 @@ def test_save_generator_distributed_strict_error_propagates_to_idle_ranks(tmp_pa
                 cpu=True,
                 show_progress=True,
                 conversion_tasks=None,
-                weight_dtype=None,
+                weight_dtype="source",
                 with_megatron_names=False,
                 current_pp_stage_only=False,
             ):
@@ -819,7 +819,7 @@ def test_auto_bridge_config_only_writer_error_propagates_to_non_writer(tmp_path)
             cpu=True,
             show_progress=True,
             conversion_tasks=None,
-            weight_dtype=None,
+            weight_dtype="source",
             with_megatron_names=False,
             current_pp_stage_only=False,
         ):

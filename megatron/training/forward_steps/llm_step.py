@@ -31,6 +31,7 @@ import torch
 
 from megatron.core import tensor_parallel
 from megatron.core.context_parallel import ContextParallelBatch, get_batches_on_this_cp_rank
+from megatron.core.context_parallel.module import get_cp_boundary_layout
 from megatron.core.datasets.data_schedule import get_batch_on_this_rank_for_sequence_packing
 from megatron.core.pipeline_parallel.utils import (
     is_pp_first_stage,
@@ -49,6 +50,7 @@ from megatron.core.utils import (
 )
 from megatron.training import get_timers
 from megatron.training.datasets.utils import get_dataset_input_length
+from megatron.training.distillation.utils import prepare_cached_logits_batch
 from megatron.training.global_vars import get_run_config
 from megatron.training.models.hybrid import HybridModelConfig
 from megatron.training.training import update_seqlen_stats_from_cu_seqlens
@@ -64,17 +66,23 @@ _BATCH_KEYS = (
     "local_cp_size",
     "loss_mask",
     "max_seqlen",
+    "padding_mask",
     "position_ids",
     "tokens",
 )
 
 
 def get_batch(
-    data_iterator: Iterator | None, *, pg_collection: ProcessGroupCollection, vp_stage: int | None
+    data_iterator: Iterator | None,
+    *,
+    pg_collection: ProcessGroupCollection,
+    vp_stage: int | None,
+    required_cp_layouts=None,
 ) -> ContextParallelBatch:
     """Read on TP rank zero, broadcast required fields, and prepare Core's CP views."""
     cfg = get_run_config()
     config = cfg.model.transformer
+    boundary_layout = get_cp_boundary_layout(config)
     use_mtp = mtp_on_this_rank(
         layout=config.pipeline_model_parallel_layout,
         mtp_num_layers=config.mtp_num_layers,
@@ -93,6 +101,7 @@ def get_batch(
             pg_collection=pg_collection,
             config=config,
             return_context_parallel_batch=True,
+            required_cp_layouts=required_cp_layouts,
         )
 
     assert not config.dynamic_context_parallel
@@ -102,7 +111,7 @@ def get_batch(
     has_cu_seqlens = cfg.data.has_cu_seqlens()
     if not is_first and not is_last and not use_mtp and not has_cu_seqlens:
         return ContextParallelBatch.from_single_layout(
-            config.linear_cp_layout, dict.fromkeys(_BATCH_KEYS), None
+            boundary_layout, dict.fromkeys(_BATCH_KEYS), None
         )
 
     cp_size = pg_collection.cp.size()
@@ -139,15 +148,17 @@ def get_batch(
     # needs the full positions; omit them from the generic sequence-dimension sharder.
     full_positions = batch.pop("position_ids", None) if keep_full_positions else None
     additional_layouts = set()
-    if cp_size > 1 and config.linear_cp_layout != config.attention_cp_layout:
-        additional_layouts.add(config.attention_cp_layout)
+    if required_cp_layouts is not None:
+        additional_layouts.update(required_cp_layouts)
+    elif cp_size > 1:
+        additional_layouts.update((config.linear_attention_cp_layout, config.attention_cp_layout))
+    additional_layouts.discard(boundary_layout)
     cp_batch = get_batches_on_this_cp_rank(
         batch,
-        boundary_layout=config.linear_cp_layout,
+        boundary_layout=boundary_layout,
         dynamic_cp=False,
         cp_group=pg_collection.cp,
         additional_layouts=additional_layouts,
-        use_per_sequence_balancing=cfg.data.use_per_sequence_balancing(),
         sequence_parallel=config.sequence_parallel,
         tp_group=pg_collection.tp,
         tp_cp_group=pg_collection.tp_cp if config.sequence_parallel else None,
@@ -156,7 +167,7 @@ def get_batch(
     if full_positions is not None:
         for view in cp_batch.batches_by_layout.values():
             view["position_ids"] = full_positions
-    return cp_batch
+    return cp_batch.prepare_module_layouts()
 
 
 def masked_next_token_loss(
@@ -204,7 +215,17 @@ def forward_step(
     vp_stage = get_attr_wrapped_model(model, "vp_stage")
     timers("batch-generator", log_level=2).start()
     with stimer(bdata=True):
-        cp_batch = get_batch(data_iterator, pg_collection=pg_collection, vp_stage=vp_stage)
+        cp_batch = get_batch(
+            data_iterator,
+            pg_collection=pg_collection,
+            vp_stage=vp_stage,
+            required_cp_layouts=(
+                get_attr_wrapped_model(model, "cp_required_layouts")
+                if isinstance(cfg.model, HybridModelConfig)
+                else None
+            ),
+        )
+        prepare_cached_logits_batch(cp_batch, pg_collection=pg_collection)
         batch = cp_batch.get_batch()
         # The scheduler already supplies global totals. Otherwise each physical rank
         # counts a logical microbatch only once, not once per virtual model chunk.
