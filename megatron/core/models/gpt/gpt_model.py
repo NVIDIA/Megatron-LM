@@ -33,6 +33,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.tensor_observation import observe_tensor
 from megatron.core.tensor_parallel import gather_from_sequence_parallel_region
+from megatron.core.transformer.cuda_graphs import CaptureConstantCache
 from megatron.core.transformer.enums import InferenceCudaGraphScope, ModelType
 from megatron.core.transformer.module import GraphableMegatronModule
 from megatron.core.transformer.moe.paged_stash import paged_stash_init_chunk_handler
@@ -317,7 +318,7 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
             ), "mrope require mrope_section setting, but we got None from TransformerConfig"
 
         # Cache for RoPE tensors which do not change between iterations.
-        self.rotary_pos_emb_cache = {}
+        self.rotary_pos_emb_cache = CaptureConstantCache()
 
         # Transformer.
         self.decoder = TransformerBlock(
@@ -506,23 +507,16 @@ class GPTModel(LanguageModule, GraphableMegatronModule):
                     "Flash decode is only applicable to static batching."
                 )
                 # Flash decoding uses precomputed cos and sin for RoPE
+                max_seq_len = inference_context.max_sequence_length_for_model
                 if self.config.flash_decode:
-                    rotary_pos_cos, rotary_pos_sin = self.rotary_pos_emb_cache.setdefault(
-                        inference_context.max_sequence_length_for_model,
-                        self.rotary_pos_emb.get_cos_sin(
-                            inference_context.max_sequence_length_for_model
-                        ),
+                    rotary_pos_cos, rotary_pos_sin = self.rotary_pos_emb_cache.get(
+                        max_seq_len, compute=lambda: self.rotary_pos_emb.get_cos_sin(max_seq_len)
                     )
                 elif use_flash_infer_fused_rope:
                     assert not self.mtp_process, "MTP not tested with flashinfer_fused_rope"
-                    rotary_pos_cos_sin = self.rotary_pos_emb_cache.setdefault(
-                        inference_context.max_sequence_length_for_model,
-                        torch.cat(
-                            self.rotary_pos_emb.get_cos_sin(
-                                inference_context.max_sequence_length_for_model
-                            ),
-                            -1,
-                        ),
+                    rotary_pos_cos_sin = self.rotary_pos_emb_cache.get(
+                        max_seq_len,
+                        compute=lambda: torch.cat(self.rotary_pos_emb.get_cos_sin(max_seq_len), -1),
                     )
             else:
                 rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
