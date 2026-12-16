@@ -95,14 +95,14 @@ from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
-    CPU_WORLD_SKIP,
+    SINGLE_PROCESS_SKIP,
     CallRecorder,
     cpu_current_device,
     isolate_fused_dispatch,
     patch_cpu_rotary,
 )
 
-pytestmark = [pytest.mark.unit, CPU_WORLD_SKIP]
+pytestmark = [pytest.mark.unit, SINGLE_PROCESS_SKIP]
 
 HIDDEN = 64
 STREAMS = 4

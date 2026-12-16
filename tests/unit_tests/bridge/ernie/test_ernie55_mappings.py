@@ -78,6 +78,7 @@ from megatron.core.transformer.moe import moe_layer as mcore_moe_layer  # noqa: 
 from tests.unit_tests.bridge.ernie.ernie55_cp_harness import run_cases  # noqa: E402
 from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
     FP8_QUANTIZATION,
+    SINGLE_PROCESS_SKIP,
     cpu_current_device,
     fp8_quantize,
     fp8_reference,
@@ -92,7 +93,7 @@ from tests.unit_tests.bridge.ernie.test_ernie55_mhc_mtp import (  # noqa: E402, 
 )
 from tests.unit_tests.bridge.ernie.test_ernie55_moe import _DuplicatedLinear  # noqa: E402
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, SINGLE_PROCESS_SKIP]
 
 _FIXTURES = Path(__file__).parent / "fixtures"
 _PROXY_CONFIG = json.loads((_FIXTURES / "ernie55_proxy_config.json").read_text())

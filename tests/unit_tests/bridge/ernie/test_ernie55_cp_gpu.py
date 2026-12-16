@@ -17,10 +17,10 @@
 
 """GPU tests of ERNIE 5.5 context parallelism on one node: CP = 4 against CP = 1, fused kernels.
 
-Needs four GPUs (SM90+), Transformer Engine, ``fast_hadamard_transform``, FlashMLA, the cuDNN frontend
-DSA kernels with per-segment query offsets (>= 1.26), CuTe DSL, and a Megatron-Core dev build with the
-CP partition converter and the DSv4 ``_post_o_group_proj`` hook (dev f78809f6d or later). Launch on all four
-ranks::
+Needs four GPUs (SM90+), Transformer Engine, ``fast_hadamard_transform``, FlashMLA with a kernel for the
+GPU (a probe launches it in each layer's format), the cuDNN frontend DSA kernels with per-segment query
+offsets (>= 1.26), CuTe DSL, and a Megatron-Core dev build with the CP partition converter and the DSv4
+``_post_o_group_proj`` hook (dev f78809f6d or later). Launch on all four ranks::
 
     ERNIE55_GPU_STRICT=1 uv run python -m torch.distributed.run --nproc-per-node 4 -m pytest -rA \\
         -o log_cli=true -o log_cli_level=INFO tests/unit_tests/bridge/ernie/test_ernie55_cp_gpu.py
@@ -76,6 +76,8 @@ import os
 
 import pytest
 import torch
+
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import consume_pending_cuda_error
 
 logger = logging.getLogger(__name__)
 
@@ -209,6 +211,28 @@ def _cudnn_frontend_version(cudnn) -> tuple[int, ...] | None:
     return _version_tuple(version) or None
 
 
+def _flash_mla_launch_error(d_qk: int, d_v: int, topk: int) -> str | None:
+    """Launch FlashMLA once in a layer's format: an import can succeed on a GPU the cubins were not built for."""
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+        fused_sparse_attention,
+    )
+
+    generator = torch.Generator(device=_device()).manual_seed(0)
+    query = torch.randn(4, 64, d_qk, device=_device(), generator=generator).to(torch.bfloat16)
+    kv = torch.randn(8, d_qk, device=_device(), generator=generator).to(torch.bfloat16)
+    indices = torch.full((4, topk), -1, dtype=torch.int32, device=_device())
+    indices[:, 0] = 0
+    try:
+        fused_sparse_attention._csa_fwd_flash_mla(
+            query, kv, indices, d_qk**-0.5, d_v=d_v, attn_sink=torch.zeros(64, device=_device())
+        )
+        torch.cuda.synchronize()
+    except Exception as error:
+        consume_pending_cuda_error(_device())
+        return f"{type(error).__name__}: {error}"
+    return None
+
+
 @functools.lru_cache(maxsize=None)
 def _missing_dependencies() -> tuple[str, ...]:
     missing = []
@@ -282,6 +306,12 @@ def _missing_dependencies() -> tuple[str, ...]:
         missing.append("Megatron-Core's DSv4 _post_o_group_proj hook (dev f78809f6d or later)")
     if context_parallel.load_cp_layout_api() is None:
         missing.append("Megatron-Core's CP partition converter (dev)")
+    if not missing:
+        # Every rank probes its own GPU; the four GPUs of one node give every rank the same answer.
+        for label, d_qk, d_v, topk in (("H", 512, 512, 128), ("D", 576, 512, 2048)):
+            error = _flash_mla_launch_error(d_qk, d_v, topk)
+            if error is not None:
+                missing.append(f"a FlashMLA kernel for the {label} layer on this GPU ({error})")
     return tuple(missing)
 
 
@@ -303,11 +333,10 @@ def cp4(tmp_path_factory):
     from megatron.core import parallel_state
     from megatron.core.process_groups_config import ProcessGroupCollection
 
-    created_group = False
     if not dist.is_initialized():
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         dist.init_process_group(backend="nccl")
-        created_group = True
+    # The default group stays in place: creating it again in the same worker reuses stale NCCL ids.
     if parallel_state.model_parallel_is_initialized():
         parallel_state.destroy_model_parallel()
     parallel_state.initialize_model_parallel(
@@ -322,8 +351,6 @@ def cp4(tmp_path_factory):
         cp1=ProcessGroupCollection(tp=tp, cp=singletons[rank]),
     )
     parallel_state.destroy_model_parallel()
-    if created_group:
-        dist.destroy_process_group()
 
 
 @pytest.fixture(autouse=True)

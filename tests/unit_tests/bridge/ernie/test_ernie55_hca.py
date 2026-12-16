@@ -95,14 +95,14 @@ from megatron.core.transformer.experimental_attention_variant import (
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import build_module
 from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
-    CPU_WORLD_SKIP,
+    SINGLE_PROCESS_SKIP,
     cpu_current_device,
     patch_cpu_rotary,
 )
 
 logger = logging.getLogger(__name__)
 
-pytestmark = [pytest.mark.unit, CPU_WORLD_SKIP]
+pytestmark = [pytest.mark.unit, SINGLE_PROCESS_SKIP]
 
 # H-layer geometry (a scaled-down ERNIE 5.5 H layer: heads x HEAD_DIM latent, ROPE positional channels).
 HIDDEN = 64

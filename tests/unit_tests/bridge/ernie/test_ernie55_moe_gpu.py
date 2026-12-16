@@ -121,11 +121,10 @@ def ep4():
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 
-    created_group = False
     if not dist.is_initialized():
         torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         dist.init_process_group(backend="nccl")
-        created_group = True
+    # The default group stays in place: creating it again in the same worker reuses stale NCCL ids.
     if dist.get_world_size() != EP:
         pytest.skip(f"the ERNIE 5.5 MoE GPU test runs on exactly {EP} ranks")
     if parallel_state.model_parallel_is_initialized():
@@ -140,8 +139,6 @@ def ep4():
     yield ProcessGroupCollection.use_mpu_process_groups()
     torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.allow_tf32 = tf32
     parallel_state.destroy_model_parallel()
-    if created_group:
-        dist.destroy_process_group()
 
 
 @pytest.fixture(autouse=True)
@@ -485,7 +482,22 @@ def _situ_contract(z: torch.Tensor, beta: float, linear_beta: float | None) -> t
     return (gate * up).to(z.dtype)
 
 
-def test_situ_kernels_follow_the_fp32_single_rounding_contract():
+@pytest.fixture
+def fresh_compile_cache():
+    """Empty TorchDynamo's caches before and after the test.
+
+    Other tests call Megatron-Core's ``situ_glu`` with many input signatures (devices, ranks, scales) and can
+    exhaust Dynamo's recompile limit, after which new signatures run eagerly; the contract test checks the
+    compiled kernel.
+    """
+    torch._dynamo.reset()
+    try:
+        yield
+    finally:
+        torch._dynamo.reset()
+
+
+def test_situ_kernels_follow_the_fp32_single_rounding_contract(fresh_compile_cache):
     """Megatron-Core's SiTU-GLU kernels on this GPU against the reference contract (fp32, one rounding).
 
     The dense and shared MLPs run ``situ_glu`` (``bias_activation_fusion=False``) or the fused

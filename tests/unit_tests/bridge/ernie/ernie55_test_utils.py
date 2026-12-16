@@ -30,36 +30,39 @@ import torch
 
 _REAL_CURRENT_DEVICE = torch.cuda.current_device
 
-# Test modules whose fixtures build ERNIE 5.5 layers on CPU in a single-process gloo world.
-CPU_WORLD_MODULES = (
+# Test modules written for a single process: they build ERNIE 5.5 layers on CPU in a single-process gloo world, or
+# check the files that an HF checkpoint save writes.
+SINGLE_PROCESS_MODULES = (
     "test_ernie55_hca.py",
     "test_ernie55_latent_mqa.py",
+    "test_ernie55_mappings.py",
     "test_ernie55_mhc_mtp.py",
     "test_ernie55_moe.py",
     "test_ernie55_multimax.py",
 )
-# Set by test_ernie55_cpu_world.py for the single-process pytest it runs those modules in.
-CPU_WORLD_ENV = "ERNIE55_CPU_WORLD"
+# Set by test_ernie55_single_process.py for the single-process pytest it runs those modules in.
+SINGLE_PROCESS_ENV = "ERNIE55_SINGLE_PROCESS"
 
 
-def cpu_world_runs_here() -> bool:
-    """Whether the CPU-world test modules (:data:`CPU_WORLD_MODULES`) run in this process.
+def single_process_runs_here() -> bool:
+    """Whether the single-process test modules (:data:`SINGLE_PROCESS_MODULES`) run in this process.
 
-    Their fixtures create a single-process gloo world when no default process group exists; their CPU
-    collectives and checkpoints need one. Under a ``torch.distributed`` launch, as Megatron-LM's CI runs the unit
-    tests, the ranks share a world, and on a GPU host the GPU tests leave an NCCL-only default process group in
-    place (NCCL cannot be set up twice in one process). Neither can run these modules, so they then skip, and
-    ``test_ernie55_cpu_world.py`` runs them in a separate single-process pytest.
+    Their fixtures create a single-process gloo world when no default process group exists; their CPU collectives
+    and checkpoints need one, and their HF checkpoint saves write files only on global rank 0 of a distributed
+    world. Under a ``torch.distributed`` launch, as Megatron-LM's CI runs the unit tests, the ranks share a world,
+    and on a GPU host the GPU tests leave an NCCL-only default process group in place (NCCL cannot be set up twice
+    in one process). These modules then skip, and ``test_ernie55_single_process.py`` runs them in a separate
+    single-process pytest.
     """
-    if os.environ.get(CPU_WORLD_ENV) == "1":
+    if os.environ.get(SINGLE_PROCESS_ENV) == "1":
         return True
     launched = "TORCHELASTIC_RUN_ID" in os.environ or int(os.environ.get("WORLD_SIZE", "1")) > 1
     return not launched and not torch.cuda.is_available()
 
 
-CPU_WORLD_SKIP = pytest.mark.skipif(
-    not cpu_world_runs_here(),
-    reason="runs in a single-process pytest of its own (test_ernie55_cpu_world.py)",
+SINGLE_PROCESS_SKIP = pytest.mark.skipif(
+    not single_process_runs_here(),
+    reason="runs in a single-process pytest of its own (test_ernie55_single_process.py)",
 )
 
 
