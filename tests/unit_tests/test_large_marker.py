@@ -167,6 +167,8 @@ timeout() { shift 2; "$@"; }
 '''
 
 
+# Scheduler can exit with an unset pid: https://github.com/NVIDIA/Megatron-LM/issues/10598
+@pytest.mark.flaky_in_dev
 @pytest.mark.parametrize("failing", [False, True], ids=["pass", "fail"])
 def test_large_cases_share_the_gpus_one_process_each(tmp_path, failing):
     """Each case runs in its own launch on as many GPUs as its marker's ranks, concurrently

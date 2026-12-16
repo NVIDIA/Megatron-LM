@@ -23,7 +23,6 @@ from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor, ensur
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
-from megatron.core.transformer.moe.ep_invariant_combine import tree_combine_forward
 from megatron.core.utils import null_decorator
 
 try:
@@ -143,9 +142,9 @@ def _swiglu_with_probs_kernel(
                     up = tl.load(input_ptr + row_i64 * two_n + ffn_size + cols, mask=mask).to(
                         tl.float32
                     )
-                    # Match training's fused SiLU instruction order. Multiplying
-                    # by sigmoid can round differently before MXFP8 quantization.
-                    value = (gate / (1.0 + libdevice.exp(-gate))) * up * prob
+                    # Compute SiLU exactly the way training's Triton SwiGLU does,
+                    # so the results match bit for bit.
+                    value = gate * tl.sigmoid(gate) * up * prob
                     tl.store(
                         output_ptr + row_i64 * ffn_size + cols, value.to(tl.bfloat16), mask=mask
                     )
@@ -191,17 +190,12 @@ def swiglu_with_probs(
 def _weighted_silu_mul_bounded_kernel(
     in_ptr0, in_ptr1, out_ptr0, bound_ptr, xnumel, HALF_N: tl.constexpr, XBLOCK: tl.constexpr
 ):
-    """Device-bounded weighted SwiGLU with training-parity rounding.
+    """Weighted SwiGLU that matches training bit for bit.
 
-    The per-element instruction sequence is copied VERBATIM from Inductor's
-    emitted Triton for the training fused weighted-swiglu
-    (bf16 -> fp32 silu(gate) * up * prob -> bf16, single final rounding), so a
-    token's activation bits match the training forward exactly. Elementwise
-    kernels have no cross-element reduction, so only the per-element sequence
-    determines bits; the schedule below is a persistent 1D grid (static launch,
-    CUDA-graph-safe) striding while xoffset < a DEVICE element bound
-    (= valid_tokens * topk * HALF_N — the live prefix of the flat token-major
-    layout). Rows beyond the bound are neither read nor written.
+    Each element is computed the same way as training's Triton SwiGLU:
+    gate * sigmoid(gate) * up * prob in fp32, rounded once to bf16. The kernel
+    only touches the valid prefix of the buffer (valid_tokens * topk * HALF_N
+    elements, read from the device), so it is safe inside a CUDA graph.
     """
     xbound = tl.load(bound_ptr)
     num_progs = tl.num_programs(0)
@@ -211,21 +205,10 @@ def _weighted_silu_mul_bounded_kernel(
         xmask = (xindex < xbound) & (xindex < xnumel)
         x0 = xindex % HALF_N
         x1 = xindex // HALF_N
-        tmp0 = tl.load(in_ptr0 + (x0 + 2 * HALF_N * x1), xmask).to(tl.float32)
-        tmp8 = tl.load(in_ptr0 + (HALF_N + x0 + 2 * HALF_N * x1), xmask).to(tl.float32)
-        tmp11 = tl.load(in_ptr1 + (x1), xmask, eviction_policy='evict_last')
-        tmp1 = tmp0.to(tl.float32)
-        tmp2 = -tmp1
-        tmp3 = libdevice.exp(tmp2)
-        tmp4 = tl.full([1], 1.0, tl.float32)
-        tmp5 = tmp3 + tmp4
-        tmp6 = tmp1 / tmp5
-        tmp7 = tmp6.to(tl.float32)
-        tmp9 = tmp7 * tmp8
-        tmp10 = tmp9.to(tl.float32)
-        tmp12 = tmp10 * tmp11
-        tmp13 = tmp12.to(tl.float32)
-        tl.store(out_ptr0 + xindex, tmp13, xmask)
+        gate = tl.load(in_ptr0 + (x0 + 2 * HALF_N * x1), xmask).to(tl.float32)
+        up = tl.load(in_ptr0 + (HALF_N + x0 + 2 * HALF_N * x1), xmask).to(tl.float32)
+        prob = tl.load(in_ptr1 + (x1), xmask, eviction_policy='evict_last')
+        tl.store(out_ptr0 + xindex, gate * tl.sigmoid(gate) * up * prob, xmask)
         xoffset += num_progs * XBLOCK
 
 
@@ -571,84 +554,3 @@ def ordered_reduce_scatter_v(
         num_warps=num_warps,
     )
     return output_tensor
-
-
-@triton.jit
-def _unpermute_tokens_in_expert_order_kernel(
-    expert_out_ptr,  # [output_size, hidden_dim] bf16 expert outputs
-    inverse_map_ptr,  # [num_tokens, num_local_experts] permuted row or -1
-    valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens
-    output_ptr,  # [num_tokens, hidden_dim] fp32 output buffer
-    hidden_dim,
-    num_tokens,
-    num_local_experts: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    NUM_PROGRAMS: tl.constexpr,
-):
-    """Token-local batch-invariant unpermute.
-
-    Each program owns a strided set of output tokens and one hidden tile. Contributions
-    are accumulated by increasing local expert id, avoiding atomic-add order, in fp64
-    and rounded once to the fp32 rank partial, as training's batch-invariant
-    unpermute does. An fp32 accumulator drops small contributions next to a large one.
-    The fixed grid walks only the valid tokens (read on device), so the work scales with
-    the live tokens rather than the worst-case buffer while staying CUDA-graph safe.
-    """
-    pid = tl.program_id(0)
-    block_h = tl.program_id(1)
-    valid_tokens = tl.load(valid_tokens_ptr)
-    offsets = block_h * BLOCK_H + tl.arange(0, BLOCK_H)
-    mask_h = offsets < hidden_dim
-
-    for tok in tl.range(pid, tl.minimum(valid_tokens, num_tokens), NUM_PROGRAMS):
-        tok_i64 = tok.to(tl.int64)
-        acc = tl.zeros([BLOCK_H], dtype=tl.float64)
-        for lid in tl.range(0, num_local_experts):
-            pos = tl.load(inverse_map_ptr + tok_i64 * num_local_experts + lid)
-            if pos >= 0:
-                pos_i64 = pos.to(tl.int64)
-                vals = tl.load(expert_out_ptr + pos_i64 * hidden_dim + offsets, mask=mask_h).to(
-                    tl.float64
-                )
-                acc += vals
-        tl.store(output_ptr + tok_i64 * hidden_dim + offsets, acc.to(tl.float32), mask=mask_h)
-
-
-def unpermute_tokens_in_expert_order(
-    expert_output: torch.Tensor,
-    inverse_map: torch.Tensor,
-    valid_tokens: torch.Tensor,
-    out: Optional[torch.Tensor],
-    ep_invariant_leaves: Optional[int] = None,
-) -> torch.Tensor:
-    """Reduce local expert contributions token-by-token in fixed expert order.
-
-    ``ep_invariant_leaves`` (``moe_ep_invariant_combine``): sum each token over this
-    rank's subtree of the EP-invariant combine tree, which has that many leaves over
-    the local experts (``ep_invariant_combine``), to an fp32 rank partial. At EP 1 that
-    is the final row; at larger EP the reduce-scatter finishes the tree.
-    """
-    if ep_invariant_leaves is not None:
-        return tree_combine_forward(
-            expert_output, inverse_map, ep_invariant_leaves, valid_tokens=valid_tokens, out=out
-        )
-    _, hidden_dim = expert_output.shape
-    num_tokens, num_local_experts = inverse_map.shape
-    if out is None:
-        out = torch.empty(num_tokens, hidden_dim, dtype=torch.float32, device=expert_output.device)
-
-    BLOCK_H = min(triton.next_power_of_2(hidden_dim), 1024)
-    num_programs = max(1, min(num_tokens, 1024))
-    grid = (num_programs, triton.cdiv(hidden_dim, BLOCK_H))
-    _unpermute_tokens_in_expert_order_kernel[grid](
-        expert_output,
-        inverse_map,
-        valid_tokens,
-        out,
-        hidden_dim,
-        num_tokens,
-        num_local_experts,
-        BLOCK_H=BLOCK_H,
-        NUM_PROGRAMS=num_programs,
-    )
-    return out

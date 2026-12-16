@@ -6,6 +6,7 @@ recipe, the other linears run in MXFP8 and may keep MXFP8 parameters."""
 
 import copy
 import pathlib
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -480,22 +481,42 @@ class TestFusedPathsApplyQuantRecipe:
         with pytest.raises(ValueError, match="same precision override"):
             TEFusedMLP.forward(module, torch.ones(2))
 
-    def test_fused_shared_expert_rejects_override(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("fc1_override", "fc2_override"),
+        [("mxfp8", "mxfp8"), ("bf16", "bf16"), (None, None), ("mxfp8", None)],
+        ids=["mxfp8", "bf16", "inherit", "mismatch"],
+    )
+    def test_fused_shared_expert_applies_matching_overrides(
+        self, monkeypatch, entered, fc1_override, fc2_override
+    ):
         import megatron.core.transformer.moe.shared_experts as shared_experts
 
         monkeypatch.setattr(
-            shared_experts,
-            "_get_fp8_autocast_recipe_for_quant_params",
-            lambda qparams, training: qparams,
+            shared_experts.te.pytorch, "fp8_autocast", lambda enabled, fp8_recipe: nullcontext()
         )
+
+        def fused_impl(x, *args):
+            entered.append("impl")
+            return x
+
         module = SimpleNamespace(
-            _fused_grouped_swiglu_recipe=None,
-            linear_fc1=self._linear("mxfp8"),
-            linear_fc2=self._linear("mxfp8"),
-            config=SimpleNamespace(fp8=None, fp4="e2m1"),
+            _fused_grouped_swiglu_ops=(fused_impl,),
+            _fused_grouped_swiglu_tokens_per_expert={},
+            _fused_grouped_swiglu_unit_scale=None,
+            _get_fused_grouped_swiglu_recipe=lambda: "nvfp4",
+            linear_fc1=self._linear(fc1_override),
+            linear_fc2=self._linear(fc2_override),
         )
-        with pytest.raises(ValueError, match="does not support a quant_recipe precision override"):
-            shared_experts.FusedSharedExpertMLP._get_fused_grouped_swiglu_recipe(module)
+        x = torch.ones(2, 128, 4)
+        forward = shared_experts.FusedSharedExpertMLP._fused_grouped_swiglu_no_comm
+        if fc1_override != fc2_override:
+            with pytest.raises(ValueError, match="same precision override"):
+                forward(module, x)
+            assert entered == []
+        else:
+            torch.testing.assert_close(forward(module, x), x)
+            expected = ["impl"] if fc1_override is None else [fc1_override, "impl", None]
+            assert entered == expected
 
 
 @pytest.mark.launch_on_gb200
