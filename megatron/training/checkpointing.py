@@ -1705,7 +1705,6 @@ def _save_hf_adapter_weights(cfg, bridge, model: list, iter_dir: str, hf_source:
         or getattr(bridge.hf_pretrained, 'name_or_path', '')
     )
     if rank == 0:
-        ensure_directory_exists(iter_dir, check_parent=False)
         logger.info('Saving HuggingFace PEFT adapter to %s', iter_dir)
     start = time()
     bridge.save_hf_adapter(

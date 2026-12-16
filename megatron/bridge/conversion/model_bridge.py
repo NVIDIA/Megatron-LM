@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # Adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/53c20f81cb575f19af34ff0ae1749fb13b07999b/src/megatron/bridge/models/conversion/model_bridge.py
+# PEFT export adapted from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/11e361527de041f292f7cb9e97c191bb063bf87d/src/megatron/bridge/models/conversion/model_bridge.py
 # Source license: Apache-2.0.
 # Follow-up fixes from https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/b57951ad292e43209f1cc7d4b5500768365a20ac/src/megatron/bridge/models/conversion/model_bridge.py
 
@@ -1980,6 +1981,7 @@ class MegatronModelBridge(
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
+        merge_adapter_weights: bool = True,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple | None]:
         """Export weights and emit ``None`` after each conversion task.
 
@@ -2063,6 +2065,14 @@ class MegatronModelBridge(
                 "policy can be recorded at task-build time."
             )
 
+        # Discover adapters before filtering by PP stage so all ranks participate.
+        adapter_tasks_by_base = {}
+        if merge_adapter_weights and any(
+            ".to_wrap.weight" in task.global_param_name for task in conversion_tasks
+        ):
+            adapter_tasks_by_base = self.build_adapter_conversion_tasks(unwrapped_model_list)
+        materialized_adapters = {}
+
         if current_pp_stage_only:
             # Keep the globally deterministic task construction above, but only
             # execute tasks whose parameter is physically present on this PP
@@ -2129,12 +2139,29 @@ class MegatronModelBridge(
                 megatron_weights = None
                 megatron_module = None
 
+            base_prefix, wrapped, _ = task.global_param_name.partition(".to_wrap.weight")
+            adapter_tasks = adapter_tasks_by_base.get(base_prefix) if wrapped else None
+            grouped_export = getattr(task.mapping, "is_grouped_export", False)
+            if grouped_export and adapter_tasks and megatron_weights is not None:
+                # Packed HF mappings can transpose and interleave the base weights.
+                # Merge each local expert in its native layout before those transforms.
+                megatron_weights = self._merge_grouped_export_adapter_weights(
+                    task, megatron_weights, adapter_tasks
+                )
             with _mapping_export_context():
                 converted_weights_dict = task.mapping.megatron_to_hf(
                     megatron_weights, megatron_module
                 )
+                if adapter_tasks and not grouped_export:
+                    if base_prefix not in materialized_adapters:
+                        materialized_adapters[base_prefix] = self.materialize_adapter_weights(
+                            adapter_tasks
+                        )
+                    converted_weights_dict = self._merge_lora_adapter_weights(
+                        megatron_model, converted_weights_dict, materialized_adapters[base_prefix]
+                    )
             # --- Grouped export path: accumulate per-expert weights, yield when complete ---
-            if getattr(task.mapping, "is_grouped_export", False):
+            if grouped_export:
                 if cpu and task.export_hook is None:
                     # Stage expert slices on CPU before buffering a full layer.
                     converted_weights_dict = {
@@ -2186,6 +2213,9 @@ class MegatronModelBridge(
                 tied_output_hf_name = self._get_tied_output_hf_name(task, tied_mapping_registry)
 
             for hf_name, tensor in converted_weights_dict.items():
+                if wrapped and not merge_adapter_weights:
+                    prefix, dot, suffix = hf_name.rpartition(".")
+                    hf_name = f"{prefix}.base_layer.{suffix}" if dot else f"{hf_name}.base_layer"
                 if tied_output_hf_name is not None and hf_name == task.mapping.hf_param:
                     emit_output_weight = isinstance(hf_pretrained, PretrainedConfig)
                     if hasattr(hf_pretrained, "state") and hasattr(hf_pretrained.state, "source"):
@@ -2237,6 +2267,7 @@ class MegatronModelBridge(
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
+        merge_adapter_weights: bool = True,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
         """Export Megatron weights as the existing flat HuggingFace stream."""
         for event in self._stream_weight_events_megatron_to_hf(
@@ -2245,6 +2276,7 @@ class MegatronModelBridge(
             cpu=cpu,
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
+            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
             weight_dtype=weight_dtype,
             with_megatron_names=with_megatron_names,
             current_pp_stage_only=current_pp_stage_only,
@@ -2673,7 +2705,9 @@ class MegatronModelBridge(
         hf_key_set = set(hf_keys) if hf_keys is not None else None
 
         for global_name in global_param_names:
-            mapping = mapping_registry.megatron_to_hf_lookup(global_name)
+            mapping = mapping_registry.megatron_to_hf_lookup(
+                self._get_lora_unwrapped_name(global_name)
+            )
             if mapping is None:
                 missing_mappings.append(global_name)
                 continue
@@ -3002,6 +3036,7 @@ def stream_weights_megatron_to_hf(
     show_progress: bool = True,
     conversion_tasks: Optional[List[WeightConversionTask]] = None,
     current_pp_stage_only: bool = False,
+    merge_adapter_weights: bool = True,
 ) -> Iterable[HFWeightTuple]:
     """Bridge Megatron model state to HuggingFace format."""
     ...
@@ -3072,6 +3107,7 @@ def register_bridge_implementation(
         show_progress: bool = True,
         conversion_tasks: Optional[List[WeightConversionTask]] = None,
         current_pp_stage_only: bool = False,
+        merge_adapter_weights: bool = True,
     ) -> Iterable[HFWeightTuple]:
         bridge = bridge_class()
 
@@ -3087,6 +3123,7 @@ def register_bridge_implementation(
             cpu=cpu,
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
+            **({"merge_adapter_weights": False} if not merge_adapter_weights else {}),
             **({"current_pp_stage_only": True} if current_pp_stage_only else {}),
         )
 

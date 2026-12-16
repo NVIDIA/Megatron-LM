@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from megatron.bridge.conversion.model_bridge import HFWeightTuple
@@ -10,7 +11,7 @@ from megatron.bridge.conversion.peft_bridge import (
     convert_adapter_weights_to_peft_state,
     infer_rank_pattern_from_adapter_weights,
 )
-from megatron.training.ckpt.hf_export import hf_weights_dir, resolve_hf_source
+from megatron.training.checkpointing import _hf_weights_dir, _resolve_hf_source
 from megatron.training.peft.config import LoRAConfig
 
 
@@ -24,11 +25,11 @@ def _cfg(hf_source_path=None, hf_model_id=None, tokenizer_model=None):
 
 
 def test_resolve_hf_source_precedence():
-    assert resolve_hf_source(_cfg("explicit", "recorded", "tok")) == "explicit"
-    assert resolve_hf_source(_cfg(None, "recorded", "tok")) == "recorded"
-    assert resolve_hf_source(_cfg(None, None, "tok")) == "tok"
-    assert resolve_hf_source(_cfg()) is None
-    assert hf_weights_dir("/ckpt/iter_0000010") == "/ckpt/iter_0000010/hf"
+    assert _resolve_hf_source(_cfg("explicit", "recorded", "tok")) == "explicit"
+    assert _resolve_hf_source(_cfg(None, "recorded", "tok")) == "recorded"
+    assert _resolve_hf_source(_cfg(None, None, "tok")) == "tok"
+    assert _resolve_hf_source(_cfg()) is None
+    assert _hf_weights_dir("/ckpt/iter_0000010") == "/ckpt/iter_0000010/hf"
 
 
 def test_adapter_weights_convert_to_peft_layout():
@@ -56,3 +57,199 @@ def test_adapter_weights_convert_to_peft_layout():
     assert (config["r"], config["lora_alpha"]) == (8, 16.0)
     assert config["base_model_name_or_path"] == "org/base"
     assert config["use_dora"] is False
+
+
+def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config):
+    """The checkpoint export recovers both factors; merged export applies alpha/r * B @ A."""
+    from safetensors.torch import load_file
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from megatron.bridge.conversion.auto_bridge import AutoBridge
+    from megatron.bridge.conversion.checkpoint import _model_state_dict
+    from megatron.core import dist_checkpointing
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
+    from megatron.training.checkpointing import apply_peft_adapter_filter_to_state_dict
+    from megatron.training.peft.transform import apply_lora
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size != 1:
+        pytest.skip("Single-rank checkpoint conversion")
+    Utils.initialize_model_parallel()
+    try:
+        model_parallel_cuda_manual_seed(41)
+        base = LlamaForCausalLM(
+            LlamaConfig(
+                hidden_size=32,
+                intermediate_size=64,
+                vocab_size=128,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+            )
+        )
+        base.save_pretrained(tmp_path / "base")
+        bridge = AutoBridge.from_hf_pretrained(tmp_path / "base")
+        config = bridge.get_model_config()
+        config.peft = LoRAConfig(dim=4, alpha=8, target_modules=["linear_proj"])
+        models = bridge.get_model(config, wrap_with_ddp=False)
+        apply_lora(
+            models, config.peft, pg_collection=ProcessGroupCollection.use_mpu_process_groups()
+        )
+        adapter = models[0].decoder.layers[0].self_attention.linear_proj.adapter
+        with torch.no_grad():
+            for matrix in (adapter.linear_in.weight, adapter.linear_out.weight):
+                matrix.copy_(torch.arange(matrix.numel()).view_as(matrix) / 128)
+        a = adapter.linear_in.weight.detach().float().cpu()
+        b = adapter.linear_out.weight.detach().float().cpu()
+        hf_name = "model.layers.0.self_attn.o_proj"
+        merged = dict(bridge.export_hf_weights(models, cpu=True, merge_adapter_weights=True))
+        base_weight = base.model.layers[0].self_attn.o_proj.weight.detach()
+        torch.testing.assert_close(merged[hf_name + ".weight"].float(), base_weight + 2 * b @ a)
+
+        checkpoint = tmp_path / "checkpoint"
+        checkpoint.mkdir()
+        dist_checkpointing.save(
+            apply_peft_adapter_filter_to_state_dict(
+                _model_state_dict(models), lambda name: ".adapter." in name
+            ),
+            str(checkpoint),
+        )
+        run_config.model = config
+        run_config.to_yaml(str(checkpoint / "run_config.yaml"))
+        bridge.export_adapter_ckpt(checkpoint, tmp_path / "hf", show_progress=False)
+        saved = load_file(tmp_path / "hf" / "adapter_model.safetensors")
+        torch.testing.assert_close(saved[f"base_model.model.{hf_name}.lora_A.weight"].float(), a)
+        torch.testing.assert_close(saved[f"base_model.model.{hf_name}.lora_B.weight"].float(), b)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("layout", ["shared", "per_expert", "shared_outer"])
+def test_grouped_expert_adapter_export(layout, tmp_path_dist_ckpt, request):
+    """Each HF projection gets the A/B factors for its own global expert."""
+    from safetensors.torch import load_file
+    from torch import nn
+    from transformers import DeepseekV3Config
+
+    from megatron.bridge.conversion.auto_bridge import AutoBridge
+    from megatron.core.extensions.transformer_engine import (
+        TEColumnParallelGroupedLinear,
+        TERowParallelGroupedLinear,
+    )
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
+    from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.training.peft.transform import apply_lora
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size < 2:
+        pytest.skip("Requires two expert-parallel ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2, expert_tensor_parallel_size=1)
+    request.addfinalizer(Utils.destroy_model_parallel)
+    model_parallel_cuda_manual_seed(123)
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    model = nn.Module()
+    model.config = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=2,
+        num_moe_experts=4,
+        expert_model_parallel_size=2,
+        expert_tensor_parallel_size=1,
+        gated_linear_unit=True,
+    )
+    model.pg_collection = groups
+    model.decoder = nn.Module()
+    layer = nn.Module()
+    model.decoder.layers = nn.ModuleList([layer])
+    layer.mlp = nn.Module()
+    experts = layer.mlp.experts = nn.Module()
+    kwargs = dict(
+        config=model.config,
+        init_method=model.config.init_method,
+        bias=False,
+        skip_bias_add=True,
+        is_expert=True,
+        pg_collection=groups,
+    )
+    experts.linear_fc1 = TEColumnParallelGroupedLinear(2, 16, 32, **kwargs)
+    experts.linear_fc2 = TERowParallelGroupedLinear(2, 16, 16, **kwargs)
+    peft = LoRAConfig(
+        dim=8,
+        alpha=8,
+        lora_dtype=torch.bfloat16,
+        target_modules=["linear_fc1", "linear_fc2"],
+        share_expert_adapters=layout == "shared",
+        experts_shared_outer_loras=layout == "shared_outer",
+    )
+    apply_lora(model, peft, pg_collection=groups)
+    model.cuda()
+    for module in (experts.linear_fc1, experts.linear_fc2):
+        for linear in (module.adapter.linear_in, module.adapter.linear_out):
+            weight = linear.weight.detach()
+            if weight.ndim == 2:
+                weight.fill_(1 if layout == "shared_outer" else 1 + groups.ep.rank())
+            else:
+                for local_id, value in enumerate(weight):
+                    value.fill_(1 + 2 * groups.ep.rank() + local_id)
+
+    bridge = AutoBridge.from_hf_config(
+        DeepseekV3Config(
+            architectures=["DeepseekV3ForCausalLM"], num_hidden_layers=1, num_nextn_predict_layers=0
+        )
+    )
+    output = tmp_path_dist_ckpt / layout
+    bridge.save_hf_adapter(
+        [model], output, peft_config=peft, expand_shared_outer=True, show_progress=False
+    )
+    saved = load_file(output / "adapter_model.safetensors")
+    assert len(saved) == 24
+    for expert in range(4):
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            for factor in ("A", "B"):
+                key = f"base_model.model.model.layers.0.mlp.experts.{expert}.{projection}.lora_{factor}.weight"
+                outer = (projection == "down_proj") == (factor == "B")
+                value = 1 + expert
+                if layout == "shared":
+                    value = 1 + expert // 2
+                elif layout == "shared_outer" and outer:
+                    value = 1
+                assert torch.all(saved[key] == value), key
+
+    # Compare against the explicit matrix update for each expert (including the
+    # ones owned by the second EP rank), using the factors we actually saved.
+    base = dict(bridge.export_hf_weights([model], cpu=True, merge_adapter_weights=False))
+    merged = dict(bridge.export_hf_weights([model], cpu=True, merge_adapter_weights=True))
+    for name, tensor in merged.items():
+        target = name.removesuffix(".weight")
+        a = saved[f"base_model.model.{target}.lora_A.weight"].float()
+        b = saved[f"base_model.model.{target}.lora_B.weight"].float()
+        torch.testing.assert_close(
+            tensor.float(), base[target + ".base_layer.weight"].float() + b @ a
+        )
+
+    if layout == "per_expert":
+        # GPT-OSS packs all experts in one HF parameter. Each slice must get
+        # its own update even when the task gathers base weights from both ranks.
+        from transformers import GptOssConfig
+
+        packed = AutoBridge.from_hf_config(GptOssConfig(architectures=["GptOssForCausalLM"]))
+        base = dict(packed.export_hf_weights([model], cpu=True, merge_adapter_weights=False))
+        merged = dict(packed.export_hf_weights([model], cpu=True, merge_adapter_weights=True))
+        assert len(merged) == 2
+        for name, tensor in merged.items():
+            for expert in range(4):
+                delta = peft.dim * (1 + expert) ** 2
+                torch.testing.assert_close(tensor[expert], base[name][expert] + delta)
+
+    if layout == "shared":
+        # Rank zero cannot replace this directory with a JSON file. Its peers
+        # must see the same write error and leave the collective as well.
+        invalid_output = output / "invalid"
+        if torch.distributed.get_rank() == 0:
+            (invalid_output / "adapter_config.json").mkdir(parents=True)
+        with pytest.raises(
+            (IsADirectoryError, RuntimeError), match="(Is a directory|IsADirectoryError)"
+        ):
+            bridge.save_hf_adapter([model], invalid_output, peft_config=peft, show_progress=False)

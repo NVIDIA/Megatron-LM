@@ -647,7 +647,11 @@ class MegatronPeftBridge:
                     base_linear_is_parallel = False
                     requires_expert_splits = False
                 else:
-                    attrs = get_adapter_attributes_from_linear(to_wrap)
+                    attrs = get_adapter_attributes_from_linear(
+                        to_wrap,
+                        is_expert=is_expert_linear(local_base_prefix),
+                        pg_collection=adapter.pg_collection,
+                    )
                     input_is_parallel = attrs.input_is_parallel
                     base_linear_is_parallel = attrs.base_linear_is_parallel
                     requires_expert_splits = False
@@ -741,6 +745,13 @@ class MegatronPeftBridge:
             global_base_prefix, _, adapter_suffix = global_base_name.partition(".adapter")
             if excluded_prefixes and global_base_prefix.startswith(excluded_prefixes):
                 continue
+            if (
+                ".local_experts." in global_base_prefix
+                and parallel_state.get_expert_model_parallel_world_size() > 1
+            ):
+                raise NotImplementedError(
+                    "LoRA export with EP > 1 requires grouped experts; sequential experts are unsupported"
+                )
 
             adapter_key = None
             if adapter_suffix:
@@ -1509,64 +1520,26 @@ class MegatronPeftBridge:
     def _merge_grouped_export_adapter_weights(
         self,
         task: "WeightConversionTask",
-        converted_weights_dict: Dict[str, torch.Tensor],
-        adapter_weights: List[AdapterWeight],
-        num_moe_experts: int,
-    ) -> Dict[str, torch.Tensor]:
-        """Merge LoRA weights into a single grouped-expert export shard.
-
-        Grouped expert mappings bypass the standard export path and therefore
-        never reach `_merge_lora_adapter_weights`. Merge the current expert's
-        adapter slice into its per-expert tensor before the grouped export code
-        stacks all experts back together.
-        """
-
-        if not converted_weights_dict or not adapter_weights:
-            return converted_weights_dict
-
-        if len(adapter_weights) != 1 or adapter_weights[0].adapter_key is not None:
-            adapter_keys = [adapter_weight.adapter_key for adapter_weight in adapter_weights]
-            raise ValueError(
-                "Unsupported adapter configuration for grouped export weight merging "
-                f"for parameter '{task.global_param_name}': expected exactly one "
-                "non-canonical adapter with adapter_key=None, but got "
-                f"{len(adapter_weights)} adapter(s) with adapter keys {adapter_keys}."
-            )
-
+        base: torch.Tensor,
+        adapter_tasks: List[AdapterWeightConversionTask],
+    ) -> torch.Tensor:
+        """Merge this rank's expert before the HF mapping gathers and permutes its weights."""
         from megatron.bridge.utils.common import extract_expert_number_from_param
 
-        expert_idx = extract_expert_number_from_param(task.global_param_name)
-
-        adapter_weight = adapter_weights[0]
-        linear_in_weight = adapter_weight.linear_in_weight.weight
-        linear_out_weight = adapter_weight.linear_out_weight.weight
-
-        expert_linear_in_gathered = self._gather_expert_adapter_weight(linear_in_weight)
-        expert_linear_out_gathered = self._gather_expert_adapter_weight(linear_out_weight)
-
-        current_linear_in_weight = self._select_expert_adapter_weight(
-            linear_in_weight,
-            expert_linear_in_gathered,
-            expert_idx,
-            num_moe_experts,
+        if len(adapter_tasks) != 1 or adapter_tasks[0].adapter_key is not None:
+            raise ValueError(f"Expected one grouped expert adapter for {task.global_param_name}")
+        adapter = adapter_tasks[0]
+        local_index = extract_expert_number_from_param(task.param_name)
+        a = _gather_gtp_weight(adapter.linear_in_task.param_weight)
+        b = _gather_gtp_weight(adapter.linear_out_task.param_weight)
+        return self._merge_single_adapter_weight(
+            base,
+            adapter.alpha,
+            adapter.dim,
+            a[local_index] if a.ndim == 3 else a,
+            b[local_index] if b.ndim == 3 else b,
+            tp_group=task.mapping.tp_group,
         )
-        current_linear_out_weight = self._select_expert_adapter_weight(
-            linear_out_weight,
-            expert_linear_out_gathered,
-            expert_idx,
-            num_moe_experts,
-        )
-
-        for hf_name, base_weight in list(converted_weights_dict.items()):
-            converted_weights_dict[hf_name] = self._merge_single_adapter_weight(
-                base_weight,
-                adapter_weight.alpha,
-                adapter_weight.dim,
-                current_linear_in_weight,
-                current_linear_out_weight,
-            )
-
-        return converted_weights_dict
 
     def _merge_single_adapter_weight(
         self,
@@ -1575,6 +1548,8 @@ class MegatronPeftBridge:
         dim: int,
         linear_in_weight: torch.Tensor,
         linear_out_weight: torch.Tensor,
+        *,
+        tp_group: torch.distributed.ProcessGroup | None = None,
     ) -> torch.Tensor:
         """Merge a single adapter's weights with base weight.
 
@@ -1594,7 +1569,7 @@ class MegatronPeftBridge:
             linear_in_on_base,
             alpha,
             dim,
-            tp_group=None,
+            tp_group=tp_group,
         )
         return merged.to(orig_dtype)
 

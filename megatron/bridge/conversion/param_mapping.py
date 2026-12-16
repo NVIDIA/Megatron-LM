@@ -1111,8 +1111,12 @@ class MegatronParamMapping(ABC, Generic[WeightType]):
             Dict[str, torch.Tensor]: Mapping from HF parameter names (one per EP rank)
             to the corresponding expert tensors gathered from each EP rank.
         """
-        # Fast path for EP=1: no gathering needed, just return with the given name.
-        if self.ep_size == 1:
+        # Grouped LoRA factors have no expert index. The PEFT exporter gathers them
+        # across EP and selects the owning rank for each global expert.
+        grouped_adapter = (
+            ".experts.linear_fc" in self.megatron_param and ".adapter." in self.megatron_param
+        )
+        if self.ep_size == 1 or grouped_adapter:
             return {str(hf_param_name): megatron_weights}
 
         if megatron_module is None:

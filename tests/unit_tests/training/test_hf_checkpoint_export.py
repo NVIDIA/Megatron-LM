@@ -178,7 +178,8 @@ def test_peft_exports_the_adapter_instead_of_the_full_model():
         also_save_hf_checkpoint=True,
     )
     ensure = _run_export(bridge, cfg)
-    ensure.assert_called_once_with("/ckpt/iter_1/hf", check_parent=False)
+    # The collective adapter writer creates the directory and propagates filesystem errors.
+    ensure.assert_not_called()
     bridge.save_hf_adapter.assert_called_once_with(
         ["chunk"],
         "/ckpt/iter_1/hf",
