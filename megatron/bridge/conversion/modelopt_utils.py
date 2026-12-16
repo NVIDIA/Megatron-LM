@@ -1353,11 +1353,18 @@ def prepare_modelopt_export_tasks(plan: ModelOptExportPlan) -> list[WeightConver
     return export_tasks
 
 
-def _checkpoint_export_plan(plan: ModelOptExportPlan) -> ModelOptExportPlan:
+def _checkpoint_export_plan(
+    plan: ModelOptExportPlan, clamp_kv_cache_scales: bool = True
+) -> ModelOptExportPlan:
     """Return ``plan`` writing KV-cache scales the way ModelOpt's checkpoint exporters do."""
     tasks = [
         (
-            replace(task, export_hook=replace(task.export_hook, checkpoint=True))
+            replace(
+                task,
+                export_hook=replace(
+                    task.export_hook, checkpoint=True, clamp_fp8_scales=clamp_kv_cache_scales
+                ),
+            )
             if isinstance(task.export_hook, _KVExportHook)
             else task
         )
