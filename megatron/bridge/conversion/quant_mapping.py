@@ -142,6 +142,29 @@ class _DerivedAmaxMapping(AmaxMapping):
         return resolved_mappings[0]
 
 
+class _GroupedExpertAmaxMapping(_DerivedAmaxMapping):
+    """Amax of a grouped-MoE expert's own quantizer, e.g. ``weight_quantizer.3`` of ``weight3``."""
+
+    def __init__(self, source_mapping: MegatronParamMapping, mapped_name: str) -> None:
+        super().__init__(source_mapping, mapped_name)
+        quantizer = mapped_name.removesuffix("._amax")
+        self.megatron_param = source_mapping.megatron_param.removesuffix(".weight*") + (
+            f"{quantizer}.*._amax"
+        )
+
+    def resolve(self, captures: tuple[str, ...]) -> MegatronParamMapping:
+        resolved_source = self.source_mapping.resolve(captures)
+        megatron_param = re.sub(
+            r"\.weight(\d+)$",
+            rf"{self.mapped_name.removesuffix('._amax')}.\1._amax",
+            resolved_source.megatron_param,
+        )
+        hf_params = _convert_hf_weight_names(resolved_source.hf_param, self.mapped_name)
+        if isinstance(resolved_source.hf_param, dict):
+            return AmaxFanoutMapping(megatron_param, hf_params)
+        return AmaxMapping(megatron_param, hf_params[0])
+
+
 class MoeAmaxFanoutMapping(AmaxMapping):
     """Shared MoE amax mapping that fans out to per-expert HF quantizers.
 
@@ -444,6 +467,8 @@ def convert_to_amax_map(
                 extended_mapping.append(
                     MoeAmaxFanoutMapping(megatron_param=new_megatron_param, hf_patterns=hf_patterns)
                 )
+                # ModelOpt may instead give each grouped expert its own quantizer.
+                extended_mapping.append(_GroupedExpertAmaxMapping(mapping, mapped_name))
             elif (
                 mapped_name == ".input_quantizer._amax"
                 and isinstance(mapping.hf_param, str)

@@ -353,8 +353,10 @@ def extract_sort_key(param_name: str):
     layer_match = re.search(r"layers\.(\d+)", param_name)
     if layer_match:
         numbers.append(int(layer_match.group(1)))
-    # Find expert number after bias or weight for grouped experts.
-    expert_match = re.search(r"(?:bias|weight)(\d+)", param_name)
+    # Find expert number after bias, weight or weight_quantizer for grouped experts.
+    expert_match = re.search(
+        r"(?:bias|weight|\.experts\.linear_fc\d+\.weight_quantizer\.)(\d+)", param_name
+    )
     if expert_match:
         numbers.append(int(expert_match.group(1)))
     else:

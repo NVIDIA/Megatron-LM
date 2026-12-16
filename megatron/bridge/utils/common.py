@@ -34,7 +34,11 @@ def extract_expert_number_from_param(param_name: str) -> int:
     Returns:
         The expert number.
     """
-    patterns = (r"local_experts\.(\d+)", r"(?:weight|bias)(\d+)", r"experts\.(\d+)")
+    patterns = (
+        r"local_experts\.(\d+)",
+        r"(?:weight|bias|weight_quantizer\.)(\d+)",
+        r"experts\.(\d+)",
+    )
     for pattern in patterns:
         match = re.search(pattern, param_name)
         if match:
