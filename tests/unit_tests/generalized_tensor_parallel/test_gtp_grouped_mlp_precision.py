@@ -39,6 +39,7 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (  # noq
     reset_fp8_state,
     reset_gtp_globals,
 )
+from tests.unit_tests.grouped_mlp_test_utils import _assert_bf16_close, _reference_mlp
 from tests.unit_tests.test_utilities import te_reads_legacy_grouped_env
 
 pytestmark = [pytest.mark.internal, pytest.mark.launch_on_gb200]
@@ -63,47 +64,6 @@ def _bf16_mtp_recipe():
             },
         }
     )
-
-
-def _reference_mlp(inputs, probs, weights, splits):
-    """Independent per-expert GEMMs with BF16 boundaries and FP32 weight gradients.
-
-    Reference weights contain exactly BF16-representable values in FP32 leaves. Explicit
-    FP32 accumulation followed by a BF16 cast models the GEMM's output rounding while
-    retaining FP32 wgrad, like TE's main_grad. SwiGLU and its probability multiply are
-    evaluated together in FP32 before the activation output is rounded to BF16.
-    """
-    outputs = []
-    offset = 0
-    for expert, count in enumerate(splits):
-        x = inputs[offset : offset + count]
-        p = probs[offset : offset + count, None]
-        hidden = F.linear(x.float(), weights[f"linear_fc1.weight{expert}"]).to(torch.bfloat16)
-        gate, value = hidden.float().chunk(2, dim=-1)
-        activated = (F.silu(gate) * value * p).to(torch.bfloat16)
-        outputs.append(
-            F.linear(activated.float(), weights[f"linear_fc2.weight{expert}"]).to(torch.bfloat16)
-        )
-        offset += count
-    return torch.cat(outputs)
-
-
-def _assert_bf16_close(actual, expected, label):
-    """Bound both aggregate error and outliers relative to the reference signal.
-
-    Different GEMM accumulation orders and BF16 activation-gradient rounding preclude
-    bitwise comparison. The 1.2% RMS bound allows a few BF16 roundings, while remaining
-    below typical MXFP8 quantization error. Normalized weights keep the signal O(1), so
-    small initialized outputs cannot make an absolute tolerance hide the regression.
-    """
-    actual, expected = actual.detach().float(), expected.detach().float()
-    assert torch.isfinite(actual).all(), f"{label}: nonfinite result"
-    scale = expected.square().mean().sqrt().clamp_min(1e-12)
-    error = actual - expected
-    relative_rms = (error.square().mean().sqrt() / scale).item()
-    relative_max = (error.abs().max() / scale).item()
-    assert relative_rms < 0.012, f"{label}: relative RMS error {relative_rms:.6f} >= 0.012"
-    assert relative_max < 0.12, f"{label}: max error / reference RMS {relative_max:.6f} >= 0.12"
 
 
 def _worker_mtp_bf16_numerics(rank, world_size, port, egtp_size):

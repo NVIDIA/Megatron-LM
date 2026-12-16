@@ -272,7 +272,10 @@ class MTPControllerMixin:
             " hidden rows"
         )
         return (
-            self._mtp_commit_hidden_buf[:hidden_rows],
+            # Capture can run in inference mode with a buffer allocated outside it.
+            # Give forward_single_position a viewless alias so make_viewless_tensor
+            # does not mix the two tensor types before RMSNorm. Keep the same storage.
+            self._mtp_commit_hidden_buf[:hidden_rows].detach(),
             self._mtp_commit_token_ids_buf[:, :rows],
             self._mtp_commit_position_ids_buf[:, :rows],
         )
