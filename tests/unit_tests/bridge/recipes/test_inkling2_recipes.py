@@ -13,7 +13,7 @@ pytest.importorskip("transformers", minversion="5.23")
 
 from megatron.bridge.models.inkling.inkling2 import Inkling2ModelConfig
 from megatron.bridge.models.inkling.inkling2.inkling2_tokenizer import inkling2_tokenizer_metadata
-from megatron.bridge.models.inkling.recipes.gb200 import inkling2
+from megatron.bridge.models.inkling.inkling2.recipes.gb200 import inkling2
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer, container
 

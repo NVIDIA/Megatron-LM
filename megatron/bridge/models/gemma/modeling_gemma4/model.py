@@ -1671,6 +1671,11 @@ class Gemma4OutputLayer(torch.nn.Module):
 
     def forward(self, *args, **kwargs):
         output, bias = super().forward(*args, **kwargs)
+        if self.config.final_logit_softcapping and getattr(
+            self.config, "final_logit_softcapping_in_fp32", False
+        ):
+            # HF DiffusionGemma softcaps float32 logits; HF Gemma 4 softcaps in the model dtype.
+            output = output.float()
         output = _logit_softcapping(output, self.config.final_logit_softcapping)
         return output, bias
 
@@ -1938,8 +1943,12 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
     attention apply the vision-language model's mask through TE's arbitrary-mask attention, with
     the window composed in. When the caller restricts attention, the VL model passes per-pattern
     masks (see ``stack_gemma4_layer_masks``), and every layer applies its own that way, because
-    TE's causal attention ignores an explicit mask.
+    TE's causal attention ignores an explicit mask. With ``per_layer_type_attention_mask`` set,
+    a ``[B, 2, Sq, Sk]`` mask instead holds one complete mask per layer type (sliding, then full),
+    applied as given, as DiffusionGemma's single-pass forward passes it.
     """
+
+    _per_layer_type_mask = False
 
     def __init__(
         self,
@@ -1976,6 +1985,9 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
             config.window_size = None
             if self._image_bidirectional_attention:
                 attn_mask_type = AttnMaskType.arbitrary
+        self._is_local_layer = is_local
+        self._te_applies_window = config.window_size is not None
+        self._per_layer_type_mask = getattr(config, "per_layer_type_attention_mask", False)
 
         super().__init__(
             config=config,
@@ -1996,6 +2008,19 @@ class Gemma4TEDotProductAttention(TEDotProductAttention):
         **kwargs,
     ) -> Tensor:
         """Apply the image mask in sliding layers, and a caller's restrictions in every layer."""
+        if (
+            self._per_layer_type_mask
+            and attention_mask is not None
+            and attention_mask.dim() == 4
+            and attention_mask.size(1) == 2
+        ):
+            if self._te_applies_window:
+                raise ValueError(
+                    "A per-layer-type mask needs a layer built without a TE sliding window"
+                )
+            channel = 0 if self._is_local_layer else 1
+            mask = attention_mask[:, channel : channel + 1]
+            return super().forward(query, key, value, mask, AttnMaskType.arbitrary, **kwargs)
         attention_mask, caller_restricted = _gemma4_layer_mask(
             attention_mask, self._image_bidirectional_attention
         )

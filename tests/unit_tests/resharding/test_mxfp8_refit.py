@@ -286,10 +286,10 @@ class TestMXFP8ReshardTransform:
             assert buf.backend == "triton"
 
     @pytest.mark.parametrize(
-        ("clamp_scale", "rows", "prepare_weights"),
+        ("backend", "rows", "prepare_weights"),
         [
             pytest.param(
-                None,
+                "trtllm",
                 256,
                 prepare_routed_mxfp8_weights,
                 marks=pytest.mark.skipif(
@@ -298,19 +298,19 @@ class TestMXFP8ReshardTransform:
                 id="routed",
             ),
             pytest.param(
-                16.0,
+                "cutlass",
                 128,
                 prepare_cutlass_mxfp8_weights,
                 marks=pytest.mark.skipif(
                     not HAVE_FLASHINFER_CUTLASS_MXFP8,
                     reason="test requires FlashInfer CUTLASS MXFP8",
                 ),
-                id="cutlass-clamped",
+                id="cutlass",
             ),
         ],
     )
     def test_flashinfer_moe_buffers_refresh_in_place(
-        self, clamp_scale, rows, prepare_weights, monkeypatch
+        self, backend, rows, prepare_weights, monkeypatch
     ):
         """Refit updates FlashInfer weights in place without changing graph addresses."""
         from megatron.core.inference.moe import InferenceGroupedGemmBackend
@@ -330,7 +330,8 @@ class TestMXFP8ReshardTransform:
         grouped_mlp = Namespace()
         grouped_mlp.num_local_experts = num_local_experts
         grouped_mlp.inference_grouped_gemm_backend = InferenceGroupedGemmBackend.FLASHINFER
-        grouped_mlp._activation_clamp_scale = clamp_scale
+        grouped_mlp.config = Namespace()
+        grouped_mlp.config.inference_flashinfer_backend = backend
         grouped_mlp._concatenated_weights_built = False
         buffers = {}
         for linear_name in ("linear_fc1", "linear_fc2"):
@@ -353,7 +354,7 @@ class TestMXFP8ReshardTransform:
             grouped_mlp._fc1_weight.scale.data_ptr(),
             grouped_mlp._fc2_weight.scale.data_ptr(),
         )
-        if clamp_scale is None:
+        if backend == "trtllm":
             hidden = torch.randn(512, rows, dtype=torch.bfloat16, device="cuda")
             routing_map = torch.tensor([0, 1], device="cuda").expand(512, -1)
             probs = torch.full((512, 2), 0.5, dtype=torch.float32, device="cuda")
@@ -414,7 +415,7 @@ class TestMXFP8ReshardTransform:
             plan, source, torch.nn.Module(), LoopbackCopyService(), transform=transform
         )
         new_values = dict(source.named_parameters())
-        if clamp_scale is not None:
+        if backend == "cutlass":
             for name, buffer in buffers.items():
                 reference = MXFP8Tensor.from_bf16(new_values[name], backend="triton")
                 assert torch.equal(buffer.data, reference.data)
@@ -439,7 +440,7 @@ class TestMXFP8ReshardTransform:
 
             patch.setattr(grouped_mlp, "_stack_mxfp8_linear_weight", forbidden_stack)
             assert InferenceGroupedMLP.refresh_flashinfer_mxfp8_weights(grouped_mlp) is (
-                clamp_scale is None
+                backend == "trtllm"
             )
 
         references = {}
@@ -447,7 +448,7 @@ class TestMXFP8ReshardTransform:
             ("linear_fc1", grouped_mlp._fc1_weight),
             ("linear_fc2", grouped_mlp._fc2_weight),
         ):
-            if clamp_scale is None:
+            if backend == "trtllm":
                 # Canonical storage is released; only the routed copy holds the weights.
                 assert buffers[f"{linear_name}.weight0"].data.untyped_storage().nbytes() == 1
             canonical = [
@@ -465,7 +466,7 @@ class TestMXFP8ReshardTransform:
             assert torch.equal(flashinfer_weight.data, expected.data)
             assert torch.equal(flashinfer_weight.scale, expected.scale)
 
-        if clamp_scale is None:
+        if backend == "trtllm":
             actual = flashinfer_routed_mxfp8_moe(
                 hidden,
                 routing_map,

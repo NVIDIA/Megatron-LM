@@ -11,7 +11,7 @@ from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConf
 from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
     MLASelfAttentionWithoutQueryNorm,
 )
-from megatron.bridge.models.deepseek.recipes.h100.moonlight import (
+from megatron.bridge.models.deepseek.deepseek_v3.recipes.h100.moonlight import (
     moonlight_16b_pretrain_8gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_config,
     moonlight_16b_pretrain_16gpu_h100_bf16_deterministic_config,
