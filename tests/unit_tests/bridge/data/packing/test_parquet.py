@@ -266,6 +266,7 @@ def test_automatic_chat_packing_uses_split_local_template(tmp_path, monkeypatch,
     from megatron.bridge.data.builders import gpt_sft
     from megatron.bridge.data.conversation_processing import get_processor_tokenizer
     from megatron.bridge.data.packing.config import PackedSequenceSpecs
+    from megatron.bridge.data.utils import get_dataset_provider
     from megatron.core.tokenizers.text.text_tokenizer import MegatronTokenizerText
 
     template = (
@@ -325,7 +326,9 @@ def test_automatic_chat_packing_uses_split_local_template(tmp_path, monkeypatch,
         original_options = dict(config.dataset_kwargs)
         original_template = tokenizer.chat_template
         for build in range(2):  # Materialize both splits, then reload the cached artifacts.
-            train, valid, disabled = config.build_datasets(context)
+            train, valid, disabled = get_dataset_provider(config)(
+                context.sample_counts, config, native_context=context
+            )
             assert disabled is None
             paths = [dataset._parquet_paths[0] for dataset in (train, valid)]
             if build == 0:

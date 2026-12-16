@@ -17,6 +17,7 @@ from megatron.bridge.data.builders.direct_hf_sft import (
 )
 from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
 from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+from megatron.bridge.data.utils import get_dataset_provider
 from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import AttnMaskType
@@ -116,7 +117,9 @@ def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_k
         do_test=False,
     )
     context = DatasetBuildContext(3, 0, 0, tokenizer=wrapper)
-    train, _, _ = config.build_datasets(context)
+    train, _, _ = get_dataset_provider(config)(
+        context.sample_counts, config, native_context=context
+    )
     batch = train.collate_fn([train[index] for index in range(3)])
     softmax = FusedScaleMaskSoftmax(
         input_in_fp16=False,

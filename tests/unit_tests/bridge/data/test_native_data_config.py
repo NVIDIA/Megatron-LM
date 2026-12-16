@@ -17,6 +17,7 @@ from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.data.builders.mock_gpt_sft import MockGPTSFTDatasetConfig
 from megatron.bridge.data.iterator_utils import make_data_iterator_list
 from megatron.bridge.data.packing.parquet import write_packed_parquet
+from megatron.bridge.data.utils import DATASET_PROVIDERS, get_dataset_provider
 from megatron.bridge.models.common.recipes.common import _sft_common
 from megatron.core.datasets.utils import Split
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -28,7 +29,7 @@ from megatron.training.config import (
     TokenizerConfig,
 )
 from megatron.training.datasets import data_samplers
-from megatron.training.datasets.providers import build_gpt_datasets
+from megatron.training.datasets.providers import bind_recipe_dataset_provider, build_gpt_datasets
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import GPTModelConfig
 
@@ -239,6 +240,54 @@ def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monke
     assert len(train[0]["input_ids"]) <= 17
 
 
+def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, run_config):
+    from unittest.mock import patch
+
+    from megatron.bridge.data import utils as data_utils
+    from megatron.bridge.data.builders.gpt_sft import gpt_sft_train_valid_test_datasets_provider
+    from megatron.training import api, global_vars
+
+    config = GPTSFTDatasetConfig(dataset_root="/unused", seq_length=16)
+    run_config.data = DataConfig(dataset=config)
+    run_config.model.transformer.max_seq_length_per_sample = 16
+    run_config.train.micro_batch_size = 1
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
+    monkeypatch.setattr(
+        "megatron.training.datasets.providers.is_dataset_built_on_rank", lambda **_: True
+    )
+    monkeypatch.setattr(global_vars, "get_tokenizer", object)
+    monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
+
+    class Replacement(MockGPTSFTDatasetConfig):
+        pass
+
+    class RecipeVariant(Replacement):
+        pass
+
+    expected = SimpleNamespace()
+
+    def replacement_provider(counts, dataset, *, native_context):
+        assert counts == [8, 0, 0]
+        assert isinstance(dataset, Replacement)
+        return expected, None, None
+
+    monkeypatch.setitem(DATASET_PROVIDERS, Replacement, replacement_provider)
+
+    def pretrain_loop(cfg, provider, _model_type, forward_step, **kwargs):
+        assert provider is gpt_sft_train_valid_test_datasets_provider
+        cfg.data.dataset = RecipeVariant(seq_length=16, vocab_size=128)
+        with patch.object(data_utils, "get_dataset_provider", wraps=get_dataset_provider) as lookup:
+            build = bind_recipe_dataset_provider(provider, type(config), cfg.data, forward_step)
+            for stage in (0, 1):
+                train, _, _ = build([8, 0, 0], vp_stage=stage)
+                assert train is expected
+                assert train.index_split == Split.train
+            lookup.assert_called_once_with(cfg.data.dataset)
+
+    monkeypatch.setattr(api, "pretrain_loop", pretrain_loop)
+    api.pretrain(run_config, lambda *args: None)
+
+
 def test_packed_sft_native_microbatch_loader_resumes_exactly(tmp_path, monkeypatch):
     from megatron.bridge.data.packing.config import PackedSequenceSpecs
 
@@ -265,8 +314,11 @@ def test_packed_sft_native_microbatch_loader_resumes_exactly(tmp_path, monkeypat
         do_validation=False,
         do_test=False,
     )
-    dataset, _, _ = cfg.data.dataset.build_datasets(
-        DatasetBuildContext(len(rows), 0, 0, tokenizer=SimpleNamespace(eos_id=0, eod=0, pad_id=0))
+    context = DatasetBuildContext(
+        len(rows), 0, 0, tokenizer=SimpleNamespace(eos_id=0, eod=0, pad_id=0)
+    )
+    dataset, _, _ = get_dataset_provider(cfg.data.dataset)(
+        context.sample_counts, cfg.data.dataset, native_context=context
     )
     dataset.split = Split.train
     cfg.model = SimpleNamespace(
@@ -356,7 +408,7 @@ def test_explicit_packed_alignment_is_not_rewritten(tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["single", "cyclic"])
-def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, kind):
+def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, run_config, kind):
     rows = [{"input": "ab", "output": "cd"}, {"input": "ef", "output": "gh"}]
     for name in ("training", "validation", "test"):
         (tmp_path / f"{name}.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
@@ -373,9 +425,30 @@ def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, kind):
         workers=1,
     )
     loader_config = DataloaderConfig(dataloader_type=kind, num_workers=0)
-    train, valid, test = config.build_datasets(
-        DatasetBuildContext(8, 6, 4, tokenizer=tokenizer, dataloader=loader_config)
+    from megatron.training import api, global_vars
+
+    run_config.data = DataConfig(dataset=config, dataloader=loader_config)
+    run_config.model.transformer.max_seq_length_per_sample = 16
+    run_config.train.micro_batch_size = 1
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
+    monkeypatch.setattr(
+        "megatron.training.datasets.providers.is_dataset_built_on_rank", lambda **kwargs: True
     )
+    callbacks = []
+    monkeypatch.setattr(
+        api,
+        "pretrain_loop",
+        lambda cfg, provider, *a, **kw: callbacks.append(
+            bind_recipe_dataset_provider(provider, type(config), cfg.data, a[1])
+        ),
+    )
+    api.pretrain(run_config, lambda *args: None)
+    (provider,) = callbacks
+    assert provider.is_distributed
+    # The loop supplies sample counts and runtime services only after recipe selection.
+    monkeypatch.setattr(global_vars, "get_tokenizer", lambda: tokenizer)
+    monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
+    train, valid, test = provider(iter([8, 6, 4]), vp_stage=0)
     assert [len(ds) for ds in (train, valid, test)] == (
         [8, 6, 4] if kind == "single" else [2, 2, 2]
     )
@@ -388,8 +461,9 @@ def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, kind):
     resumed = list(data_samplers.build_pretraining_data_loader(train, 4))
     assert len(resumed) == (4 if kind == "single" else 2)
     assert all(batch["tokens"].shape == (1, 16) for batch in resumed)
-    _, full_valid, disabled = config.build_datasets(
-        DatasetBuildContext(0, None, 0, tokenizer=tokenizer, dataloader=loader_config)
+    context = DatasetBuildContext(0, None, 0, tokenizer=tokenizer, dataloader=loader_config)
+    _, full_valid, disabled = get_dataset_provider(config)(
+        context.sample_counts, config, native_context=context
     )
     assert len(full_valid) == 2 and disabled is None
 
@@ -439,8 +513,9 @@ def test_short_native_batches_broadcast_and_flatten(tmp_path, packed):
                 packed_val_data_path=str(path),
             ),
         )
-        disabled, validation, _ = evaluation_config.build_datasets(
-            DatasetBuildContext(0, None, 0, tokenizer=tokenizer)
+        context = DatasetBuildContext(0, None, 0, tokenizer=tokenizer)
+        disabled, validation, _ = get_dataset_provider(evaluation_config)(
+            context.sample_counts, evaluation_config, native_context=context
         )
         assert disabled is None and len(validation) == 1
     else:
@@ -457,7 +532,10 @@ def test_short_native_batches_broadcast_and_flatten(tmp_path, packed):
             do_test=False,
         )
         tokenizer = _TextChatTokenizer()
-    dataset, _, _ = config.build_datasets(DatasetBuildContext(2, 0, 0, tokenizer=tokenizer))
+    context = DatasetBuildContext(2, 0, 0, tokenizer=tokenizer)
+    dataset, _, _ = get_dataset_provider(config)(
+        context.sample_counts, config, native_context=context
+    )
     batch = dataset.collate_fn([dataset[0], dataset[1]])
     assert batch["tokens"].shape == (mbs, width)
     keys = (
@@ -648,7 +726,10 @@ def test_llm_step_gives_every_tp_rank_the_same_padded_pack(tmp_path):
         do_test=False,
     )
     tokenizer = SimpleNamespace(eos_id=0, eod=0, pad_id=0)
-    dataset, _, _ = config.build_datasets(DatasetBuildContext(1, 0, 0, tokenizer=tokenizer))
+    context = DatasetBuildContext(1, 0, 0, tokenizer=tokenizer)
+    dataset, _, _ = get_dataset_provider(config)(
+        context.sample_counts, config, native_context=context
+    )
     collated = dataset.collate_fn([dataset[0]])
     assert collated["cu_seqlens"].tolist() == [[0, 7, 11, 11]]
     assert collated["cu_seqlens_padded"].tolist() == [[0, 8, 12, 16]]
@@ -725,7 +806,10 @@ def test_supplied_offline_pack_loads_without_metadata(tmp_path, extension):
     )
     assert config.offline_packing_specs.packed_metadata_path is None
     tokenizer = SimpleNamespace(eos_id=0, eod=0, pad_id=0)
-    train, _, _ = config.build_datasets(DatasetBuildContext(1, 0, 0, tokenizer=tokenizer))
+    context = DatasetBuildContext(1, 0, 0, tokenizer=tokenizer)
+    train, _, _ = get_dataset_provider(config)(
+        context.sample_counts, config, native_context=context
+    )
     batch = train.collate_fn([train[0]])
     assert batch["tokens"].tolist() == [[1, 2, 3, 4] + [0] * 12]
     assert batch["labels"][0, :4].tolist() == [2, 3, 4, 5]
@@ -809,11 +893,15 @@ def test_hf_rewrite_invalidates_global_sample_maps(tmp_path, monkeypatch, extern
     context = DatasetBuildContext(
         6, 0, 0, tokenizer=tokenizer, dataloader=DataloaderConfig(dataloader_type="single")
     )
-    first, _, _ = config.build_datasets(context)
+    first, _, _ = get_dataset_provider(config)(
+        context.sample_counts, config, native_context=context
+    )
     assert set(first.samples_mapping[:, 0]) == {0, 1, 2}
     del first
     rows = rows[:1]
-    second, _, _ = config.build_datasets(context)
+    second, _, _ = get_dataset_provider(config)(
+        context.sample_counts, config, native_context=context
+    )
     assert len(second) == 6
     assert set(second.samples_mapping[:, 0]) == {0}
     assert all(second[index]["input_ids"] for index in range(6))

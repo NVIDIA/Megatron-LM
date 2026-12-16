@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional
 from megatron.core import mpu
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
+from megatron.training.datasets.base import DATASET_PROVIDERS, CustomDatasetConfig, DatasetBuildContext
 
 
 def is_dataset_built_on_rank_explicit(
@@ -96,37 +97,17 @@ def build_gpt_datasets(
         data_config = get_run_config().data
     if built_on_rank is None:
         built_on_rank = is_dataset_built_on_rank
-    from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
 
     if isinstance(data_config.dataset, CustomDatasetConfig):
-        from megatron.training.global_vars import get_tokenizer
+        from megatron.bridge.data.utils import get_dataset_provider
 
-        # Source materialization contains collectives: every rank must enter the builder.
-        context = DatasetBuildContext(
-            *train_val_test_num_samples,
-            tokenizer=get_tokenizer(),
-            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-            dataloader=data_config.dataloader,
-            micro_batch_size=(
-                get_run_config().train.micro_batch_size
-                if data_config.dataloader.dataloader_type == "external"
-                else None
-            ),
+        return call_dataset_provider(
+            train_val_test_num_samples,
+            vp_stage,
+            provider=get_dataset_provider(data_config.dataset),
+            data_config=data_config,
+            built_on_rank=built_on_rank,
         )
-        datasets = data_config.dataset.build_datasets(context)
-        if data_config.dataloader.dataloader_type == "external":
-            # External VLM loaders own their rank layout. vlm_step consumes a batch
-            # on every model-parallel rank; GPT's TP0-only broadcast rule does not apply.
-            return datasets
-        if not built_on_rank(vp_stage=vp_stage, is_packed_sequence=data_config.has_cu_seqlens()):
-            return None, None, None
-        from megatron.core.datasets.utils import Split
-
-        for dataset, split in zip(datasets, (Split.train, Split.valid, Split.test)):
-            if dataset is not None:
-                dataset.index_split = split
-        return datasets
     dataset_type, config, is_packed_sequence = data_config.builder_inputs()
 
     print_rank_0("> building train, validation, and test datasets for GPT ...")
@@ -141,3 +122,76 @@ def build_gpt_datasets(
     print_rank_0("> finished creating GPT datasets ...")
 
     return train_ds, valid_ds, test_ds
+
+
+def _is_vlm_dataset_rank(*, vp_stage: int | None = None, is_packed_sequence: bool = False) -> bool:
+    """Every pipeline stage needs visual metadata; one TP rank reads it."""
+    return mpu.get_tensor_model_parallel_rank() == 0
+
+
+def bind_recipe_dataset_provider(provider, selected_type, data_config, forward_step):
+    """Bind registered recipe providers; low-level callers supply their own ready-to-call provider."""
+    if provider is not build_gpt_datasets and not (
+        issubclass(selected_type, CustomDatasetConfig) and provider in DATASET_PROVIDERS.values()
+    ):
+        return provider
+
+    from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
+
+    while isinstance(forward_step, partial):
+        forward_step = forward_step.func
+    built_on_rank = _is_vlm_dataset_rank if forward_step is vlm_step else is_dataset_built_on_rank
+    dataset = data_config.dataset
+    if type(dataset) is not selected_type:
+        if isinstance(dataset, CustomDatasetConfig):
+            from megatron.bridge.data.utils import get_dataset_provider
+
+            provider = get_dataset_provider(dataset)
+        else:
+            provider = build_gpt_datasets
+    if provider is not build_gpt_datasets:
+        provider = partial(call_dataset_provider, provider=provider)
+    provider = partial(provider, data_config=data_config, built_on_rank=built_on_rank)
+    provider.is_distributed = True
+    return provider
+
+
+def call_dataset_provider(
+    train_val_test_num_samples,
+    vp_stage=None,
+    *,
+    data_config,
+    built_on_rank,
+    provider,
+):
+    """Adapt a custom provider to the training loop's sample counts and virtual pipeline stage."""
+    from megatron.core.datasets.utils import Split
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.training.global_vars import get_run_config, get_tokenizer
+
+    dataset = data_config.dataset
+    # Source materialization contains collectives: every rank must enter the builder.
+    context = DatasetBuildContext(
+        *train_val_test_num_samples,
+        tokenizer=get_tokenizer(),
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        dataloader=data_config.dataloader,
+        micro_batch_size=(
+            get_run_config().train.micro_batch_size
+            if data_config.dataloader.dataloader_type == "external"
+            else None
+        ),
+    )
+    datasets = provider(context.sample_counts, dataset, native_context=context)
+    if data_config.dataloader.dataloader_type == "external":
+        # External providers may prepare sources collectively. Only TP readers keep
+        # their VLM loader; other forward steps retain the provider's own rank layout.
+        if built_on_rank is _is_vlm_dataset_rank and not built_on_rank():
+            return None, None, None
+        return datasets
+    if not built_on_rank(vp_stage=vp_stage, is_packed_sequence=data_config.has_cu_seqlens()):
+        return None, None, None
+    for dataset, split in zip(datasets, (Split.train, Split.valid, Split.test)):
+        if dataset is not None:
+            dataset.index_split = split
+    return datasets

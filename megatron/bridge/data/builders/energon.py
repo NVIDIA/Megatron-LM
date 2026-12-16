@@ -207,10 +207,6 @@ class EnergonDatasetConfig(SFTDatasetConfig):
         self.validate()
         self.task_encoder.validate_dataset(self)
 
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Build external loaders using the run's separate loader settings."""
-        return EnergonDatasetBuilder(self).build(context)
-
 
 def build_energon_task_encoder(
     config: EnergonDatasetConfig, *, collate_fn: Callable[..., dict[str, Any]] | None = None
@@ -332,9 +328,11 @@ def energon_train_valid_test_datasets_provider(
     pg_collection: Any | None = None,
     dataloader_config: Any = None,
     micro_batch_size: int | None = None,
+    *,
+    native_context: DatasetBuildContext | None = None,
 ) -> tuple[Any | None, Any | None, None]:
     """Build Energon iterators through the canonical runtime builder."""
-    context = DatasetBuildContext(
+    context = native_context or DatasetBuildContext(
         train_samples=train_val_test_num_samples[0],
         valid_samples=train_val_test_num_samples[1],
         test_samples=train_val_test_num_samples[2],

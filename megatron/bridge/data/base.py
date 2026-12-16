@@ -17,14 +17,14 @@
 """Shared dataset configuration and runtime build contracts."""
 
 import math
-from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from functools import partial
 from pathlib import Path
 from types import MethodType
 from typing import Any
 
-from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
+from megatron.training.datasets.base import CustomDatasetConfig
+from megatron.training.datasets.base import DatasetBuildContext as DatasetBuildContext
 
 
 class SFTDatasetConfig(CustomDatasetConfig):
@@ -101,20 +101,6 @@ class SFTDatasetConfig(CustomDatasetConfig):
             or getattr(self, "enable_in_batch_packing", False)
         ) and not self.yields_unpacked_samples
 
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Dispatch to the existing dataset-specific builder."""
-        from megatron.bridge.data.utils import get_dataset_provider
-
-        self.check_native_packing()
-        provider = get_dataset_provider(self)
-        datasets = provider(
-            [context.train_samples, context.valid_samples, context.test_samples],
-            self,
-            tokenizer=context.tokenizer,
-            pg_collection=context.pg_collection,
-        )
-        return with_native_sft_collators(datasets, self)
-
 
 def collate_native_sft(collate_fn: Callable, config: SFTDatasetConfig, samples: list) -> Any:
     """Keep Bridge batch fields and supply the names and mask dtype used by MLM."""
@@ -146,15 +132,6 @@ def with_native_sft_collators(
             collate_fn = partial(collate_fn.__func__, collate_fn.__self__)
         dataset.collate_fn = partial(collate, collate_fn, config)
     return tuple(datasets)
-
-
-class DatasetProvider(SFTDatasetConfig):
-    """Deprecated custom-provider name; implement build_datasets directly."""
-
-    @abstractmethod
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Build datasets using explicit runtime inputs."""
-        raise NotImplementedError
 
 
 def validate_declarative_mapping(value: dict[str, Any] | None, *, field_name: str) -> None:

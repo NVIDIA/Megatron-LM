@@ -117,14 +117,6 @@ class DirectHFSFTDatasetConfig(SFTDatasetConfig):
     in_batch_packing_pad_to_multiple_of: int = 1
     lazy_examples: bool = False
 
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Preserve the native loader context when dispatching this builder."""
-        self.check_native_packing()
-        # Native TP receivers allocate the configured maximum width, not the
-        # longest example in the current microbatch. Keep standalone builders unchanged.
-        datasets = DirectHFSFTDatasetBuilder(replace(self, pad_to_max_length=True)).build(context)
-        return with_native_sft_collators(datasets, self, collate=_collate_native_direct_hf)
-
     def validate(self) -> None:
         """Validate declarative source and dataset settings."""
         if self.seq_length <= 0:
@@ -535,13 +527,20 @@ def direct_hf_sft_train_valid_test_datasets_provider(
     dataset_config: DirectHFSFTDatasetConfig,
     tokenizer: MegatronTokenizer | None = None,
     pg_collection: ProcessGroupCollection | None = None,
+    *,
+    native_context: DatasetBuildContext | None = None,
 ) -> tuple[DirectSFTDataset | None, DirectSFTDataset | None, DirectSFTDataset | None]:
     """Build direct-HF SFT datasets through the canonical runtime builder."""
-    context = DatasetBuildContext(
+    context = native_context or DatasetBuildContext(
         train_samples=train_val_test_num_samples[0],
         valid_samples=train_val_test_num_samples[1],
         test_samples=train_val_test_num_samples[2],
         tokenizer=tokenizer,
         pg_collection=pg_collection,
     )
-    return DirectHFSFTDatasetBuilder(dataset_config).build(context)
+    if native_context is None:
+        return DirectHFSFTDatasetBuilder(dataset_config).build(context)
+    dataset_config.check_native_packing()
+    # Native TP receivers allocate the configured maximum row width.
+    datasets = DirectHFSFTDatasetBuilder(replace(dataset_config, pad_to_max_length=True)).build(context)
+    return with_native_sft_collators(datasets, dataset_config, collate=_collate_native_direct_hf)

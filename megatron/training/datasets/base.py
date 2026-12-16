@@ -5,8 +5,9 @@
 """Dataset-only contracts for pipelines outside the indexed GPT dataset builder."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase, ProcessorMixin
@@ -14,6 +15,10 @@ if TYPE_CHECKING:
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase
     from megatron.training.config.dataset_config import DataloaderConfig
+
+
+# Dataset packages register recipe providers here; legacy callbacks need no registration.
+DATASET_PROVIDERS: dict[type, Callable] = {}
 
 
 @dataclass(frozen=True)
@@ -28,6 +33,11 @@ class DatasetBuildContext:
     pg_collection: "ProcessGroupCollection | None" = None
     dataloader: "DataloaderConfig | None" = None
     micro_batch_size: int | None = None
+
+    @property
+    def sample_counts(self) -> list[int | None]:
+        """Return the train, validation and test counts in provider order."""
+        return [self.train_samples, self.valid_samples, self.test_samples]
 
 
 class CustomDatasetConfig(ABC):
@@ -78,7 +88,3 @@ class CustomDatasetConfig(ABC):
         Called during run finalization before dataset.finalize(). Only adjust
         preparation settings; do not build data or rewrite existing artifacts.
         """
-
-    @abstractmethod
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Build train, validation and test datasets (or external loaders)."""
