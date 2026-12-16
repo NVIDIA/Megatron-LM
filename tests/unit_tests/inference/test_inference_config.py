@@ -362,6 +362,22 @@ class TestInferenceConfig:
         assert inference_config.disaggregation_shards == shards
         assert inference_config.kv_transport_backend == "nccl"
 
+    def test_inference_setup_config_maps_hybrid_layer_types(self):
+        """A hybrid model without recurrent layers still passes its layer types to the context."""
+        layer_type_list = [Symbols.MLA, Symbols.MOE] * 2
+        model = SimpleNamespace(
+            position_embedding_type="rope",
+            max_sequence_length=4096,
+            pg_collection="pg",
+            decoder=SimpleNamespace(layer_type_list=layer_type_list),
+            config=SimpleNamespace(inference_cuda_graph_scope=InferenceCudaGraphScope.none),
+        )
+
+        inference_config = InferenceSetupConfig().to_inference_config(model=model, verbose=False)
+
+        assert inference_config.mamba_inference_state_config is None
+        assert inference_config.layer_type_list == layer_type_list
+
     def test_inference_setup_config_maps_multimodal_fields(self):
         """Ensure declarative inference config maps multimodal fields to runtime config."""
         model = SimpleNamespace(
@@ -629,7 +645,7 @@ def test_shortcut_overlap_model_validation():
         num_layers=2,
         hidden_size=128,
         num_attention_heads=4,
-        num_moe_experts=2,
+        num_moe_experts=4,
         moe_router_topk=1,
         moe_router_pre_softmax=True,
         moe_router_dtype="fp32",
@@ -662,7 +678,7 @@ def test_shortcut_overlap_model_validation():
                 config.validate_shortcut_moe_model(candidate)
                 if mxfp8:
                     candidate.activation_func_tanh_clamp_scale = None
-                    with pytest.raises(ValueError, match="routed path is not yet validated"):
+                    with pytest.raises(ValueError, match="unclamped MXFP8 overlap"):
                         config.validate_shortcut_moe_model(candidate)
     # Non-MXFP8 FP8 recipes stay rejected, even with FlashInfer experts.
     for backend in ("vllm", "flashinfer"):

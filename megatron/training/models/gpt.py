@@ -249,6 +249,7 @@ class GPTModelConfig(ModelConfig):
 
     def validate(self) -> None:
         """Check model layout without mutation or runtime-derived RNG settings."""
+        super().validate()
         if self.transformations is not None:
             self.transformations.validate(self.transformer.transformer_impl)
         vp_size = self.transformer.virtual_pipeline_model_parallel_size
@@ -395,7 +396,7 @@ class GPTModelBuilder(ModelBuilder[GPTModel, GPTModelConfig]):
         ) = Float16Module,
         model_type: ModelType = ModelType.encoder_or_decoder,
         use_layer_wise_distributed_optimizer: bool = False,
-        use_layer_wise_param_layout: bool = True,
+        layer_wise_param_layout: str = "padded",
         device: torch.device | str | None = None,
     ) -> list[GPTModel]:
         """Build model stages and wrap for distributed training.
@@ -413,8 +414,8 @@ class GPTModelBuilder(ModelBuilder[GPTModel, GPTModelConfig]):
             mixed_precision_wrapper: Mixed precision wrapper, e.g. ``Float16Module``
             model_type: Deprecated flag, only used for backwards compatibility.
             use_layer_wise_distributed_optimizer: Whether the layerwise wiring runs.
-            use_layer_wise_param_layout: When ``use_layer_wise_distributed_optimizer=True``,
-                controls whether to compute and supply a shard-aligned param layout to DDP.
+            layer_wise_param_layout: See
+                ``OptimizerConfig.layer_wise_param_layout``.
 
         Returns:
             List of model stages.
@@ -435,7 +436,7 @@ class GPTModelBuilder(ModelBuilder[GPTModel, GPTModelConfig]):
             composed_pre_wrap_hook,
             model_type,
             use_layer_wise_distributed_optimizer=use_layer_wise_distributed_optimizer,
-            use_layer_wise_param_layout=use_layer_wise_param_layout,
+            layer_wise_param_layout=layer_wise_param_layout,
             device=device,
         )
 

@@ -89,12 +89,14 @@ def glu_runtime_layout(config: Any) -> dict:
             else None
         ),
         'dense': (
-            32
+            # Old grouped dense MLPs always used 32. New configs explicitly store
+            # None for contiguous rows or the configured interleave size.
+            _value(config, 'mlp_glu_interleave_size', 32)
             if gated
             and tp == 1
-            and (
-                _value(config, 'use_transformer_engine_op_fuser', False)
-                or _value(config, 'use_te_op_fuser', False)
+            and _value(config, 'transformer_impl', 'transformer_engine') == 'transformer_engine'
+            and _value(
+                config, 'use_transformer_engine_op_fuser', _value(config, 'use_te_op_fuser', False)
             )
             and (
                 _value(config, 'use_grouped_gemm_for_dense_mlp', False)

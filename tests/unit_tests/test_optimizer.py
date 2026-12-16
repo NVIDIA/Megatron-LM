@@ -125,10 +125,10 @@ def test_get_param_groups_scopes_alignment_to_explicit_process_group(mocker):
     def world_size(*, group=None):
         return 1 if group is module_group else 2
 
-    def gather(output, local_keys, *, group=None):
-        output[0] = local_keys
+    def gather(output, local_report, *, group=None):
+        output[0] = local_report  # Parameter-group keys and the norm check state (none here).
         if group is None:
-            output[1] = [foreign_key]
+            output[1] = ([foreign_key], None)
 
     get_world_size.side_effect = world_size
     all_gather_object.side_effect = gather
@@ -2038,7 +2038,8 @@ def test_emerging_optimizer_expert_grad_norm_covers_egtp_remat_shards():
         + model.experts.weight.numel() * sum(i**2 for i in range(1, num_expert_shards + 1))
     ) ** 0.5
 
-    assert optimizer.get_grad_norm() == pytest.approx(expected_grad_norm, rel=1e-6)
+    # The chained norm stays on the device for optimizer-step CUDA graph capture.
+    assert float(optimizer.get_grad_norm()) == pytest.approx(expected_grad_norm, rel=1e-6)
 
 
 def _chain_member(param_groups):

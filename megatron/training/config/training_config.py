@@ -86,6 +86,13 @@ class TrainingConfig:
     """Total number of samples to train over all training runs.
     Note that either train_iters or train_samples should be provided."""
 
+    phase_transition_iterations: list[int] | None = field(
+        default=None, metadata={"argparse_meta": {"type": str, "nargs": None}}
+    )
+    """Iterations where training phases end. Requires fixed global batch size across phases.
+    The CLI accepts a comma-separated list and resolves it to sorted iteration numbers.
+    """
+
     exit_interval: int | None = None
     """Exit the program after the iteration is divisible by this value."""
 
@@ -341,6 +348,9 @@ class SchedulerConfig:
 class LoggerConfig:
     """Configuration settings for logging, including TensorBoard and WandB."""
 
+    dump_param_to_param_group_map: str | None = None
+    """Optional checkpoint path for dumping the parameter-to-optimizer-group mapping."""
+
     log_interval: int = 100
     """Report loss and timing interval."""
 
@@ -525,6 +535,16 @@ class LoggerConfig:
     Defaults to "default" (coarse job/checkpoint/evaluate spans only).
     Equivalent to MEGATRON_OTEL_SPAN_GROUPS env var.
     """
+
+    def validate_shortcut_fusion_metrics(self) -> None:
+        """A fused layer defers its residual write until the next read."""
+        residual_metrics = {"layer-residual-accumulator-l2", "layer-residual-contribution-l2"}
+        requested = {spec.strip().rpartition(":")[0] for spec in self.tensor_metrics}
+        if unsupported := requested & residual_metrics:
+            raise ValueError(
+                "--moe-shortcut-wide-residual-norm-fusion does not support the tensor metrics "
+                f"{sorted(unsupported)}: a fused layer's output is its unwritten input residual."
+            )
 
     def validate(self) -> None:
         """Check logging requirements shared by CLI and native configurations."""
@@ -828,6 +848,16 @@ class CheckpointConfig:
     `_extra_state` are persisted, preserving the previous behavior. Older checkpoints load
     unchanged either way."""
 
+    save_rng_state_per_dp_rank: bool = False
+    """Save distinct RNG states for data-parallel ranks whose runtime RNG streams can diverge."""
+    custom_manager_class: str | None = None
+    """Fully qualified class name for a custom CheckpointManager implementation.
+    When set, checkpoint operations will instantiate and delegate to this class instead of the default
+    checkpoint manager. The custom class must implement the `CheckpointManager` protocol
+    defined in `megatron.training.checkpoint_manager`.
+    Example: ``'mypackage.checkpoint.MyCheckpointManager'``
+    """
+
     @property
     def use_dist_ckpt(self) -> bool:
         """Whether ``ckpt_format`` names a distributed checkpoint (everything but ``torch``).
@@ -850,6 +880,14 @@ class CheckpointConfig:
         assert self.async_strategy in ["nvrx"], \
             f"async_strategy {self.async_strategy} is not supported. Available strategies: nvrx."
 
+        if self.custom_manager_class is not None:
+            from megatron.training.config.instantiate_utils import target_allowlist
+
+            assert target_allowlist.is_allowed(self.custom_manager_class), (
+                f"checkpoint.custom_manager_class {self.custom_manager_class!r} is not permitted by "
+                "the _target_ allowlist. Register its package with "
+                "megatron.training.config.target_allowlist.add_prefix('<package>.') first."
+            )
         assert self.async_write_results_mp_mode in ["fork", "spawn", "forkserver"], (
             f"async_write_results_mp_mode {self.async_write_results_mp_mode!r} is not supported. "
             "Available modes: fork, spawn, forkserver."

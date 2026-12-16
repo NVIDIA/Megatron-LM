@@ -81,7 +81,7 @@ bridge = [
     "pyyaml>=6.0.2",
     "rich",
     "safetensors>=0.4.5",
-    "transformers>=5.21.1,<5.24",
+    "transformers>=5.21.1,<5.25,!=5.24.0",
 ]
 
 training = [
@@ -109,7 +109,7 @@ mlm = [
 
 dev = [
     "nvidia-modelopt[torch]>=0.49.0rc0; sys_platform != 'darwin'",
-    "nvidia-resiliency-ext==0.7.0",
+    "nvidia-resiliency-ext==0.7.1",
     "tqdm",
     "einops~=0.8",
     "tensorstore~=0.1,!=0.1.46,!=0.1.72",
@@ -119,9 +119,9 @@ dev = [
     "megatron-energon[av_decode]~=7.0",
     "av",
     "Pillow>=13.0.0",
-    "flashinfer-python>=0.7.6,<0.8.0",
-    "flash-attn-4[cu13]==4.0.0b33",
-    "nvidia-cudnn-frontend[cutedsl]==1.33.0",
+    "flashinfer-python>=0.7.7,<0.8.0",
+    "flash-attn-4[cu13]==4.0.0b34",
+    "nvidia-cudnn-frontend[cutedsl]==1.35.0",
     # Optional Liger backends; its Triton dependency only ships Linux wheels.
     "liger-kernel==0.8.5; sys_platform == 'linux'",
     "wget",
@@ -148,26 +148,31 @@ inference = [
     "pyzmq",
     "quart",
     # The DSA kernels (flashinfer.sdsa, flashinfer.token_sparse) need >=0.7.5.post1; the floor matches the
-    # 0.7.6 pin below so every platform resolves a single flashinfer-python version.
-    "flashinfer-python>=0.7.6,<0.8.0",
+    # 0.7.7 pin below so every platform resolves a single flashinfer-python version.
+    "flashinfer-python>=0.7.7,<0.8.0",
     # flashinfer-jit-cache ships pre-compiled CUTLASS MoE kernels and must match
     # flashinfer-python exactly; bump both together. The wheels are CUDA-major
     # specific and only published on flashinfer.ai (cu130 to match the dev image).
     # The pin must also satisfy the dev group's flashinfer-python range.
-    "flashinfer-python==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache==0.7.6; sys_platform == 'linux'",
+    "flashinfer-python==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache==0.7.7; sys_platform == 'linux'",
     # flashinfer-jit-cache is split into per-arch packages that also live only on
     # flashinfer.ai. uv only applies [tool.uv.sources] to direct dependencies, so
     # each one is listed here (same pin) and routed to the flashinfer index below.
-    "flashinfer-jit-cache-sm80==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm89==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm90a==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm100a==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm103a==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm110a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm120f==0.7.6; sys_platform == 'linux'",
-    "flashinfer-jit-cache-sm121a==0.7.6; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm80==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm89==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm90a==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm100a==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm103a==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm110a==0.7.7; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm120f==0.7.7; sys_platform == 'linux'",
+    "flashinfer-jit-cache-sm121a==0.7.7; sys_platform == 'linux' and platform_machine == 'aarch64'",
     "tilelang>=0.1.12; sys_platform == 'linux'",
+]
+
+inference-disagg = [
+    "ai-dynamo>=1.7.1; sys_platform == 'linux'",
+    "nixl>=1.5.2; sys_platform == 'linux'",
 ]
 
 nvshmem = [
@@ -233,6 +238,7 @@ linting = [
     "isort==5.13.2",
     "flake8==7.1.0",
     "pylint==3.2.6",
+    "mypy==2.4.1",
 ]
 ci = ["python-gitlab", "slack-sdk", "pandas"]
 no_pypi_wheels = ["flash_mla", "emerging_optimizers"]
@@ -260,6 +266,9 @@ override-dependencies = [
     "torch; sys_platform == 'never'",
     "torchvision; sys_platform == 'never'",
     "triton; sys_platform == 'never'",
+    # LeptonAI 0.27.3 caps anyio at 4.9.0; require the CVE-2026-63374 fix (4.14.2). An override
+    # replaces every declared anyio requirement, so restate the <5 cap OpenAI and Starlette set.
+    "anyio>=4.14.2,<5",
     "filelock>=4.2.1",  # CVE-2026-112940; multi-storage-client 0.51 caps filelock below 4
     "tilelang==0.1.13",
     "apache-tvm-ffi==0.1.12",
@@ -302,16 +311,16 @@ requires-dist = ["torch", "packaging", "ninja"]
 # Keep this in sync with the flashinfer-jit-cache pin in the inference extra.
 [[tool.uv.dependency-metadata]]
 name = "flashinfer-jit-cache"
-version = "0.7.6+cu130"
+version = "0.7.7+cu130"
 requires-dist = [
-    "flashinfer-jit-cache-sm80==0.7.6",
-    "flashinfer-jit-cache-sm89==0.7.6",
-    "flashinfer-jit-cache-sm90a==0.7.6",
-    "flashinfer-jit-cache-sm100a==0.7.6",
-    "flashinfer-jit-cache-sm103a==0.7.6",
-    "flashinfer-jit-cache-sm110a==0.7.6; platform_machine == 'aarch64'",
-    "flashinfer-jit-cache-sm120f==0.7.6",
-    "flashinfer-jit-cache-sm121a==0.7.6; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm80==0.7.7",
+    "flashinfer-jit-cache-sm89==0.7.7",
+    "flashinfer-jit-cache-sm90a==0.7.7",
+    "flashinfer-jit-cache-sm100a==0.7.7",
+    "flashinfer-jit-cache-sm103a==0.7.7",
+    "flashinfer-jit-cache-sm110a==0.7.7; platform_machine == 'aarch64'",
+    "flashinfer-jit-cache-sm120f==0.7.7",
+    "flashinfer-jit-cache-sm121a==0.7.7; platform_machine == 'aarch64'",
 ]
 
 [tool.uv.sources]
@@ -376,6 +385,7 @@ markers = [
     "flaky: mark flaky tests for LTS environment",
     "flaky_in_dev: mark flaky tests for DEV environment",
     "launch_on_gb200: mark a unit test to be launched on GB200 hardware (4 GPUs/node)",
+    "large(ranks=1): needs several GiB of device memory (e.g. int32-limit sizes); runs only when the -m expression names it, as the unit-tests-large scope does, each case in its own process on `ranks` GPUs",
     "single_rank: the test needs one rank and no other rank's participation; full CI runs pack these tests as concurrent one-GPU shards (tests/unit_tests/run_ci_test.sh)",
 ]
 

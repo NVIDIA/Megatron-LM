@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Translate MoE FC1 checkpoint rows between contiguous and runtime GLU layouts.
+"""Translate FC1 checkpoint rows between contiguous and configured runtime GLU layouts.
 
 Native distributed checkpoints use Core factories for model and model-space
 optimizer tensors. The plain-tensor helpers below serve legacy torch checkpoints,

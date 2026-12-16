@@ -155,7 +155,7 @@ def test_real_grouped_mlp_factories_use_the_configured_layout(
         moe_mlp_glu_interleave_size=2,
         moe_shared_expert_intermediate_size=64,
         use_grouped_gemm_for_shared_expert=True,
-        moe_shared_expert_glu_interleave_size=4,
+        moe_shared_expert_glu_interleave_size=32,
     )
     submodules = get_submodules(
         get_gpt_layer_with_transformer_engine_submodules(2, moe_grouped_gemm=True).mlp
@@ -165,7 +165,7 @@ def test_real_grouped_mlp_factories_use_the_configured_layout(
         assert linear.single_grouped_weight == single_weight
         if single_weight:
             assert "weight" in dict(linear.named_parameters(recurse=False))
-    for module, size in ((layer.experts, 2), (layer.shared_experts, 4)):
+    for module, size in ((layer.experts, 2), (layer.shared_experts, 32)):
         state = module.sharded_state_dict(
             metadata={'dp_cp_group': parallel_state.get_data_parallel_group()}
         )
@@ -187,11 +187,12 @@ def test_real_grouped_mlp_factories_use_the_configured_layout(
             views = list(factory.data.unbind(0)) if grouped else [factory.data]
             canonical = []
             for expert, view in enumerate(views):
-                # Keep small BF16-exact row values, distinct within each expert.
-                rows = torch.arange(view.shape[0], device=view.device) % 32 + expert * 32
+                # Distinguish adjacent 32-row blocks as well as different experts.
+                rows = torch.arange(view.shape[0], device=view.device) + expert * view.shape[0]
                 value = rows[:, None].expand_as(view).to(view.dtype)
                 canonical.append(value)
             runtime = [_runtime(value, size) for value in canonical]
+            assert not torch.equal(runtime[0], canonical[0])
             with torch.no_grad():
                 factory.data.copy_(torch.stack(runtime) if grouped else runtime[0])
             built = factory.build()
