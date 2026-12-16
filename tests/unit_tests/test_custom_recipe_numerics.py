@@ -212,6 +212,10 @@ def test_custom_recipe_matches_native(
             pytest.skip("TE CuTeDSL grouped MLP fusion supports only MXFP8 and NVFP4 recipes")
         if path == "grouped" and torch.cuda.get_device_capability()[0] >= 10:
             pytest.skip("Native TE GroupedTensor FP8 block scaling is unsupported on Blackwell")
+        if path != "dense" and torch.cuda.get_device_capability()[0] < 10:
+            # The native reference itself fails here: cuBLAS has no FP8 block-scaling
+            # algorithm for these expert GEMM shapes on Hopper.
+            pytest.skip("Native TE FP8 block-scaling expert GEMMs are unsupported on Hopper")
     # Keep algorithm selection fixed across the pair; the fuser path still exercises
     # the TE operation fuser with its supported grouped-GEMM implementation.
     monkeypatch.setenv("NVTE_ALLOW_NONDETERMINISTIC_ALGO", "0")

@@ -496,6 +496,17 @@ def _skip_unless_mxfp8_available():
         pytest.skip(reason)
 
 
+def _skip_unless_nvfp4_available():
+    availability = te_extension.te.pytorch.is_nvfp4_available()
+    if isinstance(availability, tuple):
+        nvfp4_available, reason = availability
+    else:
+        nvfp4_available, reason = availability, "NVFP4 needs Blackwell"
+    if not nvfp4_available:
+        pytest.skip(reason)
+
+
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not te_extension.HAVE_TE, reason="Transformer Engine is not installed")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.parametrize(
@@ -503,6 +514,10 @@ def _skip_unless_mxfp8_available():
 )
 def test_custom_recipe_dense_forward_backward_receives_semantic_role_names(factory_path):
     _skip_unless_fp8_available()
+    if torch.cuda.get_device_capability()[0] < 10:
+        # TE disables fused FP8 current-scaling attention below sm100 and FlashAttention 3
+        # for FP8 training, so no DPA backend accepts these quantizers on Hopper.
+        pytest.skip("FP8 dot-product attention with these custom quantizers needs sm100+")
 
     Utils.initialize_model_parallel(1, 1)
     try:
@@ -1059,11 +1074,13 @@ def test_finish_init_names_match_module_paths_without_pipelining(model_type):
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.launch_on_gb200
 @pytest.mark.skipif(not te_quantization.HAVE_TE, reason="Transformer Engine is not installed")
 @pytest.mark.parametrize(
     "quant_kwargs",
     [
-        pytest.param({"fp8": "e4m3", "fp8_recipe": "mxfp8"}, id="fp8"),
+        # Tensorwise current scaling runs on Hopper and Blackwell alike.
+        pytest.param({"fp8": "e4m3", "fp8_recipe": "tensorwise"}, id="fp8"),
         pytest.param({"fp4": "e2m1", "fp4_recipe": "nvfp4"}, id="fp4"),
         pytest.param({"custom_recipe": TEST_FACTORY_PATH}, id="custom"),
     ],
@@ -1075,6 +1092,8 @@ def test_disabled_quantization_context_restores_enclosing_recipe(quant_kwargs, c
     from megatron.core.fp8_utils import get_fp8_disabled_context
 
     _skip_unless_fp8_available()
+    if "fp4" in quant_kwargs:
+        _skip_unless_nvfp4_available()
     config = TransformerConfig(num_layers=1, hidden_size=128, num_attention_heads=4, **quant_kwargs)
     recipe = te_quantization.get_te_quantization_recipe(config)
     disable = (
