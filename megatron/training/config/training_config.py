@@ -835,6 +835,42 @@ class CheckpointConfig:
     process. For torch_dist the number of checkpoint files is
     ``saving ranks * dist_ckpt_workers``."""
 
+    also_save_hf_checkpoint: bool = False
+    """Export an additional HuggingFace checkpoint next to each Megatron checkpoint.
+
+    The native checkpoint under ``iter_*/`` is written exactly as without this flag. In
+    addition, the model weights are exported as HuggingFace ``*.safetensors`` under
+    ``iter_*/hf/``, together with the HF ``config.json``, tokenizer and (optional) custom
+    modeling files, through ``AutoBridge``. With ``model.peft`` set, only the adapter is exported
+    (``adapter_model.safetensors`` and ``adapter_config.json``, loadable with
+    ``peft.PeftModel.from_pretrained``). Applies to persistent global checkpoints only.
+
+    Warning:
+        The export is synchronous and runs on the checkpoint save critical path, also when
+        ``--async-save`` is set. It can slow down saving considerably and is meant for small
+        models or debugging. For large models, run a separate background conversion job that
+        picks up new native checkpoints instead."""
+
+    hf_source_path: str | None = None
+    """HuggingFace model id or local path used as the template for the exported config,
+    tokenizer and shard layout when ``also_save_hf_checkpoint`` is set.
+
+    When unset, the source is resolved in this order: the ``hf_model_id`` that ``AutoBridge``
+    recorded on the model config (``extra_checkpoint_metadata``), then
+    ``tokenizer.tokenizer_model``. An explicit ``hf_source_path`` always wins."""
+
+    hf_trust_remote_code: bool = False
+    """Trust remote code when building the ``AutoBridge`` for the HF export. Required for
+    models with custom modeling files."""
+
+    hf_distributed_save: bool = False
+    """With ``also_save_hf_checkpoint``, let several ranks share the safetensors write load
+    instead of rank 0 writing every shard. See ``SafeTensorsStateSource.save_generator``."""
+
+    hf_save_every_n_ranks: int = 1
+    """In a distributed HF save, only every n-th rank (0, n, 2n, ...) writes shards.
+    Only effective with ``hf_distributed_save``."""
+
     override_ckpt_iteration: int | None = None
     """Override the iteration stored in the loaded checkpoint. Also resets
     consumed_train_samples accordingly so the data loader replays samples from that
@@ -857,30 +893,6 @@ class CheckpointConfig:
     defined in `megatron.training.checkpoint_manager`.
     Example: ``'mypackage.checkpoint.MyCheckpointManager'``
     """
-
-    also_save_hf_checkpoint: bool = False
-    """Export an additional HuggingFace artifact under ``iter_*/hf/`` next to each global
-    Megatron checkpoint. Without PEFT this writes the full model (``*.safetensors`` plus
-    ``config.json`` and tokenizer files); with ``model.peft`` set it writes only a
-    PEFT-compatible ``adapter_model.safetensors`` and ``adapter_config.json`` that
-    ``peft.PeftModel.from_pretrained`` can load.
-
-    The export runs synchronously on the checkpoint save critical path, so a full-model
-    export can slow saves considerably on large models."""
-
-    hf_source_path: str | None = None
-    """HuggingFace model id or local path that templates config/tokenizer files and, for
-    adapters, is recorded as ``base_model_name_or_path``. When unset, the ``hf_model_id``
-    recorded in the model config by AutoBridge is used, then ``tokenizer.tokenizer_model``."""
-
-    hf_trust_remote_code: bool = False
-    """Trust remote code when building the AutoBridge used for the HF export."""
-
-    hf_distributed_save: bool = False
-    """Spread the full-model safetensors writes across ranks. Ignored for adapter export."""
-
-    hf_save_every_n_ranks: int = 1
-    """Rank stride for writing shards when ``hf_distributed_save`` is set."""
 
     @property
     def use_dist_ckpt(self) -> bool:
@@ -912,16 +924,6 @@ class CheckpointConfig:
                 "the _target_ allowlist. Register its package with "
                 "megatron.training.config.target_allowlist.add_prefix('<package>.') first."
             )
-        if self.also_save_hf_checkpoint:
-            assert self.ckpt_format == "torch_dist", (
-                "also_save_hf_checkpoint=True requires ckpt_format='torch_dist', "
-                f"got {self.ckpt_format!r}."
-            )
-            assert self.non_persistent_ckpt_type != "local", (
-                "also_save_hf_checkpoint=True is not compatible with local non-persistent "
-                "checkpoints."
-            )
-        assert self.hf_save_every_n_ranks >= 1, "hf_save_every_n_ranks must be >= 1."
         assert self.async_write_results_mp_mode in ["fork", "spawn", "forkserver"], (
             f"async_write_results_mp_mode {self.async_write_results_mp_mode!r} is not supported. "
             "Available modes: fork, spawn, forkserver."
@@ -944,6 +946,24 @@ class CheckpointConfig:
         if self.verify_integrity:
             assert self.ckpt_format == "torch_dist", \
                 f"`verify_integrity` is only supported with torch_dist checkpoint format."
+
+        if self.also_save_hf_checkpoint:
+            # The HF export gathers weights from the live model, so it is independent of the
+            # native format, but it only runs next to a persistent distributed checkpoint.
+            assert self.ckpt_format != "fsdp_dtensor", (
+                "--also-save-hf-checkpoint is not supported with --ckpt-format fsdp_dtensor. "
+                "Use --ckpt-format torch_dist to export HF weights during training."
+            )
+            assert self.use_dist_ckpt, (
+                "--also-save-hf-checkpoint requires a distributed checkpoint format "
+                "(--ckpt-format torch_dist or torch_dcp)."
+            )
+            assert self.non_persistent_ckpt_type != "local", (
+                "--also-save-hf-checkpoint is not compatible with local non-persistent "
+                "checkpoints. Use --non-persistent-ckpt-type global or disable non-persistent saving."
+            )
+        assert self.hf_save_every_n_ranks >= 1, \
+            f"--hf-save-every-n-ranks must be >= 1, got {self.hf_save_every_n_ranks}."
 
         if self.ckpt_convert_format is not None:
             assert self.ckpt_convert_save is not None
