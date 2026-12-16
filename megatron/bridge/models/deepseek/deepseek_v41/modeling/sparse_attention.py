@@ -238,10 +238,13 @@ class V41Indexer(nn.Module):
         self.sparse_loss = bool(getattr(config, "dsa_indexer_use_sparse_loss", False))
         # The fused loss trains the indexer on its own selection only, and cuDNN's backward for
         # it is built for one head width; any other setting keeps the PyTorch loss.
-        self.fused_loss = (
-            uses_fused_kernels(config)
-            and self.sparse_loss
-            and self.head_dim == kernels.INDEX_HEAD_DIM
+        fused = uses_fused_kernels(config) and self.head_dim == kernels.INDEX_HEAD_DIM
+        self.fused_loss = fused and self.sparse_loss
+        # The kernels' scores carry no gradient: they serve a frozen indexer and the fused loss.
+        self.fused_selection = (
+            fused
+            and self.n_heads in kernels.INDEX_HEADS
+            and (self.loss_coeff <= 0 or self.fused_loss)
         )
         self.linear_wq_b = linear(
             config.q_lora_rank, self.n_heads * self.head_dim, init_method, config
@@ -315,9 +318,10 @@ class V41Indexer(nn.Module):
                 self.head_dim**-0.5 * self.n_heads**-0.5
             )
             visible = state.visible_lengths(seq_len, ratio, x.device)
+            impl = kernels if self.fused_selection else ops
             # The fused loss differentiates the selected scores itself.
             with torch.set_grad_enabled(supervised and not self.fused_loss):
-                scores = ops.indexer_scores(query, state.index_keys, head_weights, visible)
+                scores = impl.indexer_scores(query, state.index_keys, head_weights, visible)
 
         with torch.no_grad():
             ranking = scores.detach()
@@ -329,7 +333,7 @@ class V41Indexer(nn.Module):
                 if state.candidates is None:
                     raise ValueError("The CSA2 candidate source must run before its consumers.")
                 ranking = ranking.masked_fill(~state.candidates, -torch.inf)
-            selected = ops.select_topk_positions(ranking, visible, self.topk, offset)
+            selected = impl.select_topk_positions(ranking, visible, self.topk, offset)
             if not supervised:
                 return selected, None
             if self.fused_loss:

@@ -7,6 +7,7 @@ selected key of every query and the indexer loss scores every compressed positio
 runs the two through the kernels that Megatron Core's DeepSeek-V4 attention uses instead:
 
 * FlashMLA's sparse attention forward with cuDNN's backward for it;
+* cuDNN's indexer scores and radix top-k for the selection of compressed positions;
 * cuDNN's teacher distribution and indexer gradients for the sparse indexer loss.
 
 The hyper connections of :mod:`.ops` mix the full-width residual streams in FP32 and keep those
@@ -36,6 +37,9 @@ HEAD_DIM = 512
 
 INDEX_HEAD_DIM = 128
 """Width of an indexer head that cuDNN's sparse indexer backward is built for."""
+
+INDEX_HEADS = (32, 64)
+"""Numbers of indexer heads that cuDNN's BF16 indexer scores are built for."""
 
 TESTED_CAPABILITY = 10
 """Major CUDA compute capability (Blackwell) that the kernel path is tested on."""
@@ -307,6 +311,83 @@ def sparse_indexer_loss(
         torch.logaddexp(lse, attn_sink.detach().float().view(1, 1, heads)),
         scale,
     )
+
+
+def indexer_scores(
+    query: Tensor, keys: Tensor, head_weights: Tensor, visible_lengths: Tensor
+) -> Tensor:
+    """:func:`.ops.indexer_scores` on cuDNN's indexer kernel, without the per-head scores.
+
+    The kernel scores every position of a row for every query of that row; the queries' reach
+    is applied afterwards, as in :mod:`.ops`, so that the rows may start anywhere in their
+    documents. The scores carry no gradient.
+
+    Args:
+        query: ``[batch, sequence, heads, dim]`` BF16 rotated indexer queries.
+        keys: ``[batch, positions, dim]`` BF16 rotated indexer keys, one shared head.
+        head_weights: ``[batch, sequence, heads]`` BF16, already scaled.
+        visible_lengths: ``[sequence, 1]`` or ``[batch, sequence, 1]`` number of positions each
+            query can reach.
+
+    Returns:
+        ``[batch, sequence, positions]`` FP32, ``-inf`` at positions out of reach.
+    """
+    from cudnn import DSA
+
+    batch, seq_len, heads, dim = query.shape
+    positions = keys.size(1)
+    rows = torch.arange(batch + 1, device=query.device, dtype=torch.int32)
+    scores = DSA.indexer_forward_wrapper(
+        query.detach().reshape(batch * seq_len, heads, dim).contiguous(),
+        keys.detach().reshape(batch * positions, 1, dim).contiguous(),
+        head_weights.detach().reshape(batch * seq_len, heads).contiguous(),
+        ratio=1,
+        cu_seqlens_q=rows * seq_len,
+        cu_seqlens_k=rows * positions,
+        max_seqlen_q=seq_len,
+        max_seqlen_k=positions,
+        # Every key of the row is in reach for the kernel.
+        q_causal_offsets=torch.full_like(rows[:-1], positions),
+    )["scores"].view(batch, seq_len, positions)
+    reachable = torch.arange(positions, device=query.device) < visible_lengths
+    return scores.masked_fill_(~reachable, -torch.inf)
+
+
+def select_topk_positions(
+    scores: Tensor, visible_lengths: Tensor, topk: int, offset: int
+) -> Tensor:
+    """:func:`.ops.select_topk_positions` on cuDNN's radix top-k.
+
+    Among equal scores at the cut the kernel decides which positions are kept; :mod:`.ops`
+    keeps the lowest positions. The two select the same number of positions with the same
+    scores, but not always the same positions.
+
+    Args:
+        scores: ``[batch, sequence, positions]``, ``-inf`` where a query has no choice.
+        visible_lengths: ``[sequence, 1]`` or ``[batch, sequence, 1]`` number of positions each
+            query can reach.
+        topk: Number of positions to keep per query.
+        offset: Added to every kept position.
+
+    Returns:
+        ``[batch, sequence, min(topk, positions)]`` int64 in position order, -1 in unused slots.
+    """
+    from cudnn import DSA
+
+    from megatron.core.transformer.experimental_attention_variant.csa_utils import packed_layout
+
+    batch, seq_len, positions = scores.shape
+    slots = min(topk, positions)
+    flat = scores.reshape(batch * seq_len, positions).contiguous()
+    lengths = visible_lengths.expand(batch, seq_len, 1).reshape(-1).clamp(max=positions)
+    lengths = lengths.to(torch.int32).contiguous()
+    picked = DSA.indexer_top_k_wrapper(flat, lengths, top_k=slots, next_n=1, return_val=False)[
+        "indices"
+    ]
+    # Drops the slots past a query's reach and the positions that score -inf.
+    picked, _ = packed_layout.sanitize_topk(picked, flat, lengths)
+    picked = torch.where(picked >= 0, picked.long(), positions).sort(dim=-1).values
+    return torch.where(picked < positions, picked + offset, -1).view(batch, seq_len, slots)
 
 
 def hyper_connection_mixes(

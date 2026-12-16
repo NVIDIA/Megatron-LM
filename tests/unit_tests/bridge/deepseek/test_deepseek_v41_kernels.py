@@ -21,7 +21,7 @@ HEADS, HIDDEN, STREAMS = 8, 64, 4
 
 
 def _config(backend, **overrides):
-    return SimpleNamespace(
+    settings = dict(
         hidden_size=HIDDEN,
         num_attention_heads=HEADS,
         v_head_dim=kernels.HEAD_DIM,
@@ -56,8 +56,9 @@ def _config(backend, **overrides):
         mhc_epsilon=1e-6,
         mhc_sinkhorn_iterations=20,
         mhc_init_gating_factor=0.01,
-        **overrides,
     )
+    settings.update(overrides)
+    return SimpleNamespace(**settings)
 
 
 @pytest.fixture(autouse=True)
@@ -72,15 +73,16 @@ def _relative_error(actual, expected):
     return ((actual - expected).norm() / expected.norm().clamp_min(1e-12)).item()
 
 
-def _pair(build, fp32=lambda name: True, **fused_settings):
+def _pair(build, fp32=lambda name: True, shared=None, **fused_settings):
     """The same module on the fused kernels and in plain PyTorch, with equal parameters.
 
     Parameters are BF16 except those that ``fp32`` names, which Megatron keeps in FP32.
-    ``fused_settings`` are config fields of the fused module only.
+    ``shared`` are config fields of both modules, ``fused_settings`` of the fused one only.
     """
     torch.manual_seed(0)
-    fused = build(_config("cudnn", **fused_settings)).cuda()
-    plain = build(_config("none")).cuda()
+    shared = shared or {}
+    fused = build(_config("cudnn", **shared, **fused_settings)).cuda()
+    plain = build(_config("none", **shared)).cuda()
     for name, parameter in fused.named_parameters():
         if name.endswith("attn_sink"):
             torch.nn.init.normal_(parameter, std=0.5)
@@ -92,21 +94,30 @@ def _pair(build, fp32=lambda name: True, **fused_settings):
     return fused, plain
 
 
-@pytest.mark.parametrize("recompute", [False, True], ids=["kept", "recomputed"])
-def test_attention_layer_matches_plain_pytorch(recompute):
+@pytest.mark.parametrize(
+    ("recompute", "kernel_selection"),
+    [(False, False), (True, False), (False, True)],
+    ids=["kept", "recomputed", "kernel-selection"],
+)
+def test_attention_layer_matches_plain_pytorch(recompute, kernel_selection):
     """Output, indexer loss and every parameter gradient of a Full layer, halo and padding included.
 
     With ``recompute`` the fused layer releases its query after the forward pass and projects
-    it again in backward (selective recomputation of ``mla_up_proj``).
+    it again in backward (selective recomputation of ``mla_up_proj``). With
+    ``kernel_selection`` the indexer has a number of heads that cuDNN scores, and both layers
+    keep every position in reach, where the kernel's top-k and the stable one must agree.
     """
     role = sparse_attention.csa2_layer_role(_config("none"), 1)
     settings = dict(recompute_granularity="selective", recompute_modules=["mla_up_proj"])
+    shared = dict(dsa_indexer_n_heads=32, dsa_indexer_topk=24) if kernel_selection else {}
     fused, plain = _pair(
         lambda config: sparse_attention.V41AttentionBranch(config, role),
         fp32=lambda name: name.endswith("attn_sink"),
+        shared=shared,
         **(settings if recompute else {}),
     )
     assert fused.self_attention.recompute_up_proj == recompute
+    assert fused.self_attention.core_attention.indexer.fused_selection == kernel_selection
     x = torch.randn(2, 37, HIDDEN, device="cuda").bfloat16()
     valid = torch.ones(2, 37, dtype=torch.bool, device="cuda")
     valid[:, :3] = False
@@ -132,6 +143,42 @@ def test_attention_layer_matches_plain_pytorch(recompute):
     for name, parameter in parameters.items():
         assert parameter.grad is not None, name
         assert _relative_error(parameter.grad, expected_parameters[name].grad) < 5e-2, name
+
+
+@pytest.mark.parametrize("per_row", [False, True], ids=["rows-from-zero", "rows-from-anywhere"])
+def test_index_selection_matches_plain_pytorch(per_row):
+    """cuDNN's indexer scores and top-k against :mod:`.ops`, on rows of different reach.
+
+    The top-k is compared on scores without ties: among equal scores the kernel does not keep
+    the lowest positions, as :mod:`.ops` does.
+    """
+    torch.manual_seed(0)
+    batch, seq_len, heads, positions, topk, offset = 2, 37, 32, 150, 8, 37
+    query = torch.randn(batch, seq_len, heads, kernels.INDEX_HEAD_DIM, device="cuda").bfloat16()
+    keys = torch.randn(batch, positions, kernels.INDEX_HEAD_DIM, device="cuda").bfloat16()
+    weights = (torch.randn(batch, seq_len, heads, device="cuda") / heads).bfloat16()
+    if per_row:
+        # The second row starts 60 tokens into its document, as a later context-parallel slice.
+        starts = torch.tensor([0, 60], device="cuda").view(batch, 1)
+        visible = ((starts + torch.arange(1, seq_len + 1, device="cuda")) * 2).unsqueeze(-1)
+    else:
+        visible = ops.visible_compressed_lengths(seq_len, 1, query.device) * 2
+    visible = visible.clamp(max=positions)
+
+    scores = kernels.indexer_scores(query, keys, weights, visible)
+    expected = ops.indexer_scores(query, keys, weights, visible)
+    assert scores.dtype == torch.float32 and scores.shape == expected.shape
+    reachable = expected > -torch.inf
+    assert torch.equal(scores > -torch.inf, reachable)
+    assert _relative_error(scores[reachable], expected[reachable]) < 2e-2
+
+    # Distinct values per query, three in four positions ruled out as non-candidates do.
+    order = torch.rand(batch, seq_len, positions, device="cuda").argsort(dim=-1)
+    ranking = order.float().masked_fill_(~reachable, -torch.inf)
+    ranking.masked_fill_(torch.rand(batch, 1, positions, device="cuda") < 0.75, -torch.inf)
+    selected = kernels.select_topk_positions(ranking, visible, topk, offset)
+    assert torch.equal(selected, ops.select_topk_positions(ranking, visible, topk, offset))
+    assert bool((selected[..., 1:] > selected[..., :-1]).logical_or(selected[..., 1:] < 0).all())
 
 
 @pytest.mark.parametrize("per_row", [False, True], ids=["rows-from-zero", "rows-from-anywhere"])
