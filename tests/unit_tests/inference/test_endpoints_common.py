@@ -489,6 +489,7 @@ _ENGINE_OWNED_FIELDS = {
     "num_tokens_total",
     "streaming",
     "do_kv_handoff",
+    "is_greedy",
 }
 _EVERY_FIELD_REQUEST = {
     "seed": 42,
@@ -610,7 +611,7 @@ async def test_include_stop_str_in_output_keeps_the_stop_sequence_in_the_respons
                 ]
             ),
             "Error during inference: boom",
-            [],
+            [1, 2, 3],
             id="engine-error",
         ),
     ],
@@ -809,8 +810,8 @@ async def test_failed_requests_are_reported(path, replies, expected_by_path):
 class TextDetokenizer:
     """Stands in for the incremental detokenizer, which only accepts HF fast tokenizers."""
 
-    def __init__(self, tokenizer, prompt_tokens):
-        del prompt_tokens
+    def __init__(self, tokenizer, prompt_tokens, *, remove_eos=True):
+        del prompt_tokens, remove_eos
         self._tokenizer = tokenizer
         self.text = ""
 
@@ -822,6 +823,9 @@ class TextDetokenizer:
     @property
     def text_length(self):
         return len(self.text)
+
+    def finish(self):
+        return ""
 
 
 def build_streaming_app(path, client, monkeypatch, **config):
@@ -910,12 +914,13 @@ async def test_streaming_fans_out_and_reports_usage_on_request(path, include_usa
     assert sorted(choice["index"] for choice in finals) == [0, 1, 2]
     assert all(choice["generated_text"] == "<12><13>" for choice in finals)
     usage = [p["usage"] for p in payloads if "usage" in p]
+    prompt_tokens = 2 if path == CHAT_PATH else 6
     assert usage == (
         [
             {
-                "prompt_tokens": 2,
+                "prompt_tokens": prompt_tokens,
                 "completion_tokens": 6,
-                "total_tokens": 8,
+                "total_tokens": prompt_tokens + 6,
                 "prompt_tokens_details": {"cached_tokens": 0},
             }
         ]
@@ -923,3 +928,68 @@ async def test_streaming_fans_out_and_reports_usage_on_request(path, include_usa
         else []
     )
     assert client.aborted == []
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_streaming_partial_admission_failure_aborts_admitted_work(path, monkeypatch):
+    class PartiallyFailingClient(ReplyingClient):
+        def add_request_streaming(
+            self, prompt_tokens, sampling_params, *, multi_modal_data=None, offload_params=None
+        ):
+            if len(self.prompt_tokens) == 2:
+                raise RuntimeError("zmq send failed")
+            self.prompt_tokens.append(list(prompt_tokens))
+            self.sampling_params.append(sampling_params)
+            self.multi_modal_data.append(multi_modal_data)
+            self.offload_params.append(offload_params)
+            request_id = len(self.prompt_tokens)
+            self.streamed.append(request_id)
+            return AsyncStream(
+                request_id=request_id,
+                cancel=lambda request_id=request_id: self.aborted.append(request_id),
+            )
+
+    client = PartiallyFailingClient()
+    app = build_streaming_app(path, client, monkeypatch)
+
+    response = await app.test_client().post(path, json={**FAN_OUT_BODIES[path], "stream": True})
+
+    assert response.status_code == 500
+    assert await response.get_data(as_text=True) == "Error submitting request: zmq send failed"
+    assert client.aborted == [1, 2]
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_non_object_json_body_is_rejected_before_submission(path, monkeypatch):
+    """A JSON array is not a request object; reject it instead of failing with a 500."""
+    client = ReplyingClient()
+    app = build_streaming_app(path, client, monkeypatch)
+
+    response = await app.test_client().post(path, json=["not", "an", "object"])
+
+    assert response.status_code == 400
+    assert "Invalid or missing JSON body" in (await response.get_data(as_text=True))
+    assert client.prompt_tokens == []
+
+
+@pytest.mark.asyncio
+@PATHS
+async def test_streaming_usage_counts_cached_tokens_per_prompt(path, monkeypatch):
+    """Completions sum cached tokens over their prompts; chat choices share one prompt."""
+    client = ReplyingClient(
+        [
+            completed_reply(f"req-{index}", [10, 11], [12, 13], num_cached_tokens=index)
+            for index in range(1, 4)
+        ]
+    )
+    app = build_streaming_app(path, client, monkeypatch)
+    body = {**FAN_OUT_BODIES[path], "stream": True, "stream_options": {"include_usage": True}}
+
+    response = await app.test_client().post(path, json=body)
+
+    payloads, done = await sse_payloads(response)
+    assert done
+    (usage,) = [p["usage"] for p in payloads if "usage" in p]
+    assert usage["prompt_tokens_details"] == {"cached_tokens": 3 if path == CHAT_PATH else 6}
