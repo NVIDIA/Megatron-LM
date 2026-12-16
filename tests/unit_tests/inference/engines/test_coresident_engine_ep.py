@@ -64,6 +64,8 @@ MAX_SEQ_LEN = 2048
 
 
 def _model(tp, num_experts=4, inference_rng_tracker=True, mtp=False, overlap=False):
+    # Every EP rank needs a whole number of experts, including on eight-GPU CI.
+    num_experts = -(-num_experts // Utils.world_size) * Utils.world_size
     # A training run with local CUDA graphs, such as Megatron-RL's, uses the training tracker
     # with graph-safe RNG states.
     model_parallel_cuda_manual_seed(

@@ -316,6 +316,17 @@ def test_coresident_engine_matches_native_across_refit_and_rebuilds(
     engine.suspend()
     assert not _prefill_running()
     assert torch.cuda.current_stream() == torch.cuda.default_stream()
+    if kv_mode == KVCacheManagementMode.PERSIST and model_type == "transformer":
+        # Replacing storage under a captured forward would leave decode on stale weights.
+        weight = next(p for p in layer.parameters() if p.dim() == 2)
+        previous = weight.data
+        weight.data = previous.clone()
+        try:
+            with pytest.raises(RuntimeError, match="Refit captured parameters in place"):
+                engine.resume()
+        finally:
+            weight.data = previous
+        assert engine.state == EngineState.SUSPENDED
     _refit(model, rebind=kv_mode == KVCacheManagementMode.RECOMPUTE)
     if model_type == "hybrid":
         # Refit refreshes the decode model only. The prefill graphs must see
@@ -613,7 +624,11 @@ def test_retry_after_prefill_startup_failure(coresident_env, monkeypatch):
     """A failed executor build returns the thread to its caller and allows a fresh resume."""
     engine = _engine(_model("transformer"), "transformer", start_suspended=True)
 
+    build = type(engine._worker)._build_executor
+
     def fail(self, context):
+        # Fail after graph capture but before the worker publishes its executor.
+        build(self, context)
         raise MemoryError("executor build failed")
 
     previous_barriers = SymmetricMemoryManager.decoupled_barriers()
@@ -622,6 +637,10 @@ def test_retry_after_prefill_startup_failure(coresident_env, monkeypatch):
         with pytest.raises(MemoryError, match="executor build failed"):
             engine.resume()
     assert engine._rounds is None
+    for module in engine._worker.model.modules():
+        if isinstance(module, CudaGraphManager):
+            assert not module.cudagraph_runners
+            assert not module.custom_cudagraphs_lookup_table
     assert engine.state == EngineState.SUSPENDED
     assert torch.cuda.current_stream() == torch.cuda.default_stream()
     assert SymmetricMemoryManager.decoupled_barriers() == previous_barriers
@@ -903,8 +922,11 @@ class _Group:
 def test_rejects_multimodal_models():
     wrapper = types.SimpleNamespace(supports_image=True, supports_video=False, supports_audio=False)
     controller = types.SimpleNamespace(inference_wrapped_model=wrapper)
+    released = []
+    worker = types.SimpleNamespace(close=lambda: released.append(True))
     with pytest.raises(ValueError, match="text-only"):
-        CoresidentDynamicInferenceEngine(controller, context=None, prefill_worker=None)
+        CoresidentDynamicInferenceEngine(controller, context=None, prefill_worker=worker)
+    assert released == [True]
 
 
 @pytest.mark.parametrize("model_type", ["transformer", "hybrid"])

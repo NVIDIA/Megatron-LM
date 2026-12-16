@@ -429,6 +429,7 @@ class PrefillWorker:
         self.device = torch.cuda.current_device()
         self.model = None
         self._shared = ()
+        self._decode_addresses = ()
         self.executor = None
         self._thread = None
 
@@ -455,7 +456,13 @@ class PrefillWorker:
 
         sm_counts = prefill_sms or halving_sm_counts(*sm_granularity())
         # The partitions a round may run on, then the whole GPU with its own hardware queues.
-        self.levels = sm_partitions(sorted(set(sm_counts))) + [whole_device_partition()]
+        self.levels = []
+        try:
+            self.levels = sm_partitions(sorted(set(sm_counts)))
+            self.levels.append(whole_device_partition())
+        except BaseException:
+            self.close()
+            raise
 
     def build_model(self) -> None:
         """Copy the engine's model (see `_shared_copy`). Call once its weights are present."""
@@ -477,7 +484,22 @@ class PrefillWorker:
             widen_experts(self.model, self._expert_stacks, self._config.pg_collection)
         self._shared = _storage_key(_shared_tensors(self.decode_model))
 
-    def refit(self) -> None:
+    def _decode_graph_addresses(self) -> tuple:
+        """Addresses captured by decode. An eager layer can still rebind its parameters."""
+        roots = dict.fromkeys(
+            runner.base_module
+            for module in self.decode_model.modules()
+            if isinstance(module, CudaGraphManager)
+            for runner in module.cudagraph_runners
+            if runner.fwd_graph is not None
+        )
+        return tuple(t.data_ptr() for root in roots for t in _shared_tensors(root))
+
+    def record_decode_capture(self) -> None:
+        """Save the weight addresses after a fresh capture, including on resume."""
+        self._decode_addresses = self._decode_graph_addresses()
+
+    def refit(self, *, live_hybrid_state: bool = False) -> None:
         """Follow a refit of the engine's model. The thread must have stopped.
 
         A refit that writes the weights in place reaches the copy, since the copy shares
@@ -491,14 +513,36 @@ class PrefillWorker:
         """
         if self.model is None:
             return
+        experts_moved = (
+            self._expert_block is not None
+            and _storage_key(expert_stacks(self.decode_model)) != self._expert_views
+        )
+        rebuild = _storage_key(_shared_tensors(self.decode_model)) != self._shared
+        stale = rebuild and self._decode_graph_addresses() != self._decode_addresses
+        # Graph capture and expert gathers are collective. A change on a single
+        # rank must lead every peer to the same rebuild or error.
+        if self._lockstep is not None:
+            flags = torch.tensor(
+                [experts_moved, rebuild, stale, live_hybrid_state], dtype=torch.int32, device="cpu"
+            )
+            dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self._lockstep)
+            experts_moved, rebuild, stale, live_hybrid_state = flags.tolist()
+        if experts_moved:
+            raise RuntimeError(
+                "A refit rebound the expert weight stacks shared with co-resident prefill "
+                "at a smaller expert-parallel size; refit them in place"
+            )
+        if stale:
+            raise RuntimeError(
+                "Retained decode CUDA graphs still reference the previous weights. "
+                "Refit captured parameters in place."
+            )
+        if rebuild and live_hybrid_state:
+            # Prefill capture warms up on ordinary slots in the shared recurrent cache.
+            raise RuntimeError("Refit weights in place while hybrid requests are active.")
         if self._expert_block is not None:
-            if _storage_key(expert_stacks(self.decode_model)) != self._expert_views:
-                raise RuntimeError(
-                    "A refit rebound the expert weight stacks shared with co-resident prefill "
-                    "at a smaller expert-parallel size; refit them in place"
-                )
             gather_experts(self._expert_stacks, self._expert_block)
-        if _storage_key(_shared_tensors(self.decode_model)) == self._shared:
+        if not rebuild:
             return
         self.release()
         self.model = None
@@ -513,7 +557,12 @@ class PrefillWorker:
         an answer from a thread that never started.
         """
         if self.executor is None:
-            self.executor = self._build_executor(engine_context)
+            try:
+                self.executor = self._build_executor(engine_context)
+            except BaseException:
+                # A failed capture may already have installed runners for earlier levels.
+                self._release_graphs()
+                raise
         # Autograd modes are per thread. Serve in the engine thread's mode, so each thread
         # can update tensors the other creates.
         rounds, answers = queue.SimpleQueue(), queue.SimpleQueue()
@@ -538,13 +587,15 @@ class PrefillWorker:
 
         Call this before the engine frees the memory they address.
         """
-        if self.executor is None:
-            return
+        if self.executor is not None:
+            self._release_graphs()
+            self.executor = None
+
+    def _release_graphs(self) -> None:
+        """Discard runners belonging to the previous or partially built context."""
         with thread_state_scope(PREFILL_THREAD_STATE):
             delete_cuda_graphs()
-        # The next executor has a new context, so it must capture its own graphs.
         forget_cuda_graphs(self.model)
-        self.executor = None
 
     def close(self) -> None:
         """Free the executor, the model copy and the worker's process groups, and hand its

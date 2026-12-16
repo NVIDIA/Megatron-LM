@@ -97,13 +97,6 @@ def build_dynamic_inference_engine(
             raise ValueError("coresident requires a CoresidentDynamicInferenceEngine subclass")
         inference_config, prefill_config = coresident_configs(inference_config)
         coresident = inference_config.coresident
-        engine_kwargs["prefill_worker"] = PrefillWorker(
-            model,
-            tokenizer,
-            prefill_config,
-            coresident.prefill_sms,
-            expert_parallel_size=coresident.prefill_expert_parallel_size,
-        )
     else:
         # Set on the calling thread's state (see `thread_state`). A co-resident engine sets
         # it itself while it holds the state.
@@ -148,6 +141,16 @@ def build_dynamic_inference_engine(
     controller = TextGenerationController(
         inference_wrapped_model=inference_wrapped_model, tokenizer=tokenizer
     )
+    # Construct the worker last. A failure while building the context, wrapper
+    # or controller must not strand green contexts or process groups.
+    if inference_config.coresident is not None:
+        engine_kwargs["prefill_worker"] = PrefillWorker(
+            model,
+            tokenizer,
+            prefill_config,
+            coresident.prefill_sms,
+            expert_parallel_size=coresident.prefill_expert_parallel_size,
+        )
     engine = engine_cls(controller=controller, context=context, **engine_kwargs)
     if disaggregated:
         configure_prebuilt_disagg_engine(engine)

@@ -98,9 +98,14 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
 
     def __init__(self, controller, context, prefill_worker: PrefillWorker):
         wrapper = controller.inference_wrapped_model
-        if wrapper.supports_image or wrapper.supports_video or wrapper.supports_audio:
-            raise ValueError("Co-resident prefill serves text-only models")
-        self._partition = whole_device_partition()
+        try:
+            if wrapper.supports_image or wrapper.supports_video or wrapper.supports_audio:
+                raise ValueError("Co-resident prefill serves text-only models")
+            self._partition = whole_device_partition()
+        except BaseException:
+            if prefill_worker is not None:
+                prefill_worker.close()
+            raise
         self._stream = self._partition.stream
         self._on_stream = _OnStream()
         self._worker = prefill_worker
@@ -181,6 +186,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         CudaGraphManager.global_capture_stream = self._stream
         try:
             super().create_cuda_graphs(reset_context=reset_context)
+            self._worker.record_decode_capture()
             context = self.context
             if context.is_hybrid_model and context.num_speculative_tokens:
                 # Load the Mamba rewind kernels with a prefill row (no state writes).
@@ -305,7 +311,14 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         try:
             super().resume()
             # Refit after inference has restored the experts' derived state.
-            self._worker.refit()
+            self._worker.refit(
+                live_hybrid_state=(
+                    self.context.is_hybrid_model
+                    and self.context.total_request_count > 0
+                    and self._worker.executor is not None
+                    and bool(self._worker.executor.context.cuda_graph_batch_dimensions_list)
+                )
+            )
             self._start_prefill()
         except BaseException:
             # A standalone engine may retry resume. A coordinator owns state transitions
