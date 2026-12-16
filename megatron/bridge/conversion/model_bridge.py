@@ -109,7 +109,6 @@ MegatronModel = TypeVar("MegatronModel", bound=MegatronModule)
 _BridgeImplClass = TypeVar("_BridgeImplClass", bound="MegatronModelBridge")
 
 ExportWeightDtype = torch.dtype | Literal["source", "megatron"]
-KVScaleNames = Literal["attention", "kv_projections", "both"]
 
 
 def validate_export_weight_dtype(weight_dtype: ExportWeightDtype) -> None:
@@ -622,10 +621,10 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
     # default export writes these keys there, so strict saving ignores them for plain exports only.
     PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ("_scale_inv",)
 
-    # Names of quantized K/V-cache scales: the attention's (``self_attn.k_scale``), the k_proj /
-    # v_proj names of ModelOpt's HF exporter (``self_attn.k_proj.k_scale``), which vLLM's
-    # DeepSeek-V3-style MLA loads, or both, for models whose deployments each load only one.
-    KV_SCALE_NAMES: ClassVar[KVScaleNames] = "attention"
+    # Set to True when the deployment loads quantized K/V-cache scales only under the k_proj / v_proj
+    # names of ModelOpt's HF exporter (``self_attn.k_proj.k_scale``), not the attention's
+    # (``self_attn.k_scale``), as vLLM's DeepSeek-V3-style MLA does.
+    KV_SCALES_ON_KV_PROJECTIONS: ClassVar[bool] = False
 
     def postprocess_hf_export_artifacts(self, path: Path) -> None:
         """Apply model-specific fixes after Hugging Face artifacts are saved.

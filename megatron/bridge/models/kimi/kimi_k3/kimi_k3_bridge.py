@@ -74,9 +74,6 @@ class KimiK3Bridge(MegatronModelBridge):
         MegatronModelBridge.PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES
         + tuple(f".{projection}.weight_scale" for projection in ("w1", "w2", "w3"))
     )
-    # vLLM loads K3's MLA K/V-cache scales only under the attention, and K3.1's DSA layers only
-    # under k_proj / v_proj.
-    KV_SCALE_NAMES = "both"
 
     _HF_PASSTHROUGH_PREFIXES = ("vision_tower.", "mm_projector.")
 

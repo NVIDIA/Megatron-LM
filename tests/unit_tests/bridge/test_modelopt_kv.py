@@ -161,16 +161,16 @@ class TestKVExportPlan:
     @pytest.mark.parametrize("kv_format", ["FP8", "NVFP4"])
     @pytest.mark.parametrize("query", [False, True, "constant"])
     @pytest.mark.parametrize("clamp", [True, False])
-    @pytest.mark.parametrize("kv_scale_names", ["attention", "kv_projections", "both"])
+    @pytest.mark.parametrize("on_kv_projections", [False, True])
     def test_checkpoint_plan_writes_kv_scales_like_modelopt_exporters(
-        self, kv_format, query, clamp, kv_scale_names
+        self, kv_format, query, clamp, on_kv_projections
     ):
         from modelopt.torch.export.quant_utils import get_kv_cache_scaling_factor
 
         model, attention, task = _model_and_task(kv_format, query)
         plan = modelopt_utils._checkpoint_export_plan(
             modelopt_utils.build_modelopt_export_plan(
-                [task], model=[model], kv_scale_names=kv_scale_names
+                [task], model=[model], kv_scales_on_kv_projections=on_kv_projections
             ),
             clamp,
         )
@@ -186,29 +186,20 @@ class TestKVExportPlan:
         # a calibrated query, since a constant-amax query's scale 1 is what deployment assumes
         # without one.
         k_scale, v_scale = get_kv_cache_scaling_factor(attention, clamp_fp8_scales=clamp)
-        # K/V scales are named after the attention, k_proj / v_proj, or both; Q after the attention.
-        expected = {}
-        for axis, scale in (("k", k_scale), ("v", v_scale)):
-            if kv_scale_names != "kv_projections":
-                expected[f"{prefix}.{axis}_scale"] = scale.item()
-            if kv_scale_names != "attention":
-                expected[f"{prefix}.{axis}_proj.{axis}_scale"] = scale.item()
+        # Named after k_proj / v_proj for deployments that load them only so; Q stays.
+        kv_prefix = {
+            axis: f"{prefix}.{axis}_proj" if on_kv_projections else prefix for axis in "kv"
+        }
+        expected = {
+            f"{kv_prefix['k']}.k_scale": k_scale.item(),
+            f"{kv_prefix['v']}.v_scale": v_scale.item(),
+        }
         if query is True:
             expected[f"{prefix}.q_scale"] = 0.5
         scales = {
             name: tensor.item() for name, tensor in outputs.items() if name.endswith("_scale")
         }
         assert scales == expected
-        # Each name has its own tensor, as safetensors requires.
-        pointers = [outputs[name].data_ptr() for name in scales]
-        assert len(set(pointers)) == len(pointers)
-
-    def test_unknown_kv_scale_names_are_rejected(self):
-        model, _, task = _model_and_task()
-        with pytest.raises(ValueError, match="Unknown K/V-cache scale names"):
-            modelopt_utils.build_modelopt_export_plan(
-                [task], model=[model], kv_scale_names="k_proj"
-            )
 
     @pytest.mark.parametrize("custom_mapping", [False, True])
     def test_quantized_qkv_plan_reuses_weight_and_kv_companions(self, custom_mapping):

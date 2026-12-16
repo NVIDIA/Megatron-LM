@@ -23,17 +23,13 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, NamedTuple, get_args
+from typing import Any, NamedTuple
 
 import torch
 
 from megatron.bridge.conversion import model_bridge as model_bridge_utils
 from megatron.bridge.conversion._modelopt_kv import _attach_kv_hooks, _KVExportHook, _local_kv_hooks
-from megatron.bridge.conversion.model_bridge import (
-    HFWeightTuple,
-    KVScaleNames,
-    WeightConversionTask,
-)
+from megatron.bridge.conversion.model_bridge import HFWeightTuple, WeightConversionTask
 from megatron.bridge.conversion.param_mapping import (
     AutoMapping,
     ColumnParallelMapping,
@@ -963,9 +959,7 @@ def _oai_mxfp4_quantization_config(
             "OpenAI's MXFP4 format keeps every layer but the experts in BF16, but these are "
             f"quantized: {quantized[:4]}"
         )
-    unquantized = (
-        name.removesuffix(".weight") for name, spec in named_specs.items() if spec is None
-    )
+    unquantized = (name.removesuffix(".weight") for name, spec in named_specs.items() if spec is None)
     return {"quant_method": "mxfp4", "modules_to_not_convert": sorted(unquantized)}
 
 
@@ -974,7 +968,7 @@ def build_modelopt_export_plan(
     *,
     model: list[torch.nn.Module],
     tied_weight_aliases: dict[str, str] | None = None,
-    kv_scale_names: KVScaleNames = "attention",
+    kv_scales_on_kv_projections: bool = False,
 ) -> ModelOptExportPlan:
     """Prepare canonical ModelOpt export state without encoding a quantization format.
 
@@ -983,10 +977,9 @@ def build_modelopt_export_plan(
         model: Megatron model chunks used to capture quantization state.
         tied_weight_aliases: HF alias-to-source weight names that share export specifications
             even when the alias has no separate conversion task.
-        kv_scale_names: Names of K/V-cache scales; see ``MegatronModelBridge.KV_SCALE_NAMES``.
+        kv_scales_on_kv_projections: Name K/V-cache scales after k_proj / v_proj instead of the
+            attention; see ``MegatronModelBridge.KV_SCALES_ON_KV_PROJECTIONS``.
     """
-    if kv_scale_names not in get_args(KVScaleNames):
-        raise ValueError(f"Unknown K/V-cache scale names {kv_scale_names!r}")
     # ModelOpt converts quantizer state into deployment scales from the owning
     # weight task. Amax mappings are only part of the fake-quant refit path.
     concrete_tasks = [
@@ -1001,7 +994,7 @@ def build_modelopt_export_plan(
     capture_error = None
     local_kv_hooks = {}
     try:
-        local_kv_hooks = _local_kv_hooks(concrete_tasks, model, kv_scale_names)
+        local_kv_hooks = _local_kv_hooks(concrete_tasks, model, kv_scales_on_kv_projections)
         for task in concrete_tasks:
             mapping = getattr(task, "mapping", None)
             if mapping is None or not mapping.is_expert:
@@ -1066,7 +1059,9 @@ def build_modelopt_export_plan(
     kv_formats = []
     kv_error = None
     try:
-        kv_hooks = _attach_kv_hooks(concrete_tasks, local_kv_hooks, _world_group(), kv_scale_names)
+        kv_hooks = _attach_kv_hooks(
+            concrete_tasks, local_kv_hooks, _world_group(), kv_scales_on_kv_projections
+        )
         kv_formats = [hook.spec[0] for hook in kv_hooks.values() if hook.spec is not None]
         if kv_formats:
             from megatron.bridge.conversion.quant_mapping import derive_kv_bmm_amax_map
