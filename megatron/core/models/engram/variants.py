@@ -15,9 +15,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 DEEPSEEK_VARIANT_NAME = "deepseek"
+DEEPSEEK_V41_VARIANT_NAME = "deepseek_v41"
 QWEN_VARIANT_NAME = "qwen"
 
 GATED_CONV_FUSION = "gated_conv"
+GATED_FUSION = "gated"
 
 
 # Constants of the official Qwen splitmix64 hash-constant generator.
@@ -62,7 +64,8 @@ class EngramVariant:
     both the remap and multipliers from the tokenizer artifact.
     ``shared_vocab_base`` requires equal row budgets across n-gram orders.
     ``resets_windows_at_boundary_token`` restarts hash windows at EOS.
-    Gated convolution uses grouped RMSNorm gates and a causal short convolution.
+    ``fusion`` selects either per-channel gates or grouped RMSNorm gates with
+    a short convolution. Only the latter uses projection bias and shifted gamma.
     """
 
     name: str
@@ -74,8 +77,10 @@ class EngramVariant:
     zero_centered_gamma: bool = False
 
     def __post_init__(self) -> None:
-        if self.fusion != GATED_CONV_FUSION:
+        if self.fusion not in (GATED_CONV_FUSION, GATED_FUSION):
             raise ValueError(f"Unsupported Engram fusion {self.fusion!r}.")
+        if not self.has_short_convolution and (self.projection_bias or self.zero_centered_gamma):
+            raise ValueError("Projection bias and zero-centered gamma require gated_conv fusion.")
 
     @property
     def uses_tokenizer_artifact(self) -> bool:
@@ -98,6 +103,7 @@ class EngramVariant:
 
 
 DEEPSEEK_VARIANT = EngramVariant(DEEPSEEK_VARIANT_NAME, GATED_CONV_FUSION, projection_bias=True)
+DEEPSEEK_V41_VARIANT = EngramVariant(DEEPSEEK_V41_VARIANT_NAME, GATED_FUSION)
 QWEN_VARIANT = EngramVariant(
     QWEN_VARIANT_NAME,
     GATED_CONV_FUSION,
@@ -107,7 +113,9 @@ QWEN_VARIANT = EngramVariant(
     zero_centered_gamma=True,
 )
 
-ENGRAM_VARIANTS = {variant.name: variant for variant in (DEEPSEEK_VARIANT, QWEN_VARIANT)}
+ENGRAM_VARIANTS = {
+    variant.name: variant for variant in (DEEPSEEK_VARIANT, DEEPSEEK_V41_VARIANT, QWEN_VARIANT)
+}
 
 
 def resolve_variant(name: str | EngramVariant) -> EngramVariant:

@@ -56,3 +56,9 @@ torchrun --standalone --nproc-per-node=2 -m tests.functional_tests.test_cases.co
 
 The Qwen PLE variant hashes raw token IDs, resets its hash windows at EOS and uses
 Qwen's projection and normalization conventions. See [Use the Qwen PLE module](qwen-ple.md).
+
+The DeepSeek V4.1 variant uses the same tokenizer map and a gated projection.
+Call `self.engram(hidden_states, input_ids, add_to_hidden_states=True)` to add
+the residual in FP32 with a single final cast.
+
+To import pretrained DeepSeek V4.1 weights, follow the [Engram checkpoint guide](deepseek-v41-engram-weights.md).

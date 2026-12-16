@@ -10,7 +10,12 @@
 # Both are licensed under the Apache License, Version 2.0
 # (http://www.apache.org/licenses/LICENSE-2.0).
 
-"""Standard-residual and native-mHC Engram module."""
+"""Faithful standard-residual and native-mHC Engram module.
+
+The gated fusion of the ``deepseek_v41`` variant (:meth:`Engram._gated_fusion_residual`)
+follows the DeepSeek-V4.1 Engram module of NVIDIA/Megatron-LM#7224 by Deyu Fu and Hongxiao Bai,
+megatron/core/models/deepseek_v41/engram.py at commit 1bb21c69c.
+"""
 
 from __future__ import annotations
 
@@ -41,6 +46,7 @@ from .cp_layout import (
 )
 from .distributed_embedding import EPShardedMultiTableEmbedding
 from .hashing import build_ngram_hashes, slice_hashes_for_sequence_parallel
+from .variants import GATED_FUSION
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +186,11 @@ class EngramGroupRMSNorm(torch.nn.Module):
             # Match the paper reference's native RMSNorm rounding in forward and backward.
             normed = F.rms_norm(grouped, (self.group_size,), eps=self.eps)
         return (normed.flatten(-2) * gamma).type_as(hidden)
+
+
+def _at_least_fp32(tensor: Tensor) -> Tensor:
+    """Return ``tensor`` in FP32 when it is half precision, and unchanged otherwise."""
+    return tensor.float() if tensor.dtype in (torch.float16, torch.bfloat16) else tensor
 
 
 def _gather_tokens_across_cp(
@@ -406,7 +417,15 @@ class Engram(MegatronModule):
             for table in self.embedding.tables:
                 table.weight.requires_grad_(False)
         factory_kwargs: _FactoryKwargs = {"device": device, "dtype": config.params_dtype}
-        self._build_gated_conv_fusion(factory_kwargs)
+        # Bind fusion once. Keep its parameters on Engram for checkpoint compatibility.
+        if engram_config.variant_spec.fusion == GATED_FUSION:
+            self._build_gated_fusion(factory_kwargs)
+            self._fuse = self._fuse_gated
+            self._mask_padding = True
+        else:
+            self._build_gated_conv_fusion(factory_kwargs)
+            self._fuse = self._fuse_gated_conv
+            self._mask_padding = False
 
         if self.config.sequence_parallel:
             # Under SP every TP rank sees a distinct sequence slice, so all Engram gradients
@@ -465,6 +484,24 @@ class Engram(MegatronModule):
         self._init_projection(self.value_projection)
         self._init_projection(self.key_projection)
         nn.init.zeros_(self.short_conv.weight)
+
+    def _build_gated_fusion(self, factory_kwargs: _FactoryKwargs) -> None:
+        """Build the DeepSeek-V4.1 fusion: one projection and two per-channel gate weights.
+
+        ``wkv`` maps the memory to one key per residual stream followed by the shared value,
+        without a bias. ``q_weight`` and ``k_weight`` scale the normalized streams and keys
+        in the gate. The names are those of the DeepSeek-V4.1 module.
+        """
+        stream_width = self.num_streams * self.hidden_size
+        self.wkv = nn.Linear(
+            self.engram_config.total_memory_dim,
+            stream_width + self.hidden_size,
+            bias=False,
+            **factory_kwargs,
+        )
+        self.q_weight = nn.Parameter(torch.ones(stream_width, **factory_kwargs))
+        self.k_weight = nn.Parameter(torch.ones(stream_width, **factory_kwargs))
+        self._init_projection(self.wkv)
 
     @property
     def local_sparse_parameter_count(self) -> int:
@@ -672,6 +709,15 @@ class Engram(MegatronModule):
                 cu_seqlens=row_cu_seqlens,
             )
             hash_ids = self._select_local_positions(hash_ids, row_cu_seqlens, local_sequence_length)
+            valid = None
+            if self._mask_padding and row_cu_seqlens is not None:
+                # Positions after the last document boundary belong to no document.
+                positions = torch.arange(global_input_ids.shape[1], device=row_cu_seqlens.device)
+                valid = self._select_local_positions(
+                    (positions < row_cu_seqlens[-1]).view(1, -1, 1),
+                    row_cu_seqlens,
+                    local_sequence_length,
+                )
         finally:
             nvtx_range_pop(message)
 
@@ -681,7 +727,7 @@ class Engram(MegatronModule):
             memory = self.embedding(hash_ids).flatten(start_dim=-2).transpose(0, 1).contiguous()
         finally:
             nvtx_range_pop(message)
-        return EngramLookupResult(memory, None, row_cu_seqlens)
+        return EngramLookupResult(memory, valid, row_cu_seqlens)
 
     def forward(
         self,
@@ -697,7 +743,13 @@ class Engram(MegatronModule):
         ``packed_seq_params`` carries the packed (THD) document boundaries, as positions of
         the row. They stop an n-gram window from reaching back into the previous document of the
         same row; the causal convolution deliberately still mixes across the boundary, matching
-        the reference implementation. With add_to_hidden_states, add the residual in
+        both published reference implementations. The ``gated`` fusion also closes its gate on
+        the positions after the last boundary. The ``--sft`` rows have none: their last document
+        ends at the end of the row and holds the padding.
+
+        With ``add_to_hidden_states`` the hidden states are returned with the residual added,
+        which is what the layers ask for. The ``gated`` fusion then adds half-precision hidden
+        states in FP32 and rounds once, as DeepSeek-V4.1 does; the ``gated_conv`` fusion adds in
         the hidden dtype.
 
         Without it the residual has the dtype of the hidden states, except in the ``gated_conv``
@@ -729,7 +781,25 @@ class Engram(MegatronModule):
                 f"[S,B]={tuple(lookup.memory.shape[:2])}, "
                 f"hidden states {tuple(hidden_states.shape[:2])}."
             )
+        return self._fuse(hidden_states, lookup, add_to_hidden_states)
 
+    def _fuse_gated(
+        self, hidden_states: Tensor, lookup: EngramLookupResult, add_to_hidden_states: bool
+    ) -> Tensor:
+        message = "engram.gate-projection"
+        nvtx_range_push(message)
+        try:
+            streams, residual = self._gated_fusion_residual(
+                lookup.memory, hidden_states, lookup.valid
+            )
+            output = streams + residual if add_to_hidden_states else residual
+            return output.flatten(start_dim=-2).to(hidden_states.dtype)
+        finally:
+            nvtx_range_pop(message)
+
+    def _fuse_gated_conv(
+        self, hidden_states: Tensor, lookup: EngramLookupResult, add_to_hidden_states: bool
+    ) -> Tensor:
         memory = lookup.memory
         streams = hidden_states.view(
             hidden_states.shape[0], hidden_states.shape[1], self.num_streams, self.hidden_size
@@ -781,3 +851,27 @@ class Engram(MegatronModule):
             else:
                 tensor = select_zigzag(tensor, cp_size, cp_rank, sequence_dim=1)
         return slice_hashes_for_sequence_parallel(tensor, local_sequence_length, self.tp_group)
+
+    def _gated_fusion_residual(
+        self, memory: Tensor, hidden_states: Tensor, valid: Tensor | None
+    ) -> tuple[Tensor, Tensor]:
+        """Return the residual streams and the gated value added to each of them.
+
+        ``wkv`` yields one key per residual stream and one shared value. The gate is the
+        sigmoid of the signed square root of the normalized stream-key product. Half-precision
+        inputs are widened first, so both RMS factors, the product, the gate and the returned
+        tensors are FP32. Positions outside ``valid`` (``[1, S, 1]``) keep a closed gate.
+        """
+        num_streams, hidden_size = self.num_streams, self.hidden_size
+        key, value = self.wkv(memory).split([num_streams * hidden_size, hidden_size], dim=-1)
+        key = _at_least_fp32(key).unflatten(-1, (num_streams, hidden_size))
+        streams = _at_least_fp32(hidden_states).unflatten(-1, (num_streams, hidden_size))
+        eps = self.config.layernorm_epsilon
+        scale = (streams.square().mean(-1) + eps).rsqrt() * (key.square().mean(-1) + eps).rsqrt()
+        gamma = _at_least_fp32(self.q_weight) * _at_least_fp32(self.k_weight)
+        score = (streams * gamma.view(num_streams, hidden_size) * key).sum(-1)
+        score = score * scale * hidden_size**-0.5
+        gate = torch.sigmoid(torch.copysign(score.abs().clamp_min(1e-6).sqrt(), score))
+        if valid is not None:
+            gate = gate.masked_fill(~valid.transpose(0, 1).to(gate.device), 0)
+        return streams, gate.unsqueeze(-1) * _at_least_fp32(value).unsqueeze(-2)
