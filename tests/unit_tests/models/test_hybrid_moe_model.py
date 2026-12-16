@@ -300,6 +300,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "moe_shortcut_disable_mtp": False,
     "moe_shortcut_parallel": False,
     "moe_shortcut_post_norm": False,
+    "moe_shortcut_wide_residual_norm_fusion": False,
     "moe_shared_expert_gate": False,
     "use_grouped_gemm_for_shared_expert": False,
     "moe_shared_expert_intermediate_size": 3712,
