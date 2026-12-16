@@ -18,7 +18,7 @@ import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -29,6 +29,10 @@ from .variants import DEEPSEEK_VARIANT_NAME, ENGRAM_VARIANTS, EngramVariant, res
 build_qwen_layer_multipliers = variants.build_qwen_layer_multipliers
 TOKENIZER_MAP_FORMAT = "megatron-engram-token-map"
 TOKENIZER_MAP_VERSION = 1
+
+
+# Values of EngramConfig.communication_backend once resolved.
+COMMUNICATION_BACKENDS = ("symmetric", "nccl")
 
 
 def is_prime(value: int) -> bool:
@@ -163,6 +167,20 @@ class EngramConfig:
     parallel sizes of 1 and no GTP weight remat. None shards the rows over the expert-parallel
     group and replicates them over expert data parallelism."""
 
+    communication_backend: Literal["symmetric", "nccl"] | None = None
+    """How the rows are looked up across the ranks they are sharded over. 'nccl' runs NCCL
+    all-to-alls over the row group. 'symmetric' reads the rows through the CuTe DSL / NCCL4Py
+    device transport (loads from registered table windows inside an NVLink domain, GIN across
+    domains) and adds the gradients, row-sparse, into main_grad; it needs parallel_size, CUDA,
+    Triton, nvidia-cutlass-dsl >= 4.8.1, nccl4py >= 0.6.0 with a matching NCCL runtime and
+    device bitcode, and table storage that NCCL can register
+    (PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True). NCCL is the default for every layout and
+    the only backend for EP."""
+
+    symmetric_workspace_mb: int = 64
+    """Size in MiB of the workspace window the symmetric transport of each row group registers on
+    every rank: the staging and receive slots of its exchanges and their completion flags."""
+
     tokenizer_remap: torch.Tensor | None = field(init=False, repr=False, default=None)
     """Raw-to-compressed token ID map from the artifact; None for variants that hash raw IDs."""
 
@@ -183,6 +201,7 @@ class EngramConfig:
         if self.variant_spec.name in ENGRAM_VARIANTS:
             self.variant = self.variant_spec.name
         self._validate_values()
+        self._resolve_communication_backend()
         build = self.variant_spec.build_multipliers
         if build is None:
             if not self.tokenizer_map_path:
@@ -293,6 +312,33 @@ class EngramConfig:
             raise ValueError(
                 f"{self.variant_spec.name} uses one shared ngram_vocab_size_base; every "
                 f"engram_vocab_sizes value must be equal, got {self.global_vocab_sizes}."
+            )
+
+    def _resolve_communication_backend(self) -> None:
+        """Resolve communication_backend in place and reject the unsupported combinations."""
+        if self.communication_backend is None:
+            self.communication_backend = "nccl"
+        elif self.communication_backend not in COMMUNICATION_BACKENDS:
+            raise ValueError(
+                f"engram_communication_backend must be one of {COMMUNICATION_BACKENDS} or None, "
+                f"got {self.communication_backend!r}."
+            )
+        if type(self.symmetric_workspace_mb) is not int or self.symmetric_workspace_mb <= 0:
+            raise ValueError(
+                "engram_symmetric_workspace_mb must be a positive integer, got "
+                f"{self.symmetric_workspace_mb!r}."
+            )
+        if self.communication_backend != "symmetric":
+            return
+        if self.parallel_size is None:
+            raise ValueError(
+                "engram_communication_backend='symmetric' requires engram_parallel_size: the "
+                "expert-parallel table layout looks its rows up with NCCL all-to-alls only."
+            )
+        if not torch.cuda.is_available():
+            raise ValueError(
+                "engram_communication_backend='symmetric' reads the tables through CUDA device "
+                "windows and needs CUDA; use 'nccl' without it."
             )
 
     def _load_tokenizer_map(self) -> int:

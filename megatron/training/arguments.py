@@ -13,6 +13,8 @@ import torch
 
 from megatron.core.config import set_experimental_flag
 from megatron.core.model_parallel_config import normalize_gtp_nccl_ub
+from megatron.core.models.engram.config import COMMUNICATION_BACKENDS
+from megatron.core.models.engram.symmetric_lookup import expandable_segments_enabled
 from megatron.core.models.engram.variants import DEEPSEEK_VARIANT_NAME, ENGRAM_VARIANTS
 from megatron.core.optimizer.optimizer_config import (
     LAYER_WISE_PARAM_LAYOUTS,
@@ -537,6 +539,52 @@ def _validate_engram_parallel_size(args):
         '--engram-parallel-size with --fake-process-group requires '
         '--pipeline-model-parallel-size 1: the fake group cannot exchange the dp_cp groups of '
         'the other pipeline stages that the Engram table groups are split from.'
+    )
+
+
+def _validate_engram_communication_backend(args):
+    """Check explicit backend requests. EngramConfig resolves an omitted backend."""
+    backend = getattr(args, 'engram_communication_backend', None)
+    if not getattr(args, 'engram_enabled', False):
+        assert (
+            backend is None
+        ), '--engram-communication-backend requires Engram (--engram-vocab-sizes).'
+        return
+    workspace_mb = getattr(args, 'engram_symmetric_workspace_mb', 64)
+    assert (
+        workspace_mb > 0
+    ), f'--engram-symmetric-workspace-mb must be positive, got {workspace_mb}.'
+    if backend != 'symmetric':
+        return
+    assert getattr(args, 'engram_parallel_size', None) is not None, (
+        '--engram-communication-backend symmetric requires --engram-parallel-size: the '
+        'expert-parallel table layout looks its rows up with NCCL all-to-alls only. '
+        '--engram-parallel-size equal to the expert-parallel size reproduces its row groups.'
+    )
+    assert not getattr(args, 'fake_process_group', False), (
+        'The Engram symmetric backend creates its own NCCL communicators and cannot run on '
+        'a fake process group. The default nccl backend supports memory estimates, including '
+        'its dense table gradients.'
+    )
+    assert not getattr(args, 'moe_use_upcycling', False), (
+        'The Engram symmetric backend does not support --moe-use-upcycling: its transports '
+        'serve one model per process, and upcycling builds a second, dense one.'
+    )
+    for flag in ('disable_param_buffers_cpu_backup', 'disable_grad_buffers_cpu_backup'):
+        assert not getattr(args, flag, False), (
+            f'The Engram symmetric backend does not support --{flag.replace("_", "-")}: '
+            'torch_memory_saver remaps buffer pages at the same virtual addresses, which the '
+            'registered table windows cannot detect.'
+        )
+    assert not getattr(args, 'inprocess_restart', False), (
+        'The Engram symmetric backend does not support --inprocess-restart: its device kernels '
+        'spin-wait on their peers, and no in-process abort can stop them.'
+    )
+    assert torch.cuda.is_available(), 'The Engram symmetric backend needs CUDA.'
+    assert expandable_segments_enabled(os.environ), (
+        'The Engram symmetric backend needs CUDA VMM to register the table buffers. '
+        'Set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True on every rank, including '
+        'inside the container, or use the default nccl backend.'
     )
 
 
@@ -1831,6 +1879,7 @@ def validate_args(args, defaults={}):
         _resolve_engram_max_parallel_size(args)
     if getattr(args, "engram_parallel_size", None) is not None:
         _validate_engram_parallel_size(args)
+    _validate_engram_communication_backend(args)
 
     # Make sure all functionality that requires Gloo process groups is disabled.
     if not args.use_gloo_process_groups:
@@ -3724,6 +3773,22 @@ def _add_engram_args(parser):
         'bound, and a larger job keeps this many row shards and replicates each of them. A '
         'group size above the bound must be a multiple of it. Cannot be combined with '
         '--engram-parallel-size, whose requirements apply.',
+    )
+    group.add_argument(
+        '--engram-communication-backend',
+        type=str,
+        choices=COMMUNICATION_BACKENDS,
+        help='Look up rows with NCCL all-to-alls (default for all layouts). With '
+        '--engram-parallel-size, select symmetric to use GPU-initiated row transfers and '
+        'row-sparse gradient accumulation. Requires CUDA, Triton, CuTe DSL, NCCL4Py and '
+        'PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True.',
+    )
+    group.add_argument(
+        '--engram-symmetric-workspace-mb',
+        type=int,
+        default=64,
+        help='Size in MiB of the workspace that the Engram symmetric transport registers on '
+        'every rank: the staging and receive slots of its exchanges.',
     )
     return parser
 
