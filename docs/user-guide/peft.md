@@ -210,3 +210,31 @@ For shared-expert adapters with TP greater than one, disable
 targeting `output_layer` is not supported with `mtp_detach_heads=True`.
 Adapting MLA's `linear_q_up_proj` requires `use_fused_mla_q_uproj=False`, because
 that fused kernel reads the base weights directly and bypasses adapters.
+
+
+## Export an adapter or merge it into its Hugging Face base
+
+In a single process, export a native LoRA checkpoint using the same HF base
+that supplied its weights. The converter reads adapter tensors from the distributed
+checkpoint on CPU. Both numbered layers and the stacked layer layout are supported.
+
+```python
+from megatron.bridge import AutoBridge
+from megatron.bridge.conversion.peft import merge_hf_adapter
+from transformers import AutoModelForCausalLM
+
+bridge = AutoBridge.from_hf_pretrained(base_directory)
+bridge.export_adapter_ckpt(adapter_checkpoint, adapter_directory)
+
+base = AutoModelForCausalLM.from_pretrained(base_directory, dtype="auto")
+merged = merge_hf_adapter(base, adapter_directory)
+merged.save_pretrained(merged_directory)
+# Save the base tokenizer alongside the merged weights when needed.
+```
+
+Supported mappings are ordinary dense linear projections, fused QKV and gated MLPs,
+including canonical Q/K/V and gate/up adapters, Mamba and GDN input projections,
+and routed experts with separate HF linears or packed gate/up and down parameters. Export fails for unsupported layouts
+such as transposed packed experts, output heads, interleaved gate/up, fused QKV/GDN
+with per-layer dimension overrides, quantized checkpoints, and additional trainable base weights. Merging uses the optional Hugging Face `peft` package and requires memory
+for the base model. Use a fresh output directory for the adapter.

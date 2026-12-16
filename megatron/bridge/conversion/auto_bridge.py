@@ -926,6 +926,12 @@ class AutoBridge(Generic[MegatronModelT]):
         """
         return self._model_bridge.iter_local_hf_params(tasks)
 
+    def export_adapter_ckpt(self, checkpoint: str | Path, output_path: str | Path) -> None:
+        """Export a native LoRA checkpoint as a Hugging Face PEFT adapter."""
+        from megatron.bridge.conversion.peft import export_adapter_checkpoint
+
+        export_adapter_checkpoint(self, checkpoint, output_path)
+
     def export_hf_weights(
         self,
         model: list[MegatronModelT],
