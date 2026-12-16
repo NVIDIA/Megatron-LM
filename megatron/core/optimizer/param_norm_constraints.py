@@ -592,6 +592,23 @@ class ParamNormCheck:
                 ValueError("A parameter norm recipe does not support optimizer_cuda_graph")
             )
 
+    def validate_mimo(self) -> None:
+        """Agree on norm errors before ranks split into per-module optimizer groups."""
+        size = dist.get_world_size(self.process_group) if dist.is_initialized() else 1
+        reports = []
+        if size > 1:
+            # Every rank participates, even if it has no recipe or no trainable module.
+            reports = [None] * size
+            report = (dist.get_rank(), self._explicit, self.error)
+            dist.all_gather_object(reports, report, group=self.process_group)
+
+        if self._explicit or any(explicit for _, explicit, _ in reports):
+            raise NotImplementedError("param_norm_recipe is not supported by the MIMO optimizer")
+        if reports:
+            _raise_first_error([(rank, error) for rank, _, error in reports], self._cause)
+        elif self._cause is not None:
+            raise self._cause
+
     def constraints_for(self, params: Iterable[torch.nn.Parameter]) -> list[ParamNormConstraint]:
         """Filter the cached declarations in their canonical order by parameter identity."""
         assert self._constraints is not None

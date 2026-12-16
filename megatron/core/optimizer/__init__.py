@@ -1393,12 +1393,14 @@ def get_megatron_optimizer(
             must construct aligned optimizer parameter groups. ``None`` preserves WORLD alignment.
             With a parameter norm recipe, it must contain every group that reduces, copies or
             ties constrained vectors, including tied embedding copies; partitions may
-            extend outside it.
+            extend outside it. For MIMO, this group must span all module grids.
         param_norm_recipe: Any callable that takes a model chunk and returns an iterable of
             ``ParamNormConstraint`` declarations. Supply the same policy on every construction peer
             or omit it everywhere. The factory evaluates it once per local chunk. Selected weights
             must belong to a DistributedOptimizer. Unsupported modes reject an explicit recipe
-            even when it selects nothing. The plan owns the counters for built-in rules.
+            even when it selects nothing. In MIMO, if any rank supplies a recipe, all ranks
+            in the group reject it before building module optimizers.
+            The plan owns the counters for built-in rules.
             Setup compares each rule's module, qualified class name and ``validation_key()``.
             Custom rule classes must be defined at module scope and have the same implementation
             on every rank. Recipe functions may be local.
@@ -1429,12 +1431,15 @@ def get_megatron_optimizer(
     from megatron.core.models.mimo.model.base import MimoModel
 
     if isinstance(model_chunks[0], MimoModel):
-        if param_norm_recipe is not None:
-            raise NotImplementedError("param_norm_recipe is not supported by the MIMO optimizer")
-        # MIMO dispatch bypasses ParamNormCheck here.
-        config.validate_embedding_min_norm()
         from megatron.core.models.mimo.optimizer import get_mimo_optimizer
 
+        ParamNormCheck(
+            model_chunks,
+            config,
+            pg_collection,
+            param_group_process_group,
+            param_norm_recipe=param_norm_recipe,
+        ).validate_mimo()
         assert (
             len(model_chunks) == 1
         ), "MimoModel does not support virtual pipeline parallelism (multiple model chunks)"

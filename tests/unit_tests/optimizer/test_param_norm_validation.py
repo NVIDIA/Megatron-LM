@@ -14,7 +14,12 @@ import torch
 import torch.distributed as dist
 from torch.distributed.tensor import Shard
 
-from megatron.core.optimizer import _get_megatron_optimizer_based_on_param_groups, _get_param_groups
+from megatron.core.models.mimo.model.base import MimoModel
+from megatron.core.optimizer import (
+    _get_megatron_optimizer_based_on_param_groups,
+    _get_param_groups,
+    get_megatron_optimizer,
+)
 from megatron.core.optimizer import param_norm_constraints as norm_binding
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
@@ -471,6 +476,44 @@ def test_recipe_selections_must_agree_across_tied_stages(groups) -> None:
             recipe=_SelectOnRanks(0),
             pg=ProcessGroupCollection(embd=peers),
         )
+
+
+@pytest.mark.parametrize(
+    "case,error,match",
+    [
+        ("recipe", NotImplementedError, "param_norm_recipe is not supported by the MIMO optimizer"),
+        ("floor", ValueError, "setup failed on rank 1: embedding_min_norm must be .*positive"),
+    ],
+)
+def test_mimo_checks_norms_before_module_dispatch(
+    tp_dp_groups, monkeypatch, case: str, error: type[Exception], match: str
+) -> None:
+    """Rank 1's input must stop both ranks in its pair, without blocking other pairs."""
+    peers, _, pair = tp_dp_groups
+    model = MimoModel.__new__(MimoModel)
+    dispatch = Mock()
+    monkeypatch.setattr("megatron.core.models.mimo.optimizer.get_mimo_optimizer", dispatch)
+    recipe = Mock(return_value=())
+    config = OptimizerConfig(
+        embedding_min_norm=float("nan") if case == "floor" and peers.rank() == 1 else None
+    )
+
+    def build():
+        return get_megatron_optimizer(
+            config,
+            [model],
+            param_group_process_group=pair,
+            param_norm_recipe=recipe if case == "recipe" and peers.rank() == 1 else None,
+        )
+
+    if peers.rank() < 2:
+        with pytest.raises(error, match=match):
+            build()
+        dispatch.assert_not_called()
+    else:
+        assert build() is dispatch.return_value
+        dispatch.assert_called_once_with(model, config)
+    recipe.assert_not_called()
 
 
 def test_both_selectors_fail_on_every_peer(groups) -> None:
