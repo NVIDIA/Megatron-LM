@@ -8,7 +8,7 @@ import pytest
 from transformers import ExaoneMoeConfig
 
 from megatron.bridge.models.exaone.exaone_moe.exaone_moe_config import ExaoneMoeModelConfig
-from megatron.bridge.models.exaone.recipes.h100 import exaone_moe
+from megatron.bridge.models.exaone.exaone_moe.recipes.h100 import exaone_moe
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.training.config import PretrainConfigContainer, container
 

@@ -399,6 +399,8 @@ class GLM53FlashBridge(MegatronModelBridge):
     # FP8 source weights are dequantized on import and exported as plain weights; saved
     # artifacts drop quantization_config, so their inverse scales are not written back.
     DEQUANTIZED_SOURCE_KEY_SUFFIXES = ("_scale_inv",)
+    # vLLM's GLM-5.3-Flash MLA loads K/V-cache scales only under k_proj / v_proj names.
+    KV_SCALES_ON_KV_PROJECTIONS = True
 
     def hf_config_to_model_config_kwargs(self, hf_config) -> dict[str, Any]:
         """Convert the Hugging Face GLM-5.3-Flash config to builder config kwargs.

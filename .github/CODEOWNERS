@@ -61,6 +61,7 @@ megatron/core/pipeline_parallel/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/pip
 
 megatron/core/transformer/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/transformer
 megatron/core/ops/attention/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/transformer
+megatron/core/transformer/peft/ @NVIDIA/core-nemo
 megatron/core/ops/norm/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/transformer
 
 megatron/core/transformer/moe/ @NVIDIA/core-adlr @NVIDIA/core-nemo @NVIDIA/mixture-of-experts-adlr @NVIDIA/mixture-of-experts-devtech
