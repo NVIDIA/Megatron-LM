@@ -11,8 +11,8 @@ import torch
 from transformers import NemotronHConfig
 
 from megatron.bridge.models.common.hybrid import BridgeHybridModelConfig
-from megatron.bridge.models.nemotron.recipes.gb200 import nemotron_3 as gb200
-from megatron.bridge.models.nemotron.recipes.h100 import nemotron_3 as h100
+from megatron.bridge.models.nemotron.nemotron_3.recipes.gb200 import nemotron_3 as gb200
+from megatron.bridge.models.nemotron.nemotron_3.recipes.h100 import nemotron_3 as h100
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.models.hybrid.hybrid_layer_allocation import parse_hybrid_pattern
 from megatron.training.config import PretrainConfigContainer, container

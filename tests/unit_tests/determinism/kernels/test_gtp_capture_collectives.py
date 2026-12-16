@@ -15,7 +15,7 @@ from tests.unit_tests.generalized_tensor_parallel.gtp_test_utils import (
 @pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize("full_iteration,padded", [(False, False), (True, False), (True, True)])
 def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iteration, padded):
-    """Only whole-step captures change dispatch; all modes read current inputs exactly."""
+    """AG always dispatches directly on ag_stream; RS changes dispatch only under whole-step capture."""
     group = torch.distributed.group.WORLD
     if not gtp.HAVE_TE or group.size() < 2:
         pytest.skip("requires TransformerEngine GTP and at least two ranks")
@@ -119,49 +119,57 @@ def test_capture_collectives_replay_bit_exact(monkeypatch, grouped, full_iterati
         results.extend(param.main_grad.clone() for param in params)
         return results
 
+    def assert_outputs(step_results, value):
+        for use in range(3):
+            for index in range(len(params)):
+                actual = step_results[use * len(params) + index]
+                expected = torch.cat(
+                    [
+                        torch.full_like(params[index], rank + 8 * index + use + value)
+                        for rank in range(group.size())
+                    ]
+                )
+                assert torch.equal(actual, expected)
+        for index, actual in enumerate(step_results[3 * len(params) :]):
+            expected = 3 * ((group.size() - 1) / 2 + 8 * index + value) + 3
+            expected_grad = torch.full_like(actual, expected)
+            # Padding contributes zero, including the tail of the last rank's shard.
+            valid_rows = max(0, min(actual.shape[0], shape[0] - group.rank() * actual.shape[0]))
+            expected_grad[valid_rows:].zero_()
+            assert torch.equal(actual, expected_grad)
+
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     try:
         with torch.cuda.stream(stream):
             for _ in range(3):
-                step()
+                eager_results = step()
         torch.cuda.current_stream().wait_stream(stream)
         torch.cuda.synchronize()
-        for calls in (observations, rs_observations):
-            assert calls and all(
-                not capturing and asynchronous for capturing, asynchronous in calls
-            )
-            calls.clear()
+        assert_outputs(eager_results, 0)
+        assert observations and all(
+            not capturing and not asynchronous for capturing, asynchronous in observations
+        )
+        assert rs_observations and all(
+            not capturing and asynchronous for capturing, asynchronous in rs_observations
+        )
+        observations.clear()
+        rs_observations.clear()
         with torch.cuda.graph(graph, stream=stream):
             results = step()
-        for calls in (observations, rs_observations):
-            assert len(calls) == 3
-            assert all(
-                capturing and asynchronous == (not full_iteration)
-                for capturing, asynchronous in calls
-            )
+        assert len(observations) == 3
+        assert all(capturing and not asynchronous for capturing, asynchronous in observations)
+        assert len(rs_observations) == 3
+        assert all(
+            capturing and asynchronous == (not full_iteration)
+            for capturing, asynchronous in rs_observations
+        )
         for value in (0, 4, 8, 0):
             offset.fill_(value)
             graph.replay()
             torch.cuda.synchronize()
-            for use in range(3):
-                for index in range(len(params)):
-                    actual = results[use * len(params) + index]
-                    expected = torch.cat(
-                        [
-                            torch.full_like(params[index], rank + 8 * index + use + value)
-                            for rank in range(group.size())
-                        ]
-                    )
-                    assert torch.equal(actual, expected)
-            for index, actual in enumerate(results[3 * len(params) :]):
-                expected = 3 * ((group.size() - 1) / 2 + 8 * index + value) + 3
-                expected_grad = torch.full_like(actual, expected)
-                # Padding contributes zero, including the tail of the last rank's shard.
-                valid_rows = max(0, min(actual.shape[0], shape[0] - group.rank() * actual.shape[0]))
-                expected_grad[valid_rows:].zero_()
-                assert torch.equal(actual, expected_grad)
+            assert_outputs(results, value)
     finally:
         torch.cuda.synchronize()
         graph.reset()
