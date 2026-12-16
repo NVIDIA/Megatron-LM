@@ -642,6 +642,7 @@ def test_load_state_dict(mock_optimizer):
     assert scheduler.end_wd == 0.2
     assert scheduler.wd_incr_steps == 500
     assert scheduler.wd_incr_style == 'cosine'
+    assert mock_optimizer.param_groups[0]['weight_decay'] == pytest.approx(0.2)
 
 
 # ── get_canonical_lr_for_logging tests ──────────────────────────────────────
