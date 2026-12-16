@@ -113,7 +113,7 @@ class GradFanIn:
                 f"tasks {self._round_task} and {task}). A backward pass reached only some "
                 "consumers of the fan-in, for example torch.autograd.grad over part of the "
                 "graph; its sum would be wrong. Run backward over all consumers, or disable "
-                "the gradient fan-in option (moe_fuse_input_grad / fused_residual_rmsnorm)."
+                "moe_fuse_input_grad."
             )
         if grad is not None:
             writable = accumulated or owned

@@ -1,9 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Tests for the gradient fan-in (moe_fuse_input_grad, fused_residual_rmsnorm)."""
+"""Tests for the gradient fan-in (moe_fuse_input_grad)."""
 
 import types
-import warnings
 from unittest import mock
 
 import pytest
@@ -18,7 +17,7 @@ from megatron.core.transformer.grad_fanin import GradFanIn, attach_grad_fanin, g
 from megatron.core.transformer.moe import moe_utils
 from megatron.core.transformer.moe.moe_layer import moe_fuse_input_grad_inactive_reasons
 from megatron.core.transformer.moe.moe_utils import router_gating_linear
-from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
+from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from tests.unit_tests.test_utilities import Utils
 
@@ -26,18 +25,12 @@ try:
     import transformer_engine.pytorch as te
 
     HAVE_TE = True
-    TE_HAS_GRAD_FANIN = getattr(te.Linear, "supports_grad_fanin", False) and getattr(
-        te.LayerNormLinear, "supports_grad_fanin", False
-    )
+    TE_HAS_GRAD_FANIN = getattr(te.Linear, "supports_grad_fanin", False)
 except ImportError:
     HAVE_TE = False
     TE_HAS_GRAD_FANIN = False
 
 requires_te = pytest.mark.skipif(not HAVE_TE, reason="Transformer Engine is required.")
-requires_te_fanin = pytest.mark.skipif(
-    not TE_HAS_GRAD_FANIN,
-    reason="Transformer Engine Linear/LayerNormLinear without gradient fan-in support.",
-)
 
 
 def _rel_err(actual, expected):
@@ -469,16 +462,6 @@ class TestRouterGatingFanIn:
         assert fanin.num_consumers == 0
 
 
-def _without_attn_fanin(layer):
-    """Turn off the attention-input fan-in of a layer built with fused_residual_rmsnorm.
-
-    fused_residual_rmsnorm also changes the separate pre-MLP norm, so a reference layer for the
-    attention fan-in uses the same option and only hides TE support on the input projection.
-    """
-    layer.self_attention.grad_fanin_input_proj().supports_grad_fanin = False
-    return layer
-
-
 class _LayerHarness:
     """Runs the same layer with a fan-in option off and on and compares the results."""
 
@@ -548,10 +531,8 @@ class TestTransformerLayerFanIn:
         )
         return TransformerLayer(config, submodules).cuda()
 
-    def _compare(self, fused_options, expect_unchanged_prefixes, reference_options=None):
-        reference = self._build_layer(**(reference_options or {}))
-        if (reference_options or {}).get("fused_residual_rmsnorm"):
-            _without_attn_fanin(reference)
+    def _compare(self, fused_options, expect_unchanged_prefixes):
+        reference = self._build_layer()
         fused = self._build_layer(**fused_options)
         fused.load_state_dict(reference.state_dict())
         with _FinishSpy() as spy:
@@ -578,36 +559,6 @@ class TestTransformerLayerFanIn:
         # Only the shared-expert fc1 (with TE fan-in support) then accumulates into the sum.
         assert any(accumulated for accumulated, _ in calls) == bool(TE_HAS_GRAD_FANIN), calls
 
-    @requires_te_fanin
-    def test_attn_residual_fanin(self):
-        # Every parameter gradient is computed before the fused add: all bitwise equal.
-        calls = self._compare(
-            {"fused_residual_rmsnorm": True}, ("",), reference_options={"fused_residual_rmsnorm": True}
-        )
-        # Residual tap first, then the fused-norm down projection adds it (rmsnorm_bwd_add).
-        assert calls == [(False, False), (True, True)]
-
-    def test_attn_residual_fanin_without_te_support_is_noop(self):
-        if TE_HAS_GRAD_FANIN:
-            pytest.skip("Transformer Engine supports gradient fan-in.")
-        reference = _without_attn_fanin(self._build_layer(fused_residual_rmsnorm=True))
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            fused = self._build_layer(fused_residual_rmsnorm=True)
-        assert any("fused_residual_rmsnorm has no effect" in str(w.message) for w in caught)
-        fused.load_state_dict(reference.state_dict())
-        (ref_out, ref_dx, ref_grads), (out, dx, grads) = _LayerHarness.run([reference, fused])
-        torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
-        torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
-        for name, ref_grad in ref_grads.items():
-            torch.testing.assert_close(grads[name], ref_grad, rtol=0, atol=0, msg=name)
-
-    def test_grad_fanin_input_proj(self):
-        layer = self._build_layer()
-        assert layer.self_attention.grad_fanin_input_proj() is (
-            layer.self_attention.linear_qkv_down_proj
-        )
-
     def test_moe_two_forwards_same_input_loss_on_first(self):
         """Two MoE forwards on one input before backward do not share a fan-in."""
         reference = self._build_layer()
@@ -629,55 +580,15 @@ class TestTransformerLayerFanIn:
         assert dx is not None
         assert _rel_err(dx, ref_dx) < 1e-2
 
-    @pytest.mark.parametrize("fake_te_support", [False, True])
-    def test_hybrid_attention_path_leaves_no_hook(self, fake_te_support):
-        """The raw attention path of hybrid stacks (no local bias-dropout-add) does not attach
-        the residual fan-in, so no pre-hook stays on the input projection, and grads are those
-        of plain autograd."""
-        if not fake_te_support and not TE_HAS_GRAD_FANIN:
-            pytest.skip("Transformer Engine without gradient fan-in support.")
-        reference = _without_attn_fanin(self._build_layer(fused_residual_rmsnorm=True))
-        fused = self._build_layer(fused_residual_rmsnorm=True)
-        fused.load_state_dict(reference.state_dict())
-        down_proj = fused.self_attention.linear_qkv_down_proj
-        if fake_te_support:
-            # Without TE support the attach is a no-op; advertise support so the hook is made.
-            down_proj.supports_grad_fanin = True
-        torch.manual_seed(0)
-        x = torch.randn(64, 2, 256, device="cuda", dtype=torch.bfloat16)
-        dy = torch.randn_like(x)
-        mask = torch.ones((1, 1, 64, 64), dtype=bool, device="cuda")
-        results = []
-        for layer in (reference, fused):
-            inp = x.clone().requires_grad_()
-            (out, bias), _, residual = layer._forward_self_attention_output_with_bias(
-                inp, attention_mask=mask
-            )
-            if layer is fused:
-                assert len(down_proj._forward_pre_hooks) == 0
-                assert "_grad_fanin" not in down_proj.__dict__
-            hidden = out + residual if bias is None else out + bias + residual
-            hidden.backward(dy)
-            grads = {n: p.grad for n, p in layer.named_parameters() if p.grad is not None}
-            results.append((inp.grad, grads))
-        (ref_dx, ref_grads), (dx, grads) = results
-        torch.testing.assert_close(dx, ref_dx, rtol=0, atol=0)
-        for name, ref_grad in ref_grads.items():
-            torch.testing.assert_close(grads[name], ref_grad, rtol=0, atol=0, msg=name)
-
     def test_no_dangling_hooks_or_state(self):
-        layer = self._build_layer(fused_residual_rmsnorm=True, moe_fuse_input_grad=True)
+        layer = self._build_layer(moe_fuse_input_grad=True)
         _LayerHarness.run([layer])
-        down_proj = layer.self_attention.linear_qkv_down_proj
-        assert len(down_proj._forward_pre_hooks) == 0
-        assert "_grad_fanin" not in down_proj.__dict__
-        assert "_attn_residual_grad_fanin" not in layer.__dict__
         fc1 = layer.mlp.shared_experts.linear_fc1
         assert len(fc1._forward_pre_hooks) == 0
         assert "_grad_fanin" not in fc1.__dict__
 
     def test_eval_and_no_grad_skip_fanin(self):
-        layer = self._build_layer(fused_residual_rmsnorm=True, moe_fuse_input_grad=True)
+        layer = self._build_layer(moe_fuse_input_grad=True)
         x = torch.randn(16, 2, 256, device="cuda", dtype=torch.bfloat16)
         mask = torch.ones((1, 1, 16, 16), dtype=bool, device="cuda")
         with torch.no_grad():
@@ -685,53 +596,5 @@ class TestTransformerLayerFanIn:
         layer.eval()
         layer(x.clone().requires_grad_(), attention_mask=mask)
         assert getattr(layer.mlp, "_input_grad_fanin_cur", None) is None
-        assert len(layer.self_attention.linear_qkv_down_proj._forward_pre_hooks) == 0
+        assert len(layer.mlp.shared_experts.linear_fc1._forward_pre_hooks) == 0
 
-
-@requires_te
-class TestDenseAttentionResidualFanIn:
-    """GPT layer whose linear_qkv has the input norm fused (TELayerNormColumnParallelLinear)."""
-
-    @pytest.fixture(scope="function", autouse=True)
-    def setup_and_teardown(self):
-        Utils.initialize_model_parallel(1, 1)
-        model_parallel_cuda_manual_seed(123)
-        yield
-        Utils.destroy_model_parallel()
-
-    @staticmethod
-    def _build_layer(**options):
-        config = TransformerConfig(
-            num_layers=1,
-            hidden_size=256,
-            num_attention_heads=4,
-            ffn_hidden_size=512,
-            normalization="RMSNorm",
-            add_bias_linear=False,
-            hidden_dropout=0.0,
-            attention_dropout=0.0,
-            bf16=True,
-            params_dtype=torch.bfloat16,
-            **options,
-        )
-        return TransformerLayer(config, get_gpt_layer_with_transformer_engine_submodules()).cuda()
-
-    def test_grad_fanin_input_proj(self):
-        layer = self._build_layer()
-        assert layer.self_attention.grad_fanin_input_proj() is layer.self_attention.linear_qkv
-
-    @requires_te_fanin
-    def test_matches_unfused(self):
-        reference = _without_attn_fanin(self._build_layer(fused_residual_rmsnorm=True))
-        fused = self._build_layer(fused_residual_rmsnorm=True)
-        fused.load_state_dict(reference.state_dict())
-        with _FinishSpy() as spy:
-            (ref_out, ref_dx, ref_grads), (out, dx, grads) = _LayerHarness.run([reference, fused])
-        assert spy.calls == [(False, False), (True, True)]
-        torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
-        # The fan-in only changes the layer input gradient; every parameter gradient is
-        # computed before the fused add.
-        for name, ref_grad in ref_grads.items():
-            torch.testing.assert_close(grads[name], ref_grad, rtol=0, atol=0, msg=name)
-        torch.testing.assert_close(dx.float(), ref_dx.float(), rtol=1.6e-2, atol=1e-2)
-        assert _rel_err(dx, ref_dx) < 4e-3

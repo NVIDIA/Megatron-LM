@@ -691,16 +691,7 @@ class TransformerConfig(ModelParallelConfig):
     With qk_layernorm (TE RMSNorm), the Q/K norm is fused into the same Triton kernel."""
 
     fused_residual_rmsnorm: bool = False
-    """If True, fuses residual connection and RMSNorm backward pass when TE is used.
-
-    When the input layernorm is fused into the attention's first linear layer (MLA with
-    mla_down_proj_fusion, or a fused-norm linear_qkv), there is no separate norm module: the
-    attention input projection then adds the residual gradient in its RMSNorm backward
-    (``rmsnorm_bwd_add``) through a gradient fan-in, instead of autograd adding it with a
-    separate kernel. This needs Transformer Engine with gradient fan-in support for that
-    module (``supports_grad_fanin``); TransformerLayer warns if it is missing. The sum is
-    rounded once, so the gradient is not bitwise identical to the unfused path.
-    """
+    """If True, fuses residual connection and RMSNorm backward pass when TE is used."""
 
     use_transformer_engine_op_fuser: bool = False
     """If True, submodules may use Transformer Engine's operation fuser
