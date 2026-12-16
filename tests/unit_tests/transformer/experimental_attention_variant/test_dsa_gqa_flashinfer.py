@@ -763,6 +763,37 @@ def _assert_matches_reference(step, output):
 
 
 @requires_flashinfer_dsa
+def test_overlapping_inference_states_use_separate_workspaces():
+    """Graphs in concurrent engines must never alias the same mutable DSA buffers."""
+    from megatron.core.inference.thread_state import reset_thread_state, thread_state_scope
+
+    device = torch.cuda.current_device()
+
+    def scratch():
+        return (
+            *dsa_gqa_flashinfer._persistent(device, NUM_HEADS, 4096)[:4],
+            dsa_gqa_flashinfer._arrivals(device, 8192),
+        )
+
+    decode, prefill = object(), object()
+    try:
+        with thread_state_scope(decode):
+            main = scratch()
+            with thread_state_scope(prefill):
+                worker = scratch()
+                assert all(a is b for a, b in zip(worker, scratch()))
+                assert all(a.data_ptr() != b.data_ptr() for a, b in zip(main, worker))
+            reset_thread_state(prefill)
+            assert all(a is b for a, b in zip(main, scratch()))
+            with thread_state_scope(prefill):
+                assert not dsa_gqa_flashinfer._Workspaces.persistent
+                assert not dsa_gqa_flashinfer._Workspaces.arrivals
+    finally:
+        reset_thread_state(prefill)
+        reset_thread_state(decode)
+
+
+@requires_flashinfer_dsa
 def test_decode_and_prefill_share_one_set_of_persistent_buffers(monkeypatch):
     """A mixed step's decode attention uses the trtllm-gen workspace and split-KV counters looked
     up for the step (not the prefill select's counters), so the per-device buffer cache keeps a
@@ -775,16 +806,16 @@ def test_decode_and_prefill_share_one_set_of_persistent_buffers(monkeypatch):
         return token_core(*args, core=core, **kwargs)
 
     monkeypatch.setattr(dsa_gqa_flashinfer, "_token_core", recording_token_core)
-    dsa_gqa_flashinfer._persistent.cache_clear()
+    dsa_gqa_flashinfer._Workspaces.persistent.clear()
     try:
         _assert_matches_reference(step, _attend(step))
-        assert dsa_gqa_flashinfer._persistent.cache_info().currsize == 1
+        assert len(dsa_gqa_flashinfer._Workspaces.persistent) == 1
         workspace, counters = dsa_gqa_flashinfer._persistent(
             step.query.device.index, NUM_HEADS, 4096
         )[:2]
         assert len(cores) == 1 and cores[0][0] is workspace and cores[0][1] is counters
     finally:
-        dsa_gqa_flashinfer._persistent.cache_clear()
+        dsa_gqa_flashinfer._Workspaces.persistent.clear()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
