@@ -611,6 +611,9 @@ def test_param_gather_in_forward_order(model_kind: str):
             ]
             assert first_layers == sorted(first_layers), first_layers
             assert first_layers[0] == 0
+            # One list drives the dispatch and the prefetch chain.
+            chain = [g.next_param_gather_bucket_group for g in dispatched]
+            assert chain == dispatched[1:] + [None]
         else:
             assert dispatched == bucket_groups
         gathered = [

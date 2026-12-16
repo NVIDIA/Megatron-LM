@@ -513,6 +513,15 @@ class DistributedDataParallel(_BaseDataParallel):
             self._forward_order_bucket_groups = sorted(
                 self.bucket_groups + self.expert_parallel_bucket_groups, key=first_param_index
             )
+            # The same list drives the prefetch chain, so a finished all-gather starts the next
+            # group in dispatch order (also across buffers, for example an embedding in its own
+            # buffer under the layer-wise optimizer).
+            if self.ddp_config.overlap_param_gather:
+                order = self._forward_order_bucket_groups
+                for bucket_group in order:
+                    bucket_group.next_param_gather_bucket_group = None
+                for current, following in zip(order, order[1:]):
+                    current.next_param_gather_bucket_group = following
         self._check_param_gather_order_agrees()
 
         # Delete references to weight_tensor if they exist since we don't want two parameter copies
