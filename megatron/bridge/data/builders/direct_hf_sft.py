@@ -18,6 +18,7 @@
 
 import importlib
 import logging
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -202,6 +203,11 @@ class DirectHFSFTDatasetConfig(SFTDatasetConfig):
             if split_adapter_kwargs.get(key) is None:
                 split_adapter_kwargs[key] = value
         return replace(split_source, adapter_kwargs=split_adapter_kwargs)
+
+    def finalize_alignment(self, required_multiple: int) -> None:
+        """Keep dynamically padded rows divisible by the run's CP/SP alignment."""
+        super().finalize_alignment(required_multiple)
+        self.pad_to_multiple_of = math.lcm(self.pad_to_multiple_of, required_multiple)
 
     def finalize(self) -> None:
         """Commit source normalization and inherited split-adapter settings."""
@@ -541,6 +547,10 @@ def direct_hf_sft_train_valid_test_datasets_provider(
     if native_context is None:
         return DirectHFSFTDatasetBuilder(dataset_config).build(context)
     dataset_config.check_native_packing()
-    # Native TP receivers allocate the configured maximum row width.
-    datasets = DirectHFSFTDatasetBuilder(replace(dataset_config, pad_to_max_length=True)).build(context)
+    build_config = (
+        replace(dataset_config, pad_to_max_length=True)
+        if context.requires_fixed_sequence_length
+        else dataset_config
+    )
+    datasets = DirectHFSFTDatasetBuilder(build_config).build(context)
     return with_native_sft_collators(datasets, dataset_config, collate=_collate_native_direct_hf)

@@ -209,6 +209,59 @@ def direct_hf_data(tmp_path, monkeypatch, run_config):
     return data, build
 
 
+@pytest.mark.parametrize(
+    "vlm,pp,variable_pp,ep,fixed,graphs,expected",
+    [
+        (True, 1, False, 1, False, "none", (128, 256)),
+        (True, 2, False, 1, False, "none", (4096, 4096)),
+        (True, 2, True, 1, False, "none", (128, 256)),
+        (True, 1, False, 2, False, "none", (4096, 4096)),
+        (True, 1, False, 1, True, "none", (4096, 4096)),
+        (True, 1, False, 1, False, "full_iteration", (4096, 4096)),
+        (False, 1, False, 1, False, "none", (4096, 4096)),
+    ],
+)
+def test_direct_hf_batch_width(
+    direct_hf_data, run_config, monkeypatch, vlm, pp, variable_pp, ep, fixed, graphs, expected
+):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from megatron.training.datasets import providers
+    from megatron.training.forward_steps import llm_step, vlm_step
+
+    data, _ = direct_hf_data
+    config = data.dataset
+    config.seq_length = 4096
+    config.pad_to_max_length = fixed
+    transformer = run_config.model.transformer
+    transformer.variable_seq_lengths = variable_pp
+    transformer.pipeline_model_parallel_size = pp
+    transformer.expert_model_parallel_size = ep
+    transformer.cuda_graph_impl = graphs
+    backend = Tokenizer(models.WordLevel({"[UNK]": 0, "answer": 1}, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", pad_token="[UNK]", eos_token="[EOS]"
+    )
+    monkeypatch.setattr("megatron.training.global_vars.get_tokenizer", lambda: tokenizer)
+    monkeypatch.setattr(providers.mpu, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(providers, "is_dataset_built_on_rank", lambda **kw: True)
+
+    step = vlm_step.forward_step if vlm else llm_step.forward_step
+    provider = providers.bind_recipe_dataset_provider(
+        get_dataset_provider(config), type(config), data, step
+    )
+    train, _, _ = provider([4, 0, 0])
+    for words, width in zip((1, 130), expected):
+        rows = [dict(train[i], completion=" ".join(["answer"] * words)) for i in range(4)]
+        batch = train.collate_fn(rows)
+        assert (
+            batch["tokens"].shape == batch["labels"].shape == batch["loss_mask"].shape == (4, width)
+        )
+    assert config.pad_to_max_length == fixed
+
+
 @pytest.mark.parametrize("kind", [None, "single", "cyclic"])
 @pytest.mark.parametrize("train_samples", [2, 8])
 def test_direct_hf_lengths_follow_native_loader(direct_hf_data, kind, train_samples):

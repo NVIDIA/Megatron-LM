@@ -33,6 +33,8 @@ class DatasetBuildContext:
     pg_collection: "ProcessGroupCollection | None" = None
     dataloader: "DataloaderConfig | None" = None
     micro_batch_size: int | None = None
+    # Fixed-width TP receivers allocate their tensors before reading the batch.
+    requires_fixed_sequence_length: bool = True
 
     @property
     def sample_counts(self) -> list[int | None]:

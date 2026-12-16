@@ -170,12 +170,22 @@ def call_dataset_provider(
     from megatron.training.global_vars import get_run_config, get_tokenizer
 
     dataset = data_config.dataset
+    requires_fixed_sequence_length = True
+    if built_on_rank is _is_vlm_dataset_rank:
+        # vlm_step broadcasts the actual tensor shapes before the payloads.
+        transformer = get_run_config().model.transformer
+        requires_fixed_sequence_length = (
+            (transformer.pipeline_model_parallel_size > 1 and not transformer.variable_seq_lengths)
+            or transformer.expert_model_parallel_size > 1
+            or transformer.cuda_graph_impl != "none"
+        )
     # Source materialization contains collectives: every rank must enter the builder.
     context = DatasetBuildContext(
         *train_val_test_num_samples,
         tokenizer=get_tokenizer(),
         pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         dataloader=data_config.dataloader,
+        requires_fixed_sequence_length=requires_fixed_sequence_length,
         micro_batch_size=(
             get_run_config().train.micro_batch_size
             if data_config.dataloader.dataloader_type == "external"
