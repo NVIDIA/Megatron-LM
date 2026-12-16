@@ -9,6 +9,7 @@ get_megatron_optimizer uses ParamNormCheck to validate setup across ranks.
 import logging
 import math
 import numbers
+import sys
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
@@ -115,6 +116,13 @@ class ParamNormConstraint:
     def validation_key(self) -> tuple:
         """Identify the vector axis, rule type and rule settings."""
         rule_type = type(self.rule)
+        # Local or shadowed classes can share a qualified name but apply different multipliers.
+        module = sys.modules.get(rule_type.__module__)
+        if module is None or vars(module).get(rule_type.__qualname__) is not rule_type:
+            raise ValueError(
+                f"Define {rule_type.__qualname__} at module scope under a unique name."
+            )
+
         settings = self.rule.validation_key()
         # Reject invalid keys locally so every rank can report the same setup error.
         if type(settings) is not tuple or any(

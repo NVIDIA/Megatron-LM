@@ -1399,7 +1399,9 @@ def get_megatron_optimizer(
             or omit it everywhere. The factory evaluates it once per local chunk. Selected weights
             must belong to a DistributedOptimizer. Unsupported modes reject an explicit recipe
             even when it selects nothing. The plan owns the counters for built-in rules.
-            Two rules match when their classes and ``validation_key()`` results match.
+            Setup compares each rule's module, qualified class name and ``validation_key()``.
+            Custom rule classes must be defined at module scope and have the same implementation
+            on every rank. Recipe functions may be local.
             Recipes support pipeline parallelism. For example, each stage can constrain an MLP
             weight in a layer it owns. The ``pipeline_parallel`` and ``flextron_router_pp_sync``
             flags mark individual parameters for gradient synchronization across stages. Selecting

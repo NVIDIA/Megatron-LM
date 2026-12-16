@@ -509,6 +509,45 @@ def test_invalid_validation_key_fails_on_every_peer(groups, key: object) -> None
         )
 
 
+def test_local_rule_class_fails_on_every_peer(groups) -> None:
+    """The same local name and empty key hide different inherited multipliers."""
+    peers, _ = groups
+    base = _KeyRule if peers.rank() == 0 else _TargetNorm
+
+    class Rule(base):
+        def validation_key(self) -> tuple:
+            return ()
+
+    chunk = _chunk([("weight", _marked([[3.0, 4.0]]))])
+    config = OptimizerConfig(use_distributed_optimizer=True)
+    with pytest.raises(ValueError, match=r"on rank 0: Define .*Rule at module scope"):
+        _exchange(chunk, config, peers=peers, recipe=_RowsRecipe(Rule(1.0)))
+
+
+class _Rules:
+    class Nested(_KeyRule):
+        pass
+
+
+def test_nested_rule_class_requires_module_scope() -> None:
+    constraint = norm_binding.ParamNormConstraint.rows(_marked([[1.0]]), _Rules.Nested(()))
+    with pytest.raises(ValueError, match=r"_Rules\.Nested .*module scope"):
+        constraint.validation_key()
+
+
+def test_rebound_rule_class_fails_on_every_peer(groups, monkeypatch) -> None:
+    """Only rank 0 has replaced the class since the rule was created."""
+    peers, _ = groups
+    rule = _KeyRule(())
+    if peers.rank() == 0:
+        monkeypatch.setitem(globals(), "_KeyRule", _TargetNorm)
+
+    chunk = _chunk([("weight", _marked([[3.0, 4.0]]))])
+    config = OptimizerConfig(use_distributed_optimizer=True)
+    with pytest.raises(ValueError, match=r"on rank 0: Define _KeyRule at module scope"):
+        _exchange(chunk, config, peers=peers, recipe=_RowsRecipe(rule))
+
+
 def test_recipe_rejects_frozen_selection_on_every_peer(groups) -> None:
     peers, _ = groups
     chunk = _chunk([("weight", _marked([[0.25]], trainable=False))])
