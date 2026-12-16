@@ -35,6 +35,33 @@ After sync, it removes only the base interpreter's `flash-attn-4` distribution.
 The inherited FlashAttention-2 package stays installed, while its namespace loads
 the locked virtualenv FlashAttention-4 code without an older system copy shadowing it.
 
+The Bridge stage also builds DeepEP's `HybridEPBuffer`, `deep_ep_cpp` and
+`hybrid_ep_cpp` from the pinned source revision. Its stage-local options match
+the standalone Bridge image: `INSTALL_DEEPEP=True`, `REINSTALL_NVSHMEM=True`,
+`APPLY_PYTORCH_LIBRARY_FINALIZER_PATCH=False` and `NVTE_CUDA_ARCHS="90;100"`.
+The architecture list reaches Transformer Engine's build during the frozen sync.
+DeepEP retains its separate `TORCH_CUDA_ARCH_LIST="9.0 10.0 12.0"` and multinode
+RDMA support. `DEEPEP_NVCC_THREADS` optionally adds compiler threads.
+
+The frozen sync leaves `nvidia-nvshmem-cu13` untouched so the native build owns
+its installation. With `REINSTALL_NVSHMEM=True`, the image installs the selected
+root lock's NVSHMEM override, currently 3.7.1, without resolving other packages.
+It applies MLM's NVSHMEM compatibility backport to DeepEP. With
+`REINSTALL_NVSHMEM=False`, the inherited NVSHMEM wheel must already include its
+headers, `libnvshmem_host.so.3` and `libnvshmem_device.a`.
+Both modes expose that wheel through
+`/opt/nvshmem` and create `libnvshmem_host.so` for fabric-handle operations.
+The runtime library path contains `/opt/nvshmem/lib` and the CUDA toolkit's
+`lib64`, never its driver stubs. Final assembly preserves this native runtime.
+`INSTALL_DEEPEP=False` skips native preparation and HybridEP import checks.
+It does not remove a native installation inherited from the base image.
+
+The optional PyTorch library-finalizer patch runs before dependency imports.
+Its check verifies that cleanup does not invoke a namespace's dynamic
+`__getattr__`. Bridge and final assembly also check the HybridEP API and both
+extension imports through the driverless wrapper when DeepEP installation is
+enabled. These build-time checks do not validate GPU communication or training.
+
 It also installs that lock's `test` group because MLM currently declares the
 conversion launcher's `nemo-run` dependency there; `torchx` is part of its locked
 dependency closure. The image checks both imports before verifying the selected
@@ -84,9 +111,9 @@ OmegaConf packages instead of replacing them. The system wandb-core binary is
 rebuilt against its owning interpreter's package version with patched Go modules.
 
 Image assembly runs provenance imports through `common/with_driverless_cuda.sh`.
-The wrapper exposes the native CUDA toolkit driver stub only to each build-time
-check, including the revision report and final import check. It removes the
-SONAME link when the command exits and does not change the image's runtime
+The wrapper exposes the native CUDA toolkit's CUDA and NVML driver stubs only
+to each build-time check, including HybridEP, the revision report and final
+import check. It removes the SONAME links when the command exits and does not change the image's runtime
 library path. Runtime verification and conversion still use the mounted NVIDIA
 driver. A successful build-time import does not validate GPU execution.
 
@@ -122,7 +149,8 @@ are not a drop-in replacement for standalone Bridge training jobs.
 
 The final assembly also needs validated runtime dependencies,
 including FlashAttention-4, Transformer Engine and system and virtualenv wandb.
-This minimal conversion layer does not build those kernels. Before activating
+The conversion layer builds DeepEP and selects the locked Transformer Engine
+runtime; FlashAttention-4 still needs its chosen runtime layer. Before activating
 this image stack, validate those dependencies in its chosen runtime layer and
 run the final import and security checks. Keep legacy training jobs on
 their existing image until their API migration is separately complete.
@@ -137,6 +165,10 @@ The Framework base Dockerfile and its support inputs are adapted from
 at `88c69034ade976b6fa21e9851c4d56b1274cb2ee`, licensed under Apache-2.0.
 Final assembly dependency and security alignment is adapted from
 [Bridge commit `ac435bacf28ebce7227946efb11db05544988715`](https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/ac435bacf28ebce7227946efb11db05544988715).
+The DeepEP build and optional finalizer patch are adapted from revision
+`88c69034ade976b6fa21e9851c4d56b1274cb2ee`'s `docker/Dockerfile.ci` and
+`docker/patches/`. The NVSHMEM compatibility backport
+comes from [MLM's DeepEP patch](https://github.com/NVIDIA/Megatron-LM/blob/f43826c55a1314637f455665e387e3ceed1da5d6/docker/patches/deepep-nvshmem.patch).
 Each migrated file retains its original notices and identifies its source path.
 The root project adds the opt-in `bridge-training` extra. Its generated root
 lock must include that extra before building. Existing extras and builders keep

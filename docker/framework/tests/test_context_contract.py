@@ -84,7 +84,7 @@ class ContextTests(unittest.TestCase):
         self.assertIn(
             "uv sync --locked --no-default-groups --extra bridge "
             "--extra bridge-training --extra dev --extra inference --extra training "
-            "--extra te --group test --inexact",
+            "--extra te --group test --inexact --no-install-package nvidia-nvshmem-cu13",
             " ".join(" ".join(instructions(FRAMEWORK / "Dockerfile.bridge")).split()),
         )
         sync = next(
@@ -102,7 +102,11 @@ class ContextTests(unittest.TestCase):
             "--no-install-package transformer-engine --no-install-package transformer-engine-torch",
             " ".join(sync.split()),
         )
-        self.assertIn('--group test --inexact "${BASE_RUNTIME_UV_ARGS[@]}"', sync)
+        self.assertIn(
+            '--group test --inexact --no-install-package nvidia-nvshmem-cu13 '
+            '"${BASE_RUNTIME_UV_ARGS[@]}"',
+            sync,
+        )
         self.assertIn(
             "FA4_BASE_PYTHON=$(python -c 'import sys; print(sys._base_executable)')", sync
         )
@@ -142,7 +146,11 @@ class ContextTests(unittest.TestCase):
                     if "python /opt/check_flash_attn_4.py" in command:
                         self.assertIn(wrapper + "python /opt/check_flash_attn_4.py", command)
             text = dockerfile.read_text()
-            self.assertNotIn("ENV LD_LIBRARY_PATH", text)
+            for line in instructions(dockerfile):
+                if line.startswith("ENV ") and "LD_LIBRARY_PATH=" in line:
+                    with self.subTest(file=name, environment=line):
+                        self.assertNotIn("stubs", line)
+                        self.assertNotIn("framework-cuda", line)
             self.assertNotIn("COPY docker/framework/common/with_driverless_cuda.sh", text)
         subprocess.run(
             ["bash", "-n", str(FRAMEWORK / "common/with_driverless_cuda.sh")], check=True
@@ -201,7 +209,9 @@ class ContextTests(unittest.TestCase):
         """Repair inherited Numba after locked sync without resolving other packages."""
         bridge = (FRAMEWORK / "Dockerfile.bridge").read_text()
         sync = bridge.index("uv sync --locked")
-        install = bridge.index("uv pip install --python /opt/venv/bin/python --no-deps")
+        install = bridge.rindex(
+            "uv pip install --python /opt/venv/bin/python --no-deps", 0, bridge.index("numba==")
+        )
         check = bridge.index("python -c 'import numba; import llvmlite'")
         provenance = bridge.index("bash /tmp/with_driverless_cuda.sh python")
         self.assertLess(sync, install)
@@ -243,7 +253,10 @@ class ContextTests(unittest.TestCase):
                 continue
             text = path.read_text()
             if "Adapted from https://" in text:
-                self.assertIn(REVISION, text)
+                if path.name == "deepep-nvshmem.patch":
+                    self.assertIn("f43826c55a1314637f455665e387e3ceed1da5d6", text)
+                else:
+                    self.assertIn(REVISION, text)
                 self.assertIn("Apache-2.0", text)
                 self.assertNotIn(f"/{REVISION}/docker/framework/", text)
 
