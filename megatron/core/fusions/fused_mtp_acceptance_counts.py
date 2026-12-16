@@ -131,6 +131,10 @@ def _kernel_supports(preds: torch.Tensor, labels: torch.Tensor, loss_mask: torch
         return False
     if loss_mask.dtype not in _MASK_DTYPES:
         return False
+    # A lazy negative view (torch._neg_view) stores the negated values; the kernel reads the
+    # storage, so it would compare the wrong values.
+    if preds.is_neg() or labels.is_neg() or loss_mask.is_neg():
+        return False
     return 0 < preds.numel() <= _MAX_KERNEL_NUMEL
 
 
@@ -147,8 +151,8 @@ def fused_mtp_acceptance_counts(
     Returns:
         Tuple[torch.Tensor, torch.Tensor]: ``(correct, total)`` as float32 0-dim tensors on the
         device of ``preds``, equal to :func:`mtp_acceptance_counts_reference`. Inputs the kernel
-        does not handle (CPU tensors, other shapes or dtypes, more than ``_MAX_KERNEL_NUMEL``
-        positions, or Triton unavailable) take the PyTorch path.
+        does not handle (CPU tensors, other shapes or dtypes, lazy negative views, more than
+        ``_MAX_KERNEL_NUMEL`` positions, or Triton unavailable) take the PyTorch path.
     """
     if not _kernel_supports(preds, labels, loss_mask):
         return mtp_acceptance_counts_reference(preds, labels, loss_mask)
@@ -157,6 +161,13 @@ def fused_mtp_acceptance_counts(
     total = torch.empty((), dtype=torch.float32, device=preds.device)
     # bool tensors are loaded through a uint8 view; strides are unchanged.
     mask = loss_mask.view(torch.uint8) if loss_mask.dtype == torch.bool else loss_mask
+    # Launch on the inputs' device and its current stream, also when another GPU is current.
+    with torch.cuda.device(preds.device):
+        _launch(preds, labels, mask, correct, total, seq_len, batch)
+    return correct, total
+
+
+def _launch(preds, labels, mask, correct, total, seq_len, batch):
     _mtp_acceptance_counts_kernel[(1,)](
         preds,
         labels,
@@ -174,4 +185,3 @@ def fused_mtp_acceptance_counts(
         BLOCK=_BLOCK,
         num_warps=8,
     )
-    return correct, total

@@ -124,6 +124,35 @@ def test_fallback_matches_torch(make):
     _assert_same(fused_mtp_acceptance_counts(preds, labels, loss_mask), ref)
 
 
+@pytest.mark.parametrize("negated", ["preds", "labels"])
+def test_lazy_negative_view_falls_back(negated):
+    """A lazy negative view stores -x; the kernel would read the storage, so it must not run."""
+    preds = torch.tensor([[1], [2], [3]], device="cuda")
+    labels = torch.tensor([[1, 2, 4]], device="cuda")
+    loss_mask = torch.ones(1, 3, device="cuda")
+    if negated == "preds":
+        preds = torch._neg_view(-preds)
+        assert preds.is_neg() and torch.equal(preds, torch.tensor([[1], [2], [3]], device="cuda"))
+    else:
+        labels = torch._neg_view(-labels)
+        assert labels.is_neg()
+    correct, total = fused_mtp_acceptance_counts(preds, labels, loss_mask)
+    assert correct.item() == 2 and total.item() == 3
+    _assert_same((correct, total), _torch_counts(preds, labels, loss_mask))
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs")
+def test_inputs_on_another_device(kernel_only):
+    """Inputs on cuda:1 while cuda:0 is current: the kernel runs on cuda:1."""
+    preds, labels, loss_mask = (t.to("cuda:1") for t in _inputs(512, 2, 64, torch.float32))
+    ref = _torch_counts(preds, labels, loss_mask)
+    with torch.cuda.device(0):
+        got = fused_mtp_acceptance_counts(preds, labels, loss_mask)
+    torch.cuda.synchronize(1)
+    assert got[0].device == torch.device("cuda:1")
+    _assert_same(got, ref)
+
+
 def test_too_many_positions_falls_back(monkeypatch):
     called = []
     reference = fused_module.mtp_acceptance_counts_reference
