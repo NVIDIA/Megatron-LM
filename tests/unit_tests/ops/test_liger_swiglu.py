@@ -35,6 +35,13 @@ def test_optional_dependency(monkeypatch):
         select_dense_swiglu("liger")
 
 
+def test_liger_swiglu_requires_single_rounding_release(monkeypatch):
+    pytest.importorskip("liger_kernel.megatron")
+    monkeypatch.setattr(sys.modules["liger_kernel"], "__version__", "0.8.6", raising=False)
+    with pytest.raises(ImportError, match=r"liger_kernel\.megatron>=0\.8\.7"):
+        select_dense_swiglu("liger")
+
+
 @pytest.mark.parametrize(
     "override",
     [

@@ -17,7 +17,7 @@ def select_dense_swiglu(impl: str) -> Callable[[Tensor, Tensor | None], Tensor] 
             "liger_kernel.megatron",
             "LigerMegatronSwiGLU",
             dist="liger-kernel",
-            min_version="0.8.5",
+            min_version="0.8.7",
             needed_by="Liger dense SwiGLU",
         )
         return library.LigerMegatronSwiGLU(in_place=False)

@@ -287,11 +287,11 @@ is usually slower than Transformer Engine's norms.
 ## Liger dense SwiGLU
 
 `--swiglu --disable-bias-linear --swiglu-impl liger` selects the optional
-`liger-kernel>=0.8.5` implementation for a dense `MLP` with SwiGLU fusion enabled.
+`liger-kernel>=0.8.7` implementation for a dense `MLP` with SwiGLU fusion enabled.
 It reads the combined gate/up projection without overwriting it in backward.
+The kernel multiplies in FP32 before rounding once to BF16 or FP16.
 Bias, clamping, MoE, FP8 input storage and activation offload are not supported.
-The default is `native`. For FP32 multiplication before rounding to BF16 or FP16,
-use a build containing [Liger #1802](https://github.com/linkedin/Liger-Kernel/pull/1802).
+The default is `native`.
 
 ## Dependency checks
 
