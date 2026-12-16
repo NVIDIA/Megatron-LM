@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
 from megatron.core.ops.activation.backends import select_dense_swiglu
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -91,12 +92,12 @@ def test_swiglu_parity(shape, dtype):
     pytest.importorskip("liger_kernel.megatron")
     x = torch.randn(shape, device="cuda", dtype=dtype, requires_grad=True)
     saved = x.detach().clone()
-    a, b = x.chunk(2, -1)
-    ref = F.silu(a) * b
+    ref_x = saved.clone().requires_grad_()
+    ref = bias_swiglu_impl(ref_x, None)
     actual = select_dense_swiglu("liger")(x, None)
     dy = torch.randn_like(ref)
     tol = 0.035 if dtype == torch.bfloat16 else 1e-5
     torch.testing.assert_close(actual, ref, rtol=tol, atol=tol)
-    expected = torch.autograd.grad(ref, x, dy)[0]
+    expected = torch.autograd.grad(ref, ref_x, dy)[0]
     torch.testing.assert_close(torch.autograd.grad(actual, x, dy)[0], expected, rtol=tol, atol=tol)
     assert torch.equal(x, saved)
