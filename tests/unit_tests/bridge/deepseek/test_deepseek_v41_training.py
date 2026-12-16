@@ -236,6 +236,9 @@ def test_replays_training_steps_from_a_cuda_graph(tmp_path_dist_ckpt, monkeypatc
         # recipe uses, is not in the test image.)
         transformer.moe_expert_capacity_factor = 2.0
         transformer.moe_pad_expert_input_to_capacity = True
+        # As with the megakernel: the Engram tables add their row gradients to the gradient
+        # buffers themselves.
+        transformer.gradient_accumulation_fusion = True
         if graph:
             transformer.cuda_graph_impl = "full_iteration"
             transformer.cuda_graph_warmup_steps = 1

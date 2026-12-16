@@ -410,19 +410,25 @@ class _Mailbox:
         self.collected.wait()
 
 
+@pytest.mark.parametrize("fixed", [False, True], ids=["sized-by-rows", "fixed-size"])
 @pytest.mark.parametrize("world", [2, 5])
-def test_sharded_lookup_returns_the_rows_of_the_whole_tables(monkeypatch, world):
+def test_sharded_lookup_returns_the_rows_of_the_whole_tables(monkeypatch, world, fixed):
     torch.manual_seed(11)
     monkeypatch.setattr(engram.dist, "get_rank", lambda group: group.rank)
     monkeypatch.setattr(engram.dist, "get_world_size", lambda group: group.size)
-    table_sizes, dim = [11, 13, 17, 3], 6
+    # In fixed-size messages every rank must own a row of every table.
+    table_sizes, dim = [11, 13, 17, 5 if fixed else 3], 6
     whole = [torch.randn(size, dim) for size in table_sizes]
     mailbox = _Mailbox(world)
 
     shards = []
     for rank in range(world):
         shard = engram.V41EngramEmbedding(
-            table_sizes, dim, ep_group=_FakeGroup(rank, world), frozen=True
+            table_sizes,
+            dim,
+            ep_group=_FakeGroup(rank, world),
+            frozen=True,
+            fixed_size_exchange=fixed,
         )
         for table, weight in zip(shard.tables, whole):
             with torch.no_grad():
@@ -433,9 +439,12 @@ def test_sharded_lookup_returns_the_rows_of_the_whole_tables(monkeypatch, world)
         )
         shards.append(shard)
 
-    # Every rank asks for a different number of rows, one of them for none.
+    # Every rank asks for a different number of rows, one of them for none; in fixed-size
+    # messages all ask for equally many, more than the smallest table holds.
     requests = [
-        torch.stack([torch.randint(0, size, (3 * rank,)) for size in table_sizes], dim=-1)
+        torch.stack(
+            [torch.randint(0, size, (7 if fixed else 3 * rank,)) for size in table_sizes], dim=-1
+        )
         for rank in range(world)
     ]
     results, errors = [None] * world, []
@@ -461,8 +470,9 @@ def test_sharded_lookup_returns_the_rows_of_the_whole_tables(monkeypatch, world)
         assert torch.equal(results[rank], expected)
 
 
+@pytest.mark.parametrize("fixed", [False, True], ids=["sized-by-rows", "fixed-size"])
 @pytest.mark.parametrize("world", [2, 3])
-def test_sharded_tables_collect_the_row_gradients_of_every_rank(monkeypatch, world):
+def test_sharded_tables_collect_the_row_gradients_of_every_rank(monkeypatch, world, fixed):
     """Training sharded tables gives each owner the gradient the whole table would get."""
     torch.manual_seed(13)
     monkeypatch.setattr(engram.dist, "get_rank", lambda group: group.rank)
@@ -473,7 +483,9 @@ def test_sharded_tables_collect_the_row_gradients_of_every_rank(monkeypatch, wor
 
     shards = []
     for rank in range(world):
-        shard = engram.V41EngramEmbedding(table_sizes, dim, ep_group=_FakeGroup(rank, world))
+        shard = engram.V41EngramEmbedding(
+            table_sizes, dim, ep_group=_FakeGroup(rank, world), fixed_size_exchange=fixed
+        )
         for table, weight in zip(shard.tables, whole):
             with torch.no_grad():
                 table.weight.copy_(weight[table.row_start : table.row_end])
@@ -485,7 +497,10 @@ def test_sharded_tables_collect_the_row_gradients_of_every_rank(monkeypatch, wor
 
     # Repeated rows within a rank and across ranks must all add up at the owner.
     requests = [
-        torch.stack([torch.randint(0, size, (4 + 2 * rank,)) for size in table_sizes], dim=-1)
+        torch.stack(
+            [torch.randint(0, size, (8 if fixed else 4 + 2 * rank,)) for size in table_sizes],
+            dim=-1,
+        )
         for rank in range(world)
     ]
     coefficients = [torch.randn(request.size(0), len(table_sizes), dim) for request in requests]
@@ -517,3 +532,31 @@ def test_sharded_tables_collect_the_row_gradients_of_every_rank(monkeypatch, wor
     for index, weight in enumerate(whole):
         sharded = torch.cat([shard.tables[index].weight.grad for shard in shards])
         torch.testing.assert_close(sharded, weight.grad)
+
+
+def test_fixed_size_messages_hold_distinct_rows_up_to_their_capacity(monkeypatch):
+    """A rank asks for a row once however often it needs it; too many distinct rows fail."""
+    monkeypatch.setattr(engram.dist, "get_rank", lambda group: group.rank)
+    monkeypatch.setattr(engram.dist, "get_world_size", lambda group: group.size)
+    monkeypatch.setattr(engram, "_MESSAGE_SLACK", 1.0)
+    monkeypatch.setattr(engram, "_MESSAGE_MARGIN", 0)
+    # Rank 0 owns rows 0 to 9 of the one table, rank 1 rows 10 to 19; a block holds 4 rows.
+    shard = engram.V41EngramEmbedding(
+        [20], 2, ep_group=_FakeGroup(0, 2), frozen=True, fixed_size_exchange=True
+    )
+
+    # Eight requests for three distinct rows of rank 0 and one of rank 1.
+    rows = torch.tensor([3, 7, 3, 3, 12, 7, 5, 3]).unsqueeze(1)
+    asked, picks, violations = shard._plan_fixed_messages(rows)
+    assert asked.shape == (2, 1, 4) and int(violations) == 0
+    assert asked[0, 0].tolist() == [3, 5, 7, 0] and asked[1, 0].tolist() == [2, 0, 0, 0]
+    # The slot of a request holds its row: the owners' blocks lie back to back.
+    in_slots = torch.cat([asked[0, 0], asked[1, 0] + 10])
+    assert torch.equal(in_slots[picks[:, 0]], rows[:, 0])
+    shard._reject(violations)
+
+    for unfit in ([0, 1, 2, 3, 4, 12, 13, 14], [3, 7, 3, 3, 12, 7, 5, 20]):
+        *_, violations = shard._plan_fixed_messages(torch.tensor(unfit).unsqueeze(1))
+        assert int(violations) == 1
+        with pytest.raises(ValueError, match="more distinct rows"):
+            shard._reject(violations)

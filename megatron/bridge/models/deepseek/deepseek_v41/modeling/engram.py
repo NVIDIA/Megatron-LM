@@ -21,9 +21,10 @@ its rows.
 
 How many rows a rank needs from each owner depends on the tokens. A CUDA graph can only replay
 messages of fixed sizes, so a model that runs in one exchanges the rows another way (see
-:meth:`V41EngramEmbedding._lookup_from_all_owners`).
+:meth:`V41EngramEmbedding._lookup_in_fixed_messages`).
 """
 
+import math
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +41,20 @@ if TYPE_CHECKING:
 
 _TABLE_SHIFT = 40
 """Bit position of the table number in a packed (table, local row) request."""
+
+_NO_ROW = torch.iinfo(torch.int64).max
+"""Stands for "no row" among sorted rows: it sorts after every row of a table."""
+
+_MESSAGE_SLACK = 1.5
+_MESSAGE_MARGIN = 32
+"""A fixed-size message to one owner holds this factor times an even share of a rank's
+requests for a table, plus the margin. The rows of n-gram hashes spread evenly over the owners:
+4,096 requests over 8 owners put 512 on each, give or take 21."""
+
+_TOO_MANY_ROWS = (
+    "An Engram lookup in fixed-size messages asked one expert-parallel rank for more distinct "
+    "rows of a table than a message holds, or for a row outside its table."
+)
 
 
 def table_row_range(global_rows: int, rank: int, world_size: int) -> tuple[int, int]:
@@ -108,31 +123,36 @@ class _RowExchange(torch.autograd.Function):
         return grad_served, None, None, None
 
 
-class _OwnersToRequesters(torch.autograd.Function):
-    """Give every rank the rows that their owners read for it; give the owners all gradients."""
+class _FixedSizeExchange(torch.autograd.Function):
+    """Send every rank an equally sized block and return theirs; gradients travel back likewise."""
 
     @staticmethod
-    def forward(ctx: Any, served: Tensor, embedding: "V41EngramEmbedding") -> Tensor:
-        """``[ranks, ...]`` rows read for every rank, zero unless owned, to this rank's ``[...]``.
-
-        Exactly one owner contributes each row, so the sum over the owners is exact.
-        """
+    def forward(ctx: Any, blocks: Tensor, embedding: "V41EngramEmbedding") -> Tensor:
+        """Send block ``i`` of ``[ranks * block, ...]`` to rank ``i``; return those received."""
         ctx.embedding = embedding
-        outgoing = embedding._buffer("served", served).copy_(served)
-        returned = embedding._buffer("returned", served[0])
-        dist.reduce_scatter_tensor(returned, outgoing, group=embedding.ep_group)
-        return returned.clone()
+        return embedding._exchange_blocks("rows", blocks)
 
     @staticmethod
-    def backward(ctx: Any, grad_returned: Tensor) -> tuple[Tensor, None]:
-        """Every rank's row gradients, for the owners to keep those of their own rows."""
-        embedding = ctx.embedding
-        outgoing = embedding._buffer("row_gradients", grad_returned).copy_(grad_returned)
-        grad_served = embedding._buffer(
-            "served_gradients", grad_returned, (embedding.ep_size, *grad_returned.shape)
-        )
-        dist.all_gather_into_tensor(grad_served, outgoing, group=embedding.ep_group)
-        return grad_served.clone(), None
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, None]:
+        """The reverse exchange."""
+        return ctx.embedding._exchange_blocks("row gradients", grad), None
+
+
+class _PickRows(torch.autograd.Function):
+    """Read each request's row out of the returned blocks; requests for one row share its slot."""
+
+    @staticmethod
+    def forward(ctx: Any, returned: Tensor, slots: Tensor) -> Tensor:
+        """``[slots, dim]`` and ``[...]`` slot numbers to ``[..., dim]``."""
+        ctx.slots, ctx.count = slots, returned.size(0)
+        return returned[slots]
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, None]:
+        """Add up the gradients of a slot's requests in FP32 and round once."""
+        total = grad.new_zeros(ctx.count, grad.size(-1), dtype=torch.float32)
+        total.index_add_(0, ctx.slots.reshape(-1), grad.reshape(-1, grad.size(-1)).float())
+        return total.to(grad.dtype), None
 
 
 class V41EngramEmbedding(nn.Module):
@@ -147,7 +167,10 @@ class V41EngramEmbedding(nn.Module):
         init_method: Initializer of a row shard; None leaves the rows uninitialized.
         device: Device of the row shards.
         fixed_size_exchange: Fetch rows in messages whose sizes do not depend on the rows, as
-            a CUDA graph needs. They carry ``ep_size`` times the rows.
+            a CUDA graph needs (see :meth:`_lookup_in_fixed_messages`).
+        fuse_gradient_accumulation: Add the row gradients straight into the gradient buffers
+            of Megatron's data-parallel wrapper (``gradient_accumulation_fusion``) instead of
+            building a gradient the size of each shard for the wrapper to add.
     """
 
     def __init__(
@@ -161,10 +184,12 @@ class V41EngramEmbedding(nn.Module):
         init_method: Callable[[Tensor], Any] | None = None,
         device: torch.device | None = None,
         fixed_size_exchange: bool = False,
+        fuse_gradient_accumulation: bool = False,
     ) -> None:
         super().__init__()
         self.embedding_dim = embedding_dim
         self.fixed_size_exchange = fixed_size_exchange
+        self.fuse_gradient_accumulation = fuse_gradient_accumulation
         self._exchange_buffers: dict[tuple, Tensor] = {}
         self.ep_group, self.expt_dp_group = ep_group, expt_dp_group
         self.ep_rank = dist.get_rank(ep_group) if ep_group is not None else 0
@@ -186,6 +211,14 @@ class V41EngramEmbedding(nn.Module):
             offset += table.global_num_embeddings
         self.register_buffer(
             "_table_sizes", torch.tensor(list(table_sizes), dtype=torch.int64), persistent=False
+        )
+        # ``[tables, ep_size + 1]`` first global row of every owner's shard, then the table size.
+        ranges = [
+            [table_row_range(size, rank, self.ep_size)[0] for rank in range(self.ep_size)] + [size]
+            for size in table_sizes
+        ]
+        self.register_buffer(
+            "_range_starts", torch.tensor(ranges, dtype=torch.int64), persistent=False
         )
         for index, table in enumerate(self.tables):
             if init_method is not None:
@@ -231,11 +264,33 @@ class V41EngramEmbedding(nn.Module):
             )
         if self.ep_size == 1:
             return torch.stack(
-                [F.embedding(rows[..., i], table()) for i, table in enumerate(self.tables)], dim=-2
+                [self._read(table, rows[..., i]) for i, table in enumerate(self.tables)], dim=-2
             )
         if self.fixed_size_exchange:
-            return self._lookup_from_all_owners(rows)
+            return self._lookup_in_fixed_messages(rows)
         return self._lookup_from_owners(rows)
+
+    def _read(self, table: V41EngramTable, rows: Tensor) -> Tensor:
+        """``[..., embedding_dim]`` rows of this rank's shard of ``table``.
+
+        Under Megatron's data-parallel wrapper with ``gradient_accumulation_fusion`` the
+        backward pass adds the row gradients into the wrapper's gradient buffer itself, as
+        Megatron Core's embeddings do.
+        """
+        weight = table()
+        if (
+            self.fuse_gradient_accumulation
+            and weight.requires_grad
+            and torch.is_grad_enabled()
+            and hasattr(weight, "main_grad")
+            and hasattr(weight, "grad_added_to_main_grad")
+            and not getattr(weight, "zero_out_wgrad", False)
+            and not hasattr(weight, "__fsdp_param__")
+        ):
+            from megatron.core.tensor_parallel.layers import EmbeddingWithGradAccumulationFusion
+
+            return EmbeddingWithGradAccumulationFusion.apply(rows, weight)
+        return F.embedding(rows, weight)
 
     def _buffer(self, role: str, like: Tensor, shape: tuple[int, ...] | None = None) -> Tensor:
         """This module's own tensor for ``role``, typed like ``like`` and of ``shape`` or its shape.
@@ -339,37 +394,112 @@ class V41EngramEmbedding(nn.Module):
             output = returned.index_select(0, requester_order)
         return output.view(*rows.shape, self.embedding_dim)
 
-    def _lookup_from_all_owners(self, rows: Tensor) -> Tensor:
+    def _exchange_blocks(self, role: str, blocks: Tensor) -> Tensor:
+        """Send block ``i`` of ``[ep_size * block, ...]`` to rank ``i``; return the blocks received.
+
+        The message travels through buffers that this module keeps (see :meth:`_buffer`).
+        """
+        outgoing = self._buffer(f"{role} sent", blocks).copy_(blocks)
+        incoming = self._buffer(f"{role} received", blocks)
+        splits = [blocks.size(0) // self.ep_size] * self.ep_size
+        self._all_to_all(incoming, outgoing, splits, splits)
+        return incoming.clone()
+
+    def _plan_fixed_messages(self, flat: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        """Lay the rows that a rank needs out in one block of fixed size per owner and table.
+
+        A rank asks for each distinct row of a table once. Sorted, the distinct rows that one
+        owner holds are consecutive, because an owner holds a range of rows; its block is the
+        first ``capacity`` of them.
+
+        Args:
+            flat: ``[requests, tables]`` global rows.
+
+        Returns:
+            ``[ep_size, tables, capacity]`` owner-local rows to ask each owner for (0 in an
+            unused slot), ``[requests, tables]`` slot of every request in the flattened
+            blocks, and the number of requests that do not fit: rows outside their table, and
+            owners with more distinct rows than a block holds.
+        """
+        requests, tables = flat.shape
+        device = flat.device
+        capacity = min(
+            requests, math.ceil(requests / self.ep_size * _MESSAGE_SLACK) + _MESSAGE_MARGIN
+        )
+        ordered, order = flat.sort(dim=0)
+        first = torch.ones_like(ordered, dtype=torch.bool)
+        first[1:] = ordered[1:] != ordered[:-1]
+        # Number of each sorted request's row among the distinct rows of its table.
+        number = first.cumsum(0) - 1
+        distinct = torch.full_like(ordered, _NO_ROW).scatter_(0, number, ordered).t().contiguous()
+        # ``[tables, ep_size + 1]``: how many distinct rows lie before each owner's range.
+        starts = torch.searchsorted(distinct, self._range_starts)
+        slots = starts[:, :-1, None] + torch.arange(capacity, device=device)
+        asked = distinct.gather(1, slots.clamp(max=requests - 1).flatten(1)).view_as(slots)
+        asked = asked - self._range_starts[:, :-1, None]
+        asked = torch.where(slots < starts[:, 1:, None], asked, 0).transpose(0, 1).contiguous()
+        violations = (starts.diff(dim=1) > capacity).sum()
+        violations = violations + ((flat < 0) | (flat >= self._table_sizes)).sum()
+
+        # A request's slot: its row's number, the owner whose run holds that number, and the
+        # place in that run.
+        place = torch.empty_like(order).scatter_(
+            0, order, torch.arange(requests, device=device).unsqueeze(1).expand_as(order)
+        )
+        number = number.gather(0, place).t().contiguous()
+        owner = torch.searchsorted(starts[:, 1:].contiguous(), number, right=True)
+        owner = owner.clamp(max=self.ep_size - 1)
+        offset = (number - starts.gather(1, owner)).clamp(0, capacity - 1)
+        table = torch.arange(tables, device=device).unsqueeze(1)
+        picks = ((owner * tables + table) * capacity + offset).t().contiguous()
+        return asked, picks, violations
+
+    def _reject(self, violations: Tensor) -> None:
+        """Fail a lookup whose requests did not fit into its fixed-size messages."""
+        if violations.is_cuda and torch.cuda.is_current_stream_capturing():
+            # What a replay of the captured step finds is known afterwards only: Megatron's
+            # training loop checks the values that its rerun state machine recorded here.
+            from megatron.core.rerun_state_machine import get_rerun_state_machine
+
+            get_rerun_state_machine().validate_result(
+                result=violations.float(),
+                rejection_func=lambda count: bool(count > 0),
+                message=_TOO_MANY_ROWS,
+                tolerance=0.0,
+                fatal=True,
+            )
+        elif bool(violations):
+            raise ValueError(_TOO_MANY_ROWS)
+
+    def _lookup_in_fixed_messages(self, rows: Tensor) -> Tensor:
         """:meth:`_lookup_from_owners` in messages whose sizes do not depend on the rows.
 
-        Every rank learns all requests and reads, for each requester, the rows it owns; a sum
-        over the owners then hands each requester its rows. Nothing is read back from the
-        device, so the lookup can be captured in a CUDA graph, but the messages carry
-        ``ep_size`` times the rows of :meth:`_lookup_from_owners`.
+        A rank sends every owner one block per table that holds the distinct rows it needs
+        from that owner, up to a fixed capacity, and gets blocks of rows back. Nothing is read
+        back from the device, so the lookup can be captured in a CUDA graph. A block holds
+        ``_MESSAGE_SLACK`` times an even share of the requests; the rows are hashes, which
+        spread evenly over the owners. A lookup that needs more distinct rows from one owner
+        fails, as does a row outside its table: at once when run eagerly, and after the step
+        when a captured step is replayed by Megatron's training loop.
 
         Every member of the expert-parallel group must call this in the same order with the
-        same number of rows, and run its backward pass likewise. A row outside its table has no
-        owner and comes back as zeros; the rows are not checked.
+        same number of rows, and run its backward pass likewise.
         """
-        flat = rows.reshape(-1, len(self.tables))
+        num_tables = len(self.tables)
+        flat = rows.reshape(-1, num_tables)
         with torch.no_grad():
-            request = self._buffer("request", flat).copy_(flat)
-            asked = self._buffer("asked", flat, (self.ep_size, *flat.shape))
-            dist.all_gather_into_tensor(asked, request, group=self.ep_group)
-            owners, local_rows = self._owners(asked)
-            mine = owners == self.ep_rank
-            local_rows = torch.where(mine, local_rows, 0)
+            asked, picks, violations = self._plan_fixed_messages(flat)
+            self._reject(violations)
+            # ``[ep_size, tables, capacity]`` rows of this rank's shards that each rank asks for.
+            wanted = self._exchange_blocks("requests", asked)
 
         trainable = torch.is_grad_enabled() and any(t.weight.requires_grad for t in self.tables)
         with torch.set_grad_enabled(trainable):
             served = torch.stack(
-                [
-                    torch.where(mine[..., i, None], F.embedding(local_rows[..., i], table()), 0)
-                    for i, table in enumerate(self.tables)
-                ],
-                dim=-2,
+                [self._read(table, wanted[:, i]) for i, table in enumerate(self.tables)], dim=1
             )
-            output = _OwnersToRequesters.apply(served, self)
+            returned = _FixedSizeExchange.apply(served, self)
+            output = _PickRows.apply(returned.flatten(0, 2), picks)
         return output.view(*rows.shape, self.embedding_dim)
 
     @torch.no_grad()
@@ -464,6 +594,8 @@ class V41Engram(nn.Module):
         self.hidden_size = config.hidden_size
         self.n = config.mhc_num_residual_streams
         self.eps = config.layernorm_epsilon
+        # The model's kernel backend also covers the gate (see ``dsa_kernel_backend``).
+        self.fused = getattr(config, "dsa_kernel_backend", None) == "cudnn"
         if (
             len(multipliers) != config.engram_max_ngram_size
             or len(table_sizes) != len(multipliers) - 1
@@ -488,6 +620,7 @@ class V41Engram(nn.Module):
             device=device,
             # A full-iteration CUDA graph replays the lookups of the captured step.
             fixed_size_exchange=getattr(config, "cuda_graph_impl", "none") == "full_iteration",
+            fuse_gradient_accumulation=bool(getattr(config, "gradient_accumulation_fusion", False)),
         )
         # FP8 training quantizes the projection of the looked-up rows, as it does the attention's.
         self.wkv = linear(
@@ -528,9 +661,24 @@ class V41Engram(nn.Module):
         if layout is not None:
             rows = layout.sequence(rows)
         memory = self.embedding(rows).flatten(-2).to(self.wkv.weight.dtype)
-        key, value = project(self.wkv, memory).split(
-            [self.n * self.hidden_size, self.hidden_size], dim=-1
-        )
+        key_value = project(self.wkv, memory)
+        if self.fused and layout is not None and streams.dtype == torch.bfloat16:
+            from megatron.core.fusions import fused_engram_gate
+
+            if fused_engram_gate.HAVE_TRITON:
+                # One kernel forward and three backward on the sequence-major streams, where
+                # the arithmetic below takes some thirty passes over FP32 copies of them.
+                return fused_engram_gate.fused_engram_gate(
+                    streams,
+                    key_value,
+                    self.q_weight,
+                    self.k_weight,
+                    None,
+                    self.n,
+                    self.hidden_size,
+                    self.eps,
+                )
+        key, value = key_value.split([self.n * self.hidden_size, self.hidden_size], dim=-1)
         gamma = (self.q_weight.float() * self.k_weight.float()).view(self.n, self.hidden_size)
         updated = ops.engram_gated_residual(
             streams.unflatten(-1, (self.n, self.hidden_size)),

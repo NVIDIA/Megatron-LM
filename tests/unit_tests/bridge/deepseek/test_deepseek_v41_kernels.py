@@ -11,7 +11,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from megatron.bridge.models.deepseek.deepseek_v41.modeling import kernels, ops, sparse_attention
+from megatron.bridge.models.deepseek.deepseek_v41.modeling import (
+    engram,
+    kernels,
+    ops,
+    sparse_attention,
+)
 from tests.unit_tests.bridge.deepseek.deepseek_v41_utils import uncalled_parameter_owners
 
 # The H100 runners' FlashMLA has no kernels for their GPUs: these tests run on GB200.
@@ -265,6 +270,53 @@ def test_output_rotation_in_the_kernel_matches_rotate_tail(per_row):
     assert _relative_error(output, expected) < 2e-2
     for grad, expected_grad in zip(grads, expected_grads):
         assert _relative_error(grad, expected_grad) < 5e-2
+
+
+def test_engram_layer_matches_plain_pytorch():
+    """Updated streams and every gradient of an Engram layer whose gate runs on the fused kernel."""
+    table_sizes, multipliers = [[53, 59], [61, 67]], [3, 5, 7]
+    token_map = torch.arange(40)
+
+    def build(config):
+        config.engram_max_ngram_size, config.engram_pad_token_id = 3, 0
+        config.engram_head_dim, config.engram_freeze_tables = 16, False
+        # Without an initializer the tables are left as allocated.
+        return engram.V41Engram(
+            config, table_sizes, multipliers, token_map, init_method=torch.nn.init.normal_
+        )
+
+    fused, plain = _pair(build, fp32=lambda name: False)
+    with torch.no_grad():
+        for module in (fused, plain):
+            # Gate weights away from their initial ones, the same in both modules.
+            generator = torch.Generator().manual_seed(2)
+            for weight in (module.q_weight, module.k_weight):
+                weight.copy_(1 + 0.2 * torch.randn(weight.shape, generator=generator))
+    assert fused.fused and not plain.fused
+    length, batch = 13, 2
+    streams = torch.randn(length, batch, STREAMS * HIDDEN, device="cuda").bfloat16()
+    streams.requires_grad_()
+    token_ids = torch.randint(0, 40, (batch, length), device="cuda")
+    # The layer's streams are sequence-major, its token IDs one row per document.
+    layout = SimpleNamespace(sequence=lambda rows: rows.transpose(0, 1))
+
+    results = []
+    for module in (fused, plain):
+
+        def step(module=module):
+            updated = module(streams, token_ids, layout)
+            seed = torch.randn(updated.shape, generator=torch.Generator().manual_seed(1)).cuda()
+            inputs = [streams, *module.parameters()]
+            results.append((updated, torch.autograd.grad((updated.float() * seed).sum(), inputs)))
+
+        assert uncalled_parameter_owners(module, step) == []
+    (updated, grads), (expected, expected_grads) = results
+
+    assert updated.dtype == torch.bfloat16
+    assert _relative_error(updated, expected) < 1e-2
+    names = ["streams", *(name for name, _ in fused.named_parameters())]
+    for name, grad, expected_grad in zip(names, grads, expected_grads):
+        assert _relative_error(grad, expected_grad) < 2e-2, name
 
 
 @pytest.mark.parametrize("hidden", [HIDDEN, 1024], ids=["fused-ops", "single-pass-kernels"])
