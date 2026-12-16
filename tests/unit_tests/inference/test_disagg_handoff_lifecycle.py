@@ -1407,6 +1407,32 @@ def test_failed_import_holds_capacity_until_shared_cleanup(handoff_loop, local_f
     assert ctx.kv_block_allocator.pool_avail == 1
 
 
+def test_peer_failure_after_local_success_holds_blocks_until_shared_cleanup(handoff_loop):
+    """A successful rank must not change its reported result when a peer fails."""
+    engine = _HandoffHarness(handoff_loop)
+    tracker = engine._handoff_completion_tracker = mock.Mock(world_size=2)
+    allocator = engine.context.kv_block_allocator
+    block = int(allocator.allocate_memory_blocks(1)[0])
+    pending = _pending_import(engine, 7, block, 107)
+    pending.handle = mock.Mock(storage_safe=True)
+    pending.handle.poll.return_value = True
+    engine._pending_kv_imports.append(pending)
+
+    # Rank 1 finishes before rank 0 fails with its transfer still outstanding.
+    engine._poll_pending_kv_imports()
+    tracker.report.assert_called_once_with(7, False, True)
+    engine._record_handoff_completion_notification(7, failed=True, source_safe=False)
+    engine._admit_pending_kv_imports()
+    assert isinstance(pending.future.exception(), RuntimeError)
+
+    engine._poll_pending_kv_imports()
+    assert allocator.pc_state.block_ref_counts[block] == 1
+    assert not allocator.releases
+    engine._record_handoff_completion_notification(7, failed=True, source_safe=True)
+    assert allocator.releases == [[block]]
+    tracker.report.assert_called_once_with(7, False, True)
+
+
 def test_completed_handoff_releases_source_while_decode_is_full(handoff_loop):
     engine = _HandoffHarness(handoff_loop)
     engine._notify_kv_read_done = mock.Mock()
