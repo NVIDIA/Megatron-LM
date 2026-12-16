@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
 """The plan of a shared-prefix pack, on the CPU: its geometry, the packs it refuses and its
-cache."""
+cache. Also the set-up check on a LoRA adapter, which needs no built model."""
 
 import dataclasses
 import pickle
@@ -10,7 +10,9 @@ import pytest
 import torch
 
 from megatron.core.packed_seq_params import PackedSeqParams
-from megatron.core.shared_prefix import get_shared_prefix_plan
+from megatron.core.shared_prefix import check_shared_prefix_support, get_shared_prefix_plan
+from megatron.core.transformer.peft.adapters import LinearAdapter
+from megatron.core.transformer.peft.lora import LoRALinear
 from tests.unit_tests.shared_prefix.shared_prefix_test_utils import build_pack
 
 pytestmark = pytest.mark.single_rank
@@ -208,3 +210,16 @@ def test_plan_follows_a_changed_pack(change, fresh, inference):
         # Derived once for the changed pack, when its fields have version counters.
         uncached = change is _numpy_field or inference == "pack"
         assert (get_shared_prefix_plan(pack) is plan) != uncached
+
+
+@pytest.mark.parametrize("dropout", [0.0, 0.1], ids=["no_dropout", "dropout"])
+def test_support_check_reads_the_dropout_of_a_lora_adapter(dropout):
+    """A LoRA adapter is not a MegatronModule and states nothing: the check reads the dropout
+    that the adapter holds. With a dropout of 0 the adapter holds none and the check passes."""
+    linear = torch.nn.Linear(4, 4)
+    model = torch.nn.Sequential(LoRALinear(linear, LinearAdapter(linear, dim=2, dropout=dropout)))
+    if dropout > 0:
+        with pytest.raises(NotImplementedError, match="LoRA adapter dropout"):
+            check_shared_prefix_support(model)
+    else:
+        check_shared_prefix_support(model)
