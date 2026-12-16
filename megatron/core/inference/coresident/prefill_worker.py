@@ -98,6 +98,8 @@ def coresident_configs(config: InferenceConfig) -> Tuple[InferenceConfig, Infere
     decode = replace(
         config,
         verbose=config._verbose,
+        # The worker always chunks prompts, including previously evicted requests.
+        enable_chunked_prefill=True,
         max_tokens=config.max_requests * (1 + config.num_speculative_tokens),
         use_cuda_graphs_for_non_decode_steps=False,
         symm_mem_decoupled_barriers=True,
@@ -106,6 +108,7 @@ def coresident_configs(config: InferenceConfig) -> Tuple[InferenceConfig, Infere
         config,
         verbose=False,
         coresident=None,
+        enable_chunked_prefill=True,
         # Each wave runs the base model then drafts, including on idle EP ranks.
         async_sched_mode=AsyncScheduleMode.LEGACY,
         # The engine owns the memory both contexts address, and offloads and restores it.

@@ -110,6 +110,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         self._result: Optional[RoundResult] = None  # the worker's answer, not yet collected
         self._failure: Optional[BaseException] = None  # what stopped the worker thread
         self._round_done = False
+        self._round_pending = False
         # Lets planned prompts hold pages and recurrent-state slots before they own a row.
         context.kv_transfer_enabled = True
         self._offloaded = deque()  # request ids waiting for a prefill wave
@@ -209,13 +210,17 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         """Start the worker thread and the queues used to talk to it."""
         self._ready.record()
         self._rounds, self._answers = self._worker.start(self.context, self._ready)
+        self._round_pending = True  # The worker sends an initial empty result.
         levels = [level.sm_count for level in self._worker.executor.sm_levels]
         if levels != self._prefill_levels:
             # Rebuild the scheduler only when the levels change, so its measurements
             # survive suspend and resume.
             self._prefill_levels = levels
             self.sm_scheduler = SmScheduler(levels[-1], levels)
-            # Sent when the engine has no prompts for a round.
+            # Every rank joins a peer's prefill, even without local prompts. During decode
+            # vote for the smallest partition. The group takes the largest partition vote
+            # and uses the whole device only if no peer asks for a partition.
+            self._decode_only_round = Round(prompts=[], level=0, tokens=0)
             self._empty_round = Round(prompts=[], level=len(levels) - 1, tokens=0)
         self.sm_scheduler.pause()
 
@@ -228,12 +233,16 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         if self._rounds is None:
             return
         try:
-            self._finish_round()
+            # A failure in collection or planning leaves the worker waiting for
+            # a new round. No answer is due in that case.
+            if self._round_pending:
+                self._finish_round()
         finally:
             self._rounds.put(None)
             self._worker.join()
             self._rounds = self._answers = self._result = self._failure = None
             self._round_done = False
+            self._round_pending = False
             self._requeue_unprefilled()
 
     def _requeue_unprefilled(self) -> None:
@@ -263,6 +272,9 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             request.remaining_prompt_tokens = request.prompt_tokens
             request.finished_chunk_token_count = 0
             request.num_matched_prefix_blocks = 0
+            # All pages were released. A cached prefix from an abandoned chunk
+            # must not keep this restart on the old weight epoch at resume.
+            request.num_cached_tokens = 0
         self.waiting_request_ids.extendleft(reversed(restart))
 
     def suspend(self):
@@ -360,6 +372,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         while self._result is None:
             self._receive(self._answers.get())
         result, self._result = self._result, None
+        self._round_pending = False
         self.sm_scheduler.round_finished(result.tokens, result.seconds)
         self._collect(result)
 
@@ -475,7 +488,9 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         # them has prompts.
         tokens = self._start_wave() if running else 0
         if not self._wave:
-            self._rounds.put(self._empty_round)
+            decoding = running and self.context.total_request_count
+            self._rounds.put(self._decode_only_round if decoding else self._empty_round)
+            self._round_pending = True
             return
         prefill_sms = scheduler.decide(
             SmState(
@@ -490,6 +505,7 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             )
         )
         self._rounds.put(Round(self._wave, self._prefill_levels.index(prefill_sms), tokens))
+        self._round_pending = True
         scheduler.round_sent(prefill_sms)
 
     def schedule_waiting_requests(self) -> None:
@@ -655,17 +671,19 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
             request.finished_chunk_token_count += plan.chunk_length
             request.remaining_prompt_tokens = request.remaining_prompt_tokens[plan.chunk_length :]
             if request.remaining_prompt_length:
-                self._chunked[request_id] = (blocks, plan.mamba_idx)
-                unfinished.append(request_id)
+                unfinished.append((request_id, blocks, plan.mamba_idx))
             else:
-                self._chunked.pop(request_id, None)
                 prefilled.append((request, blocks, plan.mamba_idx, inputs, score))
-        # A chunked prompt continues in the next wave.
-        self._offloaded.extendleft(reversed(unfinished))
+        # Keep the wave's pages separate from earlier chunks until registration
+        # and state copies succeed. On failure, shutdown releases each set once.
         if result.commit is not None:
             context.mamba_slot_allocator.commit_states(*result.commit)
         self._wave = []
+        for request_id, blocks, mamba_idx in reversed(unfinished):
+            self._chunked[request_id] = (blocks, mamba_idx)
+            self._offloaded.appendleft(request_id)
         for request, blocks, mamba_idx, inputs, score in prefilled:
+            self._chunked.pop(request.request_id, None)
             self._accept_first_token(request, blocks, mamba_idx, inputs, score)
         if prefilled and self.use_coordinator and self.is_mp_coordinator:
             # Stream the first tokens now. Joining the decode batch can wait for a later step.

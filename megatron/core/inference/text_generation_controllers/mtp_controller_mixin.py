@@ -753,6 +753,7 @@ class MTPControllerMixin:
             # Reuse the base graph's warmed MoE shapes. A new eager specialization
             # can synchronize the device while the other worker waits on peers.
             padded_total = context.padded_active_token_count
+            assert padded_total >= total, (padded_total, total)
         if padded_total > total:
             packed_hidden = F.pad(packed_hidden, (0, 0, 0, 0, 0, padded_total - total))
         if self._sp_enabled:

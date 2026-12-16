@@ -14,6 +14,7 @@ import sys
 import threading
 import types
 import weakref
+from collections import deque
 
 import pytest
 import torch
@@ -33,10 +34,12 @@ from megatron.core.inference.coresident.prefill_worker import (
     PREFILL_THREAD_STATE,
     check_cuda_env,
     check_supported,
+    coresident_configs,
 )
 from megatron.core.inference.engine_factory import build_dynamic_inference_engine
 from megatron.core.inference.engines.dynamic.loop import EngineState
-from megatron.core.inference.inference_request import Status
+from megatron.core.inference.engines.dynamic.requests import _weight_scoped_salt
+from megatron.core.inference.inference_request import DynamicInferenceRequest, Status
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.inference.thread_state import thread_state_scope
@@ -427,6 +430,28 @@ def test_coresident_engine_survives_a_worker_failure(coresident_env):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @torch.inference_mode()
+def test_shutdown_after_planning_failure(coresident_env, monkeypatch):
+    """A failed plan consumes the previous reply without starting another round."""
+    engine = _engine(_model("transformer"), "transformer")
+
+    def fail_planning():
+        raise RuntimeError("injected wave planning failure")
+
+    def unexpected_wait():
+        pytest.fail("No prefill round is outstanding")
+
+    monkeypatch.setattr(engine, "_start_wave", fail_planning)
+    try:
+        with pytest.raises(RuntimeError, match="injected wave planning failure"):
+            _generate(engine, [[1, 2, 3]], tokens=2)
+        # Fail promptly if shutdown would block on an empty answer queue.
+        monkeypatch.setattr(engine, "_finish_round", unexpected_wait)
+    finally:
+        _shutdown(engine)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@torch.inference_mode()
 def test_coresident_engine_holds_its_thread(coresident_env):
     """Checks that a serving engine owns its thread state's decoupled-barrier setting.
 
@@ -640,6 +665,106 @@ def test_a_failing_rank_fails_the_server(failure):
     assert "Traceback" in output
 
 
+@pytest.mark.parametrize("failed_chunk", [None, 4, 9])
+def test_abandoned_chunk_does_not_inherit_cached_prefix_across_refit(failed_chunk):
+    def prompt(request_id, epoch):
+        return DynamicInferenceRequest(
+            request_id=request_id,
+            prompt_tokens=torch.arange(17, dtype=torch.int64, device="cpu"),
+            sampling_params=SamplingParams(num_tokens_to_generate=4),
+            block_size_tokens=4,
+            enable_prefix_caching=True,
+            block_hash_salt=_weight_scoped_salt(epoch, None),
+        )
+
+    # The first chunk hit an old block and computed the second. Suspend
+    # between waves. No token was sampled and no page remains pinned.
+    req = prompt(1, 0)
+    previous_hashes = req.precomputed_block_hashes.copy()
+    req.finished_chunk_token_count = 8
+    req.remaining_prompt_tokens = req.prompt_tokens[8:]
+    req.num_matched_prefix_blocks = 1
+    req.num_cached_tokens = 4
+    released = []
+    engine = types.SimpleNamespace(
+        context=types.SimpleNamespace(
+            chunked_prefill_request_id=-1,
+            release_prefill_resources=lambda blocks, slot: released.append((blocks, slot)),
+        ),
+        requests={1: types.SimpleNamespace(record=[req])},
+        _chunked={1: ([10, 11], None)},
+        _offloaded=deque([1]),
+        _prefilled=deque(),
+        _wave=[],
+        waiting_request_ids=deque(),
+        _weight_epoch=0,
+    )
+    engine._release_chunked = CoresidentDynamicInferenceEngine._release_chunked.__get__(engine)
+    engine.get_request = CoresidentDynamicInferenceEngine.get_request.__get__(engine)
+    new_blocks = []
+    if failed_chunk is not None:
+        # A failed state copy on an intermediate or final continuation leaves
+        # both chunks to clean up. The old pages must still have one owner.
+        def fail_commit():
+            raise RuntimeError("injected cache failure")
+
+        plan = types.SimpleNamespace(chunk_length=failed_chunk, mamba_idx=None)
+        engine._wave = [types.SimpleNamespace(request_id=engine._offloaded.popleft(), plan=plan)]
+        new_blocks = [12] if failed_chunk == 4 else [12, 13, 14]
+        engine.context.register_prefill_plan = lambda req, plan: [10, 11, *new_blocks]
+        engine.context.release_prefill_plan = lambda plan: released.append((new_blocks, None))
+        engine.context.mamba_slot_allocator = types.SimpleNamespace(commit_states=fail_commit)
+        result = types.SimpleNamespace(decode_inputs=[[42]], scores=None, commit=())
+        with pytest.raises(RuntimeError, match="injected cache failure"):
+            CoresidentDynamicInferenceEngine._collect(engine, result)
+    CoresidentDynamicInferenceEngine._requeue_unprefilled(engine)
+    freed = [block for blocks, _ in released for block in blocks]
+    assert sorted(freed) == [10, 11, *new_blocks]
+    assert list(engine.waiting_request_ids) == [1]
+    assert req.remaining_prompt_tokens is req.prompt_tokens
+    engine._weight_epoch += 1
+    CoresidentDynamicInferenceEngine._resalt_unprefilled_requests(engine)
+    assert req.precomputed_block_hashes != previous_hashes
+    assert req.precomputed_block_hashes == prompt(2, 1).precomputed_block_hashes
+    assert req.num_cached_tokens == req.num_matched_prefix_blocks == 0
+
+
+def test_worker_chunking_applies_to_both_contexts():
+    config = InferenceConfig(max_requests=4, max_tokens=512, enable_chunked_prefill=False)
+    decode, prefill = coresident_configs(config)
+    assert decode.enable_chunked_prefill and prefill.enable_chunked_prefill
+    assert not config.enable_chunked_prefill
+
+
+def test_decode_only_rank_limits_a_peers_prefill():
+    """An empty local wave must still protect decode from a peer's full-device forward."""
+    sent = []
+    levels = [types.SimpleNamespace(sm_count=n) for n in (48, 96, 152)]
+    worker = types.SimpleNamespace(
+        executor=types.SimpleNamespace(sm_levels=levels),
+        start=lambda *_: (types.SimpleNamespace(put=sent.append), None),
+    )
+    engine = types.SimpleNamespace(
+        _ready=types.SimpleNamespace(record=lambda: None),
+        _worker=worker,
+        _prefill_levels=None,
+        context=types.SimpleNamespace(total_request_count=1),
+        waiting_request_ids=[],
+        _wave=[],
+        state=EngineState.RUNNING,
+        _finish_round=lambda: None,
+        _start_wave=lambda: 0,
+    )
+    CoresidentDynamicInferenceEngine._start_prefill(engine)
+    for count in (1, 0, 2):
+        engine.context.total_request_count = count
+        engine._round_done = True
+        CoresidentDynamicInferenceEngine._exchange_prefill(engine, evicted=0)
+    assert [r.level for r in sent] == [0, 2, 0]
+    assert all(not r.prompts and not r.tokens for r in sent)
+    assert sent[0] is sent[2]
+
+
 def test_rejects_unsupported_configurations():
     pgs = types.SimpleNamespace(**{name: _Group(1) for name in ("tp", "ep", "pp", "expt_tp")})
     supported = types.SimpleNamespace(
@@ -785,7 +910,10 @@ def test_rejects_multimodal_models():
 @pytest.mark.parametrize("model_type", ["transformer", "hybrid"])
 def test_coresident_speculation(coresident_env, model_type):
     model = _model(model_type, mtp=True)
-    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in (255, 256, 513, 17)]
+    # The 1024-token prompt fills two 512-token waves. Its final MTP commit
+    # needs the carried hidden state even when there are no padding rows.
+    lengths = (1024, 255, 256, 513, 17)
+    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in lengths]
     native = _native(model, model_type, KVCacheManagementMode.PERSIST)
     reference = _generate(native, prompts, tokens=7)
     _shutdown(native, model)
