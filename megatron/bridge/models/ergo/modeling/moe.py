@@ -96,7 +96,7 @@ class ErgoExperts(TEGroupedMLP):
                 )
             self._alignment = get_align_size_for_quantization(config)
             self._fused_output = require(
-                "megatron.core.ops.norm.expert_rmsnorm",
+                "megatron.bridge.models.ergo.modeling.ops.expert_rmsnorm",
                 "fused_expert_rmsnorm",
                 needed_by="Ergo NCCL EP",
             ).fused_expert_rmsnorm

@@ -357,7 +357,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     ),
     KernelEntry(
         name="fused_expert_rmsnorm",
-        sources=("megatron/core/ops/norm/expert_rmsnorm.py",),
+        sources=("megatron/bridge/models/ergo/modeling/ops/expert_rmsnorm.py",),
         tests=(K + "test_expert_rmsnorm.py",),
         kind="triton",
         notes="Per-row RMSNorm and route weighting with fixed-order expert gain reductions.",

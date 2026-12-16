@@ -17,7 +17,7 @@ pytestmark = [
 @pytest.mark.parametrize("width", [1024, 8192])
 def test_expert_rmsnorm_replay(width):
     pytest.importorskip("triton")
-    from megatron.core.ops.norm.expert_rmsnorm import fused_expert_rmsnorm
+    from megatron.bridge.models.ergo.modeling.ops.expert_rmsnorm import fused_expert_rmsnorm
 
     seeded()
     alignment, eps = 256, 1e-12
