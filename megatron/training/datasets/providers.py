@@ -175,8 +175,9 @@ def call_dataset_provider(
     from megatron.training.global_vars import get_run_config, get_tokenizer
 
     dataset = data_config.dataset
+    external_loader = data_config.dataloader.dataloader_type == "external"
     requires_fixed_sequence_length = True
-    if built_on_rank is _is_vlm_dataset_rank:
+    if built_on_rank is _is_vlm_dataset_rank and not external_loader:
         # vlm_step broadcasts the actual tensor shapes before the payloads.
         transformer = get_run_config().model.transformer
         requires_fixed_sequence_length = (
@@ -191,14 +192,10 @@ def call_dataset_provider(
         pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         dataloader=data_config.dataloader,
         requires_fixed_sequence_length=requires_fixed_sequence_length,
-        micro_batch_size=(
-            get_run_config().train.micro_batch_size
-            if data_config.dataloader.dataloader_type == "external"
-            else None
-        ),
+        micro_batch_size=get_run_config().train.micro_batch_size if external_loader else None,
     )
     datasets = provider(context.sample_counts, dataset, native_context=context)
-    if data_config.dataloader.dataloader_type == "external":
+    if external_loader:
         # External providers may prepare sources collectively. Only TP readers keep
         # their VLM loader; other forward steps retain the provider's own rank layout.
         if built_on_rank is _is_vlm_dataset_rank and not built_on_rank():
