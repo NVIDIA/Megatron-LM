@@ -24,9 +24,11 @@ checkpoint of GLM-5.2 to fine-tune it; without one, training starts from random 
 The ``*_peft_*`` recipe follows Bridge's recipe of the same name at the same commit, adapted the
 same way: bounded LoRA fine-tuning on the first 10,000 Tulu 3 conversations, packed offline into
 2,048-token rows. It trains rank-8 adapters (alpha 16) on the MLA projections of every decoder
-and MTP layer; the base model stays frozen. Set cfg.checkpoint.pretrained_checkpoint to a
-torch_dist Megatron checkpoint of GLM-5.2: native LoRA loads the frozen base from it before
-attaching the adapters, and validation rejects a LoRA recipe without one.
+and MTP layer; the base model stays frozen. Unlike Bridge, native LoRA does not train the
+linear_kv_up_proj adapters yet (see the note in the recipe). Set
+cfg.checkpoint.pretrained_checkpoint to a torch_dist Megatron checkpoint of GLM-5.2: native LoRA
+loads the frozen base from it before attaching the adapters, and validation rejects a LoRA
+recipe without one.
 
 As in Bridge, the recipes use the HybridEP MoE dispatcher and the TileLang DSA kernels.
 Both compile their kernels in every process during the first training step, and the
@@ -359,6 +361,9 @@ def glm52_peft_208gpu_h100_bf16_config() -> PretrainConfigContainer:
     # 10-minute default. Bridge sizes this for compilation well above what it measured.
     cfg.dist.distributed_timeout_minutes = 240
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    # GLM's absorbed MLA reads linear_kv_up_proj.weight instead of calling the layer, and native
+    # LoRA's wrapper returns the base weight there, so that adapter gets no gradient. Bridge's
+    # returns the base plus the LoRA update and trains it; the target is kept as Bridge has it.
     cfg.model.peft = LoRAConfig(
         target_modules=[
             "linear_q_down_proj",

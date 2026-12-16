@@ -25,7 +25,8 @@ random weights.
 The ``*_peft_*`` recipes follow Bridge's recipes of the same name at the same commit, adapted
 the same way: bounded LoRA fine-tuning with the all-to-all dispatcher on the first 10,000 Tulu 3
 conversations, packed offline into 2,048-token rows. They train rank-8 adapters (alpha 16) on
-the MLA projections of every decoder and MTP layer; the base model stays frozen. Set
+the MLA projections of every decoder and MTP layer; the base model stays frozen. Unlike Bridge,
+native LoRA does not train the linear_kv_up_proj adapters yet (see the note in each recipe). Set
 cfg.checkpoint.pretrained_checkpoint to a torch_dist Megatron checkpoint of the same model:
 native LoRA loads the frozen base from it before attaching the adapters, and validation rejects
 a LoRA recipe without one.
@@ -620,6 +621,9 @@ def glm52_peft_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.tokenizer.tokenizer_model = "zai-org/GLM-5.2"
     cfg.checkpoint.load = None
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    # GLM's absorbed MLA reads linear_kv_up_proj.weight instead of calling the layer, and native
+    # LoRA's wrapper returns the base weight there, so that adapter gets no gradient. Bridge's
+    # returns the base plus the LoRA update and trains it; the target is kept as Bridge has it.
     cfg.model.peft = LoRAConfig(
         target_modules=[
             "linear_q_down_proj",
@@ -706,6 +710,9 @@ def glm5_peft_192gpu_gb200_bf16_config() -> PretrainConfigContainer:
     cfg.tokenizer.tokenizer_model = "zai-org/GLM-5"
     cfg.checkpoint.load = None
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
+    # GLM's absorbed MLA reads linear_kv_up_proj.weight instead of calling the layer, and native
+    # LoRA's wrapper returns the base weight there, so that adapter gets no gradient. Bridge's
+    # returns the base plus the LoRA update and trains it; the target is kept as Bridge has it.
     cfg.model.peft = LoRAConfig(
         target_modules=[
             "linear_q_down_proj",
