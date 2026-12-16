@@ -15,15 +15,17 @@
 # Adapted from NVIDIA-NeMo/Megatron-Bridge, Apache-2.0. Source:
 # https://github.com/NVIDIA-NeMo/Megatron-Bridge/blob/c935cf1354b6b5e953b5fddc2d031e6237374be6/src/megatron/bridge/recipes/nemotronh_multimodal/h100/nemotron_omni.py
 
-"""Nemotron-3 Nano Omni H100 SFT recipes for MLM's training loop.
+"""Nemotron-3 Nano Omni H100 SFT and LoRA recipes for MLM's training loop.
 
 The recipes follow Megatron Bridge's H100 Nemotron Omni recipes of the same name at
 c935cf1354b6b5e953b5fddc2d031e6237374be6, adapted to native MLM config ownership. They fine-tune
 nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16 on CORD-v2 receipts from the Hugging Face
-Hub (``naver-clova-ix/cord-v2``), processed into chat turns. The vision encoder is frozen; the
-vision projector and the language model train. CORD-v2 has only images, so the sound encoder
-and its projector are left out. Load the base checkpoint with
-``checkpoint.pretrained_checkpoint=<path>``.
+Hub (``naver-clova-ix/cord-v2``), processed into chat turns. The SFT recipes freeze the vision
+encoder and train the vision projector and the language model. The LoRA recipes freeze the
+whole model and train rank-16 adapters on every attention, Mamba and MLP projection, routed
+experts included, in the language model, the vision encoder and the projector. CORD-v2 has only
+images, so the sound encoder and its projector are left out. Load the base checkpoint with
+``checkpoint.pretrained_checkpoint=<path>``; the LoRA recipes require it.
 
 The checkpoint's config, processor and tokenizer are remote code in its Hugging Face
 repository, pinned to the revision below as in Bridge: constructing a recipe reads the config
@@ -62,6 +64,7 @@ from megatron.bridge.models.common.recipes.common import _sft_common
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.config.mixed_precision import bf16_mixed
+from megatron.training.peft import LoRAConfig
 
 _NEMOTRON_OMNI_HF_MODEL_ID = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16"
 _NEMOTRON_OMNI_HF_REVISION = "24e67ea000b7c2837fc8f9488aa2008524fac8ba"
@@ -194,6 +197,92 @@ def nemotron_omni_cord_v2_sft_8gpu_h100_bf16_config() -> PretrainConfigContainer
     cfg.tokenizer.tokenizer_type = "NullTokenizer"
     cfg.tokenizer.vocab_size = 32000
     cfg.logger.log_interval = 10
+    cfg.checkpoint.save_interval = 200
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = bf16_mixed()
+    cfg.mixed_precision.grad_reduce_in_fp32 = False
+    cfg.forward_step = _VLM_STEP
+    return cfg
+
+
+def nemotron_omni_cord_v2_peft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Nemotron-3 Nano Omni (30B-A3B) on CORD-v2 for one H100 node.
+
+    The adapters, frozen modules, samples, batch sizes and optimizer hyperparameters of Bridge's
+    4-GPU LoRA recipe, on eight GPUs: TP2 with sequence parallelism and EP8 folded over the same
+    ranks, HybridEP token dispatch with natural routing, MBS 1. Precision-aware Adam keeps BF16
+    gradients and moments and scaled FP16 main parameters for the adapters.
+
+    Bridge launches it with, in addition to the common variables, CUDA_DEVICE_MAX_CONNECTIONS=32,
+    NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN=8, NUM_OF_TOKENS_PER_CHUNK_COMBINE_API=128,
+    NVLINK_DOMAIN_SIZE=8 and USE_MNNVL=0.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(
+        _NEMOTRON_OMNI_HF_MODEL_ID, revision=_NEMOTRON_OMNI_HF_REVISION, trust_remote_code=True
+    ).get_model_config()
+    cfg.model.seq_length = 4096
+    # CORD-v2 has only images: one frame per RADIO patch, as in Bridge (the checkpoint says 2).
+    cfg.model.temporal_patch_dim = 1
+    cfg.model.has_sound = False
+    cfg.model.freeze_vision_model = True
+    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze_sound_encoder = True
+    cfg.model.freeze_sound_projection = True
+    cfg.model.peft = LoRAConfig(
+        target_modules=[
+            "linear_qkv",
+            "linear_proj",
+            "in_proj",
+            "out_proj",
+            "linear_fc1",
+            "linear_fc2",
+        ],
+        dim=16,
+        alpha=32,
+    )
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 2
+    transformer.sequence_parallel = True
+    transformer.expert_model_parallel_size = 8
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "hybridep"
+    transformer.moe_flex_dispatcher_num_sms = 16
+    # HybridEP needs rank-aligned dispatch shapes. Padding uses zero routing weights and is
+    # removed after combine, so the variable media-token counts don't change routed outputs.
+    transformer.moe_hybridep_pad_uneven_dispatch_inputs = True
+    transformer.moe_shared_expert_overlap = False
+    cfg.train.train_iters = 2000
+    cfg.train.global_batch_size = 64
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 200
+    cfg.validation.eval_iters = 0
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.min_lr = 1e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.optimizer.use_precision_aware_optimizer = True
+    cfg.optimizer.main_grads_dtype = torch.bfloat16
+    cfg.optimizer.main_params_dtype = torch.float16
+    cfg.optimizer.store_param_remainders = False
+    cfg.optimizer.exp_avg_dtype = torch.bfloat16
+    cfg.optimizer.exp_avg_sq_dtype = torch.bfloat16
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(
+            dataset_name="cord_v2", load_kwargs={"revision": _CORD_V2_REVISION}
+        ),
+        hf_processor_path=_NEMOTRON_OMNI_HF_MODEL_ID,
+        hf_processor_kwargs={"revision": _NEMOTRON_OMNI_HF_REVISION},
+        trust_remote_code=True,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.load = None
     cfg.checkpoint.save_interval = 200
     cfg.rng.seed = 1234
     cfg.mixed_precision = bf16_mixed()

@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Nemotron-3 Nano Omni CORD-v2 SFT recipes build, serialize and finalize as native MLM configs."""
+"""Nemotron-3 Nano Omni CORD-v2 SFT and LoRA recipes build, serialize and finalize as native MLM
+configs."""
 
 import json
 from copy import deepcopy
@@ -18,6 +19,8 @@ from megatron.bridge.models.nemotron.nemotron_omni.recipes.h100 import nemotron_
 from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
 from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
+from megatron.training.peft import LoRAConfig
+from megatron.training.peft.utils import selected_components
 
 HF_ID = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16"
 HF_REVISION = "24e67ea000b7c2837fc8f9488aa2008524fac8ba"
@@ -30,8 +33,13 @@ CHECKPOINT_VOCAB = 131072
 RECIPES = {
     "nemotron_omni_cord_v2_sft_4gpu_h100_bf16_config": 4,
     "nemotron_omni_cord_v2_sft_8gpu_h100_bf16_config": 8,
+    "nemotron_omni_cord_v2_peft_8gpu_h100_bf16_config": 8,
 }
 RECIPE_PARAMS = [pytest.param(name, size, id=name) for name, size in RECIPES.items()]
+SFT_PARAMS = [param for param in RECIPE_PARAMS if "_sft_" in param.id]
+LORA_PARAMS = [param for param in RECIPE_PARAMS if "_peft_" in param.id]
+# Native LoRA loads the frozen base from here; recipes cannot know its location.
+BASE_CHECKPOINT = "/checkpoints/base"
 
 
 class _ConfigView(SimpleNamespace):
@@ -74,7 +82,10 @@ def hf_config_reads(monkeypatch):
 
 def _finalized(name, monkeypatch):
     monkeypatch.setattr(container, "safe_get_world_size", lambda: RECIPES[name])
-    restored = PretrainConfigContainer.from_dict(getattr(nemotron_omni, name)().to_dict())
+    cfg = getattr(nemotron_omni, name)()
+    if cfg.model.peft is not None:
+        cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    restored = PretrainConfigContainer.from_dict(cfg.to_dict())
     restored.finalize()
     return restored
 
@@ -93,14 +104,22 @@ def test_recipe_validates_serializes_and_finalizes(
     from examples.bridge.recipes.run_recipe import _resolve_forward_step
 
     assert _resolve_forward_step(cfg.forward_step) is vlm_step
+    if cfg.model.peft is not None:
+        # LoRA recipes train adapters on a frozen base that each launch must name.
+        with pytest.raises(ValueError, match="pretrained_checkpoint"):
+            cfg.validate()
+        cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
-    assert getattr(nemotron_omni, name)().to_dict() == before  # Fresh config sections per call.
+    fresh = getattr(nemotron_omni, name)()  # Fresh config sections per call.
+    fresh.checkpoint.pretrained_checkpoint = cfg.checkpoint.pretrained_checkpoint
+    assert fresh.to_dict() == before
 
     restored = PretrainConfigContainer.from_dict(before)
     restored.finalize()
     assert type(restored.model) is NemotronOmniModelConfig
+    assert restored.model.peft == cfg.model.peft
     assert restored.model.seq_length == restored.data.dataset.seq_length == 4096
     train = restored.train
     assert (
@@ -136,7 +155,7 @@ def test_recipes_fine_tune_on_pinned_cord_v2_with_the_checkpoint_vocabulary(
     assert cfg.model.vocab_size == CHECKPOINT_VOCAB and not cfg.model.should_pad_vocab
 
 
-@pytest.mark.parametrize("name,size", RECIPE_PARAMS)
+@pytest.mark.parametrize("name,size", SFT_PARAMS)
 def test_recipes_keep_bridge_convergence_settings(name, size, monkeypatch):
     cfg = _finalized(name, monkeypatch)
     model, transformer = cfg.model, cfg.model.transformer
@@ -214,15 +233,16 @@ def test_8gpu_recipe_layout_and_precision_aware_adam(monkeypatch):
     assert not cfg.ddp.grad_reduce_in_fp32 and not cfg.mixed_precision.grad_reduce_in_fp32
 
 
-def test_8gpu_recipe_keeps_the_4gpu_objective(monkeypatch):
-    four = _finalized("nemotron_omni_cord_v2_sft_4gpu_h100_bf16_config", monkeypatch).to_dict()
-    eight = _finalized("nemotron_omni_cord_v2_sft_8gpu_h100_bf16_config", monkeypatch).to_dict()
+@pytest.mark.parametrize("kind", ["sft"])
+def test_8gpu_recipe_keeps_the_4gpu_objective(kind, monkeypatch):
+    four = _finalized(f"nemotron_omni_cord_v2_{kind}_4gpu_h100_bf16_config", monkeypatch).to_dict()
+    eight = _finalized(f"nemotron_omni_cord_v2_{kind}_8gpu_h100_bf16_config", monkeypatch).to_dict()
     # Finalize aligns the in-batch packing pad to the layout's TP (neither recipe packs) and sets
     # the evaluation micro batch from the training one.
     for cfg in (four, eight):
         del cfg["data"]["dataset"]["in_batch_packing_pad_to_multiple_of"]
         del cfg["validation"]["eval_micro_batch_size"]
-    for section in ("data", "scheduler", "tokenizer", "rng", "validation"):
+    for section in ("data", "scheduler", "tokenizer", "rng", "validation", "checkpoint"):
         assert eight[section] == four[section], section
     for key in ("train_iters", "global_batch_size"):
         assert eight["train"][key] == four["train"][key], key
@@ -236,18 +256,128 @@ def test_8gpu_recipe_keeps_the_4gpu_objective(monkeypatch):
         "clip_grad",
     ):
         assert eight["optimizer"][key] == four["optimizer"][key], key
+    # The same adapters on the same frozen modules.
+    for key in ("peft", "freeze_vision_model", "freeze_vision_projection", "freeze_language_model"):
+        assert eight["model"][key] == four["model"][key], key
 
 
-def test_run_recipe_dry_run(capsys):
+@pytest.mark.parametrize("name,size", LORA_PARAMS)
+def test_lora_recipes_keep_bridge_adapters_and_convergence_settings(name, size, monkeypatch):
+    cfg = _finalized(name, monkeypatch)
+    model, lora = cfg.model, cfg.model.peft
+    # Bridge's LoRA(target_modules=[...], dim=16, alpha=32) with its defaults: no dropout,
+    # Xavier/zero initialization, the base layer's dtype, one adapter shared by the local routed
+    # experts.
+    assert isinstance(lora, LoRAConfig)
+    assert lora.target_modules == [
+        "linear_qkv",
+        "linear_proj",
+        "in_proj",
+        "out_proj",
+        "linear_fc1",
+        "linear_fc2",
+    ]
+    assert not lora.exclude_modules
+    assert (lora.dim, lora.alpha, lora.dropout, lora.dropout_position) == (16, 32, 0.0, "pre")
+    assert (lora.lora_A_init_method, lora.lora_B_init_method) == ("xavier", "zero")
+    assert lora.lora_dtype is None
+    assert lora.share_expert_adapters and not lora.experts_shared_outer_loras
+    assert not lora.normalize_moe_lora
+    assert not lora.canonical_qkv_projections and not lora.canonical_mlp_projections
+    # Image-only: no sound modules, one frame per RADIO patch; Bridge also freezes the projector.
+    assert model.freeze_vision_model and model.freeze_vision_projection
+    assert not model.has_sound and model.freeze_sound_encoder and model.freeze_sound_projection
+    assert model.temporal_patch_dim == 1
+    train = cfg.train
+    assert (train.train_iters, train.global_batch_size, train.micro_batch_size) == (2000, 64, 1)
+    optimizer, scheduler = cfg.optimizer, cfg.scheduler
+    assert (optimizer.lr, optimizer.min_lr) == (1e-4, 1e-5)
+    assert (scheduler.lr_warmup_iters, scheduler.lr_decay_style) == (50, "cosine")
+    assert scheduler.start_weight_decay == scheduler.end_weight_decay == 0.033
+    # Every launch trains fresh adapters on the named base, as Bridge's recipes do.
+    assert cfg.checkpoint.load is None and not cfg.checkpoint.finetune
+    assert cfg.checkpoint.pretrained_checkpoint == BASE_CHECKPOINT
+    assert cfg.checkpoint.ckpt_format == "torch_dist"
+
+
+# Projections of the Omni model by kind: language-model Mamba, attention, routed and shared
+# experts; RADIO vision encoder; vision projector.
+ADAPTED_PATHS = [
+    "language_model.decoder.layers.0.mixer.in_proj",
+    "language_model.decoder.layers.0.mixer.out_proj",
+    "language_model.decoder.layers.5.self_attention.linear_qkv",
+    "language_model.decoder.layers.5.self_attention.linear_proj",
+    "language_model.decoder.layers.1.mlp.experts.linear_fc1",
+    "language_model.decoder.layers.1.mlp.experts.linear_fc2",
+    "language_model.decoder.layers.1.mlp.shared_experts.linear_fc1",
+    "language_model.decoder.layers.1.mlp.shared_experts.linear_fc2",
+    "vision_model.decoder.layers.0.self_attention.linear_qkv",
+    "vision_model.decoder.layers.0.self_attention.linear_proj",
+    "vision_model.decoder.layers.0.mlp.linear_fc1",
+    "vision_model.decoder.layers.0.mlp.linear_fc2",
+    "vision_projection.encoder.linear_fc1",
+    "vision_projection.encoder.linear_fc2",
+]
+FROZEN_ONLY_PATHS = [
+    "language_model.embedding.word_embeddings",
+    "language_model.output_layer",
+    "language_model.decoder.layers.0.mixer.conv1d",
+    "language_model.decoder.layers.1.mlp.router",
+    "vision_model.embedder",
+    "vision_model.video_embedder",
+]
+
+
+@pytest.mark.parametrize("name,size", LORA_PARAMS)
+def test_lora_targets_select_every_projection_but_no_embedding_router_or_head(
+    name, size, monkeypatch
+):
+    lora = _finalized(name, monkeypatch).model.peft
+    for path in ADAPTED_PATHS:
+        components, patterns = selected_components(lora, path)
+        assert components == patterns == {path.rsplit(".", 1)[-1]}, path
+    for path in FROZEN_ONLY_PATHS:
+        assert selected_components(lora, path) == (set(), set()), path
+
+
+@pytest.mark.parametrize("name,size", LORA_PARAMS)
+def test_lora_recipes_use_a_layout_native_expert_adapters_support(name, size, monkeypatch):
+    transformer = _finalized(name, monkeypatch).model.transformer
+    # Native adapters on routed experts need expert TP 1; on shared experts with TP > 1 they need
+    # the shared expert's TP communication left in its linears (no dispatch overlap).
+    assert transformer.expert_tensor_parallel_size == 1
+    assert transformer.tensor_model_parallel_size == 1 or not transformer.moe_shared_expert_overlap
+
+
+@pytest.mark.parametrize("gpus", [8])
+def test_lora_recipes_train_on_the_sft_recipes_data(gpus, monkeypatch):
+    sft = _finalized(f"nemotron_omni_cord_v2_sft_{gpus}gpu_h100_bf16_config", monkeypatch)
+    lora = _finalized(f"nemotron_omni_cord_v2_peft_{gpus}gpu_h100_bf16_config", monkeypatch)
+    assert lora.data == sft.data
+    assert lora.tokenizer == sft.tokenizer and lora.rng == sft.rng
+    assert lora.forward_step == sft.forward_step
+
+
+@pytest.mark.parametrize(
+    "recipe,overrides",
+    [
+        ("nemotron_omni_cord_v2_sft_4gpu_h100_bf16_config", []),
+        (
+            "nemotron_omni_cord_v2_peft_8gpu_h100_bf16_config",
+            [f"checkpoint.pretrained_checkpoint={BASE_CHECKPOINT}"],
+        ),
+    ],
+)
+def test_run_recipe_dry_run(recipe, overrides, capsys):
     from examples.bridge.recipes import run_recipe
 
     run_recipe.main(
         [
             "--recipe",
-            "megatron.bridge.models.nemotron.nemotron_omni.recipes.h100.nemotron_omni"
-            ":nemotron_omni_cord_v2_sft_4gpu_h100_bf16_config",
+            f"megatron.bridge.models.nemotron.nemotron_omni.recipes.h100.nemotron_omni:{recipe}",
             "--dry-run",
             "train.train_iters=50",
+            *overrides,
         ]
     )
     from megatron.core._rank_utils import safe_get_rank
