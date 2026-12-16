@@ -1593,6 +1593,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "compute capability 10.x).",
     ),
     KernelEntry(
+        name="fused_engram_gate",
+        sources=("megatron/core/fusions/fused_engram_gate.py",),
+        tests=(K + "test_engram_gate.py",),
+        kind="triton",
+        notes="The DeepSeek-V4.1 Engram gate of the open DeepSeek-V4.1 kernel work: one program "
+        "per (token, stream) forward; backward by token chunk and hidden block, each program "
+        "writing its own slice of FP32 partial sums of the weight gradients, which one kernel "
+        "adds in chunk order. No atomics; launch configurations depend on the shapes only.",
+    ),
+    KernelEntry(
         name="deepseek_v41_fused_kernel_dispatch",
         sources=("megatron/bridge/models/deepseek/deepseek_v41/modeling/kernels.py",),
         kind="dispatch",
