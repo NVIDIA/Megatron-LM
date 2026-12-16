@@ -24,6 +24,8 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from megatron.core.ssm.causal_conv1d import ensure_channel_last_alignment, is_channel_last_aligned
+
 try:
     from causal_conv1d.cpp_functions import causal_conv1d_bwd_function
 except ImportError:
@@ -1415,8 +1417,12 @@ def _triton_pre_gated_delta_rule_backward(
     # ``causal_conv1d_fn`` / ``_bwd_function`` accept inputs where either
     # ``stride(1) == 1`` or ``stride(2) == 1``; the permuted view of qkvzba
     # satisfies the former (channel stride is 1 in the original (s, b, c)
-    # layout), so we can skip a 256 MB ``.contiguous()`` copy.
-    qkvzba_conv = qkvzba[:, :, :conv_dim].permute(1, 2, 0)
+    # layout), so we can skip a 256 MB ``.contiguous()`` copy. The channel-last
+    # kernel also needs the view's batch and token strides (qkvzba's row pitch)
+    # to be multiples of 8 elements. When 2 * num_value_heads breaks that (e.g.
+    # 2 local value heads), ``ensure_channel_last_alignment`` copies the slice.
+    qkvzba_conv = ensure_channel_last_alignment(qkvzba[:, :, :conv_dim].transpose(0, 1))
+    qkvzba_conv = qkvzba_conv.transpose(1, 2)
     weight_2d = conv1d_weight.view(conv1d_weight.shape[0], k_w)
 
     # ``silu_qk_save`` is the (b, 2*qk_channels, s) bf16 buffer the
@@ -1501,10 +1507,16 @@ def _triton_pre_gated_delta_rule_backward(
     seq_stride = qkvzba.stride(0)
     batch_stride = qkvzba.stride(1)
     d_x_conv_view = d_qkvzba.as_strided((batch, conv_dim, seq_len), (batch_stride, 1, seq_stride))
+    # The kernel stores d_x as 8-element vectors too: with a misaligned row
+    # pitch it writes a dense buffer instead, copied into the slice after.
+    d_x_conv = d_x_conv_view
+    if not is_channel_last_aligned(d_x_conv_view.transpose(1, 2)):
+        d_x_conv = torch.empty(
+            (batch, seq_len, conv_dim), dtype=qkvzba.dtype, device=device
+        ).permute(0, 2, 1)
 
     # Hand-tuned C++ conv backward. Internally folds the silu' factor and
-    # computes both d_x and d_w in fp32; writes d_x directly into the
-    # view above.
+    # computes both d_x and d_w in fp32; writes d_x into ``d_x_conv``.
     assert causal_conv1d_bwd_function is not None
     _, d_weight_fp32, _, _ = causal_conv1d_bwd_function(
         qkvzba_conv,
@@ -1514,10 +1526,12 @@ def _triton_pre_gated_delta_rule_backward(
         seq_idx,
         None,  # initial_states
         None,  # dfinal_states
-        d_x_conv_view,  # dx pre-allocated into d_qkvzba's conv slice
+        d_x_conv,  # dx: d_qkvzba's conv slice, or the dense buffer
         False,  # return_dinitial_states
         True,  # activation (silu)
     )
+    if d_x_conv is not d_x_conv_view:
+        d_x_conv_view.copy_(d_x_conv)
 
     d_weight = d_weight_fp32.view(*conv1d_weight.shape).to(conv1d_weight.dtype)
     default_stream.wait_stream(g_beta_stream)
