@@ -440,7 +440,8 @@ async def _serve_prefill_expert_parallel(tp):
         # them. Rebinding one raises.
         decode_experts = _grouped_experts(model)[0]
         stack = decode_experts._fc1_weight
-        decode_experts._fc1_weight = stack.clone()
+        if dist.get_rank() == 0:
+            decode_experts._fc1_weight = stack.clone()
         with pytest.raises(RuntimeError, match="refit them in place"):
             engine._worker.refit()
         decode_experts._fc1_weight = stack

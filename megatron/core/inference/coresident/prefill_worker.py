@@ -513,25 +513,30 @@ class PrefillWorker:
         """
         if self.model is None:
             return
-        experts_moved = (
-            self._expert_block is not None
-            and _storage_key(expert_stacks(self.decode_model)) != self._expert_views
-        )
+        # Check the bound stacks before inspecting derived state. A suspended
+        # engine cannot prepare expert weights, and a rebind on one rank must
+        # stop its peers before any of them enters the expert gather.
+        if self._expert_block is not None:
+            moved = _storage_key(expert_stacks(self.decode_model)) != self._expert_views
+            if self._lockstep is not None:
+                flag = torch.tensor([moved], dtype=torch.int32, device="cpu")
+                dist.all_reduce(flag, op=dist.ReduceOp.MAX, group=self._lockstep)
+                moved = bool(flag.item())
+            if moved:
+                raise RuntimeError(
+                    "A refit rebound the expert weight stacks shared with co-resident prefill "
+                    "at a smaller expert-parallel size; refit them in place"
+                )
         rebuild = _storage_key(_shared_tensors(self.decode_model)) != self._shared
         stale = rebuild and self._decode_graph_addresses() != self._decode_addresses
-        # Graph capture and expert gathers are collective. A change on a single
+        # Graph capture is collective. A change on a single
         # rank must lead every peer to the same rebuild or error.
         if self._lockstep is not None:
             flags = torch.tensor(
-                [experts_moved, rebuild, stale, live_hybrid_state], dtype=torch.int32, device="cpu"
+                [rebuild, stale, live_hybrid_state], dtype=torch.int32, device="cpu"
             )
             dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=self._lockstep)
-            experts_moved, rebuild, stale, live_hybrid_state = flags.tolist()
-        if experts_moved:
-            raise RuntimeError(
-                "A refit rebound the expert weight stacks shared with co-resident prefill "
-                "at a smaller expert-parallel size; refit them in place"
-            )
+            rebuild, stale, live_hybrid_state = flags.tolist()
         if stale:
             raise RuntimeError(
                 "Retained decode CUDA graphs still reference the previous weights. "
