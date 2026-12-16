@@ -2825,7 +2825,7 @@ class TestWgradAccumBatchSchedule:
         monkeypatch.setattr(gtp_module, "_GTP_PARAMS", [param])
         monkeypatch.setattr(gtp_module, "_inflight_comm_params", set())
         monkeypatch.setattr(gtp_module, "get_global_GTP_cache", lambda: cache)
-        monkeypatch.setattr(cache, "_slot", lambda p, fwd: type("Slot", (), {"buffer": buf})())
+        monkeypatch.setattr(cache, "_slot", lambda p, fwd: type("Slot", (), {"buf": buf})())
         plan = gtp_module._PrefetchPlan()
         plan.consumes = [param]
         plan.prefetches = {}
@@ -2839,6 +2839,7 @@ class TestWgradAccumBatchSchedule:
             if not param._prefetch_available(True):
                 gather_calls.append("gather")
                 cache.stamp(buf, param, None, ordered=False)
+            assert param._prefetch_available(True)
             gtp_module.wait_for_gtp_all_gather_on_current_stream()
 
         # Validation warmup gathers and clears residency at the end of the step.
