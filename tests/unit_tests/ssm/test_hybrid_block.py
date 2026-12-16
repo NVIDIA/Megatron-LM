@@ -37,7 +37,10 @@ from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.ssm.mlp_layer import MLPLayer
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
-from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
+from megatron.core.ssm.wide_residual_mamba_layer import (
+    WideResidualMambaLayer,
+    WideResidualMambaLayerSubmodules,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import ModuleSpec, TransformerConfig
 from megatron.core.transformer.attention import SelfAttention
@@ -52,7 +55,10 @@ from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
-from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
+from megatron.core.transformer.wide_residual_transformer_layer import (
+    WideResidualTransformerLayer,
+    WideResidualTransformerLayerSubmodules,
+)
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -114,6 +120,7 @@ def test_wide_residual_spec_preserves_unmodified_stack_submodules():
     wide = wide_residual_hybrid_stack_spec.submodules
 
     assert wide.mamba_layer.module is WideResidualMambaLayer
+    assert isinstance(wide.mamba_layer.submodules, WideResidualMambaLayerSubmodules)
     for layer_spec in (
         wide.gdn_layer,
         wide.gdn2_layer,
@@ -127,6 +134,8 @@ def test_wide_residual_spec_preserves_unmodified_stack_submodules():
         wide.moe_layer,
     ):
         assert layer_spec.module is WideResidualTransformerLayer
+        assert isinstance(layer_spec.submodules, WideResidualTransformerLayerSubmodules)
+    assert wide.mtp_stack_submodules is base
     assert wide.mtp_block_spec is base.mtp_block_spec
 
 

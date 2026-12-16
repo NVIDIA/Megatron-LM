@@ -193,15 +193,26 @@ class Gemma4ModelBuilder(GPTModelBuilder):
                 setattr(model_config, name, value)
 
         config = model_config.transformer
+        model_pg_collection = getattr(model, "pg_collection", pg_collection)
         if hasattr(model, "embedding"):
+            tp_group = getattr(
+                model_pg_collection, "tp", getattr(model.embedding, "tp_group", None)
+            )
             model.embedding = Gemma3LanguageModelEmbedding(
                 config=config,
                 vocab_size=model.vocab_size,
                 max_sequence_length=model_config.seq_length,
                 position_embedding_type=model_config.position_embedding_type,
                 scatter_to_sequence_parallel=model_config.scatter_embedding_sequence_parallel,
+                tp_group=tp_group,
+                pg_collection=model_pg_collection,
             )
 
+        cp_group = getattr(
+            model_pg_collection,
+            "cp",
+            getattr(getattr(model, "rotary_pos_emb", None), "cp_group", None),
+        )
         model.rotary_pos_emb = Gemma4RotaryEmbedding(
             kv_channels=config.kv_channels,
             rotary_percent=1.0,
@@ -213,6 +224,7 @@ class Gemma4ModelBuilder(GPTModelBuilder):
             rotary_base_local=rotary_base_local,
             global_kv_channels=config.global_head_dim,
             global_rotary_percent=config.global_rotary_percent,
+            cp_group=cp_group,
         )
 
         _install_softcapped_output_layer(model, config)

@@ -618,6 +618,11 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
     # default export writes these keys there, so strict saving ignores them for plain exports only.
     PLAIN_EXPORT_IGNORED_SOURCE_KEY_SUFFIXES: ClassVar[tuple[str, ...]] = ("_scale_inv",)
 
+    # Set to True when the deployment loads quantized K/V-cache scales only under the k_proj / v_proj
+    # names of ModelOpt's HF exporter (``self_attn.k_proj.k_scale``), not the attention's
+    # (``self_attn.k_scale``), as vLLM's DeepSeek-V3-style MLA does.
+    KV_SCALES_ON_KV_PROJECTIONS: ClassVar[bool] = False
+
     def postprocess_hf_export_artifacts(self, path: Path) -> None:
         """Apply model-specific fixes after Hugging Face artifacts are saved.
 
