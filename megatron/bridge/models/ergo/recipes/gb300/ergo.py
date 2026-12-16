@@ -37,17 +37,24 @@ def _ergo_128k_config(dataset_cls: type[GPTDatasetConfig]) -> PretrainConfigCont
     transformer.tensor_model_parallel_size = 1
     transformer.pipeline_model_parallel_size = 1
     transformer.context_parallel_size = 32
-    transformer.expert_model_parallel_size = 32
+    transformer.expert_model_parallel_size = 16
     transformer.expert_tensor_parallel_size = 1
     transformer.sequence_parallel = False
     transformer.max_seq_length_per_sample = _CONTEXT_LENGTH
     transformer.cp_comm_type = "all_gather"
-    transformer.moe_token_dispatcher_type = "alltoall"
+    # NCCL EP packs aligned expert rows for the grouped GEMMs and fused output RMSNorm.
+    transformer.moe_token_dispatcher_type = "flex"
+    transformer.moe_flex_dispatcher_backend = "ncclep"
+    transformer.moe_flex_dispatcher_num_sms = 32
+    transformer.moe_use_grouped_tensor = True
+    transformer.moe_router_fusion = True
+    transformer.moe_router_aux_loss_fusion = True
     transformer.init_model_with_meta_device = True
     transformer.perform_initialization = True
     transformer.calculate_per_token_loss = True
     transformer.gradient_accumulation_fusion = False
-    transformer.cross_entropy_loss_fusion = False
+    transformer.cross_entropy_loss_fusion = True
+    transformer.cross_entropy_fusion_impl = "te"
     # Each Ergo block is an attention layer followed by a dense or MoE layer.
     transformer.recompute_granularity = "full"
     transformer.recompute_method = "uniform"
@@ -65,7 +72,9 @@ def _ergo_128k_config(dataset_cls: type[GPTDatasetConfig]) -> PretrainConfigCont
             use_megatron_fsdp=True,
             megatron_fsdp_version=2,
             data_parallel_sharding_strategy="optim_grads_params",
-            grad_reduce_in_fp32=True,
+            # Reduce in BF16 while keeping the sharded main gradients in FP32.
+            grad_reduce_in_fp32=False,
+            megatron_fsdp_grad_comm_dtype=torch.bfloat16,
             megatron_fsdp_main_grads_dtype=torch.float32,
             # Prefetching a second expert bank can exhaust memory at 128K.
             suggested_communication_unit_size=0,
@@ -89,7 +98,7 @@ def _ergo_128k_config(dataset_cls: type[GPTDatasetConfig]) -> PretrainConfigCont
             null_tokenizer_pad_id=0,
             null_tokenizer_eod_id=1,
         ),
-        logger=LoggerConfig(log_interval=1, log_throughput=True),
+        logger=LoggerConfig(log_interval=1, log_throughput=True, enable_one_logger=False),
         forward_step="megatron.training.forward_steps.llm_step:forward_step",
     )
 

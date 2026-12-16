@@ -7,9 +7,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from megatron.bridge.models.ergo.modeling.norms import ErgoRMSNorm
+from megatron.core.ops._backends import require
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.moe.experts import TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
+from megatron.core.transformer.moe.moe_utils import get_align_size_for_quantization
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
 from megatron.core.utils import make_sharded_tensor_for_checkpoint
@@ -73,15 +75,50 @@ class _ExpertOutput(nn.Module):
 class ErgoExperts(TEGroupedMLP):
     """Run both grouped GEMMs, then normalize each expert before route weighting."""
 
+    _fused_output = None
+
     def __init__(self, num_local_experts, config, **kwargs):
         super().__init__(num_local_experts, config, **kwargs)
         self.local_experts = nn.ModuleList(_ExpertOutput(config) for _ in range(num_local_experts))
         self.expert_dp = kwargs["pg_collection"].expt_dp
+        if (
+            config.moe_token_dispatcher_type == "flex"
+            and config.moe_flex_dispatcher_backend == "ncclep"
+        ):
+            if (
+                not self._use_grouped_tensor
+                or config.moe_expert_rank_capacity_factor is not None
+                or config.moe_ncclep_zero_copy
+                or config.params_dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    "Ergo NCCL EP requires eager dispatch and BF16 GroupedTensor experts."
+                )
+            self._alignment = get_align_size_for_quantization(config)
+            self._fused_output = require(
+                "megatron.core.ops.norm.expert_rmsnorm",
+                "fused_expert_rmsnorm",
+                needed_by="Ergo NCCL EP",
+            ).fused_expert_rmsnorm
 
     def forward(self, hidden_states, tokens_per_expert, permuted_probs):
+        # Ergo weights the post-normalized result, not the intermediate activation.
         output, _ = super().forward(
             hidden_states, tokens_per_expert, torch.ones_like(permuted_probs)
         )
+        if self._fused_output is not None:
+            # NCCL EP combines BF16 rows. Keep the counts on device and avoid
+            # materializing the entire routed batch in FP32 on heavily loaded ranks.
+            gains = torch.stack([expert.post_norm.weight for expert in self.local_experts])
+            weighted = self._fused_output(
+                output,
+                gains.float(),
+                permuted_probs,
+                tokens_per_expert,
+                self.config.layernorm_epsilon,
+                self._alignment,
+            )
+            return weighted, None
         counts = (
             tokens_per_expert.tolist()
             if isinstance(tokens_per_expert, torch.Tensor)

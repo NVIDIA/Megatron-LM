@@ -1,10 +1,17 @@
 # Amazon Ergo at 128K on GB300
 
 The pretraining and packed SFT recipes use 128 GB300s with TP=PP=ETP=1,
-CP=EP=32 and four data-parallel replicas. Each step processes four 131,072-token
+CP=32, EP=16 and four data-parallel replicas. Each step processes four 131,072-token
 samples or packs, one per replica. Megatron FSDP v2 shards parameters, gradients
 and optimizer state. The recipes disable prefetch and recompute one complete
 Ergo block at a time to limit peak memory.
+
+Use a Transformer Engine build with NCCL EP, GroupedTensor GEMMs, fused routing
+and fused cross-entropy, plus Triton for Ergo's fused expert output kernel.
+The kernel normalizes in FP32, rounds to BF16, applies the routing weight in
+FP32 and sends BF16 outputs to NCCL EP for combination. FSDP communicates
+gradients in BF16 and stores the main gradients in FP32. These rounding steps
+can change training results relative to the FP32 all-to-all path.
 
 Both recipes start with random weights and mock data. They run 25 steps
 without downloading a model or writing checkpoints. These are throughput
@@ -31,7 +38,11 @@ export RECIPE=megatron.bridge.models.ergo.recipes.gb300.ergo:ergo_128k_pretrain_
 export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
 export MASTER_PORT=$((20000 + SLURM_JOB_ID % 20000))
 export CUDA_DEVICE_MAX_CONNECTIONS=32 CUDA_MODULE_LOADING=EAGER
-export NCCL_NVLS_ENABLE=0 TORCH_COMPILE_DISABLE=1
+export TORCH_COMPILE_DISABLE=1 OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
+export NVTE_FWD_LAYERNORM_SM_MARGIN=20 NVTE_BWD_LAYERNORM_SM_MARGIN=20
+export NVTE_FUSED_ATTN=1 NVTE_FLASH_ATTN=1 NVTE_UNFUSED_ATTN=1
+export NCCL_NVLS_ENABLE=0 NCCL_GRAPH_REGISTER=0 NCCL_EP_HT_EM_PULL_PUSH=1
+export TORCH_NCCL_AVOID_RECORD_STREAMS=1 TORCH_NCCL_HIGH_PRIORITY=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 srun --nodes=32 --ntasks=32 --ntasks-per-node=1 --gpus-per-node=4 --kill-on-bad-exit=1 \
@@ -72,11 +83,24 @@ This loads weights and starts a fresh optimizer. To save or resume training
 state, set `checkpoint.save=/checkpoints/run checkpoint.save_interval=10`
 or `checkpoint.load=/checkpoints/run`, respectively.
 
-## Check a replay
+## Use the FP32 all-to-all path and check a replay
 
-The throughput presets allow nondeterministic kernels. For a reproducibility
-check, use `model.transformer.deterministic_mode=true` on **both** runs, keep
-the same GPU allocation, and keep the original training schedule. For example,
+For the original EP=32 configuration, append these overrides after the final
+`bash`. Resetting the unused flex backend clears the NCCL EP requirement.
+
+```bash
+model.transformer.expert_model_parallel_size=32 \
+model.transformer.moe_token_dispatcher_type=alltoall \
+model.transformer.moe_flex_dispatcher_backend=deepep \
+model.transformer.moe_use_grouped_tensor=false \
+model.transformer.moe_router_fusion=false model.transformer.moe_router_aux_loss_fusion=false \
+model.transformer.cross_entropy_loss_fusion=false \
+ddp.grad_reduce_in_fp32=true ddp.megatron_fsdp_grad_comm_dtype=float32
+```
+
+To check a replay on the reference path, use these overrides and
+`model.transformer.deterministic_mode=true` on **both** runs. Keep the same
+GPU allocation and the original training schedule. For example,
 run two steps with `train.train_iters=2 checkpoint.save=/checkpoints/control
 checkpoint.save_interval=1`. Then replay the second step with
 `train.train_iters=2 checkpoint.load=/checkpoints/control checkpoint.ckpt_step=1`.

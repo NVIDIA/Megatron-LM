@@ -355,6 +355,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Fused streamwise read/write with fixed-order controller-gradient reductions; "
         "replay covers identity carry and learned retention.",
     ),
+    KernelEntry(
+        name="fused_expert_rmsnorm",
+        sources=("megatron/core/ops/norm/expert_rmsnorm.py",),
+        tests=(K + "test_expert_rmsnorm.py",),
+        kind="triton",
+        notes="Per-row RMSNorm and route weighting with fixed-order expert gain reductions.",
+    ),
     # ---------------------------------------------------------------- apex CUDA extensions and local TP layers
     KernelEntry(
         name="liger_rmsnorm",
