@@ -21,6 +21,7 @@ import pytest
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.param_mapping import AutoMapping, DirectMapping, QKVMapping
+from megatron.bridge.conversion.quant_mapping import derive_kv_bmm_amax_map
 
 
 class TestMixedWildcards:
@@ -166,6 +167,33 @@ class TestMegatronMappingRegistry:
         assert mapping.hf_param["q"] == "model.layers.5.self_attn.q_proj.weight"
         assert mapping.hf_param["k"] == "model.layers.5.self_attn.k_proj.weight"
         assert mapping.hf_param["v"] == "model.layers.5.self_attn.v_proj.weight"
+
+    # Megatron-Core's MLA, and Kimi K3's attention, which keeps the HF name.
+    @pytest.mark.parametrize("kv_up_proj", ["linear_kv_up_proj", "kv_b_proj"])
+    def test_mla_kv_cache_ranges_map_through_kv_up_projection(self, kv_up_proj):
+        """MLA's K/V-cache ranges get HF names from its key/value up-projection, except in MTP.
+
+        Only the quantized checkpoint's K/V-cache scales use them: vLLM fake-quantizes MLA's latent
+        cache with its own quantizers, so the registry (the fake-quant export's names) has none.
+        """
+        mtp = "mtp.layers.0.mtp_model_layer"
+        registry = MegatronMappingRegistry(
+            AutoMapping(
+                megatron_param=f"decoder.layers.*.self_attention.{kv_up_proj}.weight",
+                hf_param="model.layers.*.self_attn.kv_b_proj.weight",
+            ),
+            AutoMapping(
+                megatron_param=f"{mtp}.self_attention.{kv_up_proj}.weight",
+                hf_param="model.layers.2.self_attn.kv_b_proj.weight",
+            ),
+        )
+        derived = MegatronMappingRegistry(*derive_kv_bmm_amax_map(registry.mappings, mla=True))
+        for axis in "kv":
+            quantizer = f"self_attention.core_attention.{axis}_bmm_quantizer._amax"
+            mapping = derived.megatron_to_hf_lookup(f"decoder.layers.3.{quantizer}")
+            assert mapping.hf_param == f"model.layers.3.self_attn.{axis}_bmm_quantizer._amax"
+            assert derived.megatron_to_hf_lookup(f"{mtp}.{quantizer}") is None
+            assert registry.megatron_to_hf_lookup(f"decoder.layers.3.{quantizer}") is None
 
     def test_megatron_to_hf_lookup_no_match(self, mapping_registry):
         """Test querying a non-existent parameter name."""

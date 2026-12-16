@@ -86,6 +86,8 @@ class _KVExportHook:
     hf_parent: str
     spec: tuple[str, bool] | None
     values: torch.Tensor | None = None
+    # Name the K/V scales after k_proj / v_proj instead of the attention.
+    on_kv_projections: bool = False
     # Checkpoints follow ModelOpt's exporters: no Q scale unless Q is calibrated.
     checkpoint: bool = False
     # Raise FP8 K/V scales to at least one, as ModelOpt's exporters do by default.
@@ -164,11 +166,14 @@ class _KVExportHook:
         for name, value in zip(("q", "k", "v"), (q_scale, values[1], values[2]), strict=True):
             if name == "q" and self.checkpoint and not self.spec[1]:
                 continue
-            yield HFWeightTuple(f"{self.hf_parent}.{name}_scale", value.clone())
+            parent = self.hf_parent
+            if self.on_kv_projections and name != "q":
+                parent = f"{parent}.{name}_proj"
+            yield HFWeightTuple(f"{parent}.{name}_scale", value.clone())
 
 
 def _local_kv_hooks(
-    tasks: list[WeightConversionTask], model: list[torch.nn.Module]
+    tasks: list[WeightConversionTask], model: list[torch.nn.Module], on_kv_projections: bool = False
 ) -> dict[str, _KVExportHook]:
     hooks: dict[str, _KVExportHook] = {}
     mapped_attention_ids = set()
@@ -193,28 +198,35 @@ def _local_kv_hooks(
     if not attention_with_quantizers:
         return hooks
     for task in tasks:
-        mappings = derive_kv_bmm_amax_map([task.mapping])
+        mappings = derive_kv_bmm_amax_map([task.mapping], mla=True)
         if not mappings or task.megatron_module is None:
             continue
-        local_parent = task.param_name.removesuffix(".linear_qkv.weight") + ".core_attention"
+        # The owning projection (linear_qkv or MLA's key/value up-projection) sits beside
+        # core_attention.
+        local_parent = task.param_name.rsplit(".", 2)[0] + ".core_attention"
         _, attention = get_module_and_param_from_name(model, local_parent, task.vp_stage)
         if id(attention) not in attention_with_quantizers:
             continue
         mapped_attention_ids.add(id(attention))
         spec = _kv_spec(attention)
         hf_parent = mappings[0].hf_param.removesuffix(".k_bmm_quantizer._amax")
-        hooks[task.global_param_name] = _KVExportHook(task, attention, hf_parent, spec)
+        hooks[task.global_param_name] = _KVExportHook(
+            task, attention, hf_parent, spec, on_kv_projections=on_kv_projections
+        )
 
     for module_id, name in quantized_attention.items():
         if module_id not in mapped_attention_ids:
             raise NotImplementedError(
-                f"No supported QKV conversion owns the attention quantizers at {name}"
+                f"No supported QKV or MLA conversion owns the attention quantizers at {name}"
             )
     return hooks
 
 
 def _attach_kv_hooks(
-    tasks: list[WeightConversionTask], local_hooks: dict[str, _KVExportHook], group: Any
+    tasks: list[WeightConversionTask],
+    local_hooks: dict[str, _KVExportHook],
+    group: Any,
+    on_kv_projections: bool = False,
 ) -> dict[str, _KVExportHook]:
     from megatron.bridge.conversion.modelopt_utils import _all_gather_objects
 
@@ -238,5 +250,7 @@ def _attach_kv_hooks(
                 if task.global_param_name in local_hooks
                 else None
             )
-            hooks[task.global_param_name] = _KVExportHook(task, attention, parent, spec)
+            hooks[task.global_param_name] = _KVExportHook(
+                task, attention, parent, spec, on_kv_projections=on_kv_projections
+            )
     return hooks
