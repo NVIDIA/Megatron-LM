@@ -121,12 +121,14 @@ def make_mock_vlm_examples(config: MockVLMSFTDatasetConfig) -> list[dict[str, An
 def build_mock_vlm_sft_split(
     config: MockVLMSFTDatasetConfig,
     base_examples: list[dict[str, Any]],
-    target_length: int,
+    target_length: int | None,
     processor: Any,
     *,
     collate_impl: Callable[..., dict[str, Any]] | None = None,
 ) -> DirectSFTDataset | None:
     """Build one requested synthetic VLM split."""
+    if target_length is None:
+        target_length = len(base_examples)
     if target_length <= 0:
         return None
     return DirectSFTDataset(
@@ -181,7 +183,7 @@ class MockVLMSFTDatasetBuilder:
 
 
 def mock_vlm_sft_train_valid_test_datasets_provider(
-    train_val_test_num_samples: list[int],
+    train_val_test_num_samples: list[int | None],
     dataset_config: MockVLMSFTDatasetConfig,
     tokenizer: Any | None = None,
     pg_collection: Any | None = None,

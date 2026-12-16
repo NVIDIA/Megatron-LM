@@ -110,9 +110,9 @@ def test_mock_vlm_accepts_explicit_collator_without_model_registration(monkeypat
         num_base_examples=2,
     )
     train, valid, test = MockVLMSFTDatasetBuilder(config, collate_impl=_collate).build(
-        DatasetBuildContext(3, 0, 0)
+        DatasetBuildContext(3, None, 0)
     )
-    assert (len(train), valid, test) == (3, None, None)
+    assert (len(train), len(valid), test) == (3, config.num_base_examples, None)
     assert train[0]["conversation"][0]["content"][0]["image"].size == (4, 4)
     assert train.collate_fn([train[0]])["input_ids"].tolist() == [[0, 1, 2, 3]]
 
