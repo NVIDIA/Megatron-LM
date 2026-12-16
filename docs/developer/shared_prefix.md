@@ -149,7 +149,9 @@ pack or an input that does not fit raises `ValueError`.
 `shared_prefix_unsupported`: the model settings of the row "Whole model", the core attention
 module and the attention settings of the row "Attention", the contiguous layout settings, and
 the dropout that a module holds. Where another module states entries, its row of the table
-says so. A model that no producer checked runs the check on its first shared-prefix pack.
+says so. The dropout of a LoRA adapter is the exception: no module states it, and the check
+reads it from the adapter. A model that no producer checked runs the check on its first
+shared-prefix pack.
 Only the forward sees the other entries, and it raises for them on every pack: a pack or an
 input that does not fit; an attention mask, an attention bias or a mask type; a
 cross-attention layer that gets the pack; a core-attention variant with extra inputs; an
@@ -173,7 +175,7 @@ fields".
 | Whole model | A halo below the MTP depth plus one. Hidden dropout in the model config or in a layer of the stack. MTP hidden-state mixing (`mtp_hsm`). `batch_invariant_mode`. A CUDA graph capture or warm-up pass that holds a shared-prefix pack. An inference context. |
 | MoE router | Sinkhorn routing. Quantile balancing with the `micro_batch` estimator. `moe_expert_capacity_factor`. `moe_expert_rank_capacity_factor`. `moe_input_jitter_eps`. `moe_router_force_load_balancing`. `moe_router_force_biased`. `mlp_chunks_for_training` above 1. The router states these settings in `shared_prefix_unsupported`. Its forward reads `moe_expert_capacity_factor` again on every pack, because `set_decode_expert_padding` writes it between forwards. Only its forward sees the rest: `tokens_per_sample` on the pack; the contiguous context-parallel layout above context-parallel size 1; a CUDA graph capture or warm-up pass; a tensor whose row count differs from the rows of the layout. |
 | Consumers that do not handle the fields | `GatedDeltaNet`, `GatedDeltaNet2` and `KimiDeltaAttention`. Multi-latent attention and `AbsorbedMLASelfAttention`. `DSAttention` and the packed DSv4 and CSA attention. A custom hybrid layer that does not set `supports_shared_prefix`. A transformer layer under Transformer Engine CUDA graphs, at every replay. An MoE layer with partial CUDA graphs (`moe_router`, `moe_preprocess`). The LLaVA truncation of a pack. `finalize_packed_seq_params`, where it builds `cp_layout_views`: above context-parallel size 1, for a pack that has none. A `cp_batch` whose pack has no shared prefixes, next to a `packed_seq_params` that has them. The same for the `packed_seq_params_by_layout` of a `HybridStack`, when the stack takes its pack from it. |
-| Dropout that a module holds | Attention dropout that a layer spec passes to the core attention module while the config has none. Hidden dropout that a layer spec passes to a transformer layer of the model or of the MTP block. |
+| Dropout that a module holds | Attention dropout that a layer spec passes to the core attention module while the config has none. Hidden dropout that a layer spec passes to a transformer layer of the model or of the MTP block. The dropout of a LoRA adapter (`LoRAConfig.dropout`). An adapter of `megatron/core/transformer/peft` is not a `MegatronModule`, so `check_shared_prefix_support` reads the dropout of every `AdapterWrapper` that the model holds. |
 | MTP on precomputed embeddings | A `decoder_input` that `HybridModel` gets while its MTP runs, or that `MultiTokenPredictionBlock` gets. An MTP layer fills a zero row of these embeddings with the mean of the rows a rank stores, and a head row is stored once. |
 
 ## Limits

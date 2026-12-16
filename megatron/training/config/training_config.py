@@ -536,6 +536,16 @@ class LoggerConfig:
     Equivalent to MEGATRON_OTEL_SPAN_GROUPS env var.
     """
 
+    def validate_shortcut_fusion_metrics(self) -> None:
+        """A fused layer defers its residual write until the next read."""
+        residual_metrics = {"layer-residual-accumulator-l2", "layer-residual-contribution-l2"}
+        requested = {spec.strip().rpartition(":")[0] for spec in self.tensor_metrics}
+        if unsupported := requested & residual_metrics:
+            raise ValueError(
+                "--moe-shortcut-wide-residual-norm-fusion does not support the tensor metrics "
+                f"{sorted(unsupported)}: a fused layer's output is its unwritten input residual."
+            )
+
     def validate(self) -> None:
         """Check logging requirements shared by CLI and native configurations."""
         if self.log_memory_interval is not None:
@@ -838,6 +848,8 @@ class CheckpointConfig:
     `_extra_state` are persisted, preserving the previous behavior. Older checkpoints load
     unchanged either way."""
 
+    save_rng_state_per_dp_rank: bool = False
+    """Save distinct RNG states for data-parallel ranks whose runtime RNG streams can diverge."""
     custom_manager_class: str | None = None
     """Fully qualified class name for a custom CheckpointManager implementation.
     When set, checkpoint operations will instantiate and delegate to this class instead of the default
