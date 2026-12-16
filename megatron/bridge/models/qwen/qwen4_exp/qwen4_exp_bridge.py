@@ -411,11 +411,13 @@ class Qwen4ExpBridge(MegatronModelBridge):
     """
 
     MODEL_CONFIG_CLASS = Qwen4ExpVLModelConfig
+    # Architecture of the standalone language checkpoint that ``text_only=True`` projects to.
+    TEXT_ONLY_ARCHITECTURE = "Qwen4ExpForCausalLM"
 
     def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
         """Project a VLM checkpoint to the registered standalone text architecture."""
         config = copy.deepcopy(hf_pretrained.config.text_config)
-        config.architectures = ["Qwen4ExpForCausalLM"]
+        config.architectures = [self.TEXT_ONLY_ARCHITECTURE]
         config.tie_word_embeddings = getattr(hf_pretrained.config, "tie_word_embeddings", False)
         if hasattr(config, "auto_map"):
             del config.auto_map

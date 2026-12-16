@@ -47,6 +47,7 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import (
     Qwen4ExpTransformerConfig,
     Qwen4ExpVLModelConfig,
 )
+from megatron.bridge.models.qwen.qwen4_moe import Qwen4MoeBridge, Qwen4MoeTextBridge
 from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
@@ -262,6 +263,27 @@ class TestQwen4ExpModelConfig:
             with pytest.raises(NotImplementedError, match="fp32_residual_connection"):
                 config.finalize()
 
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {"recompute_granularity": "selective"},
+            {
+                "recompute_granularity": "full",
+                "recompute_method": "uniform",
+                "recompute_num_layers": 1,
+            },
+        ],
+        ids=("selective", "full"),
+    )
+    def test_activation_recomputation_is_rejected(self, settings):
+        """The per-layer embedding and the multimodal rotary embedding read state that is set
+        for one forward; a layer replayed for recomputation would run without it."""
+        config = Qwen4ExpTextBridge().hf_config_to_model_config(_namespace(_text_config_dict()))
+        for name, value in settings.items():
+            setattr(config, name, value)
+        with pytest.raises(NotImplementedError, match="activation recomputation"):
+            config.finalize()
+
 
 class TestMegatronBridgeCheckpointPaths:
     """Megatron Bridge keeps the configs and builders in ``modeling_qwen4_exp``; its checkpoints load."""
@@ -318,6 +340,8 @@ class TestMegatronBridgeCheckpointPaths:
             "Qwen4ExpTransformerConfig": Qwen4ExpTransformerConfig,
             "Qwen4ExpVLModelBuilder": Qwen4ExpVLModelBuilder,
             "Qwen4ExpVLModelConfig": Qwen4ExpVLModelConfig,
+            "Qwen4MoeBridge": Qwen4MoeBridge,
+            "Qwen4MoeTextBridge": Qwen4MoeTextBridge,
         }
 
 
