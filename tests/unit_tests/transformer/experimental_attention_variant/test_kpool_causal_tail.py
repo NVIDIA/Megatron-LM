@@ -25,6 +25,8 @@ except ImportError:
     hadamard_transform = None
     HAVE_HADAMARD = False
 
+pytestmark = pytest.mark.single_rank
+
 
 def _mock_hadamard_transform(x: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
     return x * scale

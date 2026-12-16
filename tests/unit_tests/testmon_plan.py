@@ -121,8 +121,27 @@ def select(
     source_sha: str,
     matched_key: str,
     pr_files_dir: Path,
+    shard: str = "",
 ) -> dict:
-    """Decide on CPU whether to execute selected files or the full bucket."""
+    """Decide on CPU whether to execute selected files or the full bucket.
+
+    A bucket shard ("<k>/<N>") selects files from its own baseline. Its GPU job runs only the
+    shard's tests of those files (shard_selection.py), so the plan names the shard it is for.
+
+    Args:
+        root: Repository root of the checkout under test.
+        cache_dir: Restored Testmon cache of the bucket (or bucket shard).
+        bucket: Recipe bucket (``test_case``).
+        recipe_platform: Recipe platform, e.g. ``dgx_h100``.
+        source_sha: Commit the plan is for.
+        matched_key: Cache key the restore matched, or an empty string on a miss.
+        pr_files_dir: Directory with the PR's changed-files list and its metadata.
+        shard: Bucket shard ``"<k>/<N>"``, or an empty string for an unsharded bucket.
+
+    Returns:
+        The plan: ``mode`` ``"selected"`` with the selected files per phase, or ``"full"``
+        with the reason selection was not possible; it names ``shard`` when one is set.
+    """
     plan = {
         "schema": 1,
         "source_sha": source_sha,
@@ -132,8 +151,10 @@ def select(
         "reason": "",
         "phases": {},
     }
+    if shard:
+        plan["shard"] = shard
     try:
-        identity = cache_identity(root, bucket, recipe_platform)
+        identity = cache_identity(root, bucket, recipe_platform, shard=shard)
         validate_cache(cache_dir, identity, matched_key)
         changed_files = _changed_files(pr_files_dir, source_sha)
         test_files, mandatory = _bucket_files(root, bucket, recipe_platform, changed_files)
@@ -165,14 +186,28 @@ def select(
 
 
 def prepare(
-    plan: dict, cache_dir: Path, bucket: str, recipe_platform: str, source_sha: str
+    plan: dict, cache_dir: Path, bucket: str, recipe_platform: str, source_sha: str, shard: str = ""
 ) -> None:
-    """Validate the plan identity and write the distributed runner's selection files."""
+    """Validate the plan identity and write the distributed runner's selection files.
+
+    Args:
+        plan: A plan from :func:`select`.
+        cache_dir: Testmon cache directory whose ``.testmon-work`` receives the selections.
+        bucket: Recipe bucket the GPU job runs.
+        recipe_platform: Recipe platform the GPU job runs on.
+        source_sha: Commit the GPU job tests.
+        shard: Bucket shard the GPU job runs, or an empty string for an unsharded bucket.
+
+    Raises:
+        ValueError: If the plan is not a CPU selection for this commit, bucket, shard and
+            platform.
+    """
     if plan["schema"] != 1 or plan["mode"] != "selected":
         raise ValueError("no valid CPU-selected Testmon plan")
     if (
         plan["source_sha"] != source_sha
         or plan["bucket"] != bucket
+        or plan.get("shard", "") != shard
         or plan["platform"] != recipe_platform
     ):
         raise ValueError("Testmon plan does not match this checkout and bucket")
