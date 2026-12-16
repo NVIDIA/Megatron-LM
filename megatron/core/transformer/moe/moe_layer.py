@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import warnings
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
@@ -32,10 +34,7 @@ from megatron.core.transformer.moe.moe_layer_mixins import (
     TEPartialCaptureMoEMixin,
     maybe_skip_or_early_return_by_te_cuda_graph,
 )
-from megatron.core.transformer.moe.moe_utils import (
-    get_default_pg_collection,
-    router_input_grad_fanin,
-)
+from megatron.core.transformer.moe.moe_utils import get_default_pg_collection
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
@@ -267,6 +266,44 @@ def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> f
     return routed + shared
 
 
+def moe_fuse_input_grad_inactive_reasons(
+    config: TransformerConfig,
+    shared_experts: Optional[torch.nn.Module],
+    shared_experts_recompute: bool,
+    tp_size: int,
+) -> list:
+    """Why ``moe_fuse_input_grad`` saves no add in a MoE layer; empty if it saves one.
+
+    The option removes at most one ``[tokens, hidden]`` add per MoE layer. In backward the
+    dispatch tap reports first (read only), then the router gating GEMM (an owned buffer, which
+    makes the running sum writable), then the shared-expert fc1, which adds its input gradient
+    into the sum in its GEMM epilogue. So both the router and the shared-expert fc1 must join,
+    and the fc1 must be able to accumulate.
+    """
+    reasons = []
+    if (
+        config.cuda_graph_impl == "transformer_engine"
+        and CudaGraphModule.moe_router in config.cuda_graph_modules
+    ):
+        reasons.append("a transformer_engine CUDA graph of moe_router turns the fan-in off")
+        return reasons
+    if config.moe_input_jitter_eps is not None:
+        reasons.append("moe_input_jitter_eps gives the router another input tensor")
+    if config.moe_virtual_expert_load_balance:
+        reasons.append("moe_virtual_expert_load_balance gives the router another input tensor")
+    if shared_experts is None:
+        reasons.append("there are no shared experts")
+    elif config.moe_shared_expert_overlap:
+        reasons.append("moe_shared_expert_overlap runs the shared experts in the dispatcher")
+    elif shared_experts_recompute:
+        reasons.append("shared-expert recompute runs the shared experts in a checkpoint")
+    elif not getattr(getattr(shared_experts, "linear_fc1", None), "supports_grad_fanin", False):
+        reasons.append("the shared-expert linear_fc1 has no gradient fan-in support in this TE")
+    elif tp_size > 1:
+        reasons.append("TE does not accumulate into the sum for a column-parallel fc1 with TP > 1")
+    return reasons
+
+
 class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     """Mixture of Experts layer.
 
@@ -459,6 +496,22 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 assert self.token_dispatcher is not None
                 self.token_dispatcher.set_shared_experts(self.shared_experts)
 
+        if self.config.moe_fuse_input_grad:
+            reasons = moe_fuse_input_grad_inactive_reasons(
+                self.config,
+                self.shared_experts,
+                self.shared_experts_recompute,
+                utils.get_pg_size(self.tp_group),
+            )
+            if reasons:
+                warnings.warn(
+                    "moe_fuse_input_grad saves no work in this MoE layer: "
+                    + "; ".join(reasons)
+                    + ". It removes at most one [tokens, hidden] add per MoE layer, when the "
+                    "router gating GEMM and the shared-expert fc1 both join the fan-in and the "
+                    "fc1 adds into the sum in its GEMM epilogue."
+                )
+
         # Native expert modules remain the authoritative parameter, optimizer,
         # DDP, and checkpoint owners for every megakernel backend.
         self.megakernel_experts = None
@@ -637,7 +690,11 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             RouterReplay.replay_indices_for_call(
                 getattr(self.router, "router_replay", None), replay_topk_idx
             ),
-            router_input_grad_fanin(fanin),
+            (
+                self.router.input_grad_fanin_for_call(fanin)
+                if fanin is not None
+                else nullcontext()
+            ),
         ):
             probs, routing_map = apply_module(self.router)(
                 hidden_states,

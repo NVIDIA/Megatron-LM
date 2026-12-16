@@ -1,7 +1,9 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Tests for the gradient fan-in (moe_fuse_input_grad, fuse_attn_residual_grad)."""
+"""Tests for the gradient fan-in (moe_fuse_input_grad, fused_residual_rmsnorm)."""
 
+import types
+import warnings
 from unittest import mock
 
 import pytest
@@ -11,9 +13,11 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
 )
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.grad_fanin import GradFanIn, attach_grad_fanin, grad_fanin_tap
 from megatron.core.transformer.moe import moe_utils
-from megatron.core.transformer.moe.moe_utils import router_gating_linear, router_input_grad_fanin
+from megatron.core.transformer.moe.moe_layer import moe_fuse_input_grad_inactive_reasons
+from megatron.core.transformer.moe.moe_utils import router_gating_linear
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from tests.unit_tests.test_utilities import Utils
@@ -238,8 +242,7 @@ class TestSharedGradientRegression:
             outputs.append(_AccumulatingLinear.apply(x, weight * 2, fanin, accumulated_log))
         # Router gating GEMM on its torch.mm path (runs on CPU): dx = 3 * 2 = 6.
         with mock.patch.object(moe_utils, "te_general_gemm", None):
-            with router_input_grad_fanin(fanin):
-                outputs.append(router_gating_linear(x, weight, None, dtype))
+            outputs.append(router_gating_linear(x, weight, None, dtype, grad_fanin=fanin))
             # Created last, so the tap reports first. AddBackward gives the same gradient
             # tensor (all 3) to the tap and to z.
             outputs.append(grad_fanin_tap(x, fanin) + z)
@@ -267,8 +270,7 @@ class TestRetainedGraph:
             outputs.append(_AccumulatingLinear.apply(x, weights[0], fanin, log))
         else:
             outputs.append(x @ weights[0].t())
-        with router_input_grad_fanin(fanin):
-            outputs.append(router_gating_linear(x, weights[1], None, x.dtype))
+        outputs.append(router_gating_linear(x, weights[1], None, x.dtype, grad_fanin=fanin))
         branch = grad_fanin_tap(x, fanin) if fanin is not None else x
         outputs.append(branch * 3.0 + z)
         return outputs
@@ -317,17 +319,101 @@ class TestRetainedGraph:
             fanin.add_consumer()
 
 
+class TestPartialBackward:
+    """A backward pass that reaches only some consumers must not leave a stale round (CPU test)."""
+
+    @pytest.mark.skipif(
+        not hasattr(torch._C, "_current_graph_task_id"), reason="needs autograd graph task ids"
+    )
+    def test_round_spanning_two_backward_passes_raises(self):
+        torch.manual_seed(0)
+        x = torch.randn(4, 8, dtype=torch.float64, requires_grad=True)
+        w = torch.randn(3, 8, dtype=torch.float64, requires_grad=True)
+        fanin = GradFanIn(x)
+        gemm_out = _AccumulatingLinear.apply(x, w, fanin, [])
+        tap_out = grad_fanin_tap(x, fanin) * 2.0
+        # Reaches the GEMM consumer but not the tap: the round stays open.
+        torch.autograd.grad(
+            gemm_out, [w], torch.ones_like(gemm_out), retain_graph=True, allow_unused=True
+        )
+        with pytest.raises(RuntimeError, match="spans two backward passes"):
+            tap_out.backward(torch.ones_like(tap_out))
+
+
+def _moe_cfg(**overrides):
+    cfg = dict(
+        cuda_graph_impl="none",
+        cuda_graph_modules=[],
+        moe_input_jitter_eps=None,
+        moe_virtual_expert_load_balance=False,
+        moe_shared_expert_overlap=False,
+    )
+    cfg.update(overrides)
+    return types.SimpleNamespace(**cfg)
+
+
+def _shared_experts(supports_grad_fanin=True):
+    return types.SimpleNamespace(
+        linear_fc1=types.SimpleNamespace(supports_grad_fanin=supports_grad_fanin)
+    )
+
+
+class TestMoEFuseInputGradInactiveReasons:
+    """When moe_fuse_input_grad saves no add, MoELayer warns with these reasons (CPU test)."""
+
+    def test_no_reason_when_router_and_fc1_join(self):
+        assert moe_fuse_input_grad_inactive_reasons(_moe_cfg(), _shared_experts(), False, 1) == []
+
+    @pytest.mark.parametrize(
+        "cfg, shared_experts, recompute, tp_size, expected",
+        [
+            ({}, None, False, 1, "no shared experts"),
+            ({"moe_shared_expert_overlap": True}, "fc1", False, 1, "moe_shared_expert_overlap"),
+            ({}, "fc1", True, 1, "shared-expert recompute"),
+            ({}, "fc1-no-te", False, 1, "no gradient fan-in support"),
+            ({}, "fc1", False, 2, "TP > 1"),
+            ({"moe_input_jitter_eps": 0.01}, "fc1", False, 1, "moe_input_jitter_eps"),
+            (
+                {"moe_virtual_expert_load_balance": True},
+                "fc1",
+                False,
+                1,
+                "moe_virtual_expert_load_balance",
+            ),
+            (
+                {
+                    "cuda_graph_impl": "transformer_engine",
+                    "cuda_graph_modules": [CudaGraphModule.moe_router],
+                },
+                "fc1",
+                False,
+                1,
+                "CUDA graph of moe_router",
+            ),
+        ],
+    )
+    def test_reasons(self, cfg, shared_experts, recompute, tp_size, expected):
+        experts = {
+            None: None,
+            "fc1": _shared_experts(),
+            "fc1-no-te": _shared_experts(supports_grad_fanin=False),
+        }[shared_experts]
+        reasons = moe_fuse_input_grad_inactive_reasons(
+            _moe_cfg(**cfg), experts, recompute, tp_size
+        )
+        assert any(expected in reason for reason in reasons), reasons
+
+
 @requires_te
 class TestRouterGatingFanIn:
-    """The router gating input-gradient GEMM accumulates into the fan-in."""
+    """The router gating GEMM reports its input gradient to the fan-in as an owned buffer."""
 
     S, H, E = 256, 512, 64
 
     def _run(self, x, weight, dy_branch, dy_logits, router_dtype, fused):
         x = x.detach().requires_grad_()
         fanin = GradFanIn(x) if fused else None
-        with router_input_grad_fanin(fanin):
-            logits = router_gating_linear(x, weight, None, router_dtype)
+        logits = router_gating_linear(x, weight, None, router_dtype, grad_fanin=fanin)
         branch = grad_fanin_tap(x, fanin) if fused else x
         torch.autograd.backward([branch * 2.0, logits], [dy_branch, dy_logits.to(router_dtype)])
         return x.grad
@@ -346,38 +432,10 @@ class TestRouterGatingFanIn:
         with _FinishSpy() as spy:
             got = self._run(x, weight, dy_branch, dy_logits, router_dtype, fused=True)
         torch.testing.assert_close(weight.grad, ref_wgrad, rtol=0, atol=0)
-        # The tap reports first and its gradient is read only, so the GEMM does not accumulate
-        # in its epilogue; it adds the partial sum into its own output, the same bf16 add as
-        # autograd.
+        # The tap reports first and its gradient is read only; the router GEMM adds it into its
+        # own output, the same bf16 add as autograd.
         assert spy.calls == [(False, False), (False, True)]
         torch.testing.assert_close(got, ref, rtol=0, atol=0)
-
-    def test_second_gemm_accumulates_in_epilogue(self):
-        """After an owned contribution the sum is writable; the next GEMM accumulates."""
-        torch.manual_seed(0)
-        x = torch.randn(self.S, 2, self.H, device="cuda", dtype=torch.bfloat16)
-        weights = [
-            torch.randn(self.E, self.H, device="cuda", dtype=torch.bfloat16) for _ in range(2)
-        ]
-        dy_branch = torch.randn_like(x)
-        dy_logits = [torch.randn(self.S, 2, self.E, device="cuda", dtype=torch.bfloat16)] * 2
-
-        def run(fused):
-            inp = x.detach().requires_grad_()
-            fanin = GradFanIn(inp) if fused else None
-            with router_input_grad_fanin(fanin):
-                logits = [router_gating_linear(inp, w, None, torch.bfloat16) for w in weights]
-            branch = grad_fanin_tap(inp, fanin) if fused else inp
-            torch.autograd.backward([branch * 2.0] + logits, [dy_branch] + dy_logits)
-            return inp.grad
-
-        ref = run(fused=False)
-        with _FinishSpy() as spy:
-            got = run(fused=True)
-        # Tap (read only), second GEMM (owned output), first GEMM accumulates in its epilogue.
-        assert spy.calls == [(False, False), (False, False), (True, True)]
-        torch.testing.assert_close(got.float(), ref.float(), rtol=1.6e-2, atol=1e-2)
-        assert _rel_err(got, ref) < 4e-3
 
     def test_retained_graph_double_backward(self):
         """The router GEMM keeps its fan-in for a second backward pass over a retained graph."""
@@ -390,8 +448,7 @@ class TestRouterGatingFanIn:
         def run(fused):
             inp = x.detach().requires_grad_()
             fanin = GradFanIn(inp) if fused else None
-            with router_input_grad_fanin(fanin):
-                logits = router_gating_linear(inp, weight, None, torch.bfloat16)
+            logits = router_gating_linear(inp, weight, None, torch.bfloat16, grad_fanin=fanin)
             branch = grad_fanin_tap(inp, fanin) if fused else inp
             outputs, grads = [branch * 2.0, logits], [dy_branch, dy_logits]
             torch.autograd.backward(outputs, grads, retain_graph=True)
@@ -408,9 +465,18 @@ class TestRouterGatingFanIn:
         x = torch.randn(16, self.H, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         weight = torch.randn(self.E, self.H, device="cuda", dtype=torch.bfloat16)
         fanin = GradFanIn(x)
-        with router_input_grad_fanin(fanin):
-            router_gating_linear(x * 1.0, weight, None, torch.bfloat16)
+        router_gating_linear(x * 1.0, weight, None, torch.bfloat16, grad_fanin=fanin)
         assert fanin.num_consumers == 0
+
+
+def _without_attn_fanin(layer):
+    """Turn off the attention-input fan-in of a layer built with fused_residual_rmsnorm.
+
+    fused_residual_rmsnorm also changes the separate pre-MLP norm, so a reference layer for the
+    attention fan-in uses the same option and only hides TE support on the input projection.
+    """
+    layer.self_attention.grad_fanin_input_proj().supports_grad_fanin = False
+    return layer
 
 
 class _LayerHarness:
@@ -482,8 +548,10 @@ class TestTransformerLayerFanIn:
         )
         return TransformerLayer(config, submodules).cuda()
 
-    def _compare(self, fused_options, expect_unchanged_prefixes):
-        reference = self._build_layer()
+    def _compare(self, fused_options, expect_unchanged_prefixes, reference_options=None):
+        reference = self._build_layer(**(reference_options or {}))
+        if (reference_options or {}).get("fused_residual_rmsnorm"):
+            _without_attn_fanin(reference)
         fused = self._build_layer(**fused_options)
         fused.load_state_dict(reference.state_dict())
         with _FinishSpy() as spy:
@@ -506,22 +574,27 @@ class TestTransformerLayerFanIn:
         expected = 3 if TE_HAS_GRAD_FANIN else 2
         assert len(calls) == expected
         assert sum(returned for _, returned in calls) == 1
-        # The tap reports first and is read only. Only a third consumer (the shared-expert fc1
-        # or the router, whichever reports last) finds a writable sum and accumulates.
+        # The tap reports first and is read only, and the router adds it into its own output.
+        # Only the shared-expert fc1 (with TE fan-in support) then accumulates into the sum.
         assert any(accumulated for accumulated, _ in calls) == bool(TE_HAS_GRAD_FANIN), calls
 
     @requires_te_fanin
     def test_attn_residual_fanin(self):
         # Every parameter gradient is computed before the fused add: all bitwise equal.
-        calls = self._compare({"fuse_attn_residual_grad": True}, ("",))
+        calls = self._compare(
+            {"fused_residual_rmsnorm": True}, ("",), reference_options={"fused_residual_rmsnorm": True}
+        )
         # Residual tap first, then the fused-norm down projection adds it (rmsnorm_bwd_add).
         assert calls == [(False, False), (True, True)]
 
     def test_attn_residual_fanin_without_te_support_is_noop(self):
         if TE_HAS_GRAD_FANIN:
             pytest.skip("Transformer Engine supports gradient fan-in.")
-        reference = self._build_layer()
-        fused = self._build_layer(fuse_attn_residual_grad=True)
+        reference = _without_attn_fanin(self._build_layer(fused_residual_rmsnorm=True))
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fused = self._build_layer(fused_residual_rmsnorm=True)
+        assert any("fused_residual_rmsnorm has no effect" in str(w.message) for w in caught)
         fused.load_state_dict(reference.state_dict())
         (ref_out, ref_dx, ref_grads), (out, dx, grads) = _LayerHarness.run([reference, fused])
         torch.testing.assert_close(out, ref_out, rtol=0, atol=0)
@@ -563,8 +636,8 @@ class TestTransformerLayerFanIn:
         of plain autograd."""
         if not fake_te_support and not TE_HAS_GRAD_FANIN:
             pytest.skip("Transformer Engine without gradient fan-in support.")
-        reference = self._build_layer()
-        fused = self._build_layer(fuse_attn_residual_grad=True)
+        reference = _without_attn_fanin(self._build_layer(fused_residual_rmsnorm=True))
+        fused = self._build_layer(fused_residual_rmsnorm=True)
         fused.load_state_dict(reference.state_dict())
         down_proj = fused.self_attention.linear_qkv_down_proj
         if fake_te_support:
@@ -593,7 +666,7 @@ class TestTransformerLayerFanIn:
             torch.testing.assert_close(grads[name], ref_grad, rtol=0, atol=0, msg=name)
 
     def test_no_dangling_hooks_or_state(self):
-        layer = self._build_layer(fuse_attn_residual_grad=True, moe_fuse_input_grad=True)
+        layer = self._build_layer(fused_residual_rmsnorm=True, moe_fuse_input_grad=True)
         _LayerHarness.run([layer])
         down_proj = layer.self_attention.linear_qkv_down_proj
         assert len(down_proj._forward_pre_hooks) == 0
@@ -604,7 +677,7 @@ class TestTransformerLayerFanIn:
         assert "_grad_fanin" not in fc1.__dict__
 
     def test_eval_and_no_grad_skip_fanin(self):
-        layer = self._build_layer(fuse_attn_residual_grad=True, moe_fuse_input_grad=True)
+        layer = self._build_layer(fused_residual_rmsnorm=True, moe_fuse_input_grad=True)
         x = torch.randn(16, 2, 256, device="cuda", dtype=torch.bfloat16)
         mask = torch.ones((1, 1, 16, 16), dtype=bool, device="cuda")
         with torch.no_grad():
@@ -649,8 +722,8 @@ class TestDenseAttentionResidualFanIn:
 
     @requires_te_fanin
     def test_matches_unfused(self):
-        reference = self._build_layer()
-        fused = self._build_layer(fuse_attn_residual_grad=True)
+        reference = _without_attn_fanin(self._build_layer(fused_residual_rmsnorm=True))
+        fused = self._build_layer(fused_residual_rmsnorm=True)
         fused.load_state_dict(reference.state_dict())
         with _FinishSpy() as spy:
             (ref_out, ref_dx, ref_grads), (out, dx, grads) = _LayerHarness.run([reference, fused])

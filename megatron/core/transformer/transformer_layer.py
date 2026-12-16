@@ -476,6 +476,24 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             name=(name + ".self_attention") if name is not None else None,
         )
 
+        # fused_residual_rmsnorm with the input norm fused into the attention input projection:
+        # the residual gradient joins the projection's norm backward through a gradient fan-in,
+        # which needs Transformer Engine support for it.
+        if self.config.fused_residual_rmsnorm and isinstance(self.input_layernorm, IdentityOp):
+            get_input_proj = getattr(self.self_attention, "grad_fanin_input_proj", None)
+            input_proj = get_input_proj() if callable(get_input_proj) else None
+            if (
+                input_proj is not None
+                and getattr(input_proj, "layer_norm_weight", None) is not None
+                and not getattr(input_proj, "supports_grad_fanin", False)
+            ):
+                warnings.warn(
+                    "fused_residual_rmsnorm has no effect on the attention input: the input "
+                    "layernorm is fused into the attention input projection, and this "
+                    "Transformer Engine has no gradient fan-in support for it "
+                    "(supports_grad_fanin). The residual gradient is added separately."
+                )
+
         # [Module 3: BiasDropoutFusion]
         self.self_attn_bda = build_module(submodules.self_attn_bda)
 
@@ -1188,7 +1206,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
     @contextmanager
     def _attn_residual_grad_fanin(self, residual: Tensor):
-        """Gradient fan-in of the attention input for one attention call (``fuse_attn_residual_grad``).
+        """Gradient fan-in of the attention input for one attention call.
+
+        ``config.fused_residual_rmsnorm`` with the input layernorm fused into the attention.
 
         Use only on paths that run the local bias-dropout-add (``_apply_self_attn_bda_step``):
         the attention input feeds that residual add and, when the input layernorm is fused into
@@ -1200,7 +1220,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         right after the attention call.
         """
         if not (
-            self.config.fuse_attn_residual_grad
+            self.config.fused_residual_rmsnorm
             and self.training
             and torch.is_grad_enabled()
             and residual.requires_grad

@@ -1953,7 +1953,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
     def grad_fanin_input_proj(self) -> Optional[torch.nn.Module]:
         """Return the linear layer that can join the gradient fan-in of the attention input.
 
-        ``TransformerLayer`` uses it for ``config.fuse_attn_residual_grad``: the returned layer
+        ``TransformerLayer`` uses it for ``config.fused_residual_rmsnorm``: the returned layer
         must receive the attention input itself (the input norm fused into it) and be the only
         layer of this attention that does. ``None`` (the default) turns the fan-in off.
         """

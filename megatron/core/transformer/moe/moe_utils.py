@@ -1,6 +1,5 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import contextlib
 import inspect
 import math
 from typing import List, Optional, Tuple, Union
@@ -1742,28 +1741,6 @@ def apply_biased_logits(logits, std, layer_number=None):
     return RandomSTEShared.apply(logits, std, layer_number)
 
 
-# Gradient fan-in of the MoE layer input that the router gating GEMM joins (see
-# ``router_input_grad_fanin``).
-_ROUTER_INPUT_GRAD_FANIN: Optional[GradFanIn] = None
-
-
-@contextlib.contextmanager
-def router_input_grad_fanin(fanin: Optional[GradFanIn]):
-    """Let the router gating GEMMs run in this block join ``fanin``.
-
-    A gating GEMM joins only if its input is the fan-in's source tensor. Its input-gradient
-    GEMM then accumulates into the fan-in's running sum (``accumulate=True``) when the sum is
-    writable and the router dtype equals the input dtype. Otherwise it adds a read-only sum
-    into its own GEMM output, instead of autograd adding it into a new buffer.
-    """
-    global _ROUTER_INPUT_GRAD_FANIN
-    prev, _ROUTER_INPUT_GRAD_FANIN = _ROUTER_INPUT_GRAD_FANIN, fanin
-    try:
-        yield
-    finally:
-        _ROUTER_INPUT_GRAD_FANIN = prev
-
-
 class RouterGatingLinearFunction(torch.autograd.Function):
     """
     Autograd function for router gating linear.
@@ -1787,6 +1764,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
             bias (torch.Tensor): The bias tensor. Could be None.
             router_dtype (torch.dtype): The router dtype.
             grad_fanin (GradFanIn, optional): Gradient fan-in of ``inp`` this GEMM has joined.
+                Its input gradient is reported to the fan-in as an owned buffer.
 
         Returns:
             torch.Tensor: The output tensor.
@@ -1839,35 +1817,10 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         inp = inp.view(-1, inp_shape[-1])
         grad_output = grad_output.view(-1, grad_shape[-1])
 
-        accumulated = False
         if te_general_gemm is not None and ctx.router_dtype != torch.float64:
-            acc = grad_fanin.accum_target() if grad_fanin is not None else None
-            if (
-                acc is not None
-                and ctx.router_dtype == ctx.input_dtype
-                and acc.dtype == ctx.input_dtype
-                and acc.is_contiguous()
-                and acc.numel() == inp.numel()
-            ):
-                # Add dx into the fan-in's running sum in the GEMM epilogue.
-                grad_input = te_general_gemm(
-                    weight.to(ctx.router_dtype),
-                    grad_output,
-                    ctx.router_dtype,
-                    layout="NN",
-                    out=acc.view(-1, inp_shape[-1]),
-                    grad=True,
-                    accumulate=True,
-                )[0]
-                accumulated = True
-            else:
-                grad_input = te_general_gemm(
-                    weight.to(ctx.router_dtype),
-                    grad_output,
-                    ctx.router_dtype,
-                    layout="NN",
-                    grad=True,
-                )[0]
+            grad_input = te_general_gemm(
+                weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
+            )[0]
             grad_weight = te_general_gemm(
                 inp.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NT", grad=True
             )
@@ -1880,9 +1833,12 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
         grad_input = grad_input.view(*inp_shape)
         if grad_fanin is not None:
-            # Without accumulation, grad_input is the new output of the GEMM above (or a cast
-            # or view of it) that nothing else references, so the fan-in may write into it.
-            grad_input = grad_fanin.finish(grad_input, accumulated=accumulated, owned=True)
+            # grad_input is the new output of the GEMM above (or a cast or view of it) that
+            # nothing else references, so the fan-in may write into it. In a MoE layer the
+            # router reports after the dispatch tap and before the shared-expert fc1, so it
+            # adds the read-only tap gradient into this buffer, which makes the running sum
+            # writable for the fc1 input-gradient GEMM.
+            grad_input = grad_fanin.finish(grad_input, accumulated=False, owned=True)
         return grad_input, grad_weight, grad_bias, None, None
 
 
@@ -1894,7 +1850,11 @@ for these backends; HybridEP's int16 indices keep the full-width probs."""
 
 
 def router_gating_linear(
-    inp: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], router_dtype: torch.dtype
+    inp: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    router_dtype: torch.dtype,
+    grad_fanin: Optional[GradFanIn] = None,
 ) -> torch.Tensor:
     """
     Customized linear layer for router gating.
@@ -1906,11 +1866,13 @@ def router_gating_linear(
         weight (torch.Tensor): The weight tensor.
         bias (torch.Tensor): The bias tensor. Could be None.
         router_dtype (torch.dtype): The router dtype.
+        grad_fanin (GradFanIn, optional): Gradient fan-in of the MoE layer input
+            (``config.moe_fuse_input_grad``). The GEMM joins it only if ``inp`` is the fan-in's
+            source tensor.
 
     Returns:
         torch.Tensor: The output tensor.
     """
-    grad_fanin = _ROUTER_INPUT_GRAD_FANIN
     if (
         grad_fanin is not None
         and torch.is_grad_enabled()

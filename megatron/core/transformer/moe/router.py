@@ -2,7 +2,7 @@
 
 import logging
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Optional, Sequence, Union
 
@@ -17,6 +17,7 @@ from megatron.core.tensor_observation import is_observing_tensor, observe_tensor
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
     is_batch_invariant_mode_enabled,
 )
+from megatron.core.transformer.grad_fanin import GradFanIn
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP_DENSE_ROUTING
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
@@ -113,7 +114,23 @@ class Router(ABC, MegatronModule):
         # If calculate per token loss, we need to scale up moe aux loss by the number of tokens.
         # So we need to know if the model is configured to calculate per token loss.
         self.calculate_per_token_loss = self.config.calculate_per_token_loss
+        # Gradient fan-in of the MoE layer input for the current forward call
+        # (config.moe_fuse_input_grad). MoELayer.route sets it around the router call.
+        self.input_grad_fanin: Optional[GradFanIn] = None
         self.reset_parameters()
+
+    @contextmanager
+    def input_grad_fanin_for_call(self, fanin: Optional[GradFanIn]):
+        """Let the gating GEMM of the router calls in this block join ``fanin``.
+
+        The gating GEMM joins only if its input is the fan-in's source tensor (see
+        ``router_gating_linear``).
+        """
+        prev, self.input_grad_fanin = self.input_grad_fanin, fanin
+        try:
+            yield
+        finally:
+            self.input_grad_fanin = prev
 
     def reset_parameters(self):
         """Reset the router parameters."""
@@ -148,7 +165,9 @@ class Router(ABC, MegatronModule):
             router_dtype = torch.float32
         elif self.config.moe_router_dtype == 'fp64':
             router_dtype = torch.float64
-        logits = router_gating_linear(input, self.weight, self.bias, router_dtype)
+        logits = router_gating_linear(
+            input, self.weight, self.bias, router_dtype, grad_fanin=self.input_grad_fanin
+        )
         return logits
 
     @abstractmethod

@@ -24,6 +24,10 @@ Engine modules that advertise ``supports_grad_fanin``):
 * A backward pass over a retained graph (``retain_graph=True``) reaches the consumers again.
   Each complete set of :meth:`finish` calls is one round; the next call starts a new round
   with an empty running sum. No consumer can join after the first backward round started.
+* All contributions of one round must come from one backward pass (autograd graph task). A
+  backward that reaches only some consumers (for example ``torch.autograd.grad`` over part of
+  the graph) would leave the round open, and a later backward would finish it with stale
+  contributions; :meth:`finish` raises instead.
 
 The fan-in writes in place only into buffers it owns: an ``accumulated`` or ``owned``
 contribution. Every other contribution is read only, because autograd can give the same
@@ -36,6 +40,12 @@ import weakref
 from typing import Optional
 
 import torch
+
+
+def _current_graph_task_id() -> int:
+    """Id of the running backward pass (autograd graph task); -1 outside backward."""
+    get_id = getattr(torch._C, "_current_graph_task_id", None)
+    return get_id() if get_id is not None else -1
 
 
 class GradFanIn:
@@ -54,6 +64,7 @@ class GradFanIn:
         self._backward_started = False
         self._acc: Optional[torch.Tensor] = None
         self._acc_writable = False
+        self._round_task = -1
 
     def matches(self, tensor: torch.Tensor) -> bool:
         """True if ``tensor`` is the source tensor and the fan-in still accepts consumers."""
@@ -93,6 +104,17 @@ class GradFanIn:
             The summed gradient for the last consumer of the round, ``None`` for all others.
         """
         self._backward_started = True
+        task = _current_graph_task_id()
+        if self.num_finished == 0:
+            self._round_task = task
+        elif task != self._round_task:
+            raise RuntimeError(
+                "Gradient fan-in: one round of contributions spans two backward passes (graph "
+                f"tasks {self._round_task} and {task}). A backward pass reached only some "
+                "consumers of the fan-in, for example torch.autograd.grad over part of the "
+                "graph; its sum would be wrong. Run backward over all consumers, or disable "
+                "the gradient fan-in option (moe_fuse_input_grad / fused_residual_rmsnorm)."
+            )
         if grad is not None:
             writable = accumulated or owned
             if accumulated or self._acc is None:
