@@ -5,9 +5,8 @@
 """Dataset-only contracts for pipelines outside the indexed GPT dataset builder."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase, ProcessorMixin
@@ -84,25 +83,3 @@ class CustomDatasetConfig(ABC):
         Called during run finalization before dataset.finalize(). Only adjust
         preparation settings; do not build data or rewrite existing artifacts.
         """
-
-    @abstractmethod
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Build train, validation and test datasets (or external loaders)."""
-
-
-# Dataset packages register their provider when their configs are imported.
-DATASET_PROVIDERS: dict[type, Callable] = {}
-
-
-def get_dataset_provider(dataset_config: object, *, for_pretrain: bool = False) -> Callable | None:
-    """Find the first registered provider. Recipes may supply their own build_datasets instead."""
-    for cls, provider in DATASET_PROVIDERS.items():
-        if isinstance(dataset_config, cls):
-            if for_pretrain and isinstance(dataset_config, CustomDatasetConfig):
-                build = getattr(dataset_config.build_datasets, "__func__", None)
-                if build is not getattr(cls, "build_datasets", None):
-                    return None
-            return provider
-    if for_pretrain:
-        return None
-    raise KeyError(type(dataset_config))

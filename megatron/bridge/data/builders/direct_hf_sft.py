@@ -117,12 +117,6 @@ class DirectHFSFTDatasetConfig(SFTDatasetConfig):
     in_batch_packing_pad_to_multiple_of: int = 1
     lazy_examples: bool = False
 
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Build this dataset family's native splits when invoked directly."""
-        return direct_hf_sft_train_valid_test_datasets_provider(
-            context.sample_counts, self, native_context=context
-        )
-
     def validate(self) -> None:
         """Validate declarative source and dataset settings."""
         if self.seq_length <= 0:

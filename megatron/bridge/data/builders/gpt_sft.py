@@ -304,12 +304,6 @@ class GPTSFTDatasetConfig(SFTDatasetConfig):
         """Whether the built datasets yield the per-sample dicts global-batch packing consumes."""
         return self.enable_global_batch_packing
 
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Build this dataset family's native splits when invoked directly."""
-        return gpt_sft_train_valid_test_datasets_provider(
-            context.sample_counts, self, native_context=context
-        )
-
     def validate(self) -> None:
         """Validate source selection and text-only SFT settings."""
         if self.offline_packing_specs is not None:

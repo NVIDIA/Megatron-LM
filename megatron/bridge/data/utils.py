@@ -14,9 +14,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any
+from collections.abc import Callable
 
-from megatron.bridge.data.base import DatasetBuildContext, DatasetProvider
 from megatron.bridge.data.builders.direct_hf_sft import (
     DirectHFSFTDatasetConfig,
     direct_hf_sft_train_valid_test_datasets_provider,
@@ -43,9 +42,6 @@ from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, Moc
 from megatron.core.datasets.gpt_fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase as MegatronTokenizer
-from megatron.training.datasets.base import DATASET_PROVIDERS
-from megatron.training.datasets.base import get_dataset_provider as get_dataset_provider
 from megatron.training.utils import print_rank_0
 
 
@@ -106,29 +102,22 @@ def pretrain_train_valid_test_datasets_provider(
     return train_ds, valid_ds, test_ds
 
 
-def _custom_dataset_provider(
-    train_val_test_num_samples: list[int],
-    config: DatasetProvider,
-    tokenizer: MegatronTokenizer | None = None,
-    pg_collection: ProcessGroupCollection | None = None,
-    *,
-    native_context: DatasetBuildContext | None = None,
-) -> tuple[Any | None, Any | None, Any | None]:
-    context = native_context or DatasetBuildContext(
-        *train_val_test_num_samples, tokenizer=tokenizer, pg_collection=pg_collection
-    )
-    return config.build_datasets(context)
+DATASET_PROVIDERS: dict[type, Callable] = {
+    GPTDatasetConfig: pretrain_train_valid_test_datasets_provider,
+    GPTFIMDatasetConfig: pretrain_train_valid_test_datasets_provider,
+    GPTSFTDatasetConfig: gpt_sft_train_valid_test_datasets_provider,
+    DirectHFSFTDatasetConfig: direct_hf_sft_train_valid_test_datasets_provider,
+    EnergonDatasetConfig: energon_train_valid_test_datasets_provider,
+    MockVLMSFTDatasetConfig: mock_vlm_sft_train_valid_test_datasets_provider,
+    MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
+}
 
 
-DATASET_PROVIDERS.update(
-    {
-        GPTDatasetConfig: pretrain_train_valid_test_datasets_provider,
-        GPTFIMDatasetConfig: pretrain_train_valid_test_datasets_provider,
-        GPTSFTDatasetConfig: gpt_sft_train_valid_test_datasets_provider,
-        DirectHFSFTDatasetConfig: direct_hf_sft_train_valid_test_datasets_provider,
-        EnergonDatasetConfig: energon_train_valid_test_datasets_provider,
-        MockVLMSFTDatasetConfig: mock_vlm_sft_train_valid_test_datasets_provider,
-        MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
-        DatasetProvider: _custom_dataset_provider,
-    }
-)
+def get_dataset_provider(dataset_config: object) -> Callable:
+    """Return the registered provider, including for subclasses of a registered config."""
+    if type(dataset_config) in DATASET_PROVIDERS:
+        return DATASET_PROVIDERS[type(dataset_config)]
+    for cls, provider in DATASET_PROVIDERS.items():
+        if isinstance(dataset_config, cls):
+            return provider
+    raise KeyError(type(dataset_config))

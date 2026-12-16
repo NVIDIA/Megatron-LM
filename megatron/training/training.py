@@ -1421,6 +1421,7 @@ def pretrain(
     tensor_metric_observer: _TensorMetricObserverCallback | None = None,
     *,
     build_tokenizer: bool = True,
+    dataset_rank_predicate: Callable[..., bool] | None = None,
     next_train_iterator: Optional[Callable[[int, Any], Any]] = None,
     run_eval: Optional[Callable[..., None]] = None,
     run_train_loop_without_updates: bool = False,
@@ -1440,6 +1441,8 @@ def pretrain(
             May be None when a caller-provided `next_train_iterator` supplies the training data;
             validation and test data are then absent too (a caller-supplied `run_eval` may still
             evaluate), and --train-full-dataset (which samples the provider) raises.
+        dataset_rank_predicate: For config-driven recipes, selects the ranks that consume data.
+            The loop supplies the registered provider with finalized settings and runtime services.
         model_provider: a function that returns a vanilla version of the
             model. By vanilla we mean a simple model on cpu with no fp16 or ddp.
         model_type: an enum that specifies the type of model being trained.
@@ -1491,6 +1494,8 @@ def pretrain(
     _STARTUP_TIMESTAMPS['pretrain_entry'] = time.time()
 
     cfg_container.validate()
+    if dataset_rank_predicate is not None:
+        recipe_dataset_type = type(cfg_container.data.dataset)
 
     callback_manager = normalize_callbacks(callbacks)
 
@@ -1835,6 +1840,15 @@ def pretrain(
     callback_manager.callback_context.optimizer = optimizer
     callback_manager.callback_context.scheduler = opt_param_scheduler
     callback_manager.trigger("on_data_init_start")
+    if dataset_rank_predicate is not None:
+        from megatron.training.datasets.providers import bind_recipe_dataset_provider
+
+        train_valid_test_dataset_provider = bind_recipe_dataset_provider(
+            train_valid_test_dataset_provider,
+            recipe_dataset_type,
+            cfg_container.data,
+            dataset_rank_predicate,
+        )
 
     # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
     dataloader_state_groups = _dataloader_state_groups(model)

@@ -99,8 +99,14 @@ def build_gpt_datasets(
     from megatron.training.datasets.base import CustomDatasetConfig
 
     if isinstance(data_config.dataset, CustomDatasetConfig):
-        return build_custom_datasets(
-            train_val_test_num_samples, vp_stage, data_config=data_config, built_on_rank=built_on_rank
+        from megatron.bridge.data.utils import get_dataset_provider
+
+        return call_dataset_provider(
+            train_val_test_num_samples,
+            vp_stage,
+            provider=get_dataset_provider(data_config.dataset),
+            data_config=data_config,
+            built_on_rank=built_on_rank,
         )
     dataset_type, config, is_packed_sequence = data_config.builder_inputs()
 
@@ -118,27 +124,33 @@ def build_gpt_datasets(
     return train_ds, valid_ds, test_ds
 
 
-def build_custom_datasets(
+def bind_recipe_dataset_provider(provider, selected_type, data_config, built_on_rank):
+    """Supply runtime inputs after startup callbacks have finalized the dataset selection."""
+    if type(data_config.dataset) is not selected_type:
+        # A startup callback replaced the dataset. Resolve the new family at build time.
+        provider = build_gpt_datasets
+    elif provider is not build_gpt_datasets:
+        provider = partial(call_dataset_provider, provider=provider)
+    provider = partial(provider, data_config=data_config, built_on_rank=built_on_rank)
+    provider.is_distributed = True
+    return provider
+
+
+def call_dataset_provider(
     train_val_test_num_samples,
     vp_stage=None,
     *,
     data_config,
     built_on_rank,
-    provider=None,
-    selected_build=None,
+    provider,
 ):
     """Adapt a custom provider to the training loop's sample counts and virtual pipeline stage."""
     from megatron.core.datasets.utils import Split
     from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
+    from megatron.training.datasets.base import DatasetBuildContext
     from megatron.training.global_vars import get_run_config, get_tokenizer
 
     dataset = data_config.dataset
-    if not isinstance(dataset, CustomDatasetConfig):
-        # A data-init callback may switch the recipe back to an indexed dataset.
-        return build_gpt_datasets(
-            train_val_test_num_samples, vp_stage, data_config=data_config, built_on_rank=built_on_rank
-        )
     # Source materialization contains collectives: every rank must enter the builder.
     context = DatasetBuildContext(
         *train_val_test_num_samples,
@@ -151,11 +163,7 @@ def build_custom_datasets(
             else None
         ),
     )
-    # A replacement dataset or builder installed by on_data_init_start takes precedence.
-    if provider is None or dataset.build_datasets != selected_build:
-        datasets = dataset.build_datasets(context)
-    else:
-        datasets = provider(context.sample_counts, dataset, native_context=context)
+    datasets = provider(context.sample_counts, dataset, native_context=context)
     if data_config.dataloader.dataloader_type == "external":
         # External VLM loaders own their rank layout. vlm_step consumes a batch
         # on every model-parallel rank; GPT's TP0-only broadcast rule does not apply.

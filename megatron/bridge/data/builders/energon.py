@@ -207,12 +207,6 @@ class EnergonDatasetConfig(SFTDatasetConfig):
         self.validate()
         self.task_encoder.validate_dataset(self)
 
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Build this dataset family's native splits when invoked directly."""
-        return energon_train_valid_test_datasets_provider(
-            context.sample_counts, self, native_context=context
-        )
-
 
 def build_energon_task_encoder(
     config: EnergonDatasetConfig, *, collate_fn: Callable[..., dict[str, Any]] | None = None

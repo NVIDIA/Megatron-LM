@@ -8,9 +8,8 @@ from functools import partial
 from megatron.core.enums import ModelType
 from megatron.training.callbacks import Callback, CallbackManager
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.datasets.base import CustomDatasetConfig, get_dataset_provider
+from megatron.training.datasets.base import CustomDatasetConfig
 from megatron.training.datasets.providers import (
-    build_custom_datasets,
     build_gpt_datasets,
     is_dataset_built_on_rank,
 )
@@ -75,16 +74,16 @@ def pretrain(
     built_on_rank = _built_on_every_rank if step is vlm_step else is_dataset_built_on_rank
     dataset = config.data.dataset
     if isinstance(dataset, CustomDatasetConfig):
-        provider = partial(
-            build_custom_datasets,
-            data_config=config.data,
-            built_on_rank=built_on_rank,
-            provider=get_dataset_provider(dataset, for_pretrain=True),
-            selected_build=dataset.build_datasets,
-        )
+        from megatron.bridge.data.utils import get_dataset_provider
+
+        provider = get_dataset_provider(dataset)
     else:
-        provider = partial(build_gpt_datasets, data_config=config.data, built_on_rank=built_on_rank)
-    provider.is_distributed = True
+        provider = build_gpt_datasets
     pretrain_loop(
-        config, provider, ModelType.encoder_or_decoder, forward_step_func, callbacks=callbacks
+        config,
+        provider,
+        ModelType.encoder_or_decoder,
+        forward_step_func,
+        callbacks=callbacks,
+        dataset_rank_predicate=built_on_rank,
     )

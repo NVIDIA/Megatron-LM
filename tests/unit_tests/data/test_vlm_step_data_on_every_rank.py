@@ -82,15 +82,19 @@ def test_pretrain_builds_gpt_data_on_every_rank_for_the_vlm_step(
     monkeypatch.setattr(vlm_step, "get_timers", lambda: Timers(0, "minmax"))
     providers = []
     monkeypatch.setattr(
-        api, "pretrain_loop", lambda config, provider, *args, **kwargs: providers.append(provider)
+        api,
+        "pretrain_loop",
+        lambda config, provider, *args, **kwargs: providers.append(
+            (provider, kwargs["dataset_rank_predicate"])
+        ),
     )
 
     # pretrain registers the run config itself.
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
     api.pretrain(run_config, forward_step)
-    (provider,) = providers
+    ((provider, built_on_rank),) = providers
     # Every rank calls the provider, as the training loop does.
-    train, _, _ = provider((8, 0, 0))
+    train, _, _ = provider((8, 0, 0), data_config=run_config.data, built_on_rank=built_on_rank)
     first, last = mpu.is_pipeline_first_stage(), mpu.is_pipeline_last_stage()
     built = every_rank or (mpu.get_tensor_model_parallel_rank() == 0 and (first or last))
     assert (train is not None) is built
