@@ -256,13 +256,17 @@ def resolve_checkpoint_load_dir(
 ) -> tuple[Optional[str], bool]:
     """Choose the persistent load root and report whether the pretrained fallback was selected.
 
-    Explicit ``load_dir`` overrides the run's directory, including ``None``. Keep this decision
-    shared by weight loading and early ModelOpt restoration; neither writes the run's policy.
+    Explicit ``load_dir`` overrides the run's directory, including ``None``. An explicit
+    ``checkpoint.ckpt_step`` with a non-empty ``load_dir`` disables the pretrained fallback so a
+    missing tracker cannot silently redirect a requested resume step to finetuning. Keep this
+    decision shared by weight loading and early ModelOpt restoration; neither writes the run's
+    policy.
     """
     if load_dir is _UNSET:
         load_dir = checkpoint.load
     pretrained_dir = checkpoint.pretrained_checkpoint
-    if pretrained_dir is not None and not checkpoint_exists(load_dir):
+    allow_pretrained_fallback = not load_dir or checkpoint.ckpt_step is None
+    if pretrained_dir is not None and allow_pretrained_fallback and not checkpoint_exists(load_dir):
         if not checkpoint_exists(pretrained_dir):
             raise FileNotFoundError('No checkpoint found in load directory or pretrained directory')
         return pretrained_dir, True
@@ -272,25 +276,25 @@ def resolve_checkpoint_load_dir(
 def _resolve_load_iteration(
     load_dir: Optional[str], *, ckpt_step: Optional[int] = None
 ) -> tuple[int, bool, str]:
-    """The iteration and release flag a load directory points at: ``latest_train_state.pt`` when
-    present (the authoritative tracker since the train state owns the resume facts), the legacy
-    ``latest_checkpointed_iteration.txt`` otherwise; ``(-1, False, ...)`` when neither exists. The
-    third item names the legacy tracker, for the message of a missing checkpoint. An explicit
-    ``ckpt_step`` overrides the tracked iteration."""
-    iteration, release = -1, False
-    tracker_filename = 'because load directory is not defined'
-    if load_dir is not None:
-        latest_state_filename = get_checkpoint_train_state_filename(load_dir, prefix="latest")
-        if file_exists(latest_state_filename):
-            latest_ckpt_state = read_train_state(latest_state_filename)
-            iteration, release = latest_ckpt_state.iteration, latest_ckpt_state.release
-        else:
-            tracker_filename = get_checkpoint_tracker_filename(load_dir)
-            if maybe_msc.os.path.isfile(tracker_filename):
-                iteration, release = read_metadata(tracker_filename)
-    if ckpt_step:
-        iteration = ckpt_step
-    return iteration, release, tracker_filename
+    """The iteration and release flag a load directory points at: an explicit ``ckpt_step``
+    (which clears ``release`` and skips reading any tracker), ``latest_train_state.pt`` when
+    present (the authoritative tracker since the train state owns the resume facts), or the legacy
+    ``latest_checkpointed_iteration.txt`` otherwise; ``(-1, False, ...)`` when ``load_dir`` is
+    ``None`` or no tracker exists. The third item names the legacy tracker, for the message of a
+    missing checkpoint."""
+    if not load_dir:
+        return -1, False, 'because load directory is not defined'
+    tracker_filename = get_checkpoint_tracker_filename(load_dir)
+    if ckpt_step is not None:
+        return ckpt_step, False, tracker_filename
+    latest_state_filename = get_checkpoint_train_state_filename(load_dir, prefix="latest")
+    if file_exists(latest_state_filename):
+        latest_ckpt_state = read_train_state(latest_state_filename)
+        return latest_ckpt_state.iteration, latest_ckpt_state.release, tracker_filename
+    if maybe_msc.os.path.isfile(tracker_filename):
+        iteration, release = read_metadata(tracker_filename)
+        return iteration, release, tracker_filename
+    return -1, False, tracker_filename
 
 
 def get_load_checkpoint_path(load_dir: str, checkpoint: CheckpointConfig) -> str:
@@ -540,7 +544,7 @@ def get_checkpoint_tracker_filename(checkpoints_path):
 
 def checkpoint_exists(checkpoints_path):
     """Return whether a persistent root has a train-state or legacy text tracker."""
-    if checkpoints_path is None:
+    if not checkpoints_path:
         return False
     return file_exists(
         get_checkpoint_train_state_filename(checkpoints_path, prefix="latest")
@@ -2419,11 +2423,16 @@ def _load_base_checkpoint(
     # Try to load non-persistent checkpoint first
     non_persistent_global_dir = (
         checkpoint.non_persistent_global_ckpt_dir
-        if checkpoint.non_persistent_global_ckpt_dir or load_dir is None
+        if checkpoint.non_persistent_global_ckpt_dir or not load_dir
         else os.path.join(load_dir, _NON_PERSISTENT_CKPT_SUBDIR)
     )
-    non_persistent_iteration = _get_non_persistent_iteration(
-        non_persistent_global_dir, checkpoint, checkpointing_context
+    # Explicit --ckpt-step targets a persistent iteration; skip non-persistent discovery.
+    non_persistent_iteration = (
+        _get_non_persistent_iteration(
+            non_persistent_global_dir, checkpoint, checkpointing_context
+        )
+        if checkpoint.ckpt_step is None
+        else -1
     )
     iteration, release, tracker_filename = _resolve_load_iteration(
         load_dir, ckpt_step=checkpoint.ckpt_step
@@ -2670,12 +2679,14 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
     """
     load_dir = getattr(args, load_arg)
 
-    if load_dir is None:
+    if not load_dir:
         print_rank_0('No load directory specified, using provided arguments.')
         return args
 
     # Parse time: no run config is registered yet, the load policy comes from the arguments.
     checkpoint = checkpoint_config_from_args(args)
+    if load_arg == 'pretrained_checkpoint' and getattr(args, 'load', None):
+        checkpoint = replace(checkpoint, ckpt_step=None)
     state_dict, checkpoint_name, release, ckpt_type = _load_base_checkpoint(
         load_dir, args, rank0=True, checkpointing_context=checkpointing_context,
         checkpoint=checkpoint,

@@ -141,6 +141,7 @@ def load_reference_state_dict(
         load_dir=None,
         finetune=True,
         load_optim=False,
+        ckpt_step=None,
     )
     ref_state_dict = {
         k: (v.cpu() if v is not None else v) for k, v in model[0].state_dict().items()

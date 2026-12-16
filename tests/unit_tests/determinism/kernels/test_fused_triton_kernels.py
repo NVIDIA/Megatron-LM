@@ -68,6 +68,7 @@ except ImportError:
 try:
     from megatron.core.fusions import fused_mla_yarn_rope_apply as fused_mla_rope_module
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
+        fused_mla_rope_concat,
         fused_mla_rope_inplace,
         fused_mla_rope_kv_split,
         fused_mla_rope_kv_split_emb_grad,
@@ -75,8 +76,8 @@ try:
     )
 except ImportError:
     fused_mla_rope_module = None
-    fused_mla_rope_inplace = fused_mla_rope_kv_split = fused_mla_rope_out_of_place = None
-    fused_mla_rope_kv_split_emb_grad = None
+    fused_mla_rope_concat = fused_mla_rope_inplace = fused_mla_rope_kv_split = None
+    fused_mla_rope_kv_split_emb_grad = fused_mla_rope_out_of_place = None
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and HAVE_TRITON), reason="needs a GPU and Triton"
@@ -544,6 +545,34 @@ def test_fused_mla_rope_kv_split_replays_fwd_bwd(layout, heads):
     assert_replays_bit_exact(
         run, (kv, k_pos_emb), replays=3, what=f"fused_mla_rope_kv_split[{layout}]"
     )
+
+
+@pytest.mark.skipif(fused_mla_rope_concat is None, reason="fused MLA RoPE unavailable")
+@pytest.mark.parametrize("layout", ["sbhd", "thd"])
+@pytest.mark.parametrize("heads", [32, 12])
+def test_fused_mla_rope_concat_replays_fwd_bwd(layout, heads):
+    seeded()
+    nope_dim, emb_dim = 128, 64
+    dtype = torch.bfloat16
+    if layout == "sbhd":
+        seqlen, batch = 2048, 2
+        cu_seqlens = None
+        nope = torch.randn(seqlen, batch, heads, nope_dim, device="cuda", dtype=dtype)
+        rope = torch.randn(seqlen, batch, heads, emb_dim, device="cuda", dtype=dtype)
+    else:
+        bounds = [0, 1000, 1500, 2048, 4096]
+        seqlen = max(b - a for a, b in zip(bounds, bounds[1:]))
+        cu_seqlens = torch.tensor(bounds, dtype=torch.int32, device="cuda")
+        nope = torch.randn(bounds[-1], heads, nope_dim, device="cuda", dtype=dtype)
+        rope = torch.randn(bounds[-1], heads, emb_dim, device="cuda", dtype=dtype)
+    cos, sin = _yarn_cos_sin(emb_dim, seqlen, dtype)
+    nope.requires_grad_(True)
+    rope.requires_grad_(True)
+
+    def run(nope, rope):
+        return fused_mla_rope_concat(nope, rope, cos, sin, cu_seqlens=cu_seqlens)
+
+    assert_replays_bit_exact(run, (nope, rope), replays=3, what=f"fused_mla_rope_concat[{layout}]")
 
 
 @pytest.mark.skipif(fused_mla_rope_kv_split is None, reason="fused MLA RoPE unavailable")
