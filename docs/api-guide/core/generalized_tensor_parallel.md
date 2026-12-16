@@ -85,7 +85,7 @@ Low-precision tensor primitives (FP8 / MXFP8 / NVFP4) stay in TransformerEngine.
       - [How the chain supports it](#how-the-chain-supports-it)
       - [Configuration traps](#configuration-traps)
     - [3.6 CUDA graph integration](#36-cuda-graph-integration)
-      - [Full-iteration collective dispatch](#full-iteration-collective-dispatch)
+      - [Direct GTP-stream collective dispatch](#direct-gtp-stream-collective-dispatch)
       - [Cross-graph backward reduce-scatter overlap](#cross-graph-backward-reduce-scatter-overlap)
     - [3.7 Per-parameter alignment padding](#37-per-parameter-alignment-padding)
       - [Where padding lands](#where-padding-lands)
@@ -947,9 +947,9 @@ Link tables are logged from the first backward all-gather — the earliest point
 
 ### 3.6 CUDA graph integration
 
-GTP supports both **full-iteration CUDA graphs** and **local/partial CUDA graphs**. The common integration keeps graph and eager chains separate, builds lazy prefetch links during warmup, tracks the side streams each capture uses, and preserves stable addresses for captured communication buffers. Full-iteration capture has no boundary between individual layer graphs. Local capture divides the model into independently replayed graph runners, so communication at a runner boundary requires an explicit completion protocol. The features below describe CUDA-graph-specific GTP optimizations and the ownership rules required to make them safe.
+GTP supports both **full-iteration CUDA graphs** and **local/partial CUDA graphs**. The common integration keeps graph and eager chains separate, builds lazy prefetch links during warmup, tracks the side streams each capture uses, and preserves stable addresses for captured communication buffers. Full-iteration capture has no boundary between individual layer graphs. Local capture divides the model into independently replayed graph runners, so communication at a runner boundary requires an explicit completion protocol. The sections below describe the unified direct-stream collective dispatch used across all modes and the local-graph ownership rules required for cross-graph backward overlap.
 
-#### Full-iteration collective dispatch
+#### Direct GTP-stream collective dispatch
 
 Repeated GTP-to-NCCL stream handoffs add unnecessary synchronization and can
 create dense dependencies during CUDA graph capture. Both weight all-gathers

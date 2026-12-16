@@ -2526,10 +2526,10 @@ class GTPShardedParam(torch.nn.Parameter):
     def _wait_reduce_scatter(self, finalize_grad=False) -> bool:
         """Wait on this weight's in-flight wgrad reduce-scatter, optionally accumulating it.
 
-        Enters the rs_stream context so handle.wait() + rs_event.record() land on rs_stream
-        (mirrors _wait_param_gather). With finalize_grad=True, main_grad.add_ also runs on
-        rs_stream right after the NCCL RS — starts during AG drain, not after, avoiding
-        SM-saturation that blocks cross-graph overlap.
+        Ordinary RS already records ring-slot readiness and rs_event at issue time; this enters
+        rs_stream so deferred FP32-accum handle.wait() + rs_event.record() (and main_grad.add_
+        when finalize_grad=True) land on rs_stream right after the NCCL RS — starting during AG
+        drain rather than after, avoiding SM-saturation that blocks cross-graph overlap.
 
         Returns:
             True if this weight had a reduce-scatter in flight and it was waited on, False if
@@ -2725,11 +2725,10 @@ class GTPShardedParam(torch.nn.Parameter):
                 nvtx_range_push(f"{nvtx_label}.gtp_rs_fp32accum")
                 outputs, sum_handles = [], []
                 if len(wgrads) > 1:
-                    # Batched: group the all-to-alls into one ncclGroupStart/End, exactly like
-                    # the plain batched RS below. Unlike that path we cannot hand the manager
-                    # back as the handle: the manager waits only on the underlying NCCL collective
-                    # to complete, and each fp32-accum handle still owes a local FP32 sum. So the
-                    # sums are deferred behind the manager's work in one composite handle.
+                    # Batched: group the all-to-alls into one ncclGroupStart/End, like the plain
+                    # batched RS below. Because the manager waits only on the underlying NCCL
+                    # collective while each fp32-accum handle still owes a local FP32 sum, defer
+                    # the sums behind the manager's work in one composite handle.
                     with torch.distributed._coalescing_manager(
                         group=self.group, device=wgrads[0].device, async_ops=True
                     ) as cm:
@@ -2774,8 +2773,7 @@ class GTPShardedParam(torch.nn.Parameter):
                 outputs = []
                 nvtx_range_push(f"{nvtx_label}.batched_gtp_rs")
                 # reduce_scatter_tensor uses fast-path coalescing. Adding device coalescing
-                # can replace its Work handle with an outer Work, retaining input tensors
-                # after the returned handle is waited on.
+                # can create an outer Work that retains input tensors across graph replay.
                 with torch.distributed._coalescing_manager(group=self.group, async_ops=False):
                     for out_buffer, tensor in zip(out_buffers, wgrads):
                         out, _ = reduce_scatter_along_first_dim(
@@ -3323,13 +3321,14 @@ def wait_async_comms(
     """Drain in-flight GTP asynchronous communication.
 
     This drains AG and recompute-AG host tracking and, unless ``skip_rs`` is set, wgrad RS handles.
-    AG and recompute-AG dispatch directly on ``ag_stream`` and record their completion event at the
-    gather site; draining them here only retires host tracking. During CUDA graph capture, these
+    AG, recompute-AG, and ordinary RS dispatch directly on ``ag_stream`` / ``rs_stream`` and record
+    their completion event at the issue site; draining them here only retires host tracking (only
+    deferred FP32-accum RS still carries a Work handle). During CUDA graph capture, these
     operations belong to the producer graph. Partial graphs use ``external=True`` to emit
     event-record and event-wait nodes that preserve the dependency
     between separately captured graphs at replay. The host must launch the producer graph before
     the consumer graph so its record is the one observed by the wait. An AG handoff marker prevents
-    the consumer from draining the same Work handle again; the consumer still waits on the event.
+    the consumer from re-draining host tracking; the consumer still waits on the event.
     When requested, an RS result is also accumulated into ``main_grad`` before graph completion.
     Full-iteration graphs use internal events because the producer and consumer are in one
     graph, exposing their dependencies to capture-time allocator reuse.
