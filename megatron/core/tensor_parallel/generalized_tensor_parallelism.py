@@ -657,6 +657,36 @@ def wait_for_gtp_grad_reduction_on_current_stream() -> None:
         cur.wait_stream(s)
 
 
+def wait_for_gtp_all_gather_on_current_stream() -> None:
+    """Fence the current stream against GTP all-gather work and end a forward-only gather
+    iteration.
+
+    Forward-only steps (such as validation) skip ``finalize_model_grads`` and therefore never
+    call ``wait_for_gtp_grad_reduction_on_current_stream``. Ending the gather iteration here
+    drains any in-flight all-gathers, joins the AG side streams, clears gather residency (so a
+    validation CUDA-graph capture after warmup cannot omit its gathers and later replay stale
+    weights after an optimizer step), and rewinds forward prefetch cursors without building
+    training plans from an eval pass.
+    """
+    for param in list(_inflight_comm_params):
+        if param._prefetch_handle is not None:
+            param._wait_param_gather()
+        param._already_ag_drained = False
+    for param in _GTP_PARAMS:
+        param._already_ag_drained = False
+    if _AG_STREAMS:
+        cur = torch.cuda.current_stream()
+        for s in _AG_STREAMS.values():
+            cur.wait_stream(s)
+    get_global_GTP_cache().clear_residency()
+    for chain in GTPShardedParam._chain_state.values():
+        plan = chain["fwd"]
+        if plan.prefetches is None and plan.consumes is not None:
+            plan.consumes.clear()
+        plan.cursor = 0
+    _COLD_START_DUE["fwd"] = True
+
+
 @dataclass
 class GTPRematConfig:
     """Global configuration for Generalized Tensor Parallelism (weight remat)."""
@@ -3515,6 +3545,13 @@ class GTPEmbeddingWeight(torch.autograd.Function):
         # Autograd returns the embedding gradient in the parameter's dtype. Promote it
         # before mean scaling and reduce-scatter when accumulating into FP32 main_grad.
         main_grad = getattr(weight, "main_grad", None)
+        if main_grad is not None and weight._can_accumulate_wgrad():
+            wgrad_buf = weight.get_wgrad_tensor()
+            if weight.record_wgrad_consume(wgrad_buf):
+                wgrad_buf.add_(grad_output)
+            else:
+                wgrad_buf.copy_(grad_output)
+            return weight.wgrad_reduce_scatter(wgrad_buf)
         if (
             main_grad is not None
             and main_grad.dtype == torch.float32

@@ -39,6 +39,7 @@ try:
         move_gtp_weights_to_symm_pool,
         register_prefetch_chain,
         wait_async_comms,
+        wait_for_gtp_all_gather_on_current_stream,
         wait_for_gtp_grad_reduction_on_current_stream,
         wrap_module_params_gtp,
     )
@@ -61,6 +62,9 @@ except ImportError:
     def deregister_and_clear_gtp_symm_pools() -> None:
         """No-op stub: shutdown calls this unconditionally, and without the GTP
         surface no pool can have been registered."""
+
+    def wait_for_gtp_all_gather_on_current_stream() -> None:
+        """No-op stub: full-iteration validation calls this unconditionally."""
 
 
 __all__ = [
@@ -93,6 +97,7 @@ __all__ = [
     "set_cuda_graph_mempool",
     "track_gtp_capture_comms",
     "wait_async_comms",
+    "wait_for_gtp_all_gather_on_current_stream",
     "wait_for_gtp_grad_reduction_on_current_stream",
     "wrap_module_params_gtp",
 ]

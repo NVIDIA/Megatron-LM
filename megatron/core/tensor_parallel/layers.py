@@ -485,14 +485,14 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         weight = self.weight
         if self.gtp_remat_size > 1:
-            if (
-                not self.deterministic_mode
-                and self.weight.requires_grad
-                and getattr(self.weight, "main_grad", None) is not None
-            ):
+            has_main_grad = (
+                self.weight.requires_grad and getattr(self.weight, "main_grad", None) is not None
+            )
+            if has_main_grad:
+                self.weight.record_wgrad_forward()
+            if not self.deterministic_mode and has_main_grad:
                 from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingLookup
 
-                self.weight.record_wgrad_forward()
                 output_parallel = GTPEmbeddingLookup.apply(masked_input, self.weight)
             else:
                 from megatron.core.tensor_parallel.gtp_api import GTPEmbeddingWeight

@@ -2273,6 +2273,7 @@ class TestGTPCaptureParamReadiness:
                 "_weights": (),
                 "ag_event": FakeEvent(),
                 "_wait_param_gather": lambda self: calls.append("handle_wait"),
+                "_residency_enabled": lambda self: False,
             },
         )()
         monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", False)
@@ -2282,6 +2283,45 @@ class TestGTPCaptureParamReadiness:
 
         assert calls == ["event_wait"]
         assert param._already_ag_drained is False
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_synchronous_resident_gather_skips_ag_event_wait(self, monkeypatch, is_async):
+        calls = []
+        cached = torch.ones(4, 2)
+
+        class FakeEvent:
+            def wait(self):
+                calls.append("event_wait")
+
+        class FakeCache:
+            def stamp_of(self, param, fwd):
+                return gtp_module._GatherStamp(param, fwd, is_async=is_async)
+
+            def get(self, ticket):
+                return cached
+
+        param = type(
+            "Param",
+            (),
+            {
+                "_already_ag_drained": False,
+                "is_routed_expert": False,
+                "requires_grad": False,
+                "_ag_ticket_fwd": 0,
+                "ag_event": FakeEvent(),
+                "_wait_param_gather": lambda self: calls.append("handle_wait"),
+                "_residency_enabled": lambda self: True,
+                "_strip_padding": lambda self, tensor: tensor,
+            },
+        )()
+        param._weights = (param,)
+        monkeypatch.setattr(gtp_module.GTP_CONFIG, "check_param_states", False)
+        monkeypatch.setattr(gtp_module, "get_global_GTP_cache", lambda: FakeCache())
+
+        out = GTPShardedParam._get_prefetched_weight(param, fwd=True)
+
+        assert torch.equal(out, cached)
+        assert calls == (["handle_wait", "event_wait"] if is_async else ["handle_wait"])
 
     def test_drained_recompute_prefetch_still_waits_on_ag_event(self):
         class ExpectedEventWait(Exception):
@@ -2671,3 +2711,144 @@ class TestWgradAccumBatchSchedule:
     )
     def test_accumulation_enabled(self, monkeypatch, schedule, pipeline_size, enabled):
         assert self._tag_output_layer(monkeypatch, schedule, pipeline_size) is enabled
+
+    def test_deterministic_tied_embedding_preserves_accumulated_output_grad(self, monkeypatch):
+        """Deterministic GTPEmbeddingWeight backward must accumulate into a tied weight's
+        pending ``_wgrad_accum_buf`` instead of overwriting output-layer gradients."""
+        from megatron.core.tensor_parallel.gtp_wgrad_accumulation import WgradAccumulationWindow
+
+        reduced = []
+        pool_buf = torch.full((4, 2), -99.0, dtype=torch.float32)
+
+        class FakeTiedParam(torch.nn.Parameter):
+            def __new__(cls):
+                return super().__new__(cls, torch.zeros(4, 2, dtype=torch.bfloat16))
+
+        weight = FakeTiedParam()
+        weight.main_grad = torch.zeros(4, 2, dtype=torch.float32)
+        weight._wgrad_accum_enabled = True
+        weight._wgrad_accum_buf = None
+        weight._wgrad_accum_window = WgradAccumulationWindow()
+        weight.chain_id = gtp_module.GTPChain.UNGRAPHED.value
+        weight._gtp_graph_wgrad_ring_slot = None
+        weight._debug_name = "embedding.word_embeddings.weight"
+        weight._weights = (weight,)
+
+        weight._can_accumulate_wgrad = GTPShardedParam._can_accumulate_wgrad.__get__(weight)
+        weight.record_wgrad_forward = GTPShardedParam.record_wgrad_forward.__get__(weight)
+        weight.record_wgrad_consume = GTPShardedParam.record_wgrad_consume.__get__(weight)
+        weight.flush_accumulated_wgrad = GTPShardedParam.flush_accumulated_wgrad.__get__(weight)
+        weight.all_gather_and_prefetch = (
+            lambda fwd=True: weight.detach().clone().requires_grad_(True)
+        )
+        weight.get_wgrad_tensor = lambda: (
+            weight._wgrad_accum_buf if weight._wgrad_accum_buf is not None else pool_buf
+        )
+
+        def fake_rs(wgrad, nvtx_label=None, async_op=None, collect_at_fence=False):
+            if weight._wgrad_accum_buf is not None and wgrad is weight._wgrad_accum_buf:
+                if weight._wgrad_accum_window.ready_to_reduce:
+                    weight.flush_accumulated_wgrad(async_op=None)
+                return None
+            reduced.append(wgrad.clone())
+            weight.main_grad.add_(wgrad)
+            return None
+
+        weight.wgrad_reduce_scatter = fake_rs
+        monkeypatch.setattr(gtp_module, "_GTP_PENDING_WGRAD_ACCUM", set())
+        monkeypatch.setattr(gtp_module, "_chain_is_graphed", lambda chain_id: False)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+        # Two microbatches sharing one tied weight between output_layer and deterministic lookup.
+        # Row 3 is never indexed by embedding lookup; output_layer writes 7 then 8 to row 3.
+        seen_ids = torch.tensor([0, 1], dtype=torch.long)
+        output_grads = [
+            torch.tensor([[1.0, 1.0], [2.0, 2.0], [0.0, 0.0], [7.0, 7.0]], dtype=torch.float32),
+            torch.tensor([[3.0, 3.0], [4.0, 4.0], [0.0, 0.0], [8.0, 8.0]], dtype=torch.float32),
+        ]
+        emb_upstreams = [
+            torch.tensor([[10.0, 10.0], [20.0, 20.0]], dtype=torch.bfloat16),
+            torch.tensor([[30.0, 30.0], [40.0, 40.0]], dtype=torch.bfloat16),
+        ]
+        emb_outs = []
+        for _ in range(2):
+            weight.record_wgrad_forward()
+            emb_w = gtp_module.GTPEmbeddingWeight.apply(weight)
+            emb_outs.append(emb_w[seen_ids])
+            weight.record_wgrad_forward()
+        weight._wgrad_accum_window.finish_forward()
+
+        for mb in (1, 0):
+            # Output-layer backward writes/adds into the shared accumulation buffer.
+            buf = weight.get_wgrad_tensor()
+            if weight.record_wgrad_consume(buf):
+                buf.add_(output_grads[mb])
+            else:
+                buf.copy_(output_grads[mb])
+            weight.wgrad_reduce_scatter(buf)
+            # Deterministic embedding backward follows on the same tied weight.
+            emb_outs[mb].backward(emb_upstreams[mb])
+
+        assert len(reduced) == 1
+        expected = torch.tensor(
+            [[44.0, 44.0], [66.0, 66.0], [0.0, 0.0], [15.0, 15.0]], dtype=torch.float32
+        )
+        assert torch.equal(weight.main_grad, expected)
+
+    def test_full_iteration_validation_ends_gather_iteration(self, monkeypatch):
+        """Forward-only validation under full-iteration capture must clear residency between
+        warmup and capture so the validation graph records its own all-gathers."""
+        cache = gtp_module.GTPWeightCache()
+        buf = torch.zeros(4, 2)
+        gather_calls = []
+
+        class FakeParam:
+            chain_id = gtp_module.GTPChain.GRAPHED.value
+            _ag_ticket_fwd = 0
+            _prefetch_handle = None
+            _already_ag_drained = False
+            _need_weight_prefetch = False
+            next_w = None
+            is_routed_expert = False
+            requires_grad = False
+
+            def _wait_param_gather(self):
+                self._prefetch_handle = None
+
+        param = FakeParam()
+        param._weights = (param,)
+        param._residency_enabled = GTPShardedParam._residency_enabled.__get__(param)
+        param._prefetch_available = GTPShardedParam._prefetch_available.__get__(param)
+
+        monkeypatch.setattr(gtp_module, "_FULL_ITERATION", True)
+        monkeypatch.setattr(gtp_module, "_AG_STREAMS", {})
+        monkeypatch.setattr(gtp_module, "_GTP_PARAMS", [param])
+        monkeypatch.setattr(gtp_module, "_inflight_comm_params", set())
+        monkeypatch.setattr(gtp_module, "get_global_GTP_cache", lambda: cache)
+        monkeypatch.setattr(cache, "_slot", lambda p, fwd: type("Slot", (), {"buffer": buf})())
+        plan = gtp_module._PrefetchPlan()
+        plan.consumes = [param]
+        plan.prefetches = {}
+        monkeypatch.setattr(
+            GTPShardedParam,
+            "_chain_state",
+            {param.chain_id: {"fwd": plan, "bwd": gtp_module._PrefetchPlan()}},
+        )
+
+        def eval_forward_step():
+            if not param._prefetch_available(True):
+                gather_calls.append("gather")
+                cache.stamp(buf, param, None, ordered=False)
+            gtp_module.wait_for_gtp_all_gather_on_current_stream()
+
+        # Validation warmup gathers and clears residency at the end of the step.
+        eval_forward_step()
+        assert len(gather_calls) == 1
+        assert cache.stamp_of(param, True) is None
+        assert plan.cursor == 0
+
+        # Validation capture must still issue its gather (not reuse warmup's buffer).
+        gather_calls.clear()
+        eval_forward_step()
+        assert len(gather_calls) == 1
+        assert cache.stamp_of(param, True) is None
