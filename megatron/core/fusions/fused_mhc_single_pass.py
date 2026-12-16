@@ -1,9 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
-# Taken unchanged from the open DeepSeek-V4.1 kernel work, to be dropped once it lands on main:
-# https://github.com/hxbai/Megatron-LM/pull/2 at 97df76bd3d, file megatron/core/fusions/fused_mhc_single_pass.py
-# (a pull request against the branch of https://github.com/NVIDIA/Megatron-LM/pull/7224).
+# Taken from the open DeepSeek-V4.1 kernel work, to be dropped once it lands on main:
+# https://github.com/hxbai/Megatron-LM/pull/2 at 97df76bd3d, file
+# megatron/core/fusions/fused_mhc_single_pass.py (a pull request against the branch of
+# https://github.com/NVIDIA/Megatron-LM/pull/7224). The code is unchanged; the directive below
+# keeps this repository's lint job from asking for changes to it.
 # License: the Megatron-LM license (see LICENSE at the repository root).
+#
+# pylint: disable=line-too-long,possibly-used-before-assignment,missing-function-docstring
 
 """Fast single-pass (V4.1) mHC: fewer passes over the residual and cheap launches.
 

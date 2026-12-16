@@ -1,8 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #
-# Taken unchanged from the open DeepSeek-V4.1 kernel work, to be dropped once it lands on main:
-# https://github.com/hxbai/Megatron-LM/pull/2 at 97df76bd3d, file megatron/core/fusions/fused_mhc_single_pass_cute.py
-# (a pull request against the branch of https://github.com/NVIDIA/Megatron-LM/pull/7224).
+# Taken from the open DeepSeek-V4.1 kernel work, to be dropped once it lands on main:
+# https://github.com/hxbai/Megatron-LM/pull/2 at 97df76bd3d, file
+# megatron/core/fusions/fused_mhc_single_pass_cute.py (a pull request against the branch of
+# https://github.com/NVIDIA/Megatron-LM/pull/7224). The kernels are unchanged; the import of
+# the CUTLASS DSL is guarded for this repository's installation check.
 # License: the Megatron-LM license (see LICENSE at the repository root).
 
 """CuTe DSL kernels for the fast single-pass mHC path (``fused_mhc_single_pass``).
@@ -25,10 +27,14 @@ C 5120 it takes 48.5 us on VR200 (128 threads per row; the fastest Triton versio
 
 from typing import Dict, Tuple
 
-import cuda.bindings.driver as cuda
-import cutlass
-import cutlass.cute as cute
-from cutlass import Float32, const_expr
+try:
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import Float32, const_expr
+except ImportError as exc:
+    # The caller guards these optional kernels; this marker handles direct imports in CI.
+    raise ImportError("UnavailableError: the CUTLASS Python DSL is unavailable") from exc
 from torch import Tensor
 
 _N = 4
