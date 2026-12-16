@@ -69,9 +69,6 @@ Differences from Bridge:
   the MTP layer neither token IDs nor positions. MLM's EXAONE 4.5 model passes the MTP layer the
   token IDs, the RoPE positions and a mask that leaves out the image and video placeholders.
 - MLM's EXAONE 4.5 vision tower normalizes with Transformers' epsilon, 1e-6; Bridge's uses 1e-5.
-- MLM's direct Hugging Face dataset pads every batch to the full sequence length. Bridge pads to
-  a multiple of 128 past the longest sample, and to the full length only with pipeline
-  parallelism, as in the SFT recipe. Padding carries no loss.
 - Bridge's PEFT recipe takes a ``peft_scheme`` argument that can also select DoRA or no
   adapters. Native PEFT has LoRA only; the SFT recipe is the full fine-tuning variant.
 """
