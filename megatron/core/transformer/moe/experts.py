@@ -37,7 +37,7 @@ from megatron.core.fusions.fused_bias_geglu import quick_gelu, weighted_bias_qui
 from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
 from megatron.core.fusions.fused_weighted_squared_relu import weighted_squared_relu_impl
 from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor, validate_mxfp8_tensor
-from megatron.core.inference.quantization.utils import resolve_mxfp8_backend
+from megatron.core.inference.quantization.utils import _has_mxfp8_storage, resolve_mxfp8_backend
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
@@ -1465,6 +1465,17 @@ class InferenceGroupedMLP(TEGroupedMLP):
             submodules=submodules,
             pg_collection=pg_collection,
             name=name,
+        )
+
+        # Check this rank's expert shard shapes in the precision TE built the weights in: a
+        # quant_recipe may keep these experts in BF16, and the config's parallel layout may have
+        # changed since it was validated (e.g. an RL inference model's).
+        config.validate_flashinfer_cutlass_mxfp8_expert_shapes(
+            expert_weights_use_mxfp8=any(
+                _has_mxfp8_storage(getattr(getattr(self, linear_name), f"weight{i}", None))
+                for linear_name, _ in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS
+                for i in range(num_local_experts)
+            )
         )
 
         # Concatenated weights are built lazily on first forward to ensure
