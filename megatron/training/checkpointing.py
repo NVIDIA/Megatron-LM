@@ -4,7 +4,6 @@
 
 import contextlib
 import copy
-import inspect
 import os
 import random
 import re
@@ -119,7 +118,12 @@ except Exception:
     has_nvidia_modelopt = False
 
 
-if has_nvrx_async_support():
+HAVE_NVRX = has_nvrx_async_support()
+
+if HAVE_NVRX:
+    from nvidia_resiliency_ext.checkpointing.async_ckpt.cached_metadata_filesystem_reader import (  # pylint: disable=line-too-long
+        CachedMetadataFileSystemReader,
+    )
     from nvidia_resiliency_ext.checkpointing.utils import _disable_gc
 else:
     from contextlib import contextmanager
@@ -252,13 +256,17 @@ def resolve_checkpoint_load_dir(
 ) -> tuple[Optional[str], bool]:
     """Choose the persistent load root and report whether the pretrained fallback was selected.
 
-    Explicit ``load_dir`` overrides the run's directory, including ``None``. Keep this decision
-    shared by weight loading and early ModelOpt restoration; neither writes the run's policy.
+    Explicit ``load_dir`` overrides the run's directory, including ``None``. An explicit
+    ``checkpoint.ckpt_step`` with a non-empty ``load_dir`` disables the pretrained fallback so a
+    missing tracker cannot silently redirect a requested resume step to finetuning. Keep this
+    decision shared by weight loading and early ModelOpt restoration; neither writes the run's
+    policy.
     """
     if load_dir is _UNSET:
         load_dir = checkpoint.load
     pretrained_dir = checkpoint.pretrained_checkpoint
-    if pretrained_dir is not None and not checkpoint_exists(load_dir):
+    allow_pretrained_fallback = not load_dir or checkpoint.ckpt_step is None
+    if pretrained_dir is not None and allow_pretrained_fallback and not checkpoint_exists(load_dir):
         if not checkpoint_exists(pretrained_dir):
             raise FileNotFoundError('No checkpoint found in load directory or pretrained directory')
         return pretrained_dir, True
@@ -268,25 +276,25 @@ def resolve_checkpoint_load_dir(
 def _resolve_load_iteration(
     load_dir: Optional[str], *, ckpt_step: Optional[int] = None
 ) -> tuple[int, bool, str]:
-    """The iteration and release flag a load directory points at: ``latest_train_state.pt`` when
-    present (the authoritative tracker since the train state owns the resume facts), the legacy
-    ``latest_checkpointed_iteration.txt`` otherwise; ``(-1, False, ...)`` when neither exists. The
-    third item names the legacy tracker, for the message of a missing checkpoint. An explicit
-    ``ckpt_step`` overrides the tracked iteration."""
-    iteration, release = -1, False
-    tracker_filename = 'because load directory is not defined'
-    if load_dir is not None:
-        latest_state_filename = get_checkpoint_train_state_filename(load_dir, prefix="latest")
-        if file_exists(latest_state_filename):
-            latest_ckpt_state = read_train_state(latest_state_filename)
-            iteration, release = latest_ckpt_state.iteration, latest_ckpt_state.release
-        else:
-            tracker_filename = get_checkpoint_tracker_filename(load_dir)
-            if maybe_msc.os.path.isfile(tracker_filename):
-                iteration, release = read_metadata(tracker_filename)
-    if ckpt_step:
-        iteration = ckpt_step
-    return iteration, release, tracker_filename
+    """The iteration and release flag a load directory points at: an explicit ``ckpt_step``
+    (which clears ``release`` and skips reading any tracker), ``latest_train_state.pt`` when
+    present (the authoritative tracker since the train state owns the resume facts), or the legacy
+    ``latest_checkpointed_iteration.txt`` otherwise; ``(-1, False, ...)`` when ``load_dir`` is
+    ``None`` or no tracker exists. The third item names the legacy tracker, for the message of a
+    missing checkpoint."""
+    if not load_dir:
+        return -1, False, 'because load directory is not defined'
+    tracker_filename = get_checkpoint_tracker_filename(load_dir)
+    if ckpt_step is not None:
+        return ckpt_step, False, tracker_filename
+    latest_state_filename = get_checkpoint_train_state_filename(load_dir, prefix="latest")
+    if file_exists(latest_state_filename):
+        latest_ckpt_state = read_train_state(latest_state_filename)
+        return latest_ckpt_state.iteration, latest_ckpt_state.release, tracker_filename
+    if maybe_msc.os.path.isfile(tracker_filename):
+        iteration, release = read_metadata(tracker_filename)
+        return iteration, release, tracker_filename
+    return -1, False, tracker_filename
 
 
 def get_load_checkpoint_path(load_dir: str, checkpoint: CheckpointConfig) -> str:
@@ -536,7 +544,7 @@ def get_checkpoint_tracker_filename(checkpoints_path):
 
 def checkpoint_exists(checkpoints_path):
     """Return whether a persistent root has a train-state or legacy text tracker."""
-    if checkpoints_path is None:
+    if not checkpoints_path:
         return False
     return file_exists(
         get_checkpoint_train_state_filename(checkpoints_path, prefix="latest")
@@ -713,9 +721,8 @@ def _build_sharded_state_dict_metadata(
 
     # ``use_layer_wise_distributed_optimizer`` shares the DistOpt sub-optimizer
     # for non-Muon params (embeddings, biases, layernorm, ...), so it needs the
-    # same sharding-type metadata even though the parser flips
-    # ``use_distributed_optimizer`` off in that mode. Inference containers have no
-    # optimizer section and only need the shared metadata below.
+    # same sharding-type metadata when selected through its own flag or a deprecated alias.
+    # Inference containers have no optimizer section and only need the shared metadata below.
     optimizer_cfg = getattr(cfg, 'optimizer', None)
     has_distributed_optimizer = optimizer_cfg is not None and (
         optimizer_cfg.use_distributed_optimizer
@@ -808,6 +815,7 @@ def save_checkpoint(
     save: Optional[str] = None,
     ckpt_format: Optional[str] = None,
     verify_integrity: Optional[bool] = None,
+    adapter_key_filter: Optional[Callable[[str], bool]] = None,
 ):
     """Save a model, optimizer and optionally dataloader checkpoint.
 
@@ -890,7 +898,7 @@ def save_checkpoint(
 
     # --freeze-all-layers: weights are frozen, so skip the weight write and its finalizers; dump
     # progress is recorded separately via the post-logits finalize (see the async block below).
-    skip_weight_ckpt = getattr(args, 'freeze_all_layers', False)
+    skip_weight_ckpt = getattr(getattr(cfg, "train", None), "freeze_all_layers", False)
 
     # Handle non_persistent_ckpt flag. Besides overwriting the save directory and the checkpoint
     # type, non-persistent global ckpt requires no additional logic
@@ -968,21 +976,6 @@ def save_checkpoint(
         if not optimizer.is_stub_optimizer:
             optimizer.save_parameter_state(optim_checkpoint_name)
 
-    # LayerWiseDistributedOptimizer save optimizer state to file on different ranks
-    if (
-        can_save_optim
-        and getattr(cfg.optimizer, 'use_layer_wise_distributed_optimizer', False)
-        and checkpoint.save_optim
-        and save_format == 'torch'
-    ):
-        dp_rank = mpu.get_data_parallel_rank()
-        optim_checkpoint_name = os.path.join(
-            os.path.dirname(checkpoint_name), f'layer_wise_optimizer_{dp_rank}.pt'
-        )
-        ensure_directory_exists(optim_checkpoint_name)
-        if not optimizer.is_stub_optimizer:
-            optimizer.save_state_dict_to_file(optim_checkpoint_name)
-
     async_save_request = None
     if checkpoint.async_save:
         if ckpt_type == CheckpointType.LEGACY:
@@ -1058,6 +1051,9 @@ def save_checkpoint(
                 save=save_root,
                 verify_integrity=verify_integrity,
             )
+            if adapter_key_filter is not None:
+                # Adapter-only checkpoint: keep only the adapter weights (plus router expert bias).
+                state_dict = apply_peft_adapter_filter_to_state_dict(state_dict, adapter_key_filter)
 
         validate_glu_checkpoint_backend(args, ckpt_format=ckpt_format)
         state_dict = prepare_glu_checkpoint_for_save(state_dict, args)
@@ -1091,12 +1087,22 @@ def save_checkpoint(
                         checkpointing_context is not None
                         and 'load_strategy' in checkpointing_context
                     ):
+                        load_strategy = checkpointing_context['load_strategy']
                         cached_global_metadata = getattr(
-                            checkpointing_context['load_strategy'], 'cached_global_metadata', None
+                            load_strategy, 'cached_global_metadata', None
                         )
                         if cached_global_metadata is not None:
-                            logger.debug('Plugging in the read metadata from the load strategy...')
-                            save_strategy.cached_global_metadata = cached_global_metadata
+                            # Only the async save reuses the loaded metadata. Move the reference
+                            # out of the load strategy (the wrapped one, for a fully parallel
+                            # load) so that the metadata is freed once the save has used it.
+                            getattr(
+                                load_strategy, 'base_strategy', load_strategy
+                            ).cached_global_metadata = None
+                            if checkpoint.async_save:
+                                logger.debug(
+                                    'Plugging in the read metadata from the load strategy...'
+                                )
+                                save_strategy.cached_global_metadata = cached_global_metadata
                         else:
                             logger.debug(
                                 'Failed to plug in the read metadata from the load strategy...'
@@ -1169,28 +1175,14 @@ def save_checkpoint(
 
                 planner = torch.distributed.checkpoint.DefaultSavePlanner()
                 coordinator_rank = 0
-                _cpu_shm = checkpoint.async_ckpt_use_cpu_shm
-                _writer_kwargs = {}
-                if _cpu_shm:
-                    if (
-                        'use_cpu_shm_for_gpu_tensors'
-                        in inspect.signature(FileSystemWriterAsync.__init__).parameters
-                    ):
-                        _writer_kwargs['use_cpu_shm_for_gpu_tensors'] = True
-                    else:
-                        raise AssertionError(
-                            'Installed nvidia-resiliency-ext does not support '
-                            'use_cpu_shm_for_gpu_tensors. Update nvidia-resiliency-ext '
-                            'to use --async-ckpt-use-cpu-shm.'
-                        )
                 fs_storage_writer = FileSystemWriterAsync(
                     checkpoint_name,
                     thread_count=checkpoint.dist_ckpt_workers,
                     use_msc=MultiStorageClientFeature.is_enabled(),
-                    **_writer_kwargs,
+                    use_cpu_shm_for_gpu_tensors=checkpoint.async_ckpt_use_cpu_shm,
                 )
 
-                save_state_dict_ret = save_state_dict_async_plan(
+                pending_save = save_state_dict_async_plan(
                     state_dict,
                     fs_storage_writer,
                     None,
@@ -1199,7 +1191,7 @@ def save_checkpoint(
                     enable_cache=checkpoint.ckpt_assume_constant_structure,
                 )
                 async_save_request = get_save_and_finalize_callbacks(
-                    fs_storage_writer, save_state_dict_ret
+                    fs_storage_writer, pending_save
                 )
             else:
                 fs_storage_writer = torch.distributed.checkpoint.FileSystemWriter(checkpoint_name)
@@ -2431,11 +2423,16 @@ def _load_base_checkpoint(
     # Try to load non-persistent checkpoint first
     non_persistent_global_dir = (
         checkpoint.non_persistent_global_ckpt_dir
-        if checkpoint.non_persistent_global_ckpt_dir or load_dir is None
+        if checkpoint.non_persistent_global_ckpt_dir or not load_dir
         else os.path.join(load_dir, _NON_PERSISTENT_CKPT_SUBDIR)
     )
-    non_persistent_iteration = _get_non_persistent_iteration(
-        non_persistent_global_dir, checkpoint, checkpointing_context
+    # Explicit --ckpt-step targets a persistent iteration; skip non-persistent discovery.
+    non_persistent_iteration = (
+        _get_non_persistent_iteration(
+            non_persistent_global_dir, checkpoint, checkpointing_context
+        )
+        if checkpoint.ckpt_step is None
+        else -1
     )
     iteration, release, tracker_filename = _resolve_load_iteration(
         load_dir, ckpt_step=checkpoint.ckpt_step
@@ -2682,12 +2679,14 @@ def load_args_from_checkpoint(args, load_arg='load', checkpointing_context=None)
     """
     load_dir = getattr(args, load_arg)
 
-    if load_dir is None:
+    if not load_dir:
         print_rank_0('No load directory specified, using provided arguments.')
         return args
 
     # Parse time: no run config is registered yet, the load policy comes from the arguments.
     checkpoint = checkpoint_config_from_args(args)
+    if load_arg == 'pretrained_checkpoint' and getattr(args, 'load', None):
+        checkpoint = replace(checkpoint, ckpt_step=None)
     state_dict, checkpoint_name, release, ckpt_type = _load_base_checkpoint(
         load_dir, args, rank0=True, checkpointing_context=checkpointing_context,
         checkpoint=checkpoint,
@@ -3008,6 +3007,7 @@ def load_checkpoint(
     load_optim: Optional[bool] = None,
     load_rng: Optional[bool] = None,
     ckpt_format: Optional[str] = None,
+    adapter_key_filter: Optional[Callable[[str], bool]] = None,
     ckpt_step=_UNSET,
     pretrained_checkpoint=_UNSET,
     non_persistent_ckpt_type=_UNSET,
@@ -3019,6 +3019,11 @@ def load_checkpoint(
     model_sharded_state_dict_modifier: optional callback applied in place to each model
         sharded state dict before loading (torch_dist only), e.g. to remap keys to a
         checkpoint's naming.
+    adapter_key_filter: optional predicate on model state-dict keys that selects adapter
+        parameters (e.g. PEFT/LoRA). When set and this load resumes an adapter-only checkpoint
+        (loading ``load`` rather than the pretrained checkpoint, and not finetuning), only the
+        selected keys (plus router expert bias) are requested and the model is loaded
+        non-strictly. Pass the same filter that was used on save.
     restore_training_state (bool): restore optimizer, scheduler, rerun and data
         progress. Defaults to False; training resume must explicitly opt in.
         RNG loading remains independently controlled.
@@ -3080,7 +3085,7 @@ def load_checkpoint(
     # progress from --save (this job's output) rather than --load lets --load stay pinned to a
     # fixed checkpoint across resubmits. An explicit --override-ckpt-iteration wins. (The main use
     # today is offline-KD teacher-logit dumps.)
-    if restore_training_state and getattr(args, 'freeze_all_layers', False):
+    if restore_training_state and getattr(getattr(cfg, "train", None), "freeze_all_layers", False):
         # Weights only: don't adopt the loaded checkpoint's optimizer / LR-scheduler / rng, or run
         # check_checkpoint_args against a checkpoint from a different run (finetune gates all of
         # those; --freeze-all-layers alone would still load the scheduler and assert on arg drift).
@@ -3582,6 +3587,15 @@ def load_checkpoint(
         state_dict['_model'] = model
         load_kwargs['sharded_state_dict'] = state_dict
 
+    adapter_resume = _is_adapter_resume(adapter_key_filter, finetune, loading_pretrained_checkpoint)
+    if adapter_resume and load_kwargs.get('sharded_state_dict') is not None:
+        load_kwargs['sharded_state_dict'] = apply_peft_adapter_filter_to_state_dict(
+            load_kwargs['sharded_state_dict'], adapter_key_filter
+        )
+    if adapter_resume:
+        # The checkpoint holds only adapters, so base-model keys are legitimately absent.
+        strict = False
+
     state_dict, checkpoint_name, release, ckpt_type = _load_base_checkpoint(
         load_dir,
         args,
@@ -3597,6 +3611,12 @@ def load_checkpoint(
         use_megatron_fsdp=use_megatron_fsdp,
         **load_kwargs,
     )
+
+    if checkpoint.ckpt_assume_constant_structure and HAVE_NVRX:
+        # All metadata reads of this load shared one cached copy of the checkpoint's
+        # `.metadata`, and nothing reads it through the cache from here on. Release it so that
+        # the loaded metadata can be freed once the save strategy has handed it to NVRx.
+        CachedMetadataFileSystemReader.clear_metadata_cache()
 
     # Checkpoint not loaded.
     if state_dict is None:
@@ -3781,16 +3801,6 @@ def load_checkpoint(
         try:
             # Load state dict.
             if (
-                getattr(cfg.optimizer, 'use_layer_wise_distributed_optimizer', False)
-                and load_format == 'torch'
-            ):
-                # LayerWiseDistributedOptimizer load optimizer state from file on different ranks
-                dp_rank = mpu.get_data_parallel_rank()
-                optim_checkpoint_name = os.path.join(
-                    os.path.dirname(checkpoint_name), f'layer_wise_optimizer_{dp_rank}.pt'
-                )
-                optimizer.load_state_dict_from_file(optim_checkpoint_name)
-            elif (
                 not skip_load_to_model_and_opt
                 and optimizer is not None
                 and not optimizer.is_stub_optimizer
@@ -4055,3 +4065,75 @@ def _to_dtensor(wrapped_model, model_state_dict):
             new_model_sd[k] = torch.distributed.tensor.distribute_tensor(v, device_mesh)
 
     return new_model_sd
+
+
+def _is_adapter_resume(
+    adapter_key_filter: Optional[Callable[[str], bool]],
+    finetune: bool,
+    loading_pretrained_checkpoint: bool,
+) -> bool:
+    """Whether this load resumes an adapter-only checkpoint.
+
+    True only when an adapter filter is set and the load reads the run's own ``load``
+    checkpoint (not the pretrained base checkpoint) with full resume semantics.
+    """
+    return adapter_key_filter is not None and not finetune and not loading_pretrained_checkpoint
+
+
+def apply_peft_adapter_filter_to_state_dict(
+    state_dict: dict[str, Any], key_filter: Callable[[str], bool]
+) -> dict[str, Any]:
+    """Keep adapter parameters and persistent training buffers in model sections.
+
+    Takes a complete state dict (from ``generate_state_dict``) and filters its model sections
+    to the keys selected by ``key_filter`` for adapter-only checkpoint saving and loading.
+    MoE router expert biases are always kept: MCore updates these buffers during gradient
+    finalization even when every router parameter is frozen. Transformer Engine
+    ``._extra_state`` entries are excluded even under adapter modules, because adapter
+    checkpoint loading already tolerates missing extra-state keys and the objects can collide
+    under expert-parallel shared-adapter layouts.
+
+    Args:
+        state_dict: Complete state dict from generate_state_dict().
+        key_filter: Predicate over a model state-dict key; True selects the key as an adapter
+            parameter.
+
+    Returns:
+        State dict whose model sections hold only adapter parameters and router expert biases;
+        all non-model sections (optimizer, iteration, checkpoint_version, ...) are unchanged.
+    """
+    return {
+        checkpoint_section_key: (
+            {
+                parameter_name: parameter_value
+                for parameter_name, parameter_value in checkpoint_section_value.items()
+                if (
+                    key_filter(parameter_name)
+                    or parameter_name == "router.expert_bias"
+                    or parameter_name.endswith(".router.expert_bias")
+                )
+                and "_extra_state" not in parameter_name
+            }
+            if _is_model_section(checkpoint_section_key)
+            else checkpoint_section_value
+        )
+        for checkpoint_section_key, checkpoint_section_value in state_dict.items()
+    }
+
+
+def _is_model_section(section_key: str) -> bool:
+    """Check if a checkpoint section contains model parameters.
+
+    Model sections are named:
+    - "model" (single model)
+    - "model0", "model1", etc. (pipeline parallel models)
+
+    Non-model sections include: "optimizer", "iteration", "checkpoint_version", etc.
+    """
+    is_single_model = section_key == "model"
+    is_pipeline_model = (
+        section_key.startswith("model")
+        and section_key != "model"
+        and section_key[5:].isdigit()  # to match virtual pipeline state dict handling
+    )
+    return is_single_model or is_pipeline_model

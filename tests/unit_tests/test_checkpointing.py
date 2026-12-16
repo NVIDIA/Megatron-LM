@@ -36,10 +36,12 @@ from megatron.training.checkpointing import (
     check_checkpoint_args,
     get_checkpoint_tracker_filename,
     get_checkpoint_version,
+    get_load_checkpoint_path,
     load_args_from_checkpoint,
     load_checkpoint,
     maybe_save_dataloader_state,
     read_metadata,
+    resolve_checkpoint_load_dir,
     save_checkpoint,
     set_checkpoint_version,
 )
@@ -1384,6 +1386,66 @@ def test_load_checkpoint(
             assert new_opt_param_scheduler.state_dict() == {"opt_param_scheduler": "dummy2"}
 
 
+def test_adapter_only_save_and_resume(
+    init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, run_config
+):
+    """With an adapter filter, a save keeps only the adapter weights and a resume restores only
+    those, leaving the rest of the model untouched."""
+    args = create_ckpt_load_args
+    args.padded_vocab_size = None
+    run_config.tokenizer.padded_vocab_size = 128
+    args.ckpt_format = "torch"
+    args.use_distributed_optimizer = True
+    args.use_dist_ckpt = False
+    args.fp16 = False
+    args.bf16 = False
+
+    def is_adapter(key):
+        return key == "l.bias"
+
+    with TempNamedDir(
+        tmp_path_dist_ckpt / "test_adapter_only_save_and_resume", sync=True
+    ) as ckpt_dir:
+        args.load = str(ckpt_dir)
+        args.save = str(ckpt_dir)
+        args.save_tokenizer_assets = False
+        set_args(args)
+
+        config = TransformerConfig(num_layers=1, kv_channels=1)
+        model = MockModel(config)  # weight = ones, bias = zeros
+        with torch.no_grad():
+            model.l.bias.fill_(5)
+        optimizer = MockState({"optimizer": "optimizer_state"})
+        opt_param_scheduler = MockState({"opt_param_scheduler": "scheduler_state"})
+
+        sync_checkpoint_config(args)
+        save_checkpoint(
+            123, [model], optimizer, opt_param_scheduler, 456, adapter_key_filter=is_adapter
+        )
+
+        sync_checkpoint_config(args)
+        saved, _, _, _ = _load_base_checkpoint(args.save, args, rank0=True)
+        assert set(saved["model"]) == {"l.bias"}
+
+        # Resume into a model whose adapter and base weights both differ from the saved ones.
+        new_model = MockModel(config)
+        with torch.no_grad():
+            new_model.l.weight.zero_()
+            new_model.l.bias.zero_()
+        sync_checkpoint_config(args)
+        loaded_iter, loaded_flops = load_checkpoint(
+            [new_model],
+            MockState({"optimizer": "dummy1"}),
+            MockState({"opt_param_scheduler": "dummy2"}),
+            strict=True,
+            adapter_key_filter=is_adapter,
+        )
+
+        assert (loaded_iter, loaded_flops) == (123, 456)
+        assert torch.equal(new_model.l.bias, model.l.bias)  # the adapter weight is restored
+        assert torch.equal(new_model.l.weight, torch.zeros_like(new_model.l.weight))  # base is not
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_checkpoint_model_load_errors_propagate(
     init_model_parallel, create_ckpt_load_args, tmp_path_dist_ckpt, strict
@@ -2324,7 +2386,8 @@ def test_the_frozen_layer_load_is_weights_only_at_any_data_position(
     """--freeze-all-layers loads the model weights-only and resumes the data position from the
     run's own progress tracker: the classification is recorded on the train state, the position
     stays the load's own business, and the namespace receives neither."""
-    args = _loader_args(freeze_all_layers=True)
+    args = _loader_args()
+    run_config.train.freeze_all_layers = True
     train_state = TrainState()
     monkeypatch.setattr(checkpointing, "get_train_state", lambda: train_state)
     run_config.checkpoint.load = "/frozen"
@@ -2430,3 +2493,128 @@ def test_the_fsdp_dtensor_reader_follows_the_train_state_tracker(
     with pytest.raises(StopAtTheReader):
         load_checkpoint([object()], None, None, restore_training_state=True)
     assert readers == [wanted]
+
+
+@pytest.mark.parametrize(
+    "tracker_kind, tracker_value, ckpt_step, directory",
+    [
+        ("text", "corrupted-tracker", 0, "iter_0000000"),
+        ("train_state", (123, True), 7, "iter_0000007"),
+    ],
+)
+def test_explicit_ckpt_step_skips_trackers(
+    tmp_path, monkeypatch, tracker_kind, tracker_value, ckpt_step, directory
+):
+    if tracker_kind == "text":
+        (tmp_path / "latest_checkpointed_iteration.txt").write_text(tracker_value)
+    else:
+        iteration, release = tracker_value
+        torch.save(
+            TrainState(iteration=iteration, release=release).state_dict(),
+            get_checkpoint_train_state_filename(str(tmp_path), prefix="latest"),
+        )
+    monkeypatch.setattr(
+        checkpointing,
+        "read_train_state",
+        mock.Mock(side_effect=AssertionError("read_train_state should not be called")),
+    )
+    monkeypatch.setattr(
+        checkpointing,
+        "read_metadata",
+        mock.Mock(side_effect=AssertionError("read_metadata should not be called")),
+    )
+
+    checkpoint = CheckpointConfig(load=str(tmp_path), ckpt_step=ckpt_step)
+    assert get_load_checkpoint_path(str(tmp_path), checkpoint) == str(tmp_path / directory)
+
+
+def test_explicit_ckpt_step_base_checkpoint_selection(
+    tmp_path, create_args, run_config, monkeypatch
+):
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("release")
+    checkpoint_file = tmp_path / "iter_0000000" / "mp_rank_00" / "model_optim_rng.pt"
+    checkpoint_file.parent.mkdir(parents=True)
+    torch.save({"iteration": 0}, checkpoint_file)
+
+    find_non_persistent = mock.Mock(return_value=200)
+    load_non_persistent = mock.Mock()
+    monkeypatch.setattr(checkpointing, "_get_non_persistent_iteration", find_non_persistent)
+    monkeypatch.setattr(checkpointing, "_load_non_persistent_base_checkpoint", load_non_persistent)
+
+    run_config.checkpoint.ckpt_step = 0
+    assert _load_base_checkpoint(
+        tmp_path, create_args, rank0=True, checkpoint=run_config.checkpoint
+    ) == ({"iteration": 0}, str(checkpoint_file), False, CheckpointType.LEGACY)
+    find_non_persistent.assert_not_called()
+
+    run_config.checkpoint.ckpt_step = 7
+    for empty_load_dir in (None, ""):
+        assert _load_base_checkpoint(
+            empty_load_dir, create_args, rank0=True, checkpoint=run_config.checkpoint
+        ) == (None, "", False, None)
+
+    run_config.checkpoint.ckpt_step = None
+    assert (
+        _load_base_checkpoint(tmp_path, create_args, rank0=True, checkpoint=run_config.checkpoint)
+        is load_non_persistent.return_value
+    )
+    assert load_non_persistent.call_args.args[4] == 200
+
+
+@pytest.mark.parametrize("ckpt_step", [None, 0, 7])
+def test_resolve_checkpoint_load_dir_respects_explicit_ckpt_step(tmp_path, ckpt_step):
+    run_dir = tmp_path / "run"
+    pretrained_dir = tmp_path / "pretrained"
+    pretrained_dir.mkdir()
+    (pretrained_dir / "latest_checkpointed_iteration.txt").write_text("123")
+
+    checkpoint = CheckpointConfig(
+        load=str(run_dir), pretrained_checkpoint=str(pretrained_dir), ckpt_step=ckpt_step
+    )
+    expected = str(pretrained_dir) if ckpt_step is None else str(run_dir)
+    assert resolve_checkpoint_load_dir(checkpoint) == (expected, ckpt_step is None)
+    assert resolve_checkpoint_load_dir(checkpoint, load_dir=None) == (str(pretrained_dir), True)
+    assert resolve_checkpoint_load_dir(checkpoint, load_dir="") == (str(pretrained_dir), True)
+
+
+def test_load_args_from_checkpoint_ignores_ckpt_step_for_pretrained(tmp_path, create_args):
+    pretrained_dir = tmp_path / "pretrained"
+    (pretrained_dir / "release" / "mp_rank_00").mkdir(parents=True)
+    (pretrained_dir / "latest_checkpointed_iteration.txt").write_text("release")
+    torch.save(
+        {"args": SimpleNamespace(hidden_size=128), "iteration": 0},
+        pretrained_dir / "release" / "mp_rank_00" / "model_optim_rng.pt",
+    )
+
+    run_dir = tmp_path / "run"
+    (run_dir / "iter_0000007" / "mp_rank_00").mkdir(parents=True)
+    torch.save(
+        {"args": SimpleNamespace(hidden_size=256), "iteration": 7},
+        run_dir / "iter_0000007" / "mp_rank_00" / "model_optim_rng.pt",
+    )
+
+    create_args.load = str(run_dir)
+    create_args.pretrained_checkpoint = str(pretrained_dir)
+    create_args.ckpt_step = 7
+    create_args.ckpt_format = "torch"
+    _, pretrained_ckpt_args = load_args_from_checkpoint(
+        create_args, load_arg="pretrained_checkpoint"
+    )
+    assert pretrained_ckpt_args.hidden_size == 128
+    _, resumed_ckpt_args = load_args_from_checkpoint(create_args)
+    assert resumed_ckpt_args.hidden_size == 256
+
+
+def test_rl_load_reference_state_dict_clears_ckpt_step(create_args, monkeypatch):
+    from megatron.rl import training_setup as rl_training_setup
+
+    calls = []
+    monkeypatch.setattr(rl_training_setup, "load_checkpoint", lambda *a, **kw: calls.append(kw))
+    monkeypatch.setattr(rl_training_setup, "update_num_microbatches", mock.Mock())
+    monkeypatch.setattr(rl_training_setup, "get_train_state", lambda: TrainState())
+
+    model = [SimpleNamespace(state_dict=lambda: {"w": torch.zeros(1)})]
+    rl_training_setup.load_reference_state_dict(model, {}, create_args, rollout_only=False)
+    assert len(calls) == 2
+    assert calls[0]["load_dir"] is None and calls[0]["ckpt_step"] is None
+    assert "ckpt_step" not in calls[1]

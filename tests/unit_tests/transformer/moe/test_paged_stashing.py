@@ -820,6 +820,9 @@ class TestPagedStashingGroupedTensor:
     """Paged stashing with device-initiated GroupedLinear and no TE operation fuser."""
 
     def teardown_method(self, method):
+        # The HybridEP buffer is a process global created on first use; leaving this class's
+        # 4-rank buffer behind makes the next hybridep test in the session dispatch into it.
+        reset_hybrid_ep_buffer()
         Utils.destroy_model_parallel()
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -1398,7 +1401,19 @@ class TestPagedStashingOverBudget:
         # This does the stashing needed for the test.
         paged_stash_reset(True, config=container.config)
         paged_stash_init_chunk_handler(1, 0)
+        routing_maps = {}
+
+        def capture_routing_map(router, _args, output):
+            _probs, routing_map = output
+            routing_maps[router] = routing_map
+
+        handles = [
+            layer.router.register_forward_hook(capture_routing_map)
+            for layer in container.moe_layers
+        ]
         _forward_backward_all_layers(container, hidden_states)
+        for handle in handles:
+            handle.remove()
 
         overflow = check_paged_stash_overflow()
         num_layers = len(container.moe_layers)
@@ -1408,8 +1423,7 @@ class TestPagedStashingOverBudget:
 
         total_tokens = 0
         for layer_idx, layer in enumerate(container.moe_layers):
-            comm = getattr(layer.token_dispatcher, "_comm_manager", None)
-            routing_map = getattr(comm, "routing_map", None) if comm is not None else None
+            routing_map = routing_maps.get(layer.router)
             over_budget_tensor = (
                 layer.token_dispatcher.check_over_budget()
                 if hasattr(layer.token_dispatcher, "check_over_budget")
@@ -1463,9 +1477,9 @@ class TestNcclEpPagedStashing:
 
     ncclep's CUDA-graph / paged-stash path requires moe_expert_rank_capacity_factor, which feeds
     the experts the full fixed-size recv buffer and is only valid with fp8/fp4 + the CuTe DSL
-    grouped GEMM (the container always configures mxfp8; NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 must be
-    set in the environment). This mirrors TestPagedStashing: run the paged-stash path twice and
-    assert the two
+    grouped GEMM (the container always configures mxfp8; TE before 2.21 also needs
+    NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 in the environment). This mirrors TestPagedStashing: run
+    the paged-stash path twice and assert the two
     passes agree (a determinism guard for the static ncclep path), plus no paged-stash overflow.
     """
 

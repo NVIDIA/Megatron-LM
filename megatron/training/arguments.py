@@ -1181,8 +1181,6 @@ def validate_args(args, defaults={}):
                     args.rank,
                 )
             args.use_distributed_optimizer = True
-        # Optimizer step MXFP8 buffer operation that is not relevant or supported for Megatron-FSDP.
-        args.reuse_grad_buf_for_mxfp8_param_ag = False
         if args.moe_single_grouped_weight or args.moe_single_grouped_bias:
             # Megatron-FSDP currently remaps module parameters through plain Tensor and TE
             # Float8Tensor/MXFP8Tensor storage paths. TE GroupedTensor parameters need their
@@ -1719,14 +1717,6 @@ def validate_args(args, defaults={}):
                 "GTP + mxfp8 requires --fp8-param-gather (the optimizer maintains the fp8 shard; "
                 "GTP does not keep or re-quantize a bf16 weight)."
             )
-            # MXFP8 params cannot be mapped into the contiguous param buffer (TE's
-            # replace_raw_data does not support the MXFP8 tile-scaling layout), so the param
-            # all-gather must reuse the grad buffer instead.
-            assert getattr(args, 'reuse_grad_buf_for_mxfp8_param_ag', False), (
-                "GTP + mxfp8 + --fp8-param-gather requires --reuse-grad-buf-for-mxfp8-param-ag "
-                "(MXFP8 params keep their own quantized storage; mapping them into the param "
-                "buffer via replace_raw_data is unsupported)."
-            )
 
         for attr in ("gtp_remat_nccl_ub", "gtp_expert_remat_nccl_ub"):
             setattr(args, attr, normalize_gtp_nccl_ub(getattr(args, attr, None)))
@@ -2078,28 +2068,11 @@ def validate_args(args, defaults={}):
             'restored by load_state_dict); use tensorwise, mxfp8, blockwise or nvfp4.'
         )
 
-    if args.logits_save_dir is not None:
-        assert args.async_save, (
-            '--logits-save-dir requires --async-save (and --use-persistent-ckpt-worker). '
-            'Logits are flushed as an async request in the checkpoint queue.'
-        )
-        if not args.freeze_all_layers:
-            warn_rank_0(
-                '--logits-save-dir without --freeze-all-layers: the LM loss is still computed and '
-                'gradients will update the model while logits are dumped. This is intended only '
-                'when dumping logits during active training; for a frozen-teacher dump pass '
-                '--freeze-all-layers.'
-            )
-        assert args.rampup_batch_size is None, (
-            '--logits-save-dir does not support --rampup-batch-size: the sample<->iteration '
-            'mapping assumes a fixed global batch size.'
-        )
-
     if args.freeze_all_layers:
         if args.use_distributed_optimizer:
             warn_rank_0(
-                '--freeze-all-layers incompatible with use_distributed_optimizer. '
-                'Disabling use_distributed_optimizer.'
+                '--freeze-all-layers disables --use-distributed-optimizer. '
+                'For Muon, this also disables LayerWise when selected through that flag.'
             )
             args.use_distributed_optimizer = False
         if args.overlap_param_gather:
@@ -2128,12 +2101,14 @@ def validate_args(args, defaults={}):
             args.no_load_rng = True
             warn_rank_0('enabling --no-load-rng for upcycling.')
 
-    # --skip-train checks.
-    if args.skip_train and not args.no_load_optim:
+    # --skip-train and --rl-skip-optimizer build no optimizer.
+    rl_skips_optimizer = rl_cfg.perform_rl_step and rl_cfg.rl_skip_optimizer
+    if (args.skip_train or rl_skips_optimizer) and not args.no_load_optim:
         args.no_load_optim = True
-        warn_rank_0('enabling --no-load-optim when skipping training.')
+        warn_rank_0('enabling --no-load-optim: the run builds no optimizer.')
     rl_cfg.validate_run(
         cuda_graph_impl=args.cuda_graph_impl,
+        recompute_granularity=args.recompute_granularity,
         micro_batch_size=args.micro_batch_size,
         global_batch_size=args.global_batch_size,
         train_iters=args.train_iters,
@@ -2854,14 +2829,13 @@ def _add_inference_args(parser):
     group.add_argument(
         '--inference-gc-mode',
         type=str,
-        default='freeze_overlap',
-        choices=['default', 'freeze', 'freeze_overlap'],
+        default='defer_full',
+        choices=['default', 'defer_full'],
         help='Python garbage collection policy while the inference engine serves '
         'requests. "default" leaves automatic collection unchanged. '
-        '"freeze" freezes the long-lived heap after engine setup so '
-        'collections skip it. "freeze_overlap" also runs due collections '
-        'right after each forward pass is submitted, overlapping them with '
-        'GPU work. Defaults to freeze_overlap.',
+        '"defer_full" keeps collecting young objects and defers full '
+        'collections until the engine is idle, suspended or shut down. '
+        'Defaults to defer_full.',
     )
     group.add_argument(
         '--inference-dynamic-batching-logprobs-mode',
@@ -3985,9 +3959,6 @@ def _add_learning_rate_args(parser):
         help='Minimum value for learning rate for the input and output layer. The scheduler'
         'clip values below this threshold',
     )
-    group.add_argument(
-        '--freeze-all-layers', action='store_true', help='Freeze all layers of the model.'
-    )
 
     return parser
 
@@ -4102,7 +4073,8 @@ def _add_mixed_precision_args(parser):
     group.add_argument(
         '--reuse-grad-buf-for-mxfp8-param-ag',
         action='store_true',
-        help='If True, reuse the grad buffer for MXFP8 parameter all-gather.',
+        help='Deprecated and ignored: the grad buffer is reused for the MXFP8 '
+        'parameter all-gather whenever --fp8-param-gather is set.',
     )
     group.add_argument(
         '--mamba-training-ssm-states-dtype',
@@ -4334,12 +4306,6 @@ def _add_distributed_args(parser):
         default=False,
         help='Manually register the FSDP communication buffers to NCCL user buffer.'
         'This option is only effective when use-megatron-fsdp and use-nccl-ub is set.',
-    )
-    group.add_argument(
-        '--create-all-gather-group',
-        action='store_true',
-        help='Create a separate process group for all-gather operations '
-        'to overlap reduce-scatter and all-gather operations.',
     )
     group.add_argument(
         '--data-parallel-sharding-strategy',
@@ -5463,78 +5429,16 @@ def _add_varlen_dataset_args(parser):
 
 
 def _add_logits_distillation_args(parser):
-    group = parser.add_argument_group(title='Logits Distillation')
-    # -- Teacher saving --
-    group.add_argument(
-        '--logits-save-dir', type=str, default=None, help='Directory to save logits.'
+    from megatron.training.config.offline_distillation_config import (
+        LogitsLoadConfig,
+        LogitsSaveConfig,
     )
-    group.add_argument(
-        '--logits-save-top-k', type=int, default=128, help='Number of top logits to save.'
+
+    ArgumentGroupFactory(LogitsSaveConfig, prefix="logits_save").build_group(
+        parser, "offline distillation: teacher logits saving"
     )
-    group.add_argument(
-        '--logits-save-top-p',
-        type=float,
-        default=None,
-        help='Top-P (nucleus) threshold applied after top-K '
-        'selection when saving logits. Only the smallest '
-        'set of entries whose cumulative probability mass '
-        'reaches this threshold is kept. Must be in (0, 1].',
-    )
-    group.add_argument(
-        '--logits-save-top-p-min-k',
-        type=int,
-        default=1,
-        help='Minimum number of entries kept per token when '
-        'top-P masking is active, regardless of '
-        'cumulative mass. Default: 1.',
-    )
-    group.add_argument(
-        '--logits-save-dtype',
-        type=str,
-        default='fp16',
-        choices=['fp16', 'bf16', 'fp32'],
-        help='Dtype for on-disk top-K log-probabilities.',
-    )
-    # -- Student loading --
-    group.add_argument(
-        '--logits-load-dir', type=str, default=None, help='Directory to load logits.'
-    )
-    group.add_argument(
-        '--logits-load-decode-threads',
-        type=int,
-        default=4,
-        help='Number of decode threads for cached-logits zstd '
-        'decompression and torch.load processing.',
-    )
-    group.add_argument(
-        '--logits-load-msc-prefetch-depth',
-        type=int,
-        default=2,
-        help='For MSC/object-storage logits tar shards, number '
-        'of whole tar shards to prefetch into the MSC '
-        'cache ahead of sequential tar consumption.',
-    )
-    group.add_argument(
-        '--logits-load-kd-loss-alpha',
-        type=float,
-        default=1.0,
-        help='KD loss alpha for loading logits. Total loss is calculated as '
-        'alpha * kd_loss + (1 - alpha) * lm_loss.',
-    )
-    group.add_argument(
-        '--logits-load-ignore-errors',
-        action='store_true',
-        default=False,
-        help='When set, KD loss errors are logged as warnings and '
-        'training falls back to LM-only loss instead of crashing.',
-    )
-    group.add_argument(
-        '--logits-load-ignore-hash',
-        action='store_true',
-        default=False,
-        help='When set, skip cached-logits tar metadata hash validation. '
-        'Use only when intentionally loading logits saved with an '
-        'older or otherwise incompatible dataset hash.',
+    ArgumentGroupFactory(LogitsLoadConfig, prefix="logits_load").build_group(
+        parser, "offline distillation: cached logits loading"
     )
     return parser
 

@@ -22,7 +22,10 @@ import megatron.training.training as training_module
 from megatron.core.activations import situlu
 from megatron.core.models.hybrid.hybrid_layer_specs import gdp_stack_spec
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexer, DSAttention
+from megatron.core.transformer.experimental_attention_variant.dsa import dsa_attention_flops
+from megatron.core.transformer.experimental_attention_variant.dsa import (
+    dsa_indexer_flops as core_dsa_indexer_flops,
+)
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.training.logging.dsa_flops import dsa_indexer_flops
 from megatron.training.models import GPTModelConfig, HybridModelConfig, T5ModelConfig
@@ -2651,7 +2654,7 @@ class TestDSAHelperEdgeCases:
         args, _ = _make_dsa_args(loss_coeff, sparse_loss)
         args.dsa_indexer_topk = topk
         assert (
-            DSAIndexer.estimate_flops(
+            core_dsa_indexer_flops(
                 args.transformer,
                 total_real_tokens_in_batch=256,
                 seqlen_squared_sum_in_batch=32768,
@@ -2662,10 +2665,17 @@ class TestDSAHelperEdgeCases:
 
     def test_sparse_core_scale_degenerate_inputs(self):
         """Zero tokens or an unset top-k fall back to the dense scale of 1.0."""
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            _dsa_sparse_core_scale as core_dsa_sparse_core_scale,
+        )
         from megatron.training.training import _dsa_sparse_core_scale
 
         assert _dsa_sparse_core_scale(0, 0, 2048) == 1.0
         assert _dsa_sparse_core_scale(512, 512 * 4096, None) == 1.0
+        assert core_dsa_sparse_core_scale(0, 0, 2048) == 1.0
+        assert core_dsa_sparse_core_scale(512, 512 * 4096, None) == 1.0
+        # Packed lengths 1 and 2 both fit inside a 128-key window.
+        assert core_dsa_sparse_core_scale(3, 5, 128) == 1.0
 
     def test_hybrid_implicit_dsa_rejected(self):
         """A model-wide 'dsa' variant without explicit 'D' layers binds DSA to
@@ -2808,7 +2818,7 @@ class TestDSAFlopsHelpers:
             args, total_tokens, sum_sq, num_dsa_layers=1, num_indexer_layers=0
         )
         expected = (total_tokens * token_term + sum_sq * core_term) / 3
-        assert DSAttention.estimate_flops(
+        assert dsa_attention_flops(
             args.transformer,
             total_real_tokens_in_batch=total_tokens,
             seqlen_squared_sum_in_batch=sum_sq,
@@ -2943,7 +2953,7 @@ class TestDSAKPool:
         expected = 2 * length * (projections + 2 * 32 * compression) + 2 * length**2 * (
             4 * 32 * scoring
         )
-        flops = DSAIndexer.estimate_flops(
+        flops = core_dsa_indexer_flops(
             args.transformer,
             total_real_tokens_in_batch=2 * length,
             seqlen_squared_sum_in_batch=2 * length**2,
@@ -2977,7 +2987,7 @@ class TestDSAKPool:
         )
         compression = 2 * tokens * compression_scale * args.dsa_indexer_head_dim
         scoring = sum_sq * index_dim * scoring_scale
-        assert DSAIndexer.estimate_flops(
+        assert core_dsa_indexer_flops(
             args.transformer, total_real_tokens_in_batch=tokens, seqlen_squared_sum_in_batch=sum_sq
         ) == pytest.approx(projections + compression + scoring)
 
@@ -3044,7 +3054,7 @@ class TestDSAKPool:
         args, _ = _make_dsa_args()
         args.dsa_indexer_kpool = 4
         with pytest.raises(ValueError, match="indexer loss to be disabled"):
-            DSAIndexer.estimate_flops(
+            core_dsa_indexer_flops(
                 args.transformer,
                 total_real_tokens_in_batch=512,
                 seqlen_squared_sum_in_batch=131072,
@@ -3069,7 +3079,7 @@ class TestDSAKPool:
         args, _ = _make_dsa_args(dsa_indexer_loss_coeff=0)
         args.dsa_indexer_kpool = 4
         assert (
-            DSAIndexer.estimate_flops(
+            core_dsa_indexer_flops(
                 args.transformer, total_real_tokens_in_batch=0, seqlen_squared_sum_in_batch=0
             )
             == 0

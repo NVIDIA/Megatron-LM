@@ -623,7 +623,8 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         rng=SimpleNamespace(data_parallel_random_init=False),
         rl=SimpleNamespace(perform_rl_step=False),
         validation=SimpleNamespace(skip_train=not wrap_with_ddp),
-        train=SimpleNamespace(micro_batch_size=1),
+        # The model-builder path reads the all-layer freeze from the train section (#9635).
+        train=SimpleNamespace(micro_batch_size=1, freeze_all_layers=False),
         # setup_model_and_optimizer reads the load policy from the checkpoint section (#8558).
         checkpoint=SimpleNamespace(
             load=None, pretrained_checkpoint=None, load_optim=False, ckpt_convert_format=None
@@ -632,6 +633,10 @@ def test_config_container_forwards_layer_wise_optimizer_to_model_builder(
         get_batch_parallel_size=lambda: 1,
         # The model-builder path checks for ModelOpt distillation on the container (#8340).
         distillation=None,
+        # setup_model_and_optimizer reads the offline logits distillation section (#9635).
+        offline_distillation=None,
+        # setup_model_and_optimizer asks the container whether it builds the optimizer (#9871).
+        builds_optimizer=lambda: wrap_with_ddp,
     )
     pg_collection = mock.Mock()
 

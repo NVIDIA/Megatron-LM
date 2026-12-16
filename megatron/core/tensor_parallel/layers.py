@@ -14,8 +14,10 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 from typing_extensions import override
 
+from megatron.core.fusions.fused_bias_grad import try_accumulate_bias_grad
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.model_parallel_config import ModelParallelConfig
+from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.parallel_state import (
     get_expert_gtp_weight_remat_rank,
     get_global_memory_buffer,
@@ -509,21 +511,29 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         if self.reduce_scatter_embeddings:
             # Data format change to avoid explicit tranposes : [b s h] --> [s b h].
-            output_parallel = output_parallel.transpose(0, 1).contiguous()
+            output_parallel = output_parallel.transpose(0, 1)
             if self.use_inference_optimized_reduce_scatter and InferenceMode.is_active():
                 # Deferred to avoid circular import: inference_layers → TE → layers.
                 from .inference_layers import inference_reduce_scatter_to_sequence_parallel_region
 
+                # Passes the transposed view: the symmetric-memory paths copy it into their
+                # buffer in [s b h] layout directly, without a separate contiguous copy.
                 output = inference_reduce_scatter_to_sequence_parallel_region(
                     output_parallel, self.tp_group, self.config
                 )
             else:
                 output = reduce_scatter_to_sequence_parallel_region(
-                    output_parallel, group=self.tp_group
+                    output_parallel.contiguous(),
+                    group=self.tp_group,
+                    ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
                 )
         elif self.tp_group.size() > 1:
             # Reduce across all the model parallel GPUs.
-            output = reduce_from_tensor_model_parallel_region(output_parallel, group=self.tp_group)
+            output = reduce_from_tensor_model_parallel_region(
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
+            )
         else:
             output = output_parallel
         return output
@@ -619,13 +629,14 @@ def _linear_forward(
     )
     # Cross entropy transforms FP32 logits in place. Have TE write through a 2-D view of
     # the final-shaped allocation, then return the owning tensor rather than that view.
+    # cuBLASLt reads the bias in the output dtype, and TE >= 2.21 rejects any other bias dtype.
     te_general_gemm(
         weight,
         input_2d,
         out_dtype=output_dtype,
         layout="TN",
         out=output.view(-1, weight.size(0)),
-        bias=bias,
+        bias=None if bias is None else bias.to(output_dtype),
     )
     return output
 
@@ -779,6 +790,15 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
         # checks we save the tensor in ctx.
         ctx.main_grad = main_grad
         ctx.use_bias = bias is not None
+        ctx.bias = bias
+        # FSDP gradient buckets are transient: acquire them in backward only.
+        ctx.bias_main_grad = (
+            getattr(bias, "main_grad", None)
+            if bias is not None and not hasattr(bias, "__fsdp_param__")
+            else None
+        )
+        ctx.bias_gradient_accumulation_fusion = gradient_accumulation_fusion
+        ctx.differentiable_bias_grad = False
         ctx.gradient_accumulation_fusion = gradient_accumulation_fusion
         ctx.allreduce_dgrad = allreduce_dgrad
         ctx.sequence_parallel = sequence_parallel
@@ -959,7 +979,27 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                     torch.matmul(grad_output.t(), total_input, out=grad_weight)
             else:
                 grad_weight = grad_output.t().matmul(total_input)
-        grad_bias = grad_output.sum(dim=0) if use_bias else None
+        grad_bias = None
+        if use_bias and ctx.needs_input_grad[2]:
+            bias = ctx.bias
+            # Keep later traversals of a higher-order graph differentiable as well.
+            ctx.differentiable_bias_grad |= torch.is_grad_enabled()
+            accumulate_bias = (
+                not ctx.differentiable_bias_grad
+                and ctx.bias_gradient_accumulation_fusion
+                and hasattr(bias, "grad_added_to_main_grad")
+            )
+            # Only opt in when the owning wrapper provides an FP32 buffer and
+            # the fused-accumulation hook protocol. Ordinary autograd and
+            # low-precision communication buffers retain their existing path.
+            if accumulate_bias and try_accumulate_bias_grad(bias, grad_output, ctx.bias_main_grad):
+                # Leave .grad available for other uses of the same bias. The zero
+                # contributes only an autograd edge for the wrapper hooks.
+                grad_bias = torch.zeros_like(bias)
+            else:
+                # Keep the legacy reduction order when deferred wgrad leaves a 3-D tensor.
+                # Autograd reduces the remaining batch dimension to the bias shape.
+                grad_bias = grad_output.sum(dim=0)
 
         # GTP: reduce-scatter wgrad
         if ctx.gtp_remat_size > 1 and grad_weight is not None:
@@ -1769,10 +1809,16 @@ class RowParallelLinear(torch.nn.Module):
             output_ = output_parallel
         elif self.sequence_parallel:
             output_ = reduce_scatter_to_sequence_parallel_region(
-                output_parallel, group=self.tp_group
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
             )
         else:
-            output_ = reduce_from_tensor_model_parallel_region(output_parallel, group=self.tp_group)
+            output_ = reduce_from_tensor_model_parallel_region(
+                output_parallel,
+                group=self.tp_group,
+                ordered=use_ordered_tp_reduce(self.tp_group, output_parallel.dtype),
+            )
         if not self.skip_bias_add:
             output = (output_ + self.bias) if self.bias is not None else output_
             output_bias = None

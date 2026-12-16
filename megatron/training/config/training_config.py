@@ -22,6 +22,9 @@ class TrainingConfig:
     vision_pretraining_type: Literal["classify", "inpaint", "dino"] | None = None
     """Vision pretraining objective, or None when vision pretraining is disabled."""
 
+    freeze_all_layers: bool = False
+    """Freeze model parameters and run forward-only, for example when saving teacher logits."""
+
     micro_batch_size: int | None = None
     """Batch size per model instance (local batch size). Global batch size is local batch size times
     data parallel size times number of micro batches."""

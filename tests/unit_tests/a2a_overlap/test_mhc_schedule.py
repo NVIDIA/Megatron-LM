@@ -122,6 +122,10 @@ class _RecordingChunk:
         self.recompute_full = False
         # Match TransformerModelChunkSchedulePlan's model state read by run().
         self._model_chunk_state = SimpleNamespace(model=None)
+        # Match TransformerModelChunkSchedulePlan's unpaired-layer flag and backward-complete
+        # hook, both read by run().
+        self.unpaired_layer_post_process = False
+        self._on_backward_complete = None
 
     def record_current_stream(self):
         self.calls.append("chunk.record_current_stream")
