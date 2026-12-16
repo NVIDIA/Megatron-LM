@@ -369,16 +369,33 @@ The tables' optimizer state follows the checkpoint format:
 
 ## Lookup ahead of the fusion
 
-The layers call the module once:
-`engram(hidden_states, input_ids, packed_seq_params, add_to_hidden_states=True)` hashes the
-token IDs, looks the rows up and fuses them into the hidden states. A model that drives the
-module itself can run the first two ahead of the third:
+HybridModel normally looks up rows at each memory layer. In eager CUDA training,
+`--engram-overlap-lookup` (or `EngramConfig(overlap_lookup=True, ...)`) submits lookups
+on a side stream. The first stage can issue requests before token embedding. Each
+consumer waits for its own rows. Evaluation keeps the inline path. Full activation
+checkpointing retains the retrieved rows and passes them into the checkpoint, so replay
+repeats fusion without fetching rows again. This can increase activation memory.
+
+For dense TP1/CP1/PP1 stacks without custom layers or pending parameter publication,
+one worker submits the stage’s lookups in order. With multiple Engram layers on the
+stage, the worker submits all local lookups as a batch before the host starts launching
+model compute. Each layer waits on its own CUDA event at fusion. A single lookup
+can still be submitted concurrently with compute.
+Other layouts submit one ahead on the caller thread. Overlap depends on the
+work available before fusion. CUDA graph capture and symmetric MXFP8 are unsupported
+with this option. Backward follows the original autograd edges.
+
+Custom hosts can schedule a lookup on the caller's stream:
 
 ```python
 result = engram.lookup(input_ids, packed_seq_params)
 ...
 hidden_states = engram(hidden_states, add_to_hidden_states=True, lookup=result)
 ```
+
+For a CUDA side stream, call `pending = prefetch_lookup(engram, input_ids, packed_seq_params)`
+from `megatron.core.models.engram`, then pass `lookup=pending.wait()` at fusion. The wait
+orders the consumer stream after the producer. Dynamic counts can still block the caller.
 
 `lookup` returns an `EngramLookupResult`, which holds all the fusion needs from the row: the
 rows of this rank's positions (`memory`, `[S, B, memory width]`, which carries the gradient edge
@@ -394,7 +411,7 @@ in its context-parallel layout.
   tensor arguments and rebuild the result inside it, as
   `EngramLookupResult(memory, result.valid, result.cu_seqlens)`. The region then replays the
   fusion only, and returns the gradient of the rows to the one lookup made outside it.
-- The lookup has data-dependent shapes and must not run while a CUDA graph is captured.
+- Eager lookups have data-dependent shapes. Keep prefetch outside graph capture.
 
 ## Limitations
 

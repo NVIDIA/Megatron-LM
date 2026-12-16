@@ -219,6 +219,7 @@ class HyperConnectionHybridLayer(
         packed_sequence_cp_metadata: Optional[PackedSequenceCPMetadata] = None,
         mhc_recompute_manager=None,
         input_ids: Optional[Tensor] = None,
+        engram_lookup=None,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Run the wrapped hybrid layer through one layer-boundary mHC update."""
         if self._inner_layer_owns_engram():
@@ -227,7 +228,7 @@ class HyperConnectionHybridLayer(
             # paths below bypass TransformerLayer's own injection: the fast path calls the
             # sublayer helpers directly, and the fallback path passes skip_engram=True.
             hidden_states = self.inner_layer._maybe_apply_engram(
-                hidden_states, input_ids, packed_seq_params
+                hidden_states, input_ids, packed_seq_params, engram_lookup
             )
 
         aggregated, h_res, h_post, residual = self.hyper_connection(

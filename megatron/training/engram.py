@@ -132,6 +132,7 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         embedding_lr_multiplier=args.engram_embedding_lr_multiplier,
         embedding_weight_decay=args.engram_embedding_weight_decay,
         freeze_embedding=getattr(args, "engram_freeze_embedding", False),
+        overlap_lookup=getattr(args, "engram_overlap_lookup", False),
         parallel_size=getattr(args, "engram_parallel_size", None),
         table_storage=getattr(args, "engram_table_storage", "model"),
         communication_backend=getattr(args, "engram_communication_backend", None),
@@ -173,6 +174,11 @@ def validate_engram_training_config(
             "engram_layer_ids must fall within the model's 1-based layer range "
             f"[1, {transformer_config.num_layers}]; got {config.layer_ids}."
         )
+    if config.overlap_lookup:
+        if transformer_config.cuda_graph_impl != "none":
+            raise ValueError("Engram lookup overlap requires eager training.")
+        if config.communication_backend == "symmetric" and config.table_storage == "mxfp8":
+            raise ValueError("Engram lookup overlap does not support symmetric MXFP8 tables.")
     if expected_tokenizer_vocab_size is not None:
         config.validate_vocabulary(expected_tokenizer_vocab_size)
     memory_layers = {}

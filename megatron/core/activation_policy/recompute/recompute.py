@@ -31,6 +31,7 @@ def checkpointed_forward(
     layer_offset: int = 0,
     packed_sequence_cp_metadata: object | None = None,
     input_ids: Optional[Tensor] = None,
+    engram_prefetch=None,
 ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
     """Forward method with activation checkpointing.
 
@@ -44,6 +45,7 @@ def checkpointed_forward(
         packed_sequence_cp_metadata (optional): Packed-sequence CP metadata for Mamba layers.
         input_ids (Tensor, optional): Boundary-layout token IDs for hash-routed MoE,
             Engram and custom layers.
+        engram_prefetch: Per-layer pending lookups from this decoder invocation.
 
     Returns:
         If extract_layer_indices is empty: hidden_states tensor
@@ -73,7 +75,7 @@ def checkpointed_forward(
     assert not is_dual_rope or len(rotary_pos_emb) == 2, "Dual RoPE input length is not equal to 2"
     rotary_pos_emb = rotary_pos_emb if is_dual_rope else (None, rotary_pos_emb)
 
-    def custom(start: int, end: int):
+    def custom(start: int, end: int, lookups):
         def custom_forward(
             hidden_states,
             attention_mask,
@@ -83,6 +85,7 @@ def checkpointed_forward(
             rotary_pos_emb_global,
             padding_mask=None,
             input_ids=None,
+            *memories,
         ):
             rotary_pos_emb = (
                 (rotary_pos_emb_local, rotary_pos_emb_global)
@@ -141,6 +144,9 @@ def checkpointed_forward(
                     is_custom_layer or owns_engram or getattr(router, "is_hash_layer", False)
                 ):
                     layer_kwargs["input_ids"] = layer_input_ids
+                if index in lookups:
+                    offset, finish = lookups[index]
+                    layer_kwargs["engram_lookup"] = finish(memories[offset])
                 with inner_quantization_context:
                     if is_custom_layer and not getattr(
                         layer, "supports_hybrid_recompute_kwargs", False
@@ -205,7 +211,17 @@ def checkpointed_forward(
 
     def chunk_runner(start: int, end: int, use_checkpoint: bool):
         nonlocal hidden_states, context
-        cf = custom(start, end)
+        # Each checkpoint takes the rows as explicit tensor inputs. Its replay
+        # only repeats fusion and returns gradients to the original lookup.
+        lookups = {}
+        memories: List[Tensor] = []
+        if engram_prefetch is not None:
+            for index in range(start, end):
+                pending = next(engram_prefetch, None)
+                if pending is not None:
+                    lookups[index] = (len(memories), pending.finish)
+                    memories.append(pending.memory)
+        cf = custom(start, end, lookups)
         if use_checkpoint and self.config.enable_mhc_connections:
             # mHC expands the block input and its zero-dropout BDA path can return views.
             # Distributed activation checkpointing replaces the first input's .data, which
@@ -222,6 +238,7 @@ def checkpointed_forward(
             *rotary_pos_emb,
             padding_mask,
             input_ids,
+            *memories,
         )
         if use_checkpoint:
             hidden_states, context = precision_aware_checkpoint(

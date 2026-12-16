@@ -45,13 +45,14 @@ def _module(
     tp_group=None,
     cp_group=None,
     cp_layout=None,
+    layer_ids=(1, 2),
 ):
     artifact = tmp_path / "map.json"
     if not artifact.exists():
-        write_tokenizer_map(artifact, vocab_size=32, layer_ids=(1, 2))
+        write_tokenizer_map(artifact, vocab_size=32, layer_ids=layer_ids)
     engram_config = EngramConfig(
         global_vocab_sizes=(17, 19),
-        layer_ids=(1, 2),
+        layer_ids=layer_ids,
         max_ngram_order=3,
         num_hash_heads=2,
         memory_dim=8,
@@ -391,3 +392,141 @@ def test_zigzag_cp_lookup_holds_the_rows_of_each_rank(tmp_path, monkeypatch, lay
         assert not torch.equal(
             result.memory, select_contiguous(reference.memory, cp_size, cp_rank, 0)
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA stream handoff")
+@pytest.mark.parametrize("variant", ["deepseek", "deepseek_v41"])
+def test_prefetch_preserves_packed_gradients_and_microbatch_order(tmp_path, variant):
+    """Two in-flight rows must survive reverse-order consumption on another stream."""
+    from megatron.core.models.engram import prefetch_lookup
+
+    module = _module(tmp_path, variant=variant, num_streams=2).cuda()
+    packed = _packed(7, _SEQUENCE - 5)
+    packed.cu_seqlens_q = packed.cu_seqlens_q.cuda()
+    samples = [_inputs(num_streams=2, batch_size=1, seed=i) for i in (5, 12)]
+    samples = [(ids.cuda(), hidden.cuda().requires_grad_()) for ids, hidden in samples]
+    reference = []
+    for ids, hidden in samples:
+        y = module(hidden, ids, packed)
+        reference.append((y.detach(), _gradients(module, y, hidden)))
+
+    tickets = [prefetch_lookup(module, ids, packed) for ids, _ in samples]
+    for (_, hidden), ticket, (expected, grads) in reversed(list(zip(samples, tickets, reference))):
+        y = module(hidden, lookup=ticket.wait())
+        assert torch.equal(y, expected)
+        for got, want in zip(_gradients(module, y, hidden), grads):
+            assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA stream handoff")
+@pytest.mark.parametrize("recompute", [False, True])
+@pytest.mark.parametrize("layer_ids", [(2,), (2, 4)])
+def test_hybrid_prefetch_looks_up_once_before_compute(tmp_path, recompute, layer_ids, monkeypatch):
+    """Check the production schedule and checkpoint replay with two different batches."""
+    from threading import Event
+
+    from .test_hybrid_composition import _make_stack, _RecordingLayer
+
+    class Layer(_RecordingLayer):
+        def forward(self, hidden_states, **kwargs):
+            if self.engram is None:
+                calls.append("compute")
+                if len(layer_ids) == 1 and not recompute:
+                    assert submitted.wait(10)
+                    computing.set()
+                return hidden_states.sin(), None
+            return (
+                self._maybe_apply_engram(
+                    hidden_states,
+                    kwargs["input_ids"],
+                    kwargs["packed_seq_params"],
+                    kwargs.get("engram_lookup"),
+                ),
+                None,
+            )
+
+    memories = torch.nn.ModuleList(
+        _module(tmp_path, layer_number=i, layer_ids=layer_ids).cuda() for i in layer_ids
+    )
+    cfg = dict(recompute_granularity="full", recompute_method="uniform", recompute_num_layers=1)
+    layers = []
+    for memory in memories:
+        memory.engram_config.overlap_lookup = True
+        layers.extend((Layer(memory.layer_number - 1), Layer(memory.layer_number, engram=memory)))
+    stack = _make_stack(layers, "*" * len(layers), **(cfg if recompute else {}))
+    old_lookup = Engram.lookup
+    calls = []
+    computing, submitted = Event(), Event()
+
+    def lookup(memory, *args, **kwargs):
+        # A single lookup can still submit concurrently with the first layer.
+        if len(layer_ids) == 1 and not recompute and not computing.is_set():
+            submitted.set()
+            assert computing.wait(10)
+        result = old_lookup(memory, *args, **kwargs)
+        calls.append(memory.layer_number)
+        return result
+
+    monkeypatch.setattr(Engram, "lookup", lookup)
+    for seed in (5, 13):
+        ids, hidden = _inputs(seed=seed)
+        ids, hidden = ids.cuda(), hidden.cuda().requires_grad_()
+        computing.set()
+        expected = hidden
+        for memory in memories:
+            expected = memory(expected.sin(), ids, add_to_hidden_states=True)
+        grads = _gradients(memories, expected, hidden)
+        calls.clear()
+        computing.clear()
+        submitted.clear()
+        got = stack(hidden, attention_mask=None, input_ids=ids)
+        if len(layer_ids) > 1:
+            assert calls[: len(layer_ids)] == list(layer_ids)
+        assert torch.equal(got, expected)
+        for actual, ref in zip(_gradients(memories, got, hidden), grads, strict=True):
+            torch.testing.assert_close(actual, ref, rtol=1e-12, atol=1e-14)
+        assert [call for call in calls if call != "compute"] == list(layer_ids)
+        assert calls.count("compute") == len(layer_ids) * (1 + int(recompute))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA stream handoff")
+def test_frozen_prefetch_waits_for_tables_and_fuses_once_in_mhc(tmp_path, monkeypatch):
+    from megatron.core.models.engram import prefetch_lookup
+    from megatron.core.utils import PARAM_READY_CALLBACK_ATTR
+
+    from .test_hybrid_composition import _RecordingMlpLayer, _wrap_with_passthrough_mhc
+
+    module = _module(tmp_path).cuda()
+    module.embedding.requires_grad_(False)
+    tokens, hidden = (t.cuda() for t in _inputs())
+    expected = module(hidden, tokens, add_to_hidden_states=True)
+    weight = module.embedding.tables[0].weight
+    original = weight.detach().clone()
+    weight.zero_()
+    monkeypatch.setattr(
+        weight, PARAM_READY_CALLBACK_ATTR, lambda: weight.copy_(original), raising=False
+    )
+    ticket = prefetch_lookup(module, tokens)
+    assert not ticket.memory.requires_grad
+
+    def no_second_lookup(*args, **kwargs):
+        pytest.fail("mHC looked up a prefetched row twice")
+
+    monkeypatch.setattr(module, "lookup", no_second_lookup)
+    wrapper = _wrap_with_passthrough_mhc(_RecordingMlpLayer(engram=module))
+    wrapper(hidden, attention_mask=None, input_ids=tokens, engram_lookup=ticket.wait())
+    assert torch.equal(wrapper.hyper_connection.inputs[0], expected)
+
+
+def test_overlap_rejects_unsupported_stream_combinations(tmp_path):
+    from megatron.training.engram import validate_engram_training_config
+
+    from .test_hybrid_composition import _engram_config, _transformer_config
+
+    cfg = _engram_config(tmp_path)
+    cfg.overlap_lookup = True
+    with pytest.raises(ValueError, match="eager training"):
+        validate_engram_training_config(cfg, _transformer_config(cuda_graph_impl="full_iteration"))
+    cfg.communication_backend, cfg.table_storage = "symmetric", "mxfp8"
+    with pytest.raises(ValueError, match="symmetric MXFP8"):
+        validate_engram_training_config(cfg, _transformer_config())

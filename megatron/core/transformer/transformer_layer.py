@@ -859,6 +859,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         *,
         inference_params: Optional[Any] = None,
         skip_engram: bool = False,
+        engram_lookup=None,
     ):
         """
         Perform a forward pass through the attention layer and the layernorms before and after
@@ -886,6 +887,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
                 MoE layers use them later in ``_forward_mlp``.
             residual_stream_recompute_context (ResidualStreamRecomputeContext, optional):
                 Call-local ordered replay state for configured residual connections.
+            engram_lookup: Rows prefetched for this layer and microbatch.
             skip_engram (bool): Set by an outer hyper-connection wrapper that already added the
                 Engram memory to its n-stream tensor.
 
@@ -899,7 +901,9 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         if not skip_engram:
             # skip_engram=True means an outer hyper-connection wrapper already added the memory
             # residual to the n-stream tensor, before its read gate.
-            hidden_states = self._maybe_apply_engram(hidden_states, input_ids, packed_seq_params)
+            hidden_states = self._maybe_apply_engram(
+                hidden_states, input_ids, packed_seq_params, engram_lookup
+            )
 
         if residual_stream_recompute_context is None:
             input_layernorm_output, residual, attn_state = self._run_input_layernorm(hidden_states)
@@ -1309,7 +1313,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
 
         return hidden_states, context
 
-    def _maybe_apply_engram(self, hidden_states, input_ids, packed_seq_params=None):
+    def _maybe_apply_engram(self, hidden_states, input_ids, packed_seq_params=None, lookup=None):
         """Add the Engram residual for the layers that carry an Engram module.
 
         Unsupported inputs are rejected by HybridModel.forward, which every pipeline stage
@@ -1319,6 +1323,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         engram = getattr(self, "engram", None)
         if engram is None:
             return hidden_states
+        if lookup is not None:
+            return engram(hidden_states, lookup=lookup, add_to_hidden_states=True)
         return engram(hidden_states, input_ids, packed_seq_params, add_to_hidden_states=True)
 
     @copy_signature(_forward_attention)
