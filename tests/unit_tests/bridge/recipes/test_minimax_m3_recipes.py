@@ -11,7 +11,7 @@ from transformers import MiniMaxM3VLConfig
 
 from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.models.minimax.minimax_m3.minimax_m3_config import MiniMaxM3ModelConfig
-from megatron.bridge.models.minimax.recipes.h100.minimax_m3 import (
+from megatron.bridge.models.minimax.minimax_m3.recipes.h100.minimax_m3 import (
     minimax_m3_pretrain_256gpu_h100_bf16_config,
     minimax_m3_sft_128gpu_h100_bf16_config,
 )

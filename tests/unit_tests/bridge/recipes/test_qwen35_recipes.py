@@ -12,8 +12,8 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 
 from megatron.bridge.models.qwen.qwen35.modeling.hybrid import Qwen35HybridAttentionLayer
 from megatron.bridge.models.qwen.qwen35.modeling.model_config import Qwen35HybridModelConfig
-from megatron.bridge.models.qwen.recipes.gb200 import qwen35
-from megatron.bridge.models.qwen.recipes.gb200.qwen35 import (
+from megatron.bridge.models.qwen.qwen35.recipes.gb200 import qwen35
+from megatron.bridge.models.qwen.qwen35.recipes.gb200.qwen35 import (
     qwen35_text_9b_pretrain_8gpu_gb200_bf16_config,
     qwen35_text_9b_pretrain_8gpu_gb200_bf16_deterministic_config,
     qwen35_text_35b_a3b_pretrain_8gpu_gb200_bf16_config,
@@ -259,7 +259,7 @@ def test_run_recipe_dry_run(recipe, capsys):
     run_recipe.main(
         [
             "--recipe",
-            f"megatron.bridge.models.qwen.recipes.gb200.qwen35:{recipe.__name__}",
+            f"megatron.bridge.models.qwen.qwen35.recipes.gb200.qwen35:{recipe.__name__}",
             "--dry-run",
             "train.train_iters=50",
         ]
