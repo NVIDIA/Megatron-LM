@@ -11,6 +11,7 @@ from megatron.core.extensions.transformer_engine import is_grouped_tensor_marked
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.tensor_parallel.random import is_checkpoint_without_output_tensor
+from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.ops.paged_stash import (
     GLOBAL_BLOCK_SIZE,
     GLOBAL_MAX_BLOCKS,
@@ -1154,6 +1155,7 @@ class PagedStashRunner:
         self.forward_backward_func = forward_backward_func
         self.moe_layers = []
         self.megakernel_moe_layers = []
+        self._routers = []
         # Peak per-rank receive capacity the last over-budget step needed, and the
         # moe_expert_rank_capacity_factor that would have covered it, if the backend reports
         # them (NCCL EP only). Both set by check_moe_overflow.
@@ -1193,6 +1195,8 @@ class PagedStashRunner:
                 if hasattr(token_dispatcher, 'check_over_budget'):
                     self.moe_layers.append(module)
                     _track_cfg(getattr(module, 'config', None))
+                if hasattr(module, 'expert_bias'):
+                    self._routers.append(module)
 
     def _set_moe_paged_stash_all(self, value: bool) -> None:
         """Set moe_paged_stash on every tracked training, model, and MoE config."""
@@ -1414,6 +1418,13 @@ class PagedStashRunner:
         saved_moe_paged_stash_values = [
             (config, config.moe_paged_stash) for config in self._configs_to_sync_moe_paged_stash
         ]
+        saved_router_state = []
+        if training:
+            for router in self._routers:
+                for name in ('expert_bias', 'qb_beta', 'qb_bin_bounds'):
+                    tensor = getattr(router, name, None)
+                    if tensor is not None:
+                        saved_router_state.append((tensor, tensor.clone()))
         num_tries = 0
         while True:
             num_tries += 1
@@ -1491,5 +1502,16 @@ class PagedStashRunner:
             assert (
                 num_tries < _MAX_RERUN_ATTEMPTS
             ), f"PagedStashRunner: num_tries {num_tries} exceeded max attempts!!!"
+            if training:
+                from megatron.core.transformer.experimental_attention_variant.dsa import (
+                    DSAIndexerLossLoggingHelper,
+                )
+                from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
+
+                for tensor, saved in saved_router_state:
+                    tensor.copy_(saved)
+                get_moe_metrics_tracker().clear()
+                MTPLossLoggingHelper.clean_metrics_in_tracker()
+                DSAIndexerLossLoggingHelper.clean_loss_in_tracker(preserve_groups=True)
             self.prepare_for_rerun(is_training=training)
         return result

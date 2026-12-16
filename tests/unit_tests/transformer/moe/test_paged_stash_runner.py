@@ -9,7 +9,10 @@ import torch
 from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossLoggingHelper
+from megatron.core.transformer.moe.moe_logging import MoEMetricsTracker
 from megatron.core.transformer.moe.paged_stash import PagedStashManager, PagedStashRunner
+from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.test_utilities import Utils
 
@@ -42,6 +45,15 @@ class _FakeMoELayer(torch.nn.Module):
         super().__init__()
         self.config = config
         self.token_dispatcher = _FakeTokenDispatcher(config)
+
+
+class _FakeRouter(torch.nn.Module):
+
+    def __init__(self):
+        super().__init__()
+        self.expert_bias = torch.zeros(4)
+        self.qb_beta = torch.zeros(4)
+        self.qb_bin_bounds = torch.zeros(4)
 
 
 class _FakeTransformerLayer(torch.nn.Module):
@@ -221,6 +233,52 @@ def test_retry_disables_and_restores_per_module_configs(monkeypatch):
         decoder_moe_config.moe_paged_stash,
         mtp_moe_config.moe_paged_stash,
     ) == (True, True, True, False)
+
+
+def test_retry_discards_router_updates_and_loss_logs_of_failed_attempt(monkeypatch):
+    """A retried step updates router state and adds to the loss logs once."""
+    config = _config(True)
+    decoder_moe = _FakeMoELayer(config)
+    decoder_moe.router = _FakeRouter()
+    model = _FakeModelChunk(config, decoder_moe, _FakeMoELayer(config), nested_mtp=False)
+    tracker = MoEMetricsTracker()
+    monkeypatch.setattr("megatron.core.transformer.moe.moe_logging._MOE_METRICS_TRACKER", tracker)
+    mtp_tracker = {"loss_values": torch.zeros(1)}
+    monkeypatch.setattr(MTPLossLoggingHelper, 'tracker', mtp_tracker)
+    dsa_tracker = {"values": torch.zeros(1)}
+    monkeypatch.setattr(DSAIndexerLossLoggingHelper, 'tracker', dsa_tracker)
+
+    def forward_backward_func(**_):
+        tracker.record("paged_stash_retry_metric", torch.tensor(1.0), layer_number=1, num_layers=1)
+        mtp_tracker["loss_values"].add_(1)
+        dsa_tracker["values"].add_(1)
+        decoder_moe.router.expert_bias.add_(1)
+        decoder_moe.router.qb_beta.add_(1)
+        decoder_moe.router.qb_bin_bounds.add_(1)
+
+    monkeypatch.setattr(
+        PagedStashManager,
+        'STASH_MGR',
+        SimpleNamespace(overflow=None, host_spill=None, release_stash_buffers=lambda: None),
+    )
+    runner = PagedStashRunner(
+        config=config,
+        copy_main_params=False,
+        model=[model],
+        optimizer=None,
+        forward_backward_func=forward_backward_func,
+    )
+    overflow_results = iter([(0, 1, 0), (0, 0, 0)])
+    runner.check_moe_overflow = lambda: next(overflow_results)
+
+    runner(model=[model], data_iterator=None, num_microbatches=1, seq_length=1, forward_only=False)
+
+    assert torch.equal(decoder_moe.router.expert_bias, torch.ones(4))
+    assert torch.equal(decoder_moe.router.qb_beta, torch.ones(4))
+    assert torch.equal(decoder_moe.router.qb_bin_bounds, torch.ones(4))
+    assert tracker.metrics["paged_stash_retry_metric"].values.tolist() == [1.0]
+    assert mtp_tracker["loss_values"].tolist() == [1.0]
+    assert dsa_tracker["values"].tolist() == [1.0]
 
 
 def test_hybrid_mtp_dispatcher_signals_over_budget(monkeypatch):
