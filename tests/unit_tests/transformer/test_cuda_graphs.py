@@ -234,9 +234,7 @@ def test_failed_capture_restores_global_state(monkeypatch, has_te_modules, failu
     """Propagate capture errors while restoring only the state started by this call."""
     monkeypatch.setattr(_CudagraphGlobalRecord, "cudagraph_created", False)
     monkeypatch.setattr(
-        _CudagraphGlobalRecord,
-        "cudagraph_record",
-        [(_new_runner(need_backward=False), "fwd")],
+        _CudagraphGlobalRecord, "cudagraph_record", [(_new_runner(need_backward=False), "fwd")]
     )
     monkeypatch.setattr(cuda_graphs_module, "_IS_GRAPH_CAPTURING", False)
     monkeypatch.setattr(cuda_graphs_module, "_IS_GRAPH_WARMUP", False)
