@@ -232,6 +232,16 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(
     )
     assert (valid, test) == (None, None)
     assert next(iter(external))["input_ids"].tolist() == [[0, 1, 2, 3]]
+    # VLM consumers receive a batch by broadcast on the other TP ranks.
+    from megatron.bridge.data.utils import get_dataset_provider
+    from megatron.training.datasets import providers
+    from megatron.training.forward_steps.vlm_step import forward_step
+
+    provider = providers.bind_recipe_dataset_provider(
+        get_dataset_provider(config), type(config), data, forward_step
+    )
+    monkeypatch.setattr(providers.mpu, "get_tensor_model_parallel_rank", lambda: 1)
+    assert provider([1, 0, 0]) == (None, None, None)
     with pytest.raises(ValueError, match="full-validation"):
         EnergonDatasetBuilder(config, collate_fn=_collate).build(
             DatasetBuildContext(

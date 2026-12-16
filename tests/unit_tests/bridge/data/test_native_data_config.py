@@ -252,7 +252,9 @@ def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, r
     run_config.model.transformer.max_seq_length_per_sample = 16
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
-    monkeypatch.setattr(api, "is_dataset_built_on_rank", lambda **_: True)
+    monkeypatch.setattr(
+        "megatron.training.datasets.providers.is_dataset_built_on_rank", lambda **_: True
+    )
     monkeypatch.setattr(global_vars, "get_tokenizer", object)
     monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
 
@@ -271,13 +273,11 @@ def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, r
 
     monkeypatch.setitem(DATASET_PROVIDERS, Replacement, replacement_provider)
 
-    def pretrain_loop(cfg, provider, *args, dataset_rank_predicate, **kwargs):
+    def pretrain_loop(cfg, provider, _model_type, forward_step, **kwargs):
         assert provider is gpt_sft_train_valid_test_datasets_provider
         cfg.data.dataset = RecipeVariant(seq_length=16, vocab_size=128)
         with patch.object(data_utils, "get_dataset_provider", wraps=get_dataset_provider) as lookup:
-            build = bind_recipe_dataset_provider(
-                provider, type(config), cfg.data, dataset_rank_predicate
-            )
+            build = bind_recipe_dataset_provider(provider, type(config), cfg.data, forward_step)
             for stage in (0, 1):
                 train, _, _ = build([8, 0, 0], vp_stage=stage)
                 assert train is expected
@@ -431,15 +431,15 @@ def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, run_config, kind)
     run_config.model.transformer.max_seq_length_per_sample = 16
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
-    monkeypatch.setattr(api, "is_dataset_built_on_rank", lambda **kwargs: True)
+    monkeypatch.setattr(
+        "megatron.training.datasets.providers.is_dataset_built_on_rank", lambda **kwargs: True
+    )
     callbacks = []
     monkeypatch.setattr(
         api,
         "pretrain_loop",
         lambda cfg, provider, *a, **kw: callbacks.append(
-            bind_recipe_dataset_provider(
-                provider, type(config), cfg.data, kw["dataset_rank_predicate"]
-            )
+            bind_recipe_dataset_provider(provider, type(config), cfg.data, a[1])
         ),
     )
     api.pretrain(run_config, lambda *args: None)
