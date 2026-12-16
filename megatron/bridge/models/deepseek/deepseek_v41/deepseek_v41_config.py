@@ -121,6 +121,21 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     """A pipeline stage sends its state inside the activation tensor, whose width therefore
     varies with the state; the stages exchange the tensor's shape with every send."""
 
+    def _validate_cp_layouts(self) -> None:
+        """Run Core's layout checks for a model whose own attention handles contiguous slices.
+
+        Core rejects contiguous attention slices of batches packed by a
+        ``sequence_packing_scheduler`` for every attention variant but its own ``dsv4_hybrid``.
+        The DeepSeek-V4.1 layers attend over contiguous slices of packed documents themselves,
+        so the remaining checks run as they do for that variant.
+        """
+        variant = self.experimental_attention_variant
+        self.experimental_attention_variant = "dsv4_hybrid"
+        try:
+            super()._validate_cp_layouts()
+        finally:
+            self.experimental_attention_variant = variant
+
     def finalize(self) -> None:
         """Run the deferred Megatron Core post-init, then settle ``dsa_kernel_backend``.
 

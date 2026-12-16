@@ -272,6 +272,20 @@ class TestDeepSeekV41Config:
         with pytest.raises(NotImplementedError, match="core_attn"):
             config.validate()
 
+    def test_scheduler_packed_documents_are_accepted_on_contiguous_slices(self):
+        """Core allows a packing scheduler over contiguous attention slices for its own
+        ``dsv4_hybrid`` attention only; these layers attend over contiguous slices themselves."""
+        config = self._config()
+        config.context_parallel_size = 2
+        config.linear_cp_layout = config.attention_cp_layout = "contiguous"
+        config.sequence_packing_scheduler = "dp_balanced"
+        config.max_seqlen_per_dp_cp_rank = 32
+        config.finalize()
+        assert config.experimental_attention_variant != "dsv4_hybrid"
+        config.attention_cp_layout = "zigzag"
+        with pytest.raises(ValueError, match="contiguous"):
+            config.validate()
+
     @pytest.mark.parametrize(
         ("field", "value", "error"),
         [
