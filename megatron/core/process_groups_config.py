@@ -300,6 +300,8 @@ class ProcessGroupCollection:
             same as inter_dist_opt unless the expert instance count differs
 
         # Parameter Replica Domains
+        engram: Row-shard group of the sharded Engram tables, a slice of dp_cp
+        engram_dp: Replica group of those row shards
         parameter_replica_groups: Replica group of each extra parameter domain, keyed by
             domain name (see get_parameter_parallel_domain); 'dense' and 'expert' are implicit
 
@@ -437,6 +439,11 @@ class ProcessGroupCollection:
 
     # _INTRA_DISTRIBUTED_OPTIMIZER_INSTANCE_GROUP
     intra_dist_opt: torch.distributed.ProcessGroup = field(init=False)
+
+    # Row-shard and replica groups of the sharded Engram tables, created by the model builder
+    # (create_row_parallel_groups over dp_cp), never by MPU.
+    engram: torch.distributed.ProcessGroup = field(init=False)
+    engram_dp: torch.distributed.ProcessGroup = field(init=False)
 
     # Replica group of each extra parameter domain, keyed by domain name. 'dense' and 'expert'
     # are implicit (dp_cp and expt_dp); see get_parameter_replica_group.
@@ -649,6 +656,8 @@ class ProcessGroupCollection:
                 parallel_state.get_expert_gtp_weight_remat_group, check_initialized=False
             ),
             # Created by model builders when a model registers an extra parameter domain.
+            'engram': lambda: None,
+            'engram_dp': lambda: None,
             'parameter_replica_groups': dict,
         }
 

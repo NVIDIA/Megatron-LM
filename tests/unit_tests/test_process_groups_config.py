@@ -286,6 +286,8 @@ class TestPGConfigDefaultInitialization:
         model_pgs = ProcessGroupCollection.use_mpu_process_groups()
 
         assert model_pgs.parameter_replica_groups == {}
+        assert model_pgs.engram is None
+        assert model_pgs.engram_dp is None
         assert model_pgs.get_parameter_replica_group('dense') is model_pgs.dp_cp
         assert model_pgs.get_parameter_replica_group('expert') is model_pgs.expt_dp
 

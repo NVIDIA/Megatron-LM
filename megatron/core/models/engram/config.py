@@ -155,6 +155,14 @@ class EngramConfig:
     so they get no gradient buffer or optimizer state and the lookup's backward exchange is
     skipped. The dense half (projections, norms, short convolution) still trains."""
 
+    parallel_size: int | None = None
+    """Number of ranks the rows of every hash-embedding table are sharded over, taken from the
+    data- and context-parallel (dp_cp) group of each pipeline stage; each row shard is replicated
+    over the other size(dp_cp) / parallel_size shards. It must divide size(dp_cp) (checked when
+    initialize_engram_parallel_state creates the groups) and requires tensor and expert tensor
+    parallel sizes of 1 and no GTP weight remat. None shards the rows over the expert-parallel
+    group and replicates them over expert data parallelism."""
+
     tokenizer_remap: torch.Tensor | None = field(init=False, repr=False, default=None)
     """Raw-to-compressed token ID map from the artifact; None for variants that hash raw IDs."""
 
@@ -274,6 +282,13 @@ class EngramConfig:
             raise ValueError("engram_embedding_lr_multiplier must be positive.")
         if self.embedding_weight_decay < 0:
             raise ValueError("engram_embedding_weight_decay must be nonnegative.")
+        if self.parallel_size is not None and (
+            type(self.parallel_size) is not int or self.parallel_size <= 0
+        ):
+            raise ValueError(
+                "engram_parallel_size must be a positive integer or None, got "
+                f"{self.parallel_size!r}."
+            )
         if self.variant_spec.shared_vocab_base and len(set(self.global_vocab_sizes)) != 1:
             raise ValueError(
                 f"{self.variant_spec.name} uses one shared ngram_vocab_size_base; every "
@@ -388,6 +403,8 @@ class EngramConfig:
         layer_cp_layouts: set[str] | None = None,
     ) -> None:
         """Check the process topology and available sequence slices for Engram."""
+        if self.parallel_size is not None:
+            self._validate_sharded_layout(transformer_config)
         if (
             transformer_config.expert_tensor_parallel_size
             != transformer_config.tensor_model_parallel_size
@@ -448,3 +465,30 @@ class EngramConfig:
                     f"{sequence_length} tokens over {tensor_parallel_size} ranks gives "
                     f"{local_sequence_length}."
                 )
+
+    def _validate_sharded_layout(self, transformer_config: Any) -> None:
+        """Reject the parallel layouts that parallel_size cannot shard the tables in.
+
+        Row sharding over dp_cp assumes that its ranks cover a full pipeline stage.
+        It currently excludes tensor, expert-tensor and GTP sharding.
+        """
+        tensor_parallel_size = transformer_config.tensor_model_parallel_size
+        sizes = {
+            "tensor_model_parallel_size": tensor_parallel_size,
+            "expert_tensor_parallel_size": (
+                getattr(transformer_config, "expert_tensor_parallel_size", None)
+                or tensor_parallel_size
+            ),
+            "gtp_weight_remat_size": getattr(transformer_config, "gtp_weight_remat_size", 1),
+            "expert_gtp_weight_remat_size": getattr(
+                transformer_config, "expert_gtp_weight_remat_size", 1
+            ),
+        }
+        unsupported = [f"{name}={size}" for name, size in sizes.items() if size != 1]
+        if unsupported:
+            raise ValueError(
+                "engram_parallel_size shards the tables over the data- and context-parallel "
+                "group, which requires tensor_model_parallel_size, expert_tensor_parallel_size, "
+                "gtp_weight_remat_size and expert_gtp_weight_remat_size of 1; got "
+                f"{', '.join(unsupported)}."
+            )
