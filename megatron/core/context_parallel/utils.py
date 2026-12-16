@@ -207,7 +207,7 @@ def _build_packed_seq_params(
     pad_between_seqs: bool | None = None,
     tp_cp_group: torch.distributed.ProcessGroup | None = None,
 ) -> PackedSeqParams | None:
-    """Keep logical sequence lengths separate from physical padded offsets for every CP layout."""
+    """Build packed sequence metadata for one physical CP layout."""
     cu_seqlens = batch.get('cu_seqlens')
     if cu_seqlens is None:
         return None
