@@ -23,7 +23,10 @@ from typing import List, Optional
 import torch
 
 from megatron.core.inference.config import KVCacheManagementMode
-from megatron.core.inference.contexts.dynamic_context import ContextOverflowError
+from megatron.core.inference.contexts.dynamic_context import (
+    BlockOverflowError,
+    ContextOverflowError,
+)
 from megatron.core.inference.coresident.green_context import (
     release_partitions,
     whole_device_partition,
@@ -404,12 +407,25 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         return self.context.max_sequence_length
 
     def _unsupported_request_error(self, request):
-        """Reject requests for prompt log-probs, which the worker does not compute."""
+        """Reject unsupported scores and MTP waves that can never fit the KV pool."""
         params = request.sampling_params
         if (params.return_log_probs or params.top_n_logprobs > 0) and not (
             params.skip_prompt_log_probs
         ):
             return ValueError("Co-resident prefill returns log-probs of generated tokens only")
+        context = self.context
+        outputs = params.num_tokens_to_generate
+        if context.enable_mtp_kv_cache and outputs > 0:
+            # The worker reserves the first verification window even when the
+            # first token ends the request. Later steps also need draft KV.
+            lookahead = (
+                1 + context.num_speculative_tokens
+                if outputs == 1
+                else outputs - 2 + context._decode_kv_lookahead_tokens
+            )
+            capacity = (context.kv_block_allocator.pool_size - 1) * context.block_size_tokens
+            if len(request.prompt_tokens) + lookahead > capacity:
+                return BlockOverflowError(request.request_id)
         return None
 
     @property
@@ -500,15 +516,18 @@ class CoresidentDynamicInferenceEngine(DynamicInferenceEngine):
         # the last round, possibly nothing. The workers run one joint forward if any of
         # them has prompts.
         tokens = self._start_wave() if running else 0
+        # This round overlaps the next decode step. It can already include the
+        # prompts just collected, even though they do not own decode rows yet.
+        decode_requests = self.context.total_request_count + len(self._prefilled)
         if not self._wave:
-            decoding = running and self.context.total_request_count
+            decoding = running and decode_requests
             self._rounds.put(self._decode_only_round if decoding else self._empty_round)
             self._round_pending = True
             return
         prefill_sms = scheduler.decide(
             SmState(
                 now=now,
-                decode_requests=self.context.total_request_count,
+                decode_requests=decode_requests,
                 round_tokens=tokens,
                 queued_tokens=sum(
                     self.get_request(request_id).remaining_prompt_length

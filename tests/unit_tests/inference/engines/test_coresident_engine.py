@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 
 from megatron.core.inference.config import CoresidentConfig, InferenceConfig, KVCacheManagementMode
+from megatron.core.inference.contexts.dynamic_context import BlockOverflowError
 from megatron.core.inference.coresident import expert_sharing
 from megatron.core.inference.coresident.engine import CoresidentDynamicInferenceEngine
 from megatron.core.inference.coresident.expert_sharing import check_shareable
@@ -748,6 +749,29 @@ def test_abandoned_chunk_does_not_inherit_cached_prefix_across_refit(failed_chun
     assert req.num_cached_tokens == req.num_matched_prefix_blocks == 0
 
 
+@pytest.mark.parametrize("outputs,limit", [(1, 253), (2, 252), (3, 251)])
+def test_prefill_must_fit_mtp_lookahead(outputs, limit):
+    context = types.SimpleNamespace(
+        enable_mtp_kv_cache=True,
+        num_speculative_tokens=2,
+        _decode_kv_lookahead_tokens=4,
+        block_size_tokens=256,
+        kv_block_allocator=types.SimpleNamespace(pool_size=2),  # one usable, one dummy
+    )
+    engine = types.SimpleNamespace(context=context)
+    request = types.SimpleNamespace(
+        request_id=1,
+        prompt_tokens=[1] * limit,
+        sampling_params=SamplingParams(num_tokens_to_generate=outputs),
+    )
+    check = CoresidentDynamicInferenceEngine._unsupported_request_error
+    assert check(engine, request) is None
+    request.prompt_tokens.append(1)
+    assert isinstance(check(engine, request), BlockOverflowError)
+    context.enable_mtp_kv_cache = False
+    assert check(engine, request) is None
+
+
 def test_worker_chunking_applies_to_both_contexts():
     config = InferenceConfig(max_requests=4, max_tokens=512, enable_chunked_prefill=False)
     decode, prefill = coresident_configs(config)
@@ -770,6 +794,8 @@ def test_decode_only_rank_limits_a_peers_prefill():
         context=types.SimpleNamespace(total_request_count=1),
         waiting_request_ids=[],
         _wave=[],
+        _prefilled=deque(),
+        _offloaded=deque(),
         state=EngineState.RUNNING,
         _finish_round=lambda: None,
         _start_wave=lambda: 0,
@@ -782,6 +808,22 @@ def test_decode_only_rank_limits_a_peers_prefill():
     assert [r.level for r in sent] == [0, 2, 0]
     assert all(not r.prompts and not r.tokens for r in sent)
     assert sent[0] is sent[2]
+
+    # A first token is ready, but admission to the next decode step is still pending.
+    engine.context.total_request_count = 0
+    engine._finish_round = lambda: engine._prefilled.append(1)
+    engine._round_done = True
+    CoresidentDynamicInferenceEngine._exchange_prefill(engine, evicted=0)
+    assert sent[-1] is engine._decode_only_round
+
+    # Protect that step even when this rank has its own next wave.
+    engine._finish_round = lambda: None
+    engine._wave = [object()]
+    engine._start_wave = lambda: 128
+    engine._round_done = True
+    CoresidentDynamicInferenceEngine._exchange_prefill(engine, evicted=0)
+    assert sent[-1].level < engine._empty_round.level
+    assert sent[-1].tokens == 128
 
 
 def test_rejects_unsupported_configurations():
