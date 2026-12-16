@@ -2596,7 +2596,7 @@ def setup_model_and_optimizer(
             # gradient storage for parameters that remain trainable (matching get_model behavior).
             _add_model_freeze_pre_wrap_hook(
                 model_config,
-                freeze_all_layers=cfg.train.freeze_all_layers,
+                freeze_all_layers=cfg.train.freeze_all_layers and peft_config is None,
                 freeze_base_model_for_mtp=cfg.model.transformer.freeze_base_model_for_mtp,
             )
 
@@ -2629,6 +2629,7 @@ def setup_model_and_optimizer(
                     pre_wrap_hooks=[
                         *model_config.pre_wrap_hooks,
                         functools.partial(prepare_lora_model, config=cfg),
+                        *([_freeze_all_model_chunks] if cfg.train.freeze_all_layers else []),
                     ],
                 )
             builder = builder_cls(model_config)

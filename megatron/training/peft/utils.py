@@ -128,6 +128,8 @@ def checkpoint_kwargs(model, config):
         for name, parameter in chunk.named_parameters()
         if parameter.requires_grad
     }
+    for chunk in chunks:
+        names.update(getattr(chunk, "_peft_trainable_base_keys", ()))
     fp8_modules = {
         ".".join(part for part in name.split(".") if part != "to_wrap")
         for chunk in chunks
