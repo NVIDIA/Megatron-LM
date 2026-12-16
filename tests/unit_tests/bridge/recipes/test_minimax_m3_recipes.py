@@ -10,7 +10,7 @@ import torch
 from transformers import MiniMaxM3VLConfig
 
 from megatron.bridge.models.minimax.minimax_m3.minimax_m3_config import MiniMaxM3ModelConfig
-from megatron.bridge.models.minimax.recipes.h100.minimax_m3 import (
+from megatron.bridge.models.minimax.minimax_m3.recipes.h100.minimax_m3 import (
     minimax_m3_pretrain_256gpu_h100_bf16_config,
 )
 from megatron.core.datasets.gpt_dataset import MockGPTDataset

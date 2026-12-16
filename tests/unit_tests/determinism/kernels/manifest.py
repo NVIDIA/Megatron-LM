@@ -110,6 +110,26 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="peft_grouped_and_fused",
+        sources=(
+            "megatron/core/transformer/peft/adapters.py",
+            "megatron/core/transformer/peft/expert_adapters.py",
+            "megatron/core/transformer/peft/fused_lora.py",
+            "megatron/core/transformer/peft/lora.py",
+            "megatron/core/transformer/peft/utils.py",
+        ),
+        tests=(K + "test_peft_backends.py",),
+        kind="dispatch",
+        notes="TE FP8, grouped GEMM, fused LoRA, TP2 input regather and row A2A forward/backward.",
+    ),
+    KernelEntry(
+        name="peft_shared_outer",
+        sources=("megatron/core/transformer/peft/shared_outer.py",),
+        tests=(K + "test_peft_shared_outer.py",),
+        kind="dispatch",
+        notes="Packed per-expert LoRA grouped GEMM, including an empty expert and backward.",
+    ),
+    KernelEntry(
         name="mtp_kl_loss",
         sources=("megatron/core/ops/mtp_kl_loss.py",),
         tests=(K + "test_mtp_kl_loss.py",),
@@ -122,6 +142,27 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(K + "test_csa_output_rope.py",),
         kind="triton",
         notes="Alias-safe output/gradient reconstruction, SBHD B>1 and THD/CP positions.",
+    ),
+    KernelEntry(
+        name="wide_residual_shortcut_moe",
+        sources=(
+            "megatron/core/fusions/wide_residual_shortcut/api.py",
+            "megatron/core/fusions/wide_residual_shortcut/configs.py",
+            "megatron/core/fusions/wide_residual_shortcut/forward_kernel.py",
+            "megatron/core/fusions/wide_residual_shortcut/backward_kernel.py",
+            "megatron/core/fusions/wide_residual_shortcut/replay_kernel.py",
+            "megatron/core/fusions/wide_residual_shortcut/kernel_utils.py",
+            "megatron/core/fusions/wide_residual_shortcut/residual_replay.py",
+        ),
+        tests=(
+            K + "test_wide_residual_shortcut.py",
+            "tests/unit_tests/fusions/test_wide_residual_shortcut.py",
+            "tests/unit_tests/models/test_shortcut_block.py",
+        ),
+        kind="triton",
+        notes="Poisoned graph replay of the forward, inference, backward, reductions and "
+        "checkpoint interval replay (with MXFP8 columns); bit-exact autograd replay of every "
+        "seam and of fused/native checkpoint intervals in the fusions test.",
     ),
     # ---------------------------------------------------------------- fused elementwise (jit_fuser / torch.compile)
     KernelEntry(
@@ -360,7 +401,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="streamwise_residual_ops",
         sources=("megatron/core/transformer/streamwise_residual_ops.py",),
-        tests=(K + "test_streamwise_residual_ops.py", K + "test_inference_triton_pdl.py"),
+        tests=(
+            K + "test_streamwise_residual_ops.py",
+            K + "test_inference_triton_pdl.py",
+            "tests/unit_tests/fusions/test_wide_residual_shortcut.py",
+        ),
         kind="triton",
         notes="Fused streamwise read/write with fixed-order controller-gradient reductions; "
         "replay covers identity carry and learned retention.",
@@ -1251,7 +1296,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/inference/quantization/utils.py",
             "megatron/core/inference/moe/flashinfer_mxfp8.py",
         ),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(K + "test_inference_kernels.py", K + "test_wide_residual_shortcut.py"),
         kind="dispatch",
         training_path=False,
         notes="MXFP8Tensor dispatches the Megatron quantize kernel (replayed: "
@@ -1361,16 +1406,6 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "test_exchange_plan_cache_bitwise_and_reused) and the e2e parity module against "
         "TensorParallelMuon duplicated mode. The CI container's emerging-optimizers runs the "
         "GEMM path; the SYRK paths are exercised only where the stack supports them.",
-    ),
-    KernelEntry(
-        name="mfsdp_muon_dispatch",
-        sources=("megatron/core/distributed/fsdp/src/megatron_fsdp/experimental/muon.py",),
-        tests=("tests/unit_tests/distributed/mfsdp_v2/test_muon.py",),
-        kind="dispatch",
-        notes="FsdpMuon calls Emerging Optimizers Muon on matrices gathered to their owners. "
-        "test_muon_matches_reference checks weights, momentum, and forward outputs bitwise "
-        "against unsharded Muon across multiple steps, including an optimizer-state reload. "
-        "Tests exercise the default GEMM path with FP32 and BF16 model weights.",
     ),
     KernelEntry(
         name="csa_deterministic_attention_and_indexer",

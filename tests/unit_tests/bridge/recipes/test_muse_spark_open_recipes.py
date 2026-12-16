@@ -10,7 +10,7 @@ import torch
 from transformers import PretrainedConfig
 
 from megatron.bridge.models.muse.muse_spark_open import MuseSparkBridge, MuseSparkModelConfig
-from megatron.bridge.models.muse.recipes.gb200 import muse_spark_open
+from megatron.bridge.models.muse.muse_spark_open.recipes.gb200 import muse_spark_open
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer, container
