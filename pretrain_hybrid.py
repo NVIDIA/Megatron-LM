@@ -61,7 +61,7 @@ from megatron.training.datasets.utils import get_dataset_input_length
 from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.losses import build_loss_func, language_model_loss
 from megatron.training.training import accumulate_seqlen_stats
-from megatron.training.utils import is_first_or_last_pipeline_stage
+from megatron.training.utils import get_pipeline_prefetched_tokens, is_first_or_last_pipeline_stage
 
 try:
     from megatron.post_training.arguments import add_modelopt_args
@@ -91,6 +91,53 @@ BATCH_KEYS = [
     "position_ids",
     "tokens",
 ]
+
+
+def _engram_tokens(data_iterator, tokens):
+    """Return this microbatch's n-gram memory tokens, distributed before the schedule.
+
+    Every pipeline stage needs the token IDs, including middle stages that own no batch, so
+    the tokens come from the pre-schedule broadcast rather than this rank's data iterator.
+    """
+    prefetched_tokens = get_pipeline_prefetched_tokens(data_iterator, local_tokens=tokens)
+    if tokens is None:
+        # Stages that hold no tokens of their own take the full row, which the prefetch pads
+        # to the fixed pipeline activation length.
+        return prefetched_tokens
+    # Keep the batch's own length, so the row stays aligned with its labels and cu_seqlens.
+    return prefetched_tokens[..., : tokens.shape[-1]]
+
+
+def _split_batch_over_cp(batch, config, tokens_per_sample, required_cp_layouts):
+    """Partition a batch that every TP rank holds over the context-parallel ranks.
+
+    ``tokens_per_sample`` is the dataset's row width, which only the packed-sequence
+    parameters of a batch with ``cu_seqlens`` read.
+    """
+    boundary_layout = get_cp_boundary_layout(config)
+    additional_layouts = set()
+    if required_cp_layouts is not None:
+        additional_layouts.update(required_cp_layouts)
+    elif config.context_parallel_size > 1:
+        additional_layouts.update((config.linear_attention_cp_layout, config.attention_cp_layout))
+    additional_layouts.discard(boundary_layout)
+    cp_batch = get_batches_on_this_cp_rank(
+        batch,
+        boundary_layout=boundary_layout,
+        dynamic_cp=False,
+        cp_group=get_context_parallel_group(),
+        additional_layouts=additional_layouts,
+        sequence_parallel=config.sequence_parallel,
+        tp_group=mpu.get_tensor_model_parallel_group(),
+        tp_cp_group=(
+            mpu.get_tensor_and_context_parallel_group()
+            if (config.sequence_parallel and config.tensor_model_parallel_size > 1)
+            else None
+        ),
+        tokens_per_sample=tokens_per_sample,
+    )
+    cp_batch.prepare_module_layouts()
+    return cp_batch
 
 
 def get_batch(
@@ -133,7 +180,6 @@ def get_batch(
     # The data section's predicates and the dataset's fields; the packing path above needs
     # neither them nor the length.
     cp_size = cfg.model.transformer.context_parallel_size
-    boundary_layout = get_cp_boundary_layout(cfg.model.transformer)
     tp_rank = mpu.get_tensor_model_parallel_rank()
     has_cu_seqlens = cfg.data.has_cu_seqlens()
     # Use the caller's pipeline group when it is given, so a model on its own grid places MTP by
@@ -150,23 +196,43 @@ def get_batch(
     )
     # Dynamic CP always uses the sequence-packing path above.
     assert not cfg.model.transformer.dynamic_context_parallel
+    engram_enabled = getattr(cfg.model.transformer, "engram_enabled", False)
+    full_graph_engram = engram_enabled and cfg.model.transformer.cuda_graph_impl == "full_iteration"
+    if full_graph_engram and has_cu_seqlens:
+        raise ValueError("Full-iteration Engram CUDA graphs require unpacked token rows.")
+    # Every stage has a static batch, including ranks whose only entry is the token
+    # row broadcast before the pipeline schedule. The graph loader refreshes it on replay.
+    graph_batch = next(data_iterator) if full_graph_engram else None
 
     if (
         not is_first_or_last_pipeline_stage(vp_stage)
         and not mtp_on_this_rank
         and not has_cu_seqlens
     ):
-        return ContextParallelBatch(
-            boundary_layout=boundary_layout,
-            batches_by_layout={boundary_layout: dict.fromkeys(BATCH_KEYS)},
-            packed_seq_params_by_layout={boundary_layout: None},
+        if not engram_enabled:
+            boundary_layout = get_cp_boundary_layout(cfg.model.transformer)
+            return ContextParallelBatch(
+                boundary_layout=boundary_layout,
+                batches_by_layout={boundary_layout: dict.fromkeys(BATCH_KEYS)},
+                packed_seq_params_by_layout={boundary_layout: None},
+            )
+        # Engram layers on this stage hash the token row broadcast before the schedule. The
+        # stage builds no dataset, and every TP rank already holds the full row, so there is
+        # nothing to read, broadcast or flatten: only split the row over CP. The batch has no
+        # cu_seqlens, so the split needs no row width, and the stage never looks at the dataset.
+        batch = dict.fromkeys(BATCH_KEYS)
+        batch["tokens"] = (
+            graph_batch["tokens"]
+            if graph_batch is not None
+            else _engram_tokens(data_iterator, None)
         )
+        return _split_batch_over_cp(batch, cfg.model.transformer, None, required_cp_layouts)
 
     # The dataset's row width (the derived pack width for SFT).
     seq_length = get_dataset_input_length(cfg.data.dataset)
     batch = {}
     if tp_rank == 0:
-        batch = next(data_iterator).copy()
+        batch = (graph_batch if graph_batch is not None else next(data_iterator)).copy()
         for key in BATCH_KEYS:
             batch[key] = (
                 batch[key].cuda(non_blocking=True)
@@ -196,6 +262,15 @@ def get_batch(
         is_pipeline_last_stage=mpu.is_pipeline_last_stage(),
     )
 
+    if graph_batch is not None:
+        # TP batch preparation drops tokens on the last stage; Engram still needs them there.
+        batch["tokens"] = graph_batch["tokens"]
+    elif engram_enabled:
+        # Before flattening: flatten_batch_for_packed_sequences reshapes tokens together with
+        # labels and merges cu_seqlens, so substituting afterwards would restore the unflattened
+        # shape and silently misalign tokens against labels.
+        batch['tokens'] = _engram_tokens(data_iterator, batch.get('tokens'))
+
     batch = flatten_batch_for_packed_sequences(batch)
     if collect_seqlen_stats and batch['cu_seqlens'] is not None:
         stats = get_local_real_seqlen_stats([batch], batch['cu_seqlens'].device)
@@ -212,39 +287,11 @@ def get_batch(
             'cu_seqlens': batch['cu_seqlens'],
             'cu_seqlens_padded': batch['cu_seqlens_padded'],
             'max_seqlen': batch['max_seqlen'],
+            # Engram layers on middle stages consume the pipeline-prefetched tokens.
+            'tokens': batch.get('tokens') if engram_enabled else None,
         }
 
-    additional_layouts = set()
-    if required_cp_layouts is not None:
-        additional_layouts.update(required_cp_layouts)
-    elif cp_size > 1:
-        additional_layouts.update(
-            (
-                cfg.model.transformer.linear_attention_cp_layout,
-                cfg.model.transformer.attention_cp_layout,
-            )
-        )
-    additional_layouts.discard(boundary_layout)
-    cp_batch = get_batches_on_this_cp_rank(
-        batch,
-        boundary_layout=boundary_layout,
-        dynamic_cp=False,
-        cp_group=get_context_parallel_group(),
-        additional_layouts=additional_layouts,
-        sequence_parallel=cfg.model.transformer.sequence_parallel,
-        tp_group=tp_group,
-        tp_cp_group=(
-            mpu.get_tensor_and_context_parallel_group()
-            if (
-                cfg.model.transformer.sequence_parallel
-                and cfg.model.transformer.tensor_model_parallel_size > 1
-            )
-            else None
-        ),
-        tokens_per_sample=seq_length,
-    )
-    cp_batch.prepare_module_layouts()
-    return cp_batch
+    return _split_batch_over_cp(batch, cfg.model.transformer, seq_length, required_cp_layouts)
 
 
 def forward_step(
@@ -431,6 +478,10 @@ if __name__ == "__main__":
         args, model_cfg, data_cfg=gpt_data_config_from_args(args)
     )
     if has_nvidia_modelopt and should_use_modelopt_config(args):
+        # Engram is not validated with ModelOpt: the stock builder would compose the memory into
+        # the ModelOpt stack spec and into the distillation teacher (a second copy of the
+        # tables), and the ModelOpt hooks (state restore, QAD freeze, KD) are untested with it.
+        assert not args.engram_enabled, "Engram does not support ModelOpt model building."
         apply_modelopt_model_config(full_config.model, args)
         full_config.distillation = distillation_config_from_args(args, full_config.model)
     set_run_config(full_config)

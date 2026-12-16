@@ -465,6 +465,17 @@ class HybridStack(MegatronModule):
             self.layers = group_layers_into_shortcut_blocks(
                 self.layers, self.layer_config_list, self.config, pp_layer_offset=pp_layer_offset
             )
+            for layer in self.layers:
+                # Both halves of a shortcut pair run outside TransformerLayer._forward_attention,
+                # where the Engram residual is added, so the memory would be silently skipped.
+                if isinstance(layer, ShortcutMoEBlock) and (
+                    self._uses_engram(layer.compute_layer) or self._uses_engram(layer.moe_layer)
+                ):
+                    raise ValueError(
+                        "Engram cannot run inside a shortcut MoE pair (layers "
+                        f"{layer.compute_layer.layer_number} and {layer.moe_layer.layer_number}): "
+                        "both halves bypass the layer entry point that applies the memory."
+                    )
             self._execution_layer_indices = [
                 (
                     layer.attn_local_idx
@@ -477,6 +488,12 @@ class HybridStack(MegatronModule):
         self._execution_layer_config_list = [
             self.layer_config_list[layer_index] for layer_index in self._execution_layer_indices
         ]
+        self._engram_lookahead = tuple(
+            i
+            for i, layer in enumerate(self.layers)
+            if (memory := getattr(getattr(layer, "inner_layer", layer), "engram", None)) is not None
+            and getattr(getattr(memory, "engram_config", None), "overlap_lookup", False)
+        )
 
     def _assert_submodule_configured(
         self, submodules: HybridStackSubmodules, attr_name: str
@@ -529,6 +546,12 @@ class HybridStack(MegatronModule):
             return False
         router = getattr(getattr(inner_layer, "mlp", None), "router", None)
         return bool(getattr(router, "is_hash_layer", False))
+
+    @staticmethod
+    def _uses_engram(layer: torch.nn.Module) -> bool:
+        """Return whether a (possibly mHC-wrapped) TransformerLayer owns an Engram memory."""
+        inner_layer = getattr(layer, "inner_layer", layer)
+        return getattr(inner_layer, "engram", None) is not None
 
     def set_input_tensor(self, input_tensor: Tensor):
         """Set input tensor to be used instead of forward()'s input.
@@ -630,6 +653,7 @@ class HybridStack(MegatronModule):
         packed_seq_params_by_layout: dict[CPLayout, PackedSeqParams | None] | None = None,
         cp_layout_plan: THDCPLayoutPlan | None = None,
         input_ids: Optional[Tensor] = None,
+        prefetch=None,
     ):
         """
         Forward function of the HybridStack class.
@@ -645,9 +669,10 @@ class HybridStack(MegatronModule):
             inference_context (BaseInferenceContext): the inference parameters.
             rotary_pos_emb (Tensor, optional): the rotary positional embeddings.
                 Defaults to None.
-            input_ids (Tensor, optional): Token IDs forwarded to hash-routed
-                TransformerLayer instances and custom layers. Defaults to None.
+            input_ids (Tensor, optional): Token IDs forwarded to hash-routed and
+                Engram-owning TransformerLayer instances and custom layers. Defaults to None.
                 Custom layers must accept None; HybridModel does not forward IDs to MTP stacks.
+            prefetch: Optional per-layer Engram lookups started before the embedding.
         Returns:
             Tensor: the output tensor.
         """
@@ -776,6 +801,16 @@ class HybridStack(MegatronModule):
             else [None] * self.num_layers_per_pipeline_rank
         )
 
+        if (
+            prefetch is None
+            and self.training
+            and getattr(self, "_engram_lookahead", ())
+            and input_ids is not None
+        ):
+            from megatron.core.models.engram.overlap import lookahead
+
+            prefetch = lookahead(self, input_ids, packed_seq_params)
+
         with outer_fp8_context:
             if self.config.recompute_granularity == 'full' and self.training:
                 hidden_states = checkpointed_forward(
@@ -789,6 +824,7 @@ class HybridStack(MegatronModule):
                     packed_seq_params=packed_seq_params,
                     padding_mask=padding_mask,
                     input_ids=input_ids,
+                    engram_prefetch=prefetch,
                     use_inner_quantization_context=(use_inner_fp8_context or use_fp4_context),
                     packed_sequence_cp_metadata=packed_sequence_cp_metadata,
                 )
@@ -801,6 +837,7 @@ class HybridStack(MegatronModule):
                         strict=True,
                     )
                 ):
+                    pending = next(prefetch, None) if prefetch is not None else None
                     layer_packed_seq_params = packed_seq_params
                     residual_stream_recompute_context = residual_stream_recompute_plan[
                         physical_layer_idx
@@ -846,6 +883,9 @@ class HybridStack(MegatronModule):
                         is_custom_layer = (
                             layer_utils.get_custom_layer_type(layer_config) is not None
                         )
+                        # Engram consumes boundary-layout IDs before the attention input
+                        # is redistributed. Every TP rank needs the full CP-local row.
+                        uses_engram = self._uses_engram(layer)
                         layer_input_ids = input_ids
                         with inner_quant_context:
                             if is_custom_layer and not isinstance(
@@ -889,10 +929,15 @@ class HybridStack(MegatronModule):
                                     layer, HyperConnectionHybridLayer
                                 ):
                                     layer_kwargs["mhc_recompute_manager"] = mhc_manager
+                                # Only hash-routed MoE layers, Engram memories and custom layers
+                                # consume the token IDs; the other layers keep their exact kwarg
+                                # set, which TE CUDA graphs fix at capture.
                                 if input_ids is not None and (
-                                    is_custom_layer or self._uses_hash_routing(layer)
+                                    is_custom_layer or uses_engram or self._uses_hash_routing(layer)
                                 ):
                                     layer_kwargs["input_ids"] = layer_input_ids
+                                if pending is not None:
+                                    layer_kwargs["engram_lookup"] = pending.wait()
                                 hidden_states, _ = layer(hidden_states, **layer_kwargs)
                             elif isinstance(layer, MambaLayer):
                                 layer_kwargs = dict(
