@@ -1,5 +1,23 @@
 # Configure optimizer parameter groups in training recipes
 
+From the Megatron-LM training CLI, pass a single-quoted JSON object to
+`--optimizer-config-overrides`. Each key is a parameter-name pattern. This
+example gives attention QKV weights their own peak and minimum learning rates.
+
+```bash
+--lr 0.0003 --min-lr 0.00003 \
+--optimizer-config-overrides '{"*.linear_qkv.weight":{"max_lr":0.001,"min_lr":0.0001}}'
+```
+
+Matching weights use a peak LR of `0.001` and a minimum of `0.0001`. Ordinary
+unmatched weights use `0.0003` and `0.00003`. Add more patterns to the same JSON
+object as needed. The CLI uses Core's existing parameter-name glob matching.
+Supported scheduler fields are `max_lr`, `min_lr`, `start_wd`, `end_wd`, and
+`wd_mult`. Use `--optimizer-config-overrides-mode replace` to replace the
+standard rules described below. The default mode is `extend`.
+
+## Python recipes
+
 `PretrainConfigContainer.optimizer_config_overrides` accepts Core's existing
 `dict[ParamKey, ParamGroupOverride]` or a callable returning that mapping. The callable
 runs after model construction, with keyword arguments `optimizer_config` and `model`.
@@ -49,9 +67,8 @@ ModelOpt gradient-support check. New Bridge recipes assign that callable to
 `optimizer_config_overrides`; the old LSQ provider remains a compatibility wrapper
 for existing configurations. Bridge retains the provider API for downstream integrations.
 
-LSQ's model hook records the actual scale LR on the constructed model; setup consumes
-it per run. Flextron's router LR now uses the recipe mapping. Neither operation patches
-a process-global training function. Standard rules remain Core-owned.
+LSQ's model hook records the scale LR on the constructed model. Training setup
+applies it alongside Core's standard rules for that run.
 
 The ordinary training hook does not configure MIMO's separate per-module optimizer
 factories. Explicit custom/replacement mappings are rejected for that entry point

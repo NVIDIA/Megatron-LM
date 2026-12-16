@@ -28,6 +28,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_pg_size, unwrap_model
+from megatron.inference.utils import quantize_model_weights_for_inference
 from megatron.training import get_args
 from megatron.training import get_model as _get_model
 from megatron.training import get_run_config, print_rank_0
@@ -585,4 +586,9 @@ def get_model(
     assert len(model) == 1, "Virtual PP not supported for VLM inference"
     model = model[0]
     model.eval()
+
+    # Same MXFP8 weight conversion as the text path (get_model_for_inference). It converts
+    # only the inference-optimized layers; TE layers, such as the vision encoder and
+    # projector or a language model built with a TE spec, keep their TE storage.
+    quantize_model_weights_for_inference(model, args)
     return model

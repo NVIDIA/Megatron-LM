@@ -1,11 +1,14 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+import gc
 import os
 import sys
 from argparse import Namespace
 from contextlib import contextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Literal
 
+import pytest
 import torch
 from torch._C._distributed_c10d import PrefixStore
 from torch.distributed import rendezvous
@@ -15,6 +18,7 @@ from megatron.core.inference import utils as inference_utils
 from megatron.core.inference.utils import DeferredFullGC, InferenceMode
 from megatron.core.tensor_parallel import random as tp_random
 from megatron.core.transformer import cuda_graphs, multi_token_prediction
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import is_te_min_version
 from megatron.training.argument_utils import (
     gpt_config_from_args,
@@ -43,6 +47,51 @@ _NVTE_ATTN_ENV_VARS = (
     'NVTE_FLASH_ATTN_V3',
     'NVTE_FLASH_ATTN_V4',
 )
+
+
+def require_canonical_grouped_glu(precision):
+    """Skip canonical grouped-GLU tests on hardware or optional backends without support."""
+    if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
+        pytest.skip("Canonical grouped GLU requires SM100/103.")
+    cudnn = pytest.importorskip("cudnn")
+    grouped_mlp = pytest.importorskip("transformer_engine.pytorch.ops.fused.grouped_mlp")
+    supports = getattr(grouped_mlp, "_cudnn_frontend_supports_gate_then_up", None)
+    if supports is None or not supports(precision):
+        pytest.skip(f"Installed TE/cuDNN does not advertise canonical {precision} grouped GLU.")
+    return cudnn
+
+
+def make_flops_test_layer(module_type, config, **children):
+    """Build a layer for FLOP accounting without allocating parameters or process groups."""
+    module = module_type.__new__(module_type)
+    MegatronModule.__init__(module, config)
+    for name, child in children.items():
+        setattr(module, name, child)
+    return module
+
+
+def make_hybrid_flops_test_chunk(
+    config, layers, *, post_process=True, pp_group=None, vocab_size=32
+):
+    """Build a pipeline chunk from the layer instances whose work the test exercises."""
+    from megatron.core.models.hybrid.hybrid_block import HybridStack
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
+    return make_flops_test_layer(
+        HybridModel,
+        config,
+        decoder=make_flops_test_layer(HybridStack, config, layers=torch.nn.ModuleList(layers)),
+        mtp_process=False,
+        post_process=post_process,
+        vocab_size=vocab_size,
+        share_embeddings_and_output_weights=False,
+        output_layer=(
+            torch.nn.Linear(config.hidden_size, vocab_size, bias=False, device="meta")
+            if post_process
+            else None
+        ),
+        pg_collection=SimpleNamespace(pp=pp_group),
+    )
 
 
 class TestModel(torch.nn.Module):
@@ -184,6 +233,23 @@ def restore_process_state(state):
     _restore_torch_settings(state["torch"])
     if "te_rng_states" in state:
         te_distributed._ALL_ACTIVE_RNG_STATES = state["te_rng_states"]
+
+
+@contextmanager
+def frozen_heap():
+    """Leave every object that exists now out of the garbage collector's scans until exit.
+
+    A test package's first test finds the heap holding what the process imported (megatron, TE,
+    FLA, transformers), which lives as long as the process. A full gc.collect() walks all of it,
+    about 0.45 s per call in an inference test process, and engine tests collect several times
+    per test. Frozen, those objects stay alive and reachable; collections just skip them. Before
+    PyTorch 2.9, a CUDA graph capture that freezes the heap itself thaws this freeze when it ends.
+    """
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
 
 
 def _registered_process_groups():

@@ -124,6 +124,9 @@ def model_provider(pre_process=True, post_process=True, vp_stage: Optional[int] 
     Returns:
         HybridModel: The returned model
     """
+    if pg_collection is None:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+
     args = get_args()
     cfg_container = get_run_config()
     if has_nvidia_modelopt:
@@ -173,7 +176,8 @@ def model_provider(pre_process=True, post_process=True, vp_stage: Optional[int] 
         position_embedding_type=args.position_embedding_type,
         rotary_percent=args.rotary_percent,
         rotary_base=args.rotary_base,
-        vp_stage=vp_stage
+        vp_stage=vp_stage,
+        pg_collection=pg_collection,
     )
     from megatron.elastification.flextron_utils import (
         inject_flextron_forward_logic,
@@ -213,6 +217,11 @@ def get_batch(data_iterator, vp_stage=None):
     config = cfg.model.transformer
 
     cp_size = config.context_parallel_size
+    if cp_size > 1 and cfg.data.use_per_sequence_balancing():
+        raise ValueError(
+            "Packed IDM with CP requires the canonical pretrain_hybrid batch adapter; "
+            "the flex tuple interface does not carry its padded layout views."
+        )
     tp_rank = mpu.get_tensor_model_parallel_rank()
     has_cu_seqlens = cfg.data.has_cu_seqlens()
     dynamic_cp = config.dynamic_context_parallel
@@ -544,7 +553,7 @@ if __name__ == "__main__":
     pretrain, store = inprocess_restart.maybe_wrap_for_inprocess_restart(pretrain)
 
     # `pretrain()` no longer accepts extra_args_provider / args_defaults; parse
-    # args up-front instead (see pretrain_mamba.py for the same pattern).
+    # args up-front instead (see pretrain_hybrid.py for the same pattern).
     args = parse_and_validate_args(
         extra_args_provider=mamba_flex_extra_args_provider,
         args_defaults={'tokenizer_type': 'GPT2BPETokenizer'},
@@ -556,14 +565,17 @@ if __name__ == "__main__":
     # Use the per-run recipe hook instead of patching the training module's factory.
     router_lr_mult = getattr(args, "lr_mult_router", 1.0)
     if router_lr_mult != 1.0:
-        from megatron.core.optimizer.optimizer_config import ParamKey
+        from megatron.core.optimizer import ParamKey, merge_config_overrides
 
-        full_config.optimizer_config_overrides = {
+        router_overrides = {
             ParamKey(name="*router_pp*"): {
                 "max_lr": full_config.optimizer.lr * router_lr_mult,
                 "min_lr": full_config.optimizer.min_lr * router_lr_mult,
             }
         }
+        full_config.optimizer_config_overrides = merge_config_overrides(
+            full_config.optimizer_config_overrides, router_overrides
+        )
 
     if has_nvidia_modelopt and getattr(args, "export_kd_teacher_load", None):
         full_config.distillation = distillation_config_from_args(

@@ -4,11 +4,13 @@
 
 from argparse import ArgumentParser, Namespace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import torch
 
 import examples.inference.launch_inference_server as high_level_server
+import examples.inference.offline_inference as offline_inference
 import tools.run_dynamic_text_generation_server as legacy_server
 from examples.inference.launch_inference_server import add_serve_args
 from megatron.core.inference.config import PrefixCachingCoordinatorPolicy
@@ -132,6 +134,61 @@ def test_sampling_default_flags(add_args, required_args, serve_args, expected_de
     ) == expected_defaults
 
 
+@pytest.mark.parametrize(
+    "script", [high_level_server, offline_inference], ids=["launch_server", "offline"]
+)
+def test_high_level_scripts_accept_mxfp8_param_gather_inference_args(monkeypatch, script):
+    """--fp8-param-gather (MCore MXFP8 inference) needs no distributed optimizer at inference."""
+    argv = [
+        script.__name__,
+        "--num-layers",
+        "2",
+        "--hidden-size",
+        "128",
+        "--num-attention-heads",
+        "8",
+        "--micro-batch-size",
+        "1",
+        "--seq-length",
+        "32",
+        "--max-position-embeddings",
+        "32",
+        "--bf16",
+        "--transformer-impl",
+        "inference_optimized",
+        "--fp8-format",
+        "e4m3",
+        "--fp8-recipe",
+        "mxfp8",
+        "--fp8-param-gather",
+    ]
+    observed = {}
+
+    def initialize():
+        observed["args"] = global_vars.get_args()
+        raise RuntimeError("initialization reached")
+
+    monkeypatch.setattr("sys.argv", argv)
+    # The FlashInfer version gate for MXFP8 inference layers is not under test here.
+    monkeypatch.setattr(arguments, "is_flashinfer_min_version", lambda version: True)
+    monkeypatch.setattr(script, "inference_config_from_args", MagicMock())
+    monkeypatch.setattr(script, "set_run_config", MagicMock())
+    monkeypatch.setattr(script, "initialize_megatron", initialize)
+    global_vars.unset_global_variables()
+    try:
+        with pytest.raises(RuntimeError, match="initialization reached"):
+            script.main()
+    finally:
+        global_vars.unset_global_variables()
+
+    args = observed["args"]
+    assert args.fp8 == "e4m3" and args.fp8_recipe == "mxfp8"
+    assert args.fp8_param_gather
+    assert not args.use_distributed_optimizer
+    assert args.transformer_impl == "inference_optimized"
+    assert torch.is_grad_enabled()
+
+
 @pytest.mark.asyncio
 async def test_high_level_runner_builds_sampling_serve_config(monkeypatch):
     captured = {}
@@ -248,8 +305,10 @@ async def test_legacy_runner_forwards_sampling_config_and_stops_frontend(monkeyp
         eval_mode=True,
     )
 
+    # The HTTP address is not passed to the coordinator: the engine has its own address for the
+    # coordinator and engine sockets (`coordinator_host`).
     engine.start_listening_to_data_parallel_coordinator.assert_awaited_once_with(
-        inference_coordinator_port=5555, launch_inference_coordinator=True, hostname="127.0.0.1"
+        inference_coordinator_port=5555, launch_inference_coordinator=True
     )
     assert captured == {
         "coordinator_addr": "tcp://coord:5555",

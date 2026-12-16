@@ -456,6 +456,22 @@ class ModelParallelConfig:
     exposed (not overlapped with other computation).
     """
 
+    ep_overlap_unpaired_layer_post_process: bool = False
+    """With EP overlap, hide the EP communication of an unpaired layer behind the post-process
+    (output layer + loss) of the other microbatch.
+    When the forward and backward model chunks of a 1F1B step have different layer counts, the
+    extra layers run without a partner and their dispatch/combine is exposed. With this flag:
+    - if the backward chunk has the post-process and fewer layers, its output-layer backward
+      runs in the dispatch window of the first unpaired forward layer with EP communication
+      (a MoE layer), and the unpaired forward layers run before the paired ones;
+    - if the forward chunk has the post-process and fewer layers, its output-layer forward runs
+      in the combine-backward window of the first unpaired backward layer with EP communication.
+    If no unpaired layer has EP communication (all are dense), the usual order is kept.
+    Only the execution order changes; the computed values are the same.
+    Not supported with cuda_graph_impl="transformer_engine" (TE partial CUDA graphs), whose
+    capture order follows the usual layer order.
+    """
+
     ###################
     # Pipeline Parallel
     ###################
@@ -709,7 +725,30 @@ class ModelParallelConfig:
                 )
 
         if self.gtp_remat_num_sequence_shards > 1 and self.sequence_packing_scheduler is not None:
-            raise ValueError("GTP sequence sharding does not support sequence_packing_scheduler")
+            # DpBalancedScheduler hands packed buffer ``j // cp_size`` to rank ``j`` of the
+            # dp_cp_gtp_remat group, so the CP ranks of one buffer must be consecutive there.
+            # With sequence shards the ranks are ordered TP, sequence shard, batch shard,
+            # configured CP, DP (GTPParallelLayout), so they are consecutive unless batch
+            # shards and configured CP are both present. Dynamic CP regroups the ranks per
+            # microbatch and is not covered.
+            if self.sequence_packing_scheduler != "dp_balanced":
+                raise ValueError(
+                    "GTP sequence sharding supports only the dp_balanced "
+                    "sequence_packing_scheduler, got "
+                    f"{self.sequence_packing_scheduler!r}"
+                )
+            gtp_remat_num_batch_shards = (
+                self.gtp_weight_remat_size // self.gtp_remat_num_sequence_shards
+            )
+            if (
+                self.context_parallel_size != self.gtp_remat_num_sequence_shards
+                and gtp_remat_num_batch_shards != 1
+            ):
+                raise ValueError(
+                    "dp_balanced does not support additional context parallelism when GTP batch "
+                    "shards remain. Increase tensor_parallel_num_sequence_shards to eliminate "
+                    "GTP batch sharding, or remove the additional context parallelism."
+                )
 
         if self.sequence_packing_scheduler is not None:
             supported_schedulers = ['dp_balanced', 'default_dynamic_cp']

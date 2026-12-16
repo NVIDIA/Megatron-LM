@@ -2,6 +2,7 @@
 
 """Recipe mappings/callables compose standard and model-owned optimizer policy."""
 
+import sys
 from copy import deepcopy
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -16,8 +17,14 @@ from megatron.core.optimizer.optimizer_config import ParamKey
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import TransformerConfig
 from megatron.training import training
+from megatron.training.argument_utils import pretrain_cfg_container_from_args
+from megatron.training.arguments import parse_args, validate_args
 from megatron.training.config import PretrainConfigContainer, target_allowlist
-from megatron.training.config.optimizer_config import build_optimizer_config_overrides
+from megatron.training.config.optimizer_config import (
+    build_optimizer_config_overrides,
+    parse_optimizer_config_overrides,
+)
+from megatron.training.optim import build_optimizer_param_scheduler
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -44,6 +51,68 @@ def _model(*, use_mup=False):
 def distributed_groups():
     # Parameter-group alignment gathers keys across the default process group.
     Utils.initialize_distributed()
+
+
+@pytest.mark.parametrize("mode, bias_wd", [(None, 0.0), ("replace", 0.08)])
+def test_cli_rules_reach_the_scheduled_parameter_groups(
+    distributed_groups, monkeypatch, mode, bias_wd
+):
+    argv = (
+        "pretrain_gpt.py --num-layers 2 --hidden-size 32 --num-attention-heads 4 "
+        "--seq-length 8 --max-position-embeddings 8 --micro-batch-size 1 --global-batch-size 8 "
+        "--train-iters 4 --lr 0.01 --min-lr 0.001 --lr-decay-style linear --weight-decay 0.08 "
+        "--optimizer-config-overrides"
+    ).split()
+    argv.append('{"weig*":{"max_lr":0.02,"min_lr":0.002},"*ght":{"wd_mult":0.5}}')
+    if mode:
+        argv.extend(("--optimizer-config-overrides-mode", mode))
+    monkeypatch.setattr(sys, "argv", argv)
+    cfg = pretrain_cfg_container_from_args(validate_args(parse_args()))
+    cfg.finalize()
+    model = _model()
+    policy = build_optimizer_config_overrides(
+        cfg.optimizer,
+        model,
+        cfg.optimizer_config_overrides,
+        mode=cfg.optimizer_config_overrides_mode,
+    )
+    optimizer = torch.optim.AdamW(_get_param_groups(model, cfg.optimizer, policy))
+    scheduler = build_optimizer_param_scheduler(cfg.optimizer, cfg.scheduler, optimizer)
+    by_param = {param: group for group in optimizer.param_groups for param in group["params"]}
+    weight, bias = by_param[model[0].weight], by_param[model[0].bias]
+    assert (weight["lr"], weight["weight_decay"]) == pytest.approx((0.02, 0.04))
+    assert (bias["lr"], bias["weight_decay"]) == pytest.approx((0.01, bias_wd))
+    scheduler.step(cfg.scheduler.lr_decay_steps)
+    assert (weight["lr"], bias["lr"]) == pytest.approx((0.002, 0.001))
+
+
+@pytest.mark.parametrize(
+    ("spec", "message"),
+    [
+        ("{", "Invalid --optimizer-config-overrides JSON"),
+        ("[]", "JSON object keyed by name pattern"),
+        ('{"*":{"max_lr":1,"max_lr":2}}', "duplicate key"),
+        ('{"*":{"mx_lr":1}}', "Unknown optimizer group field"),
+        ('{"*":{"wd_mult":true}}', "finite nonnegative number"),
+        ('{"*":{"min_lr":2,"max_lr":1}}', "min_lr cannot exceed max_lr"),
+    ],
+)
+def test_invalid_cli_optimizer_rules(spec, message):
+    with pytest.raises(ValueError, match=message):
+        parse_optimizer_config_overrides(spec)
+
+
+def test_legacy_yaml_cannot_silently_discard_an_explicit_override_mode(monkeypatch):
+    argv = [
+        "pretrain_gpt.py",
+        "--yaml-cfg",
+        "model.yaml",
+        "--optimizer-config-overrides-mode",
+        "extend",
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(ValueError, match="--yaml-cfg replaces the CLI configuration"):
+        parse_args()
 
 
 @pytest.mark.parametrize("mode", ["extend", "replace"])
