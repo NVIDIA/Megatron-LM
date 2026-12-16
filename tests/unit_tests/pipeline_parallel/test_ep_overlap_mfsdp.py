@@ -36,13 +36,17 @@ from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_mtp_block_spec,
 )
 from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.pipeline_parallel.combined_1f1b import combined_forward_backward_step
 from megatron.core.pipeline_parallel.schedules import forward_backward_no_pipelining
 from megatron.core.pipeline_parallel.utils import set_streams
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.ssm.mamba_mixer import HAVE_MAMBA_SSM
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import AttnBackend
 from megatron.core.transformer.module import Float16Module
+from megatron.core.transformer.moe.moe_utils import MoEAuxLossAutoScaler
 from megatron.core.transformer.multi_token_prediction import MTPLossAutoScaler, MTPLossLoggingHelper
 from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.distributed.mfsdp_v2.conftest import distributed_setup as distributed_setup
@@ -87,6 +91,104 @@ def test_rejects_tied_weights_before_sharding(overlap, mtp_num_layers, error):
             module=Float16Module(config, model),
             pg_collection=SimpleNamespace(dp_cp=None),
         )
+
+
+def _make_microbatches(setup, num_microbatches=3):
+    """Return seeded microbatches of 16 tokens from a 128-token vocabulary."""
+    torch.manual_seed(456 + setup.rank)
+    return [
+        {
+            "input_ids": torch.randint(0, 128, (1, 16), device=setup.device),
+            "labels": torch.randint(0, 128, (1, 16), device=setup.device),
+            "position_ids": torch.arange(16, device=setup.device).unsqueeze(0),
+            "attention_mask": None,
+        }
+        for _ in range(num_microbatches)
+    ]
+
+
+def _forward_step(data_iterator, model, return_schedule_plan=False):
+    """Return a schedule plan for the EP-overlap schedule, else the model output."""
+    batch = next(data_iterator)
+    output = model.build_schedule_plan(**batch) if return_schedule_plan else model(**batch)
+    return output, lambda output: (output.float().mean(), {})
+
+
+def _run_ep_overlap_and_check_units(
+    monkeypatch, wrapped, config, microbatches, units, check_order=None
+):
+    """Train ``microbatches`` with the EP-overlap schedule and check FSDP unit completion.
+
+    Each combined step runs one microbatch's forward and the previous microbatch's backward.
+    Every unit in ``units`` must complete exactly once per backward, and no unit may complete
+    in the first step, which has no backward. After the first forward, every non-root unit
+    must have released its forward weights. If ``check_order`` is given, it receives the units
+    in completion order after each backward.
+    """
+    order = []
+    post_accumulate_grad = FsdpModule.post_accumulate_grad
+
+    def record_completion(unit):
+        post_accumulate_grad(unit)
+        order.append(unit)
+
+    monkeypatch.setattr(FsdpModule, "post_accumulate_grad", record_completion)
+    expected_completions = dict.fromkeys(units, 1)
+    data_iterator = iter(microbatches)
+
+    def run_step(forward, previous_loss):
+        loss, _, _ = combined_forward_backward_step(
+            forward_step_func=_forward_step,
+            data_iterator=data_iterator,
+            f_model=wrapped if forward else None,
+            num_microbatches=len(microbatches),
+            input_tensor=None,
+            forward_data_store=[],
+            b_model=wrapped if previous_loss is not None else None,
+            b_input_tensor=None,
+            b_output_tensor=previous_loss,
+            b_output_tensor_grad=None,
+            config=config,
+        )
+        return loss
+
+    def check_backward():
+        assert Counter(order) == expected_completions
+        if check_order is not None:
+            check_order(list(order))
+
+    previous_loss = None
+    for microbatch in range(len(microbatches)):
+        order.clear()
+        with wrapped.no_sync():
+            previous_loss = run_step(True, previous_loss)
+        if microbatch == 0:
+            # No backward has run yet: every layer, including its independent
+            # expert unit, must already have released its forward weights.
+            for unit in units:
+                if not unit.is_root():
+                    assert all(not group._unshard_events for group in unit.parameter_groups)
+            assert not order
+        else:
+            check_backward()
+    order.clear()
+    run_step(False, previous_loss)
+    wrapped.finish_grad_sync()
+    check_backward()
+
+
+def _run_reference(reference_wrapped, microbatches, pg_collection):
+    """Train ``microbatches`` without EP overlap and finish gradient synchronization."""
+    forward_backward_no_pipelining(
+        forward_step_func=_forward_step,
+        data_iterator=iter(microbatches),
+        model=reference_wrapped,
+        num_microbatches=len(microbatches),
+        seq_length=16,
+        micro_batch_size=1,
+        pg_collection=pg_collection,
+    )
+    reference_wrapped.finish_grad_sync()
 
 
 @pytest.mark.parametrize("delay_wgrad", [False, True], ids=["wgrad", "delayed_wgrad"])
@@ -158,85 +260,15 @@ def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_lay
             replace(config, overlap_moe_expert_parallel_comm=False, delay_wgrad_compute=False)
         )
         units = [module for module in wrapped.modules() if isinstance(module, FsdpModule)]
-        expected_completions = dict.fromkeys(units, 1)
-        completions = Counter()
-        post_accumulate_grad = FsdpModule.post_accumulate_grad
-
-        def record_completion(unit):
-            post_accumulate_grad(unit)
-            completions[unit] += 1
-
-        monkeypatch.setattr(FsdpModule, "post_accumulate_grad", record_completion)
         monkeypatch.setattr(MTPLossLoggingHelper, "tracker", {})
         monkeypatch.setattr(
             MTPLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0, device=setup.device)
         )
         set_streams()
 
-        torch.manual_seed(456 + setup.rank)
-        microbatches = [
-            {
-                "input_ids": torch.randint(0, 128, (1, 16), device=setup.device),
-                "labels": torch.randint(0, 128, (1, 16), device=setup.device),
-                "position_ids": torch.arange(16, device=setup.device).unsqueeze(0),
-                "attention_mask": None,
-            }
-            for _ in range(3)
-        ]
-        overlap_batches = iter(microbatches)
-
-        def forward_step(data_iterator, inner_model, return_schedule_plan=False):
-            batch = next(data_iterator)
-            output = (
-                inner_model.build_schedule_plan(**batch)
-                if return_schedule_plan
-                else inner_model(**batch)
-            )
-            return output, lambda output: (output.float().mean(), {})
-
-        def run_step(forward, previous_loss):
-            loss, _, _ = combined_forward_backward_step(
-                forward_step_func=forward_step,
-                data_iterator=overlap_batches,
-                f_model=wrapped if forward else None,
-                num_microbatches=len(microbatches),
-                input_tensor=None,
-                forward_data_store=[],
-                b_model=wrapped if previous_loss is not None else None,
-                b_input_tensor=None,
-                b_output_tensor=previous_loss,
-                b_output_tensor_grad=None,
-                config=config,
-            )
-            return loss
-
-        previous_loss = None
-        for microbatch in range(len(microbatches)):
-            completions.clear()
-            with wrapped.no_sync():
-                previous_loss = run_step(True, previous_loss)
-            if microbatch == 0:
-                # No backward has run yet: every layer, including its independent
-                # expert unit, must already have released its forward weights.
-                for unit in units:
-                    if not unit.is_root():
-                        assert all(not group._unshard_events for group in unit.parameter_groups)
-            assert completions == (expected_completions if microbatch else {})
-        completions.clear()
-        run_step(False, previous_loss)
-        wrapped.finish_grad_sync()
-        assert completions == expected_completions
-
-        forward_backward_no_pipelining(
-            forward_step_func=forward_step,
-            data_iterator=iter(microbatches),
-            model=reference_wrapped,
-            num_microbatches=len(microbatches),
-            seq_length=16,
-            micro_batch_size=1,
-            pg_collection=pg_collection,
-        )
-        reference_wrapped.finish_grad_sync()
+        microbatches = _make_microbatches(setup)
+        _run_ep_overlap_and_check_units(monkeypatch, wrapped, config, microbatches, units)
+        _run_reference(reference_wrapped, microbatches, pg_collection)
         for name in ("embedding.word_embeddings.weight", "output_layer.weight"):
             actual = model.get_parameter(name).grad
             expected = reference.get_parameter(name).grad
@@ -247,6 +279,128 @@ def test_ep_overlap_mtp(distributed_setup, monkeypatch, delay_wgrad, mtp_num_lay
                 rtol=2e-2,
                 atol=1e-4,
                 msg=lambda message: f"{name}: {message}",
+            )
+    finally:
+        destroy_model_parallel()
+
+
+@pytest.mark.parametrize(
+    "hybrid_layer_pattern,expected_group_sizes", [("[*E][*E]", (2, 2)), ("[M*E][M*E]", (3, 3))]
+)
+def test_ep_overlap_grouped_hybrid(
+    distributed_setup, monkeypatch, hybrid_layer_pattern, expected_group_sizes
+):
+    """Complete the FSDP units of a grouped HybridModel per physical layer.
+
+    Brackets group several physical layers into one schedule layer, but every physical layer
+    and its routed experts stay separate FSDP units. The schedule must complete them layer by
+    layer, in reverse layer order and before the root unit. Gradients must match training
+    without EP overlap.
+    """
+    setup = distributed_setup
+    if setup.world_size < 2 or setup.world_size % 2:
+        pytest.skip("EP=2 requires an even world size of at least two.")
+    if "M" in hybrid_layer_pattern and not HAVE_MAMBA_SSM:
+        pytest.skip("Mamba layers need mamba-ssm.")
+    Utils.initialize_model_parallel(1, 1, expert_model_parallel_size=2)
+    try:
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
+        config = TransformerConfig(
+            num_layers=sum(expected_group_sizes),
+            hidden_size=64,
+            num_attention_heads=4,
+            ffn_hidden_size=128,
+            # hidden_size=64 gives the Mamba mixer d_inner=128: 4 heads of 32 in 2 groups.
+            mamba_head_dim=32,
+            mamba_num_groups=2,
+            num_moe_experts=4,
+            expert_model_parallel_size=2,
+            moe_token_dispatcher_type="alltoall",
+            moe_router_topk=2,
+            moe_grouped_gemm=True,
+            moe_ffn_hidden_size=128,
+            overlap_moe_expert_parallel_comm=True,
+            add_bias_linear=False,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            gradient_accumulation_fusion=False,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            attention_backend=AttnBackend.unfused,
+        )
+        # HybridModel deep-copies its config into per-layer configs. Derive the reference
+        # config before build_model() stores the FSDP wrapper's no_sync in ``config``.
+        reference_config = replace(config, overlap_moe_expert_parallel_comm=False)
+
+        def build_model(model_config):
+            torch.manual_seed(123)
+            model_parallel_cuda_manual_seed(123, force_reset_rng=True)
+            model = HybridModel(
+                config=model_config,
+                hybrid_stack_spec=hybrid_stack_spec,
+                vocab_size=128,
+                max_sequence_length=16,
+                hybrid_layer_pattern=hybrid_layer_pattern,
+                pg_collection=pg_collection,
+            ).cuda()
+            wrapped = FullyShardedDataParallel(
+                config=model_config,
+                ddp_config=DistributedDataParallelConfig(
+                    use_megatron_fsdp=True,
+                    megatron_fsdp_version=2,
+                    data_parallel_sharding_strategy="optim_grads_params",
+                ),
+                module=Float16Module(model_config, model),
+                pg_collection=pg_collection,
+            )
+            model_config.no_sync_func = wrapped.no_sync
+            return model, wrapped
+
+        model, wrapped = build_model(config)
+        reference, reference_wrapped = build_model(reference_config)
+        decoder_layers = list(model.decoder.layers)
+        assert model.decoder.schedule_group_sizes == expected_group_sizes
+        assert len(decoder_layers) == sum(expected_group_sizes)
+        assert all(isinstance(layer, FsdpModule) for layer in decoder_layers)
+        units = [module for module in wrapped.modules() if isinstance(module, FsdpModule)]
+        (root,) = [unit for unit in units if unit.is_root()]
+        layer_units = [
+            [module for module in layer.modules() if isinstance(module, FsdpModule)]
+            for layer in decoder_layers
+        ]
+
+        def check_order(order):
+            # A layer's units complete right after its backward, so later layers finish
+            # first. Units that no layer claims complete at chunk end, with the root.
+            position = {unit: index for index, unit in enumerate(order)}
+            for later, earlier in zip(layer_units[1:], layer_units[:-1]):
+                assert max(position[unit] for unit in later) < min(
+                    position[unit] for unit in earlier
+                )
+            assert position[root] > max(position[unit] for unit in sum(layer_units, []))
+
+        # The aux-loss scale is a class attribute; start from the unset state, so the
+        # schedule's first set_loss_scale() stores its own tensor.
+        monkeypatch.setattr(MoEAuxLossAutoScaler, "main_loss_backward_scale", None)
+        set_streams()
+
+        microbatches = _make_microbatches(setup)
+        _run_ep_overlap_and_check_units(
+            monkeypatch, wrapped, config, microbatches, units, check_order
+        )
+        _run_reference(reference_wrapped, microbatches, pg_collection)
+        for name, param in model.named_parameters():
+            actual = param.grad
+            expected = reference.get_parameter(name).grad
+            assert (actual is None) == (expected is None), name
+            if actual is None:
+                continue
+            torch.testing.assert_close(
+                actual.to_local(),
+                expected.to_local(),
+                rtol=2e-2,
+                atol=1e-4,
+                msg=lambda message, name=name: f"{name}: {message}",
             )
     finally:
         destroy_model_parallel()
