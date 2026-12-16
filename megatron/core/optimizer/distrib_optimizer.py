@@ -1250,6 +1250,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
     @torch.no_grad()
     def _move_flat_bucket_adam_state(self, device: torch.device):
         """Move the flat main-param and moment buffers to ``device`` and rebind their views."""
+        if self._flat_adam_state_dirty:
+            # Moments loaded by load_state_dict still live outside the flat buffers.
+            self._bind_flat_bucket_adam_state()
         for flat_bucket in self._flat_adam_buckets:
             flat_bucket.main_param = flat_bucket.main_param.to(device)
             flat_bucket.exp_avg = flat_bucket.exp_avg.to(device)
