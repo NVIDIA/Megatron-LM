@@ -356,7 +356,7 @@ def test_explicit_packed_alignment_is_not_rewritten(tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["single", "cyclic"])
-def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, kind):
+def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, run_config, kind):
     rows = [{"input": "ab", "output": "cd"}, {"input": "ef", "output": "gh"}]
     for name in ("training", "validation", "test"):
         (tmp_path / f"{name}.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
@@ -373,9 +373,27 @@ def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, kind):
         workers=1,
     )
     loader_config = DataloaderConfig(dataloader_type=kind, num_workers=0)
-    train, valid, test = config.build_datasets(
-        DatasetBuildContext(8, 6, 4, tokenizer=tokenizer, dataloader=loader_config)
+    from megatron.training import api, global_vars
+    from megatron.training.datasets import providers
+
+    run_config.data = DataConfig(dataset=config, dataloader=loader_config)
+    run_config.model.transformer.max_seq_length_per_sample = 16
+    run_config.train.micro_batch_size = 1
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
+    monkeypatch.setattr(providers, "is_dataset_built_on_rank", lambda **kwargs: True)
+    callbacks = []
+    monkeypatch.setattr(
+        api, "pretrain_loop", lambda cfg, provider, *a, **kw: callbacks.append(provider)
     )
+    api.pretrain(run_config, lambda *args: None)
+    (provider,) = callbacks
+    assert provider.is_distributed
+    # The loop supplies sample counts and runtime services only after recipe selection.
+    monkeypatch.setattr(global_vars, "get_tokenizer", lambda: tokenizer)
+    monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
+    with monkeypatch.context() as check:
+        check.setattr(config, "build_datasets", lambda *_: pytest.fail("registry was bypassed"))
+        train, valid, test = provider([8, 6, 4], vp_stage=0)
     assert [len(ds) for ds in (train, valid, test)] == (
         [8, 6, 4] if kind == "single" else [2, 2, 2]
     )

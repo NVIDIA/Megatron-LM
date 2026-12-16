@@ -17,26 +17,11 @@
 from typing import Any, Callable
 
 from megatron.bridge.data.base import DatasetBuildContext, DatasetProvider
-from megatron.bridge.data.builders.direct_hf_sft import (
-    DirectHFSFTDatasetConfig,
-    direct_hf_sft_train_valid_test_datasets_provider,
-)
-from megatron.bridge.data.builders.energon import (
-    EnergonDatasetConfig,
-    energon_train_valid_test_datasets_provider,
-)
-from megatron.bridge.data.builders.gpt_sft import (
-    GPTSFTDatasetConfig,
-    gpt_sft_train_valid_test_datasets_provider,
-)
-from megatron.bridge.data.builders.mock_gpt_sft import (
-    MockGPTSFTDatasetConfig,
-    mock_gpt_sft_train_valid_test_datasets_provider,
-)
-from megatron.bridge.data.builders.mock_vlm_sft import (
-    MockVLMSFTDatasetConfig,
-    mock_vlm_sft_train_valid_test_datasets_provider,
-)
+from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
+from megatron.bridge.data.builders.energon import EnergonDatasetConfig
+from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
+from megatron.bridge.data.builders.mock_gpt_sft import MockGPTSFTDatasetConfig
+from megatron.bridge.data.builders.mock_vlm_sft import MockVLMSFTDatasetConfig
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.blended_megatron_dataset_config import BlendedMegatronDatasetConfig
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
@@ -44,6 +29,7 @@ from megatron.core.datasets.gpt_fim_dataset import GPTFIMDataset, GPTFIMDatasetC
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase as MegatronTokenizer
+from megatron.training.datasets.base import find_dataset_provider
 from megatron.training.utils import print_rank_0
 
 
@@ -104,17 +90,6 @@ def pretrain_train_valid_test_datasets_provider(
     return train_ds, valid_ds, test_ds
 
 
-_REGISTRY: dict[type[Any], Callable[..., Any]] = {
-    GPTDatasetConfig: pretrain_train_valid_test_datasets_provider,
-    GPTFIMDatasetConfig: pretrain_train_valid_test_datasets_provider,
-    GPTSFTDatasetConfig: gpt_sft_train_valid_test_datasets_provider,
-    DirectHFSFTDatasetConfig: direct_hf_sft_train_valid_test_datasets_provider,
-    EnergonDatasetConfig: energon_train_valid_test_datasets_provider,
-    MockVLMSFTDatasetConfig: mock_vlm_sft_train_valid_test_datasets_provider,
-    MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
-}
-
-
 def get_dataset_provider(
     dataset_config: (
         BlendedMegatronDatasetConfig
@@ -136,9 +111,11 @@ def get_dataset_provider(
     Returns:
         The callable dataset provider function corresponding to the config type.
     """
-    for config_type, provider in _REGISTRY.items():
-        if isinstance(dataset_config, config_type):
-            return provider
+    if isinstance(dataset_config, GPTDatasetConfig):
+        return pretrain_train_valid_test_datasets_provider
+    provider = find_dataset_provider(dataset_config)
+    if provider is not None:
+        return provider
 
     # Check if config implements the DatasetProvider protocol
     if isinstance(dataset_config, DatasetProvider):

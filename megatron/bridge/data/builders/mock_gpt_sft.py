@@ -39,7 +39,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 
-from megatron.bridge.data.base import DatasetBuildContext, SFTDatasetConfig
+from megatron.bridge.data.base import DatasetBuildContext, SFTDatasetConfig, with_native_sft_collators
 from megatron.bridge.data.packing.algorithms import first_fit_decreasing
 from megatron.bridge.data.packing.config import PackedSequenceSpecs
 from megatron.bridge.data.packing.global_batch import (
@@ -331,13 +331,20 @@ def mock_gpt_sft_train_valid_test_datasets_provider(
     dataset_config: MockGPTSFTDatasetConfig,
     tokenizer: Any | None = None,
     pg_collection: Any | None = None,
+    *,
+    native_context: DatasetBuildContext | None = None,
 ) -> tuple[MockGPTSFTDataset | None, MockGPTSFTDataset | None, MockGPTSFTDataset | None]:
     """Build synthetic SFT splits through the canonical runtime builder; no tokenizer is used."""
-    context = DatasetBuildContext(
+    context = native_context or DatasetBuildContext(
         train_samples=train_val_test_num_samples[0],
         valid_samples=train_val_test_num_samples[1],
         test_samples=train_val_test_num_samples[2],
         tokenizer=tokenizer,
         pg_collection=pg_collection,
     )
-    return MockGPTSFTDatasetBuilder(dataset_config).build(context)
+    if native_context is not None:
+        dataset_config.check_native_packing()
+    datasets = MockGPTSFTDatasetBuilder(dataset_config).build(context)
+    if native_context is not None:
+        return with_native_sft_collators(datasets, dataset_config)
+    return datasets

@@ -102,18 +102,15 @@ class SFTDatasetConfig(CustomDatasetConfig):
         ) and not self.yields_unpacked_samples
 
     def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Dispatch to the existing dataset-specific builder."""
+        """Build native splits for callers that use the config directly."""
         from megatron.bridge.data.utils import get_dataset_provider
 
-        self.check_native_packing()
         provider = get_dataset_provider(self)
-        datasets = provider(
+        return provider(
             [context.train_samples, context.valid_samples, context.test_samples],
             self,
-            tokenizer=context.tokenizer,
-            pg_collection=context.pg_collection,
+            native_context=context,
         )
-        return with_native_sft_collators(datasets, self)
 
 
 def collate_native_sft(collate_fn: Callable, config: SFTDatasetConfig, samples: list) -> Any:

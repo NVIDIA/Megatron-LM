@@ -304,18 +304,6 @@ class GPTSFTDatasetConfig(SFTDatasetConfig):
         """Whether the built datasets yield the per-sample dicts global-batch packing consumes."""
         return self.enable_global_batch_packing
 
-    def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
-        """Build fixed-width native batches, respecting finite or cyclic sample counts."""
-        self.check_native_packing()
-        config = replace(
-            self, dataset_kwargs={**(self.dataset_kwargs or {}), "pad_to_max_length": True}
-        )
-        counts = [context.train_samples, context.valid_samples, context.test_samples]
-        if getattr(context.dataloader, "dataloader_type", None) == "cyclic":
-            counts = [None if count is None or count > 0 else 0 for count in counts]
-        datasets = GPTSFTDatasetBuilder(config, context.tokenizer).build(counts)
-        return with_native_sft_collators(datasets, self)
-
     def validate(self) -> None:
         """Validate source selection and text-only SFT settings."""
         if self.offline_packing_specs is not None:
@@ -1387,16 +1375,28 @@ def gpt_sft_train_valid_test_datasets_provider(
     dataset_config: GPTSFTDatasetConfig,
     tokenizer: MegatronTokenizer | None = None,
     pg_collection: ProcessGroupCollection | None = None,
+    *,
+    native_context: DatasetBuildContext | None = None,
 ) -> tuple[Any | None, Any | None, Any | None]:
     """Build text-only SFT datasets through the canonical runtime builder."""
     del pg_collection
+    config = dataset_config
+    if native_context is not None:
+        config.check_native_packing()
+        tokenizer = native_context.tokenizer
+        config = replace(
+            config, dataset_kwargs={**(config.dataset_kwargs or {}), "pad_to_max_length": True}
+        )
+        if getattr(native_context.dataloader, "dataloader_type", None) == "cyclic":
+            train_val_test_num_samples = [
+                None if count is None or count > 0 else 0 for count in train_val_test_num_samples
+            ]
     if tokenizer is None:
         raise ValueError("GPTSFTDatasetBuilder requires an initialized tokenizer.")
-    return tuple(
-        GPTSFTDatasetBuilder(config=dataset_config, tokenizer=tokenizer).build(
-            train_val_test_num_samples
-        )
-    )
+    datasets = tuple(GPTSFTDatasetBuilder(config, tokenizer).build(train_val_test_num_samples))
+    if native_context is not None:
+        return with_native_sft_collators(datasets, dataset_config)
+    return datasets
 
 
 # =============================================================================

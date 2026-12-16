@@ -37,6 +37,17 @@ from megatron.bridge.data.sft_processing import (
     SFTPreprocessingConfig,
 )
 from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
+from megatron.training.datasets.base import DATASET_PROVIDERS
+
+DATASET_PROVIDERS.update(
+    {
+        GPTSFTDatasetConfig: gpt_sft_train_valid_test_datasets_provider,
+        DirectHFSFTDatasetConfig: direct_hf_sft_train_valid_test_datasets_provider,
+        EnergonDatasetConfig: energon_train_valid_test_datasets_provider,
+        MockVLMSFTDatasetConfig: mock_vlm_sft_train_valid_test_datasets_provider,
+        MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
+    }
+)
 
 # =============================================================================
 # Deprecated compatibility exports

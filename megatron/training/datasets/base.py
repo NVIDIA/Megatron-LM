@@ -5,6 +5,7 @@
 """Dataset-only contracts for pipelines outside the indexed GPT dataset builder."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -82,3 +83,19 @@ class CustomDatasetConfig(ABC):
     @abstractmethod
     def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:
         """Build train, validation and test datasets (or external loaders)."""
+
+
+# Dataset packages register their provider when their configs are imported.
+DATASET_PROVIDERS: dict[type[CustomDatasetConfig], Callable] = {}
+
+
+def find_dataset_provider(
+    config: CustomDatasetConfig, *, respect_build_override: bool = False
+) -> Callable | None:
+    """Look up the most specific registered provider for a dataset config."""
+    for cls in type(config).__mro__:
+        if cls in DATASET_PROVIDERS:
+            if respect_build_override and type(config).build_datasets is not cls.build_datasets:
+                return None
+            return DATASET_PROVIDERS[cls]
+    return None
