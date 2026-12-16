@@ -937,23 +937,22 @@ class TransformerConfig(ModelParallelConfig):
     """
 
     moe_fuse_input_grad: bool = False
-    """Sum the gradients of the MoE layer input in one buffer instead of with separate adds.
+    """Add the gradients of the MoE layer input inside the pre-MLP RMSNorm backward.
 
-    The MoE input feeds the token dispatch, the router gating GEMM and the shared-expert fc1.
-    With this option they join one gradient fan-in per forward call. In backward the dispatch
-    gradient arrives first and is only read, the router gating GEMM adds it into its own
-    output, and the shared-expert fc1 then adds its input gradient into that sum in its GEMM
-    epilogue. This removes at most one [tokens, hidden] add per MoE layer in backward, and
-    only when both of these are true:
+    The normalized MoE input feeds the token dispatch, the router gating GEMM and the shared
+    experts. By default autograd adds their three input gradients with two elementwise adds
+    before the norm backward. With this option the pre-MLP RMSNorm returns one output per
+    consumer (``multi_read_rmsnorm``; the outputs share one storage), and one Triton kernel adds
+    the consumers' gradients in FP32, runs the RMSNorm backward and, with
+    ``fused_residual_rmsnorm``, adds the residual gradient. This removes both adds and the
+    write and re-read of their sum.
 
-    - The router joins: moe_input_jitter_eps and moe_virtual_expert_load_balance are not set.
-    - The shared-expert fc1 accumulates: there are shared experts, moe_shared_expert_overlap
-      and shared-expert recompute are off, Transformer Engine supports gradient fan-in for the
-      fc1 (``supports_grad_fanin``), and the tensor-parallel size is 1.
-
-    The epilogue rounds the sum once instead of once per add, so the input gradient is not
-    bitwise identical to the default path. A transformer_engine CUDA graph of moe_router
-    turns the option off. MoELayer warns when the option saves no work.
+    It applies to RMSNorm MoE layers in training when the pre-MLP norm is a separate module
+    and is not recomputed or offloaded, and the MLP is called directly (no MLP or MoE layer
+    recompute, MLP chunking, residual connection module, packed-sequence un-flattening,
+    moe_training_matches_inference or partial MoE CUDA graphs); otherwise the layer uses the
+    default path. The sum and the norm backward round once, so the input gradient is not
+    bitwise identical to the default path.
     """
 
     use_grouped_gemm_for_shared_expert: bool = False

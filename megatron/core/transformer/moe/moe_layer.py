@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import warnings
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Optional, Protocol
 
@@ -21,8 +19,6 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import require_flashinfer_rout
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
-from megatron.core.transformer.enums import CudaGraphModule
-from megatron.core.transformer.grad_fanin import GradFanIn, attach_grad_fanin, grad_fanin_tap
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.megakernel import (
     build_megakernel_backend,
@@ -266,44 +262,6 @@ def moe_flops(config: TransformerConfig, total_real_tokens_in_batch: float) -> f
     return routed + shared
 
 
-def moe_fuse_input_grad_inactive_reasons(
-    config: TransformerConfig,
-    shared_experts: Optional[torch.nn.Module],
-    shared_experts_recompute: bool,
-    tp_size: int,
-) -> list:
-    """Why ``moe_fuse_input_grad`` saves no add in a MoE layer; empty if it saves one.
-
-    The option removes at most one ``[tokens, hidden]`` add per MoE layer. In backward the
-    dispatch tap reports first (read only), then the router gating GEMM (an owned buffer, which
-    makes the running sum writable), then the shared-expert fc1, which adds its input gradient
-    into the sum in its GEMM epilogue. So both the router and the shared-expert fc1 must join,
-    and the fc1 must be able to accumulate.
-    """
-    reasons = []
-    if (
-        config.cuda_graph_impl == "transformer_engine"
-        and CudaGraphModule.moe_router in config.cuda_graph_modules
-    ):
-        reasons.append("a transformer_engine CUDA graph of moe_router turns the fan-in off")
-        return reasons
-    if config.moe_input_jitter_eps is not None:
-        reasons.append("moe_input_jitter_eps gives the router another input tensor")
-    if config.moe_virtual_expert_load_balance:
-        reasons.append("moe_virtual_expert_load_balance gives the router another input tensor")
-    if shared_experts is None:
-        reasons.append("there are no shared experts")
-    elif config.moe_shared_expert_overlap:
-        reasons.append("moe_shared_expert_overlap runs the shared experts in the dispatcher")
-    elif shared_experts_recompute:
-        reasons.append("shared-expert recompute runs the shared experts in a checkpoint")
-    elif not getattr(getattr(shared_experts, "linear_fc1", None), "supports_grad_fanin", False):
-        reasons.append("the shared-expert linear_fc1 has no gradient fan-in support in this TE")
-    elif tp_size > 1:
-        reasons.append("TE does not accumulate into the sum for a column-parallel fc1 with TP > 1")
-    return reasons
-
-
 class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
     """Mixture of Experts layer.
 
@@ -496,22 +454,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 assert self.token_dispatcher is not None
                 self.token_dispatcher.set_shared_experts(self.shared_experts)
 
-        if self.config.moe_fuse_input_grad:
-            reasons = moe_fuse_input_grad_inactive_reasons(
-                self.config,
-                self.shared_experts,
-                self.shared_experts_recompute,
-                utils.get_pg_size(self.tp_group),
-            )
-            if reasons:
-                warnings.warn(
-                    "moe_fuse_input_grad saves no work in this MoE layer: "
-                    + "; ".join(reasons)
-                    + ". It removes at most one [tokens, hidden] add per MoE layer, when the "
-                    "router gating GEMM and the shared-expert fc1 both join the fan-in and the "
-                    "fc1 adds into the sum in its GEMM epilogue."
-                )
-
         # Native expert modules remain the authoritative parameter, optimizer,
         # DDP, and checkpoint owners for every megakernel backend.
         self.megakernel_experts = None
@@ -632,39 +574,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             self._delayed_wgrad_event = torch.cuda.Event()
             self._delayed_wgrad_stream = torch.cuda.Stream(device="cuda")
 
-    def _input_grad_fanin(self, hidden_states: torch.Tensor, consumer: str) -> Optional[GradFanIn]:
-        """Gradient fan-in of the MoE layer input (``config.moe_fuse_input_grad``).
-
-        One logical forward of the layer calls ``shared_experts_compute``, ``route`` and
-        ``preprocess`` once each with the same layer input, in an order that depends on the
-        schedule. Each logical forward owns one fan-in: the first of these calls creates it
-        and the others of the same forward find it again by tensor identity. A call whose
-        ``consumer`` (``"shared_experts"``, ``"router"`` or ``"dispatch"``) has already joined
-        the current fan-in belongs to a new forward, so it starts a new fan-in. Two forwards
-        on the same input before backward thus never share a fan-in. The dispatch path joins
-        through an identity tap (read only), the router gating GEMM and the shared-expert fc1
-        join directly so their input-gradient GEMMs can add into the running sum.
-        """
-        if not (
-            self.config.moe_fuse_input_grad
-            and self.training
-            and torch.is_grad_enabled()
-            and hidden_states.requires_grad
-        ):
-            return None
-        if (
-            self.config.cuda_graph_impl == "transformer_engine"
-            and CudaGraphModule.moe_router in self.config.cuda_graph_modules
-        ):
-            # A partial MoE graph separates the consumers into captured and eager parts.
-            return None
-        current = getattr(self, "_input_grad_fanin_cur", None)
-        if current is None or consumer in current[1] or not current[0].matches(hidden_states):
-            current = (GradFanIn(hidden_states), set())
-            self._input_grad_fanin_cur = current
-        current[1].add(consumer)
-        return current[0]
-
     @maybe_skip_or_early_return_by_te_cuda_graph("route")
     def route(
         self,
@@ -683,14 +592,10 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         """
         if padding_mask is not None:
             padding_mask = padding_mask.transpose(0, 1).bool()
-        fanin = self._input_grad_fanin(hidden_states, "router")
         if self.token_dispatcher is not None:
             hidden_states = self.token_dispatcher.wrap_layer_input(hidden_states)
-        with (
-            RouterReplay.replay_indices_for_call(
-                getattr(self.router, "router_replay", None), replay_topk_idx
-            ),
-            self.router.input_grad_fanin_for_call(fanin) if fanin is not None else nullcontext(),
+        with RouterReplay.replay_indices_for_call(
+            getattr(self.router, "router_replay", None), replay_topk_idx
         ):
             probs, routing_map = apply_module(self.router)(
                 hidden_states,
@@ -741,11 +646,6 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     "inference dispatcher. Either disable moe_shared_expert_overlap or set "
                     "inference_moe_token_dispatcher_type='nvls'."
                 )
-        fanin = self._input_grad_fanin(hidden_states, "dispatch")
-        if fanin is not None:
-            # The dispatch-path gradient usually arrives first in backward. Autograd owns it,
-            # so the fan-in only reads it.
-            hidden_states = grad_fanin_tap(hidden_states, fanin)
         # Project the hidden_states from hidden dimension down to latent dimension.
         if self.config.moe_latent_size:
             hidden_states, _ = self.fc1_latent_proj(hidden_states)
@@ -791,9 +691,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     apply_module(self.shared_experts), self.config, self.tp_group, hidden_states
                 )
             else:
-                fanin = self._input_grad_fanin(hidden_states, "shared_experts")
-                with attach_grad_fanin(getattr(self.shared_experts, "linear_fc1", None), fanin):
-                    shared_expert_output = apply_module(self.shared_experts)(hidden_states)
+                shared_expert_output = apply_module(self.shared_experts)(hidden_states)
 
         return shared_expert_output
 
@@ -886,6 +784,8 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         input_ids: Optional[torch.Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
         replay_topk_idx: Optional[torch.Tensor] = None,
+        router_input: Optional[torch.Tensor] = None,
+        shared_expert_input: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Forward pass for the MoE layer.
 
@@ -906,6 +806,14 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 tokens, ``[seq_length * bsz, topk]``, replayed in place of the micro-batch's
                 (see ``ChunkedRouterReplay``). Being an argument, they are also what a
                 recompute of this call replays.
+            router_input (torch.Tensor, optional): The router's own tensor with the values of
+                ``hidden_states`` (for example one output of ``multi_read_rmsnorm``). The
+                router's input gradient then returns separately from the other consumers', so
+                the producer of the layer input can add them in its own backward. Defaults to
+                ``hidden_states``.
+            shared_expert_input (torch.Tensor, optional): The shared experts' own tensor with
+                the values of ``hidden_states``, as ``router_input``. Defaults to
+                ``hidden_states``.
         Returns:
             A tuple containing the output tensor and the MLP bias, if any.
         """
@@ -953,11 +861,14 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     # preprocess rebinds hidden_states to the dispatch input (latent, flattened);
                     # the shared experts always consume the layer input.
                     layer_input = hidden_states
+                    shared_input = (
+                        layer_input if shared_expert_input is None else shared_expert_input
+                    )
                     if not self.run_shared_experts_after_router:
-                        shared_expert_output = self.shared_experts_compute(layer_input)
+                        shared_expert_output = self.shared_experts_compute(shared_input)
 
                     probs, routing_map = self.route(
-                        layer_input,
+                        layer_input if router_input is None else router_input,
                         padding_mask,
                         input_ids,
                         packed_seq_params=packed_seq_params,
@@ -972,7 +883,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     )
 
                     if self.run_shared_experts_after_router:
-                        shared_expert_output = self.shared_experts_compute(layer_input)
+                        shared_expert_output = self.shared_experts_compute(shared_input)
                     if intermediate_tensors is not None:
                         return hidden_states, probs, shared_expert_output
 
@@ -1009,6 +920,15 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
 
             return output, mlp_bias
 
+        if (router_input is not None or shared_expert_input is not None) and (
+            self.moe_layer_recompute
+            or self.config.moe_training_matches_inference
+            or intermediate_tensors is not None
+        ):
+            raise ValueError(
+                "router_input and shared_expert_input are not supported with MoE layer "
+                "recompute, moe_training_matches_inference or partial MoE CUDA graphs."
+            )
         if self.config.moe_training_matches_inference and not InferenceMode.is_active():
             return training_matches_inference_forward(
                 self, custom_forward, hidden_states, intermediate_tensors, padding_mask, input_ids

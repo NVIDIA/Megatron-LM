@@ -1402,6 +1402,72 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             return output
         return output.transpose(0, 1).reshape(mbs * packed_seq_params.tokens_per_sample, 1, -1)
 
+    def _moe_input_multi_read(
+        self,
+        hidden_states: Tensor,
+        inference_context: BaseInferenceContext | None,
+        packed_seq_params: Optional[PackedSeqParams],
+    ) -> Optional[tuple[Tensor, Tensor, Optional[Tensor], Tensor]]:
+        """Pre-MLP RMSNorm with one output per MoE input consumer (``moe_fuse_input_grad``).
+
+        The token dispatch, the router and the shared experts each get their own output of
+        ``multi_read_rmsnorm`` (one storage), so their input gradients come back separately
+        and the norm backward kernel adds them. Returns ``(dispatch_input, router_input,
+        shared_expert_input, residual)``, or ``None`` where the default pre-MLP path must run.
+        """
+        from megatron.core.fusions.fused_multi_read_rmsnorm import (
+            can_use_multi_read_rmsnorm,
+            multi_read_rmsnorm,
+        )
+        from megatron.core.transformer.moe.moe_layer import MoELayer
+
+        norm, mlp, config = self.pre_mlp_layernorm, self.mlp, self.config
+        weight = getattr(norm, "weight", None)
+        if not (
+            config.moe_fuse_input_grad
+            and self.training
+            and torch.is_grad_enabled()
+            and hidden_states.requires_grad
+            and inference_context is None
+            and isinstance(mlp, MoELayer)
+            and config.normalization == "RMSNorm"
+            and not config.fp32_residual_connection
+            and not isinstance(norm, IdentityOp)
+            and isinstance(weight, torch.Tensor)
+            and getattr(norm, "bias", None) is None
+            and isinstance(getattr(norm, "eps", None), float)
+            and weight.dtype == hidden_states.dtype
+            and not self.recompute_pre_mlp_layernorm
+            and not getattr(self, "offload_mlp_norm", False)
+            and not self.recompute_mlp
+            and config.mlp_chunks_for_training <= 1
+            and not mlp.moe_layer_recompute
+            and not config.moe_training_matches_inference
+            and config.moe_megakernel_backend is None
+            and self._get_residual_connection_for_mlp(operation="read") is None
+            # Subclasses that change the pre-MLP norm or residual keep their own path.
+            and type(self)._pre_mlp_layernorm_and_residual
+            is _TransformerLayer._pre_mlp_layernorm_and_residual
+            and getattr(packed_seq_params, "tokens_per_sample", None) is None
+        ):
+            return None
+        num_reads = 3 if mlp.use_shared_expert and not mlp.shared_expert_overlap else 2
+        if not can_use_multi_read_rmsnorm(hidden_states, weight, num_reads):
+            return None
+        outputs = multi_read_rmsnorm(
+            hidden_states,
+            weight,
+            norm.eps,
+            num_reads,
+            zero_centered_gamma=getattr(
+                norm, "zero_centered_gamma", config.layernorm_zero_centered_gamma
+            ),
+            return_residual=self._pre_mlp_layernorm_returns_residual,
+        )
+        residual = outputs[num_reads] if self._pre_mlp_layernorm_returns_residual else hidden_states
+        shared_expert_input = outputs[2] if num_reads == 3 else None
+        return outputs[0], outputs[1], shared_expert_input, residual
+
     def _pre_mlp_layernorm_and_residual(
         self,
         hidden_states,
@@ -1461,9 +1527,19 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         mhc_recompute_manager: Optional['CheckpointWithoutOutputManager'] = None,
     ) -> tuple[tuple[Tensor, Tensor | None], Tensor]:
         """Run pre-MLP norm and MLP/MoE, returning the raw output before BDA."""
-        pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
-            hidden_states, mhc_recompute_manager=mhc_recompute_manager
+        moe_reads = (
+            self._moe_input_multi_read(hidden_states, inference_context, packed_seq_params)
+            if mhc_recompute_manager is None
+            else None
         )
+        if moe_reads is not None:
+            pre_mlp_layernorm_output, router_input, shared_expert_input, residual = moe_reads
+            mlp_state = ()
+            moe_reads = (router_input, shared_expert_input)
+        else:
+            pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
+                hidden_states, mhc_recompute_manager=mhc_recompute_manager
+            )
         if mlp_state:
             raise RuntimeError(
                 "Raw HybridStack MLP execution requires an ordinary TransformerLayer "
@@ -1483,6 +1559,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             inference_context,
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
+            moe_reads=moe_reads,
         )
 
         if moe_unflatten_mbs is not None:
@@ -1523,7 +1600,16 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         Returns:
             output (Tensor): Transformed hidden states of shape [s, b, h].
         """
-        if residual_stream_recompute_context is None:
+        moe_reads = (
+            self._moe_input_multi_read(hidden_states, inference_context, packed_seq_params)
+            if residual_stream_recompute_context is None
+            else None
+        )
+        if moe_reads is not None:
+            pre_mlp_layernorm_output, router_input, shared_expert_input, residual = moe_reads
+            mlp_state = ()
+            moe_reads = (router_input, shared_expert_input)
+        elif residual_stream_recompute_context is None:
             pre_mlp_layernorm_output, residual, mlp_state = self._pre_mlp_layernorm_and_residual(
                 hidden_states
             )
@@ -1545,6 +1631,7 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             inference_context,
             input_ids=input_ids,
             packed_seq_params=packed_seq_params,
+            moe_reads=moe_reads,
         )
 
         if moe_unflatten_mbs is not None:
@@ -1578,8 +1665,13 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         inference_context: BaseInferenceContext | None,
         input_ids: Optional[Tensor] = None,
         packed_seq_params: Optional[PackedSeqParams] = None,
+        moe_reads: Optional[tuple[Tensor, Optional[Tensor]]] = None,
     ):
         """Execute the MLP submodule with the appropriate variant.
+
+        ``moe_reads`` is ``(router_input, shared_expert_input)`` from ``_moe_input_multi_read``;
+        only the direct-call path takes it, and ``_moe_input_multi_read`` returns ``None`` for
+        the other paths.
 
         Picks between the recompute (te_checkpoint / tensor_parallel.checkpoint),
         chunked-prefill, and direct-call paths. Shared by both
@@ -1613,6 +1705,8 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             moe_kwargs["input_ids"] = input_ids
         if self.is_moe_layer:
             moe_kwargs["packed_seq_params"] = packed_seq_params
+        if moe_reads is not None:
+            moe_kwargs["router_input"], moe_kwargs["shared_expert_input"] = moe_reads
 
         if self.recompute_mlp:
             mlp_output_with_bias = precision_aware_checkpoint(
