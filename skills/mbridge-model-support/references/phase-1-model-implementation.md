@@ -95,6 +95,22 @@ after these steps. Completing this guide completes Phase 1 only.
   transforms against independent expected tensors; a successful round trip alone
   can conceal matching import/export mistakes. Remove stale quantization metadata
   from plain-weight exports.
+- For custom mappings that change HF row order, packing, or shard layout, trace
+  which mapping method each export API calls, including inherited methods.
+  Exercise each distinct path in a focused repository test with a tiny tensor
+  whose row IDs distinguish every group. Write the expected HF rows by hand.
+  For GQA, use multiple KV groups and distinct Q, K, and V rows.
+  - Check ordinary gathered export against the complete expected tensor.
+  - For `iter_local_hf_params()`, check the values, HF name, and shard placement
+    against the expected HF slice. Check `iter_local_mxfp8_params()` when the
+    mapping inherits direct MXFP8 transport, including scale placement.
+  - For `export_hf_weights_quant()`, test both selecting and excluding the
+    projection. When selected, compare quantized weights and scales with an
+    independent quantization of the expected HF layout. When excluded, require
+    the ordinary HF values and dtype.
+  - Call the entry point or the mapping method it dispatches. For unsupported
+    paths, assert an explicit rejection or verify the documented fallback
+    produces canonical HF order. Record which paths passed or were rejected.
 - For every lossless mapping, check the tensor name, shape and dtype and require
   `torch.equal(original, exported)` after restoring HF layout. This includes
   direct copies, reversible reshapes/permutations, and reassembled TP shards.
