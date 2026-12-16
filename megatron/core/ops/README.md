@@ -244,16 +244,6 @@ Say DSA gains a third fused backend, `flashinfer`, next to `tilelang` and `cudnn
    `reference.py` for the new hooks, and run the existing DSA suites with the new
    backend name.
 
-## Liger dense SwiGLU
-
-`--swiglu --disable-bias-linear --swiglu-impl liger` selects the optional
-`liger-kernel>=0.8.5` implementation for a dense `MLP` with SwiGLU fusion enabled.
-It consumes the per-rank concatenated gate/up projection directly, does not overwrite
-that tensor during backward, and adds no parameters or collectives. Bias, clamping,
-MoE, FP8 activation storage, and activation offload are outside this backend's contract.
-The default `native` uses Megatron's own fused path. This setting does not select
-Liger for any other operation.
-
 ## Liger vocab-parallel cross entropy
 
 Install `liger-kernel>=0.8.5` (the dev image has it) and select
@@ -293,6 +283,15 @@ stack spec with `with_norm_backend(spec, "liger")`, whose norm slots (layer, QK,
 MTP and final norms) name Liger's RMSNorm. Norms fused into a Transformer Engine linear, Mamba's
 gated norm and norms built outside the spec stay Transformer Engine. It is not a speedup: Liger
 is usually slower than Transformer Engine's norms.
+
+## Liger dense SwiGLU
+
+`--swiglu --disable-bias-linear --swiglu-impl liger` selects the optional
+`liger-kernel>=0.8.5` implementation for a dense `MLP` with SwiGLU fusion enabled.
+It reads the combined gate/up projection without overwriting it in backward.
+Bias, clamping, MoE, FP8 input storage and activation offload are not supported.
+The default is `native`. For FP32 multiplication before rounding to BF16 or FP16,
+use a build containing [Liger #1802](https://github.com/linkedin/Liger-Kernel/pull/1802).
 
 ## Dependency checks
 
