@@ -317,6 +317,15 @@ class FsdpContext:
         if self._gradient_finalization_mode is GradientFinalizationMode.REDUCE_OUTER_AND_WAIT:
             self.finish_grad_sync()
 
+    @property
+    def is_in_root_backward(self) -> bool:
+        """Whether an FSDP root's backward has started and its autograd completion is pending.
+
+        False during a backward that runs inside forward and never reaches a root's
+        outputs, such as an MTP head's early backward.
+        """
+        return self._post_autograd_hook_registered
+
     def register_post_backward_hook(self) -> None:
         """Register one final callback for deferred cleanup and optional gradient sync.
 

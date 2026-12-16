@@ -205,6 +205,15 @@ class FsdpModule:
             if module._trainable_parameter_countdown.decrement():
                 post_accumulate_grad_hook(module)
 
+        def autograd_post_accumulate_grad_hook(parameter: nn.Parameter) -> None:
+            module = module_ref()
+            if module is not None and not module.context.is_in_root_backward:
+                # A backward inside forward, such as an MTP head's early backward, only adds
+                # to .grad. The parameter's event in the root backward then reduces the sum,
+                # so the countdown still sees one event per parameter per backward.
+                return
+            post_accumulate_grad_hook_per_parameter(parameter)
+
         for group in self._parameter_groups:
             if not group.requires_grad:
                 continue
@@ -213,9 +222,7 @@ class FsdpModule:
                 # ``skip_backward_post_hook`` is TE's delayed-wgrad contract: these
                 # gradients are materialized by ``backward_dw()``, not autograd.
                 if not getattr(parameter, "skip_backward_post_hook", False):
-                    parameter.register_post_accumulate_grad_hook(
-                        post_accumulate_grad_hook_per_parameter
-                    )
+                    parameter.register_post_accumulate_grad_hook(autograd_post_accumulate_grad_hook)
                     continue
                 if len(fsdp_parameter.fqns) > 1:
                     raise ValueError(
