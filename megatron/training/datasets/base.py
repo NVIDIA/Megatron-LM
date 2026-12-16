@@ -9,6 +9,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase, ProcessorMixin
+
+    from megatron.core.process_groups_config import ProcessGroupCollection
+    from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase
     from megatron.training.config.dataset_config import DataloaderConfig
 
 
@@ -20,8 +24,8 @@ class DatasetBuildContext:
     train_samples: int | None
     valid_samples: int | None
     test_samples: int | None
-    tokenizer: Any = None
-    pg_collection: Any = None
+    tokenizer: "MegatronTokenizerBase | PreTrainedTokenizerBase | ProcessorMixin | None" = None
+    pg_collection: "ProcessGroupCollection | None" = None
     dataloader: "DataloaderConfig | None" = None
     micro_batch_size: int | None = None
 
