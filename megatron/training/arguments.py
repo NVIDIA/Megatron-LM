@@ -1950,6 +1950,14 @@ def _add_inference_args(parser):
         'BF16 model parameters, TP=CP=1, and Triton NVLS.',
     )
 
+    group.add_argument(
+        '--inference-shortcut-moe-schedule',
+        choices=('main_stream', 'ordered'),
+        default='main_stream',
+        help='Schedule for --inference-shortcut-moe-overlap. '
+        'Ordered applies to eligible BF16 GDP layers at TP > 1.',
+    )
+
     group.add_argument('--inference-batch-times-seqlen-threshold',
                        type=int, default=-1,
                        help='If (batch-size * sequence-length) is smaller than this threshold'
