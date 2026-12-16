@@ -181,6 +181,9 @@ class EngramConfig:
     """Size in MiB of the workspace window the symmetric transport of each row group registers on
     every rank: the staging and receive slots of its exchanges and their completion flags."""
 
+    table_storage: Literal["model", "mxfp8"] = "model"
+    """Store table rows in the model parameter dtype or in rowwise MXFP8 blocks of 32."""
+
     tokenizer_remap: torch.Tensor | None = field(init=False, repr=False, default=None)
     """Raw-to-compressed token ID map from the artifact; None for variants that hash raw IDs."""
 
@@ -201,6 +204,8 @@ class EngramConfig:
         if self.variant_spec.name in ENGRAM_VARIANTS:
             self.variant = self.variant_spec.name
         self._validate_values()
+        if self.table_storage not in ("model", "mxfp8"):
+            raise ValueError(f"Unknown Engram table storage {self.table_storage!r}.")
         self._resolve_communication_backend()
         build = self.variant_spec.build_multipliers
         if build is None:

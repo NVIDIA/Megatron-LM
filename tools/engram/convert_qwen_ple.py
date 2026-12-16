@@ -307,7 +307,7 @@ def load_bundle_into_engram(module, bundle: dict | str | Path) -> None:
     for parameter, source in dense:
         parameter.copy_(source)
     for table, source in tables:
-        table.weight.copy_(source[table.row_start : table.row_end])
+        table.load_rows(0, source[table.row_start : table.row_end])
 
 
 def main() -> None:
