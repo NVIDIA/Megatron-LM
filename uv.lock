@@ -1843,6 +1843,14 @@ version = "1.0.0+9edee0c"
 source = { git = "https://github.com/deepseek-ai/FlashMLA?rev=nv_dev#b7643bd54521f563b839b98289b5cd048c062ba2" }
 
 [[package]]
+name = "flashinfer-cubin"
+version = "0.7.6"
+source = { registry = "https://flashinfer.ai/whl" }
+wheels = [
+    { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.6/flashinfer_cubin-0.7.6-py3-none-any.whl", hash = "sha256:e96f034a667dd726f7dcd693f2cbce96ccca488e6fe6b1e4c3e249f56d0a3219" },
+]
+
+[[package]]
 name = "flashinfer-jit-cache"
 version = "0.7.6+cu130"
 source = { registry = "https://flashinfer.ai/whl/cu130" }
@@ -3522,6 +3530,7 @@ dev = [
     { name = "zstandard" },
 ]
 inference = [
+    { name = "flashinfer-cubin", marker = "sys_platform == 'linux'" },
     { name = "flashinfer-jit-cache", marker = "sys_platform == 'linux'" },
     { name = "flashinfer-jit-cache-sm100a", marker = "sys_platform == 'linux'" },
     { name = "flashinfer-jit-cache-sm103a", marker = "sys_platform == 'linux'" },
@@ -3647,6 +3656,7 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'dev'", specifier = "~=0.50" },
     { name = "flash-attn-4", extras = ["cu13"], marker = "extra == 'dev'", specifier = "==4.0.0b34" },
     { name = "flash-linear-attention", marker = "extra == 'ssm'", specifier = "==0.5.1" },
+    { name = "flashinfer-cubin", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl" },
     { name = "flashinfer-jit-cache", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
     { name = "flashinfer-jit-cache-sm100a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
     { name = "flashinfer-jit-cache-sm103a", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.7.6", index = "https://flashinfer.ai/whl/cu130" },
