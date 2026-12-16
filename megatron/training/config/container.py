@@ -582,6 +582,10 @@ class PretrainConfigContainer(ConfigContainerBase):
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
         transformer = effective.model.transformer
+        if self.checkpoint.also_save_hf_checkpoint:
+            from megatron.training.ckpt.hf_export import validate_hf_export_source
+
+            validate_hf_export_source(self)
         if isinstance(self.model, ModelConfig) and self.model.peft is not None:
             if self.checkpoint.pretrained_checkpoint is None:
                 raise ValueError("PEFT requires checkpoint.pretrained_checkpoint for the frozen base")

@@ -54,6 +54,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 if TYPE_CHECKING:
     from megatron.bridge.conversion.modelopt_utils import ModelOptExportPlan
     from megatron.bridge.conversion.param_mapping import LocalHFParam, LocalMXFP8Param
+    from megatron.training.peft.config import LoRAConfig
 
 from safetensors.torch import save_file
 from transformers.configuration_utils import PretrainedConfig
@@ -1162,6 +1163,197 @@ class AutoBridge(Generic[MegatronModelT]):
             show_progress=show_progress,
             conversion_tasks=conversion_tasks,
         )
+
+    def export_adapter_weights(
+        self,
+        model: list[MegatronModelT],
+        cpu: bool = True,
+        show_progress: bool = True,
+        exclude_adapter_base_prefixes: Iterable[str] | None = None,
+        expand_shared_outer: bool = False,
+        stack_3d_moe: bool = False,
+        with_megatron_names: bool = False,
+    ) -> Iterable["HFWeightTuple"]:
+        """
+        Export only adapter weights from a Megatron model without merging them into base tensors.
+
+        This is useful when you want to save or inspect LoRA adapters independently from the
+        underlying pretrained weights.
+
+        Args:
+            model: Megatron model instance or list of instances
+            cpu: Whether to move tensors to CPU before yielding
+            show_progress: Display progress bar during export
+            exclude_adapter_base_prefixes: Megatron adapter base prefixes to
+                skip before resolving HuggingFace parameter mappings.
+            expand_shared_outer: Replicate the shared factor across experts under per-expert
+                names (vLLM 2D ``pack_moe``) instead of a shared ``[1, ...]`` tensor (SGLang).
+                Default ``False``; no effect for non-shared-outer adapters.
+            stack_3d_moe: Emit shared-outer routed-expert LoRA as the two stacked 3D
+                tensors vLLM's 3D-MoE consumer (``FusedMoE3DWithLoRA``) looks up
+                (``...experts.base_layer`` for gate_up_proj, bare ``...experts`` for
+                down_proj), instead of the per-expert 2D ``pack_moe`` layout.
+                Default ``False``; no effect for non-shared-outer adapters.
+            with_megatron_names: Yield ``HFSourcedWeightTuple`` whose ``megatron_param_names``
+                holds the adapter's ``linear_in`` (lora_A) or ``linear_out`` (lora_B) Megatron
+                weight name. Default ``False`` keeps the two-field tuple.
+
+        Yields:
+            HFWeightTuple: Named tuples of (param_name, weight_tensor) for adapter parameters,
+            or HFSourcedWeightTuple when ``with_megatron_names`` is set
+
+        Note:
+            With ``expand_shared_outer``, the per-expert copies of the shared factor alias one
+            storage rather than being cloned. ``safetensors.torch.save_file`` rejects tensors
+            that share memory, so callers serializing these tensors directly must clone them
+            first — :meth:`save_hf_adapter` already does.
+        """
+        bridge = self._model_bridge
+        if with_megatron_names:
+            _check_with_megatron_names_support(bridge.stream_adapter_weights_megatron_to_hf, bridge)
+        return bridge.stream_adapter_weights_megatron_to_hf(
+            model,
+            cpu=cpu,
+            show_progress=show_progress,
+            exclude_adapter_base_prefixes=exclude_adapter_base_prefixes,
+            expand_shared_outer=expand_shared_outer,
+            stack_3d_moe=stack_3d_moe,
+            **({"with_megatron_names": True} if with_megatron_names else {}),
+        )
+
+    def save_hf_adapter(
+        self,
+        model: list[MegatronModelT],
+        path: str | Path,
+        peft_config: "LoRAConfig",
+        base_model_name_or_path: Optional[str] = None,
+        show_progress: bool = True,
+        exclude_adapter_base_prefixes: Iterable[str] | None = None,
+        expand_shared_outer: bool = False,
+        allow_serving_layout: bool = False,
+    ) -> None:
+        """Save LoRA adapter weights as a HuggingFace PEFT-compatible directory.
+
+        The output directory contains ``adapter_config.json`` and
+        ``adapter_model.safetensors`` and can be loaded directly with
+        ``peft.PeftModel.from_pretrained(base_model, path)`` -- except when
+        ``allow_serving_layout`` is used, which writes a serving-only layout.
+
+        Args:
+            model: Megatron model instance or list of instances.
+            path: Directory path where the adapter files will be saved.
+            peft_config: The LoRA / DoRA config used during training (provides
+                ``dim``, ``alpha``, ``dropout``, etc.).
+            base_model_name_or_path: HuggingFace model identifier or local path
+                of the base model this adapter was trained on.  If *None*, the
+                value is inferred from ``hf_pretrained.model_name_or_path``.
+            show_progress: Display progress bar during export.
+            exclude_adapter_base_prefixes: Megatron adapter base prefixes to
+                skip before resolving HuggingFace parameter mappings.
+            expand_shared_outer: Replicate the shared factor of a shared-outer MoE LoRA across
+                experts under per-expert names (vLLM 2D ``pack_moe``); this is the PEFT-loadable
+                form of such an adapter. Default ``False`` keeps the shared ``[1, ...]`` factor as
+                exported, which then requires ``allow_serving_layout``.
+            allow_serving_layout: Write shared-outer MoE LoRA pairs in the serving layout (the
+                shared factor once as ``[1, ...]`` under the expert-agnostic name, next to its
+                per-expert partner) instead of raising. Serving stacks keyed on the leading
+                expert dim (SGLang ``experts_shared_outer_loras``) read this layout; it is not
+                loadable by ``PeftModel.from_pretrained``. Default ``False``.
+
+        Example:
+            >>> bridge.save_hf_adapter(
+            ...     megatron_model,
+            ...     "./my-lora-adapter",
+            ...     peft_config=lora,
+            ...     base_model_name_or_path="Qwen/Qwen3-4B",
+            ... )
+            >>> # Load with HuggingFace PEFT
+            >>> from peft import PeftModel
+            >>> from transformers import AutoModelForCausalLM
+            >>> base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen3-4B")
+            >>> model = PeftModel.from_pretrained(base, "./my-lora-adapter")
+
+        Note:
+            This method is collective -- all ranks must call it.  Only rank 0
+            writes files to disk; the other ranks participate in the generator
+            to gather distributed (TP/PP/EP) tensors.
+
+            For language-only adapters extracted from a VL model, construct the
+            bridge from the standalone HF text base before exporting. During
+            training, set ``checkpoint.hf_source_path`` to that text base.
+        """
+        if getattr(self, "text_only", False) is True:
+            raise ValueError(
+                "Adapter export from a projected VL source requires a standalone HF text base. "
+                "Set checkpoint.hf_source_path to that base, or construct AutoBridge from it before exporting."
+            )
+
+        import json
+
+        from safetensors.torch import save_file
+
+        from megatron.bridge.conversion.peft_bridge import (
+            build_adapter_config_dict,
+            convert_adapter_weights_to_peft_state,
+            infer_rank_pattern_from_adapter_weights,
+        )
+
+        if dist.is_initialized():
+            dist.barrier()
+
+        raw_adapter_weights = [
+            HFWeightTuple(exported_weight.param_name, exported_weight.weight.detach().clone())
+            for exported_weight in self.export_adapter_weights(
+                model,
+                cpu=True,
+                show_progress=show_progress,
+                exclude_adapter_base_prefixes=exclude_adapter_base_prefixes,
+                expand_shared_outer=expand_shared_outer,
+            )
+        ]
+        if not raw_adapter_weights:
+            raise RuntimeError(
+                "No adapter weights were found on the model. "
+                "Ensure the model has PEFT adapters applied before calling save_hf_adapter()."
+            )
+        adapter_state, module_adapter_keys, target_parameters = convert_adapter_weights_to_peft_state(
+            raw_adapter_weights,
+            allow_serving_layout=allow_serving_layout,
+        )
+        rank_pattern = infer_rank_pattern_from_adapter_weights(
+            raw_adapter_weights,
+            default_rank=getattr(peft_config, "dim", 32),
+        )
+
+        is_rank0 = not dist.is_initialized() or dist.get_rank() == 0
+        if is_rank0:
+            save_dir = Path(path)
+            save_dir.mkdir(parents=True, exist_ok=True)
+
+            if base_model_name_or_path is None:
+                base_model_name_or_path = str(
+                    getattr(self.hf_pretrained, "model_name_or_path", "")
+                    or getattr(self.hf_pretrained, "name_or_path", "")
+                )
+
+            target_modules = self._model_bridge._adapter_target_modules(module_adapter_keys)
+            adapter_config = build_adapter_config_dict(
+                peft_config,
+                target_modules=target_modules,
+                target_parameters=target_parameters,
+                base_model_name_or_path=base_model_name_or_path,
+                rank_pattern=rank_pattern,
+            )
+
+            config_path = save_dir / "adapter_config.json"
+            with open(config_path, "w") as f:
+                json.dump(adapter_config, f, indent=2)
+
+            weights_path = save_dir / "adapter_model.safetensors"
+            save_file(adapter_state, str(weights_path))
+
+        if dist.is_initialized():
+            dist.barrier()
 
     def save_hf_pretrained(
         self,

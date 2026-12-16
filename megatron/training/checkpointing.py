@@ -1503,6 +1503,18 @@ def save_checkpoint(
     end_misc = time()
     logger.debug(f'rank: {rank}, takes {end_misc - start_misc} to finalize ckpt save ')
 
+    # HF sidecar export (full model, or the adapter alone under PEFT). Collective, so it runs on
+    # the main thread of every rank after the native checkpoint is written or scheduled.
+    if (
+        checkpoint.also_save_hf_checkpoint
+        and ckpt_type == CheckpointType.GLOBAL
+        and not skip_weight_ckpt
+        and model
+    ):
+        from megatron.training.ckpt.hf_export import save_hf_checkpoint
+
+        save_hf_checkpoint(cfg, model, checkpoint_name)
+
     if not checkpoint.async_save:
         # Add a barrier so that all ranks wait for finalization to complete
         # before returning from this function.

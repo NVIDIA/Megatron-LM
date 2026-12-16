@@ -858,6 +858,30 @@ class CheckpointConfig:
     Example: ``'mypackage.checkpoint.MyCheckpointManager'``
     """
 
+    also_save_hf_checkpoint: bool = False
+    """Export an additional HuggingFace artifact under ``iter_*/hf/`` next to each global
+    Megatron checkpoint. Without PEFT this writes the full model (``*.safetensors`` plus
+    ``config.json`` and tokenizer files); with ``model.peft`` set it writes only a
+    PEFT-compatible ``adapter_model.safetensors`` and ``adapter_config.json`` that
+    ``peft.PeftModel.from_pretrained`` can load.
+
+    The export runs synchronously on the checkpoint save critical path, so a full-model
+    export can slow saves considerably on large models."""
+
+    hf_source_path: str | None = None
+    """HuggingFace model id or local path that templates config/tokenizer files and, for
+    adapters, is recorded as ``base_model_name_or_path``. When unset, the ``hf_model_id``
+    recorded in the model config by AutoBridge is used, then ``tokenizer.tokenizer_model``."""
+
+    hf_trust_remote_code: bool = False
+    """Trust remote code when building the AutoBridge used for the HF export."""
+
+    hf_distributed_save: bool = False
+    """Spread the full-model safetensors writes across ranks. Ignored for adapter export."""
+
+    hf_save_every_n_ranks: int = 1
+    """Rank stride for writing shards when ``hf_distributed_save`` is set."""
+
     @property
     def use_dist_ckpt(self) -> bool:
         """Whether ``ckpt_format`` names a distributed checkpoint (everything but ``torch``).
@@ -888,6 +912,16 @@ class CheckpointConfig:
                 "the _target_ allowlist. Register its package with "
                 "megatron.training.config.target_allowlist.add_prefix('<package>.') first."
             )
+        if self.also_save_hf_checkpoint:
+            assert self.ckpt_format == "torch_dist", (
+                "also_save_hf_checkpoint=True requires ckpt_format='torch_dist', "
+                f"got {self.ckpt_format!r}."
+            )
+            assert self.non_persistent_ckpt_type != "local", (
+                "also_save_hf_checkpoint=True is not compatible with local non-persistent "
+                "checkpoints."
+            )
+        assert self.hf_save_every_n_ranks >= 1, "hf_save_every_n_ranks must be >= 1."
         assert self.async_write_results_mp_mode in ["fork", "spawn", "forkserver"], (
             f"async_write_results_mp_mode {self.async_write_results_mp_mode!r} is not supported. "
             "Available modes: fork, spawn, forkserver."

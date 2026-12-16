@@ -72,6 +72,7 @@ from megatron.bridge.conversion.param_mapping import (
     LocalHFParamSpec,
     MegatronParamMapping,
 )
+from megatron.bridge.conversion.peft_bridge import MegatronPeftBridge
 from megatron.bridge.conversion.quant_bridge import MegatronQuantizationBridge
 from megatron.bridge.conversion.quant_mapping import AmaxMapping, amax_mapping_hf_names
 from megatron.bridge.conversion.transformers_compat import (
@@ -468,7 +469,8 @@ def _megatron_local_name_to_global(
     # (and for the decentralized PG path, ``pg_collection.ep`` may be ``None``).
     is_grouped_expert_param = ".experts.linear_fc" in param_name
     is_local_expert_param = ".experts.local_experts." in param_name
-    is_expert_param = is_grouped_expert_param or is_local_expert_param
+    # Adapters are not sharded across EP ranks.
+    is_expert_param = (is_grouped_expert_param or is_local_expert_param) and ".adapter." not in param_name
     ep_group = _get_ep_group(models) if is_expert_param else None
     if is_expert_param and ep_group is not None and get_pg_size(ep_group) > 1:
         num_experts = config.num_moe_experts
@@ -522,7 +524,9 @@ def suppress_hf_passthrough() -> Iterator[None]:
         _SUPPRESS_HF_PASSTHROUGH.reset(token)
 
 
-class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, MegatronModel]):
+class MegatronModelBridge(
+    MegatronPeftBridge, MegatronQuantizationBridge, Generic[HFPreTrained, MegatronModel]
+):
     """
     High-level orchestrator for HuggingFace ↔ Megatron model conversions.
 
@@ -1193,7 +1197,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             for local_param_name, _ in _named_conversion_parameters(
                 model, exclude_module_types, exclude_param_patterns=exclude_param_patterns
             ):
-                if "_extra_state" in local_param_name:
+                if "_extra_state" in local_param_name or self._is_adapter_param_name(local_param_name):
                     continue
                 local_param_name = self._unwrap_name(local_param_name)
                 global_param_name = _megatron_local_name_to_global(
@@ -2597,7 +2601,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             for local_name, _ in _named_conversion_parameters(
                 model, exclude_module_types, exclude_param_patterns=exclude_param_patterns
             ):
-                if "_extra_state" in local_name:
+                if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                     continue
 
                 local_name = self._unwrap_name(local_name)
@@ -2756,7 +2760,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             for local_name, _ in itertools.chain(
                 model.named_parameters(), persistent_buffers(model)
             ):
-                if "_extra_state" in local_name:
+                if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                     continue
 
                 local_name = self._unwrap_name(local_name)
@@ -2878,7 +2882,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             for local_name, _ in itertools.chain(
                 model.named_parameters(), persistent_buffers(model)
             ):
-                if "_extra_state" in local_name:
+                if "_extra_state" in local_name or self._is_adapter_param_name(local_name):
                     continue
 
                 local_name = self._unwrap_name(local_name)
@@ -3004,6 +3008,20 @@ def stream_weights_megatron_to_hf(
 
 
 @dispatch
+def stream_adapter_weights_megatron_to_hf(
+    dispatch_instance: MegatronModel,
+    megatron_model: Union[MegatronModel, List[MegatronModel]],
+    cpu: bool = True,
+    show_progress: bool = True,
+    exclude_adapter_base_prefixes: Optional[Iterable[str]] = None,
+    expand_shared_outer: bool = False,
+    stack_3d_moe: bool = False,
+) -> Iterable[HFWeightTuple]:
+    """Bridge only adapter weights from Megatron to HuggingFace format."""
+    ...
+
+
+@dispatch
 def stream_weights_megatron_to_hf_quant(
     dispatch_instance: MegatronModel,
     megatron_model: Union[MegatronModel, List[MegatronModel]],
@@ -3072,6 +3090,26 @@ def register_bridge_implementation(
             **({"current_pp_stage_only": True} if current_pp_stage_only else {}),
         )
 
+    @stream_adapter_weights_megatron_to_hf.impl((source, target))
+    def _adapter_stream_registered_impl(
+        _,
+        megatron_model: Union[MegatronModel, List[MegatronModel]],
+        cpu: bool = True,
+        show_progress: bool = True,
+        exclude_adapter_base_prefixes: Optional[Iterable[str]] = None,
+        expand_shared_outer: bool = False,
+        stack_3d_moe: bool = False,
+    ) -> Iterable[HFWeightTuple]:
+        bridge = bridge_class()
+        return bridge.stream_adapter_weights_megatron_to_hf(
+            megatron_model,
+            cpu=cpu,
+            show_progress=show_progress,
+            exclude_adapter_base_prefixes=exclude_adapter_base_prefixes,
+            expand_shared_outer=expand_shared_outer,
+            stack_3d_moe=stack_3d_moe,
+        )
+
     @stream_weights_megatron_to_hf_quant.impl((source, target))
     def _megatron_to_hf_quant_registered_impl(
         _,
@@ -3104,6 +3142,7 @@ def register_bridge_implementation(
     # Set meaningful names for debugging
     _get_model_bridge_impl.__name__ = f"_bridge_with_{bridge_class_name}"
     _megatron_to_hf_registered_impl.__name__ = f"_megatron_to_hf_with_{bridge_class_name}"
+    _adapter_stream_registered_impl.__name__ = f"_adapter_stream_with_{bridge_class_name}"
 
 
 def create_bridge_decorator(
