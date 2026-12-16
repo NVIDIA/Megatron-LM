@@ -62,6 +62,20 @@ def test_slot_bounds_checked_before_writes(bad_row):
         assert torch.equal(got, reference)
 
 
-def test_batch_fragmented_rows_only():
-    assert _slot_runs([0, 2, 4, 6], [0, 1, 2, 3]) is None
+def test_fragmented_rows_still_use_slices():
+    assert _slot_runs([0, 2, 4, 6], [0, 1, 2, 3]) == [(2 * i, i, 1) for i in range(4)]
     assert _slot_runs([1, 2, 5, 6, 8, 9], [0, 1, 2, 3, 4, 5]) == [(1, 0, 2), (5, 2, 2), (8, 4, 2)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fragmented_slots_do_not_allocate_device_storage():
+    if torch.cuda.get_allocator_backend() != "native":
+        pytest.skip("requires native CUDA allocator counters")
+    live = tuple(t.cuda() for t in _states(8))
+    cache = tuple(t.cuda() for t in _states(12))
+    slots = [7, 1, 4, 9]
+    rows = [3, 0, 5, 1]
+    before = torch.cuda.memory_stats()["allocation.all.allocated"]
+    _copy_slot_runs(cache, slots, live, rows)
+    _zero_slot_runs(live, rows)
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == before

@@ -22,7 +22,7 @@ def _slot_rows(rows: list[int], size: int) -> list[int]:
 
 
 def _slot_runs(dst_rows: list[int], src_rows: list[int]):
-    """Coalesce consecutive source and destination pairs, or batch fragmented indices."""
+    """Coalesce consecutive source and destination pairs into slices."""
     if len(dst_rows) != len(src_rows):
         raise ValueError("Expected one source row per destination slot")
     runs = []
@@ -36,10 +36,6 @@ def _slot_runs(dst_rows: list[int], src_rows: list[int]):
             continue
         runs.append((dst_rows[start], src_rows[start], end - start))
         start = end
-    # Scattered rows can otherwise launch two kernels per slot. Keep slices
-    # for short lists and runs, and batch larger lists with isolated rows.
-    if len(runs) > 2 and any(length == 1 for _, _, length in runs):
-        return None
     return runs
 
 
@@ -48,13 +44,8 @@ def _copy_slot_runs(dst_states, dst_rows, src_states, src_rows) -> None:
     dst_rows = _slot_rows(dst_rows, dst_states[0].shape[1])
     src_rows = _slot_rows(src_rows, src_states[0].shape[1])
     runs = _slot_runs(dst_rows, src_rows)
-    if runs is None:
-        device = dst_states[0].device
-        dst_idx = torch.tensor(dst_rows, dtype=torch.long, device=device)
-        src_idx = torch.tensor(src_rows, dtype=torch.long, device=device)
-        for dst, src in zip(dst_states, src_states):
-            dst[:, dst_idx] = src[:, src_idx]
-        return
+    # Even fragmented copies must avoid a device-side gather. It allocates a
+    # temporary as large as the selected states on the serving stream.
     for dst, src in zip(dst_states, src_states):
         for dst_row, src_row, length in runs:
             dst.narrow(1, dst_row, length).copy_(src.narrow(1, src_row, length))
@@ -64,11 +55,6 @@ def _zero_slot_runs(states, rows) -> None:
     """Clear each slot once, coalescing even when the original order is scattered."""
     rows = sorted(set(_slot_rows(rows, states[0].shape[1])))
     runs = _slot_runs(rows, rows)
-    if runs is None:
-        indices = torch.tensor(rows, dtype=torch.long, device=states[0].device)
-        for state in states:
-            state[:, indices] = 0.0
-        return
     for state in states:
         for row, _, length in runs:
             state.narrow(1, row, length).zero_()
@@ -556,7 +542,7 @@ class MambaSlotAllocator:
     def _copy_intermediate_to_cache(self, src_offsets: list, slots: list) -> None:
         """Copy intermediate states from metadata's GPU buffers to cache slots.
 
-        Uses fancy-indexed GPU D2D copy (2 kernel launches instead of 2N).
+        Use the same allocation-free slices as the live state commit.
 
         Args:
             src_offsets: Source indices into metadata's intermediate buffers.
@@ -565,11 +551,12 @@ class MambaSlotAllocator:
         if not src_offsets:
             return
         metadata = self.context.mamba_metadata
-        device = self.ssm_states.device
-        src_idx = torch.tensor(src_offsets, dtype=torch.int64, device=device)
-        dst_idx = torch.tensor(slots, dtype=torch.int64, device=device)
-        self.ssm_states[:, dst_idx] = metadata.intermediate_ssm_out[:, src_idx]
-        self.conv_states[:, dst_idx] = metadata.intermediate_conv_out[:, src_idx]
+        _copy_slot_runs(
+            (self.conv_states, self.ssm_states),
+            slots,
+            (metadata.intermediate_conv_out, metadata.intermediate_ssm_out),
+            src_offsets,
+        )
 
     # =========================================================================
     # Reset
