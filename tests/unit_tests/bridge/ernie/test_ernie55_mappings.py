@@ -50,6 +50,7 @@ import torch
 
 from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge  # noqa: E402
 from megatron.bridge.models.ernie import ernie55_mappings as mappings  # noqa: E402
+from megatron.bridge.models.ernie.ernie55_bridge import Ernie55Bridge  # noqa: E402
 from megatron.bridge.models.ernie.ernie55_mappings import (  # noqa: E402
     Ernie55DLayerDims,
     Ernie55HFLayout,
@@ -1123,6 +1124,50 @@ class TestTransforms:
         ) = 32
         module.config.gated_linear_unit = False
         assert torch.equal(mapping.hf_to_megatron({"gate": gate, "up": up}, module), contiguous)
+
+    @pytest.mark.parametrize(
+        ("overrides", "rejected"),
+        [
+            ({"moe_mlp_glu_interleave_size": 32}, "moe_mlp_glu_interleave_size"),
+            ({"moe_mlp_glu_interleave_size": 32, "moe_grouped_gemm": False}, None),
+            (
+                {
+                    "moe_shared_expert_glu_interleave_size": 32,
+                    "use_grouped_gemm_for_shared_expert": True,
+                },
+                "shared",
+            ),
+            ({"moe_shared_expert_glu_interleave_size": 32}, None),
+            ({"moe_mlp_glu_interleave_size": 32, "gated_linear_unit": False}, None),
+            ({}, None),
+        ],
+    )
+    def test_conversion_rejects_an_interleaved_model_before_building_tasks(
+        self, overrides, rejected
+    ):
+        """Every rank rejects the model from its config, before the base class builds a task."""
+        config = SimpleNamespace(
+            gated_linear_unit=True,
+            num_moe_experts=8,
+            moe_grouped_gemm=True,
+            use_grouped_gemm_for_shared_expert=False,
+            moe_mlp_glu_interleave_size=None,
+            moe_shared_expert_glu_interleave_size=None,
+        )
+        for name, value in overrides.items():
+            if not hasattr(config, name):
+                raise ValueError(f"unknown config field {name}")
+            setattr(config, name, value)
+        model = torch.nn.Module()
+        model.config = config
+        bridge = Ernie55Bridge()
+        # every model chunk is checked, including one after a chunk without a config
+        for chunks in ([model], [torch.nn.Module(), model]):
+            if rejected:
+                with pytest.raises(NotImplementedError, match=rejected):
+                    bridge.build_conversion_tasks(None, chunks)
+            else:
+                mappings._check_model_fc1_rows_not_glu_interleaved(chunks)
 
     def test_local_views_exist_only_for_tensors_stored_alike(self):
         """Bridge's local-view transfer (refit) may only skip conversion for tensors stored the same way."""

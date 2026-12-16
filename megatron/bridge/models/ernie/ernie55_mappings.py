@@ -111,6 +111,7 @@ from megatron.bridge.models.conversion.param_mapping import (
     ReplicatedMapping,
     RowParallelMapping,
 )
+from megatron.bridge.models.conversion.utils import unwrap_model
 from megatron.bridge.models.ernie.modeling_ernie55.configuration_ernie55 import (
     ERNIE55_ARCHITECTURE,
     check_ernie55_reference_key_spellings,
@@ -689,6 +690,35 @@ def _check_fc1_rows_not_glu_interleaved(
             f"ERNIE 5.5 conversion: {name} keeps GLU-interleaved fc1 rows ({setting}={size}), which this checkpoint "
             f"conversion does not convert. Convert with {setting}=None."
         )
+
+
+def _check_model_fc1_rows_not_glu_interleaved(megatron_model: Any) -> None:
+    """Raise, on every rank and before any tensor moves, if the model keeps grouped-expert fc1 rows GLU-interleaved.
+
+    :func:`_check_fc1_rows_not_glu_interleaved` checks each fc1 where it is converted, but with pipeline parallelism
+    only the ranks that hold a layer see its module. Checking the model config here makes every rank fail together
+    instead of leaving the others waiting in a collective.
+
+    Raises:
+        NotImplementedError: If the config interleaves the fc1 rows of the grouped routed or shared experts.
+    """
+    chunks = megatron_model if isinstance(megatron_model, list) else [megatron_model]
+    for chunk in unwrap_model(chunks):
+        config = getattr(chunk, "config", None)
+        if config is None or getattr(config, "gated_linear_unit", False) is not True:
+            continue
+        settings = []
+        if getattr(config, "num_moe_experts", None) and getattr(config, "moe_grouped_gemm", False):
+            settings.append("moe_mlp_glu_interleave_size")
+        if getattr(config, "use_grouped_gemm_for_shared_expert", False):
+            settings.append("moe_shared_expert_glu_interleave_size")
+        interleaved = {setting: getattr(config, setting, None) for setting in settings}
+        interleaved = {setting: size for setting, size in interleaved.items() if size is not None}
+        if interleaved:
+            raise NotImplementedError(
+                f"ERNIE 5.5 conversion: the model keeps GLU-interleaved expert fc1 rows ({interleaved}), which "
+                f"this checkpoint conversion does not convert. Convert with {' and '.join(interleaved)} set to None."
+            )
 
 
 class _Ernie55GatedMLPMapping(GatedMLPMapping):
@@ -1339,6 +1369,9 @@ class Ernie55WeightConversionMixin:
     ) -> Any:
         """Build the conversion tasks as ``MegatronModelBridge`` does, and note whether the model has an MTP layer.
 
+        A model whose grouped experts keep GLU-interleaved fc1 rows is rejected first
+        (:func:`_check_model_fc1_rows_not_glu_interleaved`).
+
         The copies of the shared MTP body belong to the MTP layer: :meth:`maybe_modify_converted_hf_weight`
         writes them only when the export writes that layer's own tensors too. A model built without MTP exports
         no MTP layer, and a strict save of it leaves that layer out of the expected tensors.
@@ -1346,6 +1379,7 @@ class Ernie55WeightConversionMixin:
         Returns:
             The conversion tasks.
         """
+        _check_model_fc1_rows_not_glu_interleaved(megatron_model)
         tasks = super().build_conversion_tasks(hf_pretrained, megatron_model, *args, **kwargs)
         self._ernie55_export_writes_mtp = _exports_an_mtp_layer(tasks)
         return tasks
