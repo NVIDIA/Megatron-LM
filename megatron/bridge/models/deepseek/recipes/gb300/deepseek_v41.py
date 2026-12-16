@@ -11,19 +11,24 @@ for random tokens. Model weights are not downloaded. Constructing the recipe rea
 Face model config and tokenizer of deepseek-ai/DeepSeek-V4.1-Flash (or their cached copies):
 the Engram hashes are derived from the tokenizer.
 
-The weights of the quantized layers are kept in MXFP8 (fp8_param), which leaves a 277 GiB GPU
-room for the activations of a pass without recomputation next to the FP32 gradient buffers and
-the optimizer state. On 16 GB300 a step of 32 microbatches takes 40.7 to 41.2 s and allocates
-up to 245 GiB per GPU. deepseek_v41_flash_pretrain_16gpu_megakernel_config runs the MoE layers
-on Megatron Core's MoK megakernel, which needs the MoK package: 30.2 to 30.5 s per step, up to
-227 GiB per GPU.
+The weights of the quantized layers are kept in MXFP8 (fp8_param) and the gradients are
+accumulated in BF16 buffers, which leaves a 277 GiB GPU room for the activations of a pass
+without recomputation next to the gradient buffers and the optimizer state. On 16 GB300 a step
+of 32 microbatches takes about 36 s and allocates up to 210 GiB per GPU.
+deepseek_v41_flash_pretrain_16gpu_megakernel_config runs the MoE layers on Megatron Core's MoK
+megakernel, which needs the MoK package: 22.5 to 24.9 s per step, up to 191 GiB per GPU.
+deepseek_v41_flash_pretrain_16gpu_cuda_graph_config also runs each step's forward and backward
+passes in one CUDA graph, on ordinary 64K-token rows instead of packed documents: 16.1 s per
+step, up to 195 GiB per GPU. (The two eager timings were taken without the Muon SYRK kernels,
+which change a step by about 0.1 s.)
 
 For the released model on 128 GPUs (not run), scale the experts, the expert-parallel size, the
 Engram tables and the batch together: model.transformer.num_moe_experts=384
 model.transformer.expert_model_parallel_size=64
 model.transformer.engram_table_vocab_size=8000000 train.global_batch_size=256. The released
 tables (engram_table_vocab_size=16000000) are sharded over the expert-parallel ranks and need
-twice the memory per GPU.
+twice the memory per GPU. The CUDA-graph recipe is for the 16-GPU scale: in a graph an Engram
+lookup exchanges expert-parallel-size times the rows it needs.
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 """
@@ -37,7 +42,7 @@ from megatron.bridge.models.common.recipes.common import _pretrain_common
 from megatron.bridge.models.common.recipes.optimizer_utils import (
     distributed_muon_with_cosine_annealing,
 )
-from megatron.core.datasets.gpt_dataset import GPTDatasetConfig
+from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.training.config import DataConfig, DataloaderConfig, PretrainConfigContainer
 from megatron.training.datasets.varlen_dataset import MockVarlenDataset
 
@@ -115,6 +120,8 @@ def deepseek_v41_flash_pretrain_16gpu_config() -> PretrainConfigContainer:
     # MXFP8 weights are gathered as such, through the gradient buffer.
     cfg.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
     cfg.ddp.fp8_param_gather = True
+    # Gradients are accumulated in BF16: FP32 buffers take 37 GiB more per GPU.
+    cfg.ddp.grad_reduce_in_fp32 = False
     cfg.scheduler.lr_warmup_init = 2e-5
     # The loss is a sum over tokens, divided by their number over all ranks afterwards.
     cfg.ddp.average_in_collective = False
@@ -174,4 +181,37 @@ def deepseek_v41_flash_pretrain_16gpu_megakernel_config() -> PretrainConfigConta
         "schedule_capacity_multiplier": 0.0625,
         "all_gather_top_experts_chunk_bytes": 2048,
     }
+    return cfg
+
+
+def deepseek_v41_flash_pretrain_16gpu_cuda_graph_config() -> PretrainConfigContainer:
+    """Return the megakernel recipe with each step's forward and backward passes in one CUDA graph.
+
+    The first step runs eagerly, the second is captured, and every later step replays the
+    captured kernels and messages, which the GPU then runs back to back. A replay has the
+    shapes of the captured step, so every microbatch is one ordinary 64K-token row here, not
+    a document that the packing scheduler lays out: the same work on mock data.
+    """
+    cfg = deepseek_v41_flash_pretrain_16gpu_megakernel_config()
+    transformer = cfg.model.transformer
+    transformer.cuda_graph_impl = "full_iteration"
+    transformer.cuda_graph_warmup_steps = 1
+    # The graph replays the random streams of Transformer Engine's tracker.
+    cfg.rng.te_rng_tracker = True
+
+    transformer.sequence_packing_scheduler = None
+    transformer.max_seqlen_per_dp_cp_rank = None
+    cfg.data = DataConfig(
+        dataset=GPTDatasetConfig(
+            random_seed=1234,
+            sequence_length=SEQUENCE_LENGTH,
+            reset_attention_mask=False,
+            reset_position_ids=False,
+            eod_mask_loss=False,
+            num_dataset_builder_threads=1,
+            create_attention_mask=False,
+        ),
+        dataset_type=MockGPTDataset,
+        dataloader=DataloaderConfig(num_workers=0, dataloader_type="single"),
+    )
     return cfg
