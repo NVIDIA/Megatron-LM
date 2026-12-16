@@ -123,6 +123,27 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="triton",
         notes="Alias-safe output/gradient reconstruction, SBHD B>1 and THD/CP positions.",
     ),
+    KernelEntry(
+        name="wide_residual_shortcut_moe",
+        sources=(
+            "megatron/core/fusions/wide_residual_shortcut/api.py",
+            "megatron/core/fusions/wide_residual_shortcut/configs.py",
+            "megatron/core/fusions/wide_residual_shortcut/forward_kernel.py",
+            "megatron/core/fusions/wide_residual_shortcut/backward_kernel.py",
+            "megatron/core/fusions/wide_residual_shortcut/replay_kernel.py",
+            "megatron/core/fusions/wide_residual_shortcut/kernel_utils.py",
+            "megatron/core/fusions/wide_residual_shortcut/residual_replay.py",
+        ),
+        tests=(
+            K + "test_wide_residual_shortcut.py",
+            "tests/unit_tests/fusions/test_wide_residual_shortcut.py",
+            "tests/unit_tests/models/test_shortcut_block.py",
+        ),
+        kind="triton",
+        notes="Poisoned graph replay of the forward, inference, backward, reductions and "
+        "checkpoint interval replay (with MXFP8 columns); bit-exact autograd replay of every "
+        "seam and of fused/native checkpoint intervals in the fusions test.",
+    ),
     # ---------------------------------------------------------------- fused elementwise (jit_fuser / torch.compile)
     KernelEntry(
         name="fused_bias_swiglu",
@@ -360,7 +381,11 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="streamwise_residual_ops",
         sources=("megatron/core/transformer/streamwise_residual_ops.py",),
-        tests=(K + "test_streamwise_residual_ops.py", K + "test_inference_triton_pdl.py"),
+        tests=(
+            K + "test_streamwise_residual_ops.py",
+            K + "test_inference_triton_pdl.py",
+            "tests/unit_tests/fusions/test_wide_residual_shortcut.py",
+        ),
         kind="triton",
         notes="Fused streamwise read/write with fixed-order controller-gradient reductions; "
         "replay covers identity carry and learned retention.",
@@ -480,7 +505,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "replayed through packed SelfAttention in test_runtime_cp_attention.py. "
         "Batch-invariant all-gather CP attention on FA4 (sbhd and thd) is replayed at CP2/CP4 "
         "in test_te_wrappers.py. "
-        "QB-capable TE routing replays probabilities, gradients, and atomic histograms.",
+        "QB-capable TE routing replays probabilities, gradients, and atomic histograms. "
+        "Canonical cuDNN grouped MLP dispatch replays BF16 forward and MXFP8/NVFP4 "
+        "forward/backward; BF16 atomic dprob explicitly rejects deterministic backward.",
     ),
     KernelEntry(
         name="kitchen_extension",
@@ -610,10 +637,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/inference/test_moe_dispatching_and_routing.py",
             K + "test_moe_kernels.py",
             K + "test_inference_kernels.py",
+            K + "test_te_wrappers.py",
         ),
         kind="te-wrapper",
         notes="TEGroupedMLP / SequentialMLP on uneven expert loads including an empty expert. "
-        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial.",
+        "FlashInfer MXFP8/BF16 experts: top-k=1 side-stream graph replay matches serial. "
+        "test_te_wrappers covers the canonical cuDNN grouped MLP selection and precision-specific "
+        "determinism contract with discrete expert parameters.",
     ),
     KernelEntry(
         name="moe_fused_a2a",
@@ -765,11 +795,33 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ssm/ops/common/intermediate_extraction.py",
             "megatron/core/ssm/ops/common/determinism.py",
         ),
-        tests=(K + "test_ssm_kernels.py", K + "test_inference_triton_pdl.py"),
+        tests=(
+            K + "test_ssm_kernels.py",
+            K + "test_gdp_batch_invariant.py",
+            K + "test_inference_triton_pdl.py",
+        ),
         kind="triton",
         notes="determinism.py provides ordered workspaces and re-exports the shared tuning "
         "policy; SSM replay checks that runtime pinning covers the module-level autotuners, "
         "with Triton's autotune cache enabled and disabled.",
+    ),
+    KernelEntry(
+        name="ssm_gdp_batch_invariant",
+        sources=("megatron/core/ssm/ops/gdp/batch_invariant.py",),
+        tests=(K + "test_gdp_batch_invariant.py",),
+        kind="triton",
+        notes="Shared canonical GDP forward and deterministic differentiated recurrence.",
+    ),
+    KernelEntry(
+        name="ssm_gdp_batch_invariant_mixer",
+        sources=("megatron/core/ssm/ops/gdp/batch_invariant_mixer.py",),
+        tests=(
+            K + "test_gdp_batch_invariant.py",
+            "tests/unit_tests/ssm/test_gdp_batch_invariant.py",
+            "tests/unit_tests/inference/engines/test_batch_invariant_mamba_prefix_caching.py",
+        ),
+        kind="dispatch",
+        notes="Shared normalization, convolution, cache, and recurrence paths for the GDP mixer.",
     ),
     KernelEntry(
         name="ssm_gdp_kernels",
@@ -1118,7 +1170,12 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/ssm/gated_delta_product.py",
             "megatron/core/ssm/context_parallel/gdp_cudnn.py",
         ),
-        tests=(K + "test_ssm_kernels.py", R + 'test_ssm_replay.py'),
+        tests=(
+            K + "test_ssm_kernels.py",
+            K + "test_gdp_batch_invariant.py",
+            "tests/unit_tests/ssm/test_gdp_batch_invariant.py",
+            R + "test_ssm_replay.py",
+        ),
         kind="dispatch",
         notes="Dispatches FLA chunk_gated_delta_product / l2_norm, causal_conv1d and the Megatron "
         "GDP forks (chunk_gated_delta_product_varlen, fused_recurrent_gated_delta_rule_update), all "
@@ -1219,7 +1276,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/inference/quantization/utils.py",
             "megatron/core/inference/moe/flashinfer_mxfp8.py",
         ),
-        tests=(K + "test_inference_kernels.py",),
+        tests=(K + "test_inference_kernels.py", K + "test_wide_residual_shortcut.py"),
         kind="dispatch",
         training_path=False,
         notes="MXFP8Tensor dispatches the Megatron quantize kernel (replayed: "
