@@ -354,12 +354,13 @@ class TestTensorParallelLayers:
         te_general_gemm is None, reason="Transformer Engine general_gemm is not available"
     )
     @pytest.mark.parametrize("num_chunks", [3, 8])
-    def test_column_parallel_linear_chunked_loss_replays(self, num_chunks):
+    @pytest.mark.parametrize("frozen,autocast", [(False, False), (True, False), (True, True)])
+    def test_column_parallel_linear_chunked_loss_replays(self, num_chunks, frozen, autocast):
         """Replay the chunked LM head (``lm_head_loss_num_chunks``).
 
         One call runs the mixed-output GEMM and the cross entropy per sequence chunk,
-        differentiates each chunk back to its logits, writes those gradients into one buffer
-        for the whole sequence, and runs the linear backward once on that buffer.
+        differentiates each chunk back to its logits, and retains either those gradients for
+        the trainable linear backward or the precomputed hidden gradients for a frozen head.
         """
         seeded()
         config = _config(hidden_size=512, num_attention_heads=8)
@@ -375,7 +376,7 @@ class TestTensorParallelLayers:
                     config=config,
                     init_method=init_method_normal(0.02),
                     bias=False,
-                    output_dtype=torch.float32,
+                    output_dtype=None if autocast else torch.float32,
                 )
                 self.register_buffer("labels", torch.randint(0, vocab, (seq, batch)))
                 # The harness backpropagates ones through the per-token loss, and the chunked
@@ -389,11 +390,15 @@ class TestTensorParallelLayers:
                     )
                     return loss.transpose(0, 1).contiguous()
 
-                return self.linear.forward_chunked_loss(
-                    hidden, chunk_loss, self.upstream, num_chunks
-                )
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                    return self.linear.forward_chunked_loss(
+                        hidden, chunk_loss, self.upstream, num_chunks
+                    )
 
         module = ChunkedHead().cuda()
+        if autocast:
+            module.linear.float()
+        module.linear.weight.requires_grad_(not frozen)
         x = torch.randn(seq, batch, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
 
         outputs, grads = assert_module_replays_bit_exact(
