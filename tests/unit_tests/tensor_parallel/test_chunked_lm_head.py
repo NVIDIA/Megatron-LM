@@ -857,3 +857,37 @@ def test_frozen_head_keeps_input_gradients_without_saving_activations(
     torch.testing.assert_close(
         layer.weight.main_grad, torch.full_like(layer.weight.main_grad, 0.5), rtol=0, atol=0
     )
+
+
+@pytest.mark.parametrize(
+    "hidden_dtype,weight_dtype",
+    [
+        pytest.param(torch.bfloat16, torch.float32, id="bf16-hidden-fp32-weight"),
+        pytest.param(torch.float32, torch.bfloat16, id="fp32-hidden-bf16-weight"),
+    ],
+)
+def test_frozen_chunked_head_preserves_autocast(tp_env, hidden_dtype, weight_dtype):
+    """Mixed-dtype frozen heads must preserve the ordinary head's autocast behavior."""
+    tp_size, tp_group, data_lane = tp_env
+    config = make_head_config(tp_size, False, lm_head_loss_num_chunks=3)
+    layer = _make_layer(config, weight_dtype, None)
+    layer.weight.requires_grad_(False)
+    compute_loss = make_cross_entropy(tp_group)
+    hidden, labels, mask = make_batch(10719 + data_lane, 1, tp_size, False, hidden_dtype)
+    module = _head_module(config, layer, compute_loss)
+    assert LanguageModule.can_chunk_lm_head_loss(module, labels, mask, None, None)
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        logits, _ = layer(hidden)
+        reference = compute_loss(labels, logits)
+    (reference * mask).sum().backward()
+    reference_grad = hidden.grad.clone()
+    hidden.grad = None
+
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        result = LanguageModule.compute_chunked_lm_head_loss(module, hidden, labels, mask, None)
+    (result * mask).sum().backward()
+    assert_matches(reference.detach(), result.detach(), torch.float32, "autocast loss")
+    assert_matches(reference_grad, hidden.grad, torch.bfloat16, "autocast input gradient")
+    assert hidden.grad.isfinite().all()
+    assert layer.weight.grad is None

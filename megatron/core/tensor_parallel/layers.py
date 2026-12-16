@@ -1219,10 +1219,9 @@ class LinearCrossEntropyChunked(torch.autograd.Function):
                 # Match LinearWithFrozenWeight: round the logits derivative before the GEMM.
                 # Compute while the forward's weight is available, so backward needs neither
                 # the weight nor a full sequence-by-vocabulary derivative allocation.
-                torch.mm(
-                    grad.to(input.dtype).reshape(-1, grad.size(-1)),
-                    weight,
-                    out=grad_input[start:end].view(-1, weight.size(1)),
+                # An out= GEMM would bypass autocast, unlike the ordinary frozen backward.
+                grad_input[start:end].view(-1, weight.size(1)).copy_(
+                    grad.to(input.dtype).reshape(-1, grad.size(-1)).matmul(weight)
                 )
             else:
                 if dlogits is None:
