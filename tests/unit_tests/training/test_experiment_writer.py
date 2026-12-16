@@ -707,9 +707,9 @@ def test_exit_hook_marks_other_backends_killed_but_leaves_wandb_to_itself(
 
     # W&B's own exit handler runs after ours, so the run must not be closed (or failed) here.
     sys.modules["wandb"].finish.assert_not_called()
-    comet_experiment = comet_experiment(tracking_sdks)
-    comet_experiment.log_other.assert_called_with("training_status", "KILLED")
-    comet_experiment.end.assert_called_once()
+    comet = comet_experiment(tracking_sdks)
+    comet.log_other.assert_called_with("training_status", "KILLED")
+    comet.end.assert_called_once()
     assert unregistered == registered
     writer.finish()
     sys.modules["wandb"].finish.assert_not_called()
