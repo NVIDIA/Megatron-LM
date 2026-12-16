@@ -14,6 +14,7 @@ from megatron.core.models.gpt.gpt_layer_specs import (
 from megatron.core.models.gpt.gpt_model import GPTModel
 from megatron.core.num_microbatches_calculator import destroy_num_microbatches_calculator
 from megatron.core.pipeline_parallel.utils import set_streams
+from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import HAVE_TE, model_parallel_cuda_manual_seed
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.module import float16_to_fp32
@@ -111,6 +112,7 @@ class TestPartialCudaGraphedA2AOverlap:
             position_embedding_type=args.position_embedding_type,
             rotary_percent=args.rotary_percent,
             mtp_block_spec=mtp_block_spec,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def create_test_args(
@@ -184,14 +186,14 @@ class TestPartialCudaGraphedA2AOverlap:
         return input_ids, labels, position_ids, attention_mask, loss_mask
 
     def _run_1f1b_helper(self, gpt_model, optimizer, data, num_iters, cuda_graph_warmup_steps):
+        from megatron.core.extensions.te_cuda_graphs import set_te_cuda_graph_current_microbatch
         from megatron.core.models.common.model_chunk_schedule_plan import (
             TransformerModelChunkSchedulePlan,
         )
-        from megatron.core.pipeline_parallel.schedules import set_current_microbatch
 
         schedule_plans = []
         losses = []
-        set_current_microbatch(gpt_model[0], 1)
+        set_te_cuda_graph_current_microbatch(gpt_model[0], 1)
 
         gpt_model[0].zero_grad_buffer()
         optimizer.zero_grad()
