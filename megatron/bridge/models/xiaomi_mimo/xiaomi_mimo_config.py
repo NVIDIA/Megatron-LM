@@ -110,6 +110,12 @@ class XiaomiMiMoModelConfig(BridgeHybridModelConfig):
             if int(dim * t.xiaomi_mimo_rotary_fraction) % 2:
                 raise ValueError("xiaomi-mimo rotary dimension must be even.")
             sink = t.xiaomi_mimo_swa_sink if swa else t.xiaomi_mimo_global_sink
+            if t.deterministic_mode and sink:
+                raise ValueError(
+                    "xiaomi-mimo deterministic_mode is unsupported with attention sinks: "
+                    "Transformer Engine fused attention requires nondeterministic algorithms "
+                    "for learnable softmax."
+                )
             if cp > 1 and (swa or sink) and (heads % (tp * cp) or groups % (tp * cp)):
                 raise ValueError(
                     "xiaomi-mimo all-to-all CP requires TP*CP to divide query and KV heads."

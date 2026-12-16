@@ -94,6 +94,24 @@ def test_reject_tp2_cp8_before_allocating_model():
         config.finalize()
 
 
+@pytest.mark.parametrize("swa", [False, True], ids=["global", "sliding_window"])
+def test_deterministic_mode_checks_only_sinks_used_by_the_schedule(swa):
+    config = model_config()
+    t = config.transformer
+    t.deterministic_mode = True
+    t.xiaomi_mimo_swa_pattern = [int(swa)] * len(t.xiaomi_mimo_swa_pattern)
+    t.xiaomi_mimo_swa_sink = t.xiaomi_mimo_global_sink = True
+    with pytest.raises(ValueError, match="deterministic_mode.*attention sinks"):
+        config.finalize()
+
+    # The other kind of layer still has its sink enabled but never executes.
+    if swa:
+        t.xiaomi_mimo_swa_sink = False
+    else:
+        t.xiaomi_mimo_global_sink = False
+    config.finalize()
+
+
 def test_asymmetric_qkv_group_order():
     mapping = XiaomiMiMoQKVMapping("qkv", "qkv", heads=4, groups=2, qk_dim=2, v_dim=1)
     assert mapping.local_hf_param_specs("qkv") == ()
