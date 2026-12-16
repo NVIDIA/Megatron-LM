@@ -1597,14 +1597,16 @@ def _build_auto_bridge_for_save(cfg, hf_source: Optional[str] = None):
     # The recorded revision belongs to the recorded id only, not to an explicit override.
     recorded_id, recorded_revision = _recorded_hf_source(cfg.model)
     revision = recorded_revision if str(source) == str(recorded_id) else None
-    cache_key = (str(source), trust_remote_code)
-    if text_only:
-        cache_key += (text_only, revision)
+    cache_key = (str(source), trust_remote_code, text_only, revision)
     bridge = _AUTO_BRIDGE_CACHE.get(cache_key)
     if bridge is None:
         kwargs = {'trust_remote_code': trust_remote_code}
         if text_only:
-            kwargs.update(text_only=True, revision=revision)
+            kwargs['text_only'] = True
+        # Pin the config and tokenizer to the revision the weights were trained against, for
+        # text-only and full models alike.
+        if revision:
+            kwargs['revision'] = revision
         bridge = AutoBridge.from_hf_pretrained(source, **kwargs)
         _AUTO_BRIDGE_CACHE[cache_key] = bridge
     return bridge

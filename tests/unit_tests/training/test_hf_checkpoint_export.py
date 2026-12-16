@@ -92,6 +92,18 @@ def test_the_bridge_is_built_once_per_source_and_trust_setting():
     build.assert_called_once_with("org/model", trust_remote_code=True)
 
 
+def test_a_recorded_revision_is_pinned_for_full_models_too():
+    model = SimpleNamespace(
+        extra_checkpoint_metadata={"hf_model_id": "org/recorded", "hf_model_revision": "abc"},
+        hf_model_text_only=False,
+    )
+    with mock.patch(
+        "megatron.bridge.conversion.auto_bridge.AutoBridge.from_hf_pretrained"
+    ) as build:
+        checkpointing._build_auto_bridge_for_save(_cfg(model=model))
+    build.assert_called_once_with("org/recorded", trust_remote_code=False, revision="abc")
+
+
 def test_a_recorded_revision_only_applies_to_the_recorded_source():
     model = SimpleNamespace(
         extra_checkpoint_metadata={"hf_model_id": "org/recorded", "hf_model_revision": "abc"},
@@ -107,7 +119,7 @@ def test_a_recorded_revision_only_applies_to_the_recorded_source():
         "org/recorded", trust_remote_code=False, text_only=True, revision="abc"
     )
     assert build.call_args_list[1] == mock.call(
-        "/other", trust_remote_code=False, text_only=True, revision=None
+        "/other", trust_remote_code=False, text_only=True
     )
 
 
