@@ -599,7 +599,7 @@ GTP_remat runs up to **three** independent prefetch chains, all following one ru
 | 1 | fwd | weight `i` | `next_w` = i+1 ‖ `GEMM_i` | rowwise (`fwd=True`) | `_prefetch_handle` |
 | 2 | bwd dgrad | weight `i` | `prev_w` = i−1 ‖ `Dgrad_i` | columnwise (`fwd=False`) | `_prefetch_handle` |
 | 3 | bwd recompute | weight `i` | `_recompute_next` = i+1 ‖ `recompute_GEMM_i` | rowwise (`fwd=True`) | `_recompute_prefetch_handle` + `_ag_ticket_recompute` (separate) |
-| 1b | fwd (MoE, eager) | expert weight `i` | same role in MoE block i+1 ‖ *whole block i* | rowwise (`fwd=True`) | `_prefetch_handle` |
+| 1b | fwd (MoE, eager & CG) | expert weight `i` | same role in MoE block i+1 ‖ *whole block i* | rowwise (`fwd=True`) | `_prefetch_handle` |
 
 Row 1b is chain 1 applied to a *homogeneous* chain: routed-expert `fc1`/`fc2` link across consecutive MoE blocks, so the runway is a full block rather than one GEMM (§3.4 *Grouped-expert chains*).
 
@@ -967,7 +967,11 @@ overlap without bouncing through c10d's private per-group NCCL stream.
 
 Prefetch, completion events, and asynchronous gradient finalization are
 preserved across all execution modes. Deferred FP32-sum reduce-scatter retains
-its asynchronous `Work` lifecycle. Initial validation used PyTorch
+its asynchronous `Work` lifecycle and defers the local FP32 sum to
+`_wait_reduce_scatter()` rather than issuing it immediately after `all_to_all`
+in `_reduce_scatter()`, avoiding high-priority SM/HBM contention against
+concurrent compute and collectives while preserving lag-1 overlap with the next
+`all_to_all`. Initial validation used PyTorch
 `2.13.0a0+9186a08b2c`, CUDA 13.3 and NCCL 2.31.2.
 
 #### Cross-graph backward reduce-scatter overlap
