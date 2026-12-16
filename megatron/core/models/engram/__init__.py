@@ -1,9 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Hashed n-gram memory modules for Megatron Core."""
+"""Hashed n-gram memory modules for Megatron Core (DeepSeek Engram and Qwen PLE)."""
 
 from .config import EngramConfig
 from .engram import Engram, EngramLookupResult
+from .layer_specs import apply_engram_to_hybrid_stack_spec
 from .variants import ENGRAM_VARIANTS, EngramVariant, resolve_variant
 
 __all__ = [
@@ -12,5 +13,6 @@ __all__ = [
     "EngramConfig",
     "EngramLookupResult",
     "EngramVariant",
+    "apply_engram_to_hybrid_stack_spec",
     "resolve_variant",
 ]
