@@ -14,7 +14,7 @@ the VLM forward step, which reads its own batch on every rank.
 
 Launch it from the repository root with MLM's recipe runner:
 
-    RECIPE_MODULE=megatron.bridge.models.gemma.recipes.h100.gemma4_vl
+    RECIPE_MODULE=megatron.bridge.models.gemma.gemma_vl.recipes.h100.gemma4_vl
     python -m torch.distributed.run --nproc-per-node=8 examples/bridge/recipes/run_recipe.py \\
         --recipe $RECIPE_MODULE:gemma4_vl_26b_sft_8gpu_h100_bf16_config \\
         checkpoint.pretrained_checkpoint=<Megatron checkpoint of google/gemma-4-26B-A4B-it>

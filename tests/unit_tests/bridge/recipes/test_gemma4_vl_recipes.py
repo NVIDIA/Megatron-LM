@@ -13,7 +13,7 @@ from transformers import Gemma4Config, PretrainedConfig
 from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
 from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_config import Gemma4VLModelConfig
-from megatron.bridge.models.gemma.recipes.h100 import gemma4_vl
+from megatron.bridge.models.gemma.gemma_vl.recipes.h100 import gemma4_vl
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
