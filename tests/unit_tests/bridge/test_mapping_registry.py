@@ -279,6 +279,27 @@ class TestMegatronMappingRegistry:
         assert count == len(sample_mappings)
 
 
+class TestAttentionBmmQuantizerMappings:
+    @pytest.mark.parametrize("axis", ["q", "k", "v"])
+    def test_attention_bmm_quantizer_amax_maps_to_hf(self, axis):
+        """ModelOpt KV-cache recipes quantize K and V and can also cast the query."""
+        registry = MegatronMappingRegistry(
+            QKVMapping(
+                megatron_param="decoder.layers.*.self_attention.linear_qkv.weight",
+                q="model.layers.*.self_attn.q_proj.weight",
+                k="model.layers.*.self_attn.k_proj.weight",
+                v="model.layers.*.self_attn.v_proj.weight",
+            )
+        )
+
+        result = registry.megatron_to_hf_lookup(
+            f"decoder.layers.2.self_attention.core_attention.{axis}_bmm_quantizer._amax"
+        )
+
+        assert result is not None
+        assert result.hf_param == f"model.layers.2.self_attn.{axis}_bmm_quantizer._amax"
+
+
 class TestMegatronMappingRegistryEdgeCases:
     """Test edge cases and additional functionality."""
 
