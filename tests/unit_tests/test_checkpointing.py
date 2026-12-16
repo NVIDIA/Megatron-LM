@@ -166,13 +166,9 @@ def test_preprocess_fsdp_dtensor_merges_chunk_names():
 
     # SwiGLU config so the handler also reads the merged view's named_parameters().
     config = SimpleNamespace(
-        num_moe_experts=None,
-        gated_linear_unit=True,
-        activation_func=torch.nn.functional.silu,
+        num_moe_experts=None, gated_linear_unit=True, activation_func=torch.nn.functional.silu
     )
-    processed = checkpointing.preprocess_fsdp_dtensor_state_dict(
-        config, state_dict, chunks
-    )
+    processed = checkpointing.preprocess_fsdp_dtensor_state_dict(config, state_dict, chunks)
 
     assert set(processed["model"]) == {"decoder.layers.0.weight", "decoder.layers.4.weight"}
     assert processed["model"]["decoder.layers.0.weight"] is weights[0]
