@@ -76,9 +76,9 @@ from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer
 from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from tests.unit_tests.bridge.ernie.ernie55_test_utils import cpu_current_device
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import CPU_WORLD_SKIP, cpu_current_device
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, CPU_WORLD_SKIP]
 
 HIDDEN = 16
 EXPERTS = 8

@@ -67,6 +67,8 @@ import os
 import pytest
 import torch
 
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import consume_pending_cuda_error
+
 logger = logging.getLogger(__name__)
 
 # ERNIE55_GPU_STRICT=1 turns every skip of this file into a failure (GPU acceptance runs).
@@ -186,6 +188,7 @@ def _flash_mla_launch_error() -> str | None:
         )
         torch.cuda.synchronize()
     except Exception as error:
+        consume_pending_cuda_error(_device())
         return f"{type(error).__name__}: {error}"
     return None
 

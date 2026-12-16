@@ -20,17 +20,63 @@
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 import types
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
+import pytest
 import torch
 
-if TYPE_CHECKING:
-    import pytest
-
-
 _REAL_CURRENT_DEVICE = torch.cuda.current_device
+
+# Test modules whose fixtures build ERNIE 5.5 layers on CPU in a single-process gloo world.
+CPU_WORLD_MODULES = (
+    "test_ernie55_hca.py",
+    "test_ernie55_latent_mqa.py",
+    "test_ernie55_mhc_mtp.py",
+    "test_ernie55_moe.py",
+    "test_ernie55_multimax.py",
+)
+# Set by test_ernie55_cpu_world.py for the single-process pytest it runs those modules in.
+CPU_WORLD_ENV = "ERNIE55_CPU_WORLD"
+
+
+def cpu_world_runs_here() -> bool:
+    """Whether the CPU-world test modules (:data:`CPU_WORLD_MODULES`) run in this process.
+
+    Their fixtures create a single-process gloo world when no default process group exists; their CPU
+    collectives and checkpoints need one. Under a ``torch.distributed`` launch, as Megatron-LM's CI runs the unit
+    tests, the ranks share a world, and on a GPU host the GPU tests leave an NCCL-only default process group in
+    place (NCCL cannot be set up twice in one process). Neither can run these modules, so they then skip, and
+    ``test_ernie55_cpu_world.py`` runs them in a separate single-process pytest.
+    """
+    if os.environ.get(CPU_WORLD_ENV) == "1":
+        return True
+    launched = "TORCHELASTIC_RUN_ID" in os.environ or int(os.environ.get("WORLD_SIZE", "1")) > 1
+    return not launched and not torch.cuda.is_available()
+
+
+CPU_WORLD_SKIP = pytest.mark.skipif(
+    not cpu_world_runs_here(),
+    reason="runs in a single-process pytest of its own (test_ernie55_cpu_world.py)",
+)
+
+
+def consume_pending_cuda_error(device: torch.device | int | str) -> None:
+    """Report, and so clear, a CUDA error that a failed kernel probe left pending on ``device``.
+
+    A FlashMLA launch without a kernel image for the GPU (its sparse kernels on H100 in some builds) raises, but
+    leaves the error pending: the next PyTorch launch reports it again, in whichever test runs next. Probes that
+    catch a failed launch call this, so one throwaway launch reports it here instead.
+    """
+    try:
+        torch.zeros(1, device=device).add_(1)
+        torch.cuda.synchronize(device)
+    except Exception:  # the pending error itself; the launch after it runs normally
+        pass
+
+
 # The released FP8 checkpoints' quantization_config.
 FP8_QUANTIZATION = {
     "activation_scheme": "dynamic",

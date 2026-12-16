@@ -53,8 +53,9 @@ from megatron.core.optimizer import optimizer as mcore_optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear
 from megatron.core.transformer.transformer_config import TransformerConfig
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import CPU_WORLD_SKIP
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, CPU_WORLD_SKIP]
 
 # 2 * 512 + 37 rows: two full chunks and a partial one.
 SEQ, BATCH, VOCAB = 531, 2, 48

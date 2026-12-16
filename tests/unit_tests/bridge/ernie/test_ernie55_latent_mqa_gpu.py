@@ -68,6 +68,8 @@ import os
 import pytest
 import torch
 
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import consume_pending_cuda_error
+
 logger = logging.getLogger(__name__)
 
 pytestmark = [
@@ -277,6 +279,7 @@ def _flash_mla_launch_error() -> str | None:
         )
         torch.cuda.synchronize()
     except Exception as error:
+        consume_pending_cuda_error(_device())
         return f"{type(error).__name__}: {error}"
     return None
 
@@ -345,6 +348,7 @@ def _deterministic_backward_unavailable_reason() -> str | None:
     try:
         helper(query, kv, out, lse, sink, indices, topk_length, 512**-0.5, requested=True)
     except Exception as error:
+        consume_pending_cuda_error(_device())
         return f"{type(error).__name__}: {error}"
     return None
 

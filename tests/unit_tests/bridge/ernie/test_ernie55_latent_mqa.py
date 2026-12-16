@@ -82,9 +82,13 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
 )
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from tests.unit_tests.bridge.ernie.ernie55_test_utils import cpu_current_device, patch_cpu_rotary
+from tests.unit_tests.bridge.ernie.ernie55_test_utils import (
+    CPU_WORLD_SKIP,
+    cpu_current_device,
+    patch_cpu_rotary,
+)
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, CPU_WORLD_SKIP]
 
 # D-layer geometry (a scaled-down ERNIE 5.5 D layer).
 HIDDEN = 64
