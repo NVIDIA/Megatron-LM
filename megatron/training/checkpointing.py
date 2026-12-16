@@ -1661,21 +1661,22 @@ def _save_hf_weights(model: list, iter_dir: str) -> None:
         torch.distributed.barrier()
 
     start = time()
-    # AutoBridge.save_hf_weights drives the streaming export on every rank and forwards
-    # ``export_if_missing_from_source``, so trained tensors absent from the source checkpoint
-    # (e.g. a router ``expert_bias``) are still written. Calling ``save_generator`` directly
-    # would silently drop them. With ``hf_distributed_save`` the ranks share the writing, so
-    # this cannot be moved to a background thread.
-    bridge.save_hf_weights(
+    # AutoBridge.save_hf_pretrained drives the streaming export on every rank. It forwards
+    # ``export_if_missing_from_source`` so trained tensors absent from the source checkpoint
+    # (e.g. a router ``expert_bias``) are still written, and it runs the model-specific artifact
+    # hooks (``postprocess_hf_export_artifacts``) that supply custom modeling files and
+    # ``auto_map``. Calling ``save_generator`` / ``save_artifacts`` directly would skip both.
+    # With ``hf_distributed_save`` the ranks share the writing, so this cannot be moved to a
+    # background thread.
+    bridge.save_hf_pretrained(
         model,
         iter_dir,
         show_progress=False,
+        source_path=hf_source,
         strict=False,
         distributed_save=distributed_save,
         save_every_n_ranks=save_every_n_ranks,
     )
-    if rank == 0:
-        bridge.hf_pretrained.save_artifacts(iter_dir, original_source_path=hf_source)
     if is_distributed:
         torch.distributed.barrier()
     if rank == 0:

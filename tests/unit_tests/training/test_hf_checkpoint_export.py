@@ -136,25 +136,25 @@ def _run_export(bridge, cfg, *, rank=0, model=("chunk",)):
     return ensure
 
 
-def test_rank_zero_streams_the_weights_into_safetensors_and_saves_the_artifacts():
+def test_the_export_goes_through_the_bridge_save_so_its_hooks_run():
     bridge, source = _bridge()
     cfg = _cfg(hf_source_path="org/model", also_save_hf_checkpoint=True)
     ensure = _run_export(bridge, cfg)
     ensure.assert_called_once_with("/ckpt/iter_1/hf", check_parent=False)
     # The bridge's own save keeps weights that are absent from the source checkpoint (such as a
     # trained router bias); a direct save_generator call would drop them.
-    bridge.save_hf_weights.assert_called_once_with(
+    bridge.save_hf_pretrained.assert_called_once_with(
         ["chunk"],
         "/ckpt/iter_1/hf",
         show_progress=False,
+        source_path="org/model",
         strict=False,
         distributed_save=False,
         save_every_n_ranks=1,
     )
     source.save_generator.assert_not_called()
-    bridge.hf_pretrained.save_artifacts.assert_called_once_with(
-        "/ckpt/iter_1/hf", original_source_path="org/model"
-    )
+    # save_hf_pretrained saves the artifacts itself, running the model-specific hooks.
+    bridge.hf_pretrained.save_artifacts.assert_not_called()
 
 
 def test_a_distributed_save_hands_the_shard_writing_to_the_ranks():
@@ -166,11 +166,11 @@ def test_a_distributed_save_hands_the_shard_writing_to_the_ranks():
         hf_save_every_n_ranks=4,
     )
     _run_export(bridge, cfg)
-    _, kwargs = bridge.save_hf_weights.call_args
+    _, kwargs = bridge.save_hf_pretrained.call_args
     assert kwargs["distributed_save"] is True and kwargs["save_every_n_ranks"] == 4
 
 
-def test_other_ranks_join_the_collective_save_without_saving_artifacts():
+def test_other_ranks_join_the_collective_save():
     bridge, source = _bridge()
     cfg = _cfg(hf_source_path="org/model", also_save_hf_checkpoint=True)
     with (
@@ -184,7 +184,7 @@ def test_other_ranks_join_the_collective_save_without_saving_artifacts():
     ):
         checkpointing._save_hf_weights(["chunk"], "/ckpt/iter_1/hf")
     ensure.assert_not_called()
-    bridge.save_hf_weights.assert_called_once()
+    bridge.save_hf_pretrained.assert_called_once()
     bridge.hf_pretrained.save_artifacts.assert_not_called()
 
 
