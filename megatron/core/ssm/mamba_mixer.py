@@ -309,6 +309,28 @@ class MambaMixerSubmodules:
     interface; None picks the one for ``config.mamba_kernel_backend``."""
 
 
+def _mamba_mixer_flops(
+    config: TransformerConfig, tokens: float, *, hidden: int, inner: int, heads: int
+) -> float:
+    """Estimate projection and scan FLOPs using the existing SSD approximation."""
+    return (
+        2
+        * tokens
+        * hidden
+        * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
+        + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
+        + 2 * tokens * inner * hidden
+    )
+
+
+def mamba_mixer_flops(config: TransformerConfig, tokens: float) -> float:
+    """Estimate a standard Mamba mixer from its configured dimensions."""
+    hidden = config.hidden_size
+    head_dim = config.mamba_head_dim
+    heads = config.mamba_num_heads or (2 * hidden // head_dim)
+    return _mamba_mixer_flops(config, tokens, hidden=hidden, inner=heads * head_dim, heads=heads)
+
+
 class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLayer):
     """
     Args:
@@ -341,27 +363,22 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             parallel.
     """
 
-    @classmethod
     def estimate_flops(
-        cls,
-        config: TransformerConfig,
+        self,
         *,
         total_real_tokens_in_batch: float,
         seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
     ) -> float:
-        """Estimate forward projection and scan FLOPs using the existing SSD approximation."""
-        tokens = total_real_tokens_in_batch
-        hidden = config.hidden_size
-        inner = 2 * hidden
-        heads = config.mamba_num_heads or inner // config.mamba_head_dim
-        return (
-            2
-            * tokens
-            * hidden
-            * (2 * inner + 2 * config.mamba_num_groups * config.mamba_state_dim + heads)
-            + 7 * tokens * inner * config.mamba_state_dim  # Approximate scan cost.
-            + 2 * tokens * inner * hidden
+        """Estimate projection and scan FLOPs using the existing SSD approximation."""
+        forward = _mamba_mixer_flops(
+            self.config,
+            total_real_tokens_in_batch,
+            hidden=self.d_model,
+            inner=self.d_inner,
+            heads=self.nheads,
         )
+        return (3 if include_backward else 1) * forward
 
     def __init__(
         self,
@@ -696,7 +713,7 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
             A_log_cp1=self.A_log,
             D_cp1=self.D,
             D_has_hdim=self.D_has_hdim,
-            sequence_is_contiguous=self.config.linear_cp_layout == "contiguous",
+            sequence_is_contiguous=self.config.linear_attention_cp_layout == "contiguous",
         )
         self.tp_group = pg_collection.tp
 
@@ -1722,6 +1739,16 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
         Gated Delta Product answers 64 regardless of its `chunk_size`.
         """
         return self.chunk_size
+
+    def backward_dw(self):
+        """Compute weight gradients for the linear layers wrapped by this mixer.
+
+        Mirrors ``GatedDeltaNet.backward_dw``. The selective-scan kernel is a
+        single autograd function whose wgrad runs in the regular backward pass,
+        so only the input/output projections need delayed wgrad here.
+        """
+        self.in_proj.backward_dw()
+        self.out_proj.backward_dw()
 
     def _get_states_from_cache(self, inference_context, batch_size, *, inference_params=None):
         """Initializes or retrieves the SSM state tensors from the cache.

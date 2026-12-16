@@ -5,8 +5,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 
 import megatron.core.ssm.gated_delta_net.gdn as gdn_module
+import megatron.core.ssm.gdn_kernel_backend as gdn_backend_module
 from megatron.core import parallel_state
 from megatron.core.models.gpt.experimental_attention_variant_module_specs import (
     get_experimental_attention_variant_module_spec,
@@ -69,6 +71,9 @@ def _make_gdn_variant_stub(backend: str, *, deterministic_mode: bool = False) ->
             deterministic_mode=deterministic_mode,
             gdn_kernel_backend=backend,
             gdn_pre_gated_delta_rule_fusion=False,
+            linear_cp_mode="headwise",
+            linear_key_head_dim=64,
+            linear_value_head_dim=64,
         ),
         num_value_heads=2,
         qk_dim_local_tp=64,
@@ -139,27 +144,95 @@ def test_gdn_selects_explicit_torch_backend():
     assert gdn.gated_delta_rule is torch_chunk_gated_delta_rule
 
 
-@pytest.mark.parametrize("backend", ["transformer_engine", "fla"])
-def test_gdn_rejects_nondeterministic_backend_in_deterministic_mode(backend):
+def test_gdn_rejects_nondeterministic_backend_in_deterministic_mode():
     """Deterministic mode must not silently replace the configured backend."""
-    gdn = _make_gdn_variant_stub(backend, deterministic_mode=True)
+    gdn = _make_gdn_variant_stub("fla", deterministic_mode=True)
 
-    with pytest.raises(ValueError, match="requires gdn_kernel_backend='torch'"):
+    with pytest.raises(ValueError, match="requires gdn_kernel_backend in"):
         GatedDeltaNet._setup_variant_attrs(gdn)
 
 
-@pytest.mark.parametrize("backend", ["transformer_engine", "fla"])
-def test_gdn_config_rejects_nondeterministic_backend_in_deterministic_mode(backend):
+def test_gdn_config_rejects_nondeterministic_backend_in_deterministic_mode():
     """Invalid deterministic GDN backend combinations fail during config construction."""
-    with pytest.raises(ValueError, match="requires gdn_kernel_backend='torch'"):
+    with pytest.raises(ValueError, match="requires gdn_kernel_backend in"):
         TransformerConfig(
             num_layers=1,
             hidden_size=128,
             num_attention_heads=2,
             experimental_attention_variant="gated_delta_net",
             deterministic_mode=True,
-            gdn_kernel_backend=backend,
+            gdn_kernel_backend="fla",
         )
+
+
+class _FakeTEGatedDeltaNetAttention:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+
+def _cudnn_frontend_version(monkeypatch, version):
+    """Make the build-time check see a given nvidia-cudnn-frontend version (None: not installed)."""
+    parsed = None if version is None else Version(version)
+    monkeypatch.setattr(gdn_backend_module, "installed_cudnn_frontend_version", lambda: parsed)
+
+
+def test_gdn_accepts_te_backend_in_deterministic_mode(monkeypatch):
+    """With cudnn-frontend >= 1.33.0 the cuDNN fused kernel behind TE replays bit-exactly, so
+    deterministic mode keeps it."""
+    monkeypatch.setattr(gdn_module, "HAVE_TE_GDN", True)
+    monkeypatch.setattr(gdn_module, "TEGatedDeltaNetAttention", _FakeTEGatedDeltaNetAttention)
+    _cudnn_frontend_version(monkeypatch, "1.33.0")
+    gdn = _make_gdn_variant_stub("transformer_engine", deterministic_mode=True)
+
+    GatedDeltaNet._setup_variant_attrs(gdn)
+
+    assert gdn.gdn_backend == "transformer_engine"
+    config = _make_te_gdn_config(deterministic_mode=True)
+    assert config.gdn_kernel_backend == "transformer_engine"
+
+
+@pytest.mark.parametrize(
+    "version, expected", [("1.32.0", "1.32.0 is installed"), (None, "not installed")]
+)
+def test_gdn_rejects_te_backend_with_old_cudnn_frontend(monkeypatch, version, expected):
+    """Before cudnn-frontend 1.33.0 the GDN autotune pick is not deterministic; the TE backend is
+    rejected with the torch backend as the way out."""
+    monkeypatch.setattr(gdn_module, "HAVE_TE_GDN", True)
+    monkeypatch.setattr(gdn_module, "TEGatedDeltaNetAttention", _FakeTEGatedDeltaNetAttention)
+    _cudnn_frontend_version(monkeypatch, version)
+    gdn = _make_gdn_variant_stub("transformer_engine", deterministic_mode=True)
+
+    with pytest.raises(ValueError, match=expected):
+        GatedDeltaNet._setup_variant_attrs(gdn)
+
+
+@pytest.mark.parametrize(
+    "version, key_head_dim, rejected",
+    [
+        ("1.34.0", 32, True),
+        ("1.34.0.dev85883254", 32, True),
+        ("1.34.0", 64, False),
+        ("1.34.0", 128, False),
+        ("1.33.0", 32, False),
+        (None, 32, False),
+    ],
+)
+def test_gdn_te_backend_key_head_dim_check(monkeypatch, version, key_head_dim, rejected):
+    """From cudnn-frontend 1.34 on, the TE backend fails at build time for a key head dim that no
+    cuDNN GDN engine accepts, instead of at the first forward."""
+    monkeypatch.setattr(gdn_module, "HAVE_TE_GDN", True)
+    monkeypatch.setattr(gdn_module, "TEGatedDeltaNetAttention", _FakeTEGatedDeltaNetAttention)
+    _cudnn_frontend_version(monkeypatch, version)
+    gdn = _make_gdn_variant_stub("transformer_engine")
+    gdn.key_head_dim = key_head_dim
+
+    if rejected:
+        with pytest.raises(ValueError, match="multiple of 64"):
+            GatedDeltaNet._setup_variant_attrs(gdn)
+    else:
+        GatedDeltaNet._setup_variant_attrs(gdn)
+        assert gdn.gdn_backend == "transformer_engine"
+        assert gdn.core_attention.kwargs["qk_head_dim"] == key_head_dim
 
 
 @pytest.mark.parametrize("backend", ["auto", "unsupported"])
@@ -199,6 +272,39 @@ def _make_gdn_config(**overrides):
     }
     config_kwargs.update(overrides)
     return TransformerConfig(**config_kwargs)
+
+
+def _make_te_gdn_config(**overrides):
+    """The small TE-backend GDN config the TE tests share (two value heads, one key head)."""
+    kwargs = dict(
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=64,
+        linear_value_head_dim=64,
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        num_attention_heads=2,
+        num_query_groups=2,
+        gdn_kernel_backend="transformer_engine",
+    )
+    kwargs.update(overrides)
+    return _make_gdn_config(**kwargs)
+
+
+def _build_gdn_module(config, pg_collection):
+    """Build a bf16 CUDA GatedDeltaNet from ``config`` with the constructor options tests use."""
+    submodules = get_experimental_attention_variant_module_spec(config=config).submodules
+    gdn = GatedDeltaNet(
+        config,
+        submodules=submodules,
+        layer_number=1,
+        bias=False,
+        conv_bias=False,
+        conv_init=1.0,
+        use_qk_l2norm=True,
+        A_init_range=(1, 16),
+        pg_collection=pg_collection,
+    )
+    return gdn.cuda().bfloat16()
 
 
 def test_gdn_pre_gated_delta_rule_fusion_defaults_to_disabled():
@@ -262,14 +368,17 @@ class TestFusedPreGatedDeltaRule:
         *,
         deterministic_mode: bool = True,
         conv_kernel_dim: int = 2,
+        num_key_heads: int = 4,
+        num_value_heads: int = 8,
+        head_dim: int = 64,
     ):
         transformer_config = TransformerConfig(
             hidden_size=256,
             linear_conv_kernel_dim=conv_kernel_dim,
-            linear_key_head_dim=64,
-            linear_value_head_dim=64,
-            linear_num_key_heads=4,
-            linear_num_value_heads=8,
+            linear_key_head_dim=head_dim,
+            linear_value_head_dim=head_dim,
+            linear_num_key_heads=num_key_heads,
+            linear_num_value_heads=num_value_heads,
             num_layers=1,
             normalization="RMSNorm",
             use_cpu_initialization=True,
@@ -288,21 +397,7 @@ class TestFusedPreGatedDeltaRule:
             gdn_kernel_backend="torch" if deterministic_mode else "fla",
             gdn_pre_gated_delta_rule_fusion=gdn_pre_gated_delta_rule_fusion,
         )
-        gdn_submodules = get_experimental_attention_variant_module_spec(
-            config=transformer_config
-        ).submodules
-        gdn = GatedDeltaNet(
-            transformer_config,
-            submodules=gdn_submodules,
-            layer_number=1,
-            bias=False,
-            conv_bias=False,
-            conv_init=1.0,
-            use_qk_l2norm=True,
-            A_init_range=(1, 16),
-            pg_collection=self.pg_collection,
-        )
-        return gdn.cuda().bfloat16()
+        return _build_gdn_module(transformer_config, self.pg_collection)
 
     def _packed_pre_gated_delta_rule_reference(self, gdn, qkvzba, cu_seqlens):
         """Run the unfused pre-GDR path independently on each packed sequence."""
@@ -525,24 +620,61 @@ class TestFusedPreGatedDeltaRule:
             rtol=2e-3,
         )
 
-    def test_fused_and_unfused_pre_gated_delta_rule_backward_match(self):
+    @pytest.mark.parametrize(
+        "num_key_heads,num_value_heads,head_dim,batch,seq_len,channel_padding",
+        [
+            (4, 8, 64, 2, 32, 0),
+            (2, 6, 128, 1, 32, 0),
+            (2, 6, 128, 2, 32, 0),
+            (2, 6, 128, 1, 1, 0),
+            (4, 8, 64, 2, 32, 4),
+            (2, 6, 128, 1, 32, 4),
+        ],
+        ids=[
+            "aligned",
+            "unaligned",
+            "unaligned-batch2",
+            "unaligned-single-token",
+            "aligned-channel-slice",
+            "unaligned-channel-slice",
+        ],
+    )
+    def test_fused_and_unfused_pre_gated_delta_rule_backward_match(
+        self, num_key_heads, num_value_heads, head_dim, batch, seq_len, channel_padding
+    ):
+        # Two key heads and six value heads give projection width 2060: its
+        # convolution slice is aligned in size, but its batch/token strides are not.
         reference_gdn = self._build_gdn(
-            gdn_pre_gated_delta_rule_fusion=False, deterministic_mode=True, conv_kernel_dim=4
+            gdn_pre_gated_delta_rule_fusion=False,
+            deterministic_mode=True,
+            conv_kernel_dim=4,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            head_dim=head_dim,
         )
         fused_gdn = self._build_gdn(
-            gdn_pre_gated_delta_rule_fusion=True, deterministic_mode=False, conv_kernel_dim=4
+            gdn_pre_gated_delta_rule_fusion=True,
+            deterministic_mode=False,
+            conv_kernel_dim=4,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            head_dim=head_dim,
         )
         fused_gdn.load_state_dict(reference_gdn.state_dict())
 
-        batch = 2
-        seq_len = 32
         qkvzba = torch.randn(
             (seq_len, batch, reference_gdn.in_proj_dim),
             device=torch.cuda.current_device(),
             dtype=torch.bfloat16,
         )
         qkvzba_unfused = qkvzba.detach().clone().requires_grad_(True)
-        qkvzba_fused = qkvzba.detach().clone().requires_grad_(True)
+        if channel_padding:
+            # Keep the wider row stride: cloning this view would hide the bug.
+            qkvzba_fused = F.pad(qkvzba, (0, channel_padding))[..., : qkvzba.shape[-1]]
+            qkvzba_fused = qkvzba_fused.detach().requires_grad_(True)
+            assert not qkvzba_fused.is_contiguous()
+        else:
+            qkvzba_fused = qkvzba.detach().clone().requires_grad_(True)
 
         reference_gdn.zero_grad(set_to_none=True)
         fused_gdn.zero_grad(set_to_none=True)
@@ -551,6 +683,13 @@ class TestFusedPreGatedDeltaRule:
             qkvzba_unfused, batch, seq_len, reference_gdn.cp_size, reference_gdn.pg_collection.cp
         )
         fused_outputs = fused_gdn._fused_streamed_pre_gated_delta_rule(qkvzba_fused)
+        self._assert_pre_gated_delta_rule_outputs_close(
+            fused_outputs,
+            unfused_outputs,
+            atol=1e-3,
+            rtol=1e-3,
+            output_tolerances={"query": (1e-3, 8e-3), "key": (1e-3, 8e-3), "g": (1e-3, 3e-3)},
+        )
         grad_outputs = [torch.randn_like(output.float()) for output in unfused_outputs]
 
         unfused_loss = sum(
@@ -659,12 +798,29 @@ class TestFusedPreGatedDeltaRule:
             fused_gdn.dt_bias.grad.float(), expected_dt_bias_grad, atol=0.0, rtol=0.0
         )
 
-    def test_fused_and_unfused_packed_pre_gated_delta_rule_backward_match(self):
+    @pytest.mark.parametrize(
+        "num_key_heads,num_value_heads,head_dim",
+        [(4, 8, 64), (2, 6, 128)],
+        ids=["aligned", "unaligned"],
+    )
+    def test_fused_and_unfused_packed_pre_gated_delta_rule_backward_match(
+        self, num_key_heads, num_value_heads, head_dim
+    ):
         reference_gdn = self._build_gdn(
-            gdn_pre_gated_delta_rule_fusion=False, deterministic_mode=True, conv_kernel_dim=4
+            gdn_pre_gated_delta_rule_fusion=False,
+            deterministic_mode=True,
+            conv_kernel_dim=4,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            head_dim=head_dim,
         )
         fused_gdn = self._build_gdn(
-            gdn_pre_gated_delta_rule_fusion=True, deterministic_mode=False, conv_kernel_dim=4
+            gdn_pre_gated_delta_rule_fusion=True,
+            deterministic_mode=False,
+            conv_kernel_dim=4,
+            num_key_heads=num_key_heads,
+            num_value_heads=num_value_heads,
+            head_dim=head_dim,
         )
         fused_gdn.load_state_dict(reference_gdn.state_dict())
 
@@ -689,6 +845,13 @@ class TestFusedPreGatedDeltaRule:
         )
         fused_outputs = fused_gdn._fused_streamed_pre_gated_delta_rule(
             qkvzba_fused, cu_seqlens_q=cu_seqlens
+        )
+        self._assert_pre_gated_delta_rule_outputs_close(
+            fused_outputs,
+            unfused_outputs,
+            atol=1e-3,
+            rtol=1e-3,
+            output_tolerances={"query": (1e-3, 8e-3), "key": (1e-3, 8e-3), "g": (1e-3, 3e-3)},
         )
         grad_outputs = [torch.randn_like(output.float()) for output in unfused_outputs]
 
@@ -859,42 +1022,8 @@ def test_te_gdn_matches_previous_fla_path():
             tp=parallel_state.get_tensor_model_parallel_group(),
             cp=parallel_state.get_context_parallel_group(),
         )
-        config = TransformerConfig(
-            hidden_size=128,
-            linear_conv_kernel_dim=4,
-            linear_key_head_dim=64,
-            linear_value_head_dim=64,
-            linear_num_key_heads=1,
-            linear_num_value_heads=2,
-            num_layers=1,
-            normalization="RMSNorm",
-            use_cpu_initialization=True,
-            layernorm_zero_centered_gamma=True,
-            num_attention_heads=2,
-            num_query_groups=2,
-            activation_func=F.silu,
-            bf16=True,
-            experimental_attention_variant="gated_delta_net",
-            gdn_kernel_backend="transformer_engine",
-            linear_attention_freq=[1],
-            transformer_impl="transformer_engine",
-        )
-        submodules = get_experimental_attention_variant_module_spec(config=config).submodules
-        gdn = (
-            GatedDeltaNet(
-                config,
-                submodules=submodules,
-                layer_number=1,
-                bias=False,
-                conv_bias=False,
-                conv_init=1.0,
-                use_qk_l2norm=True,
-                A_init_range=(1, 16),
-                pg_collection=pg_collection,
-            )
-            .cuda()
-            .bfloat16()
-        )
+        config = _make_te_gdn_config()
+        gdn = _build_gdn_module(config, pg_collection)
 
         batch, sequence = 2, 64
         heads = config.linear_num_value_heads
@@ -1021,12 +1150,13 @@ def test_parallel_gated_delta_net_correctness(
         pytest.skip("FLA is not installed.")
     if gdn_kernel_backend == "transformer_engine" and not HAVE_TE_GDN:
         pytest.skip("TransformerEngine GDN is not available.")
-    if (
-        head_dim == 32
-        and gdn_kernel_backend == "transformer_engine"
-        and not _have_cudnn_frontend_min_version("1.29.0")
-    ):
-        pytest.skip("nvidia-cudnn-frontend >= 1.29.0 is required for head dim 32.")
+    if head_dim == 32 and gdn_kernel_backend == "transformer_engine":
+        if not _have_cudnn_frontend_min_version("1.29.0"):
+            pytest.skip("nvidia-cudnn-frontend >= 1.29.0 is required for head dim 32.")
+        if gdn_backend_module.te_gdn_requires_key_head_dim_multiple():
+            # TODO: drop this skip once cudnn-frontend's cuTile GDN backward masks the k and
+            # dH columns past K and accepts head dim 32 again.
+            pytest.skip("cuDNN GDN in nvidia-cudnn-frontend >= 1.34 needs head dim % 64 == 0.")
 
     transformer_config = TransformerConfig(
         hidden_size=128,
@@ -1244,3 +1374,43 @@ class TestFusedThdAllToAll:
         back = self._batched_a2a_hp2cp(mid, cu, self.cp_group)
 
         assert torch.equal(back, local_t), "Batched cp2hp -> hp2cp not identity"
+
+
+def test_te_gdn_deterministic_mode_replays_bit_exact():
+    """deterministic_mode keeps the TE fused kernel and the whole GDN layer replays bit-exactly."""
+    if not gdn_module.HAVE_TE_GDN:
+        pytest.skip("Transformer Engine GatedDeltaNetAttention is unavailable")
+    from tests.unit_tests.determinism.kernels.harness import (
+        assert_module_replays_bit_exact,
+        deterministic_algorithms,
+        skip_unless_deterministic_te_gdn,
+    )
+
+    skip_unless_deterministic_te_gdn()
+
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=1, pipeline_model_parallel_size=1, context_parallel_size=1
+    )
+    try:
+        model_parallel_cuda_manual_seed(123)
+        torch.manual_seed(123)
+        pg_collection = ProcessGroupCollection(
+            tp=parallel_state.get_tensor_model_parallel_group(),
+            cp=parallel_state.get_context_parallel_group(),
+        )
+        config = _make_te_gdn_config(deterministic_mode=True)
+        gdn = _build_gdn_module(config, pg_collection)
+        assert gdn.gdn_backend == "transformer_engine"
+        hidden_states = torch.randn(
+            256, 2, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        with deterministic_algorithms(True):
+            assert_module_replays_bit_exact(
+                gdn,
+                {"hidden_states": hidden_states, "attention_mask": None},
+                replays=3,
+                contention=True,
+                what="GatedDeltaNet (transformer_engine backend, deterministic_mode)",
+            )
+    finally:
+        Utils.destroy_model_parallel()

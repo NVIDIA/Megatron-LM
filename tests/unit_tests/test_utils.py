@@ -1,10 +1,14 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
 
 import os
+import re
+import sys
 import time
 import urllib.request as req
-from types import SimpleNamespace
-from unittest.mock import patch
+from contextlib import contextmanager
+from importlib.metadata import PackageNotFoundError
+from types import ModuleType, SimpleNamespace
+from unittest.mock import call, patch
 
 import mock
 import numpy as np
@@ -68,6 +72,182 @@ def test_is_flashinfer_min_version(check_equality):
 
     with patch.object(util, "get_flashinfer_version", return_value=None):
         assert util.is_flashinfer_min_version("0.6.4", check_equality=check_equality) is False
+
+
+@contextmanager
+def _flash_attention_install(flash_attn=None, fa3_modules=(), distributions=None, owners=None):
+    """Stand in an environment's FlashAttention packages, with get_fa_version's cache empty.
+
+    flash_attn is the importable flash_attn module: None (not installed), "namespace" (an
+    FA4-only install's namespace, with no __version__) or its __version__. fa3_modules are the FA3
+    import packages present, distributions maps distribution names to versions, and owners maps
+    import packages to the distributions that ship them."""
+    if flash_attn is None:
+        flash_attn_module = None
+    else:
+        flash_attn_module = ModuleType("flash_attn")
+        if flash_attn != "namespace":
+            flash_attn_module.__version__ = flash_attn
+    installed = {
+        re.sub(r"[-_.]+", "-", name).lower(): value for name, value in (distributions or {}).items()
+    }
+
+    def fake_version(name):
+        normalized = re.sub(r"[-_.]+", "-", name).lower()
+        if normalized not in installed:
+            raise PackageNotFoundError(name)
+        return installed[normalized]
+
+    with (
+        patch.dict(util._fa_versions, clear=True),
+        patch.dict(sys.modules, {"flash_attn": flash_attn_module}),
+        patch.object(util, "find_spec", lambda name: object() if name in fa3_modules else None),
+        patch.object(util, "packages_distributions", lambda: dict(owners or {})),
+        patch.object(util, "version", fake_version),
+    ):
+        yield
+
+
+@pytest.mark.skipif(not util.HAVE_PACKAGING, reason="packaging is not installed")
+class TestFlashAttentionFamilyVersions:
+    """get_fa_version and is_fa_min_version read each FlashAttention family's own package."""
+
+    @pytest.mark.parametrize("family_kwargs", [{}, {"family": 2}])
+    def test_family_2_reads_flash_attn(self, family_kwargs):
+        with _flash_attention_install(
+            flash_attn="2.7.4", distributions={"flash-attn-4": "4.0.0b33"}
+        ):
+            assert util.get_fa_version(**family_kwargs) == util.PkgVersion("2.7.4")
+            assert util.is_fa_min_version("2.7.3", **family_kwargs) is True
+            assert util.is_fa_min_version("2.7.4", **family_kwargs) is True
+            assert util.is_fa_min_version("2.7.4", check_equality=False, **family_kwargs) is False
+            assert util.is_fa_min_version("2.8.0", **family_kwargs) is False
+
+    def test_family_2_falls_back_to_the_flash_attn_distribution(self):
+        with _flash_attention_install(
+            flash_attn="namespace", distributions={"flash-attn": "2.8.3"}
+        ):
+            assert util.get_fa_version() == util.PkgVersion("2.8.3")
+
+    def test_family_2_covers_flash_attn_1(self):
+        """FA1 and FA2 are the same flash-attn package, so family 2 accepts 1.x versions."""
+        with _flash_attention_install(flash_attn="2.8.3"):
+            assert util.is_fa_min_version("1.0.4") is True
+
+    def test_fa4_only_install(self):
+        """flash_attn imports as FA4's namespace, but no FA2 is installed."""
+        with _flash_attention_install(
+            flash_attn="namespace", distributions={"flash-attn-4": "4.0.0b33"}
+        ):
+            assert util.get_fa_version() is None
+            assert util.is_fa_min_version("2.7.3") is False
+            assert util.get_fa_version(family=4) == util.PkgVersion("4.0.0b33")
+            assert util.is_fa_min_version("4.0.0b20", family=4) is True
+            assert util.is_fa_min_version("4.0.0b33", check_equality=False, family=4) is False
+
+    def test_family_4_reads_flash_attn_4_not_flash_attn(self):
+        """With FA2 and FA4 both installed, flash_attn.__version__ is FA2's."""
+        with _flash_attention_install(
+            flash_attn="2.8.3", distributions={"flash-attn": "2.8.3", "flash-attn-4": "4.0.0b33"}
+        ):
+            assert util.get_fa_version(family=2) == util.PkgVersion("2.8.3")
+            assert util.get_fa_version(family=4) == util.PkgVersion("4.0.0b33")
+            assert util.is_fa_min_version("4.0.0b30", family=4) is True
+
+    @pytest.mark.parametrize(
+        "fa3_modules, owners, distributions, expected",
+        [
+            # The flash_attn_3 build, whose distribution ships the flash_attn_3 package.
+            (
+                ("flash_attn_3",),
+                {"flash_attn_3": ["flash_attn_3"]},
+                {"flash_attn_3": "3.0.0b1"},
+                "3.0.0b1",
+            ),
+            # The older flashattn_hopper build.
+            (
+                ("flashattn_hopper",),
+                {"flashattn_hopper": ["flashattn-hopper"]},
+                {"flashattn-hopper": "3.0.0b1"},
+                "3.0.0b1",
+            ),
+            # A flash_attn_3 package that no distribution owns, such as one copied in by hand
+            # next to a flashattn-hopper build: the known FA3 distribution names are tried.
+            (("flash_attn_3",), {}, {"flashattn_hopper": "3.0.0b1"}, "3.0.0b1"),
+            # Both builds: flash_attn_3 first, as Megatron imports it first.
+            (
+                ("flash_attn_3", "flashattn_hopper"),
+                {"flash_attn_3": ["fa3-build"], "flashattn_hopper": ["flashattn-hopper"]},
+                {"fa3-build": "3.0.2", "flashattn-hopper": "3.0.0b1"},
+                "3.0.2",
+            ),
+            # A distribution without either package Megatron imports.
+            ((), {}, {"flash-attn-3": "3.0.0"}, None),
+            # A package whose version cannot be read.
+            (("flash_attn_3",), {}, {}, None),
+        ],
+    )
+    def test_family_3_reads_the_build_megatron_imports(
+        self, fa3_modules, owners, distributions, expected
+    ):
+        with _flash_attention_install(
+            flash_attn="2.8.3", fa3_modules=fa3_modules, distributions=distributions, owners=owners
+        ):
+            assert util.get_fa_version(family=3) == (expected and util.PkgVersion(expected))
+            assert util.is_fa_min_version("3.0.0b1", family=3) is (expected is not None)
+
+    @pytest.mark.parametrize("family, min_version", [(2, "2.7.3"), (3, "3.0.0b1"), (4, "4.0.0b20")])
+    def test_missing_family_is_false(self, family, min_version):
+        with _flash_attention_install():
+            assert util.get_fa_version(family=family) is None
+            assert util.is_fa_min_version(min_version, family=family) is False
+
+    @pytest.mark.parametrize("flash_attn_version", ["4.0.0b33", "unknown"])
+    def test_unreadable_version_is_false(self, flash_attn_version):
+        """A version that does not parse, or is not one of the family's, is not read."""
+        with _flash_attention_install(flash_attn=flash_attn_version):
+            assert util.get_fa_version() is None
+            assert util.is_fa_min_version("2.7.3") is False
+
+    @pytest.mark.parametrize(
+        "min_version, family",
+        [("2.7.3", 4), ("2.7.3", 3), ("4.0.0b20", 2), ("3.0.0", 4), ("4.0.0b20", 3)],
+    )
+    def test_version_of_another_family_is_refused(self, min_version, family):
+        with _flash_attention_install(
+            flash_attn="2.8.3", distributions={"flash-attn-4": "4.0.0b33"}
+        ):
+            with pytest.raises(ValueError, match=f"not a FlashAttention {family} version"):
+                util.is_fa_min_version(min_version, family=family)
+
+    @pytest.mark.parametrize("family", [1, 5, 0, "4", None])
+    def test_unknown_family_is_refused(self, family):
+        with _flash_attention_install(flash_attn="2.8.3"):
+            with pytest.raises(ValueError, match="family must be 2, 3 or 4"):
+                util.get_fa_version(family=family)
+            with pytest.raises(ValueError, match="family must be 2, 3 or 4"):
+                util.is_fa_min_version("2.7.3", family=family)
+
+    def test_family_is_keyword_only(self):
+        with pytest.raises(TypeError):
+            util.get_fa_version(4)
+        with pytest.raises(TypeError):
+            util.is_fa_min_version("4.0.0b20", True, 4)
+
+    def test_each_family_is_read_once_and_cached_separately(self):
+        versions = {2: "2.8.3", 3: None, 4: "4.0.0b33"}
+        with (
+            _flash_attention_install(),
+            patch.object(util, "_read_fa_version_str", side_effect=versions.get) as read,
+        ):
+            for _ in range(2):
+                assert util.get_fa_version() == util.PkgVersion("2.8.3")
+                assert util.get_fa_version(family=3) is None
+                assert util.get_fa_version(family=4) == util.PkgVersion("4.0.0b33")
+                assert util.is_fa_min_version("2.7.3") is True
+                assert util.is_fa_min_version("3.0.0b1", family=3) is False
+                assert util.is_fa_min_version("4.0.0b20", family=4) is True
+            assert read.call_args_list == [call(2), call(3), call(4)]
 
 
 def test_experimental_cls_init():

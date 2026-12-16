@@ -6,7 +6,12 @@ import torch
 
 from megatron.core.distributed import DistributedDataParallelConfig
 from megatron.core.optimizer import get_megatron_optimizer
-from megatron.core.optimizer.optimizer_config import OptimizerConfig, ParamKey, ParamPredicate
+from megatron.core.optimizer.optimizer_config import (
+    OptimizerConfig,
+    ParamKey,
+    ParamPredicate,
+    muon_modes_are_hybrid,
+)
 from megatron.core.process_groups_config import ProcessGroupCollection
 
 
@@ -44,7 +49,7 @@ def test_factory_rejects_invalid_optimizer_config(optimizer):
         get_megatron_optimizer(config, [])
 
 
-@pytest.mark.parametrize("layout", [False, True], ids=["compact", "aligned"])
+@pytest.mark.parametrize("layout", ["compact", "padded"])
 @pytest.mark.parametrize(
     "settings",
     [
@@ -56,7 +61,7 @@ def test_factory_rejects_invalid_optimizer_config(optimizer):
 )
 def test_layer_wise_ddp_rejects_multiple_instances(settings, layout):
     """Validate explicit, implicit and legacy layer-wise requests before model setup."""
-    config = OptimizerConfig(**settings, use_layer_wise_param_layout=layout)
+    config = OptimizerConfig(**settings, layer_wise_param_layout=layout)
     ddp = DistributedDataParallelConfig(num_distributed_optimizer_instances=2)
     with pytest.raises(ValueError, match=r"num_distributed_optimizer_instances=1 \(got 2\)"):
         config.validate_run(ddp_config=ddp, use_torch_fsdp2=False, ckpt_format="torch_dist")
@@ -86,6 +91,74 @@ def test_direct_layer_wise_factory_checks_ddp_instances():
         get_megatron_optimizer(
             config, [chunk], config_overrides={}, pg_collection=ProcessGroupCollection()
         )
+
+
+def test_hybrid_muon_expert_tp_mode_requirements():
+    """muon_expert_tp_mode is a muon-only knob; layer_sharded on the expert side needs the
+    layer-wise path too; the split-QKV restriction is keyed to the dense side, which alone
+    owns QKV weights."""
+    ok = dict(optimizer='muon', use_layer_wise_distributed_optimizer=True)
+    hybrid = dict(muon_tp_mode='auto', muon_expert_tp_mode='layer_sharded')
+    # Dense auto + expert layer_sharded keeps dense split-QKV available.
+    OptimizerConfig(**hybrid, muon_split_qkv=True, **ok).validate()
+    with pytest.raises(ValueError, match="layer-wise"):
+        OptimizerConfig(
+            **hybrid, **{**ok, 'use_layer_wise_distributed_optimizer': False}
+        ).validate()
+    # Reverse hybrid: the dense side is layer_sharded, so split-QKV must be off.
+    reverse = dict(muon_tp_mode='layer_sharded', muon_expert_tp_mode='duplicated')
+    OptimizerConfig(**reverse, muon_split_qkv=False, **ok).validate()
+    with pytest.raises(ValueError, match="split-QKV"):
+        OptimizerConfig(**reverse, muon_split_qkv=True, **ok).validate()
+    # 'auto' is a dense-only cost model; on expert weights it would run duplicated.
+    with pytest.raises(ValueError, match="muon_expert_tp_mode='auto' is not supported"):
+        OptimizerConfig(
+            optimizer='muon', muon_tp_mode='duplicated', muon_expert_tp_mode='auto'
+        ).validate()
+    # An explicit expert mode equal to the dense one changes nothing.
+    OptimizerConfig(
+        optimizer='muon', muon_tp_mode='duplicated', muon_expert_tp_mode='duplicated'
+    ).validate()
+    # dist_muon is the deprecated alias for muon + the layer-wise path.
+    OptimizerConfig(
+        optimizer='dist_muon', muon_tp_mode='auto', muon_expert_tp_mode='duplicated'
+    ).validate()
+    # Every other optimizer applies muon_tp_mode to all weights and would silently ignore the
+    # override, so an explicit expert mode is rejected for them, layer_sharded or not.
+    for other in ('adaptive_muon', 'adam'):
+        with pytest.raises(ValueError, match="only implemented for optimizer='muon'"):
+            OptimizerConfig(
+                optimizer=other, muon_tp_mode='auto', muon_expert_tp_mode='duplicated'
+            ).validate()
+        with pytest.raises(ValueError, match="only implemented for optimizer='muon'"):
+            OptimizerConfig(optimizer=other, **hybrid).validate()
+
+
+@pytest.mark.parametrize(
+    "tp_mode, expert_tp_mode, hybrid",
+    [
+        ('auto', None, False),
+        ('duplicated', 'duplicated', False),
+        # 'auto' already runs every expert weight 'duplicated' (its cost model covers dense
+        # GTP weights only), so the explicit pair builds no separate expert optimizer.
+        ('auto', 'duplicated', False),
+        ('auto', 'distributed', True),
+        ('auto', 'layer_sharded', True),
+        ('layer_sharded', 'duplicated', True),
+    ],
+)
+def test_muon_modes_are_hybrid(tp_mode, expert_tp_mode, hybrid):
+    """The expert optimizer splits off only when the expert weights would run a different
+    NS mode than the dense optimizer already gives them."""
+    config = OptimizerConfig(
+        optimizer='muon',
+        use_layer_wise_distributed_optimizer=True,
+        muon_tp_mode=tp_mode,
+        muon_expert_tp_mode=expert_tp_mode,
+        muon_split_qkv=False,
+    )
+    config.validate()
+    assert muon_modes_are_hybrid(config) is hybrid
 
 
 def test_paramkey_matches():

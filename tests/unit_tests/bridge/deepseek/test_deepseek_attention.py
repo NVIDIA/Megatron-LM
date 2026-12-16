@@ -25,15 +25,15 @@ from types import SimpleNamespace
 import pytest
 from transformers import DeepseekV3Config
 
-from megatron.bridge.models.deepseek import attention as attention_module
-from megatron.bridge.models.deepseek.attention import (
+from megatron.bridge.models.common.gpt.model_config import BridgeGPTMLAModelConfig
+from megatron.bridge.models.common.transformer_config import MLATransformerConfig
+from megatron.bridge.models.deepseek.deepseek_v3.deepseek_v3_bridge import DeepSeekV3Bridge
+from megatron.bridge.models.deepseek.deepseek_v3.modeling import attention as attention_module
+from megatron.bridge.models.deepseek.deepseek_v3.modeling.attention import (
     MLASelfAttentionWithoutQueryNorm,
     get_deepseek_decoder_block_spec,
     replace_mla_self_attention,
 )
-from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
-from megatron.bridge.models.gpt.model_config import BridgeGPTMLAModelConfig
-from megatron.bridge.models.transformer_config import MLATransformerConfig
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_decoder_block_spec,
     get_gpt_layer_with_transformer_engine_spec,

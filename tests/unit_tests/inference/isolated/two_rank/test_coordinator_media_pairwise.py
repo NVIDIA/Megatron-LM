@@ -15,14 +15,12 @@ from megatron.core.inference.config import (
 )
 from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine, EngineState
 from megatron.core.inference.headers import Headers
+from megatron.core.inference.media_preprocessing import preprocess_image
 from megatron.core.inference.model_inference_wrappers.multimodal.vlm_inference_wrapper import (
     VLMInferenceWrapper,
 )
 from megatron.core.inference.text_generation_controllers.text_generation_controller import (
     TextGenerationController,
-)
-from megatron.core.inference.text_generation_server.dynamic_text_gen_server.image_preprocessing import (
-    preprocess_image,
 )
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_transformer_engine_submodules,
@@ -109,10 +107,11 @@ def _install_vlm(h, monkeypatch, dynamic, allow_stale):
             (
                 request.request_id,
                 h.rank,
-                request.block_hash_salt,
+                request.media_hash_keychain,
                 *delta,
                 h.engine._weight_epoch,
                 request.image_embeddings.detach().cpu(),
+                request.block_hash_salt,
             )
         )
 
@@ -314,10 +313,13 @@ async def test_routed_media_affinity_uses_real_cached_embeddings(
 
         assert by_id[warm_id][5] == 0
         assert by_id[repeat_id][5] == by_id[different_id][5] == 1
-        assert by_id[repeat_id][2] == f"w1\0{by_id[warm_id][2]}"
-        assert by_id[repeat_id][2] != by_id[different_id][2]
+        assert by_id[repeat_id][2] == by_id[warm_id][2] != by_id[different_id][2]
+        assert by_id[repeat_id][7] == {0: "weight_epoch_1", **by_id[warm_id][7]}
+        assert by_id[repeat_id][7] != by_id[different_id][7]
         assert torch.equal(by_id[warm_id][6], by_id[repeat_id][6])
         assert not torch.equal(by_id[warm_id][6], by_id[different_id][6])
         different_steps = [step for step in all_witnesses if different_id in step[1]]
-        assert different_steps and all(step[4][different_id] == 0 for step in different_steps)
+        assert different_steps and all(
+            step[4][different_id] <= prompt.index(99) for step in different_steps
+        )
         h.assert_retired()
