@@ -140,3 +140,54 @@ def test_halving_sm_counts():
     assert halving_sm_counts(132, 4) == [128, 64, 32, 16, 8, 4]
     # Partitions are whole SM groups, and the largest leaves at least one for the other thread.
     assert halving_sm_counts(132, 8) == [120, 64, 32, 16, 8]
+
+
+def test_invalid_or_failed_partition_releases_resources(monkeypatch):
+    from megatron.core.inference.coresident import green_context as green
+
+    acquired, released = [], []
+
+    def allocate(size):
+        if size == 16:
+            raise RuntimeError("driver allocation failed")
+        acquired.append(size)
+        return size
+
+    monkeypatch.setattr(green, "sm_granularity", lambda: (152, 8))
+    monkeypatch.setattr(green, "_partition", allocate)
+    monkeypatch.setattr(green, "release_partitions", released.extend)
+    with pytest.raises(ValueError, match="152"):
+        green.sm_partitions([8, 152])
+    assert not acquired
+    with pytest.raises(RuntimeError, match="driver allocation failed"):
+        green.sm_partitions([8, 16])
+    assert released == acquired == [8]
+
+
+def test_driver_fallback_only_for_unsupported_workqueues(monkeypatch):
+    from types import SimpleNamespace
+
+    from megatron.core.inference.coresident import green_context as green
+
+    requests = []
+
+    def create(num_sms, workqueue_scope):
+        assert workqueue_scope == "balanced"
+        if num_sms == 16:
+            raise RuntimeError("other driver failure")
+        raise RuntimeError("Workqueue configuration for green contexts requires CUDA 13.1+!")
+
+    def fallback(device, num_sms):
+        requests.append((device, num_sms))
+        return SimpleNamespace(Stream=lambda: SimpleNamespace(cuda_stream=len(requests)))
+
+    monkeypatch.setattr(torch.cuda, "GreenContext", SimpleNamespace(create=create), raising=False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    monkeypatch.setattr(green, "_DriverGreenContext", fallback)
+    monkeypatch.setattr(green, "_free_partitions", {(3, n): [] for n in (8, 16, 152)})
+    monkeypatch.setattr(green, "_partitions", {})
+    green._partition(8)
+    green._partition(152, whole_device=True)
+    with pytest.raises(RuntimeError, match="other driver failure"):
+        green._partition(16)
+    assert requests == [(3, 8), (3, None)]

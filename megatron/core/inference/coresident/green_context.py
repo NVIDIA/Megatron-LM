@@ -29,7 +29,7 @@ class GreenPartition:
     """Number of SMs the thread's kernels run on."""
     stream: torch.cuda.Stream
     """A stream of the thread's green context."""
-    context: "torch.cuda.GreenContext"
+    context: "torch.cuda.GreenContext | _DriverGreenContext"
     """The green context that owns `stream`. The stream is invalid once it is freed."""
     device: int
     """The device the partition belongs to."""
@@ -49,6 +49,60 @@ def green_contexts_supported() -> bool:
     return create is not None and "workqueue_scope" in inspect.signature(create).parameters
 
 
+class _DriverGreenContext:
+    """Use the CUDA driver when torch was compiled without workqueue support."""
+
+    @staticmethod
+    def _check(result):
+        from cuda.bindings import driver
+
+        status, *values = result
+        if status != driver.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"CUDA green context driver call failed: {status}")
+        return values[0] if len(values) == 1 else values
+
+    def __init__(self, device, num_sms):
+        from cuda.bindings import driver
+
+        self.device = device
+        cu_device = self._check(driver.cuDeviceGet(device))
+        resource = driver.CUdevResourceType
+        if not hasattr(resource, "CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG"):
+            raise RuntimeError("Green context work queues require CUDA 13.1+ bindings")
+        queues = self._check(
+            driver.cuDeviceGetDevResource(cu_device, resource.CU_DEV_RESOURCE_TYPE_WORKQUEUE_CONFIG)
+        )
+        queues.wqConfig.sharingScope = (
+            driver.CUdevWorkqueueConfigScope.CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED
+        )
+        sms = self._check(
+            driver.cuDeviceGetDevResource(cu_device, resource.CU_DEV_RESOURCE_TYPE_SM)
+        )
+        if num_sms is not None:
+            groups, count, _ = self._check(driver.cuDevSmResourceSplitByCount(1, sms, 0, num_sms))
+            if count != 1 or groups[0].sm.smCount != num_sms:
+                raise RuntimeError(f"Could not partition {num_sms} SMs")
+            sms = groups[0]
+        resources = [sms, queues]
+        desc = self._check(driver.cuDevResourceGenerateDesc(resources, len(resources)))
+        self.handle = self._check(
+            driver.cuGreenCtxCreate(
+                desc, cu_device, driver.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM
+            )
+        )
+
+    def Stream(self):
+        """Return a nonblocking stream retained for the partition's lifetime."""
+        from cuda.bindings import driver
+
+        stream = self._check(
+            driver.cuGreenCtxStreamCreate(
+                self.handle, driver.CUstream_flags.CU_STREAM_NON_BLOCKING, 0
+            )
+        )
+        return torch.cuda.ExternalStream(int(stream), device=torch.device("cuda", self.device))
+
+
 def _partition(sm_count: int, whole_device: bool = False) -> GreenPartition:
     """Create a green context over `sm_count` SMs with balanced work queues.
 
@@ -64,9 +118,13 @@ def _partition(sm_count: int, whole_device: bool = False) -> GreenPartition:
     free = _free_partitions[(device, sm_count)]
     if free:
         return free.pop()
-    context = torch.cuda.GreenContext.create(
-        num_sms=None if whole_device else sm_count, workqueue_scope="balanced"
-    )
+    num_sms = None if whole_device else sm_count
+    try:
+        context = torch.cuda.GreenContext.create(num_sms=num_sms, workqueue_scope="balanced")
+    except RuntimeError as exc:
+        if "Workqueue configuration for green contexts requires CUDA 13.1+" not in str(exc):
+            raise
+        context = _DriverGreenContext(device, num_sms)
     partition = GreenPartition(sm_count, context.Stream(), context, device)
     _partitions[partition.stream.cuda_stream] = partition
     return partition
@@ -129,7 +187,7 @@ def sm_partitions(sm_counts) -> list:
     several threads. Returns the `GreenPartition`s in the order of `sm_counts`.
     """
     total, granularity = sm_granularity()
-    partitions = []
+    sizes = []
     for count in sm_counts:
         rounded = -(-count // granularity) * granularity
         if not 0 < rounded < total:
@@ -137,7 +195,14 @@ def sm_partitions(sm_counts) -> list:
                 f"Expected a partition of 1 to {total - 1} SMs in groups of {granularity}, "
                 f"got {count}"
             )
-        partitions.append(_partition(rounded))
+        sizes.append(rounded)
+    partitions = []
+    try:
+        for size in sizes:
+            partitions.append(_partition(size))
+    except BaseException:
+        release_partitions(partitions)
+        raise
     return partitions
 
 
