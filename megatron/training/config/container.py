@@ -944,6 +944,14 @@ class PretrainConfigContainer(ConfigContainerBase):
                     "A sequence_packing_scheduler requires a dataset that yields unpacked samples."
                 )
             cp = transformer.context_parallel_size
+            if dataset.is_sft and cp > 1:
+                # CP shards can contain different numbers of supervised tokens.
+                if not transformer.calculate_per_token_loss:
+                    raise ValueError(
+                        "SFT with CP > 1 requires model.transformer.calculate_per_token_loss=True."
+                    )
+                if self.ddp.average_in_collective:
+                    raise ValueError("SFT with CP > 1 requires ddp.average_in_collective=False.")
             tp = transformer.tensor_model_parallel_size if transformer.sequence_parallel else 1
             pool = self.get_data_parallel_size() if transformer.dynamic_context_parallel else 1
             alignment = math.lcm(2 * cp * pool if cp * pool > 1 else 1, cp * pool * tp)

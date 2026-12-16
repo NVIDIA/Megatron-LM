@@ -157,6 +157,15 @@ def test_sft_recipe_edits_validate_without_mutation_and_roundtrip(
             cfg.validate()
         assert cfg.to_dict() == before
         return
+    if context_parallel_size > 1:
+        with pytest.raises(ValueError, match="calculate_per_token_loss=True"):
+            cfg.validate()
+        cfg.model.transformer.calculate_per_token_loss = True
+        cfg.ddp.average_in_collective = True
+        with pytest.raises(ValueError, match="average_in_collective=False"):
+            cfg.validate()
+        cfg.ddp.average_in_collective = False
+        before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
 
@@ -391,7 +400,11 @@ def test_explicit_packed_alignment_is_not_rewritten(tmp_path):
     cfg = _sft_common()
     cfg.model = GPTModelConfig(
         transformer=TransformerConfig(
-            num_layers=2, hidden_size=32, num_attention_heads=4, context_parallel_size=2
+            num_layers=2,
+            hidden_size=32,
+            num_attention_heads=4,
+            context_parallel_size=2,
+            calculate_per_token_loss=True,
         ),
         vocab_size=128,
         seq_length=2048,
@@ -452,6 +465,17 @@ def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, run_config, kind)
     assert [len(ds) for ds in (train, valid, test)] == (
         [8, 6, 4] if kind == "single" else [2, 2, 2]
     )
+    if kind == "single":
+        from megatron.bridge.data.datasets.utils import _OnlineSampleMapping
+
+        def row_order(mapping):
+            return [mapping[i][0] for i in range(len(mapping))]
+
+        expected = _OnlineSampleMapping(len(rows), len(train), seed=config.seed)
+        assert row_order(train.samples_mapping) == row_order(expected)
+        config.seed += 1
+        other_train, _, _ = provider([8, 0, 0])
+        assert row_order(other_train.samples_mapping) != row_order(train.samples_mapping)
     cfg = _sft_common()
     cfg.data = DataConfig(dataset=config, dataloader=loader_config)
     cfg.train.micro_batch_size = 1

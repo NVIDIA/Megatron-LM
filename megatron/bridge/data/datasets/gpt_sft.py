@@ -308,7 +308,9 @@ class GPTSFTDataset(Dataset):
         if self.max_num_samples is not None:
             osm = (
                 _OnlineSampleMapping(
-                    dataset_size=len(self.indexed_dataset), num_samples=self.max_num_samples
+                    dataset_size=len(self.indexed_dataset),
+                    num_samples=self.max_num_samples,
+                    seed=self.seed,
                 )
                 if not self.global_sample_mapping
                 else None
