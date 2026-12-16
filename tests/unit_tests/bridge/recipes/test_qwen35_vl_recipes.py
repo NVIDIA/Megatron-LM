@@ -67,10 +67,25 @@ RECIPES = [
         128,
         "Qwen/Qwen3.5-397B-A17B",
     ),
+    (h100_recipes, "qwen35_vl_800m_peft_1gpu_h100_bf16_config", 1, "Qwen/Qwen3.5-0.8B"),
+    (h100_recipes, "qwen35_vl_2b_peft_1gpu_h100_bf16_config", 1, "Qwen/Qwen3.5-2B"),
+    (h100_recipes, "qwen35_vl_4b_peft_1gpu_h100_bf16_config", 1, "Qwen/Qwen3.5-4B"),
+    (h100_recipes, "qwen35_vl_9b_peft_1gpu_h100_bf16_config", 1, "Qwen/Qwen3.5-9B"),
+    (h100_recipes, "qwen35_vl_27b_peft_2gpu_h100_bf16_config", 2, "Qwen/Qwen3.5-27B"),
+    (h100_recipes, "qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config", 4, "Qwen/Qwen3.5-35B-A3B"),
+    (h100_recipes, "qwen35_vl_35b_a3b_peft_16gpu_h100_bf16_config", 16, "Qwen/Qwen3.5-35B-A3B"),
+    (h100_recipes, "qwen35_vl_122b_a10b_peft_8gpu_h100_bf16_config", 8, "Qwen/Qwen3.5-122B-A10B"),
+    (h100_recipes, "qwen35_vl_397b_a17b_peft_32gpu_h100_bf16_config", 32, "Qwen/Qwen3.5-397B-A17B"),
     (gb200_recipes, "qwen35_vl_27b_pretrain_16gpu_gb200_bf16_mock_config", 16, "Qwen/Qwen3.5-27B"),
     (
         gb200_recipes,
         "qwen35_vl_35b_a3b_sft_8gpu_gb200_bf16_functional_config",
+        8,
+        "Qwen/Qwen3.5-35B-A3B",
+    ),
+    (
+        gb200_recipes,
+        "qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config",
         8,
         "Qwen/Qwen3.5-35B-A3B",
     ),
@@ -91,7 +106,7 @@ RECIPES = [
 RECIPE_PARAMS = [
     pytest.param(module, name, size, hf, id=name) for module, name, size, hf in RECIPES
 ]
-SFT_PARAMS = [param for param in RECIPE_PARAMS if "_sft_" in param.id]
+FINETUNE_PARAMS = [param for param in RECIPE_PARAMS if "_sft_" in param.id or "_peft_" in param.id]
 PRETRAIN_PARAMS = [param for param in RECIPE_PARAMS if "_pretrain_" in param.id]
 # Hybrid positions per pipeline stage (two per HF block), for the recipes that split the model.
 PIPELINE_STAGES = {
@@ -104,7 +119,10 @@ PIPELINE_STAGES = {
     "qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config": [34, 46],
     "qwen35_vl_122b_a10b_sft_48gpu_h100_bf16_config": [16] * 6,
     "qwen35_vl_397b_a17b_sft_128gpu_h100_bf16_config": [30] * 4,
+    "qwen35_vl_35b_a3b_peft_16gpu_h100_bf16_config": [34, 46],
 }
+# Native LoRA loads the frozen base from here; recipes cannot know its location.
+BASE_CHECKPOINT = "/checkpoints/base"
 
 
 @pytest.fixture(autouse=True)
@@ -134,7 +152,10 @@ def hf_config_reads(monkeypatch):
 
 def _finalized(module, name, size, monkeypatch):
     monkeypatch.setattr(container, "safe_get_world_size", lambda: size)
-    restored = PretrainConfigContainer.from_dict(getattr(module, name)().to_dict())
+    cfg = getattr(module, name)()
+    if cfg.model.peft is not None:
+        cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
+    restored = PretrainConfigContainer.from_dict(cfg.to_dict())
     restored.finalize()
     return restored
 
@@ -152,10 +173,17 @@ def test_recipe_validates_serializes_and_finalizes(
     from examples.bridge.recipes.run_recipe import _resolve_forward_step
 
     assert _resolve_forward_step(cfg.forward_step) is vlm_step
+    if cfg.model.peft is not None:
+        # LoRA recipes train adapters on a frozen base that each launch must name.
+        with pytest.raises(ValueError, match="pretrained_checkpoint"):
+            cfg.validate()
+        cfg.checkpoint.pretrained_checkpoint = BASE_CHECKPOINT
     before = deepcopy(cfg.to_dict())
     cfg.validate()
     assert cfg.to_dict() == before
-    assert getattr(module, name)().to_dict() == before  # Every call builds fresh config sections.
+    fresh = getattr(module, name)()  # Every call builds fresh config sections.
+    fresh.checkpoint.pretrained_checkpoint = cfg.checkpoint.pretrained_checkpoint
+    assert fresh.to_dict() == before
 
     restored = PretrainConfigContainer.from_dict(before)
     restored.finalize()
@@ -168,8 +196,8 @@ def test_recipe_validates_serializes_and_finalizes(
     assert not (tmp_path / "megatron_experiments").exists()
 
 
-@pytest.mark.parametrize("module,name,size,hf_id", SFT_PARAMS)
-def test_sft_recipes_fine_tune_on_cord_v2_with_the_checkpoint_vocabulary(
+@pytest.mark.parametrize("module,name,size,hf_id", FINETUNE_PARAMS)
+def test_fine_tuning_recipes_train_on_cord_v2_with_the_checkpoint_vocabulary(
     module, name, size, hf_id, monkeypatch
 ):
     cfg = _finalized(module, name, size, monkeypatch)
@@ -231,19 +259,49 @@ def test_gb200_pretraining_keeps_the_h100_objective(monkeypatch):
         assert getattr(gb200.model, field) == getattr(h100.model, field)
 
 
-def test_gb200_functional_sft_keeps_the_h100_objective(monkeypatch):
-    h100 = _finalized(h100_recipes, "qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config", 16, monkeypatch)
-    gb200 = _finalized(
-        gb200_recipes, "qwen35_vl_35b_a3b_sft_8gpu_gb200_bf16_functional_config", 8, monkeypatch
-    )
+@pytest.mark.parametrize(
+    "h100_name,h100_size,gb200_name",
+    [
+        (
+            "qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config",
+            16,
+            "qwen35_vl_35b_a3b_sft_8gpu_gb200_bf16_functional_config",
+        ),
+        (
+            "qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config",
+            4,
+            "qwen35_vl_35b_a3b_peft_8gpu_gb200_bf16_functional_config",
+        ),
+    ],
+)
+def test_gb200_functional_fine_tuning_keeps_the_h100_objective(
+    h100_name, h100_size, gb200_name, monkeypatch
+):
+    h100 = _finalized(h100_recipes, h100_name, h100_size, monkeypatch)
+    gb200 = _finalized(gb200_recipes, gb200_name, 8, monkeypatch)
     for section in ("optimizer", "scheduler", "tokenizer"):
         assert gb200.to_dict()[section] == h100.to_dict()[section], section
     assert gb200.rng.seed == h100.rng.seed
     assert gb200.data.dataset.source == h100.data.dataset.source
+    assert gb200.model.peft == h100.model.peft
     # Bounded functional runs: no validation and no checkpoints.
     assert not gb200.data.dataset.do_validation
     assert not gb200.validation.eval_interval and not gb200.validation.eval_iters
     assert gb200.checkpoint.save is None and gb200.checkpoint.load is None
+
+
+def test_16gpu_lora_keeps_the_4gpu_objective(monkeypatch):
+    # Bridge's 16-GPU recipe changes only the four-GPU recipe's execution layout.
+    four = _finalized(h100_recipes, "qwen35_vl_35b_a3b_peft_4gpu_h100_bf16_config", 4, monkeypatch)
+    sixteen = _finalized(
+        h100_recipes, "qwen35_vl_35b_a3b_peft_16gpu_h100_bf16_config", 16, monkeypatch
+    )
+    for section in ("train", "validation", "optimizer", "scheduler", "tokenizer"):
+        assert sixteen.to_dict()[section] == four.to_dict()[section], section
+    assert sixteen.data.dataset.source == four.data.dataset.source
+    assert sixteen.data.dataloader == four.data.dataloader
+    assert sixteen.rng.seed == four.rng.seed
+    assert sixteen.model.peft == four.model.peft
 
 
 def test_mxfp8_recipe_changes_only_precision_and_kernels(monkeypatch):
@@ -259,14 +317,18 @@ def test_mxfp8_recipe_changes_only_precision_and_kernels(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "recipe",
+    "recipe,overrides",
     [
-        "h100.qwen35_vl:qwen35_vl_800m_sft_1gpu_h100_bf16_config",
-        "gb200.qwen35_vl:qwen35_vl_27b_pretrain_16gpu_gb200_bf16_mock_config",
-        "gb300.qwen35_vl:qwen35_vl_35b_a3b_pretrain_16gpu_gb300_bf16_config",
+        ("h100.qwen35_vl:qwen35_vl_800m_sft_1gpu_h100_bf16_config", []),
+        (
+            "h100.qwen35_vl:qwen35_vl_800m_peft_1gpu_h100_bf16_config",
+            [f"checkpoint.pretrained_checkpoint={BASE_CHECKPOINT}"],
+        ),
+        ("gb200.qwen35_vl:qwen35_vl_27b_pretrain_16gpu_gb200_bf16_mock_config", []),
+        ("gb300.qwen35_vl:qwen35_vl_35b_a3b_pretrain_16gpu_gb300_bf16_config", []),
     ],
 )
-def test_run_recipe_dry_run(recipe, capsys):
+def test_run_recipe_dry_run(recipe, overrides, capsys):
     from examples.bridge.recipes import run_recipe
 
     run_recipe.main(
@@ -275,6 +337,7 @@ def test_run_recipe_dry_run(recipe, capsys):
             f"megatron.bridge.models.qwen.qwen35.recipes.{recipe}",
             "--dry-run",
             "train.train_iters=50",
+            *overrides,
         ]
     )
     if safe_get_rank() == 0:
