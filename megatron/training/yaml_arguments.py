@@ -42,8 +42,8 @@ def env_constructor(loader, node):
         value = value.replace(f"${{{group}}}", os.environ.get(group))
     return value
 if HAVE_YAML:
-    yaml.add_implicit_resolver("!pathex", env_pattern)
-    yaml.add_constructor("!pathex", env_constructor)
+    yaml.add_implicit_resolver("!pathex", env_pattern, Loader=yaml.SafeLoader)
+    yaml.add_constructor("!pathex", env_constructor, Loader=yaml.SafeLoader)
 
 
 str_dtype_to_torch = {
