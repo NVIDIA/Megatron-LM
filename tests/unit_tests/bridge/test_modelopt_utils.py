@@ -608,7 +608,7 @@ def test_build_plan_accepts_inherited_standard_qkv_layout():
     assert plan.quantized_params == {"decoder.layers.0.projection.weight"}
 
 
-@pytest.mark.parametrize("weight_dtype", [None, torch.bfloat16])
+@pytest.mark.parametrize("weight_dtype", ["source", torch.bfloat16])
 def test_source_dtype_skips_checkpoint_requantization_and_keeps_key_fixes(
     monkeypatch, weight_dtype
 ):
@@ -641,7 +641,8 @@ def test_source_dtype_skips_checkpoint_requantization_and_keeps_key_fixes(
     )
     bridge = object.__new__(DeepSeekV4Bridge)
     for task in plan.conversion_tasks:
-        assert task.weight_dtype == (weight_dtype or task.param_weight.dtype)
+        expected = task.param_weight.dtype if weight_dtype == "source" else weight_dtype
+        assert task.weight_dtype == expected
         hf_name = task.mapping.hf_param
         result = bridge.maybe_modify_converted_hf_weight(
             task, {hf_name: task.param_weight, synthesized_bias: torch.zeros(4)}, hf_source

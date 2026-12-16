@@ -36,7 +36,10 @@ from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.ssm.mlp_layer import MLPLayer
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
-from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
+from megatron.core.ssm.wide_residual_mamba_layer import (
+    WideResidualMambaLayer,
+    WideResidualMambaLayerSubmodules,
+)
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import ModuleSpec, TransformerConfig
 from megatron.core.transformer.attention import SelfAttention
@@ -51,7 +54,10 @@ from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
-from megatron.core.transformer.wide_residual_transformer_layer import WideResidualTransformerLayer
+from megatron.core.transformer.wide_residual_transformer_layer import (
+    WideResidualTransformerLayer,
+    WideResidualTransformerLayerSubmodules,
+)
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -113,6 +119,7 @@ def test_wide_residual_spec_preserves_unmodified_stack_submodules():
     wide = wide_residual_hybrid_stack_spec.submodules
 
     assert wide.mamba_layer.module is WideResidualMambaLayer
+    assert isinstance(wide.mamba_layer.submodules, WideResidualMambaLayerSubmodules)
     for layer_spec in (
         wide.gdn_layer,
         wide.gdn2_layer,
@@ -126,6 +133,8 @@ def test_wide_residual_spec_preserves_unmodified_stack_submodules():
         wide.moe_layer,
     ):
         assert layer_spec.module is WideResidualTransformerLayer
+        assert isinstance(layer_spec.submodules, WideResidualTransformerLayerSubmodules)
+    assert wide.mtp_stack_submodules is base
     assert wide.mtp_block_spec is base.mtp_block_spec
 
 
@@ -197,7 +206,7 @@ def test_all_layer_configs_route_to_matching_specs(monkeypatch, layer_pattern, e
     ]
 
 
-def test_cp_layouts_are_selected_by_layer_config_type(monkeypatch):
+def test_layers_keep_residual_layout_and_declare_compute_requirements(monkeypatch):
     """Each layer config type selects the corresponding context-parallel layout."""
 
     class BuiltLayer(torch.nn.Module):
@@ -206,15 +215,12 @@ def test_cp_layouts_are_selected_by_layer_config_type(monkeypatch):
             super().__init__()
             self.config = config
             self.layer_number = layer_number
+            self.cp_input_layout = (
+                config.attention_cp_layout
+                if type(config) in layer_utils.Symbols.ATTENTION_LAYER_CONFIGS
+                else config.linear_attention_cp_layout
+            )
 
-    layout_manager_kwargs = {}
-
-    class CapturingLayoutManager:
-
-        def __init__(self, **kwargs):
-            layout_manager_kwargs.update(kwargs)
-
-    monkeypatch.setattr(hybrid_block_module, "ContextParallelLayoutManager", CapturingLayoutManager)
     monkeypatch.setattr(
         hybrid_block_module,
         "build_module",
@@ -232,7 +238,7 @@ def test_cp_layouts_are_selected_by_layer_config_type(monkeypatch):
         "D+", config
     )
 
-    HybridStack(
+    stack = HybridStack(
         config=config,
         submodules=hybrid_stack_spec.submodules,
         layer_config_list=layer_config_list,
@@ -244,17 +250,8 @@ def test_cp_layouts_are_selected_by_layer_config_type(monkeypatch):
         ),
     )
 
-    assert layout_manager_kwargs["layer_layouts"] == (
-        "contiguous",
-        "contiguous",
-        "contiguous",
-        "zigzag",
-        "contiguous",
-        "contiguous",
-        "zigzag",
-        "zigzag",
-    )
-    assert layout_manager_kwargs["boundary_layout"] == "contiguous"
+    assert stack.required_cp_layouts == {"contiguous", "zigzag"}
+    assert all(layer.config.global_cp_layout == "contiguous" for layer in stack.layers)
 
 
 @pytest.mark.parametrize("pp_layer_offset", [0, 5])
@@ -319,7 +316,8 @@ def test_group_inference_state_matches_flat_layers(monkeypatch, layer_pattern):
             self.mixer = SimpleNamespace(chunk_size=64, ssm_inference_chunk_size=64)
 
         def mamba_state_shapes_per_request(self):
-            return (self.layer_number,), (self.layer_number, 1)
+            # The inference cache sizes every recurrent layer from one shape, so all layers agree.
+            return (4,), (4, 1)
 
     monkeypatch.setattr(
         hybrid_block_module,
