@@ -11,13 +11,15 @@ for random tokens. Model weights are not downloaded. Constructing the recipe rea
 Face model config and tokenizer of deepseek-ai/DeepSeek-V4.1-Flash (or their cached copies):
 the Engram hashes are derived from the tokenizer.
 
-The weights of the quantized layers are kept in MXFP8 (fp8_param), and the first 16 of the 80
-layers are recomputed in backward: next to the FP32 gradient buffers and the optimizer state, a
-277 GiB GPU has no room for the activations of a pass without any recomputation. A step of 32
-microbatches then takes 57 to 59 s on 16 GB300 and allocates up to 230 GiB per GPU. With the
-MoK package installed, Megatron Core's megakernel runs the MoE layers and the step takes 47 to
-49 s: model.transformer.moe_megakernel_backend=mok
-model.transformer.gradient_accumulation_fusion=true model.transformer.recompute_num_layers=24.
+The weights of the quantized layers are kept in MXFP8 (fp8_param), which leaves a 277 GiB GPU
+room for the activations of a pass without recomputation next to the FP32 gradient buffers and
+the optimizer state: a step of 32 microbatches takes 44 to 45 s on 16 GB300 and allocates up to
+245 GiB per GPU. With the MoK package installed, Megatron Core's megakernel runs the MoE
+layers, and the step takes 39 to 40 s if the first 24 layers are recomputed to make room for
+it: model.transformer.moe_megakernel_backend=mok
+model.transformer.gradient_accumulation_fusion=true
+model.transformer.recompute_granularity=full model.transformer.recompute_method=block
+model.transformer.recompute_num_layers=24.
 
 For the released model on 128 GPUs (not run), scale the experts, the expert-parallel size, the
 Engram tables and the batch together: model.transformer.num_moe_experts=384
@@ -84,11 +86,6 @@ def deepseek_v41_flash_pretrain_16gpu_config() -> PretrainConfigContainer:
 
     transformer.dsa_indexer_loss_coeff = 1e-2
     transformer.dsa_indexer_use_sparse_loss = True
-
-    # One chunk: its activations exist during its own backward only, after the other layers'.
-    transformer.recompute_granularity = "full"
-    transformer.recompute_method = "block"
-    transformer.recompute_num_layers = 16
 
     cfg.train.train_iters = 50
     cfg.train.global_batch_size = 32
