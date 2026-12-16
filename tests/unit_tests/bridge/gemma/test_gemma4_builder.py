@@ -396,6 +396,71 @@ class TestGemma4ModelBuilder:
         with pytest.raises(ValueError, match="sliding base, global base"):
             Gemma4ModelBuilder(model_config).build_model(pg_collection="pgs")
 
+    def test_preserves_model_tp_group_on_scaled_embedding(self, model_config, monkeypatch):
+        model_config.transformer.tensor_model_parallel_size = 2
+        model_config.transformer.use_cpu_initialization = True
+        model_config.transformer.perform_initialization = False
+        tp_group = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+        pp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+        pg_collection = SimpleNamespace(tp=tp_group, pp=pp_group)
+        global_tp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+
+        def fake_build_model(builder, pgs, pre_process=None, post_process=None, vp_stage=None):
+            fake = _FakeGPTModel(builder._model_config.transformer, vocab_size=1024)
+            fake.pg_collection = pgs
+            return fake
+
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+        with (
+            patch.object(
+                GPTModelBuilder, "build_model", autospec=True, side_effect=fake_build_model
+            ),
+            patch("megatron.core.parallel_state.is_initialized", return_value=True),
+            patch(
+                "megatron.core.parallel_state.get_tensor_model_parallel_group",
+                return_value=global_tp_group,
+            ),
+            patch(f"{_BUILDER}.Gemma4RotaryEmbedding", return_value="dual-rope"),
+            patch(f"{_BUILDER}._install_tied_kv"),
+        ):
+            model = Gemma4ModelBuilder(model_config).build_model(pg_collection=pg_collection)
+
+        table = model.embedding.word_embeddings
+        assert model.embedding.tp_group is tp_group
+        assert table.tp_group is tp_group
+        assert (table.vocab_start_index, table.vocab_end_index) == (512, 1024)
+
+    def test_preserves_model_cp_group_on_rotary_embedding(self, model_config):
+        model_config.transformer.context_parallel_size = 2
+        model_config.transformer.use_cpu_initialization = True
+        cp_group = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+        pp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+        pg_collection = SimpleNamespace(cp=cp_group, pp=pp_group)
+
+        def fake_build_model(builder, pgs, pre_process=None, post_process=None, vp_stage=None):
+            fake = _FakeGPTModel(builder._model_config.transformer, vocab_size=1024)
+            setattr(fake, "pg_collection", pgs)
+            del fake.embedding
+            return fake
+
+        global_cp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+        with (
+            patch.object(
+                GPTModelBuilder, "build_model", autospec=True, side_effect=fake_build_model
+            ),
+            patch("megatron.core.parallel_state.is_initialized", return_value=True),
+            patch(
+                "megatron.core.parallel_state.get_context_parallel_group",
+                return_value=global_cp_group,
+            ),
+            patch(f"{_BUILDER}._install_tied_kv"),
+        ):
+            model = Gemma4ModelBuilder(model_config).build_model(pg_collection=pg_collection)
+
+        assert model.rotary_pos_emb.cp_group is cp_group
+        assert model.rotary_pos_emb.rope_local.cp_group is cp_group
+
 
 class TestGemma4MoELayerSpec:
     def test_uses_the_transformer_config_of_a_builder_config(self):
