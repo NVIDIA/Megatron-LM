@@ -551,8 +551,14 @@ def test_coresident_engine_records_first_token_before_decode(coresident_env):
     # Keep prefilled prompts out of the decode batch for now.
     engine.schedule_waiting_requests = lambda: None
     params = SamplingParams(num_tokens_to_generate=4, termination_id=-1, top_k=1)
-    prompts = [torch.randint(1, VOCAB, (n,)).tolist() for n in (40, 300)]
+    engine.controller.tokenizer.tokenize = lambda text: list(text.encode())
+    engine.controller.tokenizer.bos = 0
+    prompts = ["a" * 40, torch.randint(1, VOCAB, (300,)).tolist()]
     futures = [engine.add_request(i, prompt, params) for i, prompt in enumerate(prompts)]
+    for i, expected in enumerate([list(prompts[0].encode()), prompts[1]]):
+        tokens = engine.get_request(i).prompt_tokens
+        assert tokens.device.type == "cpu"
+        assert tokens.tolist() == expected
     for _ in range(1000):
         if len(engine._prefilled) == len(prompts):
             break

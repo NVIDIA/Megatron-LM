@@ -165,7 +165,9 @@ class PrefillExecutor:
         for prompt in prompts:
             request = DynamicInferenceRequest(
                 request_id=prompt.request_id,
-                prompt_tokens=torch.as_tensor(prompt.prompt_tokens, device="cuda"),
+                # add_request stages this chunk into the pinned CPU token buffer.
+                # A host prompt needs no separate full-length device copy.
+                prompt_tokens=prompt.prompt_tokens,
                 sampling_params=prompt.sampling_params,
                 block_size_tokens=context.block_size_tokens,
                 enable_prefix_caching=context.enable_prefix_caching,

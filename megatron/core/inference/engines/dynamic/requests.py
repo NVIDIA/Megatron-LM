@@ -643,7 +643,9 @@ class RequestIntakeMixin:
                 # generation its sender hashed under.
                 block_hash_salt=_weight_scoped_salt(self._weight_epoch, None),
             )
-            if not tokens.is_cuda:
+            # Co-resident prefill stages just the current chunk through CPU bookkeeping.
+            # Keep host prompts here so MTP prefix checks never read a CUDA scalar per block.
+            if not tokens.is_cuda and self.context.config.coresident is None:
                 # Copy the prompt to the GPU without blocking. A plain copy, or hashing the
                 # tokens on the GPU, would wait for the step that is running.
                 request.prompt_tokens = request.remaining_prompt_tokens = tokens.pin_memory().to(
