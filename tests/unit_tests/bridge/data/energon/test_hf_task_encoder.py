@@ -471,5 +471,47 @@ class TestGenericVisualInputsCompat(unittest.TestCase):
         self.assertNotIn("image_grid_thw", non_none)
 
 
+def test_skip_hf_vlm_iteration_on_tp_reader(monkeypatch):
+    from functools import partial
+
+    from megatron.core import mpu
+    from megatron.core.rerun_state_machine import RerunStateMachine
+    from megatron.training import training
+    from megatron.training.forward_steps import vlm_step
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size % 2:
+        pytest.skip("requires two tensor-parallel ranks")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    try:
+        machine = RerunStateMachine()
+        monkeypatch.setattr(training, "get_rerun_state_machine", lambda: machine)
+        monkeypatch.setattr(training, "get_num_microbatches", lambda: 2)
+        encoder = HFTaskEncoder(None, collate_fn=lambda *_: None)
+
+        def batches():
+            for index, width in enumerate((128, 256, 384)):
+                batch = HFEnergonBatch(
+                    **batch_metadata_kwargs(keys=[str(index)]),
+                    input_ids=torch.full((1, width), index),
+                )
+                yield encoder.encode_batch(batch)
+
+        reader = mpu.get_tensor_model_parallel_rank() == 0
+        iterator = batches() if reader else None
+        training.dummy_train_step(iterator, partial(vlm_step.forward_step))
+        batch = vlm_step.get_batch(
+            iterator,
+            pre_process=True,
+            post_process=False,
+            use_mtp=False,
+            tp_group=mpu.get_tensor_model_parallel_group(),
+        )
+        assert batch["input_ids"].shape == (1, 384)
+        assert (batch["input_ids"] == 2).all()
+    finally:
+        Utils.destroy_model_parallel()
+
+
 if __name__ == "__main__":
     unittest.main()

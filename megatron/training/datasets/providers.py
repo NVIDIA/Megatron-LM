@@ -129,6 +129,15 @@ def _is_vlm_dataset_rank(*, vp_stage: int | None = None, is_packed_sequence: boo
     return mpu.get_tensor_model_parallel_rank() == 0
 
 
+def uses_vlm_batch_reader(forward_step):
+    """Whether this step reads VLM batches on TP rank zero of each pipeline stage."""
+    from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
+
+    while isinstance(forward_step, partial):
+        forward_step = forward_step.func
+    return forward_step is vlm_step
+
+
 def bind_recipe_dataset_provider(provider, selected_type, data_config, forward_step):
     """Bind registered recipe providers; low-level callers supply their own ready-to-call provider."""
     if provider is not build_gpt_datasets and not (
@@ -136,11 +145,7 @@ def bind_recipe_dataset_provider(provider, selected_type, data_config, forward_s
     ):
         return provider
 
-    from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
-
-    while isinstance(forward_step, partial):
-        forward_step = forward_step.func
-    built_on_rank = _is_vlm_dataset_rank if forward_step is vlm_step else is_dataset_built_on_rank
+    built_on_rank = _is_vlm_dataset_rank if uses_vlm_batch_reader(forward_step) else is_dataset_built_on_rank
     dataset = data_config.dataset
     if type(dataset) is not selected_type:
         if isinstance(dataset, CustomDatasetConfig):
