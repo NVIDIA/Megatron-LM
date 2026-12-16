@@ -752,8 +752,8 @@ class TransformerConfig(ModelParallelConfig):
             enable_mhc_connections=True. Cannot be used with "mlp".
     "shortcut_pre_mlp_layernorm": recompute the shortcut router's input normalization.
             Requires moe_shortcut_connection=True and selective recomputation.
-    "residual_stream": replay wide-residual reads, connected norms, and writes via
-            CheckpointWithoutOutput + CheckpointWithoutOutputManager.
+    "residual_stream": replay wide-residual reads, connected norms, and writes. Fused
+            seams use their own replay kernels.
     "dsa_simple_routing": recompute the simplified DSA routing top-k in the backward pass
             instead of saving the forward indices, trading backward compute for roughly
             O(batch * seq_len * dsa_indexer_topk) of index storage. Applies only to the
@@ -1603,6 +1603,12 @@ class TransformerConfig(ModelParallelConfig):
     ####################
     # Wide Residual Configuration
     ####################
+    moe_shortcut_wide_residual_norm_fusion: bool = False
+    """Fuse each wide-residual write with the next layer's read and RMSNorm in one GB300 kernel
+    (megatron/core/fusions/wide_residual_shortcut); HybridModel splits those norms out of their
+    projections. With or without moe_shortcut_connection: a standalone MoE layer takes its fused
+    read whole, in BF16. Fused seams replay writes within the configured local replay blocks."""
+
     wide_residual: Optional[WideResidualConfig] = None
     """Optional streamwise wide-residual architecture configuration.
 
@@ -1715,17 +1721,20 @@ class TransformerConfig(ModelParallelConfig):
     inference_grouped_gemm_backend: Literal['flashinfer', 'torch', 'vllm'] = "vllm"
     """Specifies the backend to use for grouped GEMM operations during inference.
     Options:
-    - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and tanh-clamped
-      squared-ReLU MXFP8, and TRT-LLM routed block-scale MoE for unclamped MXFP8.
-      The MXFP8 paths retain canonical expert weights
-      for refit and also store a derived execution copy, increasing
-      expert-weight memory relative to the torch backend.
+    - 'flashinfer': Uses FlashInfer cutlass_fused_moe for BF16 and TRT-LLM routed
+      block-scale MoE by default for MXFP8. See inference_flashinfer_backend.
     - 'torch': Uses torch.nn.functional.grouped_mm (mcore_fused_moe with Triton kernels).
       Supports both BF16 and MXFP8.
     - 'vllm': Uses vLLM's Triton fused MoE kernel for BF16. Avoids physical token
       permutation via indirect addressing. MXFP8 expert layers use MCore's scaled
       grouped-GEMM path, allowing per-layer mixed BF16/MXFP8 policies.
     """
+
+    inference_flashinfer_backend: Literal["trtllm", "cutlass", "auto"] = "trtllm"
+    """FlashInfer kernel for MXFP8 experts. TRT-LLM is the default. For tanh-clamped
+    squared ReLU, CUTLASS computes the same activation and can be faster at high concurrency.
+    For clamped MXFP8, `auto` selects TRT-LLM when the global expert count is divisible by
+    four and greater than the router top-k. Otherwise it selects CUTLASS."""
 
     moe_training_matches_inference: bool = False
     """Run the training MoE forward through generation's FlashInfer routed MXFP8 or
@@ -2027,6 +2036,68 @@ class TransformerConfig(ModelParallelConfig):
             setattr(new_config, name, value)
         return new_config
 
+    def validate_shortcut_fusion(self, *, mxfp8: bool) -> None:
+        """Validate shortcut fusion for the effective GEMM format."""
+        wr = self.wide_residual
+        recompute = set(self.recompute_modules or ()) & {"layernorm", "shortcut_pre_mlp_layernorm"}
+        unsupported = {
+            "wide_residual=None": wr is None,
+            "wide_residual.num_streams outside [2, 6]": (
+                wr is not None and not 2 <= wr.num_streams <= 6
+            ),
+            "hidden_size outside multiples of 32 up to 10240": (
+                not 32 <= self.hidden_size <= 10240 or self.hidden_size % 32
+            ),
+            "non-BF16 params_dtype": self.params_dtype != torch.bfloat16,
+            "normalization other than RMSNorm": (
+                self.normalization != "RMSNorm" or self.layernorm_zero_centered_gamma
+            ),
+            "learned retention with retention_max_forget != 0.1": (
+                wr is not None and wr.learned_retention and wr.retention_max_forget != 0.1
+            ),
+            "shortcut blocks without a shared expert": (
+                self.moe_shortcut_connection and not self.moe_shared_expert_intermediate_size
+            ),
+            "hidden_dropout": self.hidden_dropout != 0,
+            "add_bias_linear": self.add_bias_linear,
+            "moe_shortcut_post_norm": self.moe_shortcut_post_norm,
+            "moe_shared_expert_overlap": self.moe_shared_expert_overlap,
+            "full recompute": self.recompute_granularity not in (None, "selective"),
+            # The fused seams own these norms.
+            f"{sorted(recompute)} recompute": bool(recompute),
+            # A graph must capture the deferred write and its consuming read together.
+            "per-layer CUDA graphs (cuda_graph_modules)": (
+                self.cuda_graph_impl != "none"
+                and bool(normalize_cuda_graph_modules(self.cuda_graph_modules)[0])
+            ),
+            "cpu_offloading": self.cpu_offloading,
+            "fine-grained offloading other than fused_group_mlp": (
+                self.fine_grained_activation_offloading
+                and set(self.offload_modules or ()) != {"fused_group_mlp"}
+            ),
+            "context_parallel_size > 1": self.context_parallel_size != 1,
+            # A fused block hands its unwritten MoE output to the next layer on the same stage.
+            "pipeline_model_parallel_size > 1": self.pipeline_model_parallel_size != 1,
+            "MXFP8 at a hidden_size other than a multiple of 1024 from 2048": (
+                mxfp8 and (self.hidden_size < 2048 or self.hidden_size % 1024)
+            ),
+            "MXFP8 with tp_comm_overlap": mxfp8 and self.tp_comm_overlap,
+            # The consumer takes the whole operand, including its shared columnwise data.
+            "MXFP8 with mlp_chunks_for_training > 1": mxfp8 and self.mlp_chunks_for_training > 1,
+            # The shortcut MoE read feeds the shared expert's first linear directly.
+            "MXFP8 shortcut blocks with moe_shared_expert_gate": (
+                mxfp8 and self.moe_shortcut_connection and self.moe_shared_expert_gate
+            ),
+            "MXFP8 shortcut blocks with use_grouped_gemm_for_shared_expert": (
+                mxfp8 and self.moe_shortcut_connection and self.use_grouped_gemm_for_shared_expert
+            ),
+        }
+        invalid = [name for name, enabled in unsupported.items() if enabled]
+        if invalid:
+            raise ValueError(
+                f"moe_shortcut_wide_residual_norm_fusion does not support: {', '.join(invalid)}"
+            )
+
     def _validate_cp_layouts(self) -> None:
         """Resolve defaults once, before model construction; preserve explicit compute layouts."""
         if self.linear_cp_mode not in ("headwise", "chunkwise"):
@@ -2219,6 +2290,11 @@ class TransformerConfig(ModelParallelConfig):
             raise ValueError(
                 "moe_router_fused_aux_scores requires moe_router_fusion and "
                 "moe_router_aux_loss_fusion."
+            )
+
+        if self.moe_shortcut_wide_residual_norm_fusion:
+            self.validate_shortcut_fusion(
+                mxfp8=bool(self.fp8) and self.fp8_recipe == Fp8Recipe.mxfp8
             )
 
         if self.wide_residual is not None:
@@ -2641,6 +2717,27 @@ class TransformerConfig(ModelParallelConfig):
         if self.expert_model_parallel_size > 1 and self.num_moe_experts is None:
             raise ValueError("num_moe_experts must be non None to use expert-parallel.")
 
+        if self.inference_flashinfer_backend not in ("trtllm", "cutlass", "auto"):
+            raise ValueError(
+                f"Unknown inference_flashinfer_backend: {self.inference_flashinfer_backend}"
+            )
+        if (
+            self.num_moe_experts is not None
+            and self.inference_flashinfer_backend == "cutlass"
+            and not (
+                self.transformer_impl == "inference_optimized"
+                and InferenceGroupedGemmBackend.from_config(self.inference_grouped_gemm_backend)
+                == InferenceGroupedGemmBackend.FLASHINFER
+                and self.fp8
+                and self.fp8_recipe == Fp8Recipe.mxfp8
+                and self.activation_func_tanh_clamp_scale is not None
+            )
+        ):
+            raise ValueError(
+                "inference_flashinfer_backend='cutlass' requires inference-optimized FlashInfer "
+                "MXFP8 experts with tanh-clamped squared ReLU."
+            )
+
         if self.inference_moe_nvfp4_recipe is not None and (
             self.transformer_impl != "inference_optimized" or self.num_moe_experts is None
         ):
@@ -2749,6 +2846,14 @@ class TransformerConfig(ModelParallelConfig):
                 if not math.isfinite(self.activation_func_tanh_clamp_scale):
                     raise ValueError("FlashInfer ClampedRelu2 requires a finite clamp scale.")
                 if mxfp8_enabled:
+                    if self.num_moe_experts % 4 or self.num_moe_experts <= self.moe_router_topk:
+                        if self.inference_flashinfer_backend == "trtllm":
+                            raise ValueError(
+                                "FlashInfer TRT-LLM requires num_moe_experts divisible by 4 and "
+                                "greater than moe_router_topk. Use --inference-flashinfer-backend "
+                                "cutlass for this clamped MXFP8 configuration."
+                            )
+                        self.inference_flashinfer_backend = "cutlass"
                     expert_hidden = (
                         self.moe_latent_size
                         if self.moe_latent_size is not None
@@ -2761,21 +2866,19 @@ class TransformerConfig(ModelParallelConfig):
                     )
                     if expert_hidden % 128 or expert_ffn % 128:
                         raise ValueError(
-                            "FlashInfer CUTLASS MXFP8 requires expert hidden and FFN "
+                            "FlashInfer clamped MXFP8 requires expert hidden and FFN "
                             f"dimensions divisible by 128; got ({expert_hidden}, {expert_ffn})."
                         )
                 if self.add_bias_linear:
-                    raise ValueError(
-                        "FlashInfer CUTLASS ClampedRelu2 requires add_bias_linear=False."
-                    )
+                    raise ValueError("FlashInfer ClampedRelu2 requires add_bias_linear=False.")
                 if self.batch_invariant_mode:
                     raise ValueError(
-                        "FlashInfer CUTLASS ClampedRelu2 does not support batch_invariant_mode."
+                        "FlashInfer ClampedRelu2 does not support batch_invariant_mode."
                     )
                 if self.inference_flashinfer_mxfp8_token_capacity is not None:
                     raise ValueError(
                         "inference_flashinfer_mxfp8_token_capacity is supported only by the "
-                        "unclamped routed backend, not CUTLASS ClampedRelu2."
+                        "unclamped routed backend; bounded ClampedRelu2 is not supported."
                     )
 
             if mxfp8_enabled:
