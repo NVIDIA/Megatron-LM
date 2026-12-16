@@ -85,7 +85,7 @@ Low-precision tensor primitives (FP8 / MXFP8 / NVFP4) stay in TransformerEngine.
       - [How the chain supports it](#how-the-chain-supports-it)
       - [Configuration traps](#configuration-traps)
     - [3.6 CUDA graph integration](#36-cuda-graph-integration)
-      - [Full-iteration collective dispatch](#full-iteration-collective-dispatch)
+      - [Direct GTP-stream collective dispatch](#direct-gtp-stream-collective-dispatch)
       - [Cross-graph backward reduce-scatter overlap](#cross-graph-backward-reduce-scatter-overlap)
     - [3.7 Per-parameter alignment padding](#37-per-parameter-alignment-padding)
       - [Where padding lands](#where-padding-lands)
@@ -947,29 +947,28 @@ Link tables are logged from the first backward all-gather — the earliest point
 
 ### 3.6 CUDA graph integration
 
-GTP supports both **full-iteration CUDA graphs** and **local/partial CUDA graphs**. The common integration keeps graph and eager chains separate, builds lazy prefetch links during warmup, tracks the side streams each capture uses, and preserves stable addresses for captured communication buffers. Full-iteration capture has no boundary between individual layer graphs. Local capture divides the model into independently replayed graph runners, so communication at a runner boundary requires an explicit completion protocol. The features below describe CUDA-graph-specific GTP optimizations and the ownership rules required to make them safe.
+GTP supports both **full-iteration CUDA graphs** and **local/partial CUDA graphs**. The common integration keeps graph and eager chains separate, builds lazy prefetch links during warmup, tracks the side streams each capture uses, and preserves stable addresses for captured communication buffers. Full-iteration capture has no boundary between individual layer graphs. Local capture divides the model into independently replayed graph runners, so communication at a runner boundary requires an explicit completion protocol. The sections below describe the unified direct-stream collective dispatch used across all modes and the local-graph ownership rules required for cross-graph backward overlap.
 
-#### Full-iteration collective dispatch
+#### Direct GTP-stream collective dispatch
 
 Repeated GTP-to-NCCL stream handoffs add unnecessary synchronization and can
-create dense dependencies during CUDA graph capture. Weight all-gathers always
-dispatch directly (`async_op=False`) on GTP's high-priority `ag_stream` (or on
-the caller stream for on-demand gathers) across eager, partial-capture, and
-full-iteration modes, recording `ag_event` immediately after issue with no
-asynchronous NCCL `Work` handle. For ordinary gradient reduce-scatters, GTP
-automatically detects full-iteration capture and enqueues them directly on
-`rs_stream`, which likewise uses the highest supported CUDA stream priority. No
-additional configuration is required.
+create dense dependencies during CUDA graph capture. Both weight all-gathers
+and ordinary gradient reduce-scatters always dispatch directly (`async_op=False`)
+on GTP's high-priority communication streams (`ag_stream` and `rs_stream`, or on
+the caller stream for synchronous calls) across eager, partial-capture, and
+full-iteration modes, recording their completion events (`ag_event`, `rs_event`,
+and wgrad ring-slot readiness) immediately after issue with no asynchronous
+NCCL `Work` handle. No additional configuration is required.
 
 ![All-gather completion with private NCCL dispatch versus direct GTP-stream dispatch](../../images/generalized_tensor_parallel/gtp_full_iteration_collective_dispatch.png)
 
-Compute waits on `ag_event` in every mode, preserving compute overlap without
-bouncing through c10d's private per-group NCCL stream.
+Compute waits on `ag_event` / `rs_event` in every mode, preserving compute
+overlap without bouncing through c10d's private per-group NCCL stream.
 
-Eager and partial-capture ordinary reduce-scatter dispatch, prefetch, completion
-events, and asynchronous gradient finalization are unchanged. Deferred FP32-sum
-reduce-scatter retains its asynchronous `Work` lifecycle. Initial validation
-used PyTorch `2.13.0a0+9186a08b2c`, CUDA 13.3 and NCCL 2.31.2.
+Prefetch, completion events, and asynchronous gradient finalization are
+preserved across all execution modes. Deferred FP32-sum reduce-scatter retains
+its asynchronous `Work` lifecycle. Initial validation used PyTorch
+`2.13.0a0+9186a08b2c`, CUDA 13.3 and NCCL 2.31.2.
 
 #### Cross-graph backward reduce-scatter overlap
 
