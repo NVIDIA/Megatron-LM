@@ -655,7 +655,9 @@ def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = 
     import transformer_engine.pytorch.cpp_extensions as te_cpp
 
     if not skip_gemm:
-        # Patch general_gemm once
+        # Capture the native signature before installing the override.
+        import megatron.core.extensions.transformer_engine as meg_te
+
         if _TE_GENERAL_GEMM_ORIG is None and hasattr(te_cpp, "general_gemm"):
             _TE_GENERAL_GEMM_ORIG = te_cpp.general_gemm
             te_cpp.general_gemm = _te_general_gemm_patched
@@ -678,9 +680,6 @@ def _te_patch_for_batch_invariant(skip_gemm: bool = False, skip_rmsnorm: bool = 
                     te_layernorm_linear_mod.general_gemm
                 )
                 te_layernorm_linear_mod.general_gemm = _te_general_gemm_patched
-
-        # Also patch the symbol imported into Megatron's TE wrapper module
-        import megatron.core.extensions.transformer_engine as meg_te
 
         if _MEG_TE_GENERAL_GEMM_ORIG is None and hasattr(meg_te, "general_gemm"):
             _MEG_TE_GENERAL_GEMM_ORIG = meg_te.general_gemm
