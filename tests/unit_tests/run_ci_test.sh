@@ -3,7 +3,7 @@ set -euxo pipefail
 
 # Parse command line arguments
 usage() {
-    echo "Usage: $0 --tag {latest|legacy} --environment {lts|dev} --bucket BUCKET [--platform {h100|gb200}] [--unit-test-repeat N] [--unit-test-timeout N] --log-dir LOG_DIR"
+    echo "Usage: $0 --tag {latest|legacy} --environment {lts|dev} --bucket BUCKET [--bucket-shard K/N] [--platform {h100|gb200}] [--unit-test-repeat N] [--unit-test-timeout N] [--scope {unit-tests|unit-tests-large}] --log-dir LOG_DIR"
     exit 1
 }
 
@@ -16,8 +16,11 @@ UNIT_TEST_REPEAT=1
 UNIT_TEST_TIMEOUT=10
 LOG_DIR=$(pwd)/logs
 PLATFORM=h100
+SCOPE=unit-tests
 UNIT_TESTMON_MODE=${UNIT_TESTMON_MODE:-full}
 UNIT_TESTMON_CACHE_DIR=${UNIT_TESTMON_CACHE_DIR:-assets_dir/testmon}
+UNIT_TEST_BUCKET_SHARD=${UNIT_TEST_BUCKET_SHARD:-}
+UNIT_TEST_BUCKET_SHARD_FILE=${UNIT_TEST_BUCKET_SHARD_FILE:-assets_dir/unit-test-shard}
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -37,6 +40,10 @@ while [[ $# -gt 0 ]]; do
         BUCKET="$2"
         shift 2
         ;;
+    --bucket-shard)
+        UNIT_TEST_BUCKET_SHARD="$2"
+        shift 2
+        ;;
     --platform)
         PLATFORM="$2"
         shift 2
@@ -51,6 +58,10 @@ while [[ $# -gt 0 ]]; do
         ;;
     --log-dir)
         LOG_DIR="$2"
+        shift 2
+        ;;
+    --scope)
+        SCOPE="$2"
         shift 2
         ;;
     *)
@@ -86,6 +97,10 @@ if [[ "$UNIT_TESTMON_MODE" != "full" && ( "$TAG" != "latest" || "$ENVIRONMENT" !
     echo "Testmon is only enabled for the latest dev suite; running the full bucket."
     UNIT_TESTMON_MODE=full
 fi
+if [[ "$SCOPE" == "unit-tests-large" && "$UNIT_TESTMON_MODE" != "full" ]]; then
+    echo "Large unit tests run every case; running the full bucket."
+    UNIT_TESTMON_MODE=full
+fi
 
 # Validate LOG_DIR
 if [[ -z "${LOG_DIR:-}" ]]; then
@@ -111,6 +126,28 @@ fi
 
 cd $TEST_PATH
 
+# Bucket shards. A recipe bucket with `shards: N` runs as N CI jobs. Job K runs the bucket's tests
+# whose node ids tests/unit_tests/shard_selection.py assigns to shard K, in every phase, launch
+# and Testmon mode, so the N jobs together run each test once. The CI action writes "K/N" to
+# UNIT_TEST_BUCKET_SHARD_FILE in the checkout the container mounts here; --bucket-shard sets it
+# for a manual run. conftest.py reads the exported UNIT_TEST_BUCKET_SHARD in every rank.
+resolve_bucket_shard() {
+    if [[ -z "$UNIT_TEST_BUCKET_SHARD" && -s "$UNIT_TEST_BUCKET_SHARD_FILE" ]]; then
+        UNIT_TEST_BUCKET_SHARD=$(< "$UNIT_TEST_BUCKET_SHARD_FILE")
+    fi
+    if [[ -n "$UNIT_TEST_BUCKET_SHARD" ]]; then
+        if [[ ! "$UNIT_TEST_BUCKET_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] \
+            || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+            echo "Error: invalid bucket shard $UNIT_TEST_BUCKET_SHARD (expected K/N, 1 <= K <= N)"
+            usage
+        fi
+        echo "Running shard $UNIT_TEST_BUCKET_SHARD of $BUCKET."
+    fi
+    export UNIT_TEST_BUCKET_SHARD
+}
+
+resolve_bucket_shard
+
 # Profiles are launches a bucket needs apart from its main launch at GPUS_PER_NODE ranks: a
 # fresh process per FP8 recipe, or a fixed world size per file. They run the tests in
 # ISOLATED_DIR, which the main launch leaves out, in the same job and the same Testmon
@@ -118,6 +155,8 @@ cd $TEST_PATH
 UNIT_PROFILES=()
 UNIT_RESULTS_DIR=
 UNIT_TARGETS=()
+# The node ids Testmon selected for tests with the single_rank marker (the keys).
+declare -A UNIT_SINGLE_RANK=()
 MAIN_ARGS=()
 ISOLATED_DIR=tests/unit_tests/inference/isolated
 
@@ -220,7 +259,14 @@ set_unit_profiles() {
     fi
 }
 
-set_unit_profiles
+# The unit-tests-large scope runs each case in its own process (run_large_tests), so it needs
+# no profiles.
+[[ "$SCOPE" == "unit-tests-large" ]] || set_unit_profiles
+if (( ${#UNIT_PROFILES[@]} )) && [[ -n "$UNIT_TEST_BUCKET_SHARD" ]]; then
+    # validate_profile_results requires tests from every profile, which a shard need not hold.
+    echo "Error: $BUCKET runs profiles, which bucket shards do not support." >&2
+    exit 1
+fi
 if (( ${#UNIT_PROFILES[@]} )); then
     UNIT_RESULTS_DIR="$(cd "$LOG_DIR" && pwd)/unit-results"
     rm -rf -- "$UNIT_RESULTS_DIR"
@@ -230,8 +276,22 @@ if (( ${#UNIT_PROFILES[@]} )); then
 fi
 
 MARKER=()
+# The recipe's scope, which launch_nemo_run_workload.py --scope also filters on. Tests marked
+# large need several GiB of device memory each: only the unit-tests-large scope runs them.
+case "$SCOPE" in
+unit-tests) MARKER+=("not large") ;;
+unit-tests-large) MARKER+=("large" "not experimental") ;;
+*)
+    echo "Unknown scope: $SCOPE"
+    usage
+    ;;
+esac
 if [[ "$PLATFORM" == "gb200" ]]; then
     MARKER+=("launch_on_gb200")
+elif [[ "$SCOPE" == "unit-tests-large" ]]; then
+    # A large test that needs GB200 memory carries launch_on_gb200; here it
+    # could only skip.
+    MARKER+=("not launch_on_gb200")
 fi
 
 if [[ "$TAG" == "legacy" ]]; then
@@ -483,13 +543,18 @@ run_profiled_command() {
     fi
 }
 
+# validate_profile_results [GROUP:RANKS:SKIPS_OK...]: every launch under UNIT_RESULTS_DIR/GROUP
+# wrote a report for each of its RANKS, a full run's prod launches ran a test on every rank, and no
+# test failed, errored or (unless SKIPS_OK) skipped. The groups default to UNIT_PROFILES.
 validate_profile_results() {
     local profile
-    local -a worlds=()
-    for profile in "${UNIT_PROFILES[@]}"; do
-        profile_spec "$profile"
-        worlds+=("$profile:$PROFILE_WORLD:$PROFILE_SKIPS_OK")
-    done
+    local -a worlds=("$@")
+    if (( ${#worlds[@]} == 0 )); then
+        for profile in "${UNIT_PROFILES[@]}"; do
+            profile_spec "$profile"
+            worlds+=("$profile:$PROFILE_WORLD:$PROFILE_SKIPS_OK")
+        done
+    fi
     uv run --no-sync python - "$UNIT_RESULTS_DIR" "$UNIT_RESULTS_MODE" "${worlds[@]}" <<'PY'
 import sys
 import xml.etree.ElementTree as ET
@@ -514,6 +579,101 @@ for profile, ranks, skips_ok in (item.split(":") for item in worlds):
 PY
 }
 
+# Scope unit-tests-large: run each case marked large under the bucket in its own torchrun, so
+# that one case's allocation or sticky CUDA error cannot reach the next. The cases run
+# concurrently, each on its own slice of the runner's GPUs (NODE_DEVICES, sliced as run_sharded
+# slices them), on the ranks its marker asks for: @pytest.mark.large(ranks=2), one by default.
+run_large_tests() {
+    local target plan case_id ranks i pid status rc=0
+    local -a cases=() free=("${NODE_DEVICES[@]}") devices=() released=() groups=() failed=()
+    local -A held=() owner=()
+    target=$(echo "$BUCKET" | sed 's|/\*\*/\*\.py$||')
+    # Search the whole bucket: IGNORE_ARGS skips the child buckets of unit-tests.yaml, which
+    # never runs large tests.
+    if ! uses_mark large "$target"; then
+        echo "No test file under $target is marked large; nothing to run."
+        return 0
+    fi
+    # For UNIT_TEST_LARGE_PLAN the conftest adds the Testmon selector's output plugin, which
+    # lists each collected case as "<node id>[ single_rank] ranks=<N>".
+    plan="$(cd "$LOG_DIR" && pwd)/large-cases.txt"
+    UNIT_TEST_LARGE_PLAN="$plan" uv run --no-sync python -m pytest --collect-only -q \
+        -p no:cacheprovider -m "$MARKER_ARG" "$target" > "$LOG_DIR/collected.txt" || rc=$?
+    if (( rc != 0 )); then
+        cat "$LOG_DIR/collected.txt"
+        return "$rc"
+    fi
+    while IFS= read -r case_id; do
+        ranks=1
+        if [[ "$case_id" =~ ^(.*)\ ranks=([0-9]+)$ ]]; then
+            case_id=${BASH_REMATCH[1]} ranks=${BASH_REMATCH[2]}
+        fi
+        cases+=("$ranks ${case_id% single_rank}")
+    done < "$plan"
+    # The conftest runs pytest's "no tests collected" as a success, so an empty plan, not the
+    # exit status, shows that no case matched although a file under the bucket is marked large.
+    if (( ${#cases[@]} == 0 )); then
+        echo "No case marked large under $target matches -m '$MARKER_ARG'." >&2
+        return 1
+    fi
+
+    UNIT_RESULTS_DIR="$(cd "$LOG_DIR" && pwd)/unit-results"
+    UNIT_RESULTS_MODE=full
+    rm -rf -- "$UNIT_RESULTS_DIR"
+    echo "Running ${#cases[@]} large cases, one process each, on $NODE_GPUS GPUs."
+    i=0
+    while (( i < ${#cases[@]} || ${#held[@]} )); do
+        if (( i < ${#cases[@]} )); then
+            ranks=${cases[i]%% *}
+            case_id=${cases[i]#* }
+            if (( ranks > NODE_GPUS )); then
+                failed+=("$case_id (needs $ranks GPUs; the runner has $NODE_GPUS)")
+                i=$((i + 1))
+                continue
+            fi
+            if (( ranks <= ${#free[@]} )); then
+                devices=("${free[@]:0:ranks}")
+                free=("${free[@]:ranks}")
+                [[ " ${groups[*]} " == *" large-$ranks:"* ]] || groups+=("large-$ranks:$ranks:false")
+                echo "Large case $i on GPU ${devices[*]}: $case_id"
+                (
+                    for iteration in $(seq "$UNIT_TEST_REPEAT"); do
+                        export UNIT_TEST_JUNIT_DIR="$UNIT_RESULTS_DIR/large-$ranks/prod-$i-$iteration"
+                        mkdir -p "$UNIT_TEST_JUNIT_DIR"
+                        # RANK expands inside each worker. A hung case must not use up the job.
+                        # shellcheck disable=SC2016
+                        CUDA_VISIBLE_DEVICES=$(IFS=,; echo "${devices[*]}") \
+                            timeout --kill-after=60 900 uv run --no-sync python -m torch.distributed.run \
+                            --standalone --nnodes=1 --nproc-per-node="$ranks" --max-restarts=0 \
+                            --log-dir "$LOG_DIR/large-$i" --redirects=3 --tee=3 --no-python bash -c \
+                            'exec uv run --no-sync python -m pytest -vs "$@" --junitxml="$UNIT_TEST_JUNIT_DIR/rank-$RANK.xml"' \
+                            bash -m "$MARKER_ARG" "$case_id" || exit
+                    done
+                ) &
+                held[$!]="${devices[*]}"
+                owner[$!]=$case_id
+                i=$((i + 1))
+                continue
+            fi
+        fi
+        # The next case waits for GPUs: free those of the next case to finish.
+        status=0
+        wait -n -p pid "${!held[@]}" || status=$?
+        (( status == 0 )) || failed+=("${owner[$pid]} (exit $status)")
+        read -r -a released <<< "${held[$pid]}"
+        free+=("${released[@]}")
+        unset "held[$pid]" "owner[$pid]"
+    done
+
+    echo "${#cases[@]} large cases ran; ${#failed[@]} failed."
+    if (( ${#failed[@]} )); then
+        printf 'FAILED %s\n' "${failed[@]}"
+        return 1
+    fi
+    # Each rank of each case reported a test, and none skipped.
+    validate_profile_results "${groups[@]}"
+}
+
 # Keep this path identical to exhaustive CI. The installed Testmon plugin is
 # inactive unless one of the selective paths below passes --testmon.
 # pack_plan TARGET: set PACK_SHARDS (concurrent shards of GPUS_PER_NODE GPUs) and
@@ -534,8 +694,8 @@ pack_plan() {
 # run_prod_tests ARGS...: the main launch's prod phase over ARGS (the bucket directory, or the
 # node ids Testmon selected, and MAIN_ARGS), packed as pack_plan decided.
 run_prod_tests() {
-    local -a args=(-vs "${IGNORE_ARGS[@]}")
-    local rc=0
+    local -a args=(-vs "${IGNORE_ARGS[@]}") shard_args=()
+    local rc=0 arg
     if (( PACK_SHARDS > 1 )); then
         echo "Running prod tests as $PACK_SHARDS packed shards of $GPUS_PER_NODE GPUs."
         run_sharded "$GPUS_PER_NODE" "$PACK_SHARDS" "${args[@]}" \
@@ -543,9 +703,18 @@ run_prod_tests() {
         return
     fi
     if [[ "$PACK_SINGLE_RANK" == true ]]; then
-        echo "Running single_rank prod tests as $NODE_GPUS one-GPU shards."
-        run_sharded 1 "$NODE_GPUS" "${args[@]}" \
-            -m "not experimental and single_rank and ${MARKER_ARG}" "$@" || return
+        # Testmon selects node ids at GPUS_PER_NODE ranks, and pytest fails on an explicit id
+        # that one rank does not collect (a parametrization can depend on the world size). Of
+        # the node ids, the shards therefore get only the single_rank ones.
+        for arg; do
+            [[ "$arg" == *::* && -z "${UNIT_SINGLE_RANK[$arg]:-}" ]] || shard_args+=("$arg")
+        done
+        # Without a target (an argument beyond MAIN_ARGS) pytest would collect the whole tree.
+        if (( ${#shard_args[@]} > ${#MAIN_ARGS[@]} )); then
+            echo "Running single_rank prod tests as $NODE_GPUS one-GPU shards."
+            run_sharded 1 "$NODE_GPUS" "${args[@]}" \
+                -m "not experimental and single_rank and ${MARKER_ARG}" "${shard_args[@]}" || return
+        fi
         args+=(-m "not experimental and not single_rank and ${MARKER_ARG}")
     else
         args+=(-m "not experimental and ${MARKER_ARG}")
@@ -604,10 +773,32 @@ run_bucket() {
     run_profiled_command "$phase" "$mode" "$append" "$@"
 }
 
+# start_bucket_shard_records: give the pytest processes of a bucket shard's full or baseline
+# run a fresh directory to record how many tests each kept (conftest.py, shard_selection.py).
+start_bucket_shard_records() {
+    UNIT_TEST_BUCKET_SHARD_RECORDS=
+    [[ -z "${UNIT_TEST_BUCKET_SHARD:-}" ]] || UNIT_TEST_BUCKET_SHARD_RECORDS=$(mktemp -d)
+    export UNIT_TEST_BUCKET_SHARD_RECORDS
+}
+
+# check_bucket_shard_ran: fail a bucket shard's full or baseline run in which no launch kept a
+# test. conftest.py runs pytest's "no tests collected" as a success, so a shard whose bucket
+# has fewer tests than shards, or none that hash to it, would otherwise pass silently. A
+# Testmon selection may legitimately be empty, so selective runs are not checked.
+check_bucket_shard_ran() {
+    [[ -n "${UNIT_TEST_BUCKET_SHARD:-}" ]] || return 0
+    if ! grep -qsvx 0 "${UNIT_TEST_BUCKET_SHARD_RECORDS:?}"/*; then
+        echo "Error: shard $UNIT_TEST_BUCKET_SHARD of $BUCKET ran no tests;" \
+            "lower the bucket's shards in its recipe." >&2
+        return 1
+    fi
+}
+
 run_full_tests() {
     UNIT_RESULTS_MODE=full
     local phase
     local -a launch
+    start_bucket_shard_records
     UNIT_TARGETS=("$(echo "$BUCKET" | sed 's|/\*\*/\*\.py$||')")
     for i in $(seq $UNIT_TEST_REPEAT); do
         for phase in prod experimental; do
@@ -624,6 +815,7 @@ run_full_tests() {
     done
 
     coverage combine -q
+    check_bucket_shard_ran
 }
 
 write_testmon_summary() {
@@ -635,7 +827,7 @@ write_testmon_summary() {
         echo "### Unit Testmon"
         echo
         echo "- Mode: \`$UNIT_TESTMON_MODE\`"
-        echo "- Bucket: \`$BUCKET\`"
+        echo "- Bucket: \`$BUCKET\`${UNIT_TEST_BUCKET_SHARD:+ (shard $UNIT_TEST_BUCKET_SHARD)}"
         echo "- Result: $result"
         if [[ -n "$selected_count" ]]; then
             echo "- Selected pytest targets across phases: \`$selected_count\`"
@@ -673,6 +865,7 @@ run_baseline_tests() {
     rm -rf -- "$cache_root/prod" "$cache_root/experimental" "$cache_root/.testmon-work"
     rm -f -- "$cache_root/summary.md"
     mkdir -p "$cache_root"
+    start_bucket_shard_records
 
     # Testmon pauses an outer `coverage run` tracer, so collect production
     # coverage through pytest-cov, which Testmon forwards recorded lines to.
@@ -685,6 +878,7 @@ run_baseline_tests() {
     if compgen -G '.coverage.unit_tests*' > /dev/null; then
         coverage combine -q
     fi
+    check_bucket_shard_ran
     write_testmon_summary "baseline produced"
 }
 
@@ -723,7 +917,9 @@ run_selected_phase() {
     local -a selected_tests=() launch
 
     while IFS= read -r nodeid; do
-        [[ -n "$nodeid" ]] && selected_tests+=("$nodeid")
+        # The selector appends " single_rank" to the node ids of tests with that marker.
+        [[ "$nodeid" != *" single_rank" ]] || UNIT_SINGLE_RANK["${nodeid% single_rank}"]=1
+        [[ -n "$nodeid" ]] && selected_tests+=("${nodeid% single_rank}")
     done < "$selection_file"
     if [[ "${#selected_tests[@]}" -eq 0 ]]; then
         echo "Testmon selected no $phase tests."
@@ -768,8 +964,8 @@ run_enforced_tests() {
         # Consume the CPU decision without running selection again on GPU.
         if ! uv run --no-sync python tests/unit_tests/testmon_selector.py prepare \
                 --plan "$UNIT_TESTMON_CACHE_DIR/plan.json" --cache-dir "$UNIT_TESTMON_CACHE_DIR" \
-                --bucket "$BUCKET" --platform "dgx_$PLATFORM" \
-                --source-sha "$(git rev-parse HEAD)"; then
+                --bucket "$BUCKET" ${UNIT_TEST_BUCKET_SHARD:+--shard "$UNIT_TEST_BUCKET_SHARD"} \
+                --platform "dgx_$PLATFORM" --source-sha "$(git rev-parse HEAD)"; then
             write_testmon_summary "CPU selection plan is unavailable or invalid"
             return 1
         fi
@@ -811,6 +1007,11 @@ data.write()
     coverage combine -q
     write_testmon_summary "selective tests passed" "$((prod_count + experimental_count))" "$mandatory_count"
 }
+
+if [[ "$SCOPE" == "unit-tests-large" ]]; then
+    run_large_tests
+    exit
+fi
 
 pack_plan "$(echo "$BUCKET" | sed 's|/\*\*/\*\.py$||')"
 

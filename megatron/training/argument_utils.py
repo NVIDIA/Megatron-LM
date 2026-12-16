@@ -56,6 +56,7 @@ from megatron.training.config import (
     ValidationConfig,
 )
 from megatron.training.config.dataset_config import dataset_type_from_family
+from megatron.training.config.optimizer_config import parse_optimizer_config_overrides
 from megatron.training.datasets.sft_dataset import SFTDatasetConfig
 from megatron.training.models import (
     BertModelConfig,
@@ -66,7 +67,7 @@ from megatron.training.models import (
     ModelConfig,
     T5ModelConfig,
 )
-from megatron.training.utils import warn_rank_0
+from megatron.training.utils import is_hybrid_model, warn_rank_0
 
 # TODO: support arg renames
 
@@ -835,11 +836,7 @@ def model_config_from_args(
     keep the shared field mapping below independent of individual model families.
     """
     if model_config_cls is None:
-        model_config_cls = (
-            HybridModelConfig
-            if getattr(args, "hybrid_layer_pattern", None) is not None
-            else GPTModelConfig
-        )
+        model_config_cls = HybridModelConfig if is_hybrid_model(args) else GPTModelConfig
     if issubclass(model_config_cls, GPTModelConfig):
         return gpt_config_from_args(args, model_config_cls=model_config_cls)
     if issubclass(model_config_cls, HybridModelConfig):
@@ -1260,6 +1257,7 @@ def pretrain_cfg_container_from_args(
         rerunsm_kwargs["rerun_mode"] = "report_determinism_stats"
 
     optim_cfg = _default_config_from_args(OptimizerConfig, args)
+    override_spec = getattr(args, "optimizer_config_overrides", None)
     ddp_config = get_megatron_ddp_config(args, use_torch_fsdp2=getattr(args, "use_torch_fsdp2", False))
 
     training = _default_config_from_args(TrainingConfig, args)
@@ -1271,6 +1269,12 @@ def pretrain_cfg_container_from_args(
         validation=_default_config_from_args(ValidationConfig, args),
         model=model_cfg,
         optimizer=optim_cfg,
+        optimizer_config_overrides=(
+            parse_optimizer_config_overrides(override_spec) if override_spec is not None else None
+        ),
+        optimizer_config_overrides_mode=(
+            getattr(args, "optimizer_config_overrides_mode", None) or "extend"
+        ),
         scheduler=_default_config_from_args(SchedulerConfig, args),
         data=data_cfg,
         ddp=ddp_config,
@@ -1315,8 +1319,7 @@ def inference_cfg_container_from_args(
     Args:
         args: Parsed and validated argparse namespace (e.g. from ``parse_and_validate_args``).
         model_cfg: Optional pre-built model config. If None, a model config is constructed from
-            ``args`` (a HybridModelConfig when ``--hybrid-layer-pattern`` is set, otherwise a
-            GPTModelConfig).
+            ``args`` (a HybridModelConfig for a hybrid launch, otherwise a GPTModelConfig).
         build_model_config: If False, leave model_cfg=None until the caller resolves
             its model inputs. Application-specific families pass model_cfg explicitly.
     """

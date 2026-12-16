@@ -43,14 +43,18 @@ Feel free to message or comment `@NVIDIA/mcore-oncall` to help accelerate your m
 
 All PRs start as **draft**. If you open a non-draft PR, it will be automatically converted to draft.
 
+To start CI, comment `/ci <sha>` with the PR's current head commit; every new commit needs a new
+`/ci <sha>`. You never need `/ok to test`. If you don't have write access, ask a maintainer to
+post `/ci <sha>` for you. See [How to Submit a PR](https://github.com/NVIDIA/Megatron-LM/blob/main/docs/developer/submit.md).
+
 #### Step 1: Mark PR as "Ready for Review"
 
 1. If you're outside `mcore-engineers`, you're automatically exempt from Autobot approval.
    Click **Ready for review** when you want engineering feedback.
-2. If you're a team member, request Autobot approval in draft with `/review-approve`
-   (findings-only follow-up) or `/review-approve reset=true` (full review).
+2. If you're a team member, request Autobot approval in draft with `/review-approve <sha>`
+   (findings-only follow-up) or `/review-approve <sha> reset=true` (full review).
    Mark the PR ready once Autobot approves the latest commit or you have added
-   `skip-bot-approval`. Without either, automation will return your PR to draft.
+   the `skip-bot-approval` label. Without either, automation will return your PR to draft.
 3. Review groups are requested based on your changes.
    - Some PRs may jump straight to step 2. This is determined by `.github/CODEOWNERS`.
 

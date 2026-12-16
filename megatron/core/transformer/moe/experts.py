@@ -869,15 +869,13 @@ class TEGroupedMLP(MegatronModule):
 
     @staticmethod
     def _ensure_main_grad(linear_module: torch.nn.Module) -> None:
-        """Expose FSDP main_grad buffers required by TE fused wgrad accumulation."""
+        """Expose FSDP main_grad buffers without changing the owner's accumulation policy."""
         if not getattr(linear_module, "fuse_wgrad_accumulation", False):
             return
         for param in linear_module.parameters(recurse=False):
             get_main_grad = getattr(param, "get_main_grad", None)
             if get_main_grad is not None and getattr(param, "main_grad", None) is None:
                 param.main_grad = get_main_grad()
-            if hasattr(param, "overwrite_main_grad"):
-                param.overwrite_main_grad = True
 
     def _ensure_main_grad_for_fused_impl(self) -> None:
         """Expose wrapper parameter main_grad buffers before TE fused ops run."""
@@ -1003,6 +1001,28 @@ class TEGroupedMLP(MegatronModule):
                 and not is_grouped_tensor(permuted_local_hidden_states)
                 else []
             )
+            post_probs = None
+            if self.config.deterministic_mode:
+                if output_buffer is not None:
+                    raise RuntimeError(
+                        "deterministic operation-fuser grouped MLP does not support NCCL-EP "
+                        "zero-copy output buffers: probability scaling changes the output storage."
+                    )
+                # moe_combine_bwd_dtype is the wire dtype of the gradient that the NCCL-EP combine
+                # all-to-all sends back in backward. With 'mxfp8' that gradient reaches FC2
+                # already quantized, so no autograd op may sit between FC2 and the combine.
+                if self.config.moe_combine_bwd_dtype != "bf16":
+                    raise RuntimeError(
+                        "deterministic operation-fuser grouped MLP requires "
+                        "moe_combine_bwd_dtype='bf16': FC2 consumes the quantized combine "
+                        "gradient as-is, so probability scaling cannot run after FC2."
+                    )
+                # TE's fused scaled-activation dprob uses atomics. Applying the probabilities
+                # after FC2 gives an ordinary torch reduction. FC2 scales its bias by the same
+                # probabilities, so with unit scales the output is still p * (FC2(act) + bias).
+                # Whether the FC2 bias gradient is deterministic is left to TE to enforce.
+                post_probs = permuted_probs
+                permuted_probs = torch.ones_like(permuted_probs)
             with stash_context, quant_context:
                 # NCCL-EP zero-copy: route the fc2 output (fwd combine reads it one-sided) and the
                 # fc1 dgrad (bwd dispatch scatters it one-sided) into caller-provided symm buffers.
@@ -1025,6 +1045,8 @@ class TEGroupedMLP(MegatronModule):
                     *fc2_extra_inputs,  # FC2 splits and, for bias, its per-token scale
                     **({"op_kwargs": op_kwargs} if op_kwargs else {}),
                 )
+                if post_probs is not None:
+                    output = (output * post_probs.unsqueeze(-1).float()).to(output.dtype)
         output = fused_group_mlp_manager.group_offload(
             output, forced_released_tensors=forced_released_tensors
         )
@@ -1477,8 +1499,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
             and self._activation_clamp_scale is not None
         ):
+            routed = (
+                self._uses_mxfp8_weights and self.config.inference_flashinfer_backend != "cutlass"
+            )
             self._flashinfer_clamp_limit = torch.full(
-                (1,), self._activation_clamp_scale, dtype=torch.float32, device=device
+                (self.num_local_experts if routed else 1,),
+                self._activation_clamp_scale,
+                dtype=torch.float32,
+                device=device,
             )
 
     def _resolve_flashinfer_activation_type(self):
@@ -1603,7 +1631,9 @@ class InferenceGroupedMLP(TEGroupedMLP):
         use_flashinfer = (
             self.inference_grouped_gemm_backend == InferenceGroupedGemmBackend.FLASHINFER
         )
-        use_flashinfer_cutlass = use_flashinfer and self._activation_clamp_scale is not None
+        use_flashinfer_cutlass = (
+            use_flashinfer and self.config.inference_flashinfer_backend == "cutlass"
+        )
         backend = resolve_mxfp8_backend(self.inference_grouped_gemm_backend)
         if use_flashinfer_cutlass:
             require_flashinfer_cutlass_mxfp8()
@@ -1790,13 +1820,14 @@ class InferenceGroupedMLP(TEGroupedMLP):
                 for tensor in tensors:
                     if tensor.is_cuda:
                         tensor.record_stream(torch.cuda.current_stream(tensor.device))
-        self._build_flashinfer_clamp_limit(self.linear_fc1.weight0.device)
+        weight_device = self.linear_fc1.weight0.device
         if InferenceGroupedMLP._expert_weights_use_mxfp8(self):
             self._build_concatenated_mxfp8_weights()
         else:
             self._build_concatenated_weights()
             if self._nvfp4_recipe is not None:
                 self._build_flashinfer_nvfp4_weights()
+        self._build_flashinfer_clamp_limit(weight_device)
         self._concatenated_weights_built = True
 
     def _flashinfer_forward(self, hidden_states, routing_map, probs):
@@ -1842,6 +1873,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
                     out=out,
                     token_capacity=self._flashinfer_mxfp8_token_capacity,
                     use_bounded_rows=InferenceMode.use_bounded_mxfp8_rows(),
+                    activation_clamp_limit=self._flashinfer_clamp_limit,
                 )
             return output, None
         if self._nvfp4_weights is not None:
