@@ -712,6 +712,8 @@ class OptimizerConfig:
                 "dsa_indexer_clip_grad": self.dsa_indexer_clip_grad is not None,
                 "fp16 (loss scaling)": self.fp16,
                 "loss_scale": self.loss_scale is not None,
+                # The flat kernel writes the 16-bit params with round-to-nearest-even.
+                "main_params_rounding='stochastic'": self.main_params_rounding == 'stochastic',
             }
             enabled = [name for name, value in unsupported.items() if value]
             if enabled:

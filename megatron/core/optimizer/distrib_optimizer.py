@@ -1015,6 +1015,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             "separate DSA indexer clipping (dsa_indexer_clip_grad)": (
                 self.config.dsa_indexer_clip_grad is not None
             ),
+            "stochastic main-param rounding": self.config.main_params_rounding == 'stochastic',
         }
         enabled = [name for name, value in unsupported.items() if value]
         if enabled:
@@ -1246,10 +1247,31 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self._flat_adam_grad_scale = None
         self._flat_adam_clipped = True
 
+    @torch.no_grad()
+    def _move_flat_bucket_adam_state(self, device: torch.device):
+        """Move the flat main-param and moment buffers to ``device`` and rebind their views."""
+        for flat_bucket in self._flat_adam_buckets:
+            flat_bucket.main_param = flat_bucket.main_param.to(device)
+            flat_bucket.exp_avg = flat_bucket.exp_avg.to(device)
+            flat_bucket.exp_avg_sq = flat_bucket.exp_avg_sq.to(device)
+            for main_param, start, end in flat_bucket.main_params:
+                main_param.data = flat_bucket.main_param[start:end].view(main_param.shape)
+                state = self.optimizer.state[main_param]
+                state["exp_avg"] = flat_bucket.exp_avg[start:end].view(main_param.shape)
+                state["exp_avg_sq"] = flat_bucket.exp_avg_sq[start:end].view(main_param.shape)
+
+    def offload_to_cpu(self):
+        if not self._use_flat_bucket_adam:
+            return super().offload_to_cpu()
+        # The flat buffers own the storage of the main params and moments, so they are moved as
+        # a whole; moving the per-param views would leave the GPU buffers allocated.
+        self._move_flat_bucket_adam_state(torch.device("cpu"))
+        torch.cuda.empty_cache()
+
     def restore_from_cpu(self):
-        super().restore_from_cpu()
-        # Main params and moments were moved to new storage; rebind them before the next step.
-        self._flat_adam_state_dirty = True
+        if not self._use_flat_bucket_adam:
+            return super().restore_from_cpu()
+        self._move_flat_bucket_adam_state(torch.device("cuda", torch.cuda.current_device()))
 
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
