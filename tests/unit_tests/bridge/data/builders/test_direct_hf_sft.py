@@ -253,7 +253,6 @@ def test_direct_hf_batch_width(
     expected,
 ):
     from megatron.training.datasets import providers
-    from megatron.training.forward_steps import llm_step, vlm_step
 
     data = tokenized_direct_hf_data
     config = data.dataset
@@ -266,11 +265,12 @@ def test_direct_hf_batch_width(
     monkeypatch.setattr(providers.mpu, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(providers, "is_dataset_built_on_rank", lambda **kw: True)
 
-    step = vlm_step.forward_step if vlm else llm_step.forward_step
-    provider = providers.bind_recipe_dataset_provider(
-        get_dataset_provider(config), type(config), data, step
+    train, _, _ = providers.call_dataset_provider(
+        [4, 0, 0],
+        provider=get_dataset_provider(config),
+        data_config=data,
+        built_on_rank=providers.is_vlm_dataset_rank if vlm else providers.is_dataset_built_on_rank,
     )
-    train, _, _ = provider([4, 0, 0])
     for words, width in zip((1, 130), expected):
         rows = [dict(train[i], completion=" ".join(["answer"] * words)) for i in range(4)]
         batch = train.collate_fn(rows)
@@ -283,7 +283,7 @@ def test_direct_hf_batch_width(
 @pytest.mark.parametrize("tp,expected_width", [(1, 4096), (2, 128)])
 def test_direct_hf_expert_tp_batch_width(tokenized_direct_hf_data, run_config, tp, expected_width):
     from megatron.core import parallel_state as mpu
-    from megatron.training.datasets.providers import bind_recipe_dataset_provider
+    from megatron.training.datasets.providers import call_dataset_provider, is_vlm_dataset_rank
     from megatron.training.forward_steps import vlm_step
     from tests.unit_tests.test_utilities import Utils
 
@@ -297,10 +297,12 @@ def test_direct_hf_expert_tp_batch_width(tokenized_direct_hf_data, run_config, t
         transformer.expert_tensor_parallel_size = 2
         transformer.num_moe_experts = 4
         transformer.moe_token_dispatcher_type = "allgather"
-        provider = bind_recipe_dataset_provider(
-            get_dataset_provider(data.dataset), type(data.dataset), data, vlm_step.forward_step
+        train, _, _ = call_dataset_provider(
+            [4, 0, 0],
+            provider=get_dataset_provider(data.dataset),
+            data_config=data,
+            built_on_rank=is_vlm_dataset_rank,
         )
-        train, _, _ = provider([4, 0, 0])
         expert_group = mpu.get_expert_tensor_parallel_group()
         iterator = None
         if train is not None:

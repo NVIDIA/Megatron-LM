@@ -15,7 +15,6 @@ from megatron.training import api, global_vars
 from megatron.training.config import DataConfig, DataloaderConfig
 from megatron.training.config.training_config import TokenizerConfig
 from megatron.training.datasets.data_samplers import build_pretraining_data_loader
-from megatron.training.datasets.providers import bind_recipe_dataset_provider
 from megatron.training.forward_steps import llm_step, vlm_step
 from megatron.training.vocab_utils import build_tokenizer_and_pad_vocab_size
 from tests.unit_tests.test_utilities import Utils
@@ -76,9 +75,7 @@ def test_pretrain_selects_tp_readers_for_each_pipeline_stage(
     monkeypatch.setattr(
         api,
         "pretrain_loop",
-        lambda config, provider, model_type, step, **kw: providers.append(
-            bind_recipe_dataset_provider(provider, type(config.data.dataset), config.data, step)
-        ),
+        lambda config, provider, model_type, step, **kw: providers.append(provider),
     )
 
     # pretrain registers the run config itself.

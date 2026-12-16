@@ -1491,7 +1491,6 @@ def pretrain(
     _STARTUP_TIMESTAMPS['pretrain_entry'] = time.time()
 
     cfg_container.validate()
-    original_dataset_type = type(cfg_container.data.dataset)
 
     callback_manager = normalize_callbacks(callbacks)
 
@@ -1836,14 +1835,6 @@ def pretrain(
     callback_manager.callback_context.optimizer = optimizer
     callback_manager.callback_context.scheduler = opt_param_scheduler
     callback_manager.trigger("on_data_init_start")
-    from megatron.training.datasets.providers import bind_recipe_dataset_provider
-
-    train_valid_test_dataset_provider = bind_recipe_dataset_provider(
-        train_valid_test_dataset_provider,
-        original_dataset_type,
-        cfg_container.data,
-        forward_step_func,
-    )
 
     # Dataloader state is restored with the same groups it is saved with (see save_checkpoint).
     dataloader_state_groups = _dataloader_state_groups(model)

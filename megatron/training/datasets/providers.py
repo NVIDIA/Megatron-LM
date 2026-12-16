@@ -19,12 +19,7 @@ from typing import Any, Callable, Optional
 from megatron.core import mpu
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
-from megatron.training.datasets.base import (
-    DATASET_PROVIDERS,
-    CustomDatasetConfig,
-    DatasetBuildContext,
-    get_dataset_provider,
-)
+from megatron.training.datasets.base import DatasetBuildContext
 
 
 def is_dataset_built_on_rank_explicit(
@@ -119,7 +114,7 @@ def build_gpt_datasets(
     return train_ds, valid_ds, test_ds
 
 
-def _is_vlm_dataset_rank(*, vp_stage: int | None = None, is_packed_sequence: bool = False) -> bool:
+def is_vlm_dataset_rank(*, vp_stage: int | None = None, is_packed_sequence: bool = False) -> bool:
     """Every pipeline stage needs visual metadata; one TP rank reads it."""
     return mpu.get_tensor_model_parallel_rank() == 0
 
@@ -131,27 +126,6 @@ def uses_vlm_batch_reader(forward_step):
     while isinstance(forward_step, partial):
         forward_step = forward_step.func
     return forward_step is vlm_step
-
-
-def bind_recipe_dataset_provider(provider, selected_type, data_config, forward_step):
-    """Bind registered recipe providers; low-level callers supply their own ready-to-call provider."""
-    if provider is not build_gpt_datasets and not (
-        issubclass(selected_type, CustomDatasetConfig) and provider in DATASET_PROVIDERS.values()
-    ):
-        return provider
-
-    built_on_rank = _is_vlm_dataset_rank if uses_vlm_batch_reader(forward_step) else is_dataset_built_on_rank
-    dataset = data_config.dataset
-    if type(dataset) is not selected_type:
-        if isinstance(dataset, CustomDatasetConfig):
-            provider = get_dataset_provider(dataset)
-        else:
-            provider = build_gpt_datasets
-    if provider is not build_gpt_datasets:
-        provider = partial(call_dataset_provider, provider=provider)
-    provider = partial(provider, data_config=data_config, built_on_rank=built_on_rank)
-    provider.is_distributed = True
-    return provider
 
 
 def call_dataset_provider(
@@ -170,7 +144,7 @@ def call_dataset_provider(
     dataset = data_config.dataset
     external_loader = data_config.dataloader.dataloader_type == "external"
     requires_fixed_sequence_length = True
-    if built_on_rank is _is_vlm_dataset_rank and not external_loader:
+    if built_on_rank is is_vlm_dataset_rank and not external_loader:
         # vlm_step broadcasts the actual tensor shapes before the payloads.
         transformer = get_run_config().model.transformer
         requires_fixed_sequence_length = (
@@ -198,7 +172,7 @@ def call_dataset_provider(
     if external_loader:
         # External providers may prepare sources collectively. Only TP readers keep
         # their VLM loader; other forward steps retain the provider's own rank layout.
-        if built_on_rank is _is_vlm_dataset_rank and not built_on_rank():
+        if built_on_rank is is_vlm_dataset_rank and not built_on_rank():
             return None, None, None
         return datasets
     if not built_on_rank(vp_stage=vp_stage, is_packed_sequence=data_config.has_cu_seqlens()):

@@ -29,7 +29,7 @@ from megatron.training.config import (
     TokenizerConfig,
 )
 from megatron.training.datasets import data_samplers
-from megatron.training.datasets.providers import bind_recipe_dataset_provider, call_dataset_provider
+from megatron.training.datasets.providers import call_dataset_provider
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import GPTModelConfig
 
@@ -252,14 +252,13 @@ def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monke
     assert len(train[0]["input_ids"]) <= 17
 
 
-def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, run_config):
-    from unittest.mock import patch
-
-    from megatron.bridge.data.builders.gpt_sft import gpt_sft_train_valid_test_datasets_provider
+def test_recipe_passes_registered_provider(monkeypatch, run_config):
     from megatron.training import api, global_vars
-    from megatron.training.datasets import providers
 
-    config = GPTSFTDatasetConfig(dataset_root="/unused", seq_length=16)
+    class RecipeVariant(GPTSFTDatasetConfig):
+        pass
+
+    config = RecipeVariant(dataset_root="/unused", seq_length=16)
     run_config.data = DataConfig(dataset=config)
     run_config.model.transformer.max_seq_length_per_sample = 16
     run_config.train.micro_batch_size = 1
@@ -270,31 +269,21 @@ def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, r
     monkeypatch.setattr(global_vars, "get_tokenizer", object)
     monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
 
-    class Replacement(MockGPTSFTDatasetConfig):
-        pass
-
-    class RecipeVariant(Replacement):
-        pass
-
     expected = SimpleNamespace()
 
-    def replacement_provider(counts, dataset, *, native_context):
+    def mock_provider(counts, dataset, *, native_context):
         assert counts == [8, 0, 0]
-        assert isinstance(dataset, Replacement)
+        assert dataset is config
         return expected, None, None
 
-    monkeypatch.setitem(DATASET_PROVIDERS, Replacement, replacement_provider)
+    monkeypatch.setitem(DATASET_PROVIDERS, GPTSFTDatasetConfig, mock_provider)
 
     def pretrain_loop(cfg, provider, _model_type, forward_step, **kwargs):
-        assert provider is gpt_sft_train_valid_test_datasets_provider
-        cfg.data.dataset = RecipeVariant(seq_length=16, vocab_size=128)
-        with patch.object(providers, "get_dataset_provider", wraps=get_dataset_provider) as lookup:
-            build = bind_recipe_dataset_provider(provider, type(config), cfg.data, forward_step)
-            for stage in (0, 1):
-                train, _, _ = build([8, 0, 0], vp_stage=stage)
-                assert train is expected
-                assert train.index_split == Split.train
-            lookup.assert_called_once_with(cfg.data.dataset)
+        assert provider.is_distributed
+        for stage in (0, 1):
+            train, _, _ = provider([8, 0, 0], vp_stage=stage)
+            assert train is expected
+            assert train.index_split == Split.train
 
     monkeypatch.setattr(api, "pretrain_loop", pretrain_loop)
     api.pretrain(run_config, lambda *args: None)
@@ -452,11 +441,7 @@ def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, run_config, kind)
     )
     callbacks = []
     monkeypatch.setattr(
-        api,
-        "pretrain_loop",
-        lambda cfg, provider, *a, **kw: callbacks.append(
-            bind_recipe_dataset_provider(provider, type(config), cfg.data, a[1])
-        ),
+        api, "pretrain_loop", lambda cfg, provider, *a, **kw: callbacks.append(provider)
     )
     api.pretrain(run_config, lambda *args: None)
     (provider,) = callbacks
