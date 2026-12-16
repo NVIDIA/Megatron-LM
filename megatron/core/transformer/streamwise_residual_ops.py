@@ -32,6 +32,8 @@ try:
     import triton
     import triton.language as tl
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     HAVE_STREAMWISE_TRITON = True
 except ImportError:
     HAVE_STREAMWISE_TRITON = False
@@ -74,7 +76,8 @@ def _streamwise_block_config(batch: int, stream_width: int) -> tuple[int, int, i
     if stream_width >= 512:
         return 32, 256, 4
     block_batch = 64 if batch >= 4096 else 32
-    return block_batch, min(128, stream_width), 4
+    # Triton arange extents must be powers of two, including widths such as 96.
+    return block_batch, min(128, 1 << (stream_width - 1).bit_length()), 4
 
 
 def _streamwise_backward_block_config(batch: int, stream_width: int) -> tuple[int, int, int]:
@@ -231,8 +234,11 @@ if HAVE_STREAMWISE_TRITON:
         NUM_STREAMS: tl.constexpr,
         BLOCK_BATCH: tl.constexpr,
         BLOCK_WIDTH: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ) -> None:
         """Read full-width streams while forming sigmoid factors in registers."""
+        if USE_PDL:
+            gdc_wait()
 
         pid_batch = tl.program_id(0)
         pid_width = tl.program_id(1)
@@ -313,8 +319,11 @@ if HAVE_STREAMWISE_TRITON:
         BLOCK_BATCH: tl.constexpr,
         BLOCK_WIDTH: tl.constexpr,
         HAS_RETENTION: tl.constexpr,
+        USE_PDL: tl.constexpr = False,
     ) -> None:
         """Write one update to every stream with optional learned retained carry."""
+        if USE_PDL:
+            gdc_wait()
 
         pid_batch = tl.program_id(0)
         pid_width = tl.program_id(1)
@@ -610,6 +619,7 @@ def _streamwise_sigmoid_read_triton(
         block_batch,
         block_width,
         num_warps=num_warps,
+        **pdl_kwargs(),
     )
     return _unflatten_leading(output, leading)
 
@@ -679,6 +689,7 @@ def _streamwise_sigmoid_write_triton(
         block_width,
         retention_logits is not None,
         num_warps=num_warps,
+        **pdl_kwargs(),
     )
     return _unflatten_leading(output, leading)
 

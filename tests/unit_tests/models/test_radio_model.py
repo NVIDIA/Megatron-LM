@@ -836,4 +836,8 @@ class TestApplyTemporalGrouping:
         torch.testing.assert_close(grouped_packed.cu_seqlens_q, expected_cumulative)
         torch.testing.assert_close(grouped_packed.cu_seqlens_kv, expected_cumulative)
         assert grouped_packed.max_seqlen_q == grouped_packed.max_seqlen_kv == 8
+        # Host ints, as TE's attention (and FA4's host-side planning) takes them.
+        assert (
+            type(grouped_packed.max_seqlen_q) is int and type(grouped_packed.max_seqlen_kv) is int
+        )
         assert grouped_packed.qkv_format == packed.qkv_format
