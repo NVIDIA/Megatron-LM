@@ -627,13 +627,14 @@ class TestDeepSeekV41ToyConversion:
             assert _relative_max_diff(recomputed[name].float(), gradient.float()) < 1e-3, name
 
     @staticmethod
-    def _toy_model(bridge, quantized: bool, recompute: str | None = None):
+    def _toy_model(bridge, quantized: bool, recompute: str | None = None, fp8_param: bool = False):
         config = bridge.get_model_config()
         config.gradient_accumulation_fusion = False
         config.dsa_indexer_loss_coeff = 0.5
         if quantized:
             config.fp8, config.fp8_recipe = "e4m3", "mxfp8"
             config.moe_router_padding_for_quantization = True
+            config.fp8_param = fp8_param
         if recompute == "full":
             config.recompute_granularity, config.recompute_method = "full", "uniform"
             config.recompute_num_layers = 3
@@ -669,22 +670,28 @@ class TestDeepSeekV41ToyConversion:
         assert uncalled_parameter_owners(model, lambda: self._step(model)) == []
 
     @pytest.mark.launch_on_gb200
-    def test_mxfp8_quantizes_the_attention_projections(self, tmp_path_dist_ckpt, monkeypatch):
+    @pytest.mark.parametrize("fp8_param", [False, True], ids=["bf16-weights", "fp8-weights"])
+    def test_mxfp8_quantizes_the_attention_projections(
+        self, tmp_path_dist_ckpt, monkeypatch, fp8_param
+    ):
         """MXFP8 runs the model near its BF16 results, and one attention layer much nearer.
 
         Over the whole toy model the quantization noise also flips expert routes, so only the
         direction of the logits is compared. A Full attention layer on its own has nothing
-        discrete to flip here (it selects every compressed position).
+        discrete to flip here (it selects every compressed position). With ``fp8_param`` the
+        imported weights are quantized once, into MXFP8 parameters.
         """
         if torch.cuda.get_device_capability()[0] < 10:
             pytest.skip("MXFP8 needs a Blackwell GPU")
         monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", None)
-        with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_mxfp8") as directory:
+        name = f"deepseek_v41_mxfp8_{int(fp8_param)}"
+        with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
             if torch.distributed.get_rank() == 0:
                 _toy_checkpoint(directory)
             torch.distributed.barrier()
             bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
-            plain, quantized = self._toy_model(bridge, False), self._toy_model(bridge, True)
+            plain = self._toy_model(bridge, False)
+            quantized = self._toy_model(bridge, True, fp8_param=fp8_param)
         expected, _ = self._step(plain)
         logits, gradients = self._step(quantized)
         assert torch.isfinite(logits).all() and torch.isfinite(gradients).all()
@@ -1063,6 +1070,33 @@ class TestDeepSeekV41ToyConversion:
             assert torch.equal(
                 tensor.contiguous().view(torch.uint8), source[name].contiguous().view(torch.uint8)
             ), name
+
+    @pytest.mark.launch_on_gb200
+    def test_fp8_parameters_export_as_they_were_quantized(self, tmp_path_dist_ckpt):
+        """A model that keeps MXFP8 weights exports every tensor, the quantized ones rounded."""
+        if torch.cuda.get_device_capability()[0] < 10:
+            pytest.skip("MXFP8 needs a Blackwell GPU")
+        with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_fp8_param_export") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory)
+            torch.distributed.barrier()
+            source = load_file(directory / "checkpoint" / "model.safetensors")
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            config = bridge.get_model_config()
+            config.gradient_accumulation_fusion = False
+            config.fp8, config.fp8_recipe, config.fp8_param = "e4m3", "mxfp8", True
+            config.moe_router_padding_for_quantization = True
+            models = bridge.get_model(config, wrap_with_ddp=False, mixed_precision_wrapper=None)
+            exported = dict(bridge.export_hf_weights(models, cpu=True, show_progress=False))
+
+        assert set(exported) == set(source)
+        rounded = 0
+        for name, tensor in exported.items():
+            difference = (tensor.float() - source[name].float()).norm()
+            # E4M3 keeps three mantissa bits.
+            assert difference <= 0.1 * source[name].float().norm(), name
+            rounded += difference > 1e-3 * source[name].float().norm()
+        assert rounded > 50
 
     def test_frozen_engram_tables_export_the_source_tensor(self, tmp_path_dist_ckpt):
         with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_frozen_engram") as directory:

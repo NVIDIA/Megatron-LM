@@ -5,6 +5,7 @@
 import json
 import math
 
+import pytest
 import torch
 
 from megatron.bridge.models import AutoBridge
@@ -24,15 +25,31 @@ from tests.unit_tests.test_utilities import Utils
 
 # Tokens per context-parallel rank: several sliding windows of the toy model.
 TOKENS_PER_RANK = 32
+# Parameters that stay in the model's dtype with FP8 weights, one per kind of layer. The indexer
+# gets its gradient from the supervision loss alone.
+TRAINED_PARTS = (
+    "self_attention.linear_o_group_proj",
+    "indexer.linear_weights_proj",
+    "engram.embedding",
+    "mlp.router",
+)
 
 
-def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch):
+@pytest.mark.parametrize(
+    "fp8_param",
+    [False, pytest.param(True, marks=pytest.mark.launch_on_gb200)],
+    ids=["bf16", "mxfp8-weights"],
+)
+def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, fp8_param):
     """Three optimizer steps on documents that the packing scheduler lays over the CP ranks.
 
     The loop wraps the model for data parallelism, feeds it the scheduler's contiguous slices
     and updates the weights: the Engram tables, and the indexer, which only its own supervision
-    loss trains, included.
+    loss trains, included. With ``fp8_param`` the model computes in MXFP8 on MXFP8 weights,
+    which the data-parallel wrapper gathers as such.
     """
+    if fp8_param and torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("MXFP8 needs a Blackwell GPU")
     # Isolate training services from neighboring tests; monkeypatch restores them.
     for name in vars(global_vars):
         if name.startswith("_GLOBAL_"):
@@ -46,7 +63,8 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch):
     cp_size = 2 if world_size % 2 == 0 else 1
     tokens = TOKENS_PER_RANK * cp_size
 
-    with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_training") as directory:
+    name = f"deepseek_v41_training_{int(fp8_param)}"
+    with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
         if rank == 0:
             _toy_checkpoint(directory)
         torch.distributed.barrier()
@@ -61,6 +79,11 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch):
         transformer.max_seq_length_per_sample = tokens
         transformer.calculate_per_token_loss = True
         transformer.dsa_indexer_loss_coeff = 0.1
+        if fp8_param:
+            transformer.fp8, transformer.fp8_recipe, transformer.fp8_param = "e4m3", "mxfp8", True
+            transformer.moe_router_padding_for_quantization = True
+            cfg.ddp.fp8_param_gather = True
+            cfg.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
         cfg.ddp.average_in_collective = False
         # The third step starts the parameter gathers of the second: none may be left pending.
         cfg.train.train_iters = 3
@@ -111,6 +134,7 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch):
             initial.update(
                 (name, parameter.detach().clone())
                 for name, parameter in context.model[0].named_parameters()
+                if any(part in name for part in TRAINED_PARTS)
             )
 
         def after_step(context):
@@ -125,8 +149,7 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch):
             assert len(losses) == 3
             assert all(math.isfinite(step["lm loss"]) and step["lm loss"] > 0 for step in losses)
             trained = dict(callbacks.callback_context.model[0].named_parameters())
-            # The indexer gets its gradient from the supervision loss alone.
-            for part in ("self_attention.linear_proj", "indexer.linear_wq_b", "engram", "experts"):
+            for part in TRAINED_PARTS:
                 names = [name for name in initial if part in name]
                 assert names, part
                 assert any(not torch.equal(initial[name], trained[name]) for name in names), part

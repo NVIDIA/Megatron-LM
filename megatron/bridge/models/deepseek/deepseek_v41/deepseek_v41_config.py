@@ -40,6 +40,9 @@ class DeepSeekV41TransformerConfig(TransformerConfig):
     indexer's query projection, the Engram projection and the MoE layers, as the DeepSeek-V4.1
     recipe does. The compressor, the indexer's key and weight projections, the grouped output
     projection, the hyper connections and the sparse attention itself stay in the model's dtype.
+    With ``fp8_param`` the quantized projections and experts keep their weights in MXFP8 instead
+    of the model's dtype: imported weights are quantized once, and an export returns them as
+    they were quantized.
     """
 
     q_lora_rank: int = 1280
@@ -256,11 +259,6 @@ class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
                 raise NotImplementedError(
                     "DeepSeek-V4.1 FP8 training is tested with fp8_recipe='mxfp8' only, not "
                     f"{self.fp8_recipe!r}."
-                )
-            if self.fp8_param:
-                raise NotImplementedError(
-                    "DeepSeek-V4.1 FP8 training keeps its parameters in the model's dtype; "
-                    "fp8_param is not supported yet."
                 )
         if self.enable_mhc_connections:
             raise ValueError(
