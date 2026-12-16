@@ -14,14 +14,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Callable
+from typing import Any
 
 from megatron.bridge.data.base import DatasetBuildContext, DatasetProvider
-from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
-from megatron.bridge.data.builders.energon import EnergonDatasetConfig
-from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
-from megatron.bridge.data.builders.mock_gpt_sft import MockGPTSFTDatasetConfig
-from megatron.bridge.data.builders.mock_vlm_sft import MockVLMSFTDatasetConfig
+from megatron.bridge.data.builders.direct_hf_sft import (
+    DirectHFSFTDatasetConfig,
+    direct_hf_sft_train_valid_test_datasets_provider,
+)
+from megatron.bridge.data.builders.energon import (
+    EnergonDatasetConfig,
+    energon_train_valid_test_datasets_provider,
+)
+from megatron.bridge.data.builders.gpt_sft import (
+    GPTSFTDatasetConfig,
+    gpt_sft_train_valid_test_datasets_provider,
+)
+from megatron.bridge.data.builders.mock_gpt_sft import (
+    MockGPTSFTDatasetConfig,
+    mock_gpt_sft_train_valid_test_datasets_provider,
+)
+from megatron.bridge.data.builders.mock_vlm_sft import (
+    MockVLMSFTDatasetConfig,
+    mock_vlm_sft_train_valid_test_datasets_provider,
+)
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.blended_megatron_dataset_config import BlendedMegatronDatasetConfig
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, MockGPTDataset
@@ -29,7 +44,8 @@ from megatron.core.datasets.gpt_fim_dataset import GPTFIMDataset, GPTFIMDatasetC
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase as MegatronTokenizer
-from megatron.training.datasets.base import find_dataset_provider
+from megatron.training.datasets.base import DATASET_PROVIDERS
+from megatron.training.datasets.base import get_dataset_provider as get_dataset_provider
 from megatron.training.utils import print_rank_0
 
 
@@ -90,52 +106,29 @@ def pretrain_train_valid_test_datasets_provider(
     return train_ds, valid_ds, test_ds
 
 
-def get_dataset_provider(
-    dataset_config: (
-        BlendedMegatronDatasetConfig
-        | GPTSFTDatasetConfig
-        | DirectHFSFTDatasetConfig
-        | EnergonDatasetConfig
-        | MockVLMSFTDatasetConfig
-        | MockGPTSFTDatasetConfig
-        | DatasetProvider
-    ),
-) -> Callable[..., Any]:
-    """Get the appropriate dataset provider function based on the config type.
+def _custom_dataset_provider(
+    train_val_test_num_samples: list[int],
+    config: DatasetProvider,
+    tokenizer: MegatronTokenizer | None = None,
+    pg_collection: ProcessGroupCollection | None = None,
+    *,
+    native_context: DatasetBuildContext | None = None,
+) -> tuple[Any | None, Any | None, Any | None]:
+    context = native_context or DatasetBuildContext(
+        *train_val_test_num_samples, tokenizer=tokenizer, pg_collection=pg_collection
+    )
+    return config.build_datasets(context)
 
-    Supports both registry-based providers and protocol-based providers.
 
-    Args:
-        dataset_config: The dataset configuration object.
-
-    Returns:
-        The callable dataset provider function corresponding to the config type.
-    """
-    if isinstance(dataset_config, GPTDatasetConfig):
-        return pretrain_train_valid_test_datasets_provider
-    provider = find_dataset_provider(dataset_config)
-    if provider is not None:
-        return provider
-
-    # Check if config implements the DatasetProvider protocol
-    if isinstance(dataset_config, DatasetProvider):
-
-        def protocol_adapter(
-            train_val_test_num_samples: list[int],
-            config: DatasetProvider,
-            tokenizer: MegatronTokenizer | None = None,
-            pg_collection: ProcessGroupCollection | None = None,
-        ) -> tuple[Any | None, Any | None, Any | None]:
-            """Adapter function that bridges the protocol interface with the legacy interface."""
-            context = DatasetBuildContext(
-                train_samples=train_val_test_num_samples[0],
-                valid_samples=train_val_test_num_samples[1],
-                test_samples=train_val_test_num_samples[2],
-                tokenizer=tokenizer,
-                pg_collection=pg_collection,
-            )
-            return config.build_datasets(context)
-
-        return protocol_adapter
-
-    raise KeyError(type(dataset_config))
+DATASET_PROVIDERS.update(
+    {
+        GPTDatasetConfig: pretrain_train_valid_test_datasets_provider,
+        GPTFIMDatasetConfig: pretrain_train_valid_test_datasets_provider,
+        GPTSFTDatasetConfig: gpt_sft_train_valid_test_datasets_provider,
+        DirectHFSFTDatasetConfig: direct_hf_sft_train_valid_test_datasets_provider,
+        EnergonDatasetConfig: energon_train_valid_test_datasets_provider,
+        MockVLMSFTDatasetConfig: mock_vlm_sft_train_valid_test_datasets_provider,
+        MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
+        DatasetProvider: _custom_dataset_provider,
+    }
+)

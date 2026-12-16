@@ -30,6 +30,11 @@ class DatasetBuildContext:
     dataloader: "DataloaderConfig | None" = None
     micro_batch_size: int | None = None
 
+    @property
+    def sample_counts(self) -> list[int | None]:
+        """Return the train, validation and test counts in provider order."""
+        return [self.train_samples, self.valid_samples, self.test_samples]
+
 
 class CustomDatasetConfig(ABC):
     """Extension interface for datasets outside the indexed GPT dataset builder.
@@ -86,16 +91,18 @@ class CustomDatasetConfig(ABC):
 
 
 # Dataset packages register their provider when their configs are imported.
-DATASET_PROVIDERS: dict[type[CustomDatasetConfig], Callable] = {}
+DATASET_PROVIDERS: dict[type, Callable] = {}
 
 
-def find_dataset_provider(
-    config: CustomDatasetConfig, *, respect_build_override: bool = False
-) -> Callable | None:
-    """Look up the most specific registered provider for a dataset config."""
-    for cls in type(config).__mro__:
-        if cls in DATASET_PROVIDERS:
-            if respect_build_override and type(config).build_datasets is not cls.build_datasets:
-                return None
-            return DATASET_PROVIDERS[cls]
-    return None
+def get_dataset_provider(dataset_config: object, *, for_pretrain: bool = False) -> Callable | None:
+    """Find the first registered provider. Recipes may supply their own build_datasets instead."""
+    for cls, provider in DATASET_PROVIDERS.items():
+        if isinstance(dataset_config, cls):
+            if for_pretrain and isinstance(dataset_config, CustomDatasetConfig):
+                build = getattr(dataset_config.build_datasets, "__func__", None)
+                if build is not getattr(cls, "build_datasets", None):
+                    return None
+            return provider
+    if for_pretrain:
+        return None
+    raise KeyError(type(dataset_config))

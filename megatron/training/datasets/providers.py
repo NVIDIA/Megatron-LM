@@ -14,15 +14,11 @@ passes its own.
 """
 
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import Any, Callable, Optional
 
 from megatron.core import mpu
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
-
-
-if TYPE_CHECKING:
-    from megatron.training.config.dataset_config import DataConfig
 
 
 def is_dataset_built_on_rank_explicit(
@@ -103,9 +99,8 @@ def build_gpt_datasets(
     from megatron.training.datasets.base import CustomDatasetConfig
 
     if isinstance(data_config.dataset, CustomDatasetConfig):
-        # CLI providers can also be called directly after initialization.
-        return get_pretrain_dataset_provider(data_config, built_on_rank)(
-            train_val_test_num_samples, vp_stage=vp_stage
+        return build_custom_datasets(
+            train_val_test_num_samples, vp_stage, data_config=data_config, built_on_rank=built_on_rank
         )
     dataset_type, config, is_packed_sequence = data_config.builder_inputs()
 
@@ -123,34 +118,27 @@ def build_gpt_datasets(
     return train_ds, valid_ds, test_ds
 
 
-def get_pretrain_dataset_provider(
-    data_config: "DataConfig", built_on_rank: Callable[..., bool] | None = None
-) -> Callable:
-    """Bind the provider selected by the recipe, before tokenizer and groups exist."""
-    from megatron.training.datasets.base import CustomDatasetConfig, find_dataset_provider
-
-    if isinstance(data_config.dataset, CustomDatasetConfig):
-        provider = partial(
-            _build_custom_datasets,
-            provider=find_dataset_provider(data_config.dataset, respect_build_override=True),
-            data_config=data_config,
-            built_on_rank=built_on_rank or is_dataset_built_on_rank,
-        )
-    else:
-        provider = partial(build_gpt_datasets, data_config=data_config, built_on_rank=built_on_rank)
-    provider.is_distributed = True
-    return provider
-
-
-def _build_custom_datasets(
-    train_val_test_num_samples, vp_stage=None, *, provider, data_config, built_on_rank
+def build_custom_datasets(
+    train_val_test_num_samples,
+    vp_stage=None,
+    *,
+    data_config,
+    built_on_rank,
+    provider=None,
+    selected_build=None,
 ):
-    """Supply runtime inputs and retain the splits consumed by this pipeline stage."""
+    """Adapt a custom provider to the training loop's sample counts and virtual pipeline stage."""
     from megatron.core.datasets.utils import Split
     from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.training.datasets.base import DatasetBuildContext
+    from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
     from megatron.training.global_vars import get_run_config, get_tokenizer
 
+    dataset = data_config.dataset
+    if not isinstance(dataset, CustomDatasetConfig):
+        # A data-init callback may switch the recipe back to an indexed dataset.
+        return build_gpt_datasets(
+            train_val_test_num_samples, vp_stage, data_config=data_config, built_on_rank=built_on_rank
+        )
     # Source materialization contains collectives: every rank must enter the builder.
     context = DatasetBuildContext(
         *train_val_test_num_samples,
@@ -163,10 +151,11 @@ def _build_custom_datasets(
             else None
         ),
     )
-    if provider is None:
-        datasets = data_config.dataset.build_datasets(context)
+    # A replacement dataset or builder installed by on_data_init_start takes precedence.
+    if provider is None or dataset.build_datasets != selected_build:
+        datasets = dataset.build_datasets(context)
     else:
-        datasets = provider(train_val_test_num_samples, data_config.dataset, native_context=context)
+        datasets = provider(context.sample_counts, dataset, native_context=context)
     if data_config.dataloader.dataloader_type == "external":
         # External VLM loaders own their rank layout. vlm_step consumes a batch
         # on every model-parallel rank; GPT's TP0-only broadcast rule does not apply.

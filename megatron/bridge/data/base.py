@@ -106,11 +106,7 @@ class SFTDatasetConfig(CustomDatasetConfig):
         from megatron.bridge.data.utils import get_dataset_provider
 
         provider = get_dataset_provider(self)
-        return provider(
-            [context.train_samples, context.valid_samples, context.test_samples],
-            self,
-            native_context=context,
-        )
+        return provider(context.sample_counts, self, native_context=context)
 
 
 def collate_native_sft(collate_fn: Callable, config: SFTDatasetConfig, samples: list) -> Any:

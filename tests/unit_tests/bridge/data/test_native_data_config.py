@@ -239,6 +239,47 @@ def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monke
     assert len(train[0]["input_ids"]) <= 17
 
 
+@pytest.mark.parametrize("replace_dataset", [False, True], ids=["instance-override", "replacement"])
+def test_recipe_provider_honors_data_init_changes(monkeypatch, run_config, replace_dataset):
+    from megatron.training import api, global_vars
+
+    config = GPTSFTDatasetConfig(dataset_root="/unused", seq_length=16)
+    data = DataConfig(dataset=config)
+    run_config.data = data
+    run_config.model.transformer.max_seq_length_per_sample = 16
+    run_config.train.micro_batch_size = 1
+    monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
+    monkeypatch.setattr(api, "is_dataset_built_on_rank", lambda **_: True)
+    captured = []
+    monkeypatch.setattr(
+        api, "pretrain_loop", lambda cfg, provider, *a, **kw: captured.append(provider)
+    )
+    api.pretrain(run_config, lambda *args: None)
+    (provider,) = captured
+    monkeypatch.setattr("megatron.training.global_vars.get_tokenizer", object)
+    monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
+
+    expected = SimpleNamespace()
+
+    def build(context):
+        assert context.sample_counts == [8, 0, 0]
+        return expected, None, None
+
+    if replace_dataset:
+
+        class Replacement(MockGPTSFTDatasetConfig):
+            def build_datasets(self, context):
+                return build(context)
+
+        data.dataset = Replacement(seq_length=16, vocab_size=128)
+    else:
+        monkeypatch.setattr(config, "build_datasets", build)
+
+    train, _, _ = provider([8, 0, 0], vp_stage=1)
+    assert train is expected
+    assert train.index_split == Split.train
+
+
 def test_packed_sft_native_microbatch_loader_resumes_exactly(tmp_path, monkeypatch):
     from megatron.bridge.data.packing.config import PackedSequenceSpecs
 
@@ -374,13 +415,12 @@ def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, run_config, kind)
     )
     loader_config = DataloaderConfig(dataloader_type=kind, num_workers=0)
     from megatron.training import api, global_vars
-    from megatron.training.datasets import providers
 
     run_config.data = DataConfig(dataset=config, dataloader=loader_config)
     run_config.model.transformer.max_seq_length_per_sample = 16
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_RUN_CONFIG", None)
-    monkeypatch.setattr(providers, "is_dataset_built_on_rank", lambda **kwargs: True)
+    monkeypatch.setattr(api, "is_dataset_built_on_rank", lambda **kwargs: True)
     callbacks = []
     monkeypatch.setattr(
         api, "pretrain_loop", lambda cfg, provider, *a, **kw: callbacks.append(provider)
@@ -391,9 +431,7 @@ def test_jsonl_sample_counts_and_resume(tmp_path, monkeypatch, run_config, kind)
     # The loop supplies sample counts and runtime services only after recipe selection.
     monkeypatch.setattr(global_vars, "get_tokenizer", lambda: tokenizer)
     monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
-    with monkeypatch.context() as check:
-        check.setattr(config, "build_datasets", lambda *_: pytest.fail("registry was bypassed"))
-        train, valid, test = provider([8, 6, 4], vp_stage=0)
+    train, valid, test = provider(iter([8, 6, 4]), vp_stage=0)
     assert [len(ds) for ds in (train, valid, test)] == (
         [8, 6, 4] if kind == "single" else [2, 2, 2]
     )
