@@ -111,8 +111,27 @@ class Qwen4ExpModelConfig(ModelConfigOverrideMixin, HybridModelConfig, ModelConf
             raise ValueError(
                 "Disable Core mHC expansion/contraction for the local Qwen4-Exp model."
             )
-        if self.pipeline_model_parallel_size != 1 or self.context_parallel_size != 1:
-            raise NotImplementedError("Qwen4-Exp currently requires PP=CP=1.")
+        if self.pipeline_model_parallel_size != 1:
+            raise NotImplementedError("Qwen4-Exp currently requires PP=1.")
+        if self.context_parallel_size != 1:
+            # QSA and PLE map tokens across ranks themselves and know the zigzag layout only.
+            if self.qwen4_mrope:
+                raise NotImplementedError(
+                    "Qwen4-Exp vision-language models do not support context parallelism yet."
+                )
+            if self.tensor_model_parallel_size != 1:
+                raise NotImplementedError(
+                    "Qwen4-Exp context parallelism currently requires "
+                    "tensor_model_parallel_size=1."
+                )
+            if self.linear_cp_mode != "headwise" or "contiguous" in (
+                self.attention_cp_layout,
+                self.linear_attention_cp_layout,
+            ):
+                raise NotImplementedError(
+                    "Qwen4-Exp context parallelism currently requires linear_cp_mode='headwise' "
+                    "and zigzag attention layouts."
+                )
         if self.virtual_pipeline_model_parallel_size is not None:
             raise NotImplementedError("Qwen4-Exp virtual pipeline stages are not supported.")
         if self.cuda_graph_impl != "none" or self.recompute_granularity is not None:

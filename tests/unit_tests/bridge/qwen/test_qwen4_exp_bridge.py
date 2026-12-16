@@ -284,6 +284,24 @@ class TestQwen4ExpModelConfig:
         with pytest.raises(NotImplementedError, match="activation recomputation"):
             config.finalize()
 
+    def test_context_parallelism_limits(self, vl_config):
+        """Context parallelism is for the text model at TP=1: QSA and PLE exchange rows across
+        the context-parallel group only, and the vision-language model does not split its inputs."""
+
+        def text_config(**settings):
+            config = Qwen4ExpTextBridge().hf_config_to_model_config(_namespace(_text_config_dict()))
+            for name, value in settings.items():
+                setattr(config, name, value)
+            return config
+
+        text_config(context_parallel_size=2).finalize()
+        with pytest.raises(NotImplementedError, match="tensor_model_parallel_size=1"):
+            text_config(context_parallel_size=2, tensor_model_parallel_size=2).finalize()
+        config = Qwen4ExpBridge().hf_config_to_model_config(vl_config)
+        config.context_parallel_size = 2
+        with pytest.raises(NotImplementedError, match="vision-language"):
+            config.finalize()
+
 
 class TestMegatronBridgeCheckpointPaths:
     """Megatron Bridge keeps the configs and builders in ``modeling_qwen4_exp``; its checkpoints load."""

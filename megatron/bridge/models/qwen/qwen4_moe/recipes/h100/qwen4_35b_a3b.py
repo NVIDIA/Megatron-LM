@@ -102,8 +102,9 @@ def qwen4_35b_a3b_text_frozen_ngram_pretrain_32gpu_h100_bf16_config(
     forward pass; the model itself accepts up to cfg.model.seq_length tokens.
 
     The 100-update schedule is for bring-up, not convergence or performance. Pipeline
-    and context parallelism are not supported by this model yet. Recomputation,
-    checkpoint saving and evaluation stay disabled.
+    parallelism is not supported by this model yet. Context parallelism is, for the text
+    model at TP=1, and has been checked on a small proxy only; this recipe does not use
+    it. Recomputation, checkpoint saving and evaluation stay disabled.
 
     Args:
         hf_path: Public model ID or local snapshot with the config. Supply the

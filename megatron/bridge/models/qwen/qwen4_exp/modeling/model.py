@@ -28,7 +28,7 @@ from megatron.core import tensor_parallel
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.ssm.gated_delta_net import GatedDeltaNet
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import estimate_layer_flops
@@ -216,9 +216,12 @@ class Qwen4ExpHybridModel(HybridModel):
                 cu_seqlens = packed_seq_params.cu_seqlens_q_padded
                 if cu_seqlens is None:
                     cu_seqlens = packed_seq_params.cu_seqlens_q
+            # Under context parallelism input_ids are this rank's tokens and cu_seqlens the
+            # boundaries of the whole sequence; PLE gathers what it needs across the group.
+            cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
             for layer in self.decoder.layers:
                 if layer.per_layer_embedding is not None:
-                    layer.per_layer_embedding.prepare(input_ids, cu_seqlens)
+                    layer.per_layer_embedding.prepare(input_ids, cu_seqlens, cp_group)
 
         if decoder_input is None:
             decoder_input = self.embedding(input_ids=input_ids, position_ids=position_ids)
