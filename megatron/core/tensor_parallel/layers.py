@@ -1199,6 +1199,18 @@ class LinearCrossEntropyChunked(torch.autograd.Function):
         else:
             total_input = input
 
+        if (
+            ctx.frozen_weight
+            and (output_dtype is None or output_dtype == input.dtype)
+            and input.dtype != torch.float64
+            and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and torch.is_autocast_enabled(input.device.type)
+        ):
+            # Autocast does not cache frozen weights. Reuse its GEMM dtype across
+            # this call's chunks, without retaining a cast after the forward.
+            # Mixed-output TE GEMMs must keep their original operands.
+            weight = weight.to(torch.get_autocast_dtype(input.device.type))
+
         losses = []
         dlogits = None
         grad_input = None

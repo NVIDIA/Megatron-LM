@@ -864,6 +864,7 @@ def test_frozen_head_keeps_input_gradients_without_saving_activations(
     [
         pytest.param(torch.bfloat16, torch.float32, id="bf16-hidden-fp32-weight"),
         pytest.param(torch.float32, torch.bfloat16, id="fp32-hidden-bf16-weight"),
+        pytest.param(torch.float32, torch.float32, id="fp32-hidden-fp32-weight"),
     ],
 )
 def test_frozen_chunked_head_preserves_autocast(tp_env, hidden_dtype, weight_dtype):
@@ -891,3 +892,20 @@ def test_frozen_chunked_head_preserves_autocast(tp_env, hidden_dtype, weight_dty
     assert_matches(reference_grad, hidden.grad, torch.bfloat16, "autocast input gradient")
     assert hidden.grad.isfinite().all()
     assert layer.weight.grad is None
+
+    # A cast must be local to this call: a restored or supplied weight can change
+    # before the next forward even when it is frozen.
+    with torch.no_grad():
+        layer.weight.add_(torch.randn_like(layer.weight) * 0.1)
+    hidden.grad = None
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        logits, _ = layer(hidden)
+        reference = compute_loss(labels, logits)
+    (reference * mask).sum().backward()
+    reference_grad = hidden.grad.clone()
+    hidden.grad = None
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        result = LanguageModule.compute_chunked_lm_head_loss(module, hidden, labels, mask, None)
+    (result * mask).sum().backward()
+    assert_matches(reference.detach(), result.detach(), torch.float32, "updated autocast loss")
+    assert_matches(reference_grad, hidden.grad, torch.bfloat16, "updated autocast input gradient")
