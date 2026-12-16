@@ -36,18 +36,19 @@ TRAINED_PARTS = (
 
 
 @pytest.mark.parametrize(
-    "fp8_param",
-    [False, pytest.param(True, marks=pytest.mark.launch_on_gb200)],
-    ids=["bf16", "mxfp8-weights"],
+    "setup",
+    ["bf16", "bf16-recompute", pytest.param("mxfp8-weights", marks=pytest.mark.launch_on_gb200)],
 )
-def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, fp8_param):
+def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, setup):
     """Three optimizer steps on documents that the packing scheduler lays over the CP ranks.
 
     The loop wraps the model for data parallelism, feeds it the scheduler's contiguous slices
     and updates the weights: the Engram tables, and the indexer, which only its own supervision
-    loss trains, included. With ``fp8_param`` the model computes in MXFP8 on MXFP8 weights,
-    which the data-parallel wrapper gathers as such.
+    loss trains, included. ``bf16-recompute`` recomputes all layers in backward, in chunks
+    whose last has no indexer. ``mxfp8-weights`` computes in MXFP8 on MXFP8 weights, which the
+    data-parallel wrapper gathers as such.
     """
+    fp8_param = setup == "mxfp8-weights"
     if fp8_param and torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("MXFP8 needs a Blackwell GPU")
     # Isolate training services from neighboring tests; monkeypatch restores them.
@@ -63,7 +64,7 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, f
     cp_size = 2 if world_size % 2 == 0 else 1
     tokens = TOKENS_PER_RANK * cp_size
 
-    name = f"deepseek_v41_training_{int(fp8_param)}"
+    name = f"deepseek_v41_training_{setup}"
     with TempNamedDir(tmp_path_dist_ckpt / name) as directory:
         if rank == 0:
             _toy_checkpoint(directory)
@@ -84,6 +85,10 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, f
             transformer.moe_router_padding_for_quantization = True
             cfg.ddp.fp8_param_gather = True
             cfg.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
+        if setup == "bf16-recompute":
+            transformer.recompute_granularity = "full"
+            transformer.recompute_method = "uniform"
+            transformer.recompute_num_layers = 1
         cfg.ddp.average_in_collective = False
         # The third step starts the parameter gathers of the second: none may be left pending.
         cfg.train.train_iters = 3
