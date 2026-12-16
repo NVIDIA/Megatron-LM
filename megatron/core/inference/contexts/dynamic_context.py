@@ -3395,9 +3395,9 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         # Batch-zero newly allocated Mamba slots.
         if self._pending_mamba_zeros:
-            # Slices of consecutive slots: no index tensor or gather to allocate per step.
-            _zero_slot_runs(self.mamba_conv_states, self._pending_mamba_zeros)
-            _zero_slot_runs(self.mamba_ssm_states, self._pending_mamba_zeros)
+            _zero_slot_runs(
+                (self.mamba_conv_states, self.mamba_ssm_states), self._pending_mamba_zeros
+            )
             self._pending_mamba_zeros.clear()
 
     def transfer_bookkeeping_to_gpu(

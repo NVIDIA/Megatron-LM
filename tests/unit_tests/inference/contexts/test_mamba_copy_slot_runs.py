@@ -1,10 +1,18 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Run-coalesced recurrent-state copies match fancy-indexed assignment."""
+"""Recurrent-state copies and clears match indexed assignment for both state tensors."""
 
 import pytest
 import torch
 
-from megatron.core.inference.contexts.mamba_slot_allocator import _copy_slot_runs
+from megatron.core.inference.contexts.mamba_slot_allocator import (
+    _copy_slot_runs,
+    _slot_runs,
+    _zero_slot_runs,
+)
+
+
+def _states(rows):
+    return torch.randn(3, rows, 2, 4), torch.randn(3, rows, 3, 2, 4)
 
 
 @pytest.mark.parametrize(
@@ -15,28 +23,45 @@ from megatron.core.inference.contexts.mamba_slot_allocator import _copy_slot_run
         ([2, 3, 4, 9, 10], [0, 1, 2, 5, 6]),
         ([7, 1, 2, 0], [3, 4, 5, 1]),
         ([5, 6, 7], [-1, 0, 1]),
-        ([-1, 0], [2, 3]),
+        ([-12, -1, 3], [-8, 3, 3]),
     ],
 )
 def test_copy_slot_runs_matches_fancy_indexing(dst_rows, src_rows):
-    torch.manual_seed(0)
-    src = torch.randn(3, 8, 2, 4)
-    expected = torch.randn(3, 12, 2, 4)
-    actual = expected.clone()
-    if dst_rows:
-        expected[:, torch.tensor(dst_rows)] = src[:, torch.tensor(src_rows)]
+    src = _states(8)
+    expected = _states(12)
+    actual = tuple(t.clone() for t in expected)
+    for dst, live in zip(expected, src):
+        dst[:, dst_rows] = live[:, src_rows]
     _copy_slot_runs(actual, dst_rows, src, src_rows)
-    assert torch.equal(actual, expected)
+    for got, reference in zip(actual, expected):
+        assert torch.equal(got, reference)
 
 
-@pytest.mark.parametrize("rows", [[], [3], [2, 3, 4, 9], [7, 1, 2, 0, 2], [-1, 0]])
+@pytest.mark.parametrize("rows", [[], [3], [2, 3, 4, 9], [7, 1, 2, 0, 2], [-12, -1, 0, 5]])
 def test_zero_slot_runs_matches_fancy_indexing(rows):
-    from megatron.core.inference.contexts.mamba_slot_allocator import _zero_slot_runs
-
-    torch.manual_seed(0)
-    expected = torch.randn(3, 12, 2, 4)
-    actual = expected.clone()
-    if rows:
-        expected[:, torch.tensor(rows)] = 0.0
+    expected = _states(12)
+    actual = tuple(t.clone() for t in expected)
+    for state in expected:
+        state[:, rows] = 0.0
     _zero_slot_runs(actual, rows)
-    assert torch.equal(actual, expected)
+    for got, reference in zip(actual, expected):
+        assert torch.equal(got, reference)
+
+
+@pytest.mark.parametrize("bad_row", [-9, 8])
+def test_slot_bounds_checked_before_writes(bad_row):
+    dst, src = _states(8), _states(8)
+    before = tuple(t.clone() for t in dst)
+    with pytest.raises(IndexError):
+        _zero_slot_runs(dst, [0, bad_row])
+    with pytest.raises(IndexError):
+        _copy_slot_runs(dst, [0, bad_row], src, [0, 1])
+    with pytest.raises(IndexError):
+        _copy_slot_runs(dst, [0, 1], src, [0, bad_row])
+    for got, reference in zip(dst, before):
+        assert torch.equal(got, reference)
+
+
+def test_batch_fragmented_rows_only():
+    assert _slot_runs([0, 2, 4, 6], [0, 1, 2, 3]) is None
+    assert _slot_runs([1, 2, 5, 6, 8, 9], [0, 1, 2, 3, 4, 5]) == [(1, 0, 2), (5, 2, 2), (8, 4, 2)]

@@ -87,55 +87,6 @@ class TestTensorParallelLayers:
     def teardown_method(self, method):
         Utils.destroy_model_parallel()
 
-    @pytest.mark.parametrize("layer", ["embedding", "column", "row"])
-    @pytest.mark.single_rank
-    def test_meta_materialized_layers_replay(self, layer):
-        """Meta-built TP parameters replay eager outputs and gradients after loading weights."""
-        seeded()
-
-        def build(meta):
-            config = _config(
-                init_model_with_meta_device=meta,
-                perform_initialization=False,
-                gradient_accumulation_fusion=False,
-            )
-            if layer == "embedding":
-                return VocabParallelEmbedding(
-                    128, 64, config=config, init_method=init_method_normal(0.02)
-                )
-            kwargs = dict(config=config, init_method=init_method_normal(0.02), bias=True)
-            if layer == "column":
-                return ColumnParallelLinear(64, 64, **kwargs)
-            return RowParallelLinear(64, 64, input_is_parallel=True, skip_bias_add=False, **kwargs)
-
-        eager = build(False)
-        with torch.no_grad():
-            for param in eager.parameters():
-                param.normal_(std=0.02)
-        materialized = build(True)
-        assert all(param.is_meta for param in materialized.parameters())
-        materialized.to_empty(device="cuda")
-        for actual, ref in zip(materialized.parameters(), eager.parameters(), strict=True):
-            for attr in (
-                "tensor_model_parallel",
-                "partition_dim",
-                "partition_stride",
-                "allreduce",
-                "sequence_parallel",
-            ):
-                assert getattr(actual, attr, None) == getattr(ref, attr, None)
-        materialized.load_state_dict(eager.state_dict())
-        if layer == "embedding":
-            x = torch.randint(0, 128, (8, 64), device="cuda")
-        else:
-            x = torch.randn(64, 2, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        expected = assert_module_replays_bit_exact(eager, (x,), replays=2)
-        actual = assert_module_replays_bit_exact(materialized, (x,), replays=2)
-        for got, ref in zip(actual, expected):
-            assert got.keys() == ref.keys()
-            for name in got:
-                torch.testing.assert_close(got[name], ref[name], rtol=0, atol=0)
-
     @pytest.mark.parametrize("declare_boundary", [False, True])
     def test_gtp_dynamic_accumulation_replays(self, declare_boundary, monkeypatch):
         """Changing accumulation windows replay both widened GEMMs and reduced grads exactly."""

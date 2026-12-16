@@ -14,17 +14,18 @@ if TYPE_CHECKING:
     from .dynamic_context import DynamicInferenceContext
 
 
-def _copy_slot_runs(dst: Tensor, dst_rows, src: Tensor, src_rows) -> None:
-    """`dst[:, dst_rows] = src[:, src_rows]` for row-index lists, without temporaries.
+def _slot_rows(rows: list[int], size: int) -> list[int]:
+    """Normalize negative indices and reject invalid slots before writing any state."""
+    if rows and (min(rows) < -size or max(rows) >= size):
+        raise IndexError(f"Slot index out of bounds for {size} slots")
+    return [row + size if row < 0 else row for row in rows]
 
-    Rows whose source and destination indices both advance by one are copied as one slice,
-    so a commit makes no device allocation (fancy indexing gathers into a new tensor sized
-    by the row count) and launches one copy per run. Negative indices count from the end,
-    as in indexing.
-    """
-    dst_size, src_size = dst.shape[1], src.shape[1]
-    dst_rows = [row % dst_size for row in dst_rows]
-    src_rows = [row % src_size for row in src_rows]
+
+def _slot_runs(dst_rows: list[int], src_rows: list[int]):
+    """Coalesce consecutive source and destination pairs, or batch fragmented indices."""
+    if len(dst_rows) != len(src_rows):
+        raise ValueError("Expected one source row per destination slot")
+    runs = []
     start = 0
     for end in range(1, len(dst_rows) + 1):
         if (
@@ -33,22 +34,44 @@ def _copy_slot_runs(dst: Tensor, dst_rows, src: Tensor, src_rows) -> None:
             and src_rows[end] == src_rows[end - 1] + 1
         ):
             continue
-        length = end - start
-        dst.narrow(1, dst_rows[start], length).copy_(src.narrow(1, src_rows[start], length))
+        runs.append((dst_rows[start], src_rows[start], end - start))
         start = end
+    # Scattered rows can otherwise launch two kernels per slot. Keep slices
+    # for short lists and runs, and batch larger lists with isolated rows.
+    if len(runs) > 2 and any(length == 1 for _, _, length in runs):
+        return None
+    return runs
 
 
-def _zero_slot_runs(states: Tensor, rows) -> None:
-    """`states[:, rows] = 0` for a row-index list, without temporaries: runs of consecutive
-    rows are zeroed as slices. Negative indices count from the end, as in indexing."""
-    size = states.shape[1]
-    rows = sorted({row % size for row in rows})
-    start = 0
-    for end in range(1, len(rows) + 1):
-        if end < len(rows) and rows[end] == rows[end - 1] + 1:
-            continue
-        states.narrow(1, rows[start], end - start).zero_()
-        start = end
+def _copy_slot_runs(dst_states, dst_rows, src_states, src_rows) -> None:
+    """Copy both states with one shared plan for the convolution and SSM rows."""
+    dst_rows = _slot_rows(dst_rows, dst_states[0].shape[1])
+    src_rows = _slot_rows(src_rows, src_states[0].shape[1])
+    runs = _slot_runs(dst_rows, src_rows)
+    if runs is None:
+        device = dst_states[0].device
+        dst_idx = torch.tensor(dst_rows, dtype=torch.long, device=device)
+        src_idx = torch.tensor(src_rows, dtype=torch.long, device=device)
+        for dst, src in zip(dst_states, src_states):
+            dst[:, dst_idx] = src[:, src_idx]
+        return
+    for dst, src in zip(dst_states, src_states):
+        for dst_row, src_row, length in runs:
+            dst.narrow(1, dst_row, length).copy_(src.narrow(1, src_row, length))
+
+
+def _zero_slot_runs(states, rows) -> None:
+    """Clear each slot once, coalescing even when the original order is scattered."""
+    rows = sorted(set(_slot_rows(rows, states[0].shape[1])))
+    runs = _slot_runs(rows, rows)
+    if runs is None:
+        indices = torch.tensor(rows, dtype=torch.long, device=states[0].device)
+        for state in states:
+            state[:, indices] = 0.0
+        return
+    for state in states:
+        for row, _, length in runs:
+            state.narrow(1, row, length).zero_()
 
 
 class MambaSlotCapacityError(RuntimeError):
@@ -403,8 +426,12 @@ class MambaSlotAllocator:
         replay = getattr(self.context, "mamba_replay", None)
         if replay is not None:
             replay.assert_rings_empty([m for m in mamba_indices if m >= 0])
-        _copy_slot_runs(self.conv_states, slots, self.context.mamba_conv_states, mamba_indices)
-        _copy_slot_runs(self.ssm_states, slots, self.context.mamba_ssm_states, mamba_indices)
+        _copy_slot_runs(
+            (self.conv_states, self.ssm_states),
+            slots,
+            (self.context.mamba_conv_states, self.context.mamba_ssm_states),
+            mamba_indices,
+        )
 
     def restore_to_live(self, request_idx: int, block_id: int) -> bool:
         """Copy all layers from cache slot to live request state.
