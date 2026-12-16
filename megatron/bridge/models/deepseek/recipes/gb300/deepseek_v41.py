@@ -16,19 +16,19 @@ accumulated in BF16 buffers, which leaves a 277 GiB GPU room for the activations
 without recomputation next to the gradient buffers and the optimizer state. On 16 GB300 a step
 of 32 microbatches takes about 36 s and allocates up to 210 GiB per GPU.
 deepseek_v41_flash_pretrain_16gpu_megakernel_config runs the MoE layers on Megatron Core's MoK
-megakernel, which needs the MoK package: 22.5 to 24.9 s per step, up to 191 GiB per GPU.
-deepseek_v41_flash_pretrain_16gpu_cuda_graph_config also runs each step's forward and backward
-passes in one CUDA graph, on ordinary 64K-token rows instead of packed documents: 16.1 s per
-step, up to 195 GiB per GPU. (The two eager timings were taken without the Muon SYRK kernels,
-which change a step by about 0.1 s.)
+megakernel, which needs the MoK package: 22 to 28 s per step, varying from step to step, up to
+191 GiB per GPU. deepseek_v41_flash_pretrain_16gpu_cuda_graph_config also runs each step's
+forward and backward passes in one CUDA graph, on ordinary 64K-token rows instead of packed
+documents: 15.5 s per step, up to 193 GiB per GPU. (The two eager timings were taken without
+the Muon SYRK kernels, which change a step by about 0.1 s; the first of them before the Engram
+gate ran on its fused kernel.)
 
 For the released model on 128 GPUs (not run), scale the experts, the expert-parallel size, the
 Engram tables and the batch together: model.transformer.num_moe_experts=384
 model.transformer.expert_model_parallel_size=64
 model.transformer.engram_table_vocab_size=8000000 train.global_batch_size=256. The released
 tables (engram_table_vocab_size=16000000) are sharded over the expert-parallel ranks and need
-twice the memory per GPU. The CUDA-graph recipe is for the 16-GPU scale: in a graph an Engram
-lookup exchanges expert-parallel-size times the rows it needs.
+twice the memory per GPU.
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 """
