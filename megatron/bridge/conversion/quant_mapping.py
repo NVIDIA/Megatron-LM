@@ -355,7 +355,10 @@ def _derive_qkv_hf_parent(hf_params: dict[str, str]) -> str | None:
 def derive_kv_bmm_amax_map(
     mappings: list[MegatronParamMapping], *, mla: bool = False
 ) -> list[MegatronParamMapping]:
-    """Derive K/V BMM quantizer amax mappings from fused-QKV projections.
+    """Derive attention BMM quantizer amax mappings from fused-QKV projections.
+
+    K comes first and V second; the Q mapping follows, since ModelOpt KV-cache recipes can also
+    quantize the query (e.g. the FP8 query cast of FP8 attention).
 
     With ``mla``, also from MLA's key/value up-projections, for the K/V-cache scales of a quantized
     checkpoint only: vLLM fake-quantizes MLA's latent cache with its own quantizers (``kv_c`` /
@@ -393,6 +396,10 @@ def derive_kv_bmm_amax_map(
                 AmaxMapping(
                     megatron_param=f"{megatron_parent}.v_bmm_quantizer._amax",
                     hf_param=f"{hf_parent}.v_bmm_quantizer._amax",
+                ),
+                AmaxMapping(
+                    megatron_param=f"{megatron_parent}.q_bmm_quantizer._amax",
+                    hf_param=f"{hf_parent}.q_bmm_quantizer._amax",
                 ),
             ]
         )

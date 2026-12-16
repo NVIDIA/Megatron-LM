@@ -69,7 +69,11 @@ from tests.unit_tests.determinism.kernels.harness import (
     run_once,
     seeded,
 )
-from tests.unit_tests.test_utilities import Utils, te_reads_legacy_grouped_env
+from tests.unit_tests.test_utilities import (
+    Utils,
+    require_canonical_grouped_glu,
+    te_reads_legacy_grouped_env,
+)
 from tests.unit_tests.transformer.moe.megakernel_test_utils import drop_padding_routes
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -1768,13 +1772,16 @@ class TestMoEModules:
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not HAVE_TE, reason="the fused shared expert needs Transformer Engine")
     @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
-    def test_fused_shared_expert_replays(self, monkeypatch, fused):
+    @pytest.mark.parametrize("interleave_size", [None, 32], ids=["canonical", "interleave32"])
+    def test_fused_shared_expert_replays(
+        self, monkeypatch, grouped_mlp_fusions, fused, interleave_size
+    ):
         """Replay FusedSharedExpertMLP's grouped TE ops on either route TE's op fuser takes.
 
         Unfused, TE runs GroupedLinear, the scaled GLU (with one unit scale per row) and
         GroupedLinear in turn; fused, its fused grouped MLP, which ignores the scales. Output,
         input gradient and weight gradients must replay bit-exactly, and the route must be the
-        one asked for. The ops run only under an MXFP8 or NVFP4 recipe, so on Blackwell.
+        one asked for. Both canonical and interleave32 weights run under MXFP8 on Blackwell.
         """
         from transformer_engine.pytorch.fp8 import FP8GlobalStateManager
         from transformer_engine.pytorch.ops.fused.grouped_mlp import GroupedMLP_CuTeGEMMGLU
@@ -1788,6 +1795,8 @@ class TestMoEModules:
         available, reason = FP8GlobalStateManager.is_mxfp8_available()
         if not available:
             pytest.skip(reason)
+        if fused and interleave_size is None:
+            require_canonical_grouped_glu("mxfp8")
         if fused and not GroupedMLP_CuTeGEMMGLU.is_supported():
             pytest.skip(
                 "TE's fused grouped MLP is not available: TE registers it at import, when "
@@ -1816,7 +1825,7 @@ class TestMoEModules:
             fp8="e4m3",
             fp8_recipe="mxfp8",
             use_grouped_gemm_for_shared_expert=True,
-            moe_shared_expert_glu_interleave_size=32,
+            moe_shared_expert_glu_interleave_size=interleave_size,
         )
         submodules = MLPSubmodules(
             linear_fc1=TEColumnParallelLinear, linear_fc2=TERowParallelLinear
@@ -1838,15 +1847,20 @@ class TestMoEModules:
             grad_output=torch.randn_like(hidden_states),
             replays=3,
             contention=True,
-            what=f"FusedSharedExpertMLP[{'fused' if fused else 'unfused'}]",
+            what=f"FusedSharedExpertMLP[fused={fused}, interleave={interleave_size}]",
         )
         (sequential,) = shared_expert._fused_grouped_swiglu_ops
-        ran_fused = any(
-            isinstance(op, GroupedMLP_CuTeGEMMGLU)
+        fused_ops = [
+            op
             for fuser in sequential._module_groups
             for op, _ in fuser._forward_ops
-        )
-        assert ran_fused is fused
+            if isinstance(op, GroupedMLP_CuTeGEMMGLU)
+        ]
+        assert bool(fused_ops) is fused
+        if fused:
+            assert all(
+                getattr(op, "_gate_then_up", False) == (interleave_size is None) for op in fused_ops
+            )
 
     @pytest.mark.launch_on_gb200
     @pytest.mark.skipif(not HAVE_TE, reason="TE grouped MLP needs Transformer Engine")
