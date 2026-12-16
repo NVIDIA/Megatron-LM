@@ -152,7 +152,11 @@ def test_tracker_requires_modelopt_state_save(
     tmp_path, monkeypatch, modelopt_checkpointing, fail_save, converted
 ):
     config = BridgeHybridModelConfig(transformer=_config().transformer)
-    config.builder = "megatron.training.models.hybrid.HybridModelBuilder"
+    config.builder = (
+        "megatron.bridge.models.common.hybrid.hybrid_builder.BridgeHybridModelBuilder"
+        if converted
+        else "megatron.training.models.hybrid.HybridModelBuilder"
+    )
     model = torch.nn.Module()
     model.converted = converted
     # AutoBridge attaches the builder config to the outer wrapper.
@@ -191,6 +195,20 @@ def test_tracker_requires_modelopt_state_save(
     assert restored_config.builder == config.builder
     assert restored_config.restore_modelopt_state is converted
     assert not config.restore_modelopt_state
+
+
+def test_modelopt_training_hybrid_builder_rejected_before_save(tmp_path, modelopt_checkpointing):
+    config = BridgeHybridModelConfig(transformer=_config().transformer)
+    config.builder = "megatron.training.models.hybrid.HybridModelBuilder"
+    model = torch.nn.Module()
+    model.model_config = config
+    model.converted = True
+    with pytest.raises(
+        NotImplementedError, match="megatron.training.models.hybrid.HybridModelBuilder"
+    ):
+        checkpoint.save_megatron_model([model], tmp_path)
+    assert not list(tmp_path.iterdir())
+    modelopt_checkpointing.save_sharded_modelopt_state.assert_not_called()
 
 
 def test_modelopt_virtual_chunks_rejected_before_save(tmp_path, modelopt_checkpointing):

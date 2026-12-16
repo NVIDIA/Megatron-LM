@@ -27,6 +27,7 @@ from megatron.training.config import (
     InferenceSetupConfig,
 )
 from megatron.training.models.base import ModelConfig
+from megatron.training.models.hybrid import HybridModelBuilder
 from megatron.training.utils.checkpoint_utils import (
     get_checkpoint_run_config_filename,
     read_run_config,
@@ -170,6 +171,12 @@ def save_megatron_model(
         raise TypeError("Expected models built by AutoBridge.get_model with native model_config")
     model = unwrap_model(model)
     has_modelopt_state = _is_modelopt_model(model)
+    if has_modelopt_state and config.get_builder_cls() is HybridModelBuilder:
+        raise NotImplementedError(
+            "Standalone ModelOpt checkpoint saves with megatron.training.models.hybrid."
+            "HybridModelBuilder are unsupported because its restore spec can miss fused "
+            "Transformer Engine layer norm weights."
+        )
     if config.restore_modelopt_state and not has_modelopt_state:
         raise ValueError(
             "Model config requires ModelOpt state, but the model has not been restored"
