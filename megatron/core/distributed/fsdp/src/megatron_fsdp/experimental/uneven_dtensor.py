@@ -117,12 +117,19 @@ def chunk_metadata_by_fqn(model: nn.Module) -> dict[str, ChunkStorageMetadata]:
                     parameter_group.main_weight, index
                 )
     # Tied parameters share one nn.Parameter under several FQNs, and the state dict carries an
-    # entry for each of them, so iterate without deduplicating.
+    # entry for each of them, so iterate without deduplicating. ``torch.compile`` wraps the model
+    # in an ``OptimizedModule`` whose ``_orig_mod`` prefix torch's state-dict helpers strip, so
+    # key the metadata the same way.
     return {
-        fqn: metadata_by_parameter[parameter]
+        _strip_compiler_prefix(fqn): metadata_by_parameter[parameter]
         for fqn, parameter in model.named_parameters(remove_duplicate=False)
         if parameter in metadata_by_parameter
     }
+
+
+def _strip_compiler_prefix(fqn: str) -> str:
+    """Drop ``_orig_mod`` components added by ``torch.compile`` wrappers."""
+    return ".".join(part for part in fqn.split(".") if part != "_orig_mod")
 
 
 def attach_uneven_dtensor_metadata(

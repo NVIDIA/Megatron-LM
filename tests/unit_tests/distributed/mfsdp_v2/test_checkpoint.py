@@ -653,3 +653,31 @@ def test_ep_fsdp_checkpoint_roundtrip(
         )
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_checkpoint_roundtrip_torch_compile_wrapper(
+    distributed_setup, tmp_path_dist_ckpt: Path
+) -> None:
+    """A ``torch.compile(model)`` wrapper (``_orig_mod`` prefix) saves and loads like the plain model."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+
+    model, optimizer = _build_sharded(mesh, device, param_dtype=torch.float32, zero_init=False)
+    _train_one_step(model, optimizer, device, param_dtype=torch.float32)
+    compiled = torch.compile(model)
+    model_snapshot, optimizer_snapshot = _snapshot_state(compiled, optimizer)
+
+    with TempNamedDir(tmp_path_dist_ckpt / "ckpt_compile", sync=True) as checkpoint_dir:
+        save_checkpoint(compiled, optimizer, checkpoint_dir)
+
+        dest_model, dest_optimizer = _build_sharded(
+            mesh, device, param_dtype=torch.float32, zero_init=True
+        )
+        dest_compiled = torch.compile(dest_model)
+        load_checkpoint(dest_compiled, dest_optimizer, checkpoint_dir)
+
+    local_nonempty = _assert_model_matches_snapshot(dest_compiled, model_snapshot)
+    _assert_optimizer_matches_snapshot(dest_optimizer, optimizer_snapshot)
+    nonempty_flags = [None] * distributed_setup.world_size
+    torch.distributed.all_gather_object(nonempty_flags, local_nonempty)
+    assert any(nonempty_flags), "All ranks had empty local shards."
