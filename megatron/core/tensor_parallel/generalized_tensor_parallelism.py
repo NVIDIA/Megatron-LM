@@ -68,7 +68,6 @@ from megatron.core.utils import (
 )
 
 logger = logging.getLogger(__name__)
-_CAPTURE_STREAM_DISPATCH_LOGGED = False
 
 _GTP_TE_MIN_VERSION = Version("2.19.0.dev0")
 
@@ -82,7 +81,6 @@ try:
             f">= {_GTP_TE_MIN_VERSION} (found {_te_version})."
         )
 
-    import transformer_engine_torch as tex
     from transformer_engine.pytorch.constants import (
         MXFP8_BLOCK_SCALING_SIZE,
         NVFP4_BLOCK_SCALING_SIZE,
@@ -110,7 +108,7 @@ except (ImportError, ModuleNotFoundError):
     # module-level TE reference (a dataclass field annotation) from being evaluated.
     from unittest.mock import MagicMock
 
-    te = tex = MagicMock()
+    te = MagicMock()
     MXFP8_BLOCK_SCALING_SIZE = NVFP4_BLOCK_SCALING_SIZE = None
     _NVFP4AllGatherAsyncHandle = MagicMock()
     gather_along_first_dim = reduce_scatter_along_first_dim = MagicMock()
@@ -698,19 +696,6 @@ def update_gtp_config(**kwargs):
         if not hasattr(GTP_CONFIG, key):
             raise ValueError(f"Unknown GTP config option: {key}")
         setattr(GTP_CONFIG, key, value)
-
-
-def should_dispatch_on_gtp_stream() -> bool:
-    """Return whether full-iteration capture requires direct dispatch on GTP streams."""
-    global _CAPTURE_STREAM_DISPATCH_LOGGED
-    dispatch_on_gtp_stream = _FULL_ITERATION and torch.cuda.is_current_stream_capturing()
-    if dispatch_on_gtp_stream and not _CAPTURE_STREAM_DISPATCH_LOGGED:
-        logger.info(
-            "GTP full-iteration CUDA graph capture detected: enabling direct collective "
-            "dispatch on GTP communication streams."
-        )
-        _CAPTURE_STREAM_DISPATCH_LOGGED = True
-    return dispatch_on_gtp_stream
 
 
 def tag_gtp_params_with_names(model):
@@ -1361,6 +1346,7 @@ def _init_gtp_runtime_attrs(obj):
     obj.rs_state = GTPWeightState.NONE
     obj._wgrad_rs_handle = None
     obj.rs_event = torch.cuda.Event(external=True)
+    obj._rs_completion_recorded = False
     obj._rs_ticket = None
     obj._rs_a2a_bufs = None  # all-to-all scratch held by an in-flight fp32-accum RS
     # Symmetric wgrad slot
@@ -1983,46 +1969,42 @@ class GTPShardedParam(torch.nn.Parameter):
             ag_ctx = nullcontext()
 
         with ag_ctx:
-            # Keep prefetch scheduling, buffer ownership and stream placement asynchronous.
-            # On qualified backends, the sync collective API enqueues on this GTP stream.
+            # Enqueue directly on the active stream (ag_stream for async prefetch, caller for
+            # on-demand); overlap with compute comes from ag_stream + ag_event, not c10d async_op.
             if len(gather_weights) > 1:
                 nvtx_range_push(f"{nvtx_label}.batched_gtp_ag")
-                results, handle = grouped_gather_along_first_dim(
+                results, _ = grouped_gather_along_first_dim(
                     gather_weights,
                     gtp_remat_group,
-                    async_op=async_op and not should_dispatch_on_gtp_stream(),
+                    async_op=False,
                     quantizers=quantizers,
                     output_tensors=out_buffers,
                 )
                 nvtx_range_pop(f"{nvtx_label}.batched_gtp_ag")
             else:
                 nvtx_range_push(f"{nvtx_label}.gtp_ag")
-                weight_total, handle = gather_along_first_dim(
+                weight_total, _ = gather_along_first_dim(
                     gather_weights[0],
                     gtp_remat_group,
                     quantizer=quantizers[0],
-                    async_op=async_op and not should_dispatch_on_gtp_stream(),
+                    async_op=False,
                     output_tensor=out_buffers[0] if out_buffers is not None else None,
                 )
                 nvtx_range_pop(f"{nvtx_label}.gtp_ag")
                 results = [weight_total]
 
-            # Record each asynchronous gather's completion at issue time, before later
-            # prefetches append unrelated work to the AG stream. Work.wait() establishes
-            # the NCCL-to-AG-stream dependency before recording the consumer's event.
+            # Record each asynchronous gather's completion on ag_stream at issue time, before
+            # later prefetches append unrelated work to the AG stream.
             if async_op:
-                # TE synchronous fallbacks can return no Work even with async_op=True.
-                if handle is not None:
-                    handle.wait()
                 event = self._recompute_ag_event if recompute else self.ag_event
                 event.record()
-                handle = None
 
         result = results if self.is_routed_expert else results[0]
 
-        # 6. Wrap handle.
+        # 6. Wrap host-side AG lifecycle handle (no c10d Work; tracks _inflight_comm_params,
+        #    capture-comm registration, and optional check_param_states transitions).
         if async_op:
-            handle = GTPShardHandle(handle, weights)
+            handle = GTPShardHandle(None, weights)
         else:
             handle = None
 
@@ -2030,9 +2012,9 @@ class GTPShardedParam(torch.nn.Parameter):
         return result, handle
 
     def _wait_param_gather(self):
-        # The underlying Work wait and event record were issued on the AG stream
-        # with the gather. Retire host tracking here; the consumer still waits on
-        # ag_event. Never re-record it after unrelated prefetches have been queued.
+        # The gather and completion event were issued directly on ag_stream. Retire host
+        # tracking here; the consumer still waits on ag_event. Never re-record it after
+        # unrelated prefetches have been queued.
         if self._prefetch_handle is not None:
             self._prefetch_handle.wait()
             self._prefetch_handle = None
@@ -2544,10 +2526,10 @@ class GTPShardedParam(torch.nn.Parameter):
     def _wait_reduce_scatter(self, finalize_grad=False) -> bool:
         """Wait on this weight's in-flight wgrad reduce-scatter, optionally accumulating it.
 
-        Enters the rs_stream context so handle.wait() + rs_event.record() land on rs_stream
-        (mirrors _wait_param_gather). With finalize_grad=True, main_grad.add_ also runs on
-        rs_stream right after the NCCL RS — starts during AG drain, not after, avoiding
-        SM-saturation that blocks cross-graph overlap.
+        Ordinary RS already records ring-slot readiness and rs_event at issue time; this enters
+        rs_stream so deferred FP32-accum handle.wait() + rs_event.record() (and main_grad.add_
+        when finalize_grad=True) land on rs_stream right after the NCCL RS — starting during AG
+        drain rather than after, avoiding SM-saturation that blocks cross-graph overlap.
 
         Returns:
             True if this weight had a reduce-scatter in flight and it was waited on, False if
@@ -2563,9 +2545,10 @@ class GTPShardedParam(torch.nn.Parameter):
             if self._wgrad_rs_handle is not None:
                 waited = True
                 self._wgrad_rs_handle.wait()
-                self._record_wgrad_ring_slots_ready()
+                if not self._rs_completion_recorded:
+                    self._record_wgrad_ring_slots_ready()
+                    self.rs_event.record()
                 self._wgrad_rs_handle = None
-                self.rs_event.record()
                 if finalize_grad:
                     cache = get_global_GTP_cache()
                     for w in self._weights:
@@ -2730,30 +2713,22 @@ class GTPShardedParam(torch.nn.Parameter):
             outer_sync_event.record(outer_stream)
             rs_stream.wait_event(outer_sync_event)
             rs_ctx = torch.cuda.stream(rs_stream)
+            self._rs_completion_recorded = False
         else:
             rs_ctx = nullcontext()
 
         with rs_ctx:
             # Deferred FP32 sums still need their asynchronous Work lifecycle. Ordinary RS
-            # can dispatch directly while preserving the existing asynchronous finalization.
-            dispatch_on_gtp_stream = (
-                async_op and not fp32_accumulation and should_dispatch_on_gtp_stream()
-            )
-            if dispatch_on_gtp_stream:
-                # Padding may create temporary input tensors. Without a Work handle to
-                # keep them alive, record their RS-stream use so the allocator cannot
-                # reuse their memory before reduce-scatter finishes.
-                for tensor in wgrads:
-                    tensor.record_stream(rs_stream)
+            # always dispatches directly on the active stream (rs_stream when async, caller
+            # stream when sync) while preserving asynchronous finalization.
             if fp32_accumulation:
                 nvtx_range_push(f"{nvtx_label}.gtp_rs_fp32accum")
                 outputs, sum_handles = [], []
                 if len(wgrads) > 1:
-                    # Batched: group the all-to-alls into one ncclGroupStart/End, exactly like
-                    # the plain batched RS below. Unlike that path we cannot hand the manager
-                    # back as the handle: the manager waits only on the underlying NCCL collective
-                    # to complete, and each fp32-accum handle still owes a local FP32 sum. So the
-                    # sums are deferred behind the manager's work in one composite handle.
+                    # Batched: group the all-to-alls into one ncclGroupStart/End, like the plain
+                    # batched RS below. Because the manager waits only on the underlying NCCL
+                    # collective while each fp32-accum handle still owes a local FP32 sum, defer
+                    # the sums behind the manager's work in one composite handle.
                     with torch.distributed._coalescing_manager(
                         group=self.group, device=wgrads[0].device, async_ops=True
                     ) as cm:
@@ -2780,31 +2755,42 @@ class GTPShardedParam(torch.nn.Parameter):
                 self._release_wgrad_scratch(("_rs_a2a_bufs",), ready_event=self.rs_event)
                 return outputs, None, release_bufs
 
+            if async_op:
+                # Padding may create temporary input tensors. Without a Work handle to
+                # keep them alive, record their RS-stream use so the allocator cannot
+                # reuse their memory before reduce-scatter finishes.
+                for tensor in wgrads:
+                    tensor.record_stream(rs_stream)
+
             if len(wgrads) == 1:
                 nvtx_range_push(f"{nvtx_label}.gtp_rs")
-                out, handle = reduce_scatter_along_first_dim(
-                    wgrads[0],
-                    self.group,
-                    async_op=async_op and not dispatch_on_gtp_stream,
-                    output=out_buffers[0],
+                out, _ = reduce_scatter_along_first_dim(
+                    wgrads[0], self.group, async_op=False, output=out_buffers[0]
                 )
                 nvtx_range_pop(f"{nvtx_label}.gtp_rs")
-                return [out], handle, release_bufs
+                outputs = [out]
+            else:
+                outputs = []
+                nvtx_range_push(f"{nvtx_label}.batched_gtp_rs")
+                # reduce_scatter_tensor uses fast-path coalescing. Adding device coalescing
+                # can create an outer Work that retains input tensors across graph replay.
+                with torch.distributed._coalescing_manager(group=self.group, async_ops=False):
+                    for out_buffer, tensor in zip(out_buffers, wgrads):
+                        out, _ = reduce_scatter_along_first_dim(
+                            tensor, self.group, output=out_buffer
+                        )
+                        outputs.append(out)
+                nvtx_range_pop(f"{nvtx_label}.batched_gtp_rs")
 
-            outputs = []
-            nvtx_range_push(f"{nvtx_label}.batched_gtp_rs")
-            # reduce_scatter_tensor uses fast-path coalescing. Adding device coalescing
-            # can replace its Work handle with an outer Work, retaining input tensors
-            # after the returned handle is waited on.
-            with torch.distributed._coalescing_manager(
-                group=self.group, async_ops=async_op and not dispatch_on_gtp_stream
-            ) as cm:
-                for out_buffer, tensor in zip(out_buffers, wgrads):
-                    out, _ = reduce_scatter_along_first_dim(tensor, self.group, output=out_buffer)
-                    outputs.append(out)
-            nvtx_range_pop(f"{nvtx_label}.batched_gtp_rs")
+            if async_op:
+                # Record completion at issue time (mirrors AG): recording at wait time on
+                # rs_stream would order this weight's events behind later weights' RS on the
+                # same stream and stall deferred lag-1 finalization.
+                self._record_wgrad_ring_slots_ready()
+                self.rs_event.record()
+                self._rs_completion_recorded = True
 
-            return outputs, cm if async_op else None, release_bufs
+            return outputs, None, release_bufs
 
     def _prepare_wgrad_reduce_scatter_inputs(self, wgrads):
         """Split each wgrad into what the reduce-scatter sends and what to free once it
@@ -3094,7 +3080,7 @@ class _TicketSlot:
 
     key: tuple  # cache key (shape, dtype, ...)
     param: "GTPShardedParam"  # for lazy allocation metadata
-    dtype: object  # torch.dtype or tex.DType
+    dtype: object  # torch.dtype or te.pytorch.DType
     reduce_scatter: bool
     fwd: bool
     chain_id: str = GTPChain.GRAPHED.value  # chain this slot belongs to
@@ -3125,15 +3111,14 @@ class GTPWeightCache:
     """
 
     # Bytes per element for known dtypes (for logging). Add entries when GTP caches buffers of
-    # new quantized dtypes — only DType values the TE pybind bindings expose (verify via
-    # hasattr(tex.DType, ...) before adding speculative entries).
+    # new quantized dtypes supported by TE's public Python DType enum.
     _BYTES_PER_ELEMENT = {
         torch.bfloat16: 2,
         torch.float16: 2,
         torch.float32: 4,
-        tex.DType.kFloat4E2M1: 0.5,
-        tex.DType.kFloat8E4M3: 1,
-        tex.DType.kFloat8E5M2: 1,
+        te.pytorch.DType.kFloat4E2M1: 0.5,
+        te.pytorch.DType.kFloat8E4M3: 1,
+        te.pytorch.DType.kFloat8E5M2: 1,
     }
 
     def __init__(self):
@@ -3335,14 +3320,15 @@ def wait_async_comms(
 ):
     """Drain in-flight GTP asynchronous communication.
 
-    This drains AG and recompute-AG handles and, unless ``skip_rs`` is set, wgrad RS handles.
-    AG and recompute-AG issue their underlying Work wait and completion event at the gather
-    site; draining them here only retires host tracking. During CUDA graph capture, these
+    This drains AG and recompute-AG host tracking and, unless ``skip_rs`` is set, wgrad RS handles.
+    AG, recompute-AG, and ordinary RS dispatch directly on ``ag_stream`` / ``rs_stream`` and record
+    their completion event at the issue site; draining them here only retires host tracking (only
+    deferred FP32-accum RS still carries a Work handle). During CUDA graph capture, these
     operations belong to the producer graph. Partial graphs use ``external=True`` to emit
     event-record and event-wait nodes that preserve the dependency
     between separately captured graphs at replay. The host must launch the producer graph before
     the consumer graph so its record is the one observed by the wait. An AG handoff marker prevents
-    the consumer from draining the same Work handle again; the consumer still waits on the event.
+    the consumer from re-draining host tracking; the consumer still waits on the event.
     When requested, an RS result is also accumulated into ``main_grad`` before graph completion.
     Full-iteration graphs use internal events because the producer and consumer are in one
     graph, exposing their dependencies to capture-time allocator reuse.

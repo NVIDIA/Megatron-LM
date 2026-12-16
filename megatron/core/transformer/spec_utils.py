@@ -20,6 +20,9 @@ class ModuleSpec:
             module class itself e.g. `ModuleClass` (which is already imported
             using `from module.location import ModuleClass`).
         params (dict): A dictionary of params that need to be passed while init.
+        build_hook: Optional wrapper for class construction. It receives the resolved class
+            followed by its constructor arguments (including spec params and submodules),
+            and returns the constructed instance.
 
     """
 
@@ -27,6 +30,7 @@ class ModuleSpec:
     params: dict = field(default_factory=lambda: {})
     submodules: object = None
     metainfo: dict = field(default_factory=lambda: {})
+    build_hook: Callable[..., Any] | None = None
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         """Builds an instance of the module from the spec.
@@ -124,8 +128,11 @@ def build_module(spec_or_module: Union[ModuleSpec, type], *args, **kwargs):
     if hasattr(spec_or_module, "submodules") and spec_or_module.submodules is not None:
         kwargs["submodules"] = spec_or_module.submodules
 
+    constructor = module
+    if isinstance(spec_or_module, ModuleSpec) and spec_or_module.build_hook is not None:
+        constructor = functools.partial(spec_or_module.build_hook, module)
     try:
-        return module(
+        return constructor(
             *args, **spec_or_module.params if hasattr(spec_or_module, "params") else {}, **kwargs
         )
     except Exception as e:
