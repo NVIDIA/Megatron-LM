@@ -90,8 +90,8 @@ def get_forward_backward_func(
             loss_mask = loss_mask.view(-1).float()
 
             # Each context parallel rank holds part of the sequence, so sum the loss and
-            # the token count over the CP group before dividing. The clamp gives 0
-            # instead of NaN when every token is masked.
+            # the token count over the CP group before dividing. If every token is masked,
+            # the loss sum is zero, so dividing by 1 keeps the loss at zero.
             loss = torch.cat(
                 [torch.sum(losses.view(-1) * loss_mask).view(1), loss_mask.sum().view(1)]
             )
