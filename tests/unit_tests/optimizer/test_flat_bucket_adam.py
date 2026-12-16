@@ -243,6 +243,22 @@ def test_flat_bucket_adam_state_dict_roundtrip(model_parallel):
     _assert_bitwise_equal(ref_model, ref_optimizer, model, optimizer)
 
 
+def test_flat_bucket_adam_offload_after_load_state_dict(model_parallel):
+    # Offloading before the first step after load_state_dict must keep the loaded (nonzero)
+    # moments instead of rebinding the stale flat-buffer views.
+    ref_model, ref_optimizer = _build(False, 1.0, None)
+    model, optimizer = _build(True, 1.0, None)
+    for m, o in ((ref_model, ref_optimizer), (model, optimizer)):
+        _train(m, o, steps=2, loss_scale=1000.0)
+    for opt in _dist_optimizers(ref_optimizer) + _dist_optimizers(optimizer):
+        opt.load_state_dict(opt.state_dict())
+    optimizer.offload_to_cpu()
+    optimizer.restore_from_cpu()
+    for m, o in ((ref_model, ref_optimizer), (model, optimizer)):
+        _train(m, o, steps=2, loss_scale=1000.0, first_step=2)
+    _assert_bitwise_equal(ref_model, ref_optimizer, model, optimizer)
+
+
 def test_flat_bucket_adam_rejects_clip_outside_optimizer(model_parallel):
     # A clip that bypasses the optimizer's clip hook (here a direct clip_grad_by_total_norm_fp32
     # call on the main params, as a custom training loop might do) finds no FP32 main grads; the
