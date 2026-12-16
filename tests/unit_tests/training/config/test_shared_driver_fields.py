@@ -45,7 +45,7 @@ def test_native_cli_owns_training_controls():
     arguments.add_megatron_arguments(parser)
     flags = parser._option_string_actions
     assert "--num-epochs" not in flags
-    assert "--also-save-hf-checkpoint" not in flags
+    assert "--also-save-hf-checkpoint" in flags
     args = parser.parse_args(
         [
             "--eval-iters",
@@ -57,6 +57,7 @@ def test_native_cli_owns_training_controls():
             "--external-gpu-device-mapping",
             "--spiky-loss-factor",
             "3.0",
+            "--also-save-hf-checkpoint",
         ]
     )
     assert args.eval_iters == 7
@@ -65,6 +66,7 @@ def test_native_cli_owns_training_controls():
     assert args.max_steps == 1000
     assert args.external_gpu_device_mapping
     assert args.spiky_loss_factor == 3.0
+    assert args.also_save_hf_checkpoint
     defaults = parser.parse_args([])
     assert defaults.check_optimizer_step_success
     assert not defaults.skip_sync_grad_norm_across_mp
@@ -72,5 +74,6 @@ def test_native_cli_owns_training_controls():
     assert defaults.max_steps is None
     assert not defaults.external_gpu_device_mapping
     assert defaults.spiky_loss_factor == 10.0
+    assert not defaults.also_save_hf_checkpoint
     with pytest.raises(SystemExit):
         parser.parse_args(["--timing-log-level", "-1"])
