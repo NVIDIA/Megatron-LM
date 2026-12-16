@@ -5,6 +5,7 @@
 """Dataset-only contracts for pipelines outside the indexed GPT dataset builder."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,10 @@ if TYPE_CHECKING:
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tokenizers.base_tokenizer import MegatronTokenizerBase
     from megatron.training.config.dataset_config import DataloaderConfig
+
+
+# Dataset packages register recipe providers here; legacy callbacks need no registration.
+DATASET_PROVIDERS: dict[type, Callable] = {}
 
 
 @dataclass(frozen=True)

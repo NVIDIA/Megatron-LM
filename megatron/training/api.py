@@ -9,19 +9,11 @@ from megatron.core.enums import ModelType
 from megatron.training.callbacks import Callback, CallbackManager
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.datasets.base import CustomDatasetConfig
-from megatron.training.datasets.providers import (
-    build_gpt_datasets,
-    is_dataset_built_on_rank,
-)
+from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.global_vars import set_run_config
 from megatron.training.models.gpt import GPTModelConfig
 from megatron.training.models.hybrid import HybridModelConfig
 from megatron.training.training import pretrain as pretrain_loop
-
-
-def _built_on_every_rank(vp_stage: int | None = None, is_packed_sequence: bool = False) -> bool:
-    """``build_gpt_datasets`` rank predicate that builds the datasets on every rank."""
-    return True
 
 
 def pretrain(
@@ -33,9 +25,7 @@ def pretrain(
 
     Supports builder-backed GPT/Hybrid models (including their VLM subclasses)
     with datasets and dataloaders described by ``config.data``. The VLM step
-    reads its own batch on every model-parallel rank, so with it the datasets
-    are built on every rank; other steps keep the GPT rule
-    (``megatron.training.datasets.providers.is_dataset_built_on_rank``). Custom
+    reads on TP rank zero of each pipeline stage and broadcasts within TP. Custom
     model providers use ``megatron.training.training.pretrain`` directly.
     Config-only checkpoint save/resume currently supports ``torch_dist``;
     legacy CLI MoE upcycling is not supported by this entrypoint.
@@ -71,7 +61,6 @@ def pretrain(
             )
     config.validate()
     set_run_config(config)
-    built_on_rank = _built_on_every_rank if step is vlm_step else is_dataset_built_on_rank
     dataset = config.data.dataset
     if isinstance(dataset, CustomDatasetConfig):
         from megatron.bridge.data.utils import get_dataset_provider
@@ -85,5 +74,4 @@ def pretrain(
         ModelType.encoder_or_decoder,
         forward_step_func,
         callbacks=callbacks,
-        dataset_rank_predicate=built_on_rank,
     )

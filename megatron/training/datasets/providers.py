@@ -19,7 +19,7 @@ from typing import Any, Callable, Optional
 from megatron.core import mpu
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
-from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
+from megatron.training.datasets.base import DATASET_PROVIDERS, CustomDatasetConfig, DatasetBuildContext
 
 
 def is_dataset_built_on_rank_explicit(
@@ -124,9 +124,23 @@ def build_gpt_datasets(
     return train_ds, valid_ds, test_ds
 
 
-def bind_recipe_dataset_provider(provider, selected_type, data_config, built_on_rank):
-    """Supply runtime inputs after startup callbacks have finalized the dataset selection."""
+def _is_vlm_dataset_rank(*, vp_stage: int | None = None, is_packed_sequence: bool = False) -> bool:
+    """Every pipeline stage needs visual metadata; one TP rank reads it."""
+    return mpu.get_tensor_model_parallel_rank() == 0
 
+
+def bind_recipe_dataset_provider(provider, selected_type, data_config, forward_step):
+    """Bind registered recipe providers; low-level callers supply their own ready-to-call provider."""
+    if provider is not build_gpt_datasets and not (
+        issubclass(selected_type, CustomDatasetConfig) and provider in DATASET_PROVIDERS.values()
+    ):
+        return provider
+
+    from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
+
+    while isinstance(forward_step, partial):
+        forward_step = forward_step.func
+    built_on_rank = _is_vlm_dataset_rank if forward_step is vlm_step else is_dataset_built_on_rank
     dataset = data_config.dataset
     if type(dataset) is not selected_type:
         if isinstance(dataset, CustomDatasetConfig):
@@ -170,8 +184,10 @@ def call_dataset_provider(
     )
     datasets = provider(context.sample_counts, dataset, native_context=context)
     if data_config.dataloader.dataloader_type == "external":
-        # External VLM loaders own their rank layout. vlm_step consumes a batch
-        # on every model-parallel rank; GPT's TP0-only broadcast rule does not apply.
+        # External providers may prepare sources collectively. Only TP readers keep
+        # their VLM loader; other forward steps retain the provider's own rank layout.
+        if built_on_rank is _is_vlm_dataset_rank and not built_on_rank():
+            return None, None, None
         return datasets
     if not built_on_rank(vp_stage=vp_stage, is_packed_sequence=data_config.has_cu_seqlens()):
         return None, None, None

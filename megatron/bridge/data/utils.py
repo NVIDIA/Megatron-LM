@@ -42,6 +42,7 @@ from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig, Moc
 from megatron.core.datasets.gpt_fim_dataset import GPTFIMDataset, GPTFIMDatasetConfig
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.training.datasets.base import DATASET_PROVIDERS
 from megatron.training.utils import print_rank_0
 
 
@@ -102,15 +103,17 @@ def pretrain_train_valid_test_datasets_provider(
     return train_ds, valid_ds, test_ds
 
 
-DATASET_PROVIDERS: dict[type, Callable] = {
-    GPTDatasetConfig: pretrain_train_valid_test_datasets_provider,
-    GPTFIMDatasetConfig: pretrain_train_valid_test_datasets_provider,
-    GPTSFTDatasetConfig: gpt_sft_train_valid_test_datasets_provider,
-    DirectHFSFTDatasetConfig: direct_hf_sft_train_valid_test_datasets_provider,
-    EnergonDatasetConfig: energon_train_valid_test_datasets_provider,
-    MockVLMSFTDatasetConfig: mock_vlm_sft_train_valid_test_datasets_provider,
-    MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
-}
+DATASET_PROVIDERS.update(
+    {
+        GPTDatasetConfig: pretrain_train_valid_test_datasets_provider,
+        GPTFIMDatasetConfig: pretrain_train_valid_test_datasets_provider,
+        GPTSFTDatasetConfig: gpt_sft_train_valid_test_datasets_provider,
+        DirectHFSFTDatasetConfig: direct_hf_sft_train_valid_test_datasets_provider,
+        EnergonDatasetConfig: energon_train_valid_test_datasets_provider,
+        MockVLMSFTDatasetConfig: mock_vlm_sft_train_valid_test_datasets_provider,
+        MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
+    }
+)
 
 
 def get_dataset_provider(dataset_config: object) -> Callable:
