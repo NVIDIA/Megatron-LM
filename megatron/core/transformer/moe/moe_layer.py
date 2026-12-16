@@ -690,11 +690,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
             RouterReplay.replay_indices_for_call(
                 getattr(self.router, "router_replay", None), replay_topk_idx
             ),
-            (
-                self.router.input_grad_fanin_for_call(fanin)
-                if fanin is not None
-                else nullcontext()
-            ),
+            self.router.input_grad_fanin_for_call(fanin) if fanin is not None else nullcontext(),
         ):
             probs, routing_map = apply_module(self.router)(
                 hidden_states,

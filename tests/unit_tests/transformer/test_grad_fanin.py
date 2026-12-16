@@ -391,9 +391,7 @@ class TestMoEFuseInputGradInactiveReasons:
             "fc1": _shared_experts(),
             "fc1-no-te": _shared_experts(supports_grad_fanin=False),
         }[shared_experts]
-        reasons = moe_fuse_input_grad_inactive_reasons(
-            _moe_cfg(**cfg), experts, recompute, tp_size
-        )
+        reasons = moe_fuse_input_grad_inactive_reasons(_moe_cfg(**cfg), experts, recompute, tp_size)
         assert any(expected in reason for reason in reasons), reasons
 
 
@@ -597,4 +595,3 @@ class TestTransformerLayerFanIn:
         layer(x.clone().requires_grad_(), attention_mask=mask)
         assert getattr(layer.mlp, "_input_grad_fanin_cur", None) is None
         assert len(layer.mlp.shared_experts.linear_fc1._forward_pre_hooks) == 0
-
