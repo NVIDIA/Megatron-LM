@@ -10,6 +10,8 @@ try:
     import triton
     import triton.language as tl
 
+    from megatron.core.inference.triton_pdl import gdc_wait, pdl_kwargs
+
     HAVE_TRITON = True
 except ImportError:
     from unittest.mock import MagicMock
@@ -57,8 +59,12 @@ def causal_conv1d_update_kernel(
     HAS_STATE_INDICES: tl.constexpr,
     HAS_INT_STATE: tl.constexpr,
     SILU_ACTIVATION: tl.constexpr,
+    BATCH_INVARIANT: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     """Triton implementation of causal_conv1d_update (kernel)."""
+    if USE_PDL:
+        gdc_wait()
     batch_id = tl.program_id(0)
     channel_block_id = tl.program_id(1)
 
@@ -222,7 +228,14 @@ def causal_conv1d_update_kernel(
         elif WIDTH == 3:
             out_val += w0 * x_val_0 + w1 * x_val_1 + w2 * x_val_2
         elif WIDTH == 4:
-            out_val += w0 * x_val_0 + w1 * x_val_1 + w2 * x_val_2 + w3 * x_val_3
+            if BATCH_INVARIANT:
+                # Match training and varlen prefill: include bias before the taps.
+                out_val += w0 * x_val_0
+                out_val += w1 * x_val_1
+                out_val += w2 * x_val_2
+                out_val += w3 * x_val_3
+            else:
+                out_val += w0 * x_val_0 + w1 * x_val_1 + w2 * x_val_2 + w3 * x_val_3
 
         if SILU_ACTIVATION:
             out_val = out_val * tl.sigmoid(out_val)
@@ -238,8 +251,13 @@ def causal_conv1d_update(
     silu_activation: bool,
     conv_state_indices: torch.Tensor | None,
     intermediate_conv_states: torch.Tensor | None = None,
+    *,
+    batch_invariant: bool = False,
 ) -> torch.Tensor:
-    """Triton implementation of causal_conv1d_update (entrypoint)."""
+    """Update causal-convolution history and return the convolved inputs.
+
+    ``batch_invariant`` matches training/prefill bias accumulation for width four.
+    """
 
     # Check if input is 2D, temporarily treat as 3D for uniform processing
     is_2d = x.dim() == 2
@@ -318,6 +336,8 @@ def causal_conv1d_update(
         HAS_STATE_INDICES=has_state_indices,
         HAS_INT_STATE=has_int_state,
         SILU_ACTIVATION=silu_activation == "silu",
+        BATCH_INVARIANT=batch_invariant,
+        **pdl_kwargs(),
     )
 
     if is_2d:
