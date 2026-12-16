@@ -24,7 +24,7 @@ from megatron.bridge.data.collators.registry import resolve_model_collate
 from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
 from megatron.bridge.models.exaone.exaone45.exaone45_collate import exaone45_collate_fn
 from megatron.bridge.models.exaone.exaone45.exaone45_config import Exaone45ModelConfig
-from megatron.bridge.models.exaone.recipes.h100 import exaone45
+from megatron.bridge.models.exaone.exaone45.recipes.h100 import exaone45
 from megatron.core._rank_utils import safe_get_rank
 from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
@@ -211,7 +211,7 @@ def test_run_recipe_dry_run(capsys):
     run_recipe.main(
         [
             "--recipe",
-            f"megatron.bridge.models.exaone.recipes.h100.exaone45:{RECIPE}",
+            f"megatron.bridge.models.exaone.exaone45.recipes.h100.exaone45:{RECIPE}",
             "--dry-run",
             "train.train_iters=50",
         ]
