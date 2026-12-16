@@ -78,6 +78,22 @@ class XiaomiMiMoQKVMapping(ColumnParallelMapping):
             for k, v in super().megatron_to_hf(megatron_weights, megatron_module).items()
         }
 
+    def megatron_to_hf_quant(
+        self,
+        megatron_weights,
+        megatron_module,
+        quantization_checker,
+        quant_fn,
+        quant_block_size=None,
+    ):
+        """Use ordinary export unless the caller requests quantization of the QKV projection."""
+        if quantization_checker(str(self.megatron_param)):
+            raise ValueError(
+                f"{self.megatron_param}: quantized QKV export does not support interleaved rows. "
+                "Exclude this projection from quantization or use the floating-point HF export."
+            )
+        return self.megatron_to_hf(megatron_weights, megatron_module)
+
 
 @MegatronModelBridge.register_bridge(
     source="MiMoV2ForCausalLM", target=HybridModel, model_type="mimo_v2"

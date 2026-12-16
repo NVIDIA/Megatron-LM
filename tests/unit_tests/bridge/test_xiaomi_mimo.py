@@ -115,6 +115,26 @@ def test_asymmetric_qkv_group_order():
         torch.testing.assert_close(shard, group)
 
 
+def test_quant_export_handles_qkv_selection():
+    mapping = XiaomiMiMoQKVMapping("native.qkv", "hf.qkv", heads=4, groups=2, qk_dim=2, v_dim=1)
+    owner = torch.nn.Module()
+    hf = torch.arange(14, dtype=torch.bfloat16).reshape(-1, 1)
+    native = mapping.interleave(hf)
+
+    def unexpected_quantizer(weight, block_size):
+        pytest.fail("The QKV mapping must resolve row order before invoking a quantizer.")
+
+    selected = {"native.qkv"}
+    with pytest.raises(ValueError, match="quantized QKV export"):
+        mapping.megatron_to_hf_quant(native, owner, selected.__contains__, unexpected_quantizer)
+    selected.clear()
+    exported = mapping.megatron_to_hf_quant(
+        native, owner, selected.__contains__, unexpected_quantizer
+    )
+    assert set(exported) == {"hf.qkv"}
+    torch.testing.assert_close(exported["hf.qkv"], hf, rtol=0, atol=0)
+
+
 def test_fp8_source_shards_have_independent_padded_scale_grids():
     bridge = XiaomiMiMoBridge()
     bridge.hf_config = SimpleNamespace(
