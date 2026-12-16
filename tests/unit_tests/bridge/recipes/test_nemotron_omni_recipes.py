@@ -14,7 +14,7 @@ from transformers import NemotronHConfig
 from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
 from megatron.bridge.data.sft_processing import ChatSFTPreprocessingConfig
 from megatron.bridge.models.nemotron.nemotron_omni import NemotronOmniModelConfig
-from megatron.bridge.models.nemotron.recipes.h100 import nemotron_omni
+from megatron.bridge.models.nemotron.nemotron_omni.recipes.h100 import nemotron_omni
 from megatron.training.argument_utils import resolve_tokenizer_vocab_size
 from megatron.training.config import PretrainConfigContainer, container
 from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
@@ -244,7 +244,7 @@ def test_run_recipe_dry_run(capsys):
     run_recipe.main(
         [
             "--recipe",
-            "megatron.bridge.models.nemotron.recipes.h100.nemotron_omni"
+            "megatron.bridge.models.nemotron.nemotron_omni.recipes.h100.nemotron_omni"
             ":nemotron_omni_cord_v2_sft_4gpu_h100_bf16_config",
             "--dry-run",
             "train.train_iters=50",

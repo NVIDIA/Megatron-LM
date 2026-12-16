@@ -12,8 +12,8 @@ import torch
 from transformers import GlmMoeDsaConfig
 
 from megatron.bridge.models.glm.glm5.glm5_config import GLM5ModelConfig
-from megatron.bridge.models.glm.recipes.gb200 import glm5 as gb200_recipes
-from megatron.bridge.models.glm.recipes.h100 import glm5 as h100_recipes
+from megatron.bridge.models.glm.glm5.recipes.gb200 import glm5 as gb200_recipes
+from megatron.bridge.models.glm.glm5.recipes.h100 import glm5 as h100_recipes
 from megatron.core.datasets.gpt_dataset import MockGPTDataset
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols, parse_hybrid_pattern
 from megatron.core.tokenizers.utils.build_tokenizer import vocab_size_with_padding
