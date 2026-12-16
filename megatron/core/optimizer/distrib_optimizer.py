@@ -3680,9 +3680,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         from .layer_wise_optimizer import _bucket_is_managed_by_layer_wise_optimizer
 
         for model_chunk in self.model_chunks:
-            for bucket_group in (
-                model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
-            ):
+            # The same dispatch order as DistributedDataParallel.start_param_sync.
+            dispatch_order = getattr(model_chunk, "param_gather_bucket_groups", None)
+            if dispatch_order is not None:
+                bucket_groups = dispatch_order()
+            else:
+                bucket_groups = (
+                    model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
+                )
+            for bucket_group in bucket_groups:
                 if not bucket_group.buckets:
                     continue
                 if _bucket_is_managed_by_layer_wise_optimizer(bucket_group.buckets[0]):
