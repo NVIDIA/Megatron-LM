@@ -312,7 +312,7 @@ class InferenceSetupConfig:
     (aarch64) hosts only. Disable with --no-require-gpu-local-cpu-affinity."""
 
     inference_shortcut_moe_schedule: Literal["main_stream", "ordered"] = "main_stream"
-    """Order TP and EP collectives across streams for eligible BF16 GDP layers at TP > 1."""
+    """Order TP and EP collectives across streams for eligible BF16 GDP and DSA layers at TP > 1."""
 
     inference_shortcut_moe_overlap: bool = False
     """Overlap Shortcut MoE routing, experts and communication during dynamic inference."""

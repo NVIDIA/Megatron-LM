@@ -1935,7 +1935,7 @@ def _add_inference_args(parser):
         choices=('main_stream', 'ordered'),
         default='main_stream',
         help='Schedule for --inference-shortcut-moe-overlap. '
-        'Ordered applies to eligible BF16 GDP layers at TP > 1.',
+        'Ordered applies to eligible BF16 GDP and DSA layers at TP > 1.',
     )
 
     group.add_argument('--inference-batch-times-seqlen-threshold',

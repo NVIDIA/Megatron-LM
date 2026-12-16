@@ -21,7 +21,7 @@ from typing import Sequence
 
 import torch
 
-from megatron.core.extensions.transformer_engine import TENorm
+from megatron.core.extensions.transformer_engine import TELinear, TENorm
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
@@ -471,13 +471,58 @@ class ShortcutMoEBlock(MegatronModule):
         )
         return hidden_states
 
-    def _forward_ordered_gdp_overlap(
+    def _ordered_overlap_projections(self):
+        """Return the dispatch hook registration and output projection for a supported mixer."""
+        from megatron.core.tensor_parallel.inference_layers import (
+            InferenceLayerNormColumnParallelLinear,
+            InferenceRowParallelLinear,
+        )
+
+        if isinstance(self.compute_layer, MambaLayer):
+            from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
+
+            mixer = self.compute_layer.mixer
+            if (
+                type(mixer) is GatedDeltaProductMixer
+                and type(mixer.in_proj) is InferenceLayerNormColumnParallelLinear
+                and type(mixer.out_proj) is InferenceRowParallelLinear
+            ):
+                # GDP's input projection queues the gather and GEMM together.
+                return mixer.in_proj.register_forward_hook, mixer.out_proj
+        elif isinstance(self.compute_layer, TransformerLayer):
+            from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
+                DSGQACoreAttention,
+                DSGroupedSelfAttention,
+                SimplifiedDSGQAIndexer,
+            )
+
+            attention = self.compute_layer.self_attention
+            if (
+                type(attention) is DSGroupedSelfAttention
+                and type(attention.core_attention) is DSGQACoreAttention
+                and type(attention.linear_qkv) is InferenceLayerNormColumnParallelLinear
+                and type(attention.linear_proj) is InferenceRowParallelLinear
+            ):
+                indexer = attention.core_attention.indexer
+                if (
+                    type(indexer) is SimplifiedDSGQAIndexer
+                    and type(indexer.linear_q) is TELinear
+                    and type(indexer.linear_k) is TELinear
+                ):
+                    # QKV preparation and the indexer input gather are already
+                    # queued. The duplicated indexer projections and sparse
+                    # attention can run alongside dispatch.
+                    return indexer.linear_q.register_forward_pre_hook, attention.linear_proj
+        return None
+
+    def _forward_ordered_overlap(
         self,
         hidden_states,
         route_input,
         route_probs,
         *,
-        mixer,
+        register_dispatch_hook,
+        output_projection,
         inference_context,
         attention_mask,
         rotary_pos_emb,
@@ -486,7 +531,7 @@ class ShortcutMoEBlock(MegatronModule):
         padding_mask,
         quant_context_factory,
     ):
-        """Order TP input projection, EP dispatch, remaining TP, and EP combine."""
+        """Order input TP, EP dispatch, remaining TP, and EP combine."""
         main_stream = torch.cuda.current_stream()
         mixer_stream = self._get_moe_overlap_stream()
         if self.dispatch_done_event is None:
@@ -495,13 +540,14 @@ class ShortcutMoEBlock(MegatronModule):
         dispatched = None
         moe = self.moe_layer.mlp
 
-        def dispatch_after_input_projection(_module, _args, _output):
+        def dispatch_after_input_tp(_module, _args, _output=None):
+            # GDP calls this after its input projection. DSA calls it before
+            # the indexer query projection, after the indexer's input gather.
             nonlocal dispatched
             if dispatched is not None:
-                raise RuntimeError("Ordered Shortcut MoE expects one GDP input projection")
+                raise RuntimeError("Ordered Shortcut MoE expects one input TP boundary")
             with torch.cuda.stream(main_stream):
-                # Wait for the input gather and GEMM. Later GDP compute on the
-                # mixer stream can run alongside dispatch.
+                # Snapshot the input TP work already queued on the mixer stream.
                 main_stream.wait_stream(mixer_stream)
                 with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
                     dispatched = moe.dispatch(route_input, route_probs)
@@ -509,8 +555,10 @@ class ShortcutMoEBlock(MegatronModule):
 
         def wait_before_output_projection(_module, _args):
             if dispatched is None:
-                raise RuntimeError("Ordered Shortcut MoE needs dispatch before GDP output")
-            # GDP's output projection is the next TP collective. Shared-expert TP
+                raise RuntimeError(
+                    "Ordered Shortcut MoE needs dispatch before the output projection"
+                )
+            # The output projection issues the next TP collective. Shared-expert TP
             # work follows it on the same stream.
             mixer_stream.wait_event(dispatch_done)
 
@@ -522,8 +570,8 @@ class ShortcutMoEBlock(MegatronModule):
             # These hooks enqueue device waits during eager execution and graph
             # capture. They are removed when this mixer forward exits.
             with (
-                mixer.in_proj.register_forward_hook(dispatch_after_input_projection),
-                mixer.out_proj.register_forward_pre_hook(wait_before_output_projection),
+                register_dispatch_hook(dispatch_after_input_tp),
+                output_projection.register_forward_pre_hook(wait_before_output_projection),
                 quant_context_factory(self.compute_layer.config, self.attn_layer_idx),
             ):
                 compute_output = self._forward_compute_atomic(
@@ -536,7 +584,7 @@ class ShortcutMoEBlock(MegatronModule):
                     padding_mask=padding_mask,
                 )
             if dispatched is None:
-                raise RuntimeError("Ordered Shortcut MoE did not reach the GDP input projection")
+                raise RuntimeError("Ordered Shortcut MoE did not reach the input TP boundary")
             with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
                 shared_expert_output, moe_unflatten_mbs, residual, mlp_state = (
                     self._moe_shared_experts(
@@ -577,7 +625,7 @@ class ShortcutMoEBlock(MegatronModule):
         attn_recompute_context,
         moe_recompute_context,
     ):
-        """Run Shortcut MoE overlap with the default or ordered GDP stream schedule.
+        """Run Shortcut MoE overlap with the default or ordered stream schedule.
 
         By default, every collective stays on the main stream, in the same program order on every rank:
         the predecessor's and the shared expert's TP / sequence-parallel collectives, and the
@@ -608,29 +656,15 @@ class ShortcutMoEBlock(MegatronModule):
         if not isinstance(self.moe_layer.mlp.token_dispatcher, NVLSAllGatherVDispatcher):
             raise RuntimeError("Shortcut MoE inference overlap requires the active NVLS dispatcher")
 
-        ordered_mixer = None
+        ordered_projections = None
         if (
             getattr(inference_context.config, "inference_shortcut_moe_schedule", "main_stream")
             == "ordered"
             and get_pg_size(self.tp_group) > 1
-            and isinstance(self.compute_layer, MambaLayer)
             and not self.compute_layer.config.fp8
             and not self.moe_layer.config.fp8
         ):
-            from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
-            from megatron.core.tensor_parallel.inference_layers import (
-                InferenceLayerNormColumnParallelLinear,
-                InferenceRowParallelLinear,
-            )
-
-            mixer = self.compute_layer.mixer
-            # The built-in dynamic GDP path issues its TP collectives in these projections.
-            if (
-                type(mixer) is GatedDeltaProductMixer
-                and type(mixer.in_proj) is InferenceLayerNormColumnParallelLinear
-                and type(mixer.out_proj) is InferenceRowParallelLinear
-            ):
-                ordered_mixer = mixer
+            ordered_projections = self._ordered_overlap_projections()
 
         main_stream = torch.cuda.current_stream()
         shortcut_stream = self._get_moe_overlap_stream()
@@ -642,17 +676,19 @@ class ShortcutMoEBlock(MegatronModule):
                 packed_seq_params=packed_seq_params,
                 recompute_context=None,
             )
-            if ordered_mixer is None:
+            if ordered_projections is None:
                 dispatched_input, dispatched_probs = self.moe_layer.mlp.dispatch(
                     route_input, route_probs
                 )
 
-        if ordered_mixer is not None:
-            return self._forward_ordered_gdp_overlap(
+        if ordered_projections is not None:
+            register_dispatch_hook, output_projection = ordered_projections
+            return self._forward_ordered_overlap(
                 hidden_states,
                 route_input,
                 route_probs,
-                mixer=ordered_mixer,
+                register_dispatch_hook=register_dispatch_hook,
+                output_projection=output_projection,
                 inference_context=inference_context,
                 attention_mask=attention_mask,
                 rotary_pos_emb=rotary_pos_emb,
