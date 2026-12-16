@@ -50,9 +50,6 @@ try:
         fully_shard,
         fully_shard_context,
     )
-    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpointable import (
-        require_checkpointable_tensor,
-    )
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.fully_shard import (
         current_fully_shard_context,
     )
@@ -328,14 +325,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         super().__init__(config=config, module=module)
         if config.overlap_moe_expert_parallel_comm:
             register_fsdp_module_hooks(self.module)
-
-    def state_dict_for_save_checkpoint(self, prefix="", keep_vars=False):
-        """Return the parameters themselves, which carry their checkpoint coordinates.
-
-        Detached copies would drop the coordinates, so ``keep_vars`` is ignored.
-        """
-        require_checkpointable_tensor()
-        return super().state_dict_for_save_checkpoint(prefix=prefix, keep_vars=True)
 
     def load_state_dict(self, state_dict, strict=True):
         """Load main weights and refresh the buffers used for forward compute."""
