@@ -582,7 +582,12 @@ class ParamNormCheck:
             self.record_error(
                 ValueError("param_norm_recipe and embedding_min_norm cannot both be set")
             )
-        elif self.recipe is not None and config.optimizer_cuda_graph:
+        elif config.embedding_min_norm is not None:
+            try:
+                config.validate_embedding_min_norm()
+            except Exception as error:
+                self.record_error(error)
+        elif self._explicit and config.optimizer_cuda_graph:
             self.record_error(
                 ValueError("A parameter norm recipe does not support optimizer_cuda_graph")
             )

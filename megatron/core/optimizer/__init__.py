@@ -1419,8 +1419,8 @@ def get_megatron_optimizer(
     """
 
     validated = config
-    if param_norm_recipe is not None and config.embedding_min_norm is not None:
-        # Skip floor validation here so all ranks can reach the recipe conflict check.
+    if config.embedding_min_norm is not None:
+        # The floor can vary by stage. ParamNormCheck shares its errors at the first exchange.
         validated = copy.copy(config)
         validated.embedding_min_norm = None
     validated.validate()
@@ -1431,6 +1431,8 @@ def get_megatron_optimizer(
     if isinstance(model_chunks[0], MimoModel):
         if param_norm_recipe is not None:
             raise NotImplementedError("param_norm_recipe is not supported by the MIMO optimizer")
+        # MIMO dispatch bypasses ParamNormCheck here.
+        config.validate_embedding_min_norm()
         from megatron.core.models.mimo.optimizer import get_mimo_optimizer
 
         assert (

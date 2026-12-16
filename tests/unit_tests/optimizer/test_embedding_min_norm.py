@@ -642,6 +642,42 @@ def test_factory_rejects_incompatible_caller_recipe(
         )
 
 
+@pytest.mark.parametrize(
+    "floor_rank,match",
+    [
+        (0, "embedding_min_norm is not supported with optimizer_cuda_graph"),
+        (1, "A parameter norm recipe does not support optimizer_cuda_graph"),
+    ],
+)
+def test_factory_shares_cuda_graph_errors_across_selectors(
+    factory_peers, floor_rank: int, match: str
+) -> None:
+    """Both selectors are invalid. Every peer must receive rank 0's error without timing out."""
+    peers = factory_peers
+    if peers.size() < 2:
+        pytest.skip("requires a floor on one rank and a recipe on another")
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
+    use_floor = peers.rank() == floor_rank
+    config = OptimizerConfig(
+        use_distributed_optimizer=True,
+        optimizer_cuda_graph=True,
+        embedding_min_norm=1.0 if use_floor else None,
+    )
+    pg = ProcessGroupCollection(
+        dp=peers, dp_cp=peers, mp=peers, expt_dp=None, tp_ep_pp=None, intra_dist_opt=peers
+    )
+    with pytest.raises(ValueError, match=f"setup failed on rank 0: {match}"):
+        get_megatron_optimizer(
+            config,
+            [model],
+            pg_collection=pg,
+            use_gloo_process_groups=False,
+            param_group_process_group=peers,
+            param_norm_recipe=None if use_floor else lambda chunk: (),
+        )
+
+
 def test_conflicting_rank_skips_stage_local_flag_validation(monkeypatch, factory_peers) -> None:
     """A NaN floor on one stage still produces the selector conflict on every peer."""
     monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
@@ -679,13 +715,17 @@ def test_conflicting_ranks_validate_shared_config(monkeypatch, factory_peers) ->
 
 
 def test_factory_validates_flag_without_recipe(monkeypatch, factory_peers) -> None:
-    """A flag-only rank validates its own floor, even on a stage that selects no row."""
+    """An invalid floor on a stage with no selected rows must reach every peer."""
     monkeypatch.setattr(optimizer_factory, "HAVE_EMERGING_OPTIMIZERS", True)
     monkeypatch.setattr(optimizer_factory, "_get_default_param_overrides", lambda *_: {})
+    last = factory_peers.size() - 1
     config = OptimizerConfig(
-        optimizer="muon", muon_split_qkv=False, embedding_min_norm=float("nan")
+        optimizer="muon",
+        muon_split_qkv=False,
+        embedding_min_norm=float("nan") if factory_peers.rank() == last else None,
     )
-    with pytest.raises(ValueError, match="embedding_min_norm must be a finite positive value"):
+    match = f"setup failed on rank {last}: embedding_min_norm must be a finite positive value"
+    with pytest.raises(ValueError, match=match):
         get_megatron_optimizer(
             config,
             [torch.nn.Linear(2, 2).requires_grad_(False)],
