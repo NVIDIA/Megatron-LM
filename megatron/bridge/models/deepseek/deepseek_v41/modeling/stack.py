@@ -74,7 +74,10 @@ class DeepSeekV41Stack(HybridStack):
                     "DeepSeek-V4.1 context parallelism is static; a microbatch cannot change "
                     "the context-parallel size."
                 )
-            link = ContextParallelLink(group)
+            # One link for every forward pass: it owns the buffers its messages travel through.
+            link = getattr(self, "_context_parallel_link", None)
+            if link is None or link.group is not group:
+                link = self._context_parallel_link = ContextParallelLink(group)
         ngram = config.engram_max_ngram_size if config.engram_layers else 1
         return DocumentLayout(
             hidden_states,

@@ -18,6 +18,10 @@ several expert-parallel ranks each table is split into balanced contiguous row r
 fetches the rows it needs from their owners; when the tables train, the backward pass sends the
 row gradients back the same way, so an owner accumulates the gradients of every rank that read
 its rows.
+
+How many rows a rank needs from each owner depends on the tokens. A CUDA graph can only replay
+messages of fixed sizes, so a model that runs in one exchanges the rows another way (see
+:meth:`V41EngramEmbedding._lookup_from_all_owners`).
 """
 
 from collections.abc import Callable, Sequence
@@ -104,6 +108,33 @@ class _RowExchange(torch.autograd.Function):
         return grad_served, None, None, None
 
 
+class _OwnersToRequesters(torch.autograd.Function):
+    """Give every rank the rows that their owners read for it; give the owners all gradients."""
+
+    @staticmethod
+    def forward(ctx: Any, served: Tensor, embedding: "V41EngramEmbedding") -> Tensor:
+        """``[ranks, ...]`` rows read for every rank, zero unless owned, to this rank's ``[...]``.
+
+        Exactly one owner contributes each row, so the sum over the owners is exact.
+        """
+        ctx.embedding = embedding
+        outgoing = embedding._buffer("served", served).copy_(served)
+        returned = embedding._buffer("returned", served[0])
+        dist.reduce_scatter_tensor(returned, outgoing, group=embedding.ep_group)
+        return returned.clone()
+
+    @staticmethod
+    def backward(ctx: Any, grad_returned: Tensor) -> tuple[Tensor, None]:
+        """Every rank's row gradients, for the owners to keep those of their own rows."""
+        embedding = ctx.embedding
+        outgoing = embedding._buffer("row_gradients", grad_returned).copy_(grad_returned)
+        grad_served = embedding._buffer(
+            "served_gradients", grad_returned, (embedding.ep_size, *grad_returned.shape)
+        )
+        dist.all_gather_into_tensor(grad_served, outgoing, group=embedding.ep_group)
+        return grad_served.clone(), None
+
+
 class V41EngramEmbedding(nn.Module):
     """The hash tables of one Engram layer, row-sharded over an expert-parallel group.
 
@@ -115,6 +146,8 @@ class V41EngramEmbedding(nn.Module):
         frozen: Whether the tables are excluded from training.
         init_method: Initializer of a row shard; None leaves the rows uninitialized.
         device: Device of the row shards.
+        fixed_size_exchange: Fetch rows in messages whose sizes do not depend on the rows, as
+            a CUDA graph needs. They carry ``ep_size`` times the rows.
     """
 
     def __init__(
@@ -127,14 +160,21 @@ class V41EngramEmbedding(nn.Module):
         frozen: bool = False,
         init_method: Callable[[Tensor], Any] | None = None,
         device: torch.device | None = None,
+        fixed_size_exchange: bool = False,
     ) -> None:
         super().__init__()
         self.embedding_dim = embedding_dim
+        self.fixed_size_exchange = fixed_size_exchange
+        self._exchange_buffers: dict[tuple, Tensor] = {}
         self.ep_group, self.expt_dp_group = ep_group, expt_dp_group
         self.ep_rank = dist.get_rank(ep_group) if ep_group is not None else 0
         self.ep_size = dist.get_world_size(ep_group) if ep_group is not None else 1
         if max(table_sizes) >= 1 << _TABLE_SHIFT:
             raise ValueError("An Engram table holds at most 2**40 rows.")
+        if fixed_size_exchange and min(table_sizes) < self.ep_size:
+            raise ValueError(
+                "The fixed-size Engram exchange needs every rank to own a row of every table."
+            )
         self.tables = nn.ModuleList(
             V41EngramTable(size, embedding_dim, self.ep_rank, self.ep_size, device)
             for size in table_sizes
@@ -193,7 +233,23 @@ class V41EngramEmbedding(nn.Module):
             return torch.stack(
                 [F.embedding(rows[..., i], table()) for i, table in enumerate(self.tables)], dim=-2
             )
+        if self.fixed_size_exchange:
+            return self._lookup_from_all_owners(rows)
         return self._lookup_from_owners(rows)
+
+    def _buffer(self, role: str, like: Tensor, shape: tuple[int, ...] | None = None) -> Tensor:
+        """This module's own tensor for ``role``, typed like ``like`` and of ``shape`` or its shape.
+
+        The messages of the fixed-size exchange travel through these buffers, which live as
+        long as the module: PyTorch keeps the memory of a tensor that a collective has touched
+        until the collective's stream is known to be done with it, which while a CUDA graph is
+        captured is the end of the capture.
+        """
+        shape = tuple(like.shape if shape is None else shape)
+        key = (role, shape, like.dtype, like.device)
+        if key not in self._exchange_buffers:
+            self._exchange_buffers[key] = like.new_empty(shape)
+        return self._exchange_buffers[key]
 
     def _owners(self, rows: Tensor) -> tuple[Tensor, Tensor]:
         """Owning expert-parallel rank and owner-local row of ``[requests, tables]`` rows."""
@@ -281,6 +337,39 @@ class V41EngramEmbedding(nn.Module):
             served = self.serve_rows(received)
             returned = _RowExchange.apply(served, self, send_splits, receive_splits)
             output = returned.index_select(0, requester_order)
+        return output.view(*rows.shape, self.embedding_dim)
+
+    def _lookup_from_all_owners(self, rows: Tensor) -> Tensor:
+        """:meth:`_lookup_from_owners` in messages whose sizes do not depend on the rows.
+
+        Every rank learns all requests and reads, for each requester, the rows it owns; a sum
+        over the owners then hands each requester its rows. Nothing is read back from the
+        device, so the lookup can be captured in a CUDA graph, but the messages carry
+        ``ep_size`` times the rows of :meth:`_lookup_from_owners`.
+
+        Every member of the expert-parallel group must call this in the same order with the
+        same number of rows, and run its backward pass likewise. A row outside its table has no
+        owner and comes back as zeros; the rows are not checked.
+        """
+        flat = rows.reshape(-1, len(self.tables))
+        with torch.no_grad():
+            request = self._buffer("request", flat).copy_(flat)
+            asked = self._buffer("asked", flat, (self.ep_size, *flat.shape))
+            dist.all_gather_into_tensor(asked, request, group=self.ep_group)
+            owners, local_rows = self._owners(asked)
+            mine = owners == self.ep_rank
+            local_rows = torch.where(mine, local_rows, 0)
+
+        trainable = torch.is_grad_enabled() and any(t.weight.requires_grad for t in self.tables)
+        with torch.set_grad_enabled(trainable):
+            served = torch.stack(
+                [
+                    torch.where(mine[..., i, None], F.embedding(local_rows[..., i], table()), 0)
+                    for i, table in enumerate(self.tables)
+                ],
+                dim=-2,
+            )
+            output = _OwnersToRequesters.apply(served, self)
         return output.view(*rows.shape, self.embedding_dim)
 
     @torch.no_grad()
@@ -397,6 +486,8 @@ class V41Engram(nn.Module):
             frozen=config.engram_freeze_tables,
             init_method=init_method,
             device=device,
+            # A full-iteration CUDA graph replays the lookups of the captured step.
+            fixed_size_exchange=getattr(config, "cuda_graph_impl", "none") == "full_iteration",
         )
         # FP8 training quantizes the projection of the looked-up rows, as it does the attention's.
         self.wkv = linear(
@@ -416,12 +507,17 @@ class V41Engram(nn.Module):
             "primes", torch.tensor([list(order) for order in table_sizes]), persistent=False
         )
 
-    def forward(self, streams: Tensor, input_ids: Tensor) -> Tensor:
+    def forward(self, streams: Tensor, input_ids: Tensor, layout: Any = None) -> Tensor:
         """Add the gated n-gram value to every stream.
 
         Args:
-            streams: ``[batch, sequence, streams * hidden]`` residual streams.
-            input_ids: ``[batch, sequence]`` token IDs; each row is one document.
+            streams: ``[batch, sequence, streams * hidden]`` residual streams; with ``layout``
+                this rank's ``[sequence, batch, streams * hidden]``.
+            input_ids: ``[batch, sequence]`` token IDs; each row is one document, or with
+                ``layout`` the stretch of one that the layout lays out, halo included.
+            layout: :class:`~.layout.DocumentLayout` of a context-parallel rank. The n-grams
+                reach into the halo, but only this rank's tokens are looked up, so every rank
+                looks up as many rows as it holds tokens.
 
         Returns:
             The updated streams, in the same shape and dtype.
@@ -429,6 +525,8 @@ class V41Engram(nn.Module):
         rows = ops.ngram_hash_rows(
             self.token_map[input_ids], self.multipliers, self.primes, self.pad_id
         )
+        if layout is not None:
+            rows = layout.sequence(rows)
         memory = self.embedding(rows).flatten(-2).to(self.wkv.weight.dtype)
         key, value = project(self.wkv, memory).split(
             [self.n * self.hidden_size, self.hidden_size], dim=-1

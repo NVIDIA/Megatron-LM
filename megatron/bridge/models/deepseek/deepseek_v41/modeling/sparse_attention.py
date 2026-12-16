@@ -172,16 +172,36 @@ def uses_fused_kernels(config: Any) -> bool:
 
 
 class V41RMSNorm(nn.Module):
-    """RMS normalization computed in FP32, with the epsilon inside the square root."""
+    """RMS normalization computed in FP32, with the epsilon inside the square root.
 
-    def __init__(self, dim: int, eps: float) -> None:
+    Args:
+        dim: Channels of the normalized dimension.
+        eps: Epsilon inside the square root.
+        fused: Normalize BF16 activations with Transformer Engine's kernel, which reads the
+            input and writes the output once; the PyTorch arithmetic takes several passes
+            over FP32 copies of them.
+    """
+
+    def __init__(self, dim: int, eps: float, fused: bool = False) -> None:
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
+        # Kept out of the submodules: the module's state is its weight, whichever arithmetic
+        # runs, and the kernel's module would add a state entry of its own.
+        self.__dict__["_kernel"] = None
+        if fused:
+            import transformer_engine.pytorch as te
+
+            self.__dict__["_kernel"] = te.RMSNorm(normalized_shape=dim, eps=eps)
 
     def forward(self, x: Tensor) -> Tensor:
         """Normalize the last dimension of ``x``."""
-        return ops.rms_norm(x, self.weight, self.eps)
+        kernel = self._kernel
+        if kernel is None or x.dtype != torch.bfloat16 or self.weight.dtype != torch.bfloat16:
+            return ops.rms_norm(x, self.weight, self.eps)
+        if kernel.weight is not self.weight:
+            kernel.weight = self.weight
+        return kernel(x)
 
 
 class V41Compressor(nn.Module):
@@ -201,7 +221,8 @@ class V41Compressor(nn.Module):
             if compress_ratio > 1
             else None
         )
-        self.norm = V41RMSNorm(config.v_head_dim, config.layernorm_epsilon)
+        fused = uses_fused_kernels(config)
+        self.norm = V41RMSNorm(config.v_head_dim, config.layernorm_epsilon, fused)
 
     def forward(self, x: Tensor) -> Tensor:
         """``[batch, sequence, hidden]`` to ``[batch, sequence // compress_ratio, head_dim]``."""
@@ -254,7 +275,9 @@ class V41Indexer(nn.Module):
         self.linear_wk = self.k_norm = None
         if role.is_kv_source:
             self.linear_wk = linear(config.v_head_dim, self.head_dim, init_method)
-            self.k_norm = V41RMSNorm(self.head_dim, config.layernorm_epsilon)
+            self.k_norm = V41RMSNorm(
+                self.head_dim, config.layernorm_epsilon, uses_fused_kernels(config)
+            )
         if self.loss_coeff <= 0:
             self.requires_grad_(False)
 
@@ -311,9 +334,8 @@ class V41Indexer(nn.Module):
                 scores = state.index_keys.new_zeros(x.size(0), seq_len, 0) + state.index_keys.sum()
                 return selected, IndexerSupervision(scores, selected.bool())
             query = project(self.linear_wq_b, query_latent.detach())
-            query = ops.rotate_tail(
-                query.unflatten(-1, (self.n_heads, self.head_dim)), freqs, self.rope_dim
-            )
+            query = ops.rotate_tail_(query, freqs, self.rope_dim, heads=self.n_heads)
+            query = query.unflatten(-1, (self.n_heads, self.head_dim))
             head_weights = self.linear_weights_proj(x.detach()) * (
                 self.head_dim**-0.5 * self.n_heads**-0.5
             )
@@ -443,7 +465,7 @@ class V41SelfAttention(nn.Module):
 
         # Sliding-window layers use the plain base; compressed layers the YaRN-scaled one.
         if role.compress_ratio:
-            self._rope = dict(
+            rope = dict(
                 base=config.csa_compress_rotary_base,
                 original_seq_len=config.original_max_position_embeddings,
                 factor=config.rotary_scaling_factor,
@@ -451,17 +473,20 @@ class V41SelfAttention(nn.Module):
                 beta_slow=config.beta_slow,
             )
         else:
-            self._rope = dict(base=config.attention_rotary_base)
+            rope = dict(base=config.attention_rotary_base)
+        # FP32 whatever the model's dtype, so not a buffer: a cast of the module would round
+        # it. The first forward pass moves it to the device of its input.
+        self._angular_frequencies = ops.rope_angular_frequencies(self.rope_dim, **rope)
 
         hidden, eps = config.hidden_size, config.layernorm_epsilon
         # FP8 training quantizes the four projections of the attention itself.
         self.linear_q_down_proj = linear(hidden, config.q_lora_rank, init_method, config)
-        self.q_layernorm = V41RMSNorm(config.q_lora_rank, eps)
+        self.q_layernorm = V41RMSNorm(config.q_lora_rank, eps, self.fused)
         self.linear_q_up_proj = linear(
             config.q_lora_rank, self.n_heads * self.head_dim, init_method, config
         )
         self.linear_kv_proj = linear(hidden, self.head_dim, init_method, config)
-        self.kv_layernorm = V41RMSNorm(self.head_dim, eps)
+        self.kv_layernorm = V41RMSNorm(self.head_dim, eps, self.fused)
         # Block-diagonal over the groups: each projects only its own heads.
         self.linear_o_group_proj = nn.Parameter(
             torch.empty(
@@ -486,15 +511,13 @@ class V41SelfAttention(nn.Module):
             ``[batch, sequence, hidden]``.
         """
         batch, seq_len, _ = x.shape
+        if self._angular_frequencies.device != x.device:
+            self._angular_frequencies = self._angular_frequencies.to(x.device)
+        # Rows that start inside their documents have one set of rotations per row.
         positions = state.token_positions()
         if positions is None:
-            freqs = ops.rope_frequencies(self.rope_dim, seq_len, device=x.device, **self._rope)
-        else:
-            # Rows that start inside their documents: one set of rotations per row.
-            table = ops.rope_frequencies(
-                self.rope_dim, int(positions.max()) + 1, device=x.device, **self._rope
-            )
-            freqs = table[positions]
+            positions = torch.arange(seq_len, device=x.device)
+        freqs = ops.rope_rotations(self._angular_frequencies, positions)
 
         query_latent = self.q_layernorm(project(self.linear_q_down_proj, x))
         up_projection = None
@@ -533,14 +556,15 @@ class V41SelfAttention(nn.Module):
             up_projection.discard_output_and_register_recompute(output)
         output = output.reshape(batch, seq_len, self.n_groups, -1)
         group_weight = self.linear_o_group_proj.view(self.n_groups, self.o_lora_rank, -1)
-        output = torch.einsum("bsgd,grd->bsgr", output, group_weight)
+        output = ops.grouped_projection(output, group_weight)
         return project(self.linear_proj, output.flatten(2))
 
     def _up_project(self, query_latent: Tensor, freqs: Tensor) -> Tensor:
         """``[batch, sequence, rank]`` latent to rotated ``[batch, sequence, heads, head_dim]``."""
+        # By far the widest tensor of the layer: rotated where it is.
         query = project(self.linear_q_up_proj, query_latent)
-        query = query.unflatten(-1, (self.n_heads, self.head_dim))
-        return ops.rotate_tail(query, freqs, self.rope_dim)
+        query = ops.rotate_tail_(query, freqs, self.rope_dim, heads=self.n_heads)
+        return query.unflatten(-1, (self.n_heads, self.head_dim))
 
     def _supervise_indexer(
         self,
@@ -597,7 +621,9 @@ class V41AttentionBranch(nn.Module):
         self, config: Any, role: CSA2LayerRole, init_method: Callable[[Tensor], Any] | None = None
     ) -> None:
         super().__init__()
-        self.input_layernorm = V41RMSNorm(config.hidden_size, config.layernorm_epsilon)
+        self.input_layernorm = V41RMSNorm(
+            config.hidden_size, config.layernorm_epsilon, uses_fused_kernels(config)
+        )
         self.self_attention = V41SelfAttention(config, role, init_method)
 
     def forward(self, x: Tensor, state: CSA2State) -> Tensor:

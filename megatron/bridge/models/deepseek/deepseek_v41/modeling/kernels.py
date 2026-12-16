@@ -131,7 +131,8 @@ def sparse_attention(
             nope_dim=dim - 2 * unrotate.size(-1),
             pos_dim=2 * unrotate.size(-1),
             # The rows are one flat run of queries whose table rows are named one by one.
-            cu_seqlens_q=position.new_tensor([0, batch * seq_len]),
+            # (Computed on the device: a CUDA graph cannot capture a copy from host memory.)
+            cu_seqlens_q=position[:2] * (batch * seq_len),
             position_ids=position if unrotate.ndim == 3 else position % seq_len,
         )
     rows = kv.size(1)

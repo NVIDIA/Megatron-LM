@@ -211,7 +211,7 @@ class V41AttentionLayer(_V41HybridLayer):
             if not state.token_ids.size(1):
                 raise ValueError("DeepSeek-V4.1 Engram layers need the token IDs of the batch.")
             # A token's memory depends on token IDs only, and those carry their halo already.
-            streams = layout.sequence(self.engram(layout.documents(streams), state.token_ids))
+            streams = self.engram(streams, state.token_ids, layout)
         csa2 = csa2_state(state, layout)
 
         def attention(collapsed: Tensor) -> Tensor:

@@ -65,6 +65,48 @@ def test_yarn_scales_only_wavelengths_beyond_the_training_context():
     assert bool((ratio[1:] <= ratio[:-1] + 1e-6).all())
 
 
+def test_rope_rotations_of_positions_are_the_rows_of_the_table():
+    frequencies = ops.rope_angular_frequencies(8, base=10000.0)
+    positions = torch.tensor([[0, 3, 9], [40, 41, 2]])
+    table = ops.rope_frequencies(8, 42, base=10000.0)
+    assert torch.equal(ops.rope_rotations(frequencies, positions), table[positions])
+
+
+@pytest.mark.parametrize("per_row", [False, True], ids=["rows-from-zero", "rows-from-anywhere"])
+def test_rotation_in_the_memory_of_its_input_matches_rotate_tail(per_row):
+    """Values and gradient of ``rotate_tail_`` against the rotation that autograd differentiates."""
+    batch, seq_len, heads, dim, rope_dim = 2, 5, 3, 8, 4
+    table = ops.rope_frequencies(rope_dim, 7, base=100.0)
+    freqs = table[torch.tensor([[0, 1, 2, 3, 4], [2, 3, 4, 5, 6]])] if per_row else table[:seq_len]
+    x = torch.randn(batch, seq_len, heads * dim, requires_grad=True)
+    seed = torch.randn(batch, seq_len, heads, dim)
+
+    expected = ops.rotate_tail(x.unflatten(-1, (heads, dim)), freqs, rope_dim)
+    (expected_grad,) = torch.autograd.grad((expected * seed).sum(), x)
+    # The rotation takes over its input: hand it a tensor that nothing else reads.
+    rotated = ops.rotate_tail_(x * 1.0, freqs, rope_dim, heads=heads)
+    rotated = rotated.unflatten(-1, (heads, dim))
+    (grad,) = torch.autograd.grad((rotated * seed).sum(), x)
+
+    torch.testing.assert_close(rotated, expected)
+    torch.testing.assert_close(grad, expected_grad)
+
+
+def test_grouped_projection_matches_the_batched_product():
+    x = torch.randn(2, 5, 3, 8, requires_grad=True)
+    weight = torch.randn(3, 4, 8, requires_grad=True)
+    seed = torch.randn(2, 5, 3, 4)
+
+    expected = torch.einsum("bsgd,grd->bsgr", x, weight)
+    expected_grads = torch.autograd.grad((expected * seed).sum(), [x, weight])
+    output = ops.grouped_projection(x, weight)
+    grads = torch.autograd.grad((output * seed).sum(), [x, weight])
+
+    torch.testing.assert_close(output, expected, rtol=1e-5, atol=1e-5)
+    for grad, expected_grad in zip(grads, expected_grads):
+        torch.testing.assert_close(grad, expected_grad, rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize("heads", [None, 3])
 def test_rotate_tail_rotates_pairs_and_inverts(heads):
     seq_len, dim, rope_dim = 6, 10, 4

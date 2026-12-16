@@ -145,6 +145,62 @@ def test_attention_layer_matches_plain_pytorch(recompute, kernel_selection):
         assert _relative_error(parameter.grad, expected_parameters[name].grad) < 5e-2, name
 
 
+def test_attention_layer_replays_from_a_cuda_graph():
+    """A Full layer on the fused kernels, captured with its backward pass, replays on new inputs.
+
+    A replay repeats the captured kernels only: a value that the layer read back from the
+    device while it was captured, or a shape that followed from its data, would stay as it
+    was.
+    """
+    role = sparse_attention.csa2_layer_role(_config("none"), 1)
+    fused, _ = _pair(
+        lambda config: sparse_attention.V41AttentionBranch(config, role),
+        fp32=lambda name: name.endswith("attn_sink"),
+        shared=dict(dsa_indexer_n_heads=32, dsa_indexer_topk=24),
+    )
+    batch, length = 2, 37
+    inputs = [torch.randn(batch, length, HIDDEN, device="cuda").bfloat16() for _ in range(3)]
+    x = inputs[0].clone()
+    seed = torch.randn(batch, length, HIDDEN, device="cuda")
+    valid = torch.ones(batch, length, dtype=torch.bool, device="cuda")
+    valid[1, -6:] = False
+
+    def step():
+        fused.zero_grad(set_to_none=True)
+        state = sparse_attention.CSA2State(valid_tokens=valid)
+        output = fused(x, state)
+        ((output.float() * seed).sum() + state.indexer_loss).backward()
+        return output, state.indexer_loss
+
+    def result(output, loss):
+        gradients = {name: p.grad.clone() for name, p in fused.named_parameters()}
+        return output.clone(), loss.clone(), gradients
+
+    # The eager steps run on the stream of the capture: autograd keeps, for every parameter,
+    # the stream on which its gradient was first accumulated.
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        expected = []
+        for sample in inputs:
+            x.copy_(sample)
+            expected.append(result(*step()))
+        # The first two inputs must tell a replay from a repetition of the captured step.
+        assert _relative_error(expected[1][0], expected[0][0]) > 0.5
+
+        graph = torch.cuda.CUDAGraph()
+        x.copy_(inputs[0])
+        with torch.cuda.graph(graph, stream=stream):
+            captured = step()
+        for sample, (output, loss, gradients) in zip(inputs, expected):
+            x.copy_(sample)
+            graph.replay()
+            replayed_output, replayed_loss, replayed_gradients = result(*captured)
+            assert _relative_error(replayed_output, output) < 1e-2
+            torch.testing.assert_close(replayed_loss, loss, rtol=1e-3, atol=0.0)
+            for name, gradient in gradients.items():
+                assert _relative_error(replayed_gradients[name], gradient) < 2e-2, name
+
+
 @pytest.mark.parametrize("per_row", [False, True], ids=["rows-from-zero", "rows-from-anywhere"])
 def test_index_selection_matches_plain_pytorch(per_row):
     """cuDNN's indexer scores and top-k against :mod:`.ops`, on rows of different reach.

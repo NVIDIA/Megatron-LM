@@ -17,6 +17,11 @@ and every compressed position its document has produced so far. So every layer f
 *halo*, the last rows of the previous rank, and a layer that compresses its input shares the
 result with all ranks. Gradients return along the same routes.
 
+Ordinary inputs give every row the same stretch of an equally long document, so their layout
+follows from the shapes alone and nothing is read back from the device: a forward pass over
+them can be captured in a CUDA graph. Where packed documents sit is data, and decides the
+shapes of the layers; they cannot be captured.
+
 This module is torch-only.
 """
 
@@ -24,11 +29,18 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 
 class ContextParallelLink:
     """The two collectives of a context-parallel rank.
+
+    PyTorch keeps the memory of a tensor that a collective has touched until the collective's
+    stream is known to be done with it; while a CUDA graph is captured, that is the end of the
+    capture. A message is therefore copied through a buffer that lives as long as the link,
+    one per shape, so that no activation is held through a slice of it. Keep one link for all
+    forward passes.
 
     Args:
         group: ``torch.distributed`` process group whose ranks are ordered along the sequence.
@@ -38,6 +50,15 @@ class ContextParallelLink:
         self.group = group
         self.size = group.size()
         self.rank = group.rank()
+        self._buffers: dict[tuple, Tensor] = {}
+
+    def _buffer(self, role: str, like: Tensor, shape: tuple[int, ...] | None = None) -> Tensor:
+        """The link's own contiguous tensor for ``role``, typed like ``like``, of its or ``shape``."""
+        shape = tuple(like.shape if shape is None else shape)
+        key = (role, shape, like.dtype, like.device)
+        if key not in self._buffers:
+            self._buffers[key] = like.new_empty(shape)
+        return self._buffers[key]
 
     def shift(self, payload: Tensor, towards_end: bool) -> Tensor:
         """Pass ``payload`` one rank along the sequence and return what the other neighbor passed.
@@ -52,31 +73,49 @@ class ContextParallelLink:
         """
         import torch.distributed as dist
 
-        # A fresh buffer in index order: the payload may be a view whose memory order differs.
-        received = payload.new_zeros(payload.shape)
         source, target = (
             (self.rank - 1, self.rank + 1) if towards_end else (self.rank + 1, self.rank - 1)
         )
-        operations = []
+        received, operations = None, []
         if payload.numel():
             if 0 <= source < self.size:
+                received = self._buffer("received", payload)
                 peer = dist.get_global_rank(self.group, source)
                 operations.append(dist.P2POp(dist.irecv, received, peer, self.group))
             if 0 <= target < self.size:
+                sent = self._buffer("sent", payload).copy_(payload)
                 peer = dist.get_global_rank(self.group, target)
-                operations.append(dist.P2POp(dist.isend, payload.contiguous(), peer, self.group))
+                operations.append(dist.P2POp(dist.isend, sent, peer, self.group))
         if operations:
             for request in dist.batch_isend_irecv(operations):
                 request.wait()
-        return received
+        return payload.new_zeros(payload.shape) if received is None else received.clone()
 
     def sum(self, tensor: Tensor) -> Tensor:
         """Elementwise sum of every rank's ``tensor``."""
         import torch.distributed as dist
 
-        total = tensor.contiguous().clone()
+        total = self._buffer("sum", tensor).copy_(tensor)
         dist.all_reduce(total, group=self.group)
-        return total
+        return total.clone()
+
+    def gather(self, tensor: Tensor) -> Tensor:
+        """``[size, ...]``: every rank's ``tensor``, in rank order."""
+        import torch.distributed as dist
+
+        mine = self._buffer("gathered from", tensor).copy_(tensor)
+        everyone = self._buffer("gathered", tensor, (self.size, *tensor.shape))
+        dist.all_gather_into_tensor(everyone, mine, group=self.group)
+        return everyone.clone()
+
+    def sum_of_own(self, tensor: Tensor) -> Tensor:
+        """The sum over the ranks of the entry of their ``[size, ...]`` tensors for this rank."""
+        import torch.distributed as dist
+
+        everyone = self._buffer("summed from", tensor).copy_(tensor)
+        mine = self._buffer("summed", tensor, tensor.shape[1:])
+        dist.reduce_scatter_tensor(mine, everyone, group=self.group)
+        return mine.clone()
 
 
 class _WithHalo(torch.autograd.Function):
@@ -112,6 +151,23 @@ class _SumOverRanks(torch.autograd.Function):
     def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, None]:
         """Add the ranks' gradients in FP32 and round once."""
         return ctx.link.sum(grad.float()).to(grad.dtype), None
+
+
+class _GatherOverRanks(torch.autograd.Function):
+    """Line up the equally many entries of every rank; each gets the gradients of its own."""
+
+    @staticmethod
+    def forward(ctx: Any, owned: Tensor, link: Any) -> Tensor:
+        """``[rows, owned, dim]`` to ``[rows, size * owned, dim]``, the ranks in order."""
+        ctx.link = link
+        return link.gather(owned).transpose(0, 1).flatten(1, 2)
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, None]:
+        """Add the ranks' gradients in FP32 and round once."""
+        link = ctx.link
+        per_rank = grad.float().unflatten(1, (link.size, -1)).transpose(0, 1)
+        return link.sum_of_own(per_rank.contiguous()).to(grad.dtype), None
 
 
 @dataclass(frozen=True)
@@ -191,59 +247,67 @@ class DocumentLayout:
                 "that the next rank reads from it."
             )
         first, total = rank * length, size * length
-        steps = torch.arange(length, device=device)
+        self._groups: dict[int, _CompressedGroups] = {}
 
-        if self.packed:
-            if batch != 1:
-                raise ValueError("Packed DeepSeek-V4.1 inputs must hold all documents in one row.")
-            real_ends = packed_seq_params.cu_seqlens_q
-            bounds = packed_seq_params.cu_seqlens_q_padded
-            bounds = real_ends if bounds is None else bounds
-            bounds = bounds.reshape(-1).to(device=device, dtype=torch.long)
-            real_lengths = real_ends.reshape(-1).to(device=device, dtype=torch.long).diff()
-            if bounds.numel() < 2 or int(bounds[0]) != 0 or int(bounds[-1]) > total:
-                raise ValueError(
-                    f"The packed documents must start at 0 and fit in {total} positions, got "
-                    f"boundaries {bounds.tolist()}."
-                )
-            lengths = bounds.diff()
-            if int(lengths.min()) <= 0:
-                raise ValueError("Every packed document must hold at least one position.")
-            if real_lengths.shape != lengths.shape or bool((real_lengths > lengths).any()):
-                raise ValueError("A packed document cannot hold more real tokens than positions.")
-            if int(bounds[-1]) < total:
-                # Rows past the last document are padding; they form one more document.
-                bounds = torch.cat([bounds, bounds.new_tensor([total])])
-                real_lengths = torch.cat([real_lengths, real_lengths.new_zeros(1)])
-                lengths = bounds.diff()
-            tokens = first + steps
-            document = torch.bucketize(tokens, bounds[1:], right=True)
-            position = tokens - bounds[document]
-            start = _row_start(int(position[0]), reach, alignment)
-            halo = int(position[0]) - start
-            rows = document - document[0]
-            columns = position - (rows == 0) * start
-            starts = torch.zeros(int(rows[-1]) + 1, dtype=torch.long, device=device)
-            starts[0] = start
-            real = position < real_lengths[document]
-            halo_rows = torch.zeros(halo, dtype=torch.long, device=device)
-            halo_columns = torch.arange(halo, device=device)
-            self._row_documents = int(document[0]) + torch.arange(starts.numel(), device=device)
-            self._document_lengths = lengths
-        else:
+        if not self.packed:
+            # Every row is the same stretch of an equally long document. The methods below
+            # then only slice and transpose, and nothing here is read back from the device.
             start = _row_start(first, reach, alignment)
-            halo = first - start
-            # Sequence-major order: all batch entries of a token, then the next token.
-            rows = torch.arange(batch, device=device).repeat(length)
-            columns = (halo + steps).repeat_interleave(batch)
-            starts = torch.full((batch,), start, dtype=torch.long, device=device)
-            real = torch.ones(length * batch, dtype=torch.bool, device=device)
-            halo_rows = torch.arange(batch, device=device).repeat(halo)
-            halo_columns = torch.arange(halo, device=device).repeat_interleave(batch)
-            self._row_documents = torch.arange(batch, device=device)
-            self._document_lengths = torch.full((batch,), total, dtype=torch.long, device=device)
+            self._start, self._total, self._halo = start, total, first - start
+            self.shape = (batch, self._halo + length)
+            columns = torch.arange(self.shape[1], device=device)
+            self._starts = torch.full((batch,), start, dtype=torch.long, device=device)
+            self._real = (columns >= self._halo).expand(self.shape)
+            self.token_positions = (start + columns).expand(self.shape) if start else None
+            return
 
+        steps = torch.arange(length, device=device)
+        if batch != 1:
+            raise ValueError("Packed DeepSeek-V4.1 inputs must hold all documents in one row.")
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise NotImplementedError(
+                "Packed DeepSeek-V4.1 inputs cannot be captured in a CUDA graph: where the "
+                "documents sit decides the shapes of the layers. Capture ordinary "
+                "[sequence, batch] inputs."
+            )
+        real_ends = packed_seq_params.cu_seqlens_q
+        bounds = packed_seq_params.cu_seqlens_q_padded
+        bounds = real_ends if bounds is None else bounds
+        bounds = bounds.reshape(-1).to(device=device, dtype=torch.long)
+        real_lengths = real_ends.reshape(-1).to(device=device, dtype=torch.long).diff()
+        if bounds.numel() < 2 or int(bounds[0]) != 0 or int(bounds[-1]) > total:
+            raise ValueError(
+                f"The packed documents must start at 0 and fit in {total} positions, got "
+                f"boundaries {bounds.tolist()}."
+            )
+        lengths = bounds.diff()
+        if int(lengths.min()) <= 0:
+            raise ValueError("Every packed document must hold at least one position.")
+        if real_lengths.shape != lengths.shape or bool((real_lengths > lengths).any()):
+            raise ValueError("A packed document cannot hold more real tokens than positions.")
+        if int(bounds[-1]) < total:
+            # Rows past the last document are padding; they form one more document.
+            bounds = torch.cat([bounds, bounds.new_tensor([total])])
+            real_lengths = torch.cat([real_lengths, real_lengths.new_zeros(1)])
+            lengths = bounds.diff()
+        tokens = first + steps
+        document = torch.bucketize(tokens, bounds[1:], right=True)
+        position = tokens - bounds[document]
+        start = _row_start(int(position[0]), reach, alignment)
+        halo = int(position[0]) - start
+        rows = document - document[0]
+        columns = position - (rows == 0) * start
+        starts = torch.zeros(int(rows[-1]) + 1, dtype=torch.long, device=device)
+        starts[0] = start
+        real = position < real_lengths[document]
+        halo_rows = torch.zeros(halo, dtype=torch.long, device=device)
+        halo_columns = torch.arange(halo, device=device)
+        self._row_documents = int(document[0]) + torch.arange(starts.numel(), device=device)
+        self._document_lengths = lengths
         self.shape = (starts.numel(), int(columns.max()) + 1)
+
+        # Only the first row of a rank can start inside its document.
+        self._start, self._total = start, total
         self._rows, self._columns, self._halo = rows, columns, halo
         self._all_rows = torch.cat([halo_rows, rows])
         self._all_columns = torch.cat([halo_columns, columns])
@@ -254,16 +318,16 @@ class DocumentLayout:
         self._real[rows, columns] = real
         # None when every row starts its document, so that a column is its own position.
         self.token_positions = (
-            starts.unsqueeze(1) + torch.arange(self.shape[1], device=device)
-            if bool(starts.any())
-            else None
+            starts.unsqueeze(1) + torch.arange(self.shape[1], device=device) if start else None
         )
-        self._groups: dict[int, _CompressedGroups] = {}
 
     def documents(self, hidden_states: Tensor) -> Tensor:
         """``[sequence, batch, ...]`` to ``[rows, length, ...]``; halos and padding are zero."""
         if self._plain:
             return hidden_states.transpose(0, 1)
+        if not self.packed:
+            trailing = (0, 0) * (hidden_states.dim() - 2)
+            return F.pad(hidden_states.transpose(0, 1), (*trailing, self._halo, 0))
         rows = hidden_states.new_zeros(*self.shape, *hidden_states.shape[2:])
         rows[self._rows, self._columns] = hidden_states.flatten(0, 1)
         return rows
@@ -277,6 +341,8 @@ class DocumentLayout:
         if not self._wire:
             return self.documents(hidden_states)
         extended = _WithHalo.apply(hidden_states, self._wire, self.link)
+        if not self.packed:
+            return extended[self._wire - self._halo :].transpose(0, 1)
         rows = hidden_states.new_zeros(*self.shape, *hidden_states.shape[2:])
         rows[self._all_rows, self._all_columns] = extended[self._wire - self._halo :].flatten(0, 1)
         return rows
@@ -285,6 +351,8 @@ class DocumentLayout:
         """``[rows, length, ...]`` to ``[sequence, batch, ...]``, this rank's tokens only."""
         if self._plain:
             return rows.transpose(0, 1)
+        if not self.packed:
+            return rows[:, self._halo :].transpose(0, 1)
         return rows[self._rows, self._columns].unflatten(0, self._local_shape)
 
     def document_ids(self, input_ids: Tensor) -> Tensor:
@@ -298,8 +366,10 @@ class DocumentLayout:
         if not self._wire:
             return self.documents(ids)
         halo = self.link.shift(ids[ids.size(0) - self._wire :], towards_end=True)
-        rows = ids.new_zeros(self.shape)
         halo = halo[self._wire - self._halo :]
+        if not self.packed:
+            return torch.cat([halo, ids]).transpose(0, 1)
+        rows = ids.new_zeros(self.shape)
         rows[self._all_rows, self._all_columns] = torch.cat([halo, ids]).flatten(0, 1)
         return rows
 
@@ -321,6 +391,9 @@ class DocumentLayout:
         """
         if self.link is None:
             return values
+        if not self.packed and self._local_shape[0] % ratio == 0:
+            # Every rank computed equally many consecutive positions of each row's document.
+            return _GatherOverRanks.apply(values[:, self._halo // ratio :], self.link)
         groups = self._compressed_groups(ratio)
         return self._spread(values[groups.rows, groups.slots], groups)
 
@@ -357,31 +430,57 @@ class DocumentLayout:
 
     def _compressed_groups(self, ratio: int) -> _CompressedGroups:
         if ratio not in self._groups:
-            device = self._starts.device
-            # A row starts on a multiple of the ratio, so its groups are its document's.
-            last = (torch.arange(self.shape[1] // ratio, device=device) + 1) * ratio - 1
-            rows, slots = self._local[:, last].nonzero(as_tuple=True)
-            numbers = self._starts[rows] // ratio + slots
-            counts = self._document_lengths // ratio
-            offsets = counts.cumsum(0) - counts
-            total = int(counts.sum())
-            row_counts = counts[self._row_documents]
-            position = torch.arange(int(row_counts.max()), device=device)
-            table = torch.where(
-                position < row_counts.unsqueeze(1),
-                offsets[self._row_documents].unsqueeze(1) + position,
-                total,
-            )
-            self._groups[ratio] = _CompressedGroups(
-                rows=rows,
-                slots=slots,
-                last=last[slots],
-                numbers=numbers,
-                shared=offsets[self._row_documents[rows]] + numbers,
-                table=table,
-                total=total,
-            )
+            build = self._packed_groups if self.packed else self._uniform_groups
+            self._groups[ratio] = build(ratio)
         return self._groups[ratio]
+
+    def _packed_groups(self, ratio: int) -> _CompressedGroups:
+        """Groups of packed documents, which start and end wherever the data puts them."""
+        device = self._starts.device
+        # A row starts on a multiple of the ratio, so its groups are its document's.
+        last = (torch.arange(self.shape[1] // ratio, device=device) + 1) * ratio - 1
+        rows, slots = self._local[:, last].nonzero(as_tuple=True)
+        numbers = self._starts[rows] // ratio + slots
+        counts = self._document_lengths // ratio
+        offsets = counts.cumsum(0) - counts
+        total = int(counts.sum())
+        row_counts = counts[self._row_documents]
+        position = torch.arange(int(row_counts.max()), device=device)
+        table = torch.where(
+            position < row_counts.unsqueeze(1),
+            offsets[self._row_documents].unsqueeze(1) + position,
+            total,
+        )
+        return _CompressedGroups(
+            rows=rows,
+            slots=slots,
+            last=last[slots],
+            numbers=numbers,
+            shared=offsets[self._row_documents[rows]] + numbers,
+            table=table,
+            total=total,
+        )
+
+    def _uniform_groups(self, ratio: int) -> _CompressedGroups:
+        """Groups of ordinary inputs: every row holds the same groups of an equally long document."""
+        device = self._starts.device
+        batch, length = self.shape
+        per_document = self._total // ratio
+        # A group whose last token lies in the halo belongs to the previous rank.
+        slots = torch.arange(self._halo // ratio, length // ratio, device=device)
+        rows = torch.arange(batch, device=device).repeat_interleave(slots.numel())
+        slots = slots.repeat(batch)
+        numbers = self._start // ratio + slots
+        first = torch.arange(batch, device=device) * per_document
+        return _CompressedGroups(
+            rows=rows,
+            slots=slots,
+            last=(slots + 1) * ratio - 1,
+            numbers=numbers,
+            shared=rows * per_document + numbers,
+            table=first.unsqueeze(1) + torch.arange(per_document, device=device),
+            total=batch * per_document,
+        )
 
 
 def _row_start(position: int, reach: int, alignment: int) -> int:

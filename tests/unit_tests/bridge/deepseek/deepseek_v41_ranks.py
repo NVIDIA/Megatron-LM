@@ -54,13 +54,25 @@ class ThreadLink:
         assert received.shape == payload.shape and received.dtype == payload.dtype
         return received
 
-    def sum(self, tensor: torch.Tensor) -> torch.Tensor:
-        """Elementwise sum of every rank's ``tensor``."""
+    def _everyone(self, tensor: torch.Tensor) -> torch.Tensor:
+        """``[size, ...]``: the tensors that all ranks pass to the same call, in rank order."""
         self._hub.slots[self.rank] = tensor.detach().clone()
         self._hub.posted.wait(_TIMEOUT)
-        total = torch.stack(self._hub.slots).sum(dim=0)
+        everyone = torch.stack(self._hub.slots)
         self._hub.collected.wait(_TIMEOUT)
-        return total
+        return everyone
+
+    def sum(self, tensor: torch.Tensor) -> torch.Tensor:
+        """Elementwise sum of every rank's ``tensor``."""
+        return self._everyone(tensor).sum(dim=0)
+
+    def gather(self, tensor: torch.Tensor) -> torch.Tensor:
+        """``[size, ...]``: every rank's ``tensor``, in rank order."""
+        return self._everyone(tensor)
+
+    def sum_of_own(self, tensor: torch.Tensor) -> torch.Tensor:
+        """The sum over the ranks of the entry of their ``[size, ...]`` tensors for this rank."""
+        return self._everyone(tensor)[:, self.rank].sum(dim=0)
 
 
 def links(size: int) -> list[ThreadLink | None]:

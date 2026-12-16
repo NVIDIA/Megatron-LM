@@ -240,8 +240,24 @@ class DeepSeekV41ModelConfig(BridgeHybridModelConfig):
                 "DeepSeek-V4.1 runs dsa_kernel_backend 'cudnn' or 'none', not "
                 f"{self.dsa_kernel_backend!r}."
             )
-        if self.cuda_graph_impl != "none":
-            raise NotImplementedError("DeepSeek-V4.1 CUDA graphs are not supported yet.")
+        if self.cuda_graph_impl not in ("none", "full_iteration"):
+            raise NotImplementedError(
+                "DeepSeek-V4.1 runs in a full-iteration CUDA graph only, not with "
+                f"cuda_graph_impl={self.cuda_graph_impl!r}."
+            )
+        if self.cuda_graph_impl == "full_iteration":
+            # A captured step replays fixed shapes and reads nothing back from the device.
+            # Where packed documents sit decides the shapes of the layers, and a pipeline
+            # stage reads the layout of the state it receives.
+            if self.sequence_packing_scheduler is not None:
+                raise NotImplementedError(
+                    "A DeepSeek-V4.1 full-iteration CUDA graph needs ordinary [sequence, batch] "
+                    "inputs; leave sequence_packing_scheduler unset."
+                )
+            if stages > 1:
+                raise NotImplementedError(
+                    "A DeepSeek-V4.1 full-iteration CUDA graph needs a single pipeline stage."
+                )
         if self.recompute_granularity == "selective":
             modules = list(self.recompute_modules or [])
             if not modules or set(modules) - set(LAYER_RECOMPUTE_MODULES):

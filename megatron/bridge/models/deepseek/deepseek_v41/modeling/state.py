@@ -41,7 +41,9 @@ class V41State(NamedTuple):
     """What the layers of one forward pass hand to the layers after them.
 
     Every field is a tensor, so the tuple passes through ``checkpoint`` unchanged. A field
-    nobody has written yet is empty, and ``meta`` says which ones are present.
+    nobody has written yet is empty, and ``meta`` says which ones are present. ``meta`` follows
+    from the model's layers alone, not from the data, and lives in host memory: the layers
+    branch on it without reading the device, also inside a CUDA graph capture.
     """
 
     pre_mix: Tensor
@@ -63,7 +65,7 @@ class V41State(NamedTuple):
     """``[rows, length]`` int64 token IDs, or ``[rows, 0]`` when no layer needs them."""
 
     meta: Tensor
-    """int64 ``[ratio, has_kv, has_keys, has_topk, has_candidates]``."""
+    """int64 ``[ratio, has_kv, has_keys, has_topk, has_candidates]``, on the CPU."""
 
     indexer_loss: Tensor
     """FP32 scalar: the indexer supervision losses of this stage's layers so far."""
@@ -100,7 +102,7 @@ def initial_state(
         topk_indices=torch.empty(documents, length, 0, dtype=torch.long, device=device),
         candidates=torch.empty(documents, length, 0, dtype=torch.bool, device=device),
         token_ids=token_ids,
-        meta=torch.zeros(5, dtype=torch.long, device=device),
+        meta=torch.zeros(5, dtype=torch.long),
         indexer_loss=torch.zeros((), dtype=torch.float32, device=device),
     )
 
@@ -137,9 +139,7 @@ def with_csa2(state: V41State, csa2: CSA2State) -> V41State:
         index_keys=state.index_keys if csa2.index_keys is None else csa2.index_keys,
         topk_indices=state.topk_indices if csa2.topk_indices is None else csa2.topk_indices,
         candidates=state.candidates if csa2.candidates is None else csa2.candidates,
-        meta=torch.tensor(
-            [csa2.compress_ratio, *present], dtype=torch.long, device=state.meta.device
-        ),
+        meta=torch.tensor([csa2.compress_ratio, *present], dtype=torch.long),
         indexer_loss=(
             state.indexer_loss
             if csa2.indexer_loss is None
@@ -265,9 +265,10 @@ def pack_boundary(
         return layout.sequence(layout.tokens_from_positions(tensor, ratio))
 
     header = torch.cat([state.meta, state.meta.new_tensor([positions, slots])])
+    header = encode_integers(header, _HEADER_BYTES, dtype).flatten().to(streams.device)
     parts = [
         streams,
-        encode_integers(header, _HEADER_BYTES, dtype).flatten().expand(*streams.shape[:2], -1),
+        header.expand(*streams.shape[:2], -1),
         _SendExact.apply(state.pre_mix, streams),
         per_position(state.compressed_kv),
         per_position(state.index_keys.to(dtype)),
@@ -358,7 +359,7 @@ def unpack_boundary(
         topk_indices=topk,
         candidates=candidates,
         token_ids=token_ids,
-        meta=torch.tensor(meta, dtype=torch.long, device=packed.device),
+        meta=torch.tensor(meta, dtype=torch.long),
         # Each stage hands its own indexer loss to the backward pass before it sends on.
         indexer_loss=torch.zeros((), dtype=torch.float32, device=packed.device),
     )

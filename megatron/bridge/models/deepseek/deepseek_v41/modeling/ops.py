@@ -62,18 +62,16 @@ def rms_norm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
     return _RMSNorm.apply(x, weight, eps)
 
 
-def rope_frequencies(
+def rope_angular_frequencies(
     rope_dim: int,
-    num_positions: int,
     *,
     base: float,
     original_seq_len: int = 0,
     factor: float = 1.0,
     beta_fast: float = 32.0,
     beta_slow: float = 1.0,
-    device: torch.device | None = None,
 ) -> Tensor:
-    """Rotary frequencies as complex exponentials, shaped ``[num_positions, rope_dim // 2]``.
+    """Radians per position of every rotary channel pair: ``[rope_dim // 2]`` FP32 on the CPU.
 
     ``original_seq_len > 0`` applies YaRN: dimensions whose wavelength fits in the training
     context keep their frequency, those far beyond it are divided by ``factor``, and the band
@@ -96,8 +94,32 @@ def rope_frequencies(
         ).clamp(0, 1)
         smooth = 1 - ramp
         freqs = freqs / factor * (1 - smooth) + freqs * smooth
-    angles = torch.outer(torch.arange(num_positions, dtype=torch.float32), freqs)
-    return torch.polar(torch.ones_like(angles), angles).to(device)
+    return freqs
+
+
+def rope_rotations(angular_frequencies: Tensor, positions: Tensor) -> Tensor:
+    """Rotations of ``positions`` as complex exponentials, on the device of the frequencies.
+
+    Args:
+        angular_frequencies: ``[rope_dim // 2]`` from :func:`rope_angular_frequencies`.
+        positions: ``[...]`` positions of the tokens in their documents.
+
+    Returns:
+        ``[..., rope_dim // 2]`` complex.
+    """
+    angles = positions.to(angular_frequencies).unsqueeze(-1) * angular_frequencies
+    return torch.polar(torch.ones_like(angles), angles)
+
+
+def rope_frequencies(
+    rope_dim: int, num_positions: int, *, device: torch.device | None = None, **frequencies: Any
+) -> Tensor:
+    """Rotations of the first ``num_positions`` positions: ``[num_positions, rope_dim // 2]``.
+
+    ``frequencies`` are the settings of :func:`rope_angular_frequencies`.
+    """
+    angular = rope_angular_frequencies(rope_dim, **frequencies).to(device)
+    return rope_rotations(angular, torch.arange(num_positions, device=device))
 
 
 def rotate_tail(x: Tensor, freqs_cis: Tensor, rope_dim: int, inverse: bool = False) -> Tensor:
@@ -120,6 +142,106 @@ def rotate_tail(x: Tensor, freqs_cis: Tensor, rope_dim: int, inverse: bool = Fal
     )
     tail = torch.view_as_real(pairs * freqs_cis).flatten(-2).to(x.dtype)
     return torch.cat([head, tail], dim=-1)
+
+
+def _rotate_tails_in_place(
+    x: Tensor, freqs_cis: Tensor, heads: int, rope_dim: int, inverse: bool
+) -> None:
+    tail = x.unflatten(-1, (heads, -1))[..., -rope_dim:]
+    pairs = torch.view_as_complex(tail.float().unflatten(-1, (-1, 2)).contiguous())
+    if inverse:
+        freqs_cis = freqs_cis.conj()
+    freqs_cis = freqs_cis.view(-1 if freqs_cis.ndim == 3 else 1, x.size(1), 1, rope_dim // 2)
+    tail.copy_(torch.view_as_real(pairs * freqs_cis).flatten(-2))
+
+
+class _RotateTailsInPlace(torch.autograd.Function):
+    """:func:`rotate_tail` of every head, written into the input instead of a copy of it."""
+
+    @staticmethod
+    def forward(
+        ctx: Any, x: Tensor, freqs_cis: Tensor, heads: int, rope_dim: int, inverse: bool
+    ) -> Tensor:
+        """Rotate ``[batch, sequence, heads * dim]`` where it is."""
+        ctx.freqs_cis, ctx.heads, ctx.rope_dim, ctx.inverse = freqs_cis, heads, rope_dim, inverse
+        _rotate_tails_in_place(x, freqs_cis, heads, rope_dim, inverse)
+        # A second handle on the same memory, to autograd an ordinary output. Declared as an
+        # in-place change of ``x``, the rotation of a view (a reshaped projection output is
+        # one) would have its gradient copied whole, twice, to rewrite a part of it.
+        return x.detach()
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor, None, None, None, None]:
+        """A rotation is orthogonal: the gradient takes the opposite one."""
+        grad = grad.clone()
+        _rotate_tails_in_place(grad, ctx.freqs_cis, ctx.heads, ctx.rope_dim, not ctx.inverse)
+        return grad, None, None, None, None
+
+
+def rotate_tail_(
+    x: Tensor, freqs_cis: Tensor, rope_dim: int, heads: int = 1, inverse: bool = False
+) -> Tensor:
+    """:func:`rotate_tail` in the memory of ``x``, for a wide tensor that nothing else reads.
+
+    :func:`rotate_tail` writes a rotated copy of its input, and its backward pass assembles
+    the gradient from the two parts of that copy. Here only the rotated channels are written,
+    in both directions. The caller gives ``x`` up: it must not read it again, and whatever
+    produced ``x`` must not need it in its backward pass (a projection does not).
+
+    Args:
+        x: ``[batch, sequence, heads * dim]``, for instance the output of a projection; every
+            head's last ``rope_dim`` channels are rotated where they are.
+        freqs_cis: As for :func:`rotate_tail`.
+        rope_dim: Number of trailing channels of a head that carry the rotary position.
+        heads: Heads in the last dimension of ``x``.
+        inverse: Apply the conjugate rotation.
+
+    Returns:
+        The rotated tensor, in the memory of ``x``.
+    """
+    return _RotateTailsInPlace.apply(x, freqs_cis, heads, rope_dim, inverse)
+
+
+class _GroupedProjection(torch.autograd.Function):
+    """One matrix product per group, read from and written to the groups where they lie."""
+
+    @staticmethod
+    def forward(ctx: Any, x: Tensor, weight: Tensor) -> Tensor:
+        """``[rows, groups, dim]`` and ``[groups, rank, dim]`` to ``[rows, groups, rank]``."""
+        ctx.save_for_backward(x, weight)
+        return torch.stack(
+            [torch.mm(x[:, group], weight[group].t()) for group in range(weight.size(0))], dim=1
+        )
+
+    @staticmethod
+    def backward(ctx: Any, grad: Tensor) -> tuple[Tensor | None, Tensor | None]:
+        """Gradients of the rows and of the weight, group by group."""
+        x, weight = ctx.saved_tensors
+        groups = range(weight.size(0))
+        grad_x = grad_weight = None
+        if ctx.needs_input_grad[0]:
+            grad_x = torch.stack([torch.mm(grad[:, g], weight[g]) for g in groups], dim=1)
+        if ctx.needs_input_grad[1]:
+            grad_weight = torch.stack([torch.mm(grad[:, g].t(), x[:, g]) for g in groups])
+        return grad_x, grad_weight
+
+
+def grouped_projection(x: Tensor, weight: Tensor) -> Tensor:
+    """Project every group of channels with its own matrix.
+
+    A batched matrix product wants the groups in the leading dimension, which costs a
+    transposed copy of ``x`` and, in backward, of its gradient. The products here read each
+    group of ``x`` in place.
+
+    Args:
+        x: ``[..., groups, dim]``.
+        weight: ``[groups, rank, dim]``.
+
+    Returns:
+        ``[..., groups, rank]``.
+    """
+    rows = x.reshape(-1, *x.shape[-2:])
+    return _GroupedProjection.apply(rows, weight).unflatten(0, x.shape[:-2])
 
 
 def window_indices(seq_len: int, window: int, device: torch.device | None = None) -> Tensor:
