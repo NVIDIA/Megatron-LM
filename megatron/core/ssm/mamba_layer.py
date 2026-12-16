@@ -6,10 +6,13 @@
 # LICENSE file in the root directory of this source tree.
 
 from dataclasses import dataclass, field
+from inspect import signature
 from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
+
+from megatron.core.context_parallel.module import CPLayoutIntermediate, prepare_module_cp_input
 
 try:
     from nemo.lens.helpers import managed_span as _otel_managed_span
@@ -18,6 +21,7 @@ except ImportError:
 
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
+from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
@@ -26,7 +30,11 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
 from megatron.core.transformer.enums import CudaGraphModule, InferenceCudaGraphScope
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.module import GraphableMegatronModule, TwoStageAttentionLayer
+from megatron.core.transformer.module import (
+    GraphableMegatronModule,
+    TwoStageAttentionLayer,
+    estimate_layer_flops,
+)
 from megatron.core.transformer.residual_connection import ResidualBranchInput
 from megatron.core.transformer.residual_recompute import ResidualStreamRecomputeContext
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -59,7 +67,29 @@ class MambaLayerSubmodules:
     sharded_state_dict_keys_map: Dict[str, str] = field(default_factory=dict)
 
 
-class MambaLayer(GraphableMegatronModule, TwoStageAttentionLayer):
+class TECudaGraphMambaLayerMixin(TECudaGraphMixin):
+    """Declare the Mamba scope and its TE graph input restrictions."""
+
+    def _te_cuda_graph_prepare_replay(self, hidden_states: Tensor, *args, **kwargs):
+        """Reject inference contexts and prepare Mamba's tensor inputs for replay."""
+        if args:
+            positional_inputs = signature(self.forward).bind(hidden_states, *args).arguments
+            positional_inputs.pop("hidden_states")
+            kwargs = dict(**positional_inputs, **kwargs)
+        assert kwargs.get('inference_context') is None, (
+            "CUDA graph accepts only Tensor inputs. inference_context is excluded from input list. "
+            "For inference cuda graph, please use cuda_graph_impl=local instead."
+        )
+        return super()._te_cuda_graph_prepare_replay(
+            hidden_states, **{k: v for k, v in kwargs.items() if v is not None}
+        )
+
+    def is_graphable_for_scope(self, modules):
+        """Return whether the requested TE graph scope includes this Mamba layer."""
+        return not modules or CudaGraphModule.mamba in modules
+
+
+class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAttentionLayer):
     """
     A single Mamba layer.
 
@@ -69,6 +99,28 @@ class MambaLayer(GraphableMegatronModule, TwoStageAttentionLayer):
 
     #: Whether this layer class owns a wide-residual connection around its mixer.
     supports_wide_residual_connections: bool = False
+
+    @property
+    def cp_input_layout(self):
+        """The mixer consumes the compute layout resolved in its configuration."""
+        return self.config.linear_attention_cp_layout
+
+    def estimate_flops(
+        self,
+        *,
+        total_real_tokens_in_batch: float,
+        seqlen_squared_sum_in_batch: float,
+        include_backward: bool = False,
+        forward_grad_enabled: bool | None = None,
+    ) -> float:
+        """Use the mixer actually selected for this layer."""
+        return estimate_layer_flops(
+            self.mixer,
+            total_real_tokens_in_batch=total_real_tokens_in_batch,
+            seqlen_squared_sum_in_batch=seqlen_squared_sum_in_batch,
+            include_backward=include_backward,
+            forward_grad_enabled=forward_grad_enabled,
+        )
 
     def __init__(
         self,
@@ -97,6 +149,7 @@ class MambaLayer(GraphableMegatronModule, TwoStageAttentionLayer):
             )
         assert pg_collection is not None, "pg_collection must be provided for MambaLayer"
         self.tp_group = pg_collection.tp
+        self.pg_collection = pg_collection
 
         self.config = config
         self.submodules_config = submodules
@@ -227,11 +280,16 @@ class MambaLayer(GraphableMegatronModule, TwoStageAttentionLayer):
             hidden_states, residual_stream_recompute_context=residual_stream_recompute_context
         )
 
+        branch_input, packed_seq_params, cp_reverse = prepare_module_cp_input(
+            self, prepared.branch_input, packed_seq_params, target_layout=self.cp_input_layout
+        )
         ssm_output = self.mixer.forward_pre_attn_and_core_attn(
-            prepared.branch_input,
+            branch_input,
             packed_seq_params=packed_seq_params,
             packed_sequence_cp_metadata=packed_sequence_cp_metadata,
         )
+        if cp_reverse is not None:
+            ssm_output = CPLayoutIntermediate(ssm_output, cp_reverse)
         return self._pack_two_stage_output(ssm_output, prepared.state)
 
     def forward_post_core_attn(
@@ -244,8 +302,18 @@ class MambaLayer(GraphableMegatronModule, TwoStageAttentionLayer):
         """Apply Mamba's output projection and the layer's residual-update hook."""
 
         del inference_context, padding_mask
+        return self._apply_mixer_update(self._project_mixer_output(ssm_output), residual)
+
+    def _project_mixer_output(self, ssm_output):
+        """Project a split-call result and restore its residual boundary layout."""
+        cp_reverse = None
+        if isinstance(ssm_output, CPLayoutIntermediate):
+            cp_reverse = ssm_output.converter
+            ssm_output = ssm_output.value
         mixer_out_with_bias = self.mixer.forward_post_core_attn(ssm_output)
-        return self._apply_mixer_update(mixer_out_with_bias, residual)
+        if cp_reverse is not None:
+            mixer_out_with_bias = cp_reverse.restore_output(mixer_out_with_bias)
+        return mixer_out_with_bias
 
     def _get_residual_connection(self):
         """Return an optional architecture-owned connection around the Mamba mixer."""
@@ -306,25 +374,47 @@ class MambaLayer(GraphableMegatronModule, TwoStageAttentionLayer):
             # transformer layer's self_attention/mlp (this is where the SSD kernel autotune
             # lands on the first pass).
             with _otel_managed_span('layer', 'megatron.layer.mamba'):
+                branch_input, packed_seq_params, cp_reverse = prepare_module_cp_input(
+                    self,
+                    prepared.branch_input,
+                    packed_seq_params,
+                    target_layout=self.cp_input_layout,
+                    inference_context=inference_context,
+                )
                 if packed_sequence_cp_metadata is None:
                     mixer_out_with_bias = self.mixer(
-                        prepared.branch_input,
+                        branch_input,
                         inference_context=inference_context,
                         packed_seq_params=packed_seq_params,
                     )
                 else:
                     mixer_out_with_bias = self.mixer(
-                        prepared.branch_input,
+                        branch_input,
                         inference_context=inference_context,
                         packed_seq_params=packed_seq_params,
                         packed_sequence_cp_metadata=packed_sequence_cp_metadata,
                     )
 
+            if cp_reverse is not None:
+                mixer_out_with_bias = cp_reverse.restore_output(mixer_out_with_bias)
             hidden_states = self._apply_mixer_update(
                 mixer_out_with_bias, prepared.state, recompute_context=recompute_context
             )
-
+            if (
+                recompute_context is not None
+                and self.config.residual_stream_recompute_num_layers == 1
+            ):
+                recompute_context.finalize(hidden_states)
             return hidden_states
+
+    def backward_dw(self):
+        """Compute the delayed weight gradients of the mixer's linear projections.
+
+        Lets the hybrid EP-overlap schedule plan register a Mamba pre-layer's wgrad
+        alongside attention/GDN pre-layers, so the schedule node iterates a uniform set
+        of callables.
+        """
+        self.mixer.backward_dw()
 
     def sharded_state_dict(
         self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
@@ -348,19 +438,6 @@ class MambaLayer(GraphableMegatronModule, TwoStageAttentionLayer):
         if prefixed_map:
             apply_prefix_mapping(sharded_state_dict, prefixed_map)
         return sharded_state_dict
-
-    def _te_cuda_graph_replay(self, *args, **kwargs):
-        """
-        CUDA graph replay for this layer and microbatch `self.current_microbatch` using TE
-        interface. TransformerEngine versions>=1.10 allow keyword arguments with CUDA graph.
-        However, CUDA graph accepts only Tensor inputs.
-        Hence, `inference_context` is excluded from input list.
-        """
-        assert kwargs.get('inference_context') is None, (
-            "CUDA graph accepts only Tensor inputs. inference_context is excluded from input list. "
-            "For inference cuda graph, please use cuda_graph_impl=local instead."
-        )
-        return super()._te_cuda_graph_replay(*args, **kwargs)
 
     def _should_call_local_cudagraph(self, *args, **kwargs):
         """
