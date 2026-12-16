@@ -68,8 +68,10 @@ parameter names (`wkv`, `q_weight`, `k_weight`). It ignores `--engram-kernel-siz
 parameters it adds the memory to the hidden states in FP32 and rounds once. Its tables remain one
 per hash head, whereas the DeepSeek-V4.1 module stores one fused table per layer.
 
-The positions of a packed row that hold no token are those after the last document boundary.
-The `--sft` path counts the padding at the
+The positions of a packed row that hold no token are those after the last document boundary
+and, when the row says how many tokens each document holds, the padding of every document. For
+contiguous and padded zigzag CP rows, `cu_seqlens_q` counts the tokens and
+`cu_seqlens_q_padded` holds the positions. The `--sft` path counts the padding at the
 end of a row as part of the last document, so its rows have no such position and their padding
 is gated like every position.
 
@@ -188,20 +190,24 @@ The tables' optimizer state follows the checkpoint format:
 - Sequence parallelism: hashing runs on the full sequence before the sequence-parallel split,
   and the short convolution, in the variants that have it, fetches its left context from the
   previous tensor-parallel rank.
-- Context parallelism: the memory follows the zigzag layout, which all layers must run in
-  (`--attention-cp-layout`, `--linear-cp-layout`). It restores the token
+- Context parallelism uses the residual layout (`--global-cp-layout`, zigzag or contiguous).
+  Engram runs before attention or a mixer converts its compute branch. It restores the token
   row from the shards of the context-parallel ranks, hashes it, and keeps the rows of its own
   positions. The short convolution takes its left context from the neighboring ranks, so the
   rows of a memory layer must be long enough to hold that context: in one zigzag chunk of an
-  unpacked row.
+  unpacked row for a zigzag layer, and in one contiguous slice for a contiguous layer.
 - Packed sequences (THD) on the `--sft` path reset n-gram windows at document boundaries. The paper and Qwen
   variants convolve across these boundaries. Under context parallelism a
-  packed row is split per document. With pipeline parallelism packed rows require
+  packed row is split per document in the zigzag layout and like an unpacked row in the
+  contiguous one, where documents straddle ranks. The memory and the residual share the
+  boundary token IDs and document boundaries even when `--attention-cp-layout` and
+  `--linear-attention-cp-layout` differ. With pipeline parallelism packed rows require
   `--pad-packed-seq-alignment max` and `--max-seqlen-per-dp-cp-rank` equal to the packed row
   width (`--max-seq-length-per-sample` when it is set, `--seq-length` otherwise).
   `--dataloader-inter-document-masking` with context parallelism requires `--sft`.
 - Activation recomputation replays the memory from the token IDs, on every rank of the EP group
-  together.
+  together. A model that calls the module itself can replay the fusion alone, see
+  [Lookup ahead of the fusion](#lookup-ahead-of-the-fusion).
 - CUDA graphs: only Transformer Engine per-layer capture restricted to the MoE scopes
   (`--cuda-graph-modules moe`, `moe_router` or `moe_preprocess`) is supported, and the memory
   must then sit on a non-MoE layer. The lookup has data-dependent shapes and always runs eagerly.

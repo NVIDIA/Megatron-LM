@@ -7,11 +7,18 @@ from __future__ import annotations
 from typing import Any
 
 from megatron.core.models.engram.config import _DYNAMIC_CONTEXT_PARALLEL_UNSUPPORTED, EngramConfig
+from megatron.core.models.engram.cp_layout import (
+    ZIGZAG_CP_LAYOUT,
+    cp_layout_of_layer_type,
+    stack_mixes_cp_layouts,
+)
+from megatron.core.models.engram.layer_specs import hybrid_layer_types
 from megatron.core.models.engram.variants import (
     DEEPSEEK_VARIANT_NAME,
     EngramVariant,
     resolve_variant,
 )
+from megatron.core.models.hybrid.layers.utils import Symbols
 from megatron.core.transformer.cuda_graph_config import normalize_cuda_graph_modules
 from megatron.core.transformer.enums import CudaGraphModule
 
@@ -80,14 +87,15 @@ def _validate_packed_sequence_args(args: Any) -> bool:
         and not sft
         and getattr(args, "context_parallel_size", 1) > 1
     ):
-        # pretrain_hybrid splits these rows over CP with a padded per-sequence zigzag
-        # (use_per_sequence_balancing), while Engram restores and re-selects tokens with the
-        # per-document partition whenever cu_seqlens exist, so the n-gram hashes would land on
-        # the wrong positions.
+        # pretrain_hybrid gives a zigzag layer these rows in a padded per-sequence zigzag
+        # (use_per_sequence_balancing), while Engram restores and re-selects the tokens of a
+        # zigzag row with the per-document partition whenever cu_seqlens exist, so the n-gram
+        # hashes would land on the wrong positions. A stack whose layers all run contiguous
+        # splits these rows like any other; no test covers that, so it stays rejected too.
         raise ValueError(
             "Engram does not support --dataloader-inter-document-masking with context "
-            "parallelism unless --sft is set: those rows are split over CP with a padded "
-            "per-sequence zigzag, while Engram partitions packed rows per document."
+            "parallelism unless --sft is set: a zigzag layer gets those rows in a padded "
+            "per-sequence zigzag, while Engram partitions packed zigzag rows per document."
         )
     if packed_sequences and args.pipeline_model_parallel_size > 1:
         row_length = _dataset_row_length(args)
@@ -131,6 +139,7 @@ def build_engram_config(args: Any, transformer_config: Any) -> EngramConfig | No
         transformer_config,
         packed_sequences=packed_sequences,
         sequence_length=_dataset_row_length(args),
+        hybrid_layer_pattern=getattr(args, "hybrid_layer_pattern", None),
         use_fsdp=bool(
             getattr(args, "use_torch_fsdp2", False) or getattr(args, "use_megatron_fsdp", False)
         ),
@@ -152,6 +161,7 @@ def validate_engram_training_config(
     packed_sequences: bool = False,
     use_fsdp: bool = False,
     sequence_length: int | None = None,
+    hybrid_layer_pattern: str | None = None,
 ) -> None:
     """Validate a training host before allocating Engram tables on any pipeline stage."""
     if any(layer_id > transformer_config.num_layers for layer_id in config.layer_ids):
@@ -161,18 +171,54 @@ def validate_engram_training_config(
         )
     if expected_tokenizer_vocab_size is not None:
         config.validate_vocabulary(expected_tokenizer_vocab_size)
-    config.validate_parallelism(transformer_config, sequence_length, packed_sequences)
-    _validate_packed_sequences(transformer_config, packed_sequences)
+    memory_layers = {}
+    if (packed_sequences or sequence_length is not None) and hybrid_layer_pattern:
+        memory_layers = _legacy_cp_layouts(config, transformer_config, hybrid_layer_pattern)
+    config.validate_parallelism(
+        transformer_config, sequence_length, packed_sequences, set(memory_layers)
+    )
+    _validate_packed_sequences(transformer_config, packed_sequences, memory_layers)
     _validate_unsupported_features(transformer_config, use_fsdp)
 
 
-def _validate_packed_sequences(transformer_config: Any, packed_sequences: bool) -> None:
+def _legacy_cp_layouts(
+    config: EngramConfig, transformer_config: Any, hybrid_layer_pattern: str
+) -> dict[str, list[int]]:
+    """Only hosts without a global residual layout need per-layer inference."""
+    if (
+        getattr(transformer_config, "global_cp_layout", None) is not None
+        or transformer_config.context_parallel_size == 1
+    ):
+        return {}
+    layer_types = hybrid_layer_types(hybrid_layer_pattern)
+    layer_ids_by_layout: dict[str, list[int]] = {}
+    for layer_id in config.layer_ids:
+        if layer_id > len(layer_types):
+            continue
+        layer_config_type = Symbols.LAYER_CONFIG_MAP.get(layer_types[layer_id - 1])
+        if layer_config_type is None:
+            continue
+        layout = cp_layout_of_layer_type(transformer_config, layer_config_type)
+        layer_ids_by_layout.setdefault(layout, []).append(layer_id)
+    return layer_ids_by_layout
+
+
+def _validate_packed_sequences(
+    transformer_config: Any, packed_sequences: bool, memory_layers: dict[str, list[int]]
+) -> None:
     if not packed_sequences:
         return
-    # Context parallelism with packed rows is supported: packed rows zigzag per document,
-    # and the convolution restores that layout from cu_seqlens before convolving (verified
-    # at module level to 5.6e-17 against the un-sharded result at CP2 and CP4). The CP data
-    # path partitions unpadded packs by cu_seqlens when cu_seqlens_padded is None.
+    if transformer_config.context_parallel_size > 1 and stack_mixes_cp_layouts(transformer_config):
+        # Legacy mixed stacks pad zigzag sequences in a layout the lookup cannot consume.
+        zigzag_layer_ids = memory_layers.get(ZIGZAG_CP_LAYOUT)
+        if zigzag_layer_ids:
+            raise ValueError(
+                f"engram_layer_ids {zigzag_layer_ids} run in the zigzag context-parallel "
+                "layout of a stack whose linear_cp_layout and attention_cp_layout differ. "
+                "Packed sequences reach a zigzag layer of such a stack in the padded "
+                "per-sequence zigzag, which Engram does not follow; place the memory on "
+                "layers that run in the contiguous layout, or use one layout for the stack."
+            )
     if transformer_config.pipeline_model_parallel_size > 1:
         # Pipeline activations use the fixed sequence-capacity shape, so packed rows must
         # be padded to the capacity on every stage; the prefetched tokens are zero-padded
