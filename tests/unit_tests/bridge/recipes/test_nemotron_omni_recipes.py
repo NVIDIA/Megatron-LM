@@ -33,6 +33,7 @@ CHECKPOINT_VOCAB = 131072
 RECIPES = {
     "nemotron_omni_cord_v2_sft_4gpu_h100_bf16_config": 4,
     "nemotron_omni_cord_v2_sft_8gpu_h100_bf16_config": 8,
+    "nemotron_omni_cord_v2_peft_4gpu_h100_bf16_config": 4,
     "nemotron_omni_cord_v2_peft_8gpu_h100_bf16_config": 8,
 }
 RECIPE_PARAMS = [pytest.param(name, size, id=name) for name, size in RECIPES.items()]
@@ -233,7 +234,7 @@ def test_8gpu_recipe_layout_and_precision_aware_adam(monkeypatch):
     assert not cfg.ddp.grad_reduce_in_fp32 and not cfg.mixed_precision.grad_reduce_in_fp32
 
 
-@pytest.mark.parametrize("kind", ["sft"])
+@pytest.mark.parametrize("kind", ["sft", "peft"])
 def test_8gpu_recipe_keeps_the_4gpu_objective(kind, monkeypatch):
     four = _finalized(f"nemotron_omni_cord_v2_{kind}_4gpu_h100_bf16_config", monkeypatch).to_dict()
     eight = _finalized(f"nemotron_omni_cord_v2_{kind}_8gpu_h100_bf16_config", monkeypatch).to_dict()
@@ -349,7 +350,7 @@ def test_lora_recipes_use_a_layout_native_expert_adapters_support(name, size, mo
     assert transformer.tensor_model_parallel_size == 1 or not transformer.moe_shared_expert_overlap
 
 
-@pytest.mark.parametrize("gpus", [8])
+@pytest.mark.parametrize("gpus", [4, 8])
 def test_lora_recipes_train_on_the_sft_recipes_data(gpus, monkeypatch):
     sft = _finalized(f"nemotron_omni_cord_v2_sft_{gpus}gpu_h100_bf16_config", monkeypatch)
     lora = _finalized(f"nemotron_omni_cord_v2_peft_{gpus}gpu_h100_bf16_config", monkeypatch)

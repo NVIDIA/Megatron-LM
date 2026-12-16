@@ -205,6 +205,85 @@ def nemotron_omni_cord_v2_sft_8gpu_h100_bf16_config() -> PretrainConfigContainer
     return cfg
 
 
+def nemotron_omni_cord_v2_peft_4gpu_h100_bf16_config() -> PretrainConfigContainer:
+    """Return LoRA fine-tuning of Nemotron-3 Nano Omni (30B-A3B) on CORD-v2 for four H100 GPUs.
+
+    Rank-16 adapters (alpha 32) on the frozen model. MBS 1, GBS 64, sequence length 4096, LR 1e-4
+    over 2000 iterations, FP32 gradients and Adam state, and all-to-all token dispatch with natural
+    routing, as in Bridge.
+
+    The layout differs from Bridge's, which runs the experts at TP4 (expert TP 4) and overlaps the
+    shared expert's TP communication with the token dispatch. Native LoRA supports expert adapters
+    only at expert TP 1, and rejects adapters on overlapped shared-expert projections at TP > 1;
+    Bridge builds those, but with the overlap on it adds the shared expert's FC2 adapter output to
+    the TP partial sums, so it counts once per TP rank. Here the same four GPUs run attention at
+    TP4 with sequence parallelism (CP1, DP1) and the experts at EP4 (expert TP 1, expert DP 1), as
+    the 8-GPU recipe folds EP8, and the shared expert communicates without overlap. The adapters
+    compute the same functions as at expert TP 4 without the overlap; only the expert sharding,
+    and with it the rounding, changes.
+    """
+    cfg = _sft_common()
+    cfg.model = AutoBridge.from_hf_pretrained(
+        _NEMOTRON_OMNI_HF_MODEL_ID, revision=_NEMOTRON_OMNI_HF_REVISION, trust_remote_code=True
+    ).get_model_config()
+    cfg.model.seq_length = 4096
+    # CORD-v2 has only images: one frame per RADIO patch, as in Bridge (the checkpoint says 2).
+    cfg.model.temporal_patch_dim = 1
+    cfg.model.has_sound = False
+    cfg.model.freeze_vision_model = True
+    cfg.model.freeze_vision_projection = True
+    cfg.model.freeze_sound_encoder = True
+    cfg.model.freeze_sound_projection = True
+    cfg.model.peft = LoRAConfig(
+        target_modules=[
+            "linear_qkv",
+            "linear_proj",
+            "in_proj",
+            "out_proj",
+            "linear_fc1",
+            "linear_fc2",
+        ],
+        dim=16,
+        alpha=32,
+    )
+    transformer = cfg.model.transformer
+    transformer.tensor_model_parallel_size = 4
+    transformer.sequence_parallel = True
+    # Bridge: expert TP 4 and overlapped shared-expert communication, which native LoRA rejects.
+    transformer.expert_model_parallel_size = 4
+    transformer.moe_shared_expert_overlap = False
+    cfg.train.train_iters = 2000
+    cfg.train.global_batch_size = 64
+    cfg.train.manual_gc = True
+    cfg.train.manual_gc_interval = 100
+    cfg.validation.eval_interval = 200
+    cfg.validation.eval_iters = 0
+    cfg.optimizer.lr = 1e-4
+    cfg.optimizer.min_lr = 1e-5
+    cfg.optimizer.adam_beta2 = 0.95
+    cfg.optimizer.weight_decay = 0.033  # Bridge's effective constant scheduler weight decay.
+    cfg.ddp.data_parallel_sharding_strategy = "optim_grads_params"
+    cfg.data.dataset = DirectHFSFTDatasetConfig(
+        seq_length=4096,
+        source=HFDatasetSourceConfig(
+            dataset_name="cord_v2", load_kwargs={"revision": _CORD_V2_REVISION}
+        ),
+        hf_processor_path=_NEMOTRON_OMNI_HF_MODEL_ID,
+        hf_processor_kwargs={"revision": _NEMOTRON_OMNI_HF_REVISION},
+        trust_remote_code=True,
+    )
+    cfg.data.dataloader.num_workers = 2
+    cfg.tokenizer.tokenizer_type = "NullTokenizer"
+    cfg.tokenizer.vocab_size = 32000
+    cfg.logger.log_interval = 10
+    cfg.checkpoint.load = None
+    cfg.checkpoint.save_interval = 200
+    cfg.rng.seed = 1234
+    cfg.mixed_precision = "bf16_mixed"
+    cfg.forward_step = _VLM_STEP
+    return cfg
+
+
 def nemotron_omni_cord_v2_peft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return LoRA fine-tuning of Nemotron-3 Nano Omni (30B-A3B) on CORD-v2 for one H100 node.
 
