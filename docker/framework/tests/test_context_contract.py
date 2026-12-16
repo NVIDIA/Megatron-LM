@@ -281,12 +281,14 @@ class ContextTests(unittest.TestCase):
             )
         )
         runtime = root_project["project"]["optional-dependencies"].pop("bridge-training")
+        conflicts = [[{"extra": "ssm"}, {"extra": "bridge-training"}]]
+        self.assertEqual(root_project["tool"]["uv"].pop("conflicts"), conflicts)
         self.assertEqual(
             set(runtime),
             {
                 "comet-ml>=3.50.0",
                 "diffusers>=0.36.0",
-                "flash-linear-attention==0.5.1",
+                "flash-linear-attention==0.6.0",
                 "flashinfer-cubin==0.7.6; sys_platform == 'linux'",
                 "hydra-core>=1.3.4,<1.4",
                 "librosa",
@@ -310,6 +312,9 @@ class ContextTests(unittest.TestCase):
         self.assertIn(flashinfer_index, root_project["tool"]["uv"]["index"])
         root_project["tool"]["uv"]["index"].remove(flashinfer_index)
         # The comparison base can already contain this extra after the PR merges.
+        baseline_conflicts = baseline["tool"]["uv"].pop("conflicts", None)
+        if baseline_conflicts is not None:
+            self.assertEqual(baseline_conflicts, conflicts)
         baseline_runtime = baseline["project"]["optional-dependencies"].pop("bridge-training", None)
         if baseline_runtime is not None:
             self.assertEqual(baseline_runtime, runtime)
