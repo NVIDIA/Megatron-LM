@@ -1487,7 +1487,7 @@ _FSDP_DDP = dict(
 
 # (rule, model config fields, DDP config fields): each on a copy of a passing pair.
 _FSDP_RULES = [
-    (guards.FSDP_VERSION, {}, dict(megatron_fsdp_version=2)),
+    (guards.FSDP_VERSION, {}, dict(megatron_fsdp_version=3)),
     (guards.FSDP_OVERWRITE_MAIN_GRAD, {}, dict(megatron_fsdp_accumulate_main_grad=False)),
     (guards.FSDP_GRAD_DTYPE, {}, dict(megatron_fsdp_main_grads_dtype=None)),
     (guards.FSDP_GRAD_DTYPE, {}, dict(megatron_fsdp_main_grads_dtype=torch.bfloat16)),
@@ -1762,6 +1762,29 @@ def test_fsdp_wrapper_checks_the_loop_rules():
     with pytest.raises(ValueError) as excinfo:
         FullyShardedDataParallel(_dense_config(), ddp_config, torch.nn.Linear(8, 8, bias=False))
     assert _fsdp_reported(excinfo) == [guards.FSDP_OVERWRITE_MAIN_GRAD, guards.FSDP_GRAD_DTYPE]
+
+
+def test_fsdp_v2_hybrid_loop_does_not_need_the_v1_accumulate_flag():
+    guards.validate_loop_fsdp_config(
+        _dense_config(),
+        _fsdp_ddp_config(megatron_fsdp_version=2, megatron_fsdp_accumulate_main_grad=False),
+    )
+
+
+def test_fsdp_v2_wrapper_checks_the_loop_dtype_rule():
+    """v2 refuses a loop before building a mesh when the fp32 gradient rule fails."""
+    from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
+
+    ddp_config = DistributedDataParallelConfig(
+        use_megatron_fsdp=True,
+        megatron_fsdp_version=2,
+        data_parallel_sharding_strategy="optim_grads_params",
+    )
+    with pytest.raises(ValueError) as excinfo:
+        FullyShardedDataParallelV2(
+            _dense_config(), ddp_config, torch.nn.Linear(8, 8, bias=False), pg_collection=object()
+        )
+    assert _fsdp_reported(excinfo) == [guards.FSDP_GRAD_DTYPE]
 
 
 def test_accumulate_flag_requires_megatron_fsdp_v1():

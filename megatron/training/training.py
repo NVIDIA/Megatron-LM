@@ -52,6 +52,7 @@ from megatron.core.distributed import (
     TorchFullyShardedDataParallelConfig,
     finalize_model_grads,
 )
+from megatron.core.distributed.fsdp.mcore_adapter_v2 import v2_runtime_policy
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallel,
     FullyShardedDataParallelV1,
@@ -60,7 +61,6 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     GradientFinalizationMode,
-    RuntimePolicy,
     fully_shard_context,
 )
 from megatron.core.enums import ModelType
@@ -4085,10 +4085,7 @@ def wrap_model_chunks_with_ddp(
         fully_shard_context(
             FsdpContext(
                 gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
-                runtime_policy=RuntimePolicy(
-                    use_symmetric_memory=ddp_config.nccl_ub,
-                    overlap_outer_communication=ddp_config.overlap_outer_communication,
-                )
+                runtime_policy=v2_runtime_policy(config, ddp_config),
             )
         )
         if is_mfsdp_v2

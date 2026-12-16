@@ -714,14 +714,14 @@ def _validate_loop_param_store(args):
 
 
 def _validate_loop_fsdp(args):
-    """A loop model with FSDP: the hybrid loop trains with Megatron-FSDP v1 under every rule of
-    ``guards.validate_loop_fsdp_config`` (``--megatron-fsdp-accumulate-main-grad``, fp32 main
-    and communication gradients, no persistent buffers / fine-grained gather / TE op fuser /
-    delayed wgrad / sampled depths / MoR / attention-residual carrier / HSDP or per-use
-    reduce-scatter without a fixed depth / checkpointing
-    other than a model-only ``--load --finetune --no-load-optim``, which training runs before
-    the Megatron-FSDP wrap); torch FSDP2, Megatron-FSDP v2 and the GPT loop are refused. A no-op
-    without a loop."""
+    """A loop model with FSDP: a hybrid loop trains with Megatron-FSDP v1 or v2 under every
+    rule of ``guards.validate_loop_fsdp_config`` (v1 ``--megatron-fsdp-accumulate-main-grad``,
+    fp32 main and communication gradients, no persistent buffers / fine-grained gather / TE op
+    fuser / delayed wgrad / sampled depths / MoR / attention-residual carrier / HSDP or per-use
+    reduce-scatter without a fixed depth / checkpointing other than a model-only ``--load
+    --finetune --no-load-optim``, which training runs before the Megatron-FSDP wrap). v2 does
+    not take the v1 accumulate flag; the training wrapper records its prefetch order. Torch
+    FSDP2 and the GPT loop are refused. A no-op without a loop."""
     if getattr(args, 'loop_architecture', 'none') == 'none':
         return
     if getattr(args, 'use_torch_fsdp2', False):

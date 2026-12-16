@@ -45,7 +45,6 @@ try:
         FsdpContext,
         GradientFinalizationMode,
         Placements,
-        RuntimePolicy,
         SchedulePolicy,
         ShardLayout,
         fully_shard,
@@ -68,6 +67,28 @@ except ImportError as import_megatron_fsdp_error:
     HAVE_MEGATRON_FSDP = False
 
 logger = logging.getLogger(__name__)
+
+
+def v2_runtime_policy(config, ddp_config):
+    """Build the MFSDP v2 runtime policy for ``config``.
+
+    A hybrid loop re-enters its shared core, so module registration order is not
+    the execution order. Record the first pass and prefetch that sequence after it.
+    """
+    from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
+        PrefetchOrder,
+        RuntimePolicy,
+    )
+    from megatron.core.transformer.loop.guards import is_hybrid_loop_config
+
+    prefetch_order = (
+        PrefetchOrder.RECORDED if is_hybrid_loop_config(config) else PrefetchOrder.REGISTRATION
+    )
+    return RuntimePolicy(
+        use_symmetric_memory=ddp_config.nccl_ub,
+        overlap_outer_communication=ddp_config.overlap_outer_communication,
+        prefetch_order=prefetch_order,
+    )
 
 
 def _materialize_meta_module(module: nn.Module, device: torch.device | None) -> None:
@@ -286,10 +307,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 FsdpContext(
                     device=device,
                     gradient_finalization_mode=GradientFinalizationMode.REDUCE_OUTER,
-                    runtime_policy=RuntimePolicy(
-                        use_symmetric_memory=ddp_config.nccl_ub,
-                        overlap_outer_communication=ddp_config.overlap_outer_communication,
-                    ),
+                    runtime_policy=v2_runtime_policy(config, ddp_config),
                 )
             )
         else:
@@ -347,6 +365,10 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             ValueError: If a required process group is missing or the model,
                 topology, or data-parallel configuration uses an unsupported feature.
         """
+        if getattr(config, "loop_architecture", "none") != "none":
+            from megatron.core.transformer.loop.guards import validate_loop_fsdp_config
+
+            validate_loop_fsdp_config(config, ddp_config)
         if config.moe_virtual_expert_load_balance:
             raise ValueError(
                 "MoonEP is not yet integrated with Megatron-FSDP v2. Supporting it requires "
@@ -366,15 +388,6 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                 "MFSDP v2 does not support residual_stream recomputation (#7777). "
                 "Remove it from recompute_modules and clear residual_stream_recompute_num_layers."
             )
-
-        if config.mtp_detach_heads:
-            # Detached MTP heads are tagged into a separate gradient-norm group, which
-            # the shared helpers reduce with get_grad_norm_fp32. That path derives a
-            # data-parallel group from the gradients' DTensor mesh and reduces over it
-            # in addition to the grad-stats group, double-counting for MFSDP v2 whose
-            # mesh already is the grad-stats group. Reject it rather than report a
-            # silently inflated norm.
-            raise ValueError("MFSDP v2 does not currently support mtp_detach_heads.")
 
         # Context parallelism is absent on purpose: the mesh is built from dp_cp, which
         # already folds CP ranks into the axis this shards and reduces gradients over.

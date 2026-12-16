@@ -20,7 +20,12 @@ from ..transformer.fsdp_dtensor_checkpoint import (
 from ..transformer.module import MegatronModule
 from ..utils import is_te_min_version
 from .grad_scaler import MegatronGradScaler
-from .optimizer import MixedPrecisionOptimizer
+from .optimizer import (
+    SEPARATE_GRAD_NORM_GROUPS,
+    MixedPrecisionOptimizer,
+    _get_param_grad_norm_group,
+    _is_separate_grad_norm_group,
+)
 from .optimizer_config import OptimizerConfig
 
 
@@ -282,10 +287,54 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
         ``get_data_parallel_group_if_dtensor`` always sees plain tensors, returns None,
         and the layout is gone by the time the norm is taken.
         """
+        main_parameters = [
+            parameter
+            for parameter in self.get_parameters()
+            if not _is_separate_grad_norm_group(_get_param_grad_norm_group(parameter))
+        ]
+        return self._get_grad_norm(main_parameters)
+
+    @override
+    def _compute_grad_norms_by_group(self):
+        """Norm each separate grad-norm group from its gradients' own DTensor layouts.
+
+        The base path goes through ``get_grad_norm_fp32``, which reduces over the DTensor
+        mesh group *and* the grad-stats group. For MFSDP v2 those are the same ranks, so
+        a detached MTP group would be counted twice on top of the main norm including it.
+        """
+        self.grad_norms_by_group = {}
+        for grad_norm_group in SEPARATE_GRAD_NORM_GROUPS:
+            if not self.has_grad_norm_group(grad_norm_group):
+                continue
+            grouped_parameters = [
+                parameter
+                for parameter in self.get_parameters()
+                if _get_param_grad_norm_group(parameter) == grad_norm_group
+            ]
+            self.grad_norms_by_group[grad_norm_group] = self._get_grad_norm(grouped_parameters)
+        return self.grad_norms_by_group
+
+    @override
+    @torch.no_grad()
+    def get_dsa_split_grad_norms(self) -> tuple[float, float]:
+        """Compute DSA indexer and non-indexer norms from each gradient's own layout.
+
+        The base implementation goes through ``get_grad_norm_fp32``, which requires every
+        DTensor gradient to share one mesh; the non-indexer half mixes dense and expert
+        gradients. The split is also empty on some ranks for a small indexer, so the
+        multi-tensor kernel can return no norm after dropping zero-element local shards.
+        """
+        indexer_params, non_indexer_params = self.get_dsa_split_parameters()
+        indexer_grad_norm = self._get_grad_norm(indexer_params)
+        non_indexer_grad_norm = self._get_grad_norm(non_indexer_params)
+        return indexer_grad_norm.item(), non_indexer_grad_norm.item()
+
+    def _get_grad_norm(self, parameters: List[torch.nn.Parameter]) -> torch.Tensor:
+        """Global gradient L2 norm of ``parameters``; see ``get_grad_norm``."""
         total_norm_squared = torch.zeros(
             (), dtype=torch.float32, device=torch.cuda.current_device()
         )
-        for parameter in self.get_parameters():
+        for parameter in parameters:
             # MFSDP v2 reduces into parameter.grad; it never populates decoupled_grad,
             # which is a v1 param-and-grad-buffer concept.
             grad = parameter.grad

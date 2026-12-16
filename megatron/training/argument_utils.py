@@ -511,17 +511,18 @@ def core_transformer_config_from_args(args, config_class=None):
     ):
         from megatron.core.transformer.loop.guards import is_hybrid_loop_config
 
-        # The hybrid loop trains with Megatron-FSDP v1 (accumulate mode and the other rules of
-        # guards.validate_loop_fsdp_config, checked in argument validation and by the wrapper).
+        # Hybrid loops train with Megatron-FSDP v1 (accumulate mode) or v2 (recorded prefetch).
+        # The other rules live in guards.validate_loop_fsdp_config. Torch FSDP2 and the GPT
+        # loop stay refused.
         if (
             args.use_torch_fsdp2
-            or getattr(args, 'megatron_fsdp_version', 1) != 1
+            or getattr(args, 'megatron_fsdp_version', 1) not in (1, 2)
             or not is_hybrid_loop_config(args)
         ):
             raise ValueError(
-                "Loop decoder supports DDP / distributed optimizer, or Megatron-FSDP v1 with a "
-                "hybrid loop (loop_prelude_sublayers / loop_coda_sublayers); not torch FSDP2, "
-                "Megatron-FSDP v2 or the GPT loop"
+                "Loop decoder supports DDP / distributed optimizer, or Megatron-FSDP v1 or v2 "
+                "with a hybrid loop (loop_prelude_sublayers / loop_coda_sublayers); not torch "
+                "FSDP2 or the GPT loop"
             )
 
     # Config class.

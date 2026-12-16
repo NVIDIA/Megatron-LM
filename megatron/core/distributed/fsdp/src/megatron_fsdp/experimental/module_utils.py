@@ -47,6 +47,8 @@ _PARAMETER_ATTRIBUTES_TO_PRESERVE = (
     "use_muon",
     "is_wide_residual_retention_parameter",
     "skip_backward_post_hook",
+    # The optimizer clips detached MTP-head gradients as their own grad-norm group.
+    "grad_norm_group",
 )
 
 

@@ -8,8 +8,8 @@
   Megatron-FSDP normalization) applies ``guards.validate_loop_fsdp_config`` to the argument
   namespace and refuses torch FSDP2; a model-only ``--load`` (``--finetune --no-load-optim``)
   passes;
-* ``core_transformer_config_from_args`` accepts the hybrid loop with Megatron-FSDP v1 and still
-  refuses torch FSDP2, Megatron-FSDP v2 and the GPT loop;
+* ``core_transformer_config_from_args`` accepts the hybrid loop with Megatron-FSDP v1 or v2 and
+  still refuses torch FSDP2 and the GPT loop;
 * the model-only load of a loop model on Megatron-FSDP runs before the wrap
   (``setup_model_and_optimizer``): ``_load_loop_model_before_megatron_fsdp_wrap`` calls
   ``load_checkpoint`` without an optimizer and with ``ckpt_format`` torch_dist for the call
@@ -235,6 +235,14 @@ def test_argument_validation_runs_the_loop_fsdp_rules(monkeypatch):
     # The hybrid loop with Megatron-FSDP v1 in accumulate mode passes, with the dtypes mapped
     # (torch dtypes) or not yet (the CLI strings).
     _validate_loop_fsdp(_parsed(monkeypatch, **HYBRID_LOOP, **FSDP_LOOP))
+    # v2 accumulates repeated uses itself and rejects the v1 accumulate flag.
+    _validate_loop_fsdp(
+        _parsed(
+            monkeypatch,
+            **HYBRID_LOOP,
+            **dict(FSDP_LOOP, megatron_fsdp_version=2, megatron_fsdp_accumulate_main_grad=False),
+        )
+    )
     _validate_loop_fsdp(
         _parsed(
             monkeypatch,
@@ -249,7 +257,7 @@ def test_argument_validation_runs_the_loop_fsdp_rules(monkeypatch):
     for overrides, rules in (
         (dict(megatron_fsdp_accumulate_main_grad=False), [guards.FSDP_OVERWRITE_MAIN_GRAD]),
         (dict(megatron_fsdp_grad_comm_dtype="auto"), [guards.FSDP_GRAD_DTYPE]),
-        (dict(megatron_fsdp_version=2), [guards.FSDP_VERSION]),
+        (dict(megatron_fsdp_version=3), [guards.FSDP_VERSION]),
         (dict(nccl_ub=True), [guards.FSDP_PERSISTENT_BUFFERS]),
         (dict(save="/checkpoints"), [guards.FSDP_CHECKPOINTING]),
         (dict(load="/checkpoints"), [guards.FSDP_CHECKPOINTING]),
@@ -301,7 +309,7 @@ def test_validate_args_checks_the_loop_after_the_fsdp_normalization():
         (dict(use_megatron_fsdp=True), False),
         (dict(use_torch_fsdp2=True), False),
         (dict(HYBRID_LOOP, use_torch_fsdp2=True), True),
-        (dict(HYBRID_LOOP, use_megatron_fsdp=True, megatron_fsdp_version=2), True),
+        (dict(HYBRID_LOOP, use_megatron_fsdp=True, megatron_fsdp_version=2), False),
         (dict(GPT_LOOP, use_megatron_fsdp=True), True),
         (dict(GPT_LOOP, use_torch_fsdp2=True), True),
     ],
@@ -321,7 +329,7 @@ def test_config_from_args_accepts_the_hybrid_loop_with_megatron_fsdp_v1(
     args = _parsed(monkeypatch, **overrides)
     args.params_dtype = torch.float32  # validate_args derives it; there is no flag
     if refused:
-        with pytest.raises(ValueError, match="not torch FSDP2, Megatron-FSDP v2 or the GPT loop"):
+        with pytest.raises(ValueError, match="not torch FSDP2 or the GPT loop"):
             core_transformer_config_from_args(args, config_class=_CapturingConfig)
     else:
         config = core_transformer_config_from_args(args, config_class=_CapturingConfig)

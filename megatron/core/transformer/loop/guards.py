@@ -25,7 +25,7 @@ Where each group runs:
 * ``validate_loop_gtp_shards``: the loop stack's constructor, after its layers are built.
 * ``validate_loop_ddp_config``: ``DistributedDataParallel.__init__``.
 * ``validate_loop_fsdp_config`` (``"Loop with Megatron-FSDP does not support: ..."``): the
-  Megatron-FSDP v1 wrapper's constructor (``FullyShardedDataParallel``) and argument validation;
+  Megatron-FSDP v1 and v2 wrappers and argument validation;
   ``validate_loop_row_depths``: ``LoopHybridStack.set_loop_depths``.
 * ``validate_rsbf_config`` (``"Loop RSBF does not support: ..."``):
   ``TransformerConfig.__post_init__`` with ``loop_schedule='rsbf'``, and the RSBF schedule.
@@ -697,7 +697,7 @@ def validate_loop_ddp_config(
 # they appear in the error message ("Loop with Megatron-FSDP does not support: <name>, <name>").
 FSDP_PREFIX = "Loop with Megatron-FSDP does not support: "
 FSDP_GPT_LOOP = "the GPT loop (no loop_prelude_sublayers / loop_coda_sublayers)"
-FSDP_VERSION = "megatron_fsdp_version other than 1"
+FSDP_VERSION = "megatron_fsdp_version other than 1 or 2"
 FSDP_OVERWRITE_MAIN_GRAD = (
     "megatron_fsdp_accumulate_main_grad off (each backward use of a core weight would overwrite "
     "the gradients of its earlier uses)"
@@ -747,27 +747,31 @@ def _is_fp32(dtype: Any) -> bool:
 def validate_loop_fsdp_config(config: Any, ddp_config: Any) -> None:
     """Reject Megatron-FSDP settings a loop cannot train with (no-op without a loop).
 
-    Called by the Megatron-FSDP v1 wrapper (``FullyShardedDataParallel``) with the model and
-    DDP configs, and by argument validation with the argument namespace as both (duck-typed;
-    the checkpoint rule needs the namespace's ``save`` / ``load`` / ``pretrained_checkpoint`` /
-    ``finetune`` / ``no_load_optim`` / ``init_model_with_meta_device``).
+    Called by the Megatron-FSDP v1 and v2 wrappers with the model and DDP configs, and by
+    argument validation with the argument namespace as both (duck-typed; the checkpoint rule
+    needs the namespace's ``save`` / ``load`` / ``pretrained_checkpoint`` / ``finetune`` /
+    ``no_load_optim`` / ``init_model_with_meta_device``).
 
-    The loop runs every core weight several times per microbatch. Megatron-FSDP reduce-scatters
-    a sharded gradient once per microbatch, after the parameter's last backward use, from an
-    unsharded bucket allocated for that microbatch; the uses must therefore add into the
-    bucket (accumulate mode, ``megatron_fsdp_accumulate_main_grad``), in fp32 (the bucket takes
-    the gradient communication dtype). Refused besides: persistent communication buffers (every
-    core unit's bucket stays alive across the rounds, more than a fixed pool holds),
-    fine-grained gather, the TE op fuser and delayed weight gradients (untested with repeated
-    module calls; the op fuser forces overwrites), sampled depths and per-row depths (ranks
-    could run different numbers of rounds, i.e. different gather sequences, while the round
-    count is agreed over TP x EP only; per-row depths are refused at runtime by
-    ``validate_loop_row_depths``), MoR and the attention-residual carrier, HSDP without a fixed
-    depth, and checkpointing except a model-only load (Megatron-FSDP saves and loads ``fsdp_dtensor``,
-    untested with the loop; a ``--load`` with ``--finetune --no-load-optim`` loads a torch_dist
-    checkpoint's weights into the built model before the Megatron-FSDP wrap, in training's
-    ``_build_loop_megatron_fsdp_models``, which needs materialized weights: no
-    ``init_model_with_meta_device``). The GPT loop and Megatron-FSDP v2 are not supported.
+    The loop runs every core weight several times per microbatch. Megatron-FSDP v1
+    reduce-scatters a sharded gradient once per microbatch, after the parameter's last
+    backward use, from an unsharded bucket allocated for that microbatch; the uses must
+    therefore add into the bucket (accumulate mode, ``megatron_fsdp_accumulate_main_grad``),
+    in fp32 (the bucket takes the gradient communication dtype). v2 keeps its own main
+    gradient and refuses that v1 flag, so the accumulate-flag rule applies only to v1; v2
+    still requires fp32 main and communication gradients. The training wrapper records the
+    first forward/backward module order for a hybrid loop, because the shared core runs
+    again and registration order is not the execution order. Refused besides: persistent
+    communication buffers (every core unit's bucket stays alive across the rounds, more than
+    a fixed pool holds), fine-grained gather, the TE op fuser and delayed weight gradients
+    (untested with repeated module calls; the op fuser forces overwrites), sampled depths
+    and per-row depths (ranks could run different numbers of rounds, i.e. different gather
+    sequences, while the round count is agreed over TP x EP only; per-row depths are refused
+    at runtime by ``validate_loop_row_depths``), MoR and the attention-residual carrier, HSDP
+    without a fixed depth, and checkpointing except a model-only load (Megatron-FSDP saves
+    and loads ``fsdp_dtensor``, untested with the loop; a ``--load`` with ``--finetune
+    --no-load-optim`` loads a torch_dist checkpoint's weights into the built model before the
+    Megatron-FSDP wrap, in training's ``_build_loop_megatron_fsdp_models``, which needs
+    materialized weights: no ``init_model_with_meta_device``). The GPT loop is not supported.
     Collects every violation and raises one ``ValueError`` (``FSDP_PREFIX``).
 
     HSDP / HFSDP (``num_distributed_optimizer_instances > 1``) at a fixed depth
@@ -799,12 +803,13 @@ def validate_loop_fsdp_config(config: Any, ddp_config: Any) -> None:
         getattr(config, "fp8_recipe", None) == "mxfp8"
         and bool(getattr(ddp_config, "fp8_param_gather", False))
     )
+    fsdp_version = getattr(ddp_config, "megatron_fsdp_version", 1)
+    # v2 accumulates repeated core uses in its own main gradient and rejects the v1 flag.
     unsupported = {
         FSDP_GPT_LOOP: not is_hybrid_loop_config(config),
-        FSDP_VERSION: getattr(ddp_config, "megatron_fsdp_version", 1) != 1,
-        FSDP_OVERWRITE_MAIN_GRAD: not getattr(
-            ddp_config, "megatron_fsdp_accumulate_main_grad", False
-        ),
+        FSDP_VERSION: fsdp_version not in (1, 2),
+        FSDP_OVERWRITE_MAIN_GRAD: fsdp_version != 2
+        and not getattr(ddp_config, "megatron_fsdp_accumulate_main_grad", False),
         FSDP_GRAD_DTYPE: not (
             _is_fp32(getattr(ddp_config, "megatron_fsdp_main_grads_dtype", None))
             and _is_fp32(getattr(ddp_config, "megatron_fsdp_grad_comm_dtype", None))
