@@ -11,12 +11,9 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 import numpy as np
-
-if TYPE_CHECKING:
-    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 # Keep the utility runnable in a tokenizer-only environment. Model code validates these stable
 # wire-format constants independently and does not need to be imported here.
@@ -24,7 +21,23 @@ TOKENIZER_MAP_FORMAT = "megatron-engram-token-map"
 TOKENIZER_MAP_VERSION = 1
 
 
-def build_normalizer() -> normalizers.Sequence:
+class _Normalizer(Protocol):
+    """Only text normalization is needed to build the map."""
+
+    def normalize_str(self, text: str, /) -> str: ...
+
+
+class _Tokenizer(Protocol):
+    """Token access used by the offline map builder."""
+
+    def __len__(self) -> int: ...
+
+    def decode(self, token_ids: list[int], /, *, skip_special_tokens: bool) -> str: ...
+
+    def convert_ids_to_tokens(self, token_id: int, /) -> str | None: ...
+
+
+def build_normalizer() -> _Normalizer:
     """Build the exact official Engram compressed-token normalizer."""
     from tokenizers import Regex, normalizers
 
@@ -43,7 +56,7 @@ def build_normalizer() -> normalizers.Sequence:
     )
 
 
-def build_remap(tokenizer: PreTrainedTokenizerBase) -> tuple[list[int], int]:
+def build_remap(tokenizer: _Tokenizer) -> tuple[list[int], int]:
     """Build the official first-occurrence canonical-ID projection."""
     normalizer = build_normalizer()
     key_to_new: dict[str | None, int] = {}
@@ -111,9 +124,9 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     """Generate the artifact without importing tokenizer code in model execution."""
+    args = parse_args()
     from transformers import AutoTokenizer
 
-    args = parse_args()
     tokenizer = AutoTokenizer.from_pretrained(
         args.tokenizer, trust_remote_code=args.trust_remote_code, revision=args.revision
     )
