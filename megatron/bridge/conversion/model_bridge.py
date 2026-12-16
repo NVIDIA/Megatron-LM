@@ -475,7 +475,7 @@ def _megatron_local_name_to_global(
         num_experts_per_rank = num_experts // ep_group.size()
 
         def _update_grouped_expert_number(param_name: str, param_type: str) -> str:
-            """Update expert number from local to global for weight or bias parameters."""
+            """Make global the expert number after ``param_type``, a regex prefix (e.g. ``weight``)."""
             expert_match = re.search(rf"\.{param_type}(\d+)(?=$|\.)", param_name)
             if expert_match is None:
                 return param_name

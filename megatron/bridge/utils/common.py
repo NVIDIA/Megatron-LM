@@ -36,7 +36,8 @@ def extract_expert_number_from_param(param_name: str) -> int:
     """
     patterns = (
         r"local_experts\.(\d+)",
-        r"(?:weight|bias|weight_quantizer\.)(\d+)",
+        # Same as extract_sort_key; anchored so a quantizer chain index is never read as an expert.
+        r"(?:bias|weight|\.experts\.linear_fc\d+\.weight_quantizer\.)(\d+)",
         r"experts\.(\d+)",
     )
     for pattern in patterns:
