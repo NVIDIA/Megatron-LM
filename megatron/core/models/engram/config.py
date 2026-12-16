@@ -22,8 +22,10 @@ from typing import Any
 
 import torch
 
+from . import variants
 from .variants import DEEPSEEK_VARIANT_NAME, ENGRAM_VARIANTS, EngramVariant, resolve_variant
 
+build_qwen_layer_multipliers = variants.build_qwen_layer_multipliers
 TOKENIZER_MAP_FORMAT = "megatron-engram-token-map"
 TOKENIZER_MAP_VERSION = 1
 
@@ -56,11 +58,20 @@ def find_next_prime(start: int, seen_primes: set[int]) -> int:
 _INT64_MAX = (1 << 63) - 1
 
 
+def allocate_qwen_table_sizes(
+    vocab_size_base: int, layer_ids: tuple[int, ...], max_ngram_order: int, num_hash_heads: int
+) -> dict[int, tuple[int, ...]]:
+    """Qwen uses the same prime scan with a shared base for every order."""
+    return allocate_table_sizes(
+        (vocab_size_base,) * (max_ngram_order - 1), layer_ids, num_hash_heads
+    )
+
+
 def allocate_table_sizes(
     global_vocab_sizes: tuple[int, ...], layer_ids: tuple[int, ...], num_hash_heads: int
 ) -> dict[int, tuple[int, ...]]:
     """Allocate the official distinct prime table sizes for every layer and head."""
-    # Resume each budget at its last prime, including shared budgets.
+    # Resume each budget at its last prime, including the single shared Qwen budget.
     cursors: dict[int, int] = {}
     seen_primes: set[int] = set()
     result: dict[int, tuple[int, ...]] = {}

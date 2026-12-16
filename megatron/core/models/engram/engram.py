@@ -145,7 +145,7 @@ class EngramGroupRMSNorm(torch.nn.Module):
     """RMSNorm over groups of ``group_size`` channels with optional zero-centered gamma.
 
     One weight of width ``num_groups * group_size`` normalized per group is mathematically
-    identical to independent per-group RMSNorms, and matches the grouped layout
+    identical to independent per-group RMSNorms, and matches the official Qwen PLE layout
     (one norm per role across all residual streams). Normalization and scaling run in fp32
     for half-precision inputs, mirroring the reference implementation; wider dtypes (fp64
     parity tests) keep their own precision.
@@ -429,10 +429,10 @@ class Engram(MegatronModule):
     def _build_gated_conv_fusion(self, factory_kwargs: _FactoryKwargs) -> None:
         """Build the projections, group norms and short convolution of Engram and PLE."""
         config, engram_config = self.config, self.engram_config
-        # One fused key projection over all residual streams, one
+        # Official Qwen PLE layout: one fused key projection over all residual streams, one
         # shared value projection, and one group RMSNorm per role. This is mathematically
         # identical to per-stream projections/norms and maps 1:1 onto the HF weights. The
-        # variant selects projection biases and the gamma convention.
+        # qwen variant uses bias-free projections and zero-centered gamma.
         use_bias = engram_config.variant_spec.projection_bias
         zero_centered = engram_config.variant_spec.zero_centered_gamma
         stream_width = self.num_streams * config.hidden_size

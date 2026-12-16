@@ -1,6 +1,13 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Document boundaries for packed Engram sequences."""
+"""Packed (THD) document boundaries for variants whose windows do not reset on a token value.
+
+The `qwen` variant splits its n-gram windows on an EOS token, so packed rows work for it
+without any extra information. The `deepseek` variant has no such token, so its boundaries
+come from `cu_seqlens`. Both end up in the same place: a window never reaches back past the
+first token of its own document, while the causal convolution deliberately still mixes across
+the boundary — that is what both published references do.
+"""
 
 import torch
 
@@ -29,6 +36,7 @@ def _hash(tokens, cu_seqlens=None):
         max_ngram_order=_ORDER,
         num_hash_heads=_HEADS,
         boundary_token_id=_PAD,
+        reset_at_boundary=False,
         cu_seqlens=cu_seqlens,
     )
 
@@ -84,6 +92,41 @@ def test_without_cu_seqlens_the_window_does_reach_across():
 
     unpacked_hashes = _hash(packed)
     assert not torch.equal(unpacked_hashes[:, doc_a.shape[1] :], _hash(doc_b))
+
+
+def test_eos_and_cu_seqlens_boundaries_compose():
+    """A row can be packed and carry EOS; either boundary alone must still stop a window."""
+    eos = 5
+    tokens = torch.tensor([[1, 2, eos, 3, 4, 6, 7, 8]], dtype=torch.int64)
+    # cu_seqlens splits at 5, EOS splits at 3 -> position 3 and position 5 both start a segment.
+    cu_seqlens = torch.tensor([0, 5, 8], dtype=torch.int32)
+
+    both = build_ngram_hashes(
+        input_ids=tokens,
+        tokenizer_remap=None,
+        multipliers=_MULTIPLIERS,
+        table_sizes=_TABLE_SIZES,
+        max_ngram_order=_ORDER,
+        num_hash_heads=_HEADS,
+        boundary_token_id=eos,
+        reset_at_boundary=True,
+        cu_seqlens=cu_seqlens,
+    )
+    # Position 5 begins a packed document: its 2-gram window is filled, not taken from pos 4.
+    only_eos = build_ngram_hashes(
+        input_ids=tokens,
+        tokenizer_remap=None,
+        multipliers=_MULTIPLIERS,
+        table_sizes=_TABLE_SIZES,
+        max_ngram_order=_ORDER,
+        num_hash_heads=_HEADS,
+        boundary_token_id=eos,
+        reset_at_boundary=True,
+        cu_seqlens=None,
+    )
+    assert not torch.equal(both[:, 5], only_eos[:, 5])
+    # Position 3 begins an EOS-delimited document and is unaffected by the packed boundary.
+    torch.testing.assert_close(both[:, 3], only_eos[:, 3])
 
 
 def test_padded_documents_are_bounded_by_their_row_positions():
