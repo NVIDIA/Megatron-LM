@@ -19,6 +19,7 @@ except ImportError:
     HAVE_YAML = False
 
 from megatron.core._rank_utils import safe_get_world_size
+from megatron.core.context_parallel.module import validate_idm_cp_boundary
 from megatron.core.distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 from megatron.core.distributed.torch_fully_sharded_data_parallel_config import (
     TorchFullyShardedDataParallelConfig,
@@ -332,6 +333,13 @@ class PretrainConfigContainer(ConfigContainerBase):
     comm_overlap: CommOverlapConfig | None = None
     """Convenience config coordinating communication overlap across model, optimizer, and DDP configs."""
 
+    forward_step: str | None = None
+    """The forward step to train with, as a ``module:function`` reference; recipes set it.
+
+    The recipe runner, ``run_recipe.py``, loads it through the config target allowlist, which
+    allows ``megatron.training.`` targets by default.
+    """
+
     def get_model_world_size(self) -> int:
         """Return ranks in the model grid, which may be a subset of the launch."""
         launch_world_size = safe_get_world_size()
@@ -574,6 +582,74 @@ class PretrainConfigContainer(ConfigContainerBase):
         # Config-only topology checks also run when validating a recipe off-cluster.
         # Launch world-size checks remain in the runtime parallel-size helpers.
         transformer = effective.model.transformer
+        if isinstance(self.model, ModelConfig) and self.model.peft is not None:
+            if self.checkpoint.pretrained_checkpoint is None:
+                raise ValueError("PEFT requires checkpoint.pretrained_checkpoint for the frozen base")
+            if self.checkpoint.ckpt_format != "torch_dist":
+                raise ValueError("Native PEFT currently supports torch_dist checkpoints")
+            if self.checkpoint.finetune:
+                raise ValueError(
+                    "PEFT loads the base with weights-only semantics; "
+                    "leave checkpoint.finetune=False for adapter resume"
+                )
+            if self.distillation is not None or getattr(self.model, "transformations", None):
+                raise ValueError(
+                    "Combining native PEFT with ModelOpt transformations is not supported yet"
+                )
+            if (
+                isinstance(effective.ddp, TorchFullyShardedDataParallelConfig)
+                or effective.ddp.use_megatron_fsdp
+            ):
+                raise ValueError("PEFT with torch FSDP or Megatron FSDP is not compatible yet.")
+            if transformer.fp4 or transformer.gtp_weight_remat_size > 1:
+                raise ValueError("Native PEFT does not support FP4 or GTP weight rematerialization")
+            if transformer.init_model_with_meta_device:
+                raise ValueError("Native PEFT requires materialized base parameters before loading")
+            if transformer.qk_clip:
+                raise ValueError(
+                    "QK clipping modifies frozen base weights and is incompatible with PEFT"
+                )
+            if transformer.moe_virtual_expert_load_balance or any(
+                getattr(layer, "moe_virtual_expert_load_balance", False)
+                for layer in (getattr(self.model, "hybrid_layer_config_list", None) or ())
+            ):
+                raise ValueError(
+                    "Native PEFT does not support MoonEP: frozen expert weights have no main_grad"
+                )
+            if (
+                transformer.delay_wgrad_compute
+                or transformer.overlap_dispatch_backward_with_experts_wgrad
+                or any(
+                    getattr(layer, "delay_wgrad_compute", False)
+                    or getattr(layer, "overlap_dispatch_backward_with_experts_wgrad", False)
+                    for layer in (getattr(self.model, "hybrid_layer_config_list", None) or ())
+                )
+            ):
+                raise ValueError("Native PEFT does not support deferred weight-gradient computation")
+            if transformer.defer_embedding_wgrad_compute:
+                raise ValueError(
+                    "Native PEFT does not support embedding-gradient deferral; "
+                    "set defer_embedding_wgrad_compute=False"
+                )
+            if transformer.freeze_base_model_for_mtp:
+                raise ValueError(
+                    "Native PEFT does not support freeze_base_model_for_mtp; "
+                    "the backbone would run without adapter gradients"
+                )
+            model_dtype = (
+                torch.float16 if transformer.fp16
+                else torch.bfloat16 if transformer.bf16
+                else transformer.params_dtype
+            )
+            if self.model.peft.lora_dtype not in (None, torch.float32, model_dtype):
+                raise ValueError("LoRA dtype must match model precision or be float32")
+        validate_idm_cp_boundary(
+            transformer,
+            ordinary_idm=effective.data.use_per_sequence_balancing(),
+            micro_batch_size=effective.train.micro_batch_size,
+        )
+        if transformer.moe_shortcut_wide_residual_norm_fusion:
+            effective.logger.validate_shortcut_fusion_metrics()
         if (
             transformer.max_seq_length_per_sample is not None
             and transformer.max_seq_length_per_sample <= 0
@@ -1195,6 +1271,13 @@ class PretrainConfigContainer(ConfigContainerBase):
         if transformer is not None:
             transformer.fp8_param = self.ddp.fp8_param_gather
             transformer.fp4_param = self.ddp.fp4_param_gather
+            # Capture eval-mode local CUDA graphs only for runs that replay them: periodic
+            # validation, or RL logprobs computed with training graphs.
+            validation = self.validation
+            if (
+                validation.eval_interval and (validation.eval_iters or validation.full_validation)
+            ) or self.rl.rl_training_cuda_graphs:
+                transformer.cuda_graph_capture_eval = True
             if transformer.virtual_pipeline_model_parallel_size is None:
                 self.ddp.align_param_gather = False
             if self.ddp.use_megatron_fsdp:

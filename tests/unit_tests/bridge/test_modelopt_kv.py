@@ -43,10 +43,10 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
+from megatron.bridge.conversion import modelopt_utils
+from megatron.bridge.conversion.model_bridge import WeightConversionTask
+from megatron.bridge.conversion.param_mapping import QKVMapping
 from megatron.bridge.models import AutoBridge
-from megatron.bridge.models.conversion import modelopt_utils
-from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
-from megatron.bridge.models.conversion.param_mapping import QKVMapping
 from megatron.core.utils import unwrap_model
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.test_utilities import Utils
@@ -86,8 +86,12 @@ def _model_and_task(kv_format="FP8", query=False):
             config.update(
                 num_bits=(2, 1), block_sizes={-1: 16, "type": "dynamic", "scale_bits": (4, 3)}
             )
+        if axis == "q" and query == "constant":
+            # The FP8 query cast of ModelOpt KV-cache recipes: scale 1, no calibrated range.
+            config.update(use_constant_amax=True)
         quantizer = mtq.nn.TensorQuantizer(QuantizerAttributeConfig(**config))
-        quantizer.amax = value
+        if not quantizer._use_constant_amax:
+            quantizer.amax = value
         if axis == "q" and not query:
             quantizer.disable()
         setattr(attention, f"{axis}_bmm_quantizer", quantizer)
@@ -119,7 +123,7 @@ class TestKVExportPlan:
     """Plans attach KV-cache scales to the QKV task that owns the attention."""
 
     @pytest.mark.parametrize("kv_format", ["FP8", "NVFP4"])
-    @pytest.mark.parametrize("query", [False, True])
+    @pytest.mark.parametrize("query", [False, True, "constant"])
     @pytest.mark.parametrize("rename_query", [False, True])
     def test_kv_only_plan_captures_fresh_unclamped_scales_exactly_once(
         self, kv_format, query, rename_query
@@ -145,7 +149,7 @@ class TestKVExportPlan:
         assert len({name for name, _ in first}) == len(first)
         first = dict(first)
         prefix = "model.layers.0.self_attn"
-        assert first[f"{prefix}.q_scale"].item() == (0.5 if query else 1.0)
+        assert first[f"{prefix}.q_scale"].item() == (0.5 if query is True else 1.0)
         assert first[f"{prefix}.k_scale"].item() == 0.25
         assert first[f"{prefix}.v_scale"].item() == 0.125
 
@@ -155,13 +159,20 @@ class TestKVExportPlan:
         assert first[f"{prefix}.k_scale"].item() == 0.25
 
     @pytest.mark.parametrize("kv_format", ["FP8", "NVFP4"])
-    @pytest.mark.parametrize("query", [False, True])
-    def test_checkpoint_plan_writes_kv_scales_like_modelopt_exporters(self, kv_format, query):
+    @pytest.mark.parametrize("query", [False, True, "constant"])
+    @pytest.mark.parametrize("clamp", [True, False])
+    @pytest.mark.parametrize("on_kv_projections", [False, True])
+    def test_checkpoint_plan_writes_kv_scales_like_modelopt_exporters(
+        self, kv_format, query, clamp, on_kv_projections
+    ):
         from modelopt.torch.export.quant_utils import get_kv_cache_scaling_factor
 
         model, attention, task = _model_and_task(kv_format, query)
         plan = modelopt_utils._checkpoint_export_plan(
-            modelopt_utils.build_modelopt_export_plan([task], model=[model])
+            modelopt_utils.build_modelopt_export_plan(
+                [task], model=[model], kv_scales_on_kv_projections=on_kv_projections
+            ),
+            clamp,
         )
         prepared = modelopt_utils.prepare_modelopt_export_tasks(plan)[0]
         outputs = dict(
@@ -171,10 +182,19 @@ class TestKVExportPlan:
         )
 
         prefix = "model.layers.0.self_attn"
-        # FP8 K/V scales are raised to at least one; a Q scale is written only for a quantized query.
-        k_scale, v_scale = get_kv_cache_scaling_factor(attention)
-        expected = {f"{prefix}.k_scale": k_scale.item(), f"{prefix}.v_scale": v_scale.item()}
-        if query:
+        # FP8 K/V scales are raised to at least one unless unclamped; a Q scale is written only for
+        # a calibrated query, since a constant-amax query's scale 1 is what deployment assumes
+        # without one.
+        k_scale, v_scale = get_kv_cache_scaling_factor(attention, clamp_fp8_scales=clamp)
+        # Named after k_proj / v_proj for deployments that load them only so; Q stays.
+        kv_prefix = {
+            axis: f"{prefix}.{axis}_proj" if on_kv_projections else prefix for axis in "kv"
+        }
+        expected = {
+            f"{kv_prefix['k']}.k_scale": k_scale.item(),
+            f"{kv_prefix['v']}.v_scale": v_scale.item(),
+        }
+        if query is True:
             expected[f"{prefix}.q_scale"] = 0.5
         scales = {
             name: tensor.item() for name, tensor in outputs.items() if name.endswith("_scale")

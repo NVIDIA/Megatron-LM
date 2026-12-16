@@ -15,14 +15,16 @@ import torch
 from safetensors.torch import load_file
 from safetensors.torch import save_file as real_save_file
 
-from megatron.bridge.models.conversion.auto_bridge import AutoBridge
-from megatron.bridge.models.conversion.model_bridge import (
+from megatron.bridge.conversion.auto_bridge import AutoBridge
+from megatron.bridge.conversion.model_bridge import (
     HFWeightTuple,
     MegatronModelBridge,
     suppress_hf_passthrough,
 )
-from megatron.bridge.models.hf_pretrained.state import SafeTensorsStateSource, StateDict
-from megatron.bridge.models.nemotron_3.super_vl_bridge import Nemotron35SuperVLBridge
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
+from megatron.bridge.models.nemotron.nemotron_3_5_super_vl.super_vl_bridge import (
+    Nemotron35SuperVLBridge,
+)
 
 
 class _DummyPassthroughBridge(MegatronModelBridge):
@@ -48,7 +50,7 @@ class _DummyPassthroughBridge(MegatronModelBridge):
         show_progress=True,
         conversion_tasks=None,
         merge_adapter_weights=True,
-        weight_dtype=None,
+        weight_dtype="source",
         with_megatron_names=False,
         current_pp_stage_only=False,
     ):
@@ -425,7 +427,7 @@ def _setup_nemotron_super_vl_export(
             cpu=True,
             show_progress=True,
             conversion_tasks=None,
-            weight_dtype=None,
+            weight_dtype="source",
             with_megatron_names=False,
             current_pp_stage_only=False,
         ):
@@ -680,7 +682,7 @@ def test_save_generator_distributed_strict_error_propagates_to_idle_ranks(tmp_pa
                 cpu=True,
                 show_progress=True,
                 conversion_tasks=None,
-                weight_dtype=None,
+                weight_dtype="source",
                 with_megatron_names=False,
                 current_pp_stage_only=False,
             ):
@@ -817,7 +819,7 @@ def test_auto_bridge_config_only_writer_error_propagates_to_non_writer(tmp_path)
             cpu=True,
             show_progress=True,
             conversion_tasks=None,
-            weight_dtype=None,
+            weight_dtype="source",
             with_megatron_names=False,
             current_pp_stage_only=False,
         ):

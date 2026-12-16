@@ -23,6 +23,8 @@ Both builders construct the same modules, in the same order, as the legacy
 
 from typing import Any
 
+from megatron.bridge.models.common.logit_dtype import logit_dtype_kwarg
+from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
 from megatron.bridge.models.gemma.modeling_gemma4.model import (
     HAVE_TE,
@@ -38,8 +40,6 @@ from megatron.bridge.models.gemma.modeling_gemma4.model import (
     wire_gemma4_kv_sharing,
 )
 from megatron.bridge.models.gemma.modules import Gemma3LanguageModelEmbedding, extend_instance
-from megatron.bridge.models.logit_dtype import logit_dtype_kwarg
-from megatron.bridge.models.transformer_config import TransformerConfig
 from megatron.core.models.gpt import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import ModuleSpec
@@ -54,10 +54,12 @@ _DENSE_DUAL_ROPE_FIELDS = (
 )
 
 
-def gemma4_moe_layer_spec(config: MCoreGPTModelConfig | TransformerConfig) -> ModuleSpec:
+def gemma4_moe_layer_spec(
+    config: MCoreGPTModelConfig | TransformerConfig, vp_stage: int | None = None
+) -> ModuleSpec:
     """Return the Gemma 4 MoE block spec for a builder config or its transformer config."""
     transformer_config = config.transformer if isinstance(config, MCoreGPTModelConfig) else config
-    return gemma4_block_spec(transformer_config, use_transformer_engine=HAVE_TE)
+    return gemma4_block_spec(transformer_config, use_transformer_engine=HAVE_TE, vp_stage=vp_stage)
 
 
 def _install_softcapped_output_layer(model: GPTModel, config: TransformerConfig) -> None:
@@ -191,15 +193,26 @@ class Gemma4ModelBuilder(GPTModelBuilder):
                 setattr(model_config, name, value)
 
         config = model_config.transformer
+        model_pg_collection = getattr(model, "pg_collection", pg_collection)
         if hasattr(model, "embedding"):
+            tp_group = getattr(
+                model_pg_collection, "tp", getattr(model.embedding, "tp_group", None)
+            )
             model.embedding = Gemma3LanguageModelEmbedding(
                 config=config,
                 vocab_size=model.vocab_size,
                 max_sequence_length=model_config.seq_length,
                 position_embedding_type=model_config.position_embedding_type,
                 scatter_to_sequence_parallel=model_config.scatter_embedding_sequence_parallel,
+                tp_group=tp_group,
+                pg_collection=model_pg_collection,
             )
 
+        cp_group = getattr(
+            model_pg_collection,
+            "cp",
+            getattr(getattr(model, "rotary_pos_emb", None), "cp_group", None),
+        )
         model.rotary_pos_emb = Gemma4RotaryEmbedding(
             kv_channels=config.kv_channels,
             rotary_percent=1.0,
@@ -211,6 +224,7 @@ class Gemma4ModelBuilder(GPTModelBuilder):
             rotary_base_local=rotary_base_local,
             global_kv_channels=config.global_head_dim,
             global_rotary_percent=config.global_rotary_percent,
+            cp_group=cp_group,
         )
 
         _install_softcapped_output_layer(model, config)

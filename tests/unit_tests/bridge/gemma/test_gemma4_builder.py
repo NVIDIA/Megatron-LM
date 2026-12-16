@@ -38,8 +38,8 @@ from megatron.bridge.models.gemma.gemma4_config import (
     Gemma4ModelConfig,
     Gemma4TransformerConfig,
 )
+from megatron.bridge.models.gemma.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.bridge.models.gemma.modeling_gemma4.model import Gemma4OutputLayer
-from megatron.bridge.models.gemma_vl.gemma4_vl_bridge import Gemma4VLBridge
 from megatron.core.activations import fast_gelu
 from megatron.training.models.gpt import GPTModelBuilder
 
@@ -101,7 +101,7 @@ def _moe_hf_config() -> Gemma4TextConfig:
 
 def _write_and_load_run_config(model_config, path):
     """Write ``model_config`` to run_config.yaml as MLM's checkpoint saver does, then load it back."""
-    from megatron.bridge.models.conversion import checkpoint as checkpoint_module
+    from megatron.bridge.conversion import checkpoint as checkpoint_module
     from megatron.training.config import (
         CheckpointConfig,
         InferenceConfigContainer,
@@ -396,6 +396,71 @@ class TestGemma4ModelBuilder:
         with pytest.raises(ValueError, match="sliding base, global base"):
             Gemma4ModelBuilder(model_config).build_model(pg_collection="pgs")
 
+    def test_preserves_model_tp_group_on_scaled_embedding(self, model_config, monkeypatch):
+        model_config.transformer.tensor_model_parallel_size = 2
+        model_config.transformer.use_cpu_initialization = True
+        model_config.transformer.perform_initialization = False
+        tp_group = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+        pp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+        pg_collection = SimpleNamespace(tp=tp_group, pp=pp_group)
+        global_tp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+
+        def fake_build_model(builder, pgs, pre_process=None, post_process=None, vp_stage=None):
+            fake = _FakeGPTModel(builder._model_config.transformer, vocab_size=1024)
+            fake.pg_collection = pgs
+            return fake
+
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+        with (
+            patch.object(
+                GPTModelBuilder, "build_model", autospec=True, side_effect=fake_build_model
+            ),
+            patch("megatron.core.parallel_state.is_initialized", return_value=True),
+            patch(
+                "megatron.core.parallel_state.get_tensor_model_parallel_group",
+                return_value=global_tp_group,
+            ),
+            patch(f"{_BUILDER}.Gemma4RotaryEmbedding", return_value="dual-rope"),
+            patch(f"{_BUILDER}._install_tied_kv"),
+        ):
+            model = Gemma4ModelBuilder(model_config).build_model(pg_collection=pg_collection)
+
+        table = model.embedding.word_embeddings
+        assert model.embedding.tp_group is tp_group
+        assert table.tp_group is tp_group
+        assert (table.vocab_start_index, table.vocab_end_index) == (512, 1024)
+
+    def test_preserves_model_cp_group_on_rotary_embedding(self, model_config):
+        model_config.transformer.context_parallel_size = 2
+        model_config.transformer.use_cpu_initialization = True
+        cp_group = SimpleNamespace(rank=lambda: 1, size=lambda: 2)
+        pp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+        pg_collection = SimpleNamespace(cp=cp_group, pp=pp_group)
+
+        def fake_build_model(builder, pgs, pre_process=None, post_process=None, vp_stage=None):
+            fake = _FakeGPTModel(builder._model_config.transformer, vocab_size=1024)
+            setattr(fake, "pg_collection", pgs)
+            del fake.embedding
+            return fake
+
+        global_cp_group = SimpleNamespace(rank=lambda: 0, size=lambda: 1)
+        with (
+            patch.object(
+                GPTModelBuilder, "build_model", autospec=True, side_effect=fake_build_model
+            ),
+            patch("megatron.core.parallel_state.is_initialized", return_value=True),
+            patch(
+                "megatron.core.parallel_state.get_context_parallel_group",
+                return_value=global_cp_group,
+            ),
+            patch(f"{_BUILDER}._install_tied_kv"),
+        ):
+            model = Gemma4ModelBuilder(model_config).build_model(pg_collection=pg_collection)
+
+        assert model.rotary_pos_emb.cp_group is cp_group
+        assert model.rotary_pos_emb.rope_local.cp_group is cp_group
+
 
 class TestGemma4MoELayerSpec:
     def test_uses_the_transformer_config_of_a_builder_config(self):
@@ -413,6 +478,60 @@ class TestGemma4MoELayerSpec:
             gemma4_moe_layer_spec(transformer)
 
         assert block_spec.call_args.args == (transformer,)
+
+    def test_forwards_vp_stage_from_gpt_model_builder(self):
+        model_config = Gemma4Bridge().hf_config_to_model_config(_moe_hf_config())
+        pg_collection = SimpleNamespace(pp=SimpleNamespace(rank=lambda: 0, size=lambda: 1))
+
+        with (
+            patch(f"{_BUILDER}.gemma4_block_spec", return_value=SimpleNamespace()) as block_spec,
+            patch("megatron.training.models.gpt.mtp_block_spec", return_value=None),
+            patch(
+                "megatron.training.models.gpt.GPTModel",
+                side_effect=lambda **kw: _FakeGPTModel(kw["config"]),
+            ),
+            patch(f"{_BUILDER}.Gemma3LanguageModelEmbedding", return_value=nn.Identity()),
+            patch(f"{_BUILDER}.Gemma4RotaryEmbedding", return_value="dual-rope"),
+            patch(f"{_BUILDER}._install_tied_kv"),
+        ):
+            Gemma4ModelBuilder(model_config).build_model(
+                pg_collection, pre_process=False, post_process=False, vp_stage=1
+            )
+
+        assert block_spec.call_args.args == (model_config.transformer,)
+        assert block_spec.call_args.kwargs["vp_stage"] == 1
+
+    @pytest.mark.parametrize(
+        "layout", [None, "Et*5|t*5|t*5|t*5|t*5|t*5L"], ids=["uniform", "custom-layout"]
+    )
+    def test_builds_virtual_pipeline_stage_slice(self, layout):
+        hf_cfg = _moe_hf_config()
+        hf_cfg.num_hidden_layers = 30
+        hf_cfg.layer_types = (["sliding_attention"] * 5 + ["full_attention"]) * 5
+        model_config = Gemma4Bridge().hf_config_to_model_config(hf_cfg)
+        transformer = model_config.transformer
+        transformer.pipeline_model_parallel_size = 3
+        transformer.virtual_pipeline_model_parallel_size = 2
+        if layout is not None:
+            from megatron.core.transformer.pipeline_parallel_layer_layout import (
+                PipelineParallelLayerLayout,
+            )
+
+            transformer.pipeline_model_parallel_layout = PipelineParallelLayerLayout.from_str(
+                layout, pipeline_model_parallel_size=3
+            )
+
+        with (
+            patch(f"{_BUILDER}.HAVE_TE", False),
+            patch("megatron.core.parallel_state.get_pipeline_model_parallel_rank", return_value=0),
+            patch(
+                "megatron.core.parallel_state.get_pipeline_model_parallel_world_size",
+                return_value=3,
+            ),
+        ):
+            block_spec = gemma4_moe_layer_spec(model_config, vp_stage=1)
+
+        assert len(block_spec.layer_specs) == 5
 
 
 @pytest.mark.parametrize("config_class", [Gemma4DenseTransformerConfig, Gemma4TransformerConfig])

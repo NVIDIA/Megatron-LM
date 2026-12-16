@@ -248,7 +248,7 @@ def test_ci_tool_flags_unregistered_external_dispatch_file(tmp_path):
         "megatron/core/transformer/multi_latent_attention.py",
         "megatron/core/fp8_utils.py",
         "megatron/core/inference/sampling/flashinfer_sampling.py",
-        "megatron/bridge/models/kimi/modeling_kimi_k3/ops.py",
+        "megatron/bridge/models/kimi/kimi_k3/modeling/ops.py",
     ],
 )
 def test_known_dispatch_files_stay_kernel_bearing(path):
