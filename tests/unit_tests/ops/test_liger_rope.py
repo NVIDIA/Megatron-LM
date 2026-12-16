@@ -2,6 +2,7 @@
 """Test paired RoPE against Megatron, including storage shared with other consumers."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -9,6 +10,7 @@ import torch
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_local_submodules
 from megatron.core.ops.attention.rope.backends import select_paired_rope
+from megatron.core.ops.attention.rope.liger_rope import apply_paired_rope
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.attention import SelfAttention
@@ -24,6 +26,29 @@ def test_optional_dependency(monkeypatch):
         select_paired_rope(True)
 
 
+def test_in_place_only_release_is_not_selected(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "liger_kernel.ops.rope", SimpleNamespace(LigerRopeFunction=object)
+    )
+    with pytest.raises(ImportError, match="LigerStridedRopeFunction"):
+        select_paired_rope(True)
+
+
+def test_shared_projection_views_and_fp32_tables():
+    q, k, _ = torch.randn(1, 3, 8, 16, dtype=torch.bfloat16).split([4, 2, 2], dim=2)
+    angles = torch.randn(1, 1, 1, 4, dtype=torch.bfloat16)
+
+    def kernel(query, key, cos, sin, width, seq_dim):
+        assert query is q and key is k
+        assert (width, seq_dim) == (8, 0)
+        table = angles[:, 0, 0].float()
+        torch.testing.assert_close(cos, table.cos() * 1.25)
+        torch.testing.assert_close(sin, table.sin() * 1.25)
+        return query, key
+
+    apply_paired_rope(kernel, q, k, angles.repeat(1, 1, 1, 2), 1.25)
+
+
 @pytest.mark.parametrize(
     "override",
     [{"apply_rope_fusion": True}, {"rotary_interleaved": True}, {"fused_single_qkv_rope": True}],
@@ -36,23 +61,23 @@ def test_conflicting_config(override):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Liger kernels need CUDA")
-@pytest.mark.parametrize("batch,width", [(1, 16), (2, 8)])
+@pytest.mark.parametrize("seq,batch,width", [(17, 1, 16), (17, 2, 8), (1, 3, 8)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_paired_rope_parity(batch, width, dtype):
+def test_paired_rope_parity(seq, batch, width, dtype):
     pytest.importorskip("liger_kernel.ops.rope")
     op = select_paired_rope(True)
-    x = torch.randn(17, batch, 8, 16, device="cuda", dtype=dtype, requires_grad=True)
+    x = torch.randn(seq, batch, 8, 16, device="cuda", dtype=dtype, requires_grad=True)
     q, k, _ = x.split([4, 2, 2], dim=2)
     original = x.detach().clone()
-    angles = torch.randn(17, 1, 1, width // 2, device="cuda").repeat(1, 1, 1, 2)
-    expected = tuple(_apply_rotary_pos_emb_bshd(v, angles) for v in (q, k))
+    angles = torch.randn(seq, 1, 1, width // 2, device="cuda").repeat(1, 1, 1, 2)
+    expected = tuple(_apply_rotary_pos_emb_bshd(v.float(), angles).to(dtype) for v in (q, k))
     actual = op(q, k, angles, 1.0)
-    # B=1 makes these gradients contiguous in the external kernel's physical layout.
-    grads = tuple(torch.randn_like(v).contiguous() for v in actual)
+    assert all(v.is_contiguous() for v in actual)
+    grads = torch.randn_like(x).split([4, 2, 2], dim=2)[:2]
     originals = tuple(g.clone() for g in grads)
     expected_dx = torch.autograd.grad(expected, x, grads, retain_graph=True)[0]
     actual_dx = torch.autograd.grad(actual, x, grads)[0]
-    tol = 0.035 if dtype == torch.bfloat16 else 1e-5
+    tol = 0.01 if dtype == torch.bfloat16 else 1e-5
     for a, e in zip((*actual, actual_dx), (*expected, expected_dx)):
         torch.testing.assert_close(a, e, atol=tol, rtol=tol)
     assert torch.equal(x, original)

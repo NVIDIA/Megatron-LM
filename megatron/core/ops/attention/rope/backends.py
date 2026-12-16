@@ -17,10 +17,6 @@ def select_paired_rope(
     if not use_liger:
         return None
     library = require(
-        "liger_kernel.ops.rope",
-        "LigerRopeFunction.apply",
-        min_version="0.8.5",
-        dist="liger-kernel",
-        needed_by="Liger paired RoPE",
+        "liger_kernel.ops.rope", "LigerStridedRopeFunction.apply", needed_by="Liger paired RoPE"
     )
-    return partial(apply_paired_rope, library.LigerRopeFunction.apply)
+    return partial(apply_paired_rope, library.LigerStridedRopeFunction.apply)

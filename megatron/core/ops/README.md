@@ -247,8 +247,9 @@ Say DSA gains a third fused backend, `flashinfer`, next to `tilelang` and `cudnn
 ## Liger paired RoPE
 
 Use `--position-embedding-type rope --no-rope-fusion --use-liger-rope` to rotate
-query and key together in standard dense self-attention. This uses the released
-`liger-kernel>=0.8.5` operator with shared split-half angles. Different Q/K head
+query and key together in standard dense self-attention. This requires a Liger
+build with `LigerStridedRopeFunction` ([Liger #1801](https://github.com/linkedin/Liger-Kernel/pull/1801)).
+The kernel reads the Q/K views directly and returns new tensors. Different Q/K head
 counts and partial rotary widths are supported. Packed sequences, context
 parallelism, and cached inference are not supported. The default path is unchanged.
 
