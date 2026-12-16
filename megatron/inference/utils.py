@@ -27,13 +27,7 @@ from megatron.training.argument_utils import (
     hybrid_config_from_args,
     inference_cfg_container_from_args,
 )
-from megatron.training.checkpointing import (
-    get_checkpoint_name,
-    get_checkpoint_tracker_filename,
-    get_loaded_iteration,
-    load_checkpoint,
-    read_metadata,
-)
+from megatron.training.checkpointing import get_load_checkpoint_path, load_checkpoint
 from megatron.training.config.training_config import TokenizerConfig
 from megatron.training.global_vars import get_run_config, get_tokenizer
 from megatron.training.models import (
@@ -164,17 +158,12 @@ def _warn_on_unloaded_checkpoint_tensors(
     """
     gathered = [None] * torch.distributed.get_world_size(checkpoint_group)
     torch.distributed.all_gather_object(gathered, sorted(requested_keys), group=checkpoint_group)
-    if checkpoint.ckpt_step is not None:
-        release = False
-    else:
-        _, release = read_metadata(get_checkpoint_tracker_filename(checkpoint.load))
+    # Resolving reads the trackers collectively, so every rank resolves.
+    checkpoint_dir = get_load_checkpoint_path(checkpoint.load, checkpoint)
     if torch.distributed.get_rank(checkpoint_group) != 0:
         return
 
     requested = set().union(*gathered)
-    checkpoint_dir = get_checkpoint_name(
-        checkpoint.load, get_loaded_iteration(), release, return_base_dir=True
-    )
     unloaded = sorted(
         key
         for key in dist_checkpointing.load_tensors_metadata(checkpoint_dir)

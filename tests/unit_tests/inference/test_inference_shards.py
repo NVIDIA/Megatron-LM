@@ -206,14 +206,17 @@ def test_checkpoint_prefix_warning_uses_replica_group(monkeypatch, caplog):
     monkeypatch.setattr(utils.torch.distributed, "get_world_size", world_size)
     monkeypatch.setattr(utils.torch.distributed, "get_rank", rank)
     monkeypatch.setattr(utils.torch.distributed, "all_gather_object", gather)
-    monkeypatch.setattr(utils, "get_loaded_iteration", lambda: 1)
-    monkeypatch.setattr(
-        utils.dist_checkpointing,
-        "load_tensors_metadata",
-        lambda path: {"model.weight": None, "model.unused": None},
-    )
+    read_paths = []
+
+    def load_tensors_metadata(path):
+        read_paths.append(path)
+        return {"model.weight": None, "model.unused": None}
+
+    monkeypatch.setattr(utils.dist_checkpointing, "load_tensors_metadata", load_tensors_metadata)
 
     utils._warn_on_unloaded_checkpoint_tensors(args, checkpoint, {"model.weight"}, group)
+
+    assert read_paths == ["checkpoint/iter_0000001"]
 
     world_size.assert_called_once_with(group)
     rank.assert_called_once_with(group)

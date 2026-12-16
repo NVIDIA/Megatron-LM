@@ -31,7 +31,8 @@ def has_modelopt_state(checkpoint_path: str, *, checkpoint: CheckpointConfig) ->
     NOTE: Ignores distillation (KD) state, which is deprecated and unused.
 
     Args:
-        checkpoint_path: Path to the checkpoint directory
+        checkpoint_path: A checkpoint root or iteration directory, resolved as weights loading
+            resolves it
         checkpoint: The checkpoint policy to inspect with (its format selects the reader): the
             registered section at run time, or, at startup before any run config exists, the
             section built from the arguments.
@@ -130,7 +131,8 @@ def load_kd_teacher_checkpoint(
     # randomly initialized.
     if not checkpoint_exists(distillation.teacher_load):
         raise FileNotFoundError(
-            f"No teacher checkpoint found at {distillation.teacher_load} (expected "
+            f"No teacher checkpoint found at {distillation.teacher_load} (expected a checkpoint "
+            f"iteration directory, or a root with "
             f"{get_checkpoint_tracker_filename(distillation.teacher_load)})."
         )
     checkpoint = get_run_config().checkpoint if student_checkpoint is None else student_checkpoint
