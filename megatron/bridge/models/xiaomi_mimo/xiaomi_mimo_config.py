@@ -13,19 +13,49 @@ class XiaomiMiMoTransformerConfig(TransformerConfig):
     """Architecture fields absent from the common transformer contract."""
 
     xiaomi_mimo_swa_pattern: list[int] = field(default_factory=list)
+    """One entry per decoder block in model order: 0 selects global attention and 1 selects
+    sliding-window attention."""
+
     xiaomi_mimo_moe_pattern: list[int] = field(default_factory=list)
+    """One entry per decoder block in model order: 0 selects the dense MLP and 1 selects routed
+    experts."""
+
     xiaomi_mimo_swa_heads: int = 64
+    """Number of query heads in each sliding-window attention layer before tensor parallelism."""
+
     xiaomi_mimo_swa_groups: int = 8
+    """Number of key/value groups in each sliding-window attention layer before tensor
+    parallelism."""
+
     xiaomi_mimo_swa_head_dim: int = 192
+    """Query and key head width of the sliding-window projection, in channels."""
+
     xiaomi_mimo_value_dim: int = 128
+    """Value head width of the global attention projection, in channels."""
+
     xiaomi_mimo_swa_value_dim: int = 128
+    """Value head width of the sliding-window attention projection, in channels."""
+
     xiaomi_mimo_rotary_fraction: float = 0.334
+    """Fraction of query and key head channels rotated by RoPE in both layer types."""
+
     xiaomi_mimo_global_rope_base: float = 10000000.0
+    """Base frequency parameter (theta) for rotary embeddings in global attention."""
+
     xiaomi_mimo_swa_rope_base: float = 10000.0
+    """Base frequency parameter (theta) for rotary embeddings in sliding-window attention."""
+
     xiaomi_mimo_window: int = 128
+    """Maximum number of attended tokens in a causal window, including the current token."""
+
     xiaomi_mimo_value_scale: float = 0.707
+    """Multiplier applied to projected values before attention."""
+
     xiaomi_mimo_swa_sink: bool = True
+    """Enable the frozen softmax sink from the checkpoint in sliding-window attention."""
+
     xiaomi_mimo_global_sink: bool = False
+    """Enable the frozen softmax sink from the checkpoint in global attention."""
 
 
 @dataclass(kw_only=True)
@@ -34,6 +64,7 @@ class XiaomiMiMoModelConfig(BridgeHybridModelConfig):
 
     transformer_config_class = XiaomiMiMoTransformerConfig
     hf_config: dict[str, Any] = field(default_factory=dict)
+    """Source Hugging Face configuration retained for reconstructing the exported text model."""
 
     def finalize(self) -> None:
         """Reject unsupported execution paths and derive complete PP block segments."""

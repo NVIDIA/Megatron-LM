@@ -31,9 +31,17 @@ from megatron.core.transformer.enums import AttnBackend
 class XiaomiMiMoQKVMapping(ColumnParallelMapping):
     """Reorder concatenated HF Q/K/V into KV-group blocks before TP sharding."""
 
-    def __init__(self, megatron_param, hf_param, *, heads, groups, qk_dim, v_dim):
+    def __init__(self, megatron_param, hf_param, *, heads, groups, qk_dim, v_dim) -> None:
         super().__init__(megatron_param, hf_param)
         self.heads, self.groups, self.qk_dim, self.v_dim = heads, groups, qk_dim, v_dim
+
+    def local_hf_param_specs(self, global_param_name: str | None = None) -> tuple:
+        """Grouped QKV rows require conversion to the contiguous HF projection order."""
+        return ()
+
+    def local_mxfp8_params(self, weight, weight_scale, *, global_param_name, megatron_module):
+        """Direct MXFP8 transport cannot preserve the interleaved QKV row layout."""
+        raise ValueError(f"{global_param_name}: interleaved QKV requires normal Bridge export.")
 
     def resolve(self, captures):
         megatron, hf = self._resolve_names(captures)

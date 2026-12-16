@@ -15,6 +15,10 @@ from megatron.bridge.models.xiaomi_mimo.xiaomi_mimo_bridge import (
     XiaomiMiMoQKVMapping,
 )
 from megatron.bridge.models.xiaomi_mimo.xiaomi_mimo_config import XiaomiMiMoModelConfig
+from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.unit
 
@@ -92,8 +96,19 @@ def test_reject_tp2_cp8_before_allocating_model():
 
 def test_asymmetric_qkv_group_order():
     mapping = XiaomiMiMoQKVMapping("qkv", "qkv", heads=4, groups=2, qk_dim=2, v_dim=1)
+    assert mapping.local_hf_param_specs("qkv") == ()
     hf = torch.arange(14).reshape(14, 1)
     expected = torch.tensor([0, 1, 2, 3, 8, 9, 12, 4, 5, 6, 7, 10, 11, 13]).reshape(14, 1)
+    owner = torch.nn.Module()
+    with pytest.raises(ValueError, match="canonical local HF views"):
+        mapping.local_hf_params(expected.bfloat16(), global_param_name="qkv", megatron_module=owner)
+    with pytest.raises(ValueError, match="interleaved QKV"):
+        mapping.local_mxfp8_params(
+            expected.to(torch.float8_e4m3fn),
+            torch.ones(1),
+            global_param_name="qkv",
+            megatron_module=owner,
+        )
     torch.testing.assert_close(mapping.interleave(hf), expected)
     torch.testing.assert_close(mapping.uninterleave(expected), hf)
     for shard, group in zip(mapping.interleave(hf).chunk(2), expected.chunk(2)):
@@ -211,3 +226,49 @@ def test_export_reflects_native_rotary_and_router_overrides():
     )
     assert exported["routed_scaling_factor"] == 1.5
     assert exported["attention_dropout"] == 0.1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_attention_matches_independent_sequences():
+    """Compare the model's packed RoPE, attention, and projections with two dense forwards."""
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        model_parallel_cuda_manual_seed(1234)
+        cfg = model_config()
+        t = cfg.transformer
+        # Equal 64-channel Q/K/V heads also exercise the packed wrapper on SM89.
+        t.num_attention_heads, t.num_query_groups = 4, 2
+        t.kv_channels = t.xiaomi_mimo_value_dim = 64
+        t.xiaomi_mimo_rotary_fraction = 0.5
+        t.gradient_accumulation_fusion = False
+        t.bf16, t.params_dtype = True, torch.bfloat16
+        cfg.finalize()
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        layer = XiaomiMiMoAttention(t, layer_number=1, pg_collection=groups).cuda()
+        lengths = (16, 32)
+        offsets = torch.tensor([0, lengths[0], sum(lengths)], device="cuda", dtype=torch.int32)
+        packed = PackedSeqParams(
+            qkv_format="thd",
+            cu_seqlens_q=offsets,
+            cu_seqlens_kv=offsets,
+            max_seqlen_q=max(lengths),
+            max_seqlen_kv=max(lengths),
+        )
+        hidden = torch.randn(
+            sum(lengths), 1, t.hidden_size, device="cuda", dtype=t.params_dtype, requires_grad=True
+        )
+        upstream = torch.randn_like(hidden)
+        dense = torch.cat([layer(seq.contiguous())[0] for seq in hidden.split(lengths)])
+        output, _ = layer(hidden, packed_seq_params=packed)
+        (dense_grad,) = torch.autograd.grad(dense, hidden, upstream)
+        (packed_grad,) = torch.autograd.grad(output, hidden, upstream)
+        for actual, reference in ((output, dense), (packed_grad, dense_grad)):
+            error = torch.linalg.vector_norm(actual.float() - reference.float())
+            assert error < 0.01 * torch.linalg.vector_norm(reference.float())
+        with torch.no_grad():
+            perturbed = hidden.clone()
+            perturbed[: lengths[0]].neg_()
+            changed, _ = layer(perturbed, packed_seq_params=packed)
+            torch.testing.assert_close(changed[lengths[0] :], output[lengths[0] :], rtol=0, atol=0)
+    finally:
+        Utils.destroy_model_parallel()

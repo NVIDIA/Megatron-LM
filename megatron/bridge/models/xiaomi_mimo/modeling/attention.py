@@ -22,7 +22,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 class XiaomiMiMoAttention(MegatronModule):
     """Compose existing TE projections, RoPE, and cuDNN attention for text training."""
 
-    def __init__(self, config, layer_number, pg_collection, **kwargs):
+    def __init__(self, config, layer_number, pg_collection, **kwargs) -> None:
         local = copy.deepcopy(config)
         index = (layer_number - 1) // 2
         swa = bool(config.xiaomi_mimo_swa_pattern[index])
