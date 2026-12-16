@@ -432,6 +432,7 @@ class PrefillWorker:
         self._decode_addresses = ()
         self.executor = None
         self._thread = None
+        self._sampling_rng_state = None
 
         # With a smaller expert-parallel size, the GPUs whose decode experts make up one
         # prefill rank's experts share them over their own group.
@@ -593,6 +594,8 @@ class PrefillWorker:
         Call this before the engine frees the memory they address.
         """
         if self.executor is not None:
+            # Rebuilding for a refit or a new KV allocation must not replay old samples.
+            self._sampling_rng_state = self.executor.controller.sampling_rng.get_state()
             self._release_graphs()
             self.executor = None
 
@@ -689,6 +692,13 @@ class PrefillWorker:
         if wave_tokens is None:
             logger.warning("No CUDA graph serves prefill steps: prefill waves run eagerly")
         executor = PrefillExecutor(engine, self._lockstep, levels, max_wave_tokens=wave_tokens)
+        # Both controllers inherit the same model seed and DP rank. Give prefill its own
+        # random stream after warmup, keeping the generator the sampling backend holds.
+        rng = engine.controller.sampling_rng
+        if self._sampling_rng_state is None:
+            rng.manual_seed(rng.initial_seed() ^ (1 << 31))
+        else:
+            rng.set_state(self._sampling_rng_state)
         logger.info(
             "co-resident prefill: SM levels %s, waves of up to %d tokens",
             [level.sm_count for level in levels],

@@ -261,6 +261,59 @@ def _refit(model, rebind=False):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("backend,k", [("torch", 0), ("flashinfer", 2)])
+@torch.inference_mode()
+def test_coresident_sampling_streams_across_rebuild(coresident_env, backend, k):
+    """Prefill and decode use distinct random streams, even after a worker rebuild."""
+    if backend == "flashinfer":
+        pytest.importorskip("flashinfer")
+    engine = _engine(
+        _model("transformer", mtp=bool(k)),
+        "transformer",
+        KVCacheManagementMode.RECOMPUTE,
+        sampling_backend=backend,
+        num_speculative_tokens=k,
+    )
+    try:
+        decode = engine.controller.sampling_rng
+        advanced = None
+        for epoch in range(2):
+            controller = engine._worker.executor.controller
+            assert controller._sampling_backend == backend
+            prefill = controller.sampling_rng
+            assert prefill.initial_seed() != decode.initial_seed()
+            initial = prefill.get_state()
+            before_decode = decode.get_state()
+            if advanced is not None:
+                assert torch.equal(advanced, initial)
+            params = SamplingParams(
+                num_tokens_to_generate=7,
+                termination_id=-1,
+                temperature=1.0,
+                top_k=0,
+                top_p=1.0,
+                return_log_probs=True,
+                skip_prompt_log_probs=True,
+            )
+            future = engine.add_request(epoch, [1, 2, 3], params)
+            while not future.done():
+                engine.step_modern()
+            result = future.result()
+            assert result.status == Status.COMPLETED
+            assert len(result.generated_tokens) == len(result.generated_log_probs) == 7
+            advanced = prefill.get_state()
+            assert not torch.equal(initial, advanced)
+            assert not torch.equal(before_decode, decode.get_state())
+            del controller
+            if epoch == 0:
+                engine.suspend()
+                assert engine._worker.executor is None
+                engine.resume()
+    finally:
+        _shutdown(engine)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 @pytest.mark.parametrize("model_type", ["transformer", "hybrid"])
 @pytest.mark.parametrize(
     "kv_mode", [KVCacheManagementMode.PERSIST, KVCacheManagementMode.RECOMPUTE]
