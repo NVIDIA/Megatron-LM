@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, List, Optional, TypeVar
+from collections.abc import Hashable, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, List, Optional
 
 if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
@@ -14,9 +14,6 @@ if TYPE_CHECKING:
 import functools
 import logging
 import math
-from collections import OrderedDict
-from dataclasses import dataclass
-from weakref import ReferenceType, WeakKeyDictionary, WeakSet, ref
 
 import torch
 from torch import Tensor, nn
@@ -30,7 +27,15 @@ from megatron.core.models.common.embeddings.rope_utils import (  # for backward 
     get_pos_emb_on_this_cp_rank,
 )
 from megatron.core.process_groups_config import warn_global_process_group_fallback
-from megatron.core.transformer.cuda_graphs import register_capture_constant
+from megatron.core.transformer.cuda_graphs import (
+    DEFAULT_CONSTANT_CACHE_CAPACITY,
+    CaptureConstantCache,
+    ConstantCacheKey,
+    ConstantCacheOwner,
+    ConstantCacheSpec,
+    clear_all_capture_constant_caches,
+    register_capture_constant,
+)
 from megatron.core.utils import deprecate_inference_params, internal_api
 
 logger = logging.getLogger(__name__)
@@ -46,273 +51,12 @@ __all__ = [
     'clear_all_rotary_caches',
 ]
 
-DEFAULT_ROTARY_CACHE_CAPACITY = 32
-_CacheValue = TypeVar("_CacheValue")
-
-
-@dataclass(frozen=True)
-class RotaryCacheSpec:
-    """Immutable configuration fingerprint shared across identically configured RoPE instances."""
-
-    cls: type
-    params: tuple[tuple[str, Hashable], ...]
-
-    @classmethod
-    def from_params(cls, owner_cls: type, params: Mapping[str, Hashable]) -> RotaryCacheSpec:
-        """Build an immutable, order-independent cache spec from config parameters."""
-        return cls(owner_cls, tuple(sorted(params.items())))
-
-
-@dataclass(frozen=True)
-class RotaryCacheKey:
-    """Unified cache lookup key for rotary embeddings, cos/sin tables, and custom payloads.
-
-    A cache specified by one RotaryCacheSpec could contain multiple RotaryCacheKeys.
-    """
-
-    owner: Hashable
-    kind: str
-    params: tuple[tuple[str, Hashable], ...]
-
-    @classmethod
-    def from_params(
-        cls, owner: Hashable, kind: str, params: Mapping[str, Hashable]
-    ) -> RotaryCacheKey:
-        """Build an immutable, order-independent cache key from runtime lookup parameters."""
-        return cls(owner, kind, tuple(sorted(params.items())))
-
-
-_REGISTERED_CACHES: WeakSet[RotaryEmbeddingCache] = WeakSet()
-
-
-def clear_all_rotary_caches() -> None:
-    """Clear all registered rotary caches while retaining live CUDA graph constants."""
-    for cache in list(_REGISTERED_CACHES):
-        cache.clear()
-
-
-# Sentinel to represent missing scalar attributes in cache owner
-_MISSING = object()
-
-
-def _tensor_version(tensor: Tensor) -> int | None:
-    return None if tensor.is_inference() else tensor._version
-
-
-class RotaryCacheOwner:
-    """Tracks a shared ``RotaryCacheSpec`` and arbitrary spec-backing tensor/scalar attributes.
-
-    Held inside ``RotaryEmbeddingCache._owners`` (a ``WeakKeyDictionary``) rather than on
-    the module instance so ``torch.save`` and ``copy.deepcopy`` never serialize weakrefs
-    or copy class-wide cache tensors. If any tracked attribute is replaced or mutated,
-    ``resolve()`` falls back to an isolated per-instance weakref key and invalidates stale
-    per-instance entries on subsequent mutations.
-    """
-
-    def __init__(
-        self,
-        cache: RotaryEmbeddingCache,
-        spec: RotaryCacheSpec,
-        owner_ref: ReferenceType[object],
-        tracked_tensors: dict[str, tuple[Tensor, int | None]],
-        tracked_scalars: dict[str, Hashable],
-    ) -> None:
-        self._cache = cache
-        self.spec = spec
-        self._owner_ref = owner_ref
-        self._tracked_tensors = tracked_tensors
-        self._tracked_scalars = tracked_scalars
-        self._last_fallback_fingerprint: tuple[Any, ...] | None = None
-
-    def is_attr_unmodified(self, instance: object, attr: str) -> bool:
-        """Return True iff ``attr`` on ``instance`` still matches its tracked snapshot."""
-        if attr in self._tracked_tensors:
-            tracked_tensor, tracked_version = self._tracked_tensors[attr]
-            current = getattr(instance, attr, None)
-            return (
-                isinstance(current, Tensor)
-                and tracked_version is not None
-                and not current.is_inference()
-                and current is tracked_tensor
-                and current._version == tracked_version
-            )
-        if attr in self._tracked_scalars:
-            expected = self._tracked_scalars[attr]
-            current = getattr(instance, attr, _MISSING)
-            return (
-                current is not _MISSING
-                and (type(current) is bool) == (type(expected) is bool)
-                and current == expected
-            )
-        return False
-
-    def is_valid(self, instance: object) -> bool:
-        """Return True iff every tracked tensor and scalar attribute on ``instance`` matches."""
-        return all(
-            self.is_attr_unmodified(instance, attr) for attr in self._tracked_tensors
-        ) and all(self.is_attr_unmodified(instance, attr) for attr in self._tracked_scalars)
-
-    def refresh_attr(self, attr: str, tensor: Tensor) -> None:
-        """Update the tracked snapshot for ``attr`` after an intentional internal migration."""
-        if attr in self._tracked_tensors:
-            self._tracked_tensors[attr] = (tensor, _tensor_version(tensor))
-
-    def _current_fingerprint(self, instance: object) -> tuple[Any, ...]:
-        parts: list[Any] = []
-        for attr in self._tracked_tensors:
-            current = getattr(instance, attr, _MISSING)
-            if isinstance(current, Tensor):
-                parts.append((id(current), _tensor_version(current)))
-            else:
-                parts.append((type(current), current))
-        for attr in self._tracked_scalars:
-            current = getattr(instance, attr, _MISSING)
-            parts.append((type(current) is bool, current))
-        return tuple(parts)
-
-    def resolve(self, instance: object) -> Hashable:
-        """Return the shared spec when valid, or an isolated per-instance weakref key."""
-        if self.is_valid(instance):
-            if self._last_fallback_fingerprint is not None:
-                self._cache.evict_owner(self._cache.instance_owner_key(instance))
-                self._last_fallback_fingerprint = None
-            return self.spec
-
-        instance_key = self._cache.instance_owner_key(instance)
-        fingerprint = self._current_fingerprint(instance)
-        if (
-            self._last_fallback_fingerprint is not None
-            and fingerprint != self._last_fallback_fingerprint
-        ):
-            self._cache.evict_owner(instance_key)
-        self._last_fallback_fingerprint = fingerprint
-        return instance_key
-
-
-class RotaryEmbeddingCache:
-    """Shared, CUDA-graph-safe LRU cache for RoPE embeddings, cos/sin tables, and custom payloads.
-
-    Designed for composition: any rotary embedding class (whether or not it inherits
-    from ``RotaryEmbedding``) can hold a class-level ``RotaryEmbeddingCache`` to share
-    cached tensors across identically configured instances, retain captured CUDA graph
-    constants, and automatically evict entries once the last matching owner instance
-    is garbage-collected.
-    """
-
-    def __init__(self, capacity: int = DEFAULT_ROTARY_CACHE_CAPACITY) -> None:
-        self.capacity = capacity
-        self.entries: OrderedDict[RotaryCacheKey, tuple[int, Any]] = OrderedDict()
-        self._spec_owners: dict[Hashable, set[ReferenceType[object]]] = {}
-        self._owners: WeakKeyDictionary[object, RotaryCacheOwner] = WeakKeyDictionary()
-        _REGISTERED_CACHES.add(self)
-
-    def register_owner(
-        self, instance: object, spec: RotaryCacheSpec, tracked_attrs: Sequence[str] = ()
-    ) -> RotaryCacheOwner:
-        """Track a live instance sharing ``spec`` and evict entries when the last owner dies.
-
-        Multiple instances (e.g., RotaryEmbedding in different model layers) with the same spec
-        should share the exact same cache and capacity. Tensor attributes listed in
-        ``tracked_attrs`` are guarded by identity and ``_version``, and scalar attributes are
-        guarded by value equality, so mutating any of them falls back to an isolated per-instance
-        cache key.
-        """
-        tracked_tensors: dict[str, tuple[Tensor, int | None]] = {}
-        tracked_scalars: dict[str, Hashable] = {}
-        for attr in tracked_attrs:
-            value = getattr(instance, attr)
-            if isinstance(value, Tensor):
-                tracked_tensors[attr] = (value, _tensor_version(value))
-            else:
-                tracked_scalars[attr] = value
-
-        def _on_owner_gc(expired_ref: ReferenceType[object]) -> None:
-            owners = self._spec_owners.get(spec)
-            if owners is None:
-                return
-            owners.discard(expired_ref)
-            if not owners:
-                self._spec_owners.pop(spec, None)
-                self.evict_owner(spec)
-
-        owner_ref = ref(instance, _on_owner_gc)
-        self._spec_owners.setdefault(spec, set()).add(owner_ref)
-        owner = RotaryCacheOwner(self, spec, owner_ref, tracked_tensors, tracked_scalars)
-        self._owners[instance] = owner
-        return owner
-
-    def get_owner(self, instance: object) -> RotaryCacheOwner | None:
-        """Return the registered ``RotaryCacheOwner`` for ``instance``, if any."""
-        return self._owners.get(instance)
-
-    def instance_owner_key(self, instance: object) -> ReferenceType[object]:
-        """Return a per-instance weakref key for unshared or mutated embedding modules."""
-        return ref(instance, self._remove_expired_entries)
-
-    def evict_owner(self, owner: Hashable) -> None:
-        """Remove all ordinary cache entries owned by ``owner``."""
-        for key in list(self.entries):
-            if key.owner == owner:
-                self.entries.pop(key, None)
-
-    def _remove_expired_entries(self, _expired_ref: ReferenceType[object]) -> None:
-        for key in list(self.entries):
-            if isinstance(key.owner, ReferenceType) and key.owner() is None:
-                self.entries.pop(key, None)
-
-    def clear(self) -> None:
-        """Clear ordinary cached entries; live CUDA graphs retain their constants."""
-        self.entries.clear()
-
-    def parameters(self) -> dict[str, int | bool]:
-        """Return legacy LRU parameters for the ordinary embedding cache."""
-        return {"maxsize": self.capacity, "typed": False}
-
-    def peek(self, key: RotaryCacheKey) -> Any | None:
-        """Return a cached value without modifying LRU order, or ``None`` if absent."""
-        cached = self.entries.get(key)
-        return None if cached is None else cached[1]
-
-    def get(
-        self,
-        key: RotaryCacheKey,
-        *,
-        seq_len: int,
-        compute: Callable[[], _CacheValue],
-        tensors_fn: Callable[[_CacheValue], tuple[Tensor, ...]],
-        slice_fn: Callable[[_CacheValue, int], _CacheValue] | None = None,
-    ) -> _CacheValue:
-        """Look up or compute a cached rotary payload with LRU eviction and CUDA-graph safety.
-
-        When ``slice_fn`` is provided, a cached entry with ``cached_seq_len >= seq_len`` is
-        reused and sliced down to ``seq_len``. Otherwise the entry is matched verbatim.
-        """
-        capturing = torch.cuda.is_current_stream_capturing()
-
-        cached = self.entries.get(key)
-        if cached is not None and (slice_fn is None or seq_len <= cached[0]):
-            cached_seq_len, value = cached
-            self.entries.move_to_end(key)
-        else:
-            # These constants must also be usable by training backward after rollout.
-            # An inference tensor cannot be saved for backward, even without gradients.
-            with torch.inference_mode(False), torch.no_grad():
-                value = compute()
-
-            cached_seq_len = seq_len
-            # Capture allocations belong to a graph's pool and must not escape into
-            # the ordinary cache, where they could outlive that graph or be reused by another.
-            if not capturing:
-                self.entries[key] = (seq_len, value)
-                self.entries.move_to_end(key)
-                if len(self.entries) > self.capacity:
-                    self.entries.popitem(last=False)
-
-        for tensor in tensors_fn(value):
-            register_capture_constant(tensor)
-        if slice_fn is not None and seq_len < cached_seq_len:
-            return slice_fn(value, seq_len)
-        return value
+DEFAULT_ROTARY_CACHE_CAPACITY = DEFAULT_CONSTANT_CACHE_CAPACITY
+RotaryCacheSpec = ConstantCacheSpec
+RotaryCacheKey = ConstantCacheKey
+RotaryCacheOwner = ConstantCacheOwner
+RotaryEmbeddingCache = CaptureConstantCache
+clear_all_rotary_caches = clear_all_capture_constant_caches
 
 
 class RotaryEmbedding(nn.Module):

@@ -7,17 +7,17 @@ import logging
 import math
 import os
 import time
-from collections import defaultdict
-from collections.abc import Iterator
+from collections import OrderedDict, defaultdict
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, is_dataclass
 from enum import Enum
-from functools import partial
+from functools import partial, wraps
 from itertools import chain, zip_longest
 from math import ceil
-from typing import Any, Dict, List
-from weakref import WeakKeyDictionary, WeakSet
+from typing import Any, Dict, List, TypeVar
+from weakref import ReferenceType, WeakKeyDictionary, WeakSet, ref
 
 import torch
 from torch.utils._pytree import tree_flatten as tree_flatten_pyt
@@ -947,6 +947,311 @@ def register_capture_constant(tensor: torch.Tensor) -> None:
 def release_capture_constants(owner_graph: torch.cuda.CUDAGraph) -> None:
     """Release an owner's constants after all of its graphs have been destroyed."""
     _CudagraphGlobalRecord.capture_constants.pop(owner_graph, None)
+
+
+DEFAULT_CONSTANT_CACHE_CAPACITY = 32
+_CacheValue = TypeVar("_CacheValue")
+_REGISTERED_CONSTANT_CACHES: WeakSet["CaptureConstantCache"] = WeakSet()
+_MISSING_ATTR = object()
+
+
+def _tensor_version(tensor: torch.Tensor) -> int | None:
+    return None if tensor.is_inference() else tensor._version
+
+
+def _default_extract_tensors(value: Any) -> tuple[torch.Tensor, ...]:
+    if isinstance(value, torch.Tensor):
+        return (value,)
+    if isinstance(value, tuple):
+        return tuple(item for item in value if isinstance(item, torch.Tensor))
+    return ()
+
+
+def clear_all_capture_constant_caches() -> None:
+    """Clear all registered CUDA-graph-safe constant caches while retaining live graph constants."""
+    for cache in list(_REGISTERED_CONSTANT_CACHES):
+        cache.clear()
+
+
+@dataclass(frozen=True)
+class ConstantCacheSpec:
+    """Immutable configuration fingerprint shared across identically configured module instances."""
+
+    cls: type
+    params: tuple[tuple[str, Hashable], ...]
+
+    @classmethod
+    def from_params(cls, owner_cls: type, params: Mapping[str, Hashable]) -> "ConstantCacheSpec":
+        """Build an immutable, order-independent cache spec from config parameters."""
+        return cls(owner_cls, tuple(sorted(params.items())))
+
+
+@dataclass(frozen=True)
+class ConstantCacheKey:
+    """Unified lookup key for CUDA-graph-safe constant caches.
+
+    One ``ConstantCacheSpec`` owner can own multiple ``ConstantCacheKey`` entries
+    (for example different sequence lengths, dtypes, or payload kinds).
+    """
+
+    owner: Hashable
+    kind: str
+    params: tuple[tuple[str, Hashable], ...]
+
+    @classmethod
+    def from_params(
+        cls, owner: Hashable, kind: str, params: Mapping[str, Hashable]
+    ) -> "ConstantCacheKey":
+        """Build an immutable, order-independent cache key from runtime lookup parameters."""
+        return cls(owner, kind, tuple(sorted(params.items())))
+
+
+class ConstantCacheOwner:
+    """Tracks a shared ``ConstantCacheSpec`` and spec-backing tensor/scalar attributes.
+
+    Held inside ``CaptureConstantCache._owners`` (a ``WeakKeyDictionary``) rather than on
+    the module instance so ``torch.save`` and ``copy.deepcopy`` never serialize weakrefs
+    or copy class-wide cache tensors. If any tracked attribute is replaced or mutated,
+    ``resolve()`` falls back to an isolated per-instance weakref key and invalidates stale
+    per-instance entries on subsequent mutations.
+    """
+
+    def __init__(
+        self,
+        cache: "CaptureConstantCache",
+        spec: ConstantCacheSpec,
+        owner_ref: ReferenceType[object],
+        tracked_tensors: dict[str, tuple[torch.Tensor, int | None]],
+        tracked_scalars: dict[str, Hashable],
+    ) -> None:
+        self._cache = cache
+        self.spec = spec
+        self._owner_ref = owner_ref
+        self._tracked_tensors = tracked_tensors
+        self._tracked_scalars = tracked_scalars
+        self._last_fallback_fingerprint: tuple[Any, ...] | None = None
+
+    def is_attr_unmodified(self, instance: object, attr: str) -> bool:
+        """Return True iff ``attr`` on ``instance`` still matches its tracked snapshot."""
+        if attr in self._tracked_tensors:
+            tracked_tensor, tracked_version = self._tracked_tensors[attr]
+            current = getattr(instance, attr, None)
+            return (
+                isinstance(current, torch.Tensor)
+                and tracked_version is not None
+                and not current.is_inference()
+                and current is tracked_tensor
+                and current._version == tracked_version
+            )
+        if attr in self._tracked_scalars:
+            expected = self._tracked_scalars[attr]
+            current = getattr(instance, attr, _MISSING_ATTR)
+            return (
+                current is not _MISSING_ATTR
+                and (type(current) is bool) == (type(expected) is bool)
+                and current == expected
+            )
+        return False
+
+    def is_valid(self, instance: object) -> bool:
+        """Return True iff every tracked tensor and scalar attribute on ``instance`` matches."""
+        return all(
+            self.is_attr_unmodified(instance, attr) for attr in self._tracked_tensors
+        ) and all(self.is_attr_unmodified(instance, attr) for attr in self._tracked_scalars)
+
+    def refresh_attr(self, attr: str, tensor: torch.Tensor) -> None:
+        """Update the tracked snapshot for ``attr`` after an intentional internal migration."""
+        if attr in self._tracked_tensors:
+            self._tracked_tensors[attr] = (tensor, _tensor_version(tensor))
+
+    def _current_fingerprint(self, instance: object) -> tuple[Any, ...]:
+        parts: list[Any] = []
+        for attr in self._tracked_tensors:
+            current = getattr(instance, attr, _MISSING_ATTR)
+            if isinstance(current, torch.Tensor):
+                parts.append((id(current), _tensor_version(current)))
+            else:
+                parts.append((type(current), current))
+        for attr in self._tracked_scalars:
+            current = getattr(instance, attr, _MISSING_ATTR)
+            parts.append((type(current) is bool, current))
+        return tuple(parts)
+
+    def resolve(self, instance: object) -> Hashable:
+        """Return the shared spec when valid, or an isolated per-instance weakref key."""
+        if self.is_valid(instance):
+            if self._last_fallback_fingerprint is not None:
+                self._cache.evict_owner(self._cache.instance_owner_key(instance))
+                self._last_fallback_fingerprint = None
+            return self.spec
+
+        instance_key = self._cache.instance_owner_key(instance)
+        fingerprint = self._current_fingerprint(instance)
+        if (
+            self._last_fallback_fingerprint is not None
+            and fingerprint != self._last_fallback_fingerprint
+        ):
+            self._cache.evict_owner(instance_key)
+        self._last_fallback_fingerprint = fingerprint
+        return instance_key
+
+
+class CaptureConstantCache:
+    """Shared, CUDA-graph-safe LRU cache for reusable constant GPU tensors.
+
+    Guarantees across CUDA graph capture and RL train/rollout transitions:
+      - Computes misses under ``torch.inference_mode(False)`` and ``torch.no_grad()`` so
+        constants created during rollout can still be saved for backward in training.
+      - Never inserts allocations made during stream capture into the ordinary cache,
+        preventing graph-private mempool tensors from escaping to other graphs or eager code.
+      - Registers every returned tensor with ``register_capture_constant()`` so live CUDA
+        graphs retain their inputs across ``clear()`` / ``clear_all_capture_constant_caches()``
+        and LRU eviction until graph teardown.
+      - Supports optional config-shared ownership (``ConstantCacheSpec`` + ``ConstantCacheOwner``)
+        with automatic GC eviction when the last live owner instance is collected.
+    """
+
+    def __init__(self, capacity: int = DEFAULT_CONSTANT_CACHE_CAPACITY) -> None:
+        self.capacity = capacity
+        self.entries: OrderedDict[Hashable, tuple[int, Any]] = OrderedDict()
+        self._spec_owners: dict[Hashable, set[ReferenceType[object]]] = {}
+        self._owners: WeakKeyDictionary[object, ConstantCacheOwner] = WeakKeyDictionary()
+        _REGISTERED_CONSTANT_CACHES.add(self)
+
+    def register_owner(
+        self, instance: object, spec: ConstantCacheSpec, tracked_attrs: Sequence[str] = ()
+    ) -> ConstantCacheOwner:
+        """Track a live instance sharing ``spec`` and evict entries when the last owner dies."""
+        tracked_tensors: dict[str, tuple[torch.Tensor, int | None]] = {}
+        tracked_scalars: dict[str, Hashable] = {}
+        for attr in tracked_attrs:
+            value = getattr(instance, attr)
+            if isinstance(value, torch.Tensor):
+                tracked_tensors[attr] = (value, _tensor_version(value))
+            else:
+                tracked_scalars[attr] = value
+
+        def _on_owner_gc(expired_ref: ReferenceType[object]) -> None:
+            owners = self._spec_owners.get(spec)
+            if owners is None:
+                return
+            owners.discard(expired_ref)
+            if not owners:
+                self._spec_owners.pop(spec, None)
+                self.evict_owner(spec)
+
+        owner_ref = ref(instance, _on_owner_gc)
+        self._spec_owners.setdefault(spec, set()).add(owner_ref)
+        owner = ConstantCacheOwner(self, spec, owner_ref, tracked_tensors, tracked_scalars)
+        self._owners[instance] = owner
+        return owner
+
+    def get_owner(self, instance: object) -> ConstantCacheOwner | None:
+        """Return the registered ``ConstantCacheOwner`` for ``instance``, if any."""
+        return self._owners.get(instance)
+
+    def instance_owner_key(self, instance: object) -> ReferenceType[object]:
+        """Return a per-instance weakref key for unshared or mutated modules."""
+        return ref(instance, self._remove_expired_entries)
+
+    def evict_owner(self, owner: Hashable) -> None:
+        """Remove all ordinary cache entries owned by ``owner``."""
+        for key in list(self.entries):
+            if isinstance(key, ConstantCacheKey) and key.owner == owner:
+                self.entries.pop(key, None)
+
+    def _remove_expired_entries(self, _expired_ref: ReferenceType[object]) -> None:
+        for key in list(self.entries):
+            if (
+                isinstance(key, ConstantCacheKey)
+                and isinstance(key.owner, ReferenceType)
+                and key.owner() is None
+            ):
+                self.entries.pop(key, None)
+
+    def clear(self) -> None:
+        """Clear ordinary cached entries; live CUDA graphs retain their constants."""
+        self.entries.clear()
+
+    def parameters(self) -> dict[str, int | bool]:
+        """Return legacy LRU parameters for compatibility with ``functools.lru_cache``."""
+        return {"maxsize": self.capacity, "typed": False}
+
+    def peek(self, key: Hashable) -> Any | None:
+        """Return a cached value without modifying LRU order, or ``None`` if absent."""
+        cached = self.entries.get(key)
+        return None if cached is None else cached[1]
+
+    def __getitem__(self, key: Hashable) -> Any:
+        return self.entries[key][1]
+
+    def __contains__(self, key: Hashable) -> bool:
+        return key in self.entries
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def get(
+        self,
+        key: Hashable,
+        *,
+        compute: Callable[[], _CacheValue],
+        tensors_fn: Callable[[_CacheValue], tuple[torch.Tensor, ...]] = _default_extract_tensors,
+        seq_len: int = 0,
+        slice_fn: Callable[[_CacheValue, int], _CacheValue] | None = None,
+    ) -> _CacheValue:
+        """Look up or compute a cached constant payload with LRU eviction and CUDA-graph safety.
+
+        When ``slice_fn`` is provided, a cached entry with ``cached_seq_len >= seq_len`` is
+        reused and sliced down to ``seq_len``. Otherwise the entry is matched verbatim.
+        """
+        capturing = torch.cuda.is_current_stream_capturing()
+
+        cached = self.entries.get(key)
+        if cached is not None and (slice_fn is None or seq_len <= cached[0]):
+            cached_seq_len, value = cached
+            self.entries.move_to_end(key)
+        else:
+            # Constants may be populated in inference mode (e.g. RL rollout) and later
+            # read during training backward; inference tensors cannot be saved for backward.
+            with torch.inference_mode(False), torch.no_grad():
+                value = compute()
+
+            cached_seq_len = seq_len
+            # Capture allocations belong to a graph's pool and must not escape into
+            # the ordinary cache, where they could outlive that graph or be reused by another.
+            if not capturing:
+                self.entries[key] = (seq_len, value)
+                self.entries.move_to_end(key)
+                if len(self.entries) > self.capacity:
+                    self.entries.popitem(last=False)
+
+        for tensor in tensors_fn(value):
+            register_capture_constant(tensor)
+        if slice_fn is not None and seq_len < cached_seq_len:
+            return slice_fn(value, seq_len)
+        return value
+
+
+def capture_constant_cache(
+    maxsize: int = DEFAULT_CONSTANT_CACHE_CAPACITY,
+) -> Callable[[Callable[..., _CacheValue]], Callable[..., _CacheValue]]:
+    """CUDA-graph-safe drop-in decorator for ``@lru_cache`` on constant GPU tensor builders."""
+
+    def _decorator(func: Callable[..., _CacheValue]) -> Callable[..., _CacheValue]:
+        cache = CaptureConstantCache(capacity=maxsize)
+
+        @wraps(func)
+        def _wrapped(*args: Any, **kwargs: Any) -> _CacheValue:
+            key = (args, tuple(sorted(kwargs.items()))) if kwargs else args
+            return cache.get(key, compute=lambda: func(*args, **kwargs))
+
+        setattr(_wrapped, "cache_clear", cache.clear)
+        setattr(_wrapped, "cache_parameters", cache.parameters)
+        setattr(_wrapped, "_cache", cache)
+        return _wrapped
+
+    return _decorator
 
 
 def delete_cuda_graphs():
