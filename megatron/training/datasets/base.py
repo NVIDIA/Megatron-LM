@@ -21,6 +21,14 @@ if TYPE_CHECKING:
 DATASET_PROVIDERS: dict[type, Callable] = {}
 
 
+def get_dataset_provider(dataset_config: object) -> Callable:
+    """Return the provider for the nearest registered class in the config's MRO."""
+    for cls in type(dataset_config).__mro__:
+        if cls in DATASET_PROVIDERS:
+            return DATASET_PROVIDERS[cls]
+    raise KeyError(type(dataset_config))
+
+
 @dataclass(frozen=True)
 class DatasetBuildContext:
     """Runtime inputs; none of these are serialized as dataset settings."""

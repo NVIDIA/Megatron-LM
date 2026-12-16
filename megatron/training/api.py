@@ -8,7 +8,7 @@ from functools import partial
 from megatron.core.enums import ModelType
 from megatron.training.callbacks import Callback, CallbackManager
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.datasets.base import CustomDatasetConfig
+from megatron.training.datasets.base import CustomDatasetConfig, get_dataset_provider
 from megatron.training.datasets.providers import build_gpt_datasets
 from megatron.training.global_vars import set_run_config
 from megatron.training.models.gpt import GPTModelConfig
@@ -63,8 +63,6 @@ def pretrain(
     set_run_config(config)
     dataset = config.data.dataset
     if isinstance(dataset, CustomDatasetConfig):
-        from megatron.bridge.data.utils import get_dataset_provider
-
         provider = get_dataset_provider(dataset)
     else:
         provider = build_gpt_datasets

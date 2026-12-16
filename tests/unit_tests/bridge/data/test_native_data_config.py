@@ -29,7 +29,7 @@ from megatron.training.config import (
     TokenizerConfig,
 )
 from megatron.training.datasets import data_samplers
-from megatron.training.datasets.providers import bind_recipe_dataset_provider, build_gpt_datasets
+from megatron.training.datasets.providers import bind_recipe_dataset_provider, call_dataset_provider
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.models import GPTModelConfig
 
@@ -239,8 +239,11 @@ def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monke
     data.finalize()
     monkeypatch.setattr("megatron.training.global_vars.get_tokenizer", object)
     monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
-    train, valid, test = build_gpt_datasets(
-        [8, 0, 0], data_config=data, built_on_rank=lambda **kwargs: True
+    train, valid, test = call_dataset_provider(
+        [8, 0, 0],
+        data_config=data,
+        built_on_rank=lambda **kwargs: True,
+        provider=get_dataset_provider(data.dataset),
     )
     assert len(train) == 8
     assert valid is None and test is None
@@ -252,9 +255,9 @@ def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monke
 def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, run_config):
     from unittest.mock import patch
 
-    from megatron.bridge.data import utils as data_utils
     from megatron.bridge.data.builders.gpt_sft import gpt_sft_train_valid_test_datasets_provider
     from megatron.training import api, global_vars
+    from megatron.training.datasets import providers
 
     config = GPTSFTDatasetConfig(dataset_root="/unused", seq_length=16)
     run_config.data = DataConfig(dataset=config)
@@ -285,7 +288,7 @@ def test_recipe_passes_registered_provider_and_honors_replacement(monkeypatch, r
     def pretrain_loop(cfg, provider, _model_type, forward_step, **kwargs):
         assert provider is gpt_sft_train_valid_test_datasets_provider
         cfg.data.dataset = RecipeVariant(seq_length=16, vocab_size=128)
-        with patch.object(data_utils, "get_dataset_provider", wraps=get_dataset_provider) as lookup:
+        with patch.object(providers, "get_dataset_provider", wraps=get_dataset_provider) as lookup:
             build = bind_recipe_dataset_provider(provider, type(config), cfg.data, forward_step)
             for stage in (0, 1):
                 train, _, _ = build([8, 0, 0], vp_stage=stage)

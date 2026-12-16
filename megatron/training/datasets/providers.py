@@ -19,7 +19,12 @@ from typing import Any, Callable, Optional
 from megatron.core import mpu
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.transformer.multi_token_prediction import mtp_on_this_rank
-from megatron.training.datasets.base import DATASET_PROVIDERS, CustomDatasetConfig, DatasetBuildContext
+from megatron.training.datasets.base import (
+    DATASET_PROVIDERS,
+    CustomDatasetConfig,
+    DatasetBuildContext,
+    get_dataset_provider,
+)
 
 
 def is_dataset_built_on_rank_explicit(
@@ -79,7 +84,7 @@ def build_gpt_datasets(
     data_config: Any = None,
     built_on_rank: Optional[Callable[..., bool]] = None,
 ):
-    """Build the train, validation and test datasets from ``cfg.data``.
+    """Build GPT-family datasets from ``cfg.data`` with the blended dataset builder.
 
     Args:
         train_val_test_num_samples: the number of samples for the train, validation and test
@@ -98,16 +103,6 @@ def build_gpt_datasets(
     if built_on_rank is None:
         built_on_rank = is_dataset_built_on_rank
 
-    if isinstance(data_config.dataset, CustomDatasetConfig):
-        from megatron.bridge.data.utils import get_dataset_provider
-
-        return call_dataset_provider(
-            train_val_test_num_samples,
-            vp_stage,
-            provider=get_dataset_provider(data_config.dataset),
-            data_config=data_config,
-            built_on_rank=built_on_rank,
-        )
     dataset_type, config, is_packed_sequence = data_config.builder_inputs()
 
     print_rank_0("> building train, validation, and test datasets for GPT ...")
@@ -149,8 +144,6 @@ def bind_recipe_dataset_provider(provider, selected_type, data_config, forward_s
     dataset = data_config.dataset
     if type(dataset) is not selected_type:
         if isinstance(dataset, CustomDatasetConfig):
-            from megatron.bridge.data.utils import get_dataset_provider
-
             provider = get_dataset_provider(dataset)
         else:
             provider = build_gpt_datasets
@@ -183,6 +176,13 @@ def call_dataset_provider(
         requires_fixed_sequence_length = (
             (transformer.pipeline_model_parallel_size > 1 and not transformer.variable_seq_lengths)
             or transformer.expert_model_parallel_size > 1
+            # TP is the innermost axis in both layouts. An expert TP group that
+            # does not fit within one attention TP group spans dataset readers.
+            or (
+                transformer.num_moe_experts is not None
+                and transformer.tensor_model_parallel_size % transformer.expert_tensor_parallel_size
+                != 0
+            )
             or transformer.cuda_graph_impl != "none"
         )
     # Source materialization contains collectives: every rank must enter the builder.

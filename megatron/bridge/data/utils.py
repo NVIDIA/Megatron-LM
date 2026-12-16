@@ -14,7 +14,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable
 
 from megatron.bridge.data.builders.direct_hf_sft import (
     DirectHFSFTDatasetConfig,
@@ -43,6 +42,7 @@ from megatron.core.datasets.gpt_fim_dataset import GPTFIMDataset, GPTFIMDatasetC
 from megatron.core.pipeline_parallel.utils import is_pp_first_stage, is_pp_last_stage
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.training.datasets.base import DATASET_PROVIDERS
+from megatron.training.datasets.base import get_dataset_provider as get_dataset_provider
 from megatron.training.utils import print_rank_0
 
 
@@ -114,11 +114,3 @@ DATASET_PROVIDERS.update(
         MockGPTSFTDatasetConfig: mock_gpt_sft_train_valid_test_datasets_provider,
     }
 )
-
-
-def get_dataset_provider(dataset_config: object) -> Callable:
-    """Return the provider for the nearest registered class in the config's MRO."""
-    for cls in type(dataset_config).__mro__:
-        if cls in DATASET_PROVIDERS:
-            return DATASET_PROVIDERS[cls]
-    raise KeyError(type(dataset_config))

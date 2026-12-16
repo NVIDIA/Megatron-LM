@@ -24,7 +24,7 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.utils import attention_mask_func
 from megatron.training.config import DataConfig, DataloaderConfig
 from megatron.training.datasets import data_samplers
-from megatron.training.datasets.providers import build_gpt_datasets
+from megatron.training.datasets.providers import call_dataset_provider
 
 
 @pytest.mark.parametrize(
@@ -198,8 +198,11 @@ def direct_hf_data(tmp_path, monkeypatch, run_config):
     monkeypatch.setattr(data_samplers.mpu, "get_data_parallel_world_size", lambda: 1)
 
     def build(counts, *, built=True):
-        datasets = build_gpt_datasets(
-            counts, data_config=data, built_on_rank=lambda **kwargs: built
+        datasets = call_dataset_provider(
+            counts,
+            data_config=data,
+            built_on_rank=lambda **kwargs: built,
+            provider=get_dataset_provider(data.dataset),
         )
         for dataset in datasets:
             if dataset is not None:
@@ -207,6 +210,22 @@ def direct_hf_data(tmp_path, monkeypatch, run_config):
         return datasets
 
     return data, build
+
+
+@pytest.fixture
+def tokenized_direct_hf_data(direct_hf_data, monkeypatch):
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(models.WordLevel({"[UNK]": 0, "answer": 1}, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", pad_token="[UNK]", eos_token="[EOS]"
+    )
+    monkeypatch.setattr("megatron.training.global_vars.get_tokenizer", lambda: tokenizer)
+    data, _ = direct_hf_data
+    data.dataset.seq_length = 4096
+    return data
 
 
 @pytest.mark.parametrize(
@@ -222,29 +241,28 @@ def direct_hf_data(tmp_path, monkeypatch, run_config):
     ],
 )
 def test_direct_hf_batch_width(
-    direct_hf_data, run_config, monkeypatch, vlm, pp, variable_pp, ep, fixed, graphs, expected
+    tokenized_direct_hf_data,
+    run_config,
+    monkeypatch,
+    vlm,
+    pp,
+    variable_pp,
+    ep,
+    fixed,
+    graphs,
+    expected,
 ):
-    from tokenizers import Tokenizer, models, pre_tokenizers
-    from transformers import PreTrainedTokenizerFast
-
     from megatron.training.datasets import providers
     from megatron.training.forward_steps import llm_step, vlm_step
 
-    data, _ = direct_hf_data
+    data = tokenized_direct_hf_data
     config = data.dataset
-    config.seq_length = 4096
     config.pad_to_max_length = fixed
     transformer = run_config.model.transformer
     transformer.variable_seq_lengths = variable_pp
     transformer.pipeline_model_parallel_size = pp
     transformer.expert_model_parallel_size = ep
     transformer.cuda_graph_impl = graphs
-    backend = Tokenizer(models.WordLevel({"[UNK]": 0, "answer": 1}, unk_token="[UNK]"))
-    backend.pre_tokenizer = pre_tokenizers.Whitespace()
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=backend, unk_token="[UNK]", pad_token="[UNK]", eos_token="[EOS]"
-    )
-    monkeypatch.setattr("megatron.training.global_vars.get_tokenizer", lambda: tokenizer)
     monkeypatch.setattr(providers.mpu, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(providers, "is_dataset_built_on_rank", lambda **kw: True)
 
@@ -260,6 +278,50 @@ def test_direct_hf_batch_width(
             batch["tokens"].shape == batch["labels"].shape == batch["loss_mask"].shape == (4, width)
         )
     assert config.pad_to_max_length == fixed
+
+
+@pytest.mark.parametrize("tp,expected_width", [(1, 4096), (2, 128)])
+def test_direct_hf_expert_tp_batch_width(tokenized_direct_hf_data, run_config, tp, expected_width):
+    from megatron.core import parallel_state as mpu
+    from megatron.training.datasets.providers import bind_recipe_dataset_provider
+    from megatron.training.forward_steps import vlm_step
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size % 2:
+        pytest.skip("requires a two-rank expert tensor-parallel group")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=tp, expert_tensor_parallel_size=2)
+    try:
+        data = tokenized_direct_hf_data
+        transformer = run_config.model.transformer
+        transformer.tensor_model_parallel_size = tp
+        transformer.expert_tensor_parallel_size = 2
+        transformer.num_moe_experts = 4
+        transformer.moe_token_dispatcher_type = "allgather"
+        provider = bind_recipe_dataset_provider(
+            get_dataset_provider(data.dataset), type(data.dataset), data, vlm_step.forward_step
+        )
+        train, _, _ = provider([4, 0, 0])
+        expert_group = mpu.get_expert_tensor_parallel_group()
+        iterator = None
+        if train is not None:
+            # At TP=1 the two readers would independently round to 128 and 256.
+            words = 1 if expert_group.rank() == 0 else 130
+            row = dict(train[0], completion=" ".join(["answer"] * words))
+            iterator = iter([train.collate_fn([row])])
+        batch = vlm_step.get_batch(
+            iterator,
+            pre_process=True,
+            post_process=True,
+            use_mtp=False,
+            tp_group=mpu.get_tensor_model_parallel_group(),
+        )
+        # Gather just the widths so a regression fails without hanging in the dispatcher.
+        width = torch.tensor([batch["input_ids"].shape[1]], device="cuda")
+        widths = torch.empty(2, dtype=width.dtype, device="cuda")
+        torch.distributed.all_gather_into_tensor(widths, width, group=expert_group)
+        assert widths.tolist() == [expected_width, expected_width]
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize("kind", [None, "single", "cyclic"])

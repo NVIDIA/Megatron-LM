@@ -209,7 +209,8 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(
     # The native provider must not discard an external loader on non-GPT loader ranks.
     from megatron.bridge.data.energon.hf_task_encoder import HFTaskEncoder
     from megatron.core.process_groups_config import ProcessGroupCollection
-    from megatron.training.datasets.providers import build_gpt_datasets
+    from megatron.training.datasets import providers
+    from megatron.training.datasets.base import get_dataset_provider
 
     monkeypatch.setattr(
         config.task_encoder,
@@ -227,14 +228,15 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(
         lambda: SimpleNamespace(train=SimpleNamespace(micro_batch_size=1)),
     )
     monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
-    external, valid, test = build_gpt_datasets(
-        [1, 0, 0], data_config=data, built_on_rank=lambda **kwargs: False
+    external, valid, test = providers.call_dataset_provider(
+        [1, 0, 0],
+        provider=get_dataset_provider(config),
+        data_config=data,
+        built_on_rank=lambda **kwargs: False,
     )
     assert (valid, test) == (None, None)
     assert next(iter(external))["input_ids"].tolist() == [[0, 1, 2, 3]]
     # VLM consumers receive a batch by broadcast on the other TP ranks.
-    from megatron.bridge.data.utils import get_dataset_provider
-    from megatron.training.datasets import providers
     from megatron.training.forward_steps.vlm_step import forward_step
 
     provider = providers.bind_recipe_dataset_provider(
