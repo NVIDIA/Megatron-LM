@@ -924,11 +924,8 @@ class InferenceConfig:
     only when model weights are guaranteed not to change across those boundaries.
     """
 
-    inference_shortcut_moe_schedule: Literal["main_stream", "unconstrained", "ordered"] = (
-        "main_stream"
-    )
-    """Experimental Shortcut MoE inference schedule. Unconstrained allows TP and EP
-    collectives to run concurrently and is intended only for comparison."""
+    inference_shortcut_moe_schedule: Literal["main_stream", "ordered"] = "main_stream"
+    """Order TP and EP collectives across streams for eligible BF16 GDP layers at TP > 1."""
 
     inference_shortcut_moe_overlap: bool = False
     """Overlap routed Shortcut MoE work with the ordinary predecessor forward."""
@@ -965,8 +962,7 @@ class InferenceConfig:
             )
         if model_config.context_parallel_size != 1:
             raise ValueError("inference_shortcut_moe_overlap requires CP=1")
-        # TP > 1 is safe because every TP-group collective stays on the main stream: see
-        # ShortcutMoEBlock._forward_inference_overlap. These checks keep it that way.
+        # TP > 1 uses sequence-parallel projections with explicit collective ordering.
         if model_config.tensor_model_parallel_size > 1 and not model_config.sequence_parallel:
             raise ValueError("inference_shortcut_moe_overlap with TP>1 requires sequence_parallel")
         if model_config.moe_shared_expert_overlap:

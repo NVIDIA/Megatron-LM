@@ -22,7 +22,6 @@ from megatron.core.fp8_utils import get_fp8_recipe
 from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl
-from megatron.core.inference.shortcut_moe_order import run_tp_collective
 from megatron.core.ops.collectives.ordered_reduce import use_ordered_tp_reduce
 from megatron.core.tensor_parallel.mappings import (
     copy_to_tensor_model_parallel_region,
@@ -645,10 +644,8 @@ class FusedSharedExpertMLP(SharedExpertMLP):
     def _fused_grouped_swiglu_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Run the fused shared expert MLP with the same TP comms as the dense MLP path."""
         if self.config.sequence_parallel:
-            fc1_input = run_tp_collective(
-                gather_from_sequence_parallel_region,
-                hidden_states,
-                tensor_parallel_output_grad=True,
+            fc1_input = gather_from_sequence_parallel_region(
+                hidden_states, tensor_parallel_output_grad=True
             )
         else:
             fc1_input = copy_to_tensor_model_parallel_region(hidden_states)
@@ -656,8 +653,7 @@ class FusedSharedExpertMLP(SharedExpertMLP):
         fc2_output = self._fused_grouped_swiglu_no_comm(fc1_input)
 
         if self.config.sequence_parallel:
-            output = run_tp_collective(
-                reduce_scatter_to_sequence_parallel_region,
+            output = reduce_scatter_to_sequence_parallel_region(
                 fc2_output,
                 group=self.tp_group,
                 ordered=use_ordered_tp_reduce(self.tp_group, fc2_output.dtype),

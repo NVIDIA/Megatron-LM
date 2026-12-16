@@ -1932,10 +1932,10 @@ def _add_inference_args(parser):
 
     group.add_argument(
         '--inference-shortcut-moe-schedule',
-        choices=('main_stream', 'ordered', 'unconstrained'),
+        choices=('main_stream', 'ordered'),
         default='main_stream',
-        help='Experimental schedule for --inference-shortcut-moe-overlap. '
-        'Unconstrained may run TP and EP collectives concurrently.',
+        help='Schedule for --inference-shortcut-moe-overlap. '
+        'Ordered applies to eligible BF16 GDP layers at TP > 1.',
     )
 
     group.add_argument('--inference-batch-times-seqlen-threshold',

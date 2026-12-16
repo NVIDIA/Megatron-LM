@@ -17,19 +17,16 @@ device-memory pressure from enabling Shortcut-MoE.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Sequence
 
 import torch
 
 from megatron.core.extensions.transformer_engine import TENorm
-from megatron.core.inference.shortcut_moe_order import ShortcutMoECollectiveOrder
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
-from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutput
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
@@ -474,6 +471,98 @@ class ShortcutMoEBlock(MegatronModule):
         )
         return hidden_states
 
+    def _forward_ordered_gdp_overlap(
+        self,
+        hidden_states,
+        route_input,
+        route_probs,
+        *,
+        mixer,
+        inference_context,
+        attention_mask,
+        rotary_pos_emb,
+        sequence_len_offset,
+        packed_seq_params,
+        padding_mask,
+        quant_context_factory,
+    ):
+        """Order TP input projection, EP dispatch, remaining TP, and EP combine."""
+        main_stream = torch.cuda.current_stream()
+        mixer_stream = self._get_moe_overlap_stream()
+        if self.dispatch_done_event is None:
+            self.dispatch_done_event = torch.cuda.Event()
+        dispatch_done = self.dispatch_done_event
+        dispatched = None
+        moe = self.moe_layer.mlp
+
+        def dispatch_after_input_projection(_module, _args, _output):
+            nonlocal dispatched
+            if dispatched is not None:
+                raise RuntimeError("Ordered Shortcut MoE expects one GDP input projection")
+            with torch.cuda.stream(main_stream):
+                # Wait for the input gather and GEMM. Later GDP compute on the
+                # mixer stream can run alongside dispatch.
+                main_stream.wait_stream(mixer_stream)
+                with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+                    dispatched = moe.dispatch(route_input, route_probs)
+                dispatch_done.record(main_stream)
+
+        def wait_before_output_projection(_module, _args):
+            if dispatched is None:
+                raise RuntimeError("Ordered Shortcut MoE needs dispatch before GDP output")
+            # GDP's output projection is the next TP collective. Shared-expert TP
+            # work follows it on the same stream.
+            mixer_stream.wait_event(dispatch_done)
+
+        # Fork after routing. The forward holds the input and mixer outputs
+        # through the join. The next fork follows their main-stream consumers.
+        self.route_ready_event.record(main_stream)
+        mixer_stream.wait_event(self.route_ready_event)
+        with torch.cuda.stream(mixer_stream):
+            # These hooks enqueue device waits during eager execution and graph
+            # capture. They are removed when this mixer forward exits.
+            with (
+                mixer.in_proj.register_forward_hook(dispatch_after_input_projection),
+                mixer.out_proj.register_forward_pre_hook(wait_before_output_projection),
+                quant_context_factory(self.compute_layer.config, self.attn_layer_idx),
+            ):
+                compute_output = self._forward_compute_atomic(
+                    hidden_states,
+                    attention_mask=attention_mask,
+                    inference_context=inference_context,
+                    rotary_pos_emb=rotary_pos_emb,
+                    sequence_len_offset=sequence_len_offset,
+                    packed_seq_params=packed_seq_params,
+                    padding_mask=padding_mask,
+                )
+            if dispatched is None:
+                raise RuntimeError("Ordered Shortcut MoE did not reach the GDP input projection")
+            with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+                shared_expert_output, moe_unflatten_mbs, residual, mlp_state = (
+                    self._moe_shared_experts(
+                        hidden_states=compute_output,
+                        padding_mask=padding_mask,
+                        packed_seq_params=packed_seq_params,
+                        recompute_context=None,
+                    )
+                )
+
+        with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+            routed_output, _ = moe.routed_experts_compute(*dispatched)
+            # The routed GEMMs can overlap the mixer stream. Join its TP work
+            # before starting EP combine and merging the two branch outputs.
+            main_stream.wait_stream(mixer_stream)
+            combined_output = moe.combine(routed_output)
+            return self._postprocess(
+                residual=residual,
+                combined_output=combined_output,
+                shared_expert_output=shared_expert_output,
+                mlp_state=mlp_state,
+                packed_seq_params=packed_seq_params,
+                moe_unflatten_mbs=moe_unflatten_mbs,
+                recompute_context=None,
+            )
+
     def _forward_inference_overlap(
         self,
         hidden_states,
@@ -488,9 +577,9 @@ class ShortcutMoEBlock(MegatronModule):
         attn_recompute_context,
         moe_recompute_context,
     ):
-        """Run the routed experts on a side stream while the mixer runs on the main stream.
+        """Run Shortcut MoE overlap with the default or ordered GDP stream schedule.
 
-        In the default schedule, every collective stays on the main stream, in the same program order on every rank:
+        By default, every collective stays on the main stream, in the same program order on every rank:
         the predecessor's and the shared expert's TP / sequence-parallel collectives, and the
         NVLS dispatcher's metadata exchange, AllGather-V and ReduceScatter-V. These kernels
         spin-wait on their peers, so if two streams could each have one in flight, two GPUs
@@ -519,27 +608,32 @@ class ShortcutMoEBlock(MegatronModule):
         if not isinstance(self.moe_layer.mlp.token_dispatcher, NVLSAllGatherVDispatcher):
             raise RuntimeError("Shortcut MoE inference overlap requires the active NVLS dispatcher")
 
-        main_stream = torch.cuda.current_stream()
-        shortcut_stream = self._get_moe_overlap_stream()
-        schedule = inference_context.config.inference_shortcut_moe_schedule
-        tp = get_pg_size(self.tp_group)
-        swap = (
-            schedule != "main_stream"
-            and not self.moe_layer.config.fp8
+        ordered_mixer = None
+        if (
+            getattr(inference_context.config, "inference_shortcut_moe_schedule", "main_stream")
+            == "ordered"
+            and get_pg_size(self.tp_group) > 1
+            and isinstance(self.compute_layer, MambaLayer)
             and not self.compute_layer.config.fp8
-            and isinstance(self.moe_layer.mlp.experts, InferenceGroupedMLP)
-        )
-        if swap and tp > 1:
-            from megatron.core.transformer.experimental_attention_variant.dsa_gqa import (
-                DSGroupedSelfAttention,
+            and not self.moe_layer.config.fp8
+        ):
+            from megatron.core.ssm.gated_delta_product import GatedDeltaProductMixer
+            from megatron.core.tensor_parallel.inference_layers import (
+                InferenceLayerNormColumnParallelLinear,
+                InferenceRowParallelLinear,
             )
 
-            swap = isinstance(
-                getattr(self.compute_layer, "mixer", None), SSMDynamicInferenceMixin
-            ) or isinstance(
-                getattr(self.compute_layer, "self_attention", None), DSGroupedSelfAttention
-            )
-        ordered = swap and tp > 1 and schedule == "ordered"
+            mixer = self.compute_layer.mixer
+            # The built-in dynamic GDP path issues its TP collectives in these projections.
+            if (
+                type(mixer) is GatedDeltaProductMixer
+                and type(mixer.in_proj) is InferenceLayerNormColumnParallelLinear
+                and type(mixer.out_proj) is InferenceRowParallelLinear
+            ):
+                ordered_mixer = mixer
+
+        main_stream = torch.cuda.current_stream()
+        shortcut_stream = self._get_moe_overlap_stream()
         with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
             shortcut_hidden = self._read_shortcut_hidden(shortcut_hidden, recompute_context=None)
             route_input, route_probs = self._moe_router_preprocess(
@@ -548,86 +642,59 @@ class ShortcutMoEBlock(MegatronModule):
                 packed_seq_params=packed_seq_params,
                 recompute_context=None,
             )
+            if ordered_mixer is None:
+                dispatched_input, dispatched_probs = self.moe_layer.mlp.dispatch(
+                    route_input, route_probs
+                )
 
-        def dispatch():
-            with torch.cuda.stream(main_stream):
-                with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
-                    return self.moe_layer.mlp.dispatch(route_input, route_probs)
+        if ordered_mixer is not None:
+            return self._forward_ordered_gdp_overlap(
+                hidden_states,
+                route_input,
+                route_probs,
+                mixer=ordered_mixer,
+                inference_context=inference_context,
+                attention_mask=attention_mask,
+                rotary_pos_emb=rotary_pos_emb,
+                sequence_len_offset=sequence_len_offset,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
+                quant_context_factory=quant_context_factory,
+            )
 
-        def compute_experts(dispatched_input, dispatched_probs):
+        # Fork after the dispatch: only the experts' local compute runs on the shortcut stream.
+        self.route_ready_event.record(main_stream)
+        shortcut_stream.wait_event(self.route_ready_event)
+        dispatched_input.record_stream(shortcut_stream)
+        dispatched_probs.record_stream(shortcut_stream)
+        with torch.cuda.stream(shortcut_stream):
             with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
                 routed_output, _ = self.moe_layer.mlp.routed_experts_compute(
                     dispatched_input, dispatched_probs
                 )
-                return routed_output
 
-        def compute_mixer_and_shared():
-            with quant_context_factory(self.compute_layer.config, self.attn_layer_idx):
-                compute_output = self._forward_compute_atomic(
-                    hidden_states,
-                    attention_mask=attention_mask,
-                    inference_context=inference_context,
-                    rotary_pos_emb=rotary_pos_emb,
-                    sequence_len_offset=sequence_len_offset,
-                    packed_seq_params=packed_seq_params,
-                    padding_mask=padding_mask,
-                )
-            with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
-                return self._moe_shared_experts(
-                    hidden_states=compute_output,
-                    padding_mask=padding_mask,
-                    packed_seq_params=packed_seq_params,
-                    recompute_context=None,
-                )
-
-        if swap:
-            # Keep pair input and mixer outputs alive through the join. The next fork
-            # follows the current main-stream consumers of shortcut-stream outputs.
-            self.route_ready_event.record(main_stream)
-            shortcut_stream.wait_event(self.route_ready_event)
-            if ordered:
-                if self.dispatch_done_event is None:
-                    self.dispatch_done_event = torch.cuda.Event()
-                order = ShortcutMoECollectiveOrder(
-                    main_stream, shortcut_stream, self.dispatch_done_event, dispatch
-                )
-            else:
-                order = None
-            with order or nullcontext(), torch.cuda.stream(shortcut_stream):
-                shared_expert_output, moe_unflatten_mbs, residual, mlp_state = (
-                    compute_mixer_and_shared()
-                )
-            if order is None:
-                dispatched = dispatch()
-            elif order.dispatched is None:
-                raise RuntimeError("Missing Shortcut MoE mixer input boundary")
-            else:
-                dispatched = order.dispatched
-
-            routed_output = compute_experts(*dispatched)
-            if ordered:
-                main_stream.wait_stream(shortcut_stream)
-            with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
-                combined_output = self.moe_layer.mlp.combine(routed_output)
-            if not ordered:
-                main_stream.wait_stream(shortcut_stream)
-        else:
-            dispatched_input, dispatched_probs = dispatch()
-            self.route_ready_event.record(main_stream)
-            shortcut_stream.wait_event(self.route_ready_event)
-            dispatched_input.record_stream(shortcut_stream)
-            dispatched_probs.record_stream(shortcut_stream)
-            with torch.cuda.stream(shortcut_stream):
-                routed_output = compute_experts(dispatched_input, dispatched_probs)
-            shared_expert_output, moe_unflatten_mbs, residual, mlp_state = (
-                compute_mixer_and_shared()
+        with quant_context_factory(self.compute_layer.config, self.attn_layer_idx):
+            compute_output = self._forward_compute_atomic(
+                hidden_states,
+                attention_mask=attention_mask,
+                inference_context=inference_context,
+                rotary_pos_emb=rotary_pos_emb,
+                sequence_len_offset=sequence_len_offset,
+                packed_seq_params=packed_seq_params,
+                padding_mask=padding_mask,
             )
-            main_stream.wait_stream(shortcut_stream)
-            routed_output.record_stream(main_stream)
-            with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
-                combined_output = self.moe_layer.mlp.combine(routed_output)
 
         with quant_context_factory(self.moe_layer.config, self.moe_layer_idx):
+            shared_expert_output, moe_unflatten_mbs, residual, mlp_state = self._moe_shared_experts(
+                hidden_states=compute_output,
+                padding_mask=padding_mask,
+                packed_seq_params=packed_seq_params,
+                recompute_context=None,
+            )
+            # Join the routed experts' compute back onto the main stream, then combine there.
+            main_stream.wait_stream(shortcut_stream)
+            routed_output.record_stream(main_stream)
+            combined_output = self.moe_layer.mlp.combine(routed_output)
             return self._postprocess(
                 residual=residual,
                 combined_output=combined_output,
