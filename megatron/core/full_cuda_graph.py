@@ -298,11 +298,8 @@ class StaticBufferLoader:
 
     @staticmethod
     def unwrap_inputs(inputs):
-        """Return the input dict of one microbatch, as __call__ accepts it."""
-        if isinstance(inputs, tuple) and isinstance(inputs[0], dict):
-            inputs = inputs[0]
-        assert isinstance(inputs, dict)
-        return inputs
+        """Return the input dict of one microbatch (see as_input_dict)."""
+        return StaticBufferLoader.as_input_dict(inputs)[0]
 
     @staticmethod
     def as_input_dict(inputs):
@@ -390,6 +387,47 @@ class StaticBufferLoader:
                 keys.append(key)
         return keys
 
+    @staticmethod
+    def _add_new_keys(static, inputs):
+        """Add to the static buffer dict of one microbatch the keys that are new in inputs.
+
+        A new tensor key gets a new CUDA tensor; other new keys get their value. Runs on the
+        current stream, before the staging stream waits for it. Returns True if it allocated.
+        """
+        allocated = False
+        for key, value in inputs.items():
+            if key not in static:
+                if isinstance(value, torch.Tensor):
+                    static[key] = torch.empty_like(value, device="cuda")
+                    allocated = True
+                else:
+                    static[key] = value
+        return allocated
+
+    @staticmethod
+    def _copy_into(stage, microbatch, inputs, rows=None):
+        """Copy the inputs of one microbatch into its static buffers, on the staging stream.
+
+        This is the one copy path of both __call__ and load_microbatches. A new microbatch gets
+        new static buffers (copies of its tensors); an existing one is overwritten in place.
+        rows maps the keys that load_microbatches copies for all microbatches at once to their
+        static buffers (the rows of the stacked tensor); this call skips those keys.
+        """
+        rows = rows or {}
+        buffers = StaticBufferLoader.static_buffers[stage]
+        if microbatch == len(buffers):
+            buffers.append(
+                {
+                    key: rows[key] if key in rows else copy_tensors_in_struct(value)
+                    for key, value in inputs.items()
+                }
+            )
+        else:
+            clone_tensors_in_struct(
+                buffers[microbatch],
+                {key: value for key, value in inputs.items() if key not in rows},
+            )
+
     def load_microbatches(self, batches, stage):
         """Copy the inputs of all microbatches of one step into the static buffers.
 
@@ -413,7 +451,7 @@ class StaticBufferLoader:
             The static buffer dicts of the microbatches, in microbatch order.
         """
         assert stage in ['training', 'validation']
-        batches = [self.unwrap_inputs(inputs) for inputs in batches]
+        batches = [self.as_input_dict(inputs)[0] for inputs in batches]
         num_microbatches = len(batches)
         buffers = StaticBufferLoader.static_buffers[stage]
         consumed_event = StaticBufferLoader.consumed_event[stage]
@@ -454,15 +492,9 @@ class StaticBufferLoader:
                     and all(buffers[b].get(key) is rows[b] for b in range(num_microbatches))
                 ):
                     stack_keys.append(key)
-            # Same as the per-microbatch path: add the keys that are new in this step.
+            # As in __call__: add the keys that are new in this step.
             for inputs, static in zip(batches, buffers):
-                for key, value in inputs.items():
-                    if key not in static:
-                        if isinstance(value, torch.Tensor):
-                            static[key] = torch.empty_like(value, device="cuda")
-                            allocated = True
-                        else:
-                            static[key] = value
+                allocated = self._add_new_keys(static, inputs) or allocated
 
         host_keys = [key for key in stack_keys if batches[0][key].device.type == "cpu"]
         pinned = StaticBufferLoader.pinned_buffers[stage]
@@ -490,25 +522,10 @@ class StaticBufferLoader:
         else:
             self.stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.stream):
-            stack_key_set = set(stack_keys)
-            if first_call:
-                for b, inputs in enumerate(batches):
-                    buffers.append(
-                        {
-                            key: (
-                                stacked[key][1][b]
-                                if key in stack_key_set
-                                else copy_tensors_in_struct(value)
-                            )
-                            for key, value in inputs.items()
-                        }
-                    )
-            else:
-                for inputs, static in zip(batches, buffers):
-                    clone_tensors_in_struct(
-                        static,
-                        {key: value for key, value in inputs.items() if key not in stack_key_set},
-                    )
+            # The per-microbatch copies of __call__, without the stacked keys ...
+            for b, inputs in enumerate(batches):
+                self._copy_into(stage, b, inputs, {key: stacked[key][1][b] for key in stack_keys})
+            # ... which get one copy each for all microbatches.
             for key in stack_keys:
                 target = stacked[key][0][:num_microbatches]
                 if key in host_keys:
@@ -526,39 +543,26 @@ class StaticBufferLoader:
         return [static.copy() for static in buffers[:num_microbatches]]
 
     def __call__(self, inputs, stage, microbatch):
+        """Copy the inputs of one microbatch into its static buffers and return them.
+
+        inputs is a dict, a tuple whose first item is a dict, or a list or tuple of other items
+        (such as the batches of a DataLoader over a TensorDataset), which is returned in the
+        same form.
+        """
         assert stage in ['training', 'validation']
-        assert microbatch <= len(StaticBufferLoader.static_buffers[stage])
-        if isinstance(inputs, tuple) and isinstance(inputs[0], dict):
-            inputs = inputs[0]
-
-        assert isinstance(inputs, dict)
-        if microbatch == len(StaticBufferLoader.static_buffers[stage]):
+        buffers = StaticBufferLoader.static_buffers[stage]
+        assert microbatch <= len(buffers)
+        inputs, sequence_type = self.as_input_dict(inputs)
+        if microbatch == len(buffers) or self._add_new_keys(buffers[microbatch], inputs):
             StaticBufferLoader.input_storages[stage] = None
-            self.stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(self.stream):
-                StaticBufferLoader.static_buffers[stage].append(copy_tensors_in_struct(inputs))
-        else:
-
-            for k in inputs.keys():
-                if k not in StaticBufferLoader.static_buffers[stage][microbatch]:
-                    if isinstance(inputs[k], torch.Tensor):
-                        StaticBufferLoader.input_storages[stage] = None
-                        StaticBufferLoader.static_buffers[stage][microbatch][k] = torch.empty_like(
-                            inputs[k], device="cuda"
-                        )
-                    else:
-                        StaticBufferLoader.static_buffers[stage][microbatch][k] = inputs[k]
-
-            self.stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(self.stream):
-                clone_tensors_in_struct(
-                    StaticBufferLoader.static_buffers[stage][microbatch], inputs
-                )
+        self.stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self.stream):
+            self._copy_into(stage, microbatch, inputs)
         torch.cuda.current_stream().wait_stream(self.stream)
         # Pipeline batch preparation replaces fields that a stage does not consume
         # with None. Keep that per-call mutation out of the cache: CUDA graph replay
         # must continue updating the original tensor allocations on every iteration.
-        return StaticBufferLoader.static_buffers[stage][microbatch].copy()
+        return self.from_input_dict(buffers[microbatch].copy(), sequence_type)
 
 
 class FullCudaGraphWrapper:

@@ -733,9 +733,11 @@ def test_batched_input_staging_waits_for_results_that_view_inputs(mocker, result
         Utils.destroy_model_parallel()
 
 
+@pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
-def test_batched_input_staging_tensor_dataset_loaders(packed):
-    """The RL log-prob loaders yield lists of tensors; batched staging returns lists too."""
+def test_input_staging_tensor_dataset_loaders(packed, batched):
+    """The RL log-prob loaders yield lists of tensors. Staging accepts them with and without
+    batched_input_staging and returns lists too: the option changes speed, not what can run."""
     from torch.utils.data import DataLoader, TensorDataset
 
     _reset_static_buffers()
@@ -748,7 +750,7 @@ def test_batched_input_staging_tensor_dataset_loaders(packed):
         loader = DataLoader(TensorDataset(trajs, posids), batch_size=micro_batch_size)
     num_microbatches = num_rows // micro_batch_size // 2
     iterator = iter(loader)
-    wrapper = FullCudaGraphWrapper(lambda **_: None, batched_input_staging=True)
+    wrapper = FullCudaGraphWrapper(lambda **_: None, batched_input_staging=batched)
     for step in range(2):
         (chunk_data,) = wrapper.data_read(
             [iterator], [torch.nn.Identity()], False, num_microbatches
@@ -765,3 +767,21 @@ def test_batched_input_staging_tensor_dataset_loaders(packed):
                 b_trajs, b_posids = batch
                 assert torch.equal(b_trajs.cpu(), trajs[row : row + micro_batch_size])
                 assert torch.equal(b_posids.cpu(), posids[row : row + micro_batch_size])
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_static_loader_call_accepts_tensor_sequences(container):
+    """__call__ accepts a list or tuple of tensors, returns the same type, and reuses the
+    static buffers on the next call."""
+    _reset_static_buffers()
+    loader = StaticBufferLoader()
+    first = loader(container([torch.arange(4), torch.ones(2, 3)]), 'training', 0)
+    torch.cuda.synchronize()
+    assert type(first) is container and len(first) == 2
+    assert torch.equal(first[0].cpu(), torch.arange(4))
+    second = loader(container([torch.arange(4) + 10, torch.zeros(2, 3)]), 'training', 0)
+    torch.cuda.synchronize()
+    assert type(second) is container
+    assert second[0] is first[0] and second[1] is first[1]
+    assert torch.equal(second[0].cpu(), torch.arange(4) + 10)
+    assert torch.equal(second[1].cpu(), torch.zeros(2, 3))
