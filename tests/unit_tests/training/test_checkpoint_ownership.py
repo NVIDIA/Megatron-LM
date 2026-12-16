@@ -125,6 +125,15 @@ def test_a_sparse_namespace_keeps_the_field_defaults():
     assert aliased.save_optim is False and aliased.fully_parallel_save is False
 
 
+@pytest.mark.parametrize("name", ["save_optim", "save_rng", "load_optim", "load_rng"])
+def test_unset_no_alias_does_not_override_canonical_field(name):
+    args = Namespace(**{name: False, f"no_{name}": None})
+    assert getattr(checkpoint_config_from_args(args), name) is False
+
+    args = Namespace(**{name: True, f"no_{name}": False})
+    assert getattr(checkpoint_config_from_args(args), name) is True
+
+
 @pytest.mark.parametrize(
     "name, alias",
     [

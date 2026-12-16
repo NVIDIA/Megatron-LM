@@ -939,8 +939,9 @@ def checkpoint_config_from_args(args: Namespace) -> CheckpointConfig:
     """
     kwargs = _default_config_from_args(CheckpointConfig, args, return_instance=False)
     for name in ("save_optim", "save_rng", "load_optim", "load_rng"):
-        if hasattr(args, f"no_{name}"):
-            kwargs[name] = not getattr(args, f"no_{name}")
+        alias = getattr(args, f"no_{name}", None)
+        if alias is not None:
+            kwargs[name] = not alias
     for name in ("fully_parallel_save", "fully_parallel_load"):
         if hasattr(args, f"ckpt_{name}"):
             kwargs[name] = getattr(args, f"ckpt_{name}")
