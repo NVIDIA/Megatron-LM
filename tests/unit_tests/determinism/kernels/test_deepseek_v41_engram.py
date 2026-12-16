@@ -4,9 +4,11 @@
 
 ``deepseek_v41/modeling/engram.py`` reads hash-table rows with ``F.embedding`` on a single
 expert-parallel rank, and with ``index_select`` on the rank that owns the rows of a sharded
-table. Both backward passes add the gradients of repeated rows into the table. Shapes follow
-the released model: 256-wide rows, one table per (n-gram order, hash head) pair, and the
-lookups of 4096 tokens. The tables are small here, so most rows repeat many times.
+table. Both backward passes add the gradients of repeated rows into the table. In fixed-size
+messages a rank asks an owner for a row once, and its backward adds the gradients of all its
+requests for that row in FP32 with ``index_add_``. Shapes follow the released model: 256-wide
+rows, one table per (n-gram order, hash head) pair, and the lookups of 4096 tokens. The tables
+are small here, so most rows repeat many times.
 """
 
 import contextlib
@@ -93,6 +95,28 @@ def test_engram_shard_serving_replay():
             what="DeepSeek-V4.1 Engram shard serving",
         )
     assert set(grads) == {f"in.{name}" for name in weights}
+
+
+def test_engram_fixed_size_message_rows_replay():
+    """Rows picked out of the returned blocks, each slot read by about four requests."""
+    seeded()
+    slots = len(TABLE_SIZES) * 1024
+    returned = torch.randn(slots, DIM, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    picks = torch.randint(0, slots, (CONTENTION_TOKENS, len(TABLE_SIZES)), device="cuda")
+
+    with _deterministic_mode():
+        _, grads = assert_replays_bit_exact(
+            lambda returned: engram._PickRows.apply(returned, picks),
+            {"returned": returned},
+            grad_outputs={
+                "out": torch.randn(
+                    CONTENTION_TOKENS, len(TABLE_SIZES), DIM, device="cuda", dtype=torch.bfloat16
+                )
+            },
+            contention=True,
+            what="DeepSeek-V4.1 Engram rows of fixed-size messages",
+        )
+    assert set(grads) == {"in.returned"}
 
 
 def _serve(

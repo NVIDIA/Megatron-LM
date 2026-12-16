@@ -1563,10 +1563,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         kind="torch-op",
         notes="Engram hash-table rows are read with F.embedding on a single expert-parallel rank "
         "and with index_select on the rank that owns the rows of a sharded table; both backward "
-        "passes add the gradients of repeated rows into the table. The replay covers the rows and "
-        "the table gradients under torch.use_deterministic_algorithms(True), as "
-        "--deterministic-mode sets it. bincount counts integer owner and table ids, and the "
-        "all_to_all exchange moves rows and row gradients without arithmetic.",
+        "passes add the gradients of repeated rows into the table. In fixed-size messages (used "
+        "in a full-iteration CUDA graph) a rank asks an owner for a row once and adds the "
+        "gradients of its requests for that row in FP32 with index_add_. The replay covers the "
+        "rows, the table gradients and that sum under torch.use_deterministic_algorithms(True), "
+        "as --deterministic-mode sets it. bincount, sort and scatter only place integer owner, "
+        "table and row ids, and the all_to_all exchange moves rows and row gradients without "
+        "arithmetic. With gradient accumulation fusion the owner adds its table gradients "
+        "through Megatron Core's embedding function (entry fused_embedding_wgrad).",
     ),
     KernelEntry(
         name="deepseek_v41_sparse_attention_rows",
