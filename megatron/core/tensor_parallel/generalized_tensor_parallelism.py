@@ -2548,7 +2548,6 @@ class GTPShardedParam(torch.nn.Parameter):
                 if not self._rs_completion_recorded:
                     self._record_wgrad_ring_slots_ready()
                     self.rs_event.record()
-                self._rs_completion_recorded = False
                 self._wgrad_rs_handle = None
                 if finalize_grad:
                     cache = get_global_GTP_cache()
@@ -2714,11 +2713,10 @@ class GTPShardedParam(torch.nn.Parameter):
             outer_sync_event.record(outer_stream)
             rs_stream.wait_event(outer_sync_event)
             rs_ctx = torch.cuda.stream(rs_stream)
+            self._rs_completion_recorded = False
         else:
             rs_ctx = nullcontext()
 
-        if async_op:
-            self._rs_completion_recorded = False
         with rs_ctx:
             # Deferred FP32 sums still need their asynchronous Work lifecycle. Ordinary RS
             # always dispatches directly on the active stream (rs_stream when async, caller
