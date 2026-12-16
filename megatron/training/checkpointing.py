@@ -1984,7 +1984,12 @@ def generate_state_dict(
                 )
             )
         else:  # torch, torch_dcp, fsdp_dtensor
-            model_sd = model[i].state_dict_for_save_checkpoint()
+            # MFSDP v2 shards record their place in the full tensor as attributes, which
+            # detached copies drop.
+            keep_vars = (
+                ckpt_format == "fsdp_dtensor" and get_run_config().ddp.megatron_fsdp_version == 2
+            )
+            model_sd = model[i].state_dict_for_save_checkpoint(keep_vars=keep_vars)
 
         state_dict[key] = model_sd
 

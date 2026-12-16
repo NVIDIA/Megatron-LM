@@ -302,7 +302,7 @@ def test_checkpoint_roundtrip(
     directory = f"fsdp_dtensor_optimizer_{'bf16' if precision_aware else 'fp32'}_state"
     with TempNamedDir(tmp_path_dist_ckpt / directory, sync=True) as ckpt_dir:
         save_state_dict = {
-            "model": source_model.state_dict_for_save_checkpoint(),
+            "model": source_model.state_dict_for_save_checkpoint(keep_vars=True),
             "optimizer": source_optimizer.sharded_state_dict({}),
         }
         dcp.save(save_state_dict, checkpoint_id=ckpt_dir)
@@ -314,7 +314,7 @@ def test_checkpoint_roundtrip(
             _train_step(config, destination_model, destination_optimizer)
 
         load_state_dict = {
-            "model": destination_model.state_dict_for_save_checkpoint(),
+            "model": destination_model.state_dict_for_save_checkpoint(keep_vars=True),
             "optimizer": destination_optimizer.sharded_state_dict({}, is_loading=True),
         }
         # DCP writes into the exposed tensors in place, so the model weights and the
@@ -386,7 +386,7 @@ def test_tied_parameter_roundtrip(process_group_collection, tmp_path_dist_ckpt: 
     with TempNamedDir(tmp_path_dist_ckpt / "fsdp_dtensor_tied", sync=True) as ckpt_dir:
         optimizer_state_dict = source_optimizer.sharded_state_dict({})
         save_state_dict = {
-            "model": source_model.state_dict_for_save_checkpoint(),
+            "model": source_model.state_dict_for_save_checkpoint(keep_vars=True),
             "optimizer": optimizer_state_dict,
         }
 
@@ -409,7 +409,7 @@ def test_tied_parameter_roundtrip(process_group_collection, tmp_path_dist_ckpt: 
             _train_step(config, destination_model, destination_optimizer)
 
         load_state_dict = {
-            "model": destination_model.state_dict_for_save_checkpoint(),
+            "model": destination_model.state_dict_for_save_checkpoint(keep_vars=True),
             "optimizer": destination_optimizer.sharded_state_dict({}, is_loading=True),
         }
         dcp.load(load_state_dict, checkpoint_id=ckpt_dir)

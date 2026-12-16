@@ -561,7 +561,10 @@ def test_ep_fsdp_checkpoint_roundtrip(
             return losses
 
         def checkpoint_state(model, optimizer_state):
-            state = {"model": model.state_dict_for_save_checkpoint(), "optimizer": optimizer_state}
+            state = {
+                "model": model.state_dict_for_save_checkpoint(keep_vars=True),
+                "optimizer": optimizer_state,
+            }
             if model.config.gated_linear_unit:
                 state["model"], state["optimizer"] = handle_swiglu_in_state_dict(
                     model.module, state["model"], state["optimizer"]
@@ -581,7 +584,7 @@ def test_ep_fsdp_checkpoint_roundtrip(
                 checkpoint_id=path,
             )
             destination, destination_optimizer = build(seed=987)
-            raw_model_state = destination.state_dict_for_save_checkpoint()
+            raw_model_state = destination.state_dict_for_save_checkpoint(keep_vars=True)
             raw_optimizer_state = destination_optimizer.sharded_state_dict({}, is_loading=True)
             state = checkpoint_state(destination, raw_optimizer_state)
             dcp.load(state, checkpoint_id=path)
