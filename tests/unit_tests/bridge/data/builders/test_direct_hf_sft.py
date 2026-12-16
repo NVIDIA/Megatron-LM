@@ -4,13 +4,17 @@
 
 import json
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 from datasets import Dataset  # type: ignore[import-untyped]
 
-from megatron.bridge.data.builders.direct_hf_sft import DirectHFSFTDatasetConfig
+from megatron.bridge.data.builders.direct_hf_sft import (
+    DirectHFSFTDatasetBuilder,
+    DirectHFSFTDatasetConfig,
+)
 from megatron.bridge.data.sft_processing import PromptCompletionSFTPreprocessingConfig
 from megatron.bridge.data.sources.hf import HFDatasetSourceConfig
 from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax
@@ -111,8 +115,9 @@ def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_k
         do_validation=False,
         do_test=False,
     )
-    train, _, _ = config.build_datasets(DatasetBuildContext(3, 0, 0, tokenizer=wrapper))
-    batch = config.collate_batch(train, [train[index] for index in range(3)])
+    context = DatasetBuildContext(3, 0, 0, tokenizer=wrapper)
+    train, _, _ = config.build_datasets(context)
+    batch = train.collate_fn([train[index] for index in range(3)])
     softmax = FusedScaleMaskSoftmax(
         input_in_fp16=False,
         input_in_bf16=False,
@@ -129,10 +134,13 @@ def test_direct_hf_chat_builder_preserves_selected_template(tmp_path, template_k
     expected_causal /= expected_causal.sum(dim=-1, keepdim=True)
     torch.testing.assert_close(probabilities, expected_causal.expand_as(probabilities))
     samples = [train[index] for index in range(3)]
-    standalone_mask = train.collate_fn(samples)["attention_mask"]
+    standalone, _, _ = DirectHFSFTDatasetBuilder(replace(config, pad_to_max_length=True)).build(
+        context
+    )
+    standalone_mask = standalone.collate_fn(samples)["attention_mask"]
     assert standalone_mask.dtype == torch.long and standalone_mask.shape == (3, 8)
     config.skip_getting_attention_mask_from_dataset = False
-    assert torch.equal(config.collate_batch(train, samples)["attention_mask"], standalone_mask)
+    assert torch.equal(train.collate_fn(samples)["attention_mask"], standalone_mask)
     raw = get_processor_tokenizer(wrapper)
     for index, row in enumerate(rows):
         expected = raw.apply_chat_template(
@@ -176,7 +184,9 @@ def direct_hf_data(tmp_path, monkeypatch, run_config):
         ),
         dataloader=DataloaderConfig(dataloader_type="cyclic", num_workers=0, pin_memory=False),
     )
-    data.bind_tokenizer(SimpleNamespace(pad_token_id=0))
+    monkeypatch.setattr(
+        "megatron.training.global_vars.get_tokenizer", lambda: SimpleNamespace(pad_token_id=0)
+    )
     run_config.data = data
     run_config.train.micro_batch_size = 1
     run_config.validation.eval_micro_batch_size = 1

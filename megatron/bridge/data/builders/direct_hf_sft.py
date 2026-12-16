@@ -29,7 +29,9 @@ from transformers import AutoProcessor, AutoTokenizer
 from megatron.bridge.data.base import (
     DatasetBuildContext,
     SFTDatasetConfig,
+    collate_native_sft,
     validate_declarative_mapping,
+    with_native_sft_collators,
 )
 from megatron.bridge.data.collators.sft import (
     text_chat_collate_fn,
@@ -120,16 +122,8 @@ class DirectHFSFTDatasetConfig(SFTDatasetConfig):
         self.check_native_packing()
         # Native TP receivers allocate the configured maximum width, not the
         # longest example in the current microbatch. Keep standalone builders unchanged.
-        return DirectHFSFTDatasetBuilder(replace(self, pad_to_max_length=True)).build(context)
-
-    def collate_batch(self, dataset: Any, samples: list) -> Any:
-        """Apply the same attention-mask selection as Bridge's GPT and VLM steps."""
-        batch = super().collate_batch(dataset, samples)
-        if self.skip_getting_attention_mask_from_dataset:
-            # HF's 2D padding mask is not a native causal attention mask.
-            # Mask-dependent VLM/custom recipes explicitly retain it with False.
-            batch["attention_mask"] = None
-        return batch
+        datasets = DirectHFSFTDatasetBuilder(replace(self, pad_to_max_length=True)).build(context)
+        return with_native_sft_collators(datasets, self, collate=_collate_native_direct_hf)
 
     def validate(self) -> None:
         """Validate declarative source and dataset settings."""
@@ -227,6 +221,14 @@ class DirectHFSFTDatasetConfig(SFTDatasetConfig):
             self.validation_source = self._resolved_split_source(self.validation_source)
         if self.test_source is not None:
             self.test_source = self._resolved_split_source(self.test_source)
+
+
+def _collate_native_direct_hf(collate_fn: Callable, config: DirectHFSFTDatasetConfig, samples: list):
+    batch = collate_native_sft(collate_fn, config, samples)
+    if config.skip_getting_attention_mask_from_dataset:
+        # HF's 2D padding mask is not a native causal attention mask.
+        batch["attention_mask"] = None
+    return batch
 
 
 def normalize_direct_hf_sft_processor(processor: Any) -> Any:

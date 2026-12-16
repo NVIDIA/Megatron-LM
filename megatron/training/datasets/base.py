@@ -6,7 +6,10 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from megatron.training.config.dataset_config import DataloaderConfig
 
 
 @dataclass(frozen=True)
@@ -19,7 +22,7 @@ class DatasetBuildContext:
     test_samples: int | None
     tokenizer: Any = None
     pg_collection: Any = None
-    dataloader: Any = None
+    dataloader: "DataloaderConfig | None" = None
     micro_batch_size: int | None = None
 
 
@@ -71,10 +74,6 @@ class CustomDatasetConfig(ABC):
         Called during run finalization before dataset.finalize(). Only adjust
         preparation settings; do not build data or rewrite existing artifacts.
         """
-
-    def collate_batch(self, dataset: Any, samples: list) -> Any:
-        """Collate using the dataset's runtime collator."""
-        return dataset.collate_fn(samples)
 
     @abstractmethod
     def build_datasets(self, context: DatasetBuildContext) -> tuple[Any, Any, Any]:

@@ -100,12 +100,12 @@ def build_gpt_datasets(
     from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
 
     if isinstance(data_config.dataset, CustomDatasetConfig):
-        if data_config._tokenizer is None:
-            raise RuntimeError("Bind the run tokenizer before building SFT datasets.")
+        from megatron.training.global_vars import get_tokenizer
+
         # Source materialization contains collectives: every rank must enter the builder.
         context = DatasetBuildContext(
             *train_val_test_num_samples,
-            tokenizer=data_config._tokenizer,
+            tokenizer=get_tokenizer(),
             pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             dataloader=data_config.dataloader,
             micro_batch_size=(

@@ -30,7 +30,7 @@ nothing here runs for them.
 
 CustomDatasetConfig implementations (including Bridge SFT datasets) use their own source builder and
 collator while sharing this same data section and native DataloaderConfig. Their runtime tokenizer
-is bound on this section, not serialized with the dataset. Loader compatibility is checked here;
+is supplied to their builder in the build context. Loader compatibility is checked here;
 model/data length and parallelism consistency are checked by the run container.
 """
 
@@ -264,8 +264,6 @@ class DataConfig:
     ``GPTFIMDataset``, ``SFTDataset``, ``MockSFTDataset``, ``VarlenDataset``, ``MockVarlenDataset``).
     Resolved at ``finalize()`` when unset. In YAML: ``{_target_: <module>.<class>, _call_: false}``."""
 
-    _tokenizer: Any = field(default=None, init=False, repr=False, compare=False)
-
     @staticmethod
     def upgrade_cfg_dict(section: dict) -> dict:
         """Upgrade a saved section before deserialization (``sanitize_dataclass_config`` hook).
@@ -367,16 +365,10 @@ class DataConfig:
         (the datasets built from this config share it by reference: build a new config for a
         differently configured run). Nothing happens for a loader-only section.
         """
-        if self.dataset is None:
+        if self.dataset is None or isinstance(self.dataset, CustomDatasetConfig):
             return
         if tokenizer is None:
             raise ValueError("bind_tokenizer() needs a tokenizer.")
-        if isinstance(self.dataset, CustomDatasetConfig):
-            if self._tokenizer is not None and self._tokenizer is not tokenizer:
-                raise RuntimeError("cfg.data is already bound to another tokenizer.")
-            self._tokenizer = tokenizer
-            self.dataset.validate()
-            return
         if self.dataset.tokenizer is None:
             self.dataset.tokenizer = tokenizer
         elif self.dataset.tokenizer is not tokenizer:

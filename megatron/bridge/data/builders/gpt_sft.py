@@ -35,6 +35,7 @@ from megatron.bridge.data.base import (
     DatasetBuildContext,
     SFTDatasetConfig,
     validate_declarative_mapping,
+    with_native_sft_collators,
 )
 from megatron.bridge.data.conversation_processing import get_processor_tokenizer
 from megatron.bridge.data.datasets.gpt_sft import (
@@ -312,7 +313,8 @@ class GPTSFTDatasetConfig(SFTDatasetConfig):
         counts = [context.train_samples, context.valid_samples, context.test_samples]
         if getattr(context.dataloader, "dataloader_type", None) == "cyclic":
             counts = [None if count is None or count > 0 else 0 for count in counts]
-        return tuple(GPTSFTDatasetBuilder(config, context.tokenizer).build(counts))
+        datasets = GPTSFTDatasetBuilder(config, context.tokenizer).build(counts)
+        return with_native_sft_collators(datasets, self)
 
     def validate(self) -> None:
         """Validate source selection and text-only SFT settings."""

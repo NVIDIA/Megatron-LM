@@ -337,7 +337,7 @@ def test_automatic_chat_packing_uses_split_local_template(tmp_path, monkeypatch,
                 row = pq.read_table(dataset._parquet_paths[0]).to_pylist()[0]
                 assert row["input_ids"] == expected_ids
                 assert row["loss_mask"][:2] == [1, 1]
-                batch = config.collate_batch(dataset, [dataset[0]])
+                batch = dataset.collate_fn([dataset[0]])
                 assert batch["tokens"][0, :2].tolist() == expected_ids[:2]
                 assert batch["labels"][0, :2].tolist() == expected_ids[1:]
             assert config.dataset_kwargs == original_options

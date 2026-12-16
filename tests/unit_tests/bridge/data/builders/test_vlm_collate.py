@@ -221,7 +221,7 @@ def test_energon_builder_accepts_explicit_collator_without_model_registration(
     )
     data.validate()
     data.finalize()
-    data.bind_tokenizer(object())
+    monkeypatch.setattr("megatron.training.global_vars.get_tokenizer", object)
     monkeypatch.setattr(
         "megatron.training.global_vars.get_run_config",
         lambda: SimpleNamespace(train=SimpleNamespace(micro_batch_size=1)),

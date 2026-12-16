@@ -18,7 +18,10 @@
 
 import math
 from abc import abstractmethod
+from collections.abc import Callable, Sequence
+from functools import partial
 from pathlib import Path
+from types import MethodType
 from typing import Any
 
 from megatron.training.datasets.base import CustomDatasetConfig, DatasetBuildContext
@@ -104,27 +107,45 @@ class SFTDatasetConfig(CustomDatasetConfig):
 
         self.check_native_packing()
         provider = get_dataset_provider(self)
-        return provider(
+        datasets = provider(
             [context.train_samples, context.valid_samples, context.test_samples],
             self,
             tokenizer=context.tokenizer,
             pg_collection=context.pg_collection,
         )
+        return with_native_sft_collators(datasets, self)
 
-    def collate_batch(self, dataset: Any, samples: list) -> Any:
-        """Keep Bridge metadata and expose the native GPT batch names and mask dtype."""
-        self.check_native_packing()
-        batch = dataset.collate_fn(samples)
-        if isinstance(batch, list):
-            # Global packing consumes converted per-sequence records, not raw source rows.
-            return batch
-        if batch.get("loss_mask") is not None:
-            batch["loss_mask"] = batch["loss_mask"].float()
-        if batch.get("cu_seqlens_q") is not None:
-            batch["cu_seqlens"] = batch["cu_seqlens_q"]
-            batch["cu_seqlens_padded"] = batch.get("cu_seqlens_q_padded")
-            batch["max_seqlen"] = batch["max_seqlen_q"].reshape(-1)
+
+def collate_native_sft(collate_fn: Callable, config: SFTDatasetConfig, samples: list) -> Any:
+    """Keep Bridge batch fields and supply the names and mask dtype used by MLM."""
+    config.check_native_packing()
+    batch = collate_fn(samples)
+    if isinstance(batch, list):
+        # The global packing scheduler consumes the per-sequence records directly.
         return batch
+    if batch.get("loss_mask") is not None:
+        batch["loss_mask"] = batch["loss_mask"].float()
+    if batch.get("cu_seqlens_q") is not None:
+        batch["cu_seqlens"] = batch["cu_seqlens_q"]
+        batch["cu_seqlens_padded"] = batch.get("cu_seqlens_q_padded")
+        batch["max_seqlen"] = batch["max_seqlen_q"].reshape(-1)
+    return batch
+
+
+def with_native_sft_collators(
+    datasets: Sequence, config: SFTDatasetConfig, *, collate: Callable = collate_native_sft
+) -> tuple:
+    """Configure the runtime SFT splits returned to the MLM dataloader."""
+    for dataset in datasets:
+        if dataset is None:
+            continue
+        collate_fn = dataset.collate_fn
+        if isinstance(collate_fn, MethodType):
+            # Spawned workers pickle bound methods by name. Bind the original
+            # function explicitly before replacing dataset.collate_fn.
+            collate_fn = partial(collate_fn.__func__, collate_fn.__self__)
+        dataset.collate_fn = partial(collate, collate_fn, config)
+    return tuple(datasets)
 
 
 class DatasetProvider(SFTDatasetConfig):

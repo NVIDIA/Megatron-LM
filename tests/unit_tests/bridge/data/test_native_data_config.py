@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from megatron.bridge.data.base import DatasetBuildContext
-from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig, build_gpt_sft_split
+from megatron.bridge.data.builders.gpt_sft import GPTSFTDatasetConfig
 from megatron.bridge.data.builders.mock_gpt_sft import MockGPTSFTDatasetConfig
 from megatron.bridge.data.iterator_utils import make_data_iterator_list
 from megatron.bridge.data.packing.parquet import write_packed_parquet
@@ -227,7 +227,7 @@ def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monke
     data = DataConfig(dataset=MockGPTSFTDatasetConfig(seq_length=16, vocab_size=128))
     data.validate()
     data.finalize()
-    data.bind_tokenizer(object())
+    monkeypatch.setattr("megatron.training.global_vars.get_tokenizer", object)
     monkeypatch.setattr(ProcessGroupCollection, "use_mpu_process_groups", lambda: None)
     train, valid, test = build_gpt_datasets(
         [8, 0, 0], data_config=data, built_on_rank=lambda **kwargs: True
@@ -240,6 +240,8 @@ def test_native_provider_builds_custom_dataset_without_indexed_gpt_builder(monke
 
 
 def test_packed_sft_native_microbatch_loader_resumes_exactly(tmp_path, monkeypatch):
+    from megatron.bridge.data.packing.config import PackedSequenceSpecs
+
     # Two documents per packed row; each row has distinct token IDs.
     path = tmp_path / "train.idx.parquet"
     rows = [
@@ -251,18 +253,22 @@ def test_packed_sft_native_microbatch_loader_resumes_exactly(tmp_path, monkeypat
         for i in range(12)
     ]
     write_packed_parquet(rows, path)
-    dataset = build_gpt_sft_split(
-        path,
-        tokenizer=SimpleNamespace(eos_id=0, eod=0, pad_id=0),
+    cfg = _sft_common()
+    cfg.data.dataset = GPTSFTDatasetConfig(
+        dataset_root=str(tmp_path),
         seq_length=16,
-        memmap_workers=1,
         seed=5678,
-        packed_sequence_size=16,
-        pad_seq_to_mult=1,
-        dataset_kwargs={"pad_to_max_length": True},
+        enable_offline_packing=True,
+        offline_packing_specs=PackedSequenceSpecs(
+            packed_sequence_size=16, packed_train_data_path=str(path), pad_seq_to_mult=1
+        ),
+        do_validation=False,
+        do_test=False,
+    )
+    dataset, _, _ = cfg.data.dataset.build_datasets(
+        DatasetBuildContext(len(rows), 0, 0, tokenizer=SimpleNamespace(eos_id=0, eod=0, pad_id=0))
     )
     dataset.split = Split.train
-    cfg = _sft_common()
     cfg.model = SimpleNamespace(
         transformer=SimpleNamespace(dynamic_context_parallel=False, sequence_packing_scheduler=None)
     )
@@ -452,7 +458,7 @@ def test_short_native_batches_broadcast_and_flatten(tmp_path, packed):
         )
         tokenizer = _TextChatTokenizer()
     dataset, _, _ = config.build_datasets(DatasetBuildContext(2, 0, 0, tokenizer=tokenizer))
-    batch = config.collate_batch(dataset, [dataset[0], dataset[1]])
+    batch = dataset.collate_fn([dataset[0], dataset[1]])
     assert batch["tokens"].shape == (mbs, width)
     keys = (
         "tokens",
@@ -643,7 +649,7 @@ def test_llm_step_gives_every_tp_rank_the_same_padded_pack(tmp_path):
     )
     tokenizer = SimpleNamespace(eos_id=0, eod=0, pad_id=0)
     dataset, _, _ = config.build_datasets(DatasetBuildContext(1, 0, 0, tokenizer=tokenizer))
-    collated = config.collate_batch(dataset, [dataset[0]])
+    collated = dataset.collate_fn([dataset[0]])
     assert collated["cu_seqlens"].tolist() == [[0, 7, 11, 11]]
     assert collated["cu_seqlens_padded"].tolist() == [[0, 8, 12, 16]]
     source_path = tmp_path / "batch.pt"
@@ -720,7 +726,7 @@ def test_supplied_offline_pack_loads_without_metadata(tmp_path, extension):
     assert config.offline_packing_specs.packed_metadata_path is None
     tokenizer = SimpleNamespace(eos_id=0, eod=0, pad_id=0)
     train, _, _ = config.build_datasets(DatasetBuildContext(1, 0, 0, tokenizer=tokenizer))
-    batch = config.collate_batch(train, [train[0]])
+    batch = train.collate_fn([train[0]])
     assert batch["tokens"].tolist() == [[1, 2, 3, 4] + [0] * 12]
     assert batch["labels"][0, :4].tolist() == [2, 3, 4, 5]
 

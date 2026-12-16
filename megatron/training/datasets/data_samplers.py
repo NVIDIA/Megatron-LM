@@ -116,9 +116,7 @@ def build_pretraining_data_loader(dataset, consumed_samples):
     # yields_unpacked_samples) and for the dynamic-CP and packing-scheduler paths. SFT samples
     # are packed but fixed-width and take the default collate. The model-owned half comes from
     # the model section.
-    if isinstance(cfg.data.dataset, CustomDatasetConfig):
-        extra_kwargs = {"collate_fn": partial(cfg.data.dataset.collate_batch, dataset)}
-    elif (
+    if not isinstance(cfg.data.dataset, CustomDatasetConfig) and (
         cfg.data.yields_unpacked_samples()
         or cfg.model.transformer.dynamic_context_parallel
         or cfg.model.transformer.sequence_packing_scheduler is not None
