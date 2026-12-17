@@ -1,6 +1,14 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+
+from torch import Tensor
+
+from megatron.core.context_parallel.module import prepare_module_cp_input
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.gdn_layer_config import GDNLayerConfig
+from megatron.core.ssm.kda_layer_config import KDALayerConfig
 from megatron.core.ssm.mamba_layer_config import MambaLayerConfig
 from megatron.core.ssm.mlp_layer_config import MLPLayerConfig
 from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
@@ -9,6 +17,7 @@ from megatron.core.transformer.experimental_attention_variant.dsv4_layer_config 
     CSALayerConfig,
 )
 from megatron.core.transformer.mla_layer_config import MLALayerConfig
+from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -18,6 +27,7 @@ class Symbols:
 
     MAMBA = "M"
     GDN = 'G'
+    KDA = 'K'
     ATTENTION = "*"
     DS_ATTENTION = "D"
     CSA = "C"  # DSv4 Compressed Sparse Attention (compress_ratio=4)
@@ -28,9 +38,15 @@ class Symbols:
     MOE = 'E'
     PIPE = '|'
     MTP_SEPARATOR = "/"
+    # Brackets mark layers that share one EP-overlap schedule entry, e.g. ``[M*E]``.
+    # See "Bracketed layer groups" in
+    # docs/user-guide/hybrid-model-migration.md.
+    GROUP_START = "["
+    GROUP_END = "]"
     LAYER_CONFIG_MAP = {
         MAMBA: MambaLayerConfig,
         GDN: GDNLayerConfig,
+        KDA: KDALayerConfig,
         ATTENTION: AttentionLayerConfig,
         DS_ATTENTION: DSALayerConfig,
         CSA: CSALayerConfig,
@@ -43,6 +59,12 @@ class Symbols:
     DSV4_COMPRESS_RATIO_MAP = {CSA: 4, HCA: 128, WINDOW: 0}
     MLA_ATTENTION = {MLA, DS_ATTENTION, CSA, HCA, WINDOW}
     ATTENTION_LAYER_CONFIGS = {AttentionLayerConfig, DSALayerConfig, CSALayerConfig, MLALayerConfig}
+    # Dynamic inference keeps these layers' state in the paged KV cache ...
+    KV_CACHE_LAYERS = {ATTENTION, DS_ATTENTION, MLA}
+    # ... and these layers' state in the per-request recurrent-state cache. MLP and MoE layers
+    # keep no inference state, and KDA and the DSv4 layers (CSA, HCA, WINDOW) do not support
+    # inference yet, so they get no cache space.
+    RECURRENT_STATE_LAYERS = {MAMBA, GDN}
 
     @classmethod
     def name_sorted_valid_layer_symbols(cls) -> list[str]:
@@ -112,6 +134,104 @@ def get_layer_symbol_from_config(layer_config: TransformerConfig) -> str:
         if type(layer_config) is config_type:
             return symbol
     raise ValueError(f"Unexpected hybrid layer config type: {type(layer_config).__name__}")
+
+
+def get_custom_layer_type(layer_config: object) -> type[MegatronModule] | None:
+    """Resolve a config's direct implementation reference without a registry or imports."""
+    if not isinstance(layer_config, TransformerConfig):
+        return None
+    layer_type = getattr(layer_config, "layer_type", None)
+    if layer_type is None:
+        return None
+    if not isinstance(layer_type, type) or not issubclass(layer_type, MegatronModule):
+        raise TypeError("layer_type must be a MegatronModule subclass.")
+    return layer_type
+
+
+def invoke_custom_layer(
+    layer: MegatronModule,
+    hidden_states: Tensor,
+    *,
+    attention_mask: Tensor | None = None,
+    rotary_pos_emb: Tensor | tuple[Tensor, Tensor] | None = None,
+    packed_seq_params: PackedSeqParams | None = None,
+    padding_mask: Tensor | None = None,
+    input_ids: Tensor | None = None,
+) -> Tensor:
+    """Apply the custom-layer calling convention in eager and recomputed execution.
+
+    ``input_ids`` is optional and may be None, including in HybridModel's MTP stacks.
+    Custom layers must handle missing IDs; token-dependent MTP execution is not supported.
+    """
+    # Compatibility boundary for external layers that declare a whole-module layout.
+    # Built-in branches use the same converter inside their residual read/write pair.
+    target_layout = (
+        getattr(layer, "cp_input_layout", None) or layer.config.linear_attention_cp_layout
+    )
+    hidden_states, packed_seq_params, reverse = prepare_module_cp_input(
+        layer,
+        hidden_states,
+        packed_seq_params,
+        target_layout=target_layout,
+        attention_mask=attention_mask,
+    )
+    if reverse is not None:
+        forward = replace(
+            reverse,
+            source_partition_mode=reverse.target_partition_mode,
+            target_partition_mode=reverse.source_partition_mode,
+        )
+        input_ids = forward.convert(input_ids, seq_dim=1)
+        padding_mask = (
+            ~forward.convert(~padding_mask, seq_dim=1) if padding_mask is not None else None
+        )
+        if packed_seq_params is None:
+            packed_seq_params = PackedSeqParams(qkv_format="sbhd", cp_partition_mode=target_layout)
+    output = layer(
+        hidden_states,
+        attention_mask=attention_mask,
+        rotary_pos_emb=rotary_pos_emb,
+        packed_seq_params=packed_seq_params,
+        padding_mask=padding_mask,
+        input_ids=input_ids,
+    )
+    if not isinstance(output, Tensor) or output.shape != hidden_states.shape:
+        raise ValueError("A custom hybrid layer must return a tensor with the input shape.")
+    return reverse.convert(output) if reverse is not None else output
+
+
+def validate_shared_rotary_config(
+    layer_configs: Sequence[TransformerConfig], kv_channels: int, position_embedding_type: str
+) -> None:
+    """Require standard attention layers to match the model's shared RoPE width.
+
+    MLA, DSA, and CSA construct their own rotary embeddings and are not constrained here.
+    """
+    if position_embedding_type not in ("rope", "yarn"):
+        return
+    for layer_config in layer_configs:
+        if type(layer_config) is AttentionLayerConfig and layer_config.kv_channels != kv_channels:
+            raise ValueError(
+                f"AttentionLayerConfig.kv_channels ({layer_config.kv_channels}) must match "
+                f"HybridModel config.kv_channels ({kv_channels}) when using "
+                f"position_embedding_type={position_embedding_type!r}: decoder and MTP "
+                "attention layers use the model's shared rotary embeddings."
+            )
+
+
+def get_attention_variant_loss_scale_func(
+    layer_configs: Sequence[TransformerConfig],
+) -> Callable[[Tensor], None] | None:
+    """Return the scheduler loss-scale hook required by the architecture's indexers."""
+    if any(
+        type(layer_config) in (DSALayerConfig, CSALayerConfig) for layer_config in layer_configs
+    ):
+        from megatron.core.transformer.experimental_attention_variant.dsa import (
+            DSAIndexerLossAutoScaler,
+        )
+
+        return DSAIndexerLossAutoScaler.set_loss_scale
+    return None
 
 
 def validate_tp_comm_overlap(

@@ -1,11 +1,15 @@
 # Copyright (c) 2025-2026, NVIDIA CORPORATION.  All rights reserved.
 
-from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_inference_stack_spec
+from megatron.core.models.hybrid.hybrid_layer_specs import (
+    hybrid_inference_stack_spec,
+    with_norm_backend,
+)
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.spec_utils import ModuleSpec, import_module
 from megatron.training import print_rank_0
 from megatron.training.arguments import core_transformer_config_from_args
+from megatron.training.global_vars import get_run_config
 from model_provider import count_parameters_in_layer
 
 
@@ -27,13 +31,15 @@ def hybrid_builder(args, pre_process, post_process, vp_stage=None, config=None, 
         hybrid_stack_spec = import_module(args.spec)
         if not isinstance(hybrid_stack_spec, ModuleSpec):
             raise TypeError("--spec must refer to a static ModuleSpec for HybridModel.")
+        hybrid_stack_spec = with_norm_backend(hybrid_stack_spec, config.rmsnorm_impl)
     else:
         raise ValueError("You must provide a valid hybrid layer spec via --spec")
 
+    cfg_container = get_run_config()
     model = HybridModel(
         config=config,
         hybrid_stack_spec=hybrid_stack_spec,
-        vocab_size=args.padded_vocab_size,
+        vocab_size=cfg_container.tokenizer.padded_vocab_size,
         max_sequence_length=args.max_position_embeddings,
         hybrid_layer_pattern=args.hybrid_layer_pattern,
         pre_process=pre_process,

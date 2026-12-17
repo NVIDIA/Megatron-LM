@@ -2,6 +2,7 @@
 """Local state plumbing through real Mamba schedules with a small deterministic mixer."""
 
 import copy
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -13,11 +14,11 @@ from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.ssm.mamba_layer import MambaLayer
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.transformer.residual_connection import ResidualBranchInput
-from megatron.core.transformer.wide_residual_config import WideResidualConfig
-from megatron.core.transformer.wide_residual_layer import (
+from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
     load_residual_state,
 )
+from megatron.core.transformer.wide_residual_config import WideResidualConfig
 
 
 class _Mixer(nn.Module):
@@ -53,6 +54,8 @@ def _layer(wide, fp32, dropout=0.0):
     nn.Module.__init__(layer)
     layer.config = SimpleNamespace(
         hidden_size=8,
+        global_cp_layout="zigzag",
+        linear_attention_cp_layout="zigzag",
         params_dtype=torch.bfloat16,
         fp32_residual_connection=fp32,
         bias_dropout_fusion=False,
@@ -66,6 +69,7 @@ def _layer(wide, fp32, dropout=0.0):
     layer.mamba_bda = get_bias_dropout_add
     layer.bias_dropout_add_exec_handler = torch.enable_grad
     if wide:
+        layer.fused = False
         layer.residual_read = StreamwiseSigmoidWideResidualConnection(
             layer.config, 1, "mamba", operation="read"
         )
@@ -293,7 +297,8 @@ class _RecordingContext:
         self.calls = []
 
     def checkpoint(self, function, *args):
-        self.calls.append(getattr(function, "__name__", type(function).__name__))
+        target = function.func if isinstance(function, partial) else function
+        self.calls.append(getattr(target, "__name__", type(target).__name__))
         return function(*args)
 
 
@@ -308,9 +313,9 @@ def test_replay_selection_stays_in_layer_binding(wide, is_block_end):
     layer._apply_mixer_update(layer.mixer(prepared.branch_input), prepared.state, active_context)
     assert len(context.calls) == (2 + (not is_block_end) if wide else 0)
     if wide:
-        assert context.calls[0] == "run_read"
+        assert context.calls[0] == "_compute_read"
         if not is_block_end:
-            assert context.calls[-1] == "run_write"
+            assert context.calls[-1] == "_compute_write"
 
 
 def test_wr_registration_and_legacy_load_are_unchanged():

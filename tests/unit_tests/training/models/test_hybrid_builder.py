@@ -1,14 +1,26 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
+from argparse import Namespace
 from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
 
+from megatron.core.extensions.transformer_engine import TENorm
+from megatron.core.models.hybrid import MTPSplit, PipelineSplit
+from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
+from megatron.core.ops.norm.liger_norm import LigerRMSNorm
 from megatron.core.transformer import ModuleSpec
+from megatron.core.transformer.attention_layer_config import AttentionLayerConfig
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
-from megatron.training.models.hybrid import HybridModelBuilder, HybridModelConfig
+from megatron.training.models.hybrid import (
+    HybridModelBuilder,
+    HybridModelConfig,
+    resolve_hybrid_stack_spec,
+)
+from megatron.training.models.transforms import ModelTransformConfig
+from megatron.training.utils.checkpoint_utils import read_run_config
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -25,6 +37,35 @@ def _make_hybrid_config(**kwargs):
     defaults = dict(transformer=_make_transformer(), vocab_size=32000)
     defaults.update(kwargs)
     return HybridModelConfig(**defaults)
+
+
+@pytest.mark.parametrize(
+    "modelopt",
+    [{"transformations": ModelTransformConfig()}, {"restore_modelopt_state": True}],
+    ids=["transformations", "restore_modelopt_state"],
+)
+def test_liger_rejects_modelopt_hybrid_specs(modelopt):
+    transformer = _make_transformer(
+        rmsnorm_impl="liger", normalization="RMSNorm", transformer_impl="transformer_engine"
+    )
+    with pytest.raises(ValueError, match="rmsnorm_impl='liger' is not supported by ModelOpt"):
+        resolve_hybrid_stack_spec(_make_hybrid_config(transformer=transformer, **modelopt))
+
+
+def test_rmsnorm_impl_chooses_the_resolved_spec_norms():
+    transformer = _make_transformer(
+        rmsnorm_impl="liger", normalization="RMSNorm", transformer_impl="transformer_engine"
+    )
+    spec = resolve_hybrid_stack_spec(_make_hybrid_config(transformer=transformer))
+    assert spec.submodules.final_norm is LigerRMSNorm
+    assert spec.submodules.moe_layer.submodules.pre_mlp_layernorm is LigerRMSNorm
+    # A configured spec gets the same norm backend, without changing the caller's spec.
+    custom = ModuleSpec(module=HybridStack, submodules=HybridStackSubmodules())
+    config = _make_hybrid_config(transformer=transformer, hybrid_stack_spec=custom)
+    assert resolve_hybrid_stack_spec(config).submodules.final_norm is LigerRMSNorm
+    assert custom.submodules.final_norm is TENorm
+    native = resolve_hybrid_stack_spec(_make_hybrid_config(hybrid_stack_spec=custom))
+    assert native is custom
 
 
 # =============================================================================
@@ -78,6 +119,48 @@ class TestHybridModelConfigInitialization:
     def test_hybrid_stack_spec_default_is_none(self):
         config = _make_hybrid_config()
         assert config.hybrid_stack_spec is None
+
+    @pytest.mark.parametrize("container_type", [list, tuple])
+    def test_config_list_is_saved_in_parent_run_config_metadata(
+        self, run_config, tmp_path, container_type
+    ):
+        transformer = _make_transformer()
+        transformer.is_hybrid_model = True
+        layer_config = AttentionLayerConfig.from_config(transformer)
+        other_layer_config = AttentionLayerConfig.from_config(transformer)
+        other_layer_config.attention_dropout = 0.25
+        source_config_list = container_type(
+            [layer_config, PipelineSplit, other_layer_config, MTPSplit, layer_config]
+        )
+        config = _make_hybrid_config(
+            transformer=transformer, hybrid_layer_config_list=source_config_list
+        )
+        run_config.model = config
+
+        serialized = run_config.to_dict()
+        assert serialized["model"]["transformer"]["is_hybrid_model"] is True
+
+        yaml_path = tmp_path / "run_config.yaml"
+        run_config.to_yaml(yaml_path)
+        saved = read_run_config(str(yaml_path))
+        for metadata in (serialized, saved):
+            layers = metadata["model"]["hybrid_layer_config_list"]
+            assert len(layers) == 5
+            for index in (0, 2, 4):
+                assert layers[index]["_target_"].endswith(".AttentionLayerConfig")
+                assert layers[index]["hidden_size"] == 128
+            assert layers[0]["attention_dropout"] == layer_config.attention_dropout
+            assert layers[2]["attention_dropout"] == 0.25
+            assert layers[4] == layers[0]
+            for index, marker in ((1, PipelineSplit), (3, MTPSplit)):
+                assert layers[index] == {
+                    "_target_": f"{marker.__module__}.{marker.__qualname__}",
+                    "_call_": False,
+                }
+        assert config.hybrid_layer_config_list is source_config_list
+        assert source_config_list[0] is layer_config
+        assert source_config_list[4] is layer_config
+        assert layer_config.mtp_num_layers is None
 
 
 class TestHybridModelConfigGetAttr:
@@ -216,12 +299,29 @@ class TestHybridModelBuilderBuildModel:
     @patch("megatron.training.models.hybrid.is_pp_first_stage", return_value=True)
     @patch("megatron.training.models.hybrid.HybridModel")
     def test_spec_none_uses_default_te_spec(self, mock_model, *_):
-        # Default config: hybrid_stack_spec=None, restore_modelopt_state=False,
-        # transformer_impl != "inference_optimized" → falls through to default TE spec.
+        # Default config: hybrid_stack_spec=None and transformer_impl !=
+        # "inference_optimized" → falls through to the default TE spec.
         with patch("megatron.training.models.hybrid.default_hybrid_stack_spec") as mock_default:
             self.builder.build_model(self.pg, pre_process=True, post_process=True)
         call_kwargs = mock_model.call_args.kwargs
         assert call_kwargs["hybrid_stack_spec"] is mock_default
+
+    @patch("megatron.training.models.hybrid.calculate_padded_vocab_size")
+    @patch("megatron.training.models.hybrid.is_pp_last_stage", return_value=True)
+    @patch("megatron.training.models.hybrid.is_pp_first_stage", return_value=True)
+    @patch("megatron.training.models.hybrid.HybridModel")
+    def test_transform_config_selects_modelopt_spec(self, mock_model, *_):
+        self.config.transformations = ModelTransformConfig(
+            default_te_spec=True, moe_grouped_gemm=False
+        )
+        with patch(
+            "megatron.training.models.hybrid.get_hybrid_stack_modelopt_spec"
+        ) as mock_modelopt:
+            self.builder.build_model(self.pg, pre_process=True, post_process=True)
+        mock_modelopt.assert_called_once_with(
+            remap_te_layernorm=False, use_default_te_spec=True, moe_grouped_gemm=False
+        )
+        assert mock_model.call_args.kwargs["hybrid_stack_spec"] is mock_modelopt.return_value
 
     @patch("megatron.training.models.hybrid.calculate_padded_vocab_size")
     @patch("megatron.training.models.hybrid.is_pp_last_stage", return_value=True)
@@ -288,6 +388,16 @@ class TestHybridModelBuilderBuildModel:
         call_kwargs = mock_model.call_args.kwargs
         assert call_kwargs["hybrid_stack_spec"] is mock_inf
         mock_modelopt.assert_not_called()
+
+    @patch("megatron.training.models.hybrid.calculate_padded_vocab_size")
+    @patch("megatron.training.models.hybrid.is_pp_last_stage", return_value=True)
+    @patch("megatron.training.models.hybrid.is_pp_first_stage", return_value=True)
+    @patch("megatron.training.models.hybrid.HybridModel")
+    def test_wide_residual_rejects_transform_config_spec(self, _mock_model, *_):
+        self.config.transformer.wide_residual = WideResidualConfig(num_streams=2)
+        self.config.transformations = ModelTransformConfig()
+        with pytest.raises(NotImplementedError, match="ModelOpt HybridStack"):
+            self.builder.build_model(self.pg, pre_process=True, post_process=True)
 
     @patch("megatron.training.models.hybrid.calculate_padded_vocab_size")
     @patch("megatron.training.models.hybrid.is_pp_last_stage", return_value=True)
@@ -382,6 +492,42 @@ class TestHybridModelBuilderBuildModel:
         assert kw["pg_collection"] is pg
         assert kw["vp_stage"] is None
 
+    @pytest.mark.parametrize("with_mtp", [False, True])
+    @patch("megatron.training.models.hybrid.HybridModel")
+    def test_config_list_is_forwarded_without_conversion(self, mock_model, with_mtp):
+        transformer = AttentionLayerConfig.from_config(_make_transformer())
+        source_config_list = [transformer, transformer]
+        if with_mtp:
+            source_config_list.extend([MTPSplit, transformer])
+        config = _make_hybrid_config(
+            transformer=transformer, hybrid_layer_config_list=source_config_list
+        )
+        expected_depth = 1 if with_mtp else None
+        normalized_transformer = type(transformer).from_config(transformer)
+        normalized_transformer.mtp_num_layers = expected_depth
+        mock_model.return_value.config = normalized_transformer
+
+        # An embedded builder can run alongside a different CLI-defined model.
+        cli_depth = None if with_mtp else 7
+        cli_args = Namespace(
+            mtp_num_layers=cli_depth, num_layers_per_virtual_pipeline_stage=1, is_hybrid_model=False
+        )
+        with patch("megatron.training.global_vars._GLOBAL_ARGS", cli_args):
+            model = HybridModelBuilder(config).build_model(
+                self.pg, pre_process=True, post_process=True
+            )
+
+        forwarded = mock_model.call_args.kwargs["hybrid_layer_config_list"]
+        assert forwarded is source_config_list
+        assert forwarded[0] is transformer
+        assert forwarded[1] is transformer
+        assert mock_model.call_args.kwargs["config"] is transformer
+        assert config.transformer is model.config is normalized_transformer
+        assert config.transformer.mtp_num_layers == expected_depth
+        assert transformer.mtp_num_layers is None
+        assert cli_args.mtp_num_layers == cli_depth
+        assert cli_args.is_hybrid_model is False
+
 
 class TestHybridModelBuilderBuildDistributedModels:
     """Tests for HybridModelBuilder.build_distributed_models() — delegation to unimodal helper, hook composition, and default kwargs."""
@@ -414,39 +560,25 @@ class TestHybridModelBuilderBuildDistributedModels:
 
         assert result is model_list
 
-    @patch("megatron.training.models.hybrid.compose_hooks")
     @patch("megatron.training.models.hybrid.unimodal_build_distributed_models")
-    def test_pre_wrap_hooks_composed_and_passed(self, mock_unimodal, mock_compose):
-        model_list = [Mock()]
-        mock_unimodal.return_value = model_list
-        composed_pre = Mock()
-        composed_post = Mock(return_value=None)
-        mock_compose.side_effect = [composed_pre, composed_post]
-
-        hook1 = Mock()
-        self.config.pre_wrap_hooks = [hook1]
+    def test_pre_wrap_hooks_composed_and_passed(self, mock_unimodal):
+        stages = [Mock()]
+        mock_unimodal.return_value = stages
+        hook = Mock(return_value=stages)
+        self.config.pre_wrap_hooks = [hook]
         self.builder.build_distributed_models(self.pg)
+        composed = mock_unimodal.call_args.args[10]
+        assert composed(stages) is stages
+        hook.assert_called_once_with(stages)
 
-        # First compose_hooks call must be with the pre_wrap_hooks list
-        assert mock_compose.call_args_list[0] == call([hook1])
-        # The composed pre-wrap hook is the 11th positional arg (index 10)
-        unimodal_args = mock_unimodal.call_args.args
-        assert unimodal_args[10] is composed_pre
-
-    @patch("megatron.training.models.hybrid.compose_hooks")
     @patch("megatron.training.models.hybrid.unimodal_build_distributed_models")
-    def test_post_wrap_hook_applied_to_results(self, mock_unimodal, mock_compose):
-        model_list = [Mock()]
-        wrapped_list = [Mock(), Mock()]
-        mock_unimodal.return_value = model_list
-        composed_pre = Mock()
-        composed_post = Mock(return_value=wrapped_list)
-        mock_compose.side_effect = [composed_pre, composed_post]
-
-        result = self.builder.build_distributed_models(self.pg)
-
-        composed_post.assert_called_once_with(model_list)
-        assert result is wrapped_list
+    def test_post_wrap_hook_applied_to_results(self, mock_unimodal):
+        stages, wrapped = [Mock()], [Mock(), Mock()]
+        mock_unimodal.return_value = stages
+        hook = Mock(return_value=wrapped)
+        self.config.post_wrap_hooks = [hook]
+        assert self.builder.build_distributed_models(self.pg) is wrapped
+        hook.assert_called_once_with(stages)
 
     @patch("megatron.training.models.hybrid.compose_hooks")
     @patch("megatron.training.models.hybrid.unimodal_build_distributed_models")

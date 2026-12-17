@@ -30,6 +30,7 @@ from megatron.training.arguments import core_transformer_config_from_args, parse
 from megatron.training.global_vars import (
     destroy_global_vars,
     get_args,
+    get_run_config,
     initialize_runtime_services,
     set_args,
     set_run_config,
@@ -63,6 +64,7 @@ def model_provider(
 ):
     model_parallel_cuda_manual_seed(_SEED)
     args = get_args()
+    cfg_container = get_run_config()
 
     config = core_transformer_config_from_args(args)
     use_te = args.transformer_impl == "transformer_engine"
@@ -76,7 +78,7 @@ def model_provider(
         transformer_layer_spec=layer_spec_fn(
             args.num_experts, args.moe_grouped_gemm, args.qk_layernorm
         ),
-        vocab_size=args.padded_vocab_size,
+        vocab_size=cfg_container.tokenizer.padded_vocab_size,
         max_sequence_length=args.max_position_embeddings,
         pre_process=pre_process,
         post_process=post_process,
@@ -85,6 +87,7 @@ def model_provider(
         share_embeddings_and_output_weights=not args.untie_embeddings_and_output_weights,
         position_embedding_type=args.position_embedding_type,
         rotary_percent=args.rotary_percent,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
     return model
 
@@ -222,6 +225,7 @@ class TestGPTModel:
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=tp, expert_model_parallel_size=ep
         )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         set_upcycling_args(ep, granularity, num_experts=2)
         # model_parallel_cuda_manual_seed(_SEED+1)
         model_cfg = gpt_config_from_args(args)
@@ -365,6 +369,7 @@ class TestGPTModel:
         Utils.initialize_model_parallel(
             tensor_model_parallel_size=tp, expert_model_parallel_size=ep
         )
+        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
         set_upcycling_args(ep, granularity)
         # model_parallel_cuda_manual_seed(_SEED+1)
         model_cfg = gpt_config_from_args(args)

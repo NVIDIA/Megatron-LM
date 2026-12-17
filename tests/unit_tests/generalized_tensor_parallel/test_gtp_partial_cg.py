@@ -6,6 +6,7 @@ This is the local-CUDA-graph counterpart of ``test_gtp_loss_correctness.py``. It
 execution with attention-only local CUDA graphs under the same GTP2 x DP2 topology, with and
 without cross-graph RS overlap. It verifies the complete loss trajectory and global gradient norm,
 including repeated replays of one backward.
+Validation between optimizer steps also checks separate forward-only graphs and resumed training.
 """
 
 import copy
@@ -16,8 +17,8 @@ import torch
 
 from megatron.core.tensor_parallel.gtp_api import (
     HAVE_GTP,
-    GTPChain,
     classify_gtp_remat_chains,
+    is_graphed_chain,
     wait_for_gtp_grad_reduction_on_current_stream,
 )
 
@@ -105,6 +106,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
             cuda_graph_impl="local" if partial_cg else "none",
             cuda_graph_modules=partial_cg_modules if partial_cg else [],
             cuda_graph_warmup_steps=2,
+            cuda_graph_capture_eval=partial_cg,
             **moe_options,
         )
 
@@ -191,29 +193,39 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         torch.manual_seed(seed + replica_rank)
         return torch.randn(sequence_length, batch_size, hidden, dtype=dtype, device="cuda")
 
+    def evaluate(layers, step, replica_rank):
+        layers.eval()
+        try:
+            with torch.no_grad():
+                return run_step(layers, make_replica_input(12000 + step, replica_rank)).item()
+        finally:
+            layers.train()
+
     def global_grad_norm(layers, grad_stats_group):
         """Mirror Megatron's GTP duplicate filtering and global L2-norm reduction."""
         grads = []
         for param in layers.parameters():
             if not param_is_not_gtp_duplicate(param):
                 continue
-            if isinstance(param, GTPShardedParam):
-                grad = param.main_grad
-            else:
-                grad = param.grad if param.grad is not None else param.main_grad
-            assert grad is not None
-            grads.append(grad)
+            grads.append(trained_grad(param))
         return float(get_grad_norm_fp32(grads, grad_stats_parallel_group=grad_stats_group))
 
-    def apply_sgd_step(layers, gtp_size):
+    def trained_grad(param):
+        """The gradient DDP would reduce for ``param``.
+
+        GTP params and params with fused wgrad accumulation keep the real gradient in main_grad;
+        their ``.grad`` is TE's uninitialized dummy (DDP discards it, see grad_added_to_main_grad).
+        The GTP reduce-scatter already returns the gtp mean, so main_grad is the full gradient.
+        """
+        if isinstance(param, GTPShardedParam) or param.grad_added_to_main_grad:
+            return param.main_grad
+        return param.grad if param.grad is not None else param.main_grad
+
+    def apply_sgd_step(layers):
         with torch.no_grad():
             for param in layers.parameters():
-                if isinstance(param, GTPShardedParam):
-                    param.data.sub_((learning_rate / gtp_size) * param.main_grad)
-                else:
-                    grad = param.grad if param.grad is not None else param.main_grad
-                    param.data.sub_(learning_rate * grad)
-                    param.grad = None
+                param.data.sub_(learning_rate * trained_grad(param))
+                param.grad = None
 
     # Eager reference: GTP2 x DP2.
     ps.destroy_model_parallel()
@@ -239,6 +251,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
 
     eager_losses = []
     eager_grad_norms = []
+    eager_eval_losses = []
     for step in range(steps):
         reset_grad_state(eager)
         x = make_replica_input(step * world_size, eager_dp_rank)
@@ -248,7 +261,9 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         loss.backward()
         wait_for_gtp_grad_reduction_on_current_stream()
         eager_grad_norms.append(global_grad_norm(eager, eager_gtp_group))
-        apply_sgd_step(eager, eager_gtp_group.size())
+        apply_sgd_step(eager)
+        if step in (0, steps // 2, steps - 1):
+            eager_eval_losses.append(evaluate(eager, step, eager_dp_rank))
 
     del eager, loss, x
     torch.cuda.synchronize()
@@ -282,7 +297,8 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
     gtp_params = [param for param in partial_cg.parameters() if isinstance(param, GTPShardedParam)]
     assert gtp_params, "GTP not active: no GTPShardedParam found"
     params_in_scope = get_latent_params(partial_cg) if latent_projection_case else gtp_params
-    assert all(param.chain_id == GTPChain.GRAPHED.value for param in params_in_scope)
+    assert params_in_scope
+    assert all(is_graphed_chain(param.chain_id) for param in params_in_scope)
     for name, param in partial_cg.named_parameters():
         param.data.copy_(saved_local_weights[name])
     # Production captures after DDP maps every parameter into a main-grad buffer and initializes
@@ -292,6 +308,7 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
 
     partial_cg_losses = []
     partial_cg_grad_norms = []
+    partial_cg_eval_losses = []
     try:
         # Record one eager backward, then replay the same input and weights. This isolates the
         # graph execution path: model state, GTP topology, and reduction order are unchanged.
@@ -309,7 +326,10 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
         create_cudagraphs()
         assert _CudagraphGlobalRecord.cudagraph_created
         managers = get_cudagraph_managers(partial_cg)
-        assert all(len(manager.cudagraph_runners) == 1 for manager in managers)
+        # Each manager has one training runner, followed by its forward-only validation runner.
+        assert all(
+            [r.training for r in manager.cudagraph_runners] == [True, False] for manager in managers
+        )
         runners = [manager.cudagraph_runners[0] for manager in managers]
         assert any(runner.gtp_remat for runner in runners)
 
@@ -356,7 +376,9 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
             loss.backward()
             wait_for_gtp_grad_reduction_on_current_stream()
             partial_cg_grad_norms.append(global_grad_norm(partial_cg, gtp_group))
-            apply_sgd_step(partial_cg, gtp_size)
+            apply_sgd_step(partial_cg)
+            if step in (0, steps // 2, steps - 1):
+                partial_cg_eval_losses.append(evaluate(partial_cg, step, dp_rank))
         del loss, x
     finally:
         torch.cuda.synchronize()
@@ -382,28 +404,22 @@ def _worker_gtp_partial_cg_correctness(rank, world_size, port, partial_cg_module
                 f"Step {step:2d}: eager={eager_loss:.6f}  partial_cg={partial_cg_loss:.6f}",
                 flush=True,
             )
-    # latent-proj case uses gradient_accumulation_fusion; suspected (unconfirmed) GEMM
-    # algorithm-selection variance compounds over 10 SGD steps into eager/graph drift that
-    # a busy shared process exposes but isolation doesn't.
-    traj_rtol = 2e-2 if latent_projection_case else 5e-3
-    traj_atol = 1e-4 if latent_projection_case else 1e-6
     torch.testing.assert_close(
-        torch.tensor(partial_cg_losses), torch.tensor(eager_losses), atol=traj_atol, rtol=traj_rtol
+        torch.tensor(partial_cg_losses), torch.tensor(eager_losses), atol=1e-6, rtol=5e-3
     )
     torch.testing.assert_close(
-        torch.tensor(partial_cg_grad_norms),
-        torch.tensor(eager_grad_norms),
-        atol=traj_atol,
-        rtol=traj_rtol,
+        torch.tensor(partial_cg_grad_norms), torch.tensor(eager_grad_norms), atol=1e-6, rtol=5e-3
+    )
+    torch.testing.assert_close(
+        torch.tensor(partial_cg_eval_losses), torch.tensor(eager_eval_losses), atol=1e-6, rtol=5e-3
     )
 
 
 class TestGTPPartialCGCorrectness:
-    @pytest.mark.flaky_in_dev
     @pytest.mark.parametrize(
         "partial_cg_modules,opt_in_modules",
         [
-            pytest.param(["attn"], [], id="attention"),
+            pytest.param(["attn"], [], id="attention", marks=pytest.mark.flaky_in_dev),
             pytest.param(["moe_router"], ["moe_latent_proj"], id="moe-router-latent-projections"),
         ],
     )
@@ -412,8 +428,9 @@ class TestGTPPartialCGCorrectness:
     ):
         """Local-CG loss trajectory and global grad norm must match eager execution.
 
-        Flaky under a busy shared process (eager/replay drift or a rare Inf grad norm); cause
-        is unconfirmed, suspected GEMM algorithm-selection sensitivity to process-wide GPU state.
+        The attention case is flaky in the full H100 dev bucket: its first replay after capture
+        can differ from eager while later replays match. It does not reproduce alone or after the
+        preceding GTP files; cause unconfirmed.
         """
         if torch.cuda.device_count() < 4:
             pytest.skip("Requires at least 4 CUDA devices")

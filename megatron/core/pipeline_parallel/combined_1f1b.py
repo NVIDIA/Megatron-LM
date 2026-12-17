@@ -347,7 +347,7 @@ def combined_forward_backward_step(
         checkpoint_activations_microbatch is None
     ), "checkpoint_activations_microbatch is not supported for overlap_moe_expert_parallel_comm"
 
-    from .schedules import set_current_microbatch
+    from megatron.core.extensions.te_cuda_graphs import set_te_cuda_graph_current_microbatch
 
     if fsdp_wrapper is not None and b_model is not None:
         fsdp_wrapper.pre_backward()
@@ -367,7 +367,7 @@ def combined_forward_backward_step(
         if is_first_microbatch and hasattr(f_model, 'set_is_first_microbatch'):
             f_model.set_is_first_microbatch()
         if current_microbatch is not None:
-            set_current_microbatch(f_model, current_microbatch)
+            set_te_cuda_graph_current_microbatch(f_model, current_microbatch)
         if not isinstance(input_tensor, list):
             input_tensor = [input_tensor]
             unwrap_output_tensor = True
@@ -375,11 +375,8 @@ def combined_forward_backward_step(
         set_input_tensor = get_attr_wrapped_model(f_model, "set_input_tensor")
         set_input_tensor(input_tensor)
 
-    # build the schedule plan and get loss function for forward step
     if f_model is not None:
-        # GPTModel.build_schedule_plan(model_forward_inputs) is called in the forward_step_func.
-        # The return value becomes (forward_schedule_plan, loss_function),
-        # which is used to be (forward_output_tensor, loss_function).
+        # Ask the forward step to build the model's schedule plan for this microbatch.
         with context_manager:  # autocast context
             unwrapped_model = get_attr_wrapped_model(
                 f_model, "build_schedule_plan", return_model_obj=True
@@ -390,6 +387,12 @@ def combined_forward_backward_step(
             assert isinstance(
                 f_schedule_plan, AbstractSchedulePlan
             ), "first output of forward_step_func must be one instance of AbstractSchedulePlan"
+
+        # The FSDP adapter loads the pipeline scheduler during import.
+        from megatron.core.distributed.fsdp.mcore_adapter_v2 import FullyShardedDataParallelV2
+
+        if isinstance(f_model, FullyShardedDataParallelV2):
+            f_schedule_plan.register_fsdp_hooks(f_model)
 
         # Wire per-layer FSDP parameter release callbacks.  The EP overlap
         # schedule bypasses normal FSDP forward/backward hooks, so we release
@@ -414,7 +417,7 @@ def combined_forward_backward_step(
                 layer_plan = f_schedule_plan.get_layer(i)
                 # Validation workaround: disable per-layer forward reshard in EP-overlap
                 # schedule to avoid releasing weights before the matching backward consumes them.
-                layer_plan.set_fsdp_reshard_hooks(
+                layer_plan.set_fsdp_schedule_callbacks(
                     forward_fsdp_wrapper.post_forward_release_module,
                     forward_fsdp_wrapper.post_backward_release_module,
                 )
@@ -464,7 +467,6 @@ def combined_forward_backward_step(
     b_grad = b_output_tensor_grad[0] if b_model else None
     # combined forward and backward model chunk execution of two micro-batches
     with context_manager, outer_fp8_context:  # autocast context and delayed fp8 context
-        # For GPT models, it calls common::TransformerModelChunkSchedulePlan.run(),
         output_tensor = type(f_schedule_plan or b_schedule_plan).run(
             f_schedule_plan,
             b_schedule_plan,

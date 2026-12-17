@@ -107,6 +107,12 @@ class ProfilingConfig:
 class DistributedInitConfig:
     """Configuration settings for distributed training initialization."""
 
+    external_gpu_device_mapping: bool = False
+    """Use device zero when an external launcher exposes exactly one GPU per process."""
+
+    bind_to_gpu_numa_node: bool = True
+    """Bind each rank to the CPUs of its GPU's NUMA node, so that its host memory lands there."""
+
     distributed_backend: Literal["nccl", "gloo"] = "nccl"
     """Which backend to use for distributed training."""
 
@@ -130,11 +136,6 @@ class DistributedInitConfig:
     """If set to True, initialize_megatron() skips DDP initialization and returns function to complete it instead.
     Also turns on --use-cpu-initialization flag. This is for external DDP manager."""
 
-    use_torch_fsdp2: bool = False
-    """Use the torch FSDP2 implementation. FSDP2 is not currently working with Pipeline Parallel.
-    It is still not in a stable release stage, and may therefore contain bugs or other
-    potential issues."""
-
     nccl_communicator_config_path: str | None = None
     """Path to the yaml file with NCCL communicator configurations. The number of min/max thread
     groups and thread group cluster size of each communicator can be configured by setting
@@ -146,6 +147,12 @@ class DistributedInitConfig:
 
     use_gloo_process_groups: bool = field(default=True, metadata={"argparse_meta": {"arg_names": ["--disable-gloo-process-groups"]}})
     """If enabled, create Gloo process groups for communications."""
+
+    create_separate_param_all_gather_groups: bool = False
+    """Create separate parameter all-gather communicators over dense and, when EP > 1,
+    expert weight-replica ranks. Initialization includes these groups in its returned
+    ProcessGroupCollection. Parameter-gather overlap is configured separately.
+    """
 
     use_sharp: bool = False
     """Set the use of SHARP for the collective communications of data-parallel process groups.

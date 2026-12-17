@@ -5,6 +5,7 @@ import logging
 import os
 from contextlib import nullcontext
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -59,6 +60,7 @@ class TestGPTModel:
                 transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
                 vocab_size=100,
                 max_sequence_length=4,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
         self.mock_log_single_rank = mock_log_single_rank
 
@@ -118,6 +120,7 @@ class TestGPTModel:
                 transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
                 vocab_size=100,
                 max_sequence_length=4,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
         assert config.mtp_hsm is True
@@ -138,6 +141,7 @@ class TestGPTModel:
                 transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
                 vocab_size=100,
                 max_sequence_length=4,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
             )
 
     @pytest.mark.internal
@@ -332,7 +336,7 @@ def test_get_mlp_module_spec_interface():
     expected_defaults = {
         "use_te": True,
         "num_experts": None,
-        "moe_grouped_gemm": False,
+        "moe_grouped_gemm": True,
         "fp8": None,
         "use_te_op_fuser": False,
     }
@@ -374,6 +378,7 @@ class TestGPTWithFusedOps:
             transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(use_te_op_fuser=True),
             vocab_size=100,
             max_sequence_length=4,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
 
     def teardown_method(self, method) -> None:
@@ -436,6 +441,7 @@ def test_gpt_with_te_activation_func(num_experts, gated_linear_unit):
         ),
         vocab_size=128,
         max_sequence_length=128,
+        pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
 
     # test
@@ -576,6 +582,7 @@ class TestGPTWithDynamicInference:
             vocab_size=128,
             max_sequence_length=DynamicInferenceContext.TOKEN_ROUNDER,
             parallel_output=True,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
         )
         self.gpt_model = Float16Module(self.gpt_model.config, self.gpt_model)
 
@@ -825,7 +832,7 @@ def test_get_transformer_layer_spec_forwards_use_te_activation_func():
         ), "use_te_activation_func must be forwarded from config"
 
 
-def test_gpt_builder_forwards_rope_scaling_factor():
+def test_gpt_builder_forwards_rope_scaling_factor(run_config):
     """Test that gpt_builder forwards rope_scaling_factor to GPTModel.
 
     Regression test for https://github.com/NVIDIA/Megatron-LM/issues/6305
@@ -833,6 +840,7 @@ def test_gpt_builder_forwards_rope_scaling_factor():
     passed rope_scaling but not rope_scaling_factor, so GPTModel always fell
     back to its default factor of 8.0.
     """
+    run_config.tokenizer.padded_vocab_size = 512
     mock_config = MagicMock()
 
     mock_args = MagicMock()
@@ -855,6 +863,7 @@ def test_gpt_builder_forwards_rope_scaling_factor():
 
         mock_gpt_model.assert_called_once()
         _, call_kwargs = mock_gpt_model.call_args
+        assert call_kwargs["vocab_size"] == 512
         assert (
             call_kwargs.get('rope_scaling_factor') == 32.0
         ), "rope_scaling_factor must be forwarded from args"
@@ -935,3 +944,112 @@ def test_tied_embedding_copies_match_across_pipeline_stages(
     assert torch.equal(weight, reference)
 
     Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("share_embeddings_and_output_weights", [True, False])
+def test_word_embedding_marker_reaches_tied_copies_only(share_embeddings_and_output_weights):
+    """Input-embedding transforms reach a tied output copy, but not an untied output head."""
+    Utils.initialize_model_parallel(pipeline_model_parallel_size=2)
+    model_parallel_cuda_manual_seed(123)
+    config = TransformerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.float32,
+    )
+    model = GPTModel(
+        config=config,
+        transformer_layer_spec=get_gpt_layer_with_transformer_engine_spec(),
+        vocab_size=128,
+        max_sequence_length=8,
+        pre_process=parallel_state.is_pipeline_first_stage(),
+        post_process=parallel_state.is_pipeline_last_stage(),
+        share_embeddings_and_output_weights=share_embeddings_and_output_weights,
+    )
+
+    if parallel_state.is_pipeline_first_stage():
+        assert model.embedding.word_embeddings.weight.is_word_embedding_parameter
+    if parallel_state.is_pipeline_last_stage():
+        marked = getattr(model.output_layer.weight, "is_word_embedding_parameter", False)
+        assert marked == share_embeddings_and_output_weights
+
+    Utils.destroy_model_parallel()
+
+
+class _FakeProcessGroup:
+    """Process group stand-in exposing only the rank and size that a sequence split reads."""
+
+    def __init__(self, rank, size) -> None:
+        self._rank = rank
+        self._size = size
+
+    def rank(self):
+        return self._rank
+
+    def size(self):
+        return self._size
+
+
+@pytest.mark.parametrize("embedding_scatters", [True, False])
+def test_preprocess_splits_padding_mask_over_model_tp_group(monkeypatch, embedding_scatters):
+    """Under sequence parallelism the padding mask is split over ``pg_collection.tp``.
+
+    Regression test for https://github.com/NVIDIA/Megatron-LM/issues/7452 (finding 5): the
+    decoder input was split over the model's TP group but the MoE padding mask over the global
+    TP group, so a rank whose rank differs between the two groups masked tokens it does not hold.
+    """
+    sequence_length, batch_size, hidden_size = 8, 2, 4
+    model_tp_group = _FakeProcessGroup(rank=1, size=2)
+    # Stands in for the global TP group that an omitted ``group`` falls back to.
+    global_tp_group = _FakeProcessGroup(rank=0, size=2)
+    scatter_groups = []
+
+    def fake_scatter(tensor, group=None):
+        group = global_tp_group if group is None else group
+        scatter_groups.append(group)
+        chunk = tensor.shape[0] // group.size()
+        return tensor[group.rank() * chunk : (group.rank() + 1) * chunk]
+
+    monkeypatch.setattr(
+        "megatron.core.models.gpt.gpt_model.tensor_parallel.scatter_to_sequence_parallel_region",
+        fake_scatter,
+    )
+    # Each hidden state holds its token position, so the output shows which tokens a rank holds.
+    embeddings = (
+        torch.arange(sequence_length, dtype=torch.float32)
+        .view(sequence_length, 1, 1)
+        .expand(sequence_length, batch_size, hidden_size)
+    )
+    chunk = sequence_length // model_tp_group.size()
+    local_tokens = torch.arange(sequence_length)[
+        model_tp_group.rank() * chunk : (model_tp_group.rank() + 1) * chunk
+    ]
+    # The embedding either splits over its own tp_group (pg_collection.tp) or leaves it to GPTModel.
+    embedding = MagicMock(
+        return_value=embeddings[local_tokens] if embedding_scatters else embeddings
+    )
+    embedding.scatter_to_sequence_parallel = embedding_scatters
+    model = SimpleNamespace(
+        pre_process=True,
+        embedding=embedding,
+        config=SimpleNamespace(sequence_parallel=True, multi_latent_attention=False),
+        pg_collection=SimpleNamespace(tp=model_tp_group),
+        position_embedding_type="none",
+    )
+    padding_mask = torch.zeros(batch_size, sequence_length, dtype=torch.bool)
+    padding_mask[0, 3:] = True
+    padding_mask[1, 6:] = True
+
+    output = GPTModel._preprocess(
+        model,
+        input_ids=torch.zeros(batch_size, sequence_length, dtype=torch.long),
+        position_ids=torch.arange(sequence_length).repeat(batch_size, 1),
+        padding_mask=padding_mask,
+    )
+    decoder_input, local_padding_mask = output[0], output[5]
+
+    assert torch.equal(decoder_input[:, 0, 0].long(), local_tokens)
+    assert torch.equal(local_padding_mask, padding_mask[:, local_tokens])
+    # Every split, the padding mask included, uses the model's TP group.
+    assert all(group is model_tp_group for group in scatter_groups)
