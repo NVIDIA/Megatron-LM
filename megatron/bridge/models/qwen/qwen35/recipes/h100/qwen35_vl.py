@@ -493,6 +493,8 @@ def qwen35_vl_27b_sft_16gpu_h100_bf16_config() -> PretrainConfigContainer:
 def qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return full SFT of Qwen3.5/Qwen3.6-VL 35B-A3B on CORD-v2 for 16 H100 GPUs.
 
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
     TP1, PP2 (34 and 46 Hybrid positions), EP8 with HybridEP, full recompute of every layer,
     MBS 1, GBS 32, sequence length 4096, LR 2e-5. Full SFT keeps FP32 optimizer state, which
     fits only with recompute; scoped CUDA graphs cannot combine with full recompute, so the
@@ -566,6 +568,8 @@ def qwen35_vl_35b_a3b_sft_16gpu_h100_bf16_config() -> PretrainConfigContainer:
 def qwen35_vl_122b_a10b_sft_48gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return full SFT of Qwen3.5-VL 122B-A10B on CORD-v2 for 48 H100 GPUs.
 
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
     TP2, PP6, EP8 with sequence parallelism, full recompute of every layer, MBS 1, GBS 36,
     sequence length 4096, LR 2e-5.
     """
@@ -618,6 +622,8 @@ def qwen35_vl_122b_a10b_sft_48gpu_h100_bf16_config() -> PretrainConfigContainer:
 
 def qwen35_vl_397b_a17b_sft_128gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return full SFT of Qwen3.5-VL 397B-A17B on CORD-v2 for 128 H100 GPUs.
+
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
 
     TP2, PP4, EP32 with sequence parallelism, full recompute of every layer, MBS 1, GBS 32,
     sequence length 4096, LR 2e-5.
