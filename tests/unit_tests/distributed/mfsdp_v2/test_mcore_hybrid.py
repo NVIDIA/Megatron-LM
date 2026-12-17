@@ -362,12 +362,12 @@ def test_hybrid_per_token_loss_matches_zero3_reference(model_parallel_cleanup, o
     if int(os.environ.get("WORLD_SIZE", "1")) % 4:
         pytest.skip("MoE + hybrid needs a world size divisible by EP * outer DP size.")
 
-    rank = torch.distributed.get_rank()
     base = torch.arange(16, device="cuda").view(2, 8)
     pos_ids = torch.arange(8, device="cuda").repeat(2, 1)
     runs = []
     for outer, strat in ((1, "no_shard"), (2, outer_strategy)):
         model, opt = _build_moe_model_and_optimizer(2, outer, outer, strat, strat, "sgd", True)
+        rank = torch.distributed.get_rank()
         losses = []
         for step in range(3):
             opt.zero_grad(set_to_none=True)
