@@ -86,7 +86,9 @@ def _pack_bin(lengths, seq_length_multiple, bin_size, device):
         max_sequences_per_bin=MAX_SEQUENCES_PER_BIN,
         seq_length_multiple=seq_length_multiple,
     )
-    packed_trajs, packed_position_ids, _, packing_info = packer.pack_sequences(seqs)
+    packed_trajs, packed_position_ids, _, packing_info = packer.pack_sequences(
+        seqs, seq_lengths=lengths
+    )
     assert packed_trajs.shape[0] == 1, "test data must fit a single bin"
     packed_seq_params = create_packed_seq_params_for_bin(
         packing_info=packing_info,
