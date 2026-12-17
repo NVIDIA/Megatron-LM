@@ -312,6 +312,39 @@ def _rows_adjacent(head: torch.Tensor, tail: torch.Tensor) -> bool:
     )
 
 
+# MCORE_DSV4_WQA_DGRAD_ACCUMULATE (read once at import; off by default): the attention input (the
+# normalized hidden states, 4096 x 5120 at the 64K CP16 proxy shape) is read by the Q
+# down-projection (wq_a) and by the KV projection (and, in Full layers, by the CSA compressor),
+# and autograd added wq_a's dgrad to the other readers' gradient sum in a separate BF16 add (about
+# 20 us per layer and microbatch; 26 ms per step in a 16-GPU profile). With the switch the other
+# readers read the hidden states through a node (te_dgrad_accumulate.route_input_gradient) that
+# hands their gradient sum, summed by autograd as before, to wq_a's backward, whose MXFP8 (or
+# BF16) dgrad GEMM accumulates into it (cuBLASLt beta = 1: its FP32 result is rounded to BF16 and
+# then added, as the BF16 add did). The node also makes autograd run wq_a's backward after the
+# other readers', as it did anyway (wq_a reads the input first in forward); the CP halo
+# exchange's gradient is added afterwards, as before. Same sums in the same order: outputs and
+# gradients are bit-identical.
+_WQA_DGRAD_ACCUMULATE = env_flag("MCORE_DSV4_WQA_DGRAD_ACCUMULATE", False)
+
+
+def _take_wqa_routed_hidden(attention, hidden_states: torch.Tensor) -> torch.Tensor:
+    """The routed alias of ``hidden_states`` that ``attention.get_query_key_value_tensors`` made
+    for wq_a's other readers (MCORE_DSV4_WQA_DGRAD_ACCUMULATE), else ``hidden_states``."""
+    if not _WQA_DGRAD_ACCUMULATE:
+        return hidden_states
+    routed = getattr(attention, "_wqa_routed_hidden", None)
+    if routed is None:
+        return hidden_states
+    attention._wqa_routed_hidden = None
+    if routed[0] is not hidden_states:
+        # Not the tensor wq_a's route was made for: the core attention reads it unrouted, so its
+        # gradient reaches the input before wq_a's accumulated dgrad (the same values summed in
+        # another order: no longer bit-identical to the switch off). No caller does this today.
+        _warn_wqa_route_mismatch()
+        return hidden_states
+    return routed[1]
+
+
 @lru_cache(maxsize=None)
 def _warn_output_rope_o_inplace_unused(reason: str) -> None:
     """Logged once per process and reason (MCORE_OUTPUT_ROPE_O_INPLACE)."""
@@ -320,6 +353,16 @@ def _warn_output_rope_o_inplace_unused(reason: str) -> None:
         "the rotated attention output before the attention backward, so the saved output is "
         "still un-rotated out of place (the default path).",
         reason,
+    )
+
+
+@lru_cache(maxsize=None)
+def _warn_wqa_route_mismatch() -> None:
+    """Logged once per process (MCORE_DSV4_WQA_DGRAD_ACCUMULATE)."""
+    logging.getLogger(__name__).warning(
+        "MCORE_DSV4_WQA_DGRAD_ACCUMULATE: the core attention got hidden states other than the "
+        "ones wq_a's input-gradient route was made for; they stay unrouted (same values, summed "
+        "in another order)."
     )
 
 
@@ -839,7 +882,7 @@ class DSv4HybridAttention(Attention):
                 value,
                 attention_mask,
                 packed_seq_params=packed_seq_params,
-                x=hidden_states,
+                x=_take_wqa_routed_hidden(self, hidden_states),
                 qr=q_compressed,
                 boundary_hidden=boundary_hidden,
                 boundary_kv=boundary_kv,
@@ -1082,6 +1125,8 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         )
         if _WQB_WGRAD_OVERLAP:
             te_wgrad_overlap.enable(self.linear_q_up_proj)
+        if _WQA_DGRAD_ACCUMULATE:
+            self._enable_wqa_dgrad_accumulate()
 
         self.linear_kv_proj = build_module(
             submodules.linear_kv_proj,
@@ -1203,6 +1248,9 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         # =========================================
         # q_compressed: [s, b, q_lora_rank]
         q_compressed, _ = self.linear_q_down_proj(hidden_states)
+        # MCORE_DSV4_WQA_DGRAD_ACCUMULATE: the other readers read hidden_states through a node
+        # that hands their gradient sum to wq_a's dgrad GEMM, which accumulates into it.
+        hidden_states, q_compressed = self._route_wqa_input_gradient(hidden_states, q_compressed)
 
         # Despite their legacy names, these are hidden-state inputs to linear_kv_proj;
         # DSv4's actual compressed KV is produced later by the CSA compressor.
@@ -1494,6 +1542,29 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         if boundary_kv is not None:
             return result + (boundary_kv,)
         return result
+
+    def _enable_wqa_dgrad_accumulate(self) -> None:
+        """MCORE_DSV4_WQA_DGRAD_ACCUMULATE: opt wq_a in (at construction, outside any CUDA-graph
+        capture: installs te_dgrad_accumulate's wrapper of TE's general_gemm)."""
+        from megatron.core.extensions import te_dgrad_accumulate
+
+        te_dgrad_accumulate.enable(self.linear_q_down_proj)
+
+    def _route_wqa_input_gradient(self, hidden_states, q_compressed):
+        """MCORE_DSV4_WQA_DGRAD_ACCUMULATE: route ``hidden_states``' other readers' gradient sum
+        into wq_a's dgrad GEMM. Returns ``(hidden states for the other readers, wq_a's output)``,
+        both unchanged when the switch is off or the route does not apply (no gradients, wq_a
+        not an opted-in TE Linear). forward() hands the same routed hidden states to the core
+        attention (_take_wqa_routed_hidden)."""
+        if not _WQA_DGRAD_ACCUMULATE:
+            return hidden_states, q_compressed
+        self._wqa_routed_hidden = None
+        from megatron.core.extensions import te_dgrad_accumulate
+
+        routed, q_compressed = te_dgrad_accumulate.route_input_gradient(hidden_states, q_compressed)
+        if routed is not hidden_states:
+            self._wqa_routed_hidden = (hidden_states, routed)
+        return routed, q_compressed
 
     def backward_dw(self) -> NoReturn:
         """Execute weight gradient computation"""

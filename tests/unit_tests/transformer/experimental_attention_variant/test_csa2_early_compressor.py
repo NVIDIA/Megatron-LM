@@ -18,10 +18,11 @@ and gradient must match bit for bit. Checked on 2 and 4 ranks:
   cuts with padding rows inside the halos), ratio 1 and 2, MXFP8 and BF16, with
   MCORE_CSA2_EARLY_KV_REDUCE_SCATTER, the CP halo switches (MCORE_DSV4_CP_HALO_ASYNC,
   MCORE_DSV4_CP_HALO_KV_BUFFER with MCORE_DSV4_CP_SHARED_ROPE_POSITIONS),
-  MCORE_DSV4_WQB_WGRAD_OVERLAP, the measured CSA2 switches (MCORE_CSA2_FUSED_PAD_MASK among them)
-  and the copy-kernel switches off and on: outputs, indexer losses, parameter gradients, main_grads
-  and the input gradient, eagerly and replayed from one CUDA graph, against
-  MCORE_CSA2_EARLY_KV_REDUCE_SCATTER alone (and everything off);
+  MCORE_DSV4_WQA_DGRAD_ACCUMULATE, MCORE_DSV4_WQB_WGRAD_OVERLAP, the measured CSA2 switches
+  (MCORE_CSA2_FUSED_PAD_MASK among them) and the copy-kernel switches off and on: outputs, indexer
+  losses, parameter gradients, main_grads and the input gradient, eagerly and replayed from one CUDA
+  graph, against MCORE_CSA2_EARLY_KV_REDUCE_SCATTER alone (and everything off); wq_a's
+  accumulating dgrad still happens in every layer;
 * the order: the compressor stage before wq_b in the forward; in the backward both
   reduce-scatters launched before the KV and query up-projections' backward and waited for after
   it, then the compressor's backward; the CSA2 state each KV source leaves for its consumers.
@@ -34,7 +35,7 @@ import importlib
 import pytest
 import torch
 
-from megatron.core.extensions import te_wgrad_overlap
+from megatron.core.extensions import te_dgrad_accumulate
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -87,14 +88,15 @@ def _set_mode(monkeypatch, name):
 @pytest.fixture(autouse=True)
 def _defaults(monkeypatch):
     """Every switch this module toggles off (also when exported) until a case sets it; a unit
-    loss scale; NCCL_GRAPH_REGISTER=0 (as the launcher); TE's general_gemm, which wq_b's wgrad
-    overlap wraps, restored afterwards; the compiled packed-layout helpers isolated between
-    cases."""
+    loss scale; NCCL_GRAPH_REGISTER=0 (as the launcher); TE's general_gemm, which wq_a's
+    accumulating dgrad and wq_b's wgrad overlap wrap, restored afterwards; the compiled
+    packed-layout helpers isolated between cases."""
     _set_mode(monkeypatch, "default")
     gather_tests._set_copy_kernels(monkeypatch, False)
+    monkeypatch.setattr(attention, "_WQA_DGRAD_ACCUMULATE", False)
     monkeypatch.setattr(attention, "_WQB_WGRAD_OVERLAP", False)
     monkeypatch.setenv("NCCL_GRAPH_REGISTER", "0")
-    linear_module = importlib.import_module(te_wgrad_overlap._TE_LINEAR_MODULE)
+    linear_module = importlib.import_module(te_dgrad_accumulate._TE_LINEAR_MODULE)
     monkeypatch.setattr(linear_module, "general_gemm", linear_module.general_gemm)
     monkeypatch.setattr(DSAIndexerLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0))
     torch.compiler.reset()
@@ -424,31 +426,33 @@ def _mismatches(name, result, reference, unstable):
 
 
 # cp size, ratio, MXFP8, CP halo switches (_HALOS) and the switches on: measured (the measured
-# config's CSA2 switches), wqb (MCORE_DSV4_WQB_WGRAD_OVERLAP), copy_kernels (MCORE_CSA2_COPY_KERNELS
-# and MCORE_CSA2_FUSED_GROUP_MASKS).
-_ALL = "measured wqb copy_kernels"
+# config's CSA2 switches), wqa (MCORE_DSV4_WQA_DGRAD_ACCUMULATE), wqb
+# (MCORE_DSV4_WQB_WGRAD_OVERLAP), copy_kernels (MCORE_CSA2_COPY_KERNELS and
+# MCORE_CSA2_FUSED_GROUP_MASKS).
+_ALL = "measured wqa wqb copy_kernels"
 CASES = {
     "cp2-r1-mxfp8-async+buffer-all": (2, 1, True, "async+buffer", _ALL),
     "cp2-r2-mxfp8-async+buffer-all": (2, 2, True, "async+buffer", _ALL),
     "cp2-r1-mxfp8-async+buffer-measured": (2, 1, True, "async+buffer", "measured"),
-    "cp2-r1-bf16-async-copy-kernels": (2, 1, False, "async", "measured copy_kernels"),
+    "cp2-r1-bf16-async-wqa": (2, 1, False, "async", "measured wqa copy_kernels"),
     "cp2-r2-mxfp8-plain-default": (2, 2, True, "plain", ""),
     "cp2-r1-mxfp8-buffer-wqb": (2, 1, True, "buffer", "measured wqb"),
     "cp4-r1-mxfp8-async+buffer-all": (4, 1, True, "async+buffer", _ALL),
-    "cp4-r2-mxfp8-async-wqb": (4, 2, True, "async", "measured wqb"),
-    "cp4-r1-bf16-plain-default": (4, 1, False, "plain", ""),
+    "cp4-r2-mxfp8-async-wqa": (4, 2, True, "async", "measured wqa wqb"),
+    "cp4-r1-bf16-plain-wqa": (4, 1, False, "plain", "wqa"),
     "cp4-r2-mxfp8-async+buffer-all": (4, 2, True, "async+buffer", _ALL),
 }
 
 
 def _configure(monkeypatch, groups, case):
-    """Set a case's switches and build its stack (wq_b's overlap opts its layers in at
-    construction); return ``run`` (_stack_case)."""
+    """Set a case's switches and build its stack (wq_a's accumulating dgrad and wq_b's overlap
+    opt their layers in at construction); return ``run`` (_stack_case)."""
     _, ratio, mxfp8, halo, switches = CASES[case]
     on = set(switches.split())
     _set_halo(monkeypatch, halo)
     _set_csa2(monkeypatch, "measured" in on)
     gather_tests._set_copy_kernels(monkeypatch, "copy_kernels" in on)
+    monkeypatch.setattr(attention, "_WQA_DGRAD_ACCUMULATE", "wqa" in on)
     monkeypatch.setattr(attention, "_WQB_WGRAD_OVERLAP", "wqb" in on)
     return _stack_case(monkeypatch, groups, ratio=ratio, mxfp8=mxfp8)
 
@@ -462,7 +466,7 @@ def _stages_expected(case, mode):
 
 
 def _counting(monkeypatch):
-    """Count the stages taken per run."""
+    """Count the stages taken and wq_a's routed and accumulated dgrads per run."""
     counts = {}
     run_stage = csa2_early_compressor.run
 
@@ -475,18 +479,30 @@ def _counting(monkeypatch):
 
     def counted(run, sync=True):
         counts.clear()
+        before = dict(te_dgrad_accumulate.STATS)
         result = run(sync=sync)
+        counts.update(
+            {f"wqa {k}": te_dgrad_accumulate.STATS[k] - before[k] for k in before if k != "added"}
+        )
+        counts["wqa added"] = te_dgrad_accumulate.STATS["added"] - before["added"]
         return result, dict(counts)
 
     return counted
 
 
 def _count_mismatches(case, mode, name, counts, reference):
-    """The stage count expected for ``mode``."""
+    """The stage count expected for ``mode``; every other count (wq_a's routes, accumulations and
+    fallbacks) as in the reference run, and nonzero where its switch acts."""
     bad = []
     want = _stages_expected(case, mode)
     if counts.get("stages", 0) != want:
         bad.append(f"{name}: {counts.get('stages', 0)} stages, expected {want}")
+    others = {k: v for k, v in counts.items() if k != "stages"}
+    if others != {k: v for k, v in reference.items() if k != "stages"}:
+        bad.append(f"{name}: counts {others}, reference {reference}")
+    on = set(CASES[case][4].split())
+    if "wqa" in on and counts.get("wqa accumulated", 0) != len(_RATIOS):
+        bad.append(f"{name}: wq_a accumulated {counts.get('wqa accumulated', 0)} dgrads")
     return bad
 
 
@@ -494,7 +510,8 @@ def _count_mismatches(case, mode, name, counts, reference):
 def test_stack_bit_identical(monkeypatch, case):
     """The stack with MCORE_CSA2_EARLY_KV_REDUCE_SCATTER alone (twice), with this switch (twice),
     with both off and with this switch alone: the same outputs, indexer losses and gradients, bit
-    for bit; the stage runs in every KV source it should."""
+    for bit; the stage runs in every KV source it should, and wq_a's accumulating dgrad acts as
+    without it."""
     _require_kernels()
     cp_size = CASES[case][0]
     if Utils.world_size < cp_size:
@@ -654,12 +671,7 @@ def _same(a, b):
 
 
 @pytest.mark.parametrize(
-    "case",
-    [
-        "cp2-r1-mxfp8-async+buffer-all",
-        "cp2-r2-mxfp8-plain-default",
-        "cp2-r1-bf16-async-copy-kernels",
-    ],
+    "case", ["cp2-r1-mxfp8-async+buffer-all", "cp2-r2-mxfp8-plain-default", "cp2-r1-bf16-async-wqa"]
 )
 def test_stack_order(monkeypatch, case):
     """Where the stage runs and the reduce-scatters are launched and waited for: with the switch

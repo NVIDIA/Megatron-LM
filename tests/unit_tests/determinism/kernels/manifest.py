@@ -220,6 +220,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_component_nvtx.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_cp_halo_async.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
         ),
         kind="torch.compile",
         notes="Weightless query RMS norm compiled with torch.compile (row reduction over head_dim); "
@@ -257,6 +258,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_cp_halo_async.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
         ),
         kind="torch-op",
         notes="Legacy (non-TE) grouped output projection as cuBLAS strided-batched GEMMs on the "
@@ -447,6 +449,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
             "tests/unit_tests/test_te_wgrad_overlap_ddp.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
         ),
         kind="dispatch",
         notes="Opt-in per layer (MCORE_DSV4_WQB_WGRAD_OVERLAP=1 opts in DSv4's wq_b): inside an "
@@ -463,6 +466,34 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "gradient reduce), eagerly and graphed.",
     ),
     KernelEntry(
+        name="te_dgrad_accumulate",
+        sources=(
+            "megatron/core/extensions/te_dgrad_accumulate.py",
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            K + "test_te_dgrad_accumulate.py",
+            "tests/unit_tests/extension/test_te_dgrad_accumulate.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in per layer (MCORE_DSV4_WQA_DGRAD_ACCUMULATE=1 opts in DSv4's Q "
+        "down-projection wq_a): an autograd node between a TE Linear's input and its other "
+        "readers hands their gradient sum, summed by autograd as before, to the Linear's backward, "
+        "and inside it (scoped by pre/post hooks on its autograd node) a wrapper of TE's "
+        "general_gemm passes that sum to the dgrad GEMM as its output with accumulate=True "
+        "(cuBLASLt beta = 1, which rounds the FP32 product to BF16 before adding, as the "
+        "separate BF16 add did); the GEMMs themselves are TE's. Replayed bit-exactly under "
+        "contention (BF16 and MXFP8 primary weights, DSv4.1's wq_a/wkv shapes) in "
+        "test_te_dgrad_accumulate.py; the extension test compares the input, halo and weight "
+        "gradients and main_grad with autograd's add (BF16, MXFP8 and MXFP8 primary weights, the "
+        "proxy shape, -0.0 in the summed gradient, the fallbacks, stacked with te_wgrad_overlap), "
+        "eagerly and in one CUDA graph; test_dsv4_wqa_dgrad_accumulate does the same through "
+        "chained V4.1 attention layers (CP 1, 2 and 4, the halo and wq_b overlap switches "
+        "off and on, mla_up_proj recompute), eagerly and in one CUDA graph.",
+    ),
+    KernelEntry(
         name="dsv4_rmsnorm_into_halo_buffer",
         sources=(
             "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
@@ -470,6 +501,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
         ),
         kind="dispatch",
         notes="Opt-in (MCORE_DSV4_CP_HALO_KV_BUFFER): under context parallelism the layer's input "
@@ -1324,9 +1356,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "The opt-in MCORE_CSA2_EARLY_COMPRESSOR (csa2_early_compressor: a CP KV source's "
         "compressor stage and shared-K gather launches run in the DSv4 QKV projection, before "
         "wq_b) launches no new kernel; test_csa2_early_compressor compares V4.1 attention stacks "
-        "(CP 2 and 4, with the halo, MCORE_CSA2_COPY_KERNELS and MCORE_CSA2_FUSED_GROUP_MASKS "
-        "switches off and on, eagerly and replayed from one CUDA graph) with the default bit for "
-        "bit.",
+        "(CP 2 and 4, with the halo, wq_a-dgrad, MCORE_CSA2_COPY_KERNELS and "
+        "MCORE_CSA2_FUSED_GROUP_MASKS switches off and on, eagerly and replayed from one CUDA "
+        "graph) with the default bit for bit.",
     ),
     KernelEntry(
         name="csa_device_copy",
