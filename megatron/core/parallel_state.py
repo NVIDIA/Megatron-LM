@@ -498,6 +498,11 @@ def _chunk_starts(
     return [(ranks.index(rank) // chunk_size) * chunk_size] if rank in ranks else []
 
 
+def _can_use_local_sync_for_shared_ranks(ranks: Sequence[int], requested: bool) -> bool:
+    """A shared partial list needs globally ordered calls even on nonmembers."""
+    return can_use_local_sync(requested) and len(ranks) == torch.distributed.get_world_size()
+
+
 def create_hierarchical_groups(
     rank,
     ranks,
@@ -508,7 +513,7 @@ def create_hierarchical_groups(
     group_desc=None,
     use_local_synchronization: bool = False,
 ):
-    """Create hierarchical groups for a set of ranks.
+    """Create hierarchical groups for the same list of ranks on all processes.
     Taking a group size of 16 as example, so we have a total of 16 GPUs denoted by g0 ... g15.
     If the hierarchical group sizes are [2,2,4], we use 2 GPUs in the first and second level
     of sub-groups, and 4 GPUs in the last level of sub groups. The present function will
@@ -521,12 +526,35 @@ def create_hierarchical_groups(
             [g0, g4, g8, g12], [g1, g5, g9, g13], [g2, g6, g10, g14], [g3, g7, g11, g15]
     """
 
+    return _create_hierarchical_groups(
+        rank,
+        ranks,
+        hierarchical_group_sizes,
+        create_gloo_process_groups,
+        pg_options,
+        timeout,
+        group_desc,
+        local_sync=_can_use_local_sync_for_shared_ranks(ranks, use_local_synchronization),
+    )
+
+
+def _create_hierarchical_groups(
+    rank,
+    ranks,
+    hierarchical_group_sizes,
+    create_gloo_process_groups,
+    pg_options,
+    timeout,
+    group_desc,
+    *,
+    local_sync: bool,
+):
+    """Local creation requires each rank to supply its own lane of a world partition."""
     if not HAVE_EINOPS:
         raise ImportError("einops is not installed. Please install it with `pip install einops`.")
 
     hierarchical_groups: List[torch.distributed.ProcessGroup] = []
     hierarchical_groups_gloo: List[Optional[torch.distributed.ProcessGroup]] = []
-    local_sync = can_use_local_sync(use_local_synchronization)
     if local_sync and int(np.prod(hierarchical_group_sizes)) != len(ranks):
         raise ValueError("Hierarchy sizes must multiply to the number of ranks")
     if not isinstance(pg_options, list):
@@ -594,13 +622,32 @@ def create_dynamic_dp_cp_groups(
     use_local_synchronization: bool = False,
 ) -> Dict[int, torch.distributed.ProcessGroup]:
     """
-    Creates groups required for dynamic DPxCP.
+    Creates dynamic DPxCP groups for the same list of ranks on all processes.
     Creates a new group for every power of 2 from min_cp_size up to the full
     DPxCP group. The full group reuses the existing DPxCP communicator.
     Returns a dictionary indexed by group size.
     """
+    return _create_dynamic_dp_cp_groups(
+        rank,
+        ranks,
+        pg_options,
+        min_cp_size,
+        timeout,
+        local_sync=_can_use_local_sync_for_shared_ranks(ranks, use_local_synchronization),
+    )
+
+
+def _create_dynamic_dp_cp_groups(
+    rank: int,
+    ranks: Sequence[int],
+    pg_options: object,
+    min_cp_size: int,
+    timeout: Optional[timedelta],
+    *,
+    local_sync: bool,
+) -> Dict[int, torch.distributed.ProcessGroup]:
+    """Local creation requires each rank to supply its own lane of a world partition."""
     dynamic_dp_cp_groups: Dict[int, torch.distributed.ProcessGroup] = {}
-    local_sync = can_use_local_sync(use_local_synchronization)
     valid_group_sizes = get_valid_dynamic_context_parallel_group_sizes(len(ranks))
     if min_cp_size not in valid_group_sizes:
         raise ValueError(
@@ -1333,13 +1380,13 @@ def initialize_model_parallel(
         dp_cp_rank_groups = token_rank_generator._iter_ranks("dp-cp", local_rank=local_rank)
         for ranks_with_cp in dp_cp_rank_groups:
             _DYNAMIC_DP_CP_GROUPS.update(
-                create_dynamic_dp_cp_groups(
+                _create_dynamic_dp_cp_groups(
                     rank,
                     ranks_with_cp,
                     get_nccl_options("dp_cp", nccl_comm_cfgs),
                     min_cp_size=min_dynamic_context_parallel_size,
                     timeout=timeout,
-                    use_local_synchronization=local_sync,
+                    local_sync=local_sync,
                 )
             )
 
@@ -1522,7 +1569,7 @@ def initialize_model_parallel(
         if hierarchical_context_parallel_sizes:
             assert np.prod(hierarchical_context_parallel_sizes) == context_parallel_size
             global _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS
-            hierarchical_groups, _ = create_hierarchical_groups(
+            hierarchical_groups, _ = _create_hierarchical_groups(
                 rank,
                 ranks,
                 hierarchical_context_parallel_sizes,
@@ -1530,7 +1577,7 @@ def initialize_model_parallel(
                 pg_options=get_nccl_options("hcp", nccl_comm_cfgs),
                 timeout=timeout,
                 group_desc="CONTEXT_PARALLEL_GROUP",
-                use_local_synchronization=local_sync,
+                local_sync=local_sync,
             )
             if rank in ranks:
                 _HIERARCHICAL_CONTEXT_PARALLEL_GROUPS = hierarchical_groups
@@ -1908,7 +1955,7 @@ def initialize_model_parallel(
             # Set NCCL_COLLNET_ENABLE to 1 to enable SHARP for the dp_replica group.
             if sharp_enabled_group == "dp_replica":
                 os.environ["NCCL_COLLNET_ENABLE"] = "1"
-            hierarchical_groups, hierarchical_groups_gloo = create_hierarchical_groups(
+            hierarchical_groups, hierarchical_groups_gloo = _create_hierarchical_groups(
                 rank,
                 ranks,
                 [
@@ -1922,7 +1969,7 @@ def initialize_model_parallel(
                 ],
                 timeout=timeout,
                 group_desc="EXPERT_DATA_PARALLEL_GROUP",
-                use_local_synchronization=local_sync,
+                local_sync=local_sync,
             )
             if rank in ranks:
                 _INTRA_PARTIAL_EXPERT_DATA_PARALLEL_GROUP = hierarchical_groups[0]

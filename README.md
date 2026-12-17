@@ -156,6 +156,17 @@ python -m torch.distributed.run --standalone --nproc-per-node=4 -m pytest -q \
   tests/unit_tests/generalized_tensor_parallel/test_gtp_cp_overlap.py
 ```
 
+For a CPU check on PyTorch 2.14 with Gloo, einops and Triton installed, run:
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=2 -m pytest -q \
+  tests/unit_tests/test_parallel_state_local_pg_init.py::test_partial_group_helpers
+```
+
+Both ranks create a hierarchy for rank zero and then sum their ranks over
+a new global group. The eight-rank launch also checks a partial dynamic
+context parallel group before the global sum.
+
 On PyTorch 2.10 with Gloo and Triton installed, run this CPU check. Rank zero
 creates a local singleton before both ranks form a global group and sum
 their ranks. Direct `create_group` calls preserve the caller's synchronization

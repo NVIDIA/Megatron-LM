@@ -175,6 +175,40 @@ def test_offset_grid_followed_by_full_grid():
         sub.destroy()
 
 
+def test_partial_group_helpers():
+    """Nonmembers must still agree on the next global group name."""
+    if "RANK" not in os.environ or int(os.getenv("WORLD_SIZE", "1")) < 2:
+        pytest.skip("requires a multi-rank torchrun launch")
+    timeout = timedelta(seconds=10)
+    if torch.cuda.is_available():
+        Utils.initialize_distributed()
+    owns_world = not dist.is_initialized()
+    if owns_world:
+        dist.init_process_group("gloo", timeout=timeout)
+    try:
+        rank = dist.get_rank()
+        world = dist.get_world_size()
+        for local in (False, True):
+            groups, mirrors = ps.create_hierarchical_groups(
+                rank, [0], [1], create_gloo_process_groups=True, use_local_synchronization=local
+            )
+            expected = [[0]] if rank == 0 else []
+            assert _ranks(groups) == _ranks(mirrors) == expected
+            if world > 2:
+                dynamic = ps.create_dynamic_dp_cp_groups(
+                    rank, [0, 1], None, use_local_synchronization=local
+                )
+                assert _ranks(dynamic) == ({1: [rank]} if rank < 2 else {})
+            group = ps.create_group(list(range(world)), backend="gloo", timeout=timeout)
+            value = torch.tensor(rank)
+            dist.all_reduce(value, group=group)
+            assert value.item() == sum(range(world))
+    finally:
+        ps.destroy_model_parallel()
+        if owns_world:
+            dist.destroy_process_group()
+
+
 @pytest.mark.skipif(
     is_torch_min_version("2.14.0"), reason="Newer PyTorch counts even member-only group creations"
 )
