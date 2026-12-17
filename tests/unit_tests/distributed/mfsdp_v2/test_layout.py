@@ -20,12 +20,12 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.range import 
 
 def test_layout_pads_to_lcm_times_dp_size_and_fills_gaps():
     """Layout offsets fill gaps and the total size is padded to LCM * DP size."""
-    shapes = [torch.Size((5, 4)), torch.Size((2, 6)), torch.Size((3,))]
+    shapes = [torch.Size((5, 64)), torch.Size((2, 96)), torch.Size((3,))]
     layout = layout_builder.build_for_row_atomic(shapes, dp_size=2)
 
     assert layout.tensor_shapes == tuple(shapes)
-    assert layout.tensor_to_offset == (0, 24, 20)
-    assert layout.size == 48
+    assert layout.tensor_to_offset == (0, 384, 320)
+    assert layout.size == 768
 
 
 def test_layout_aligns_fragment_offsets_to_rows():
@@ -33,8 +33,22 @@ def test_layout_aligns_fragment_offsets_to_rows():
     shapes = [torch.Size((4, 4)), torch.Size((1, 6))]
     layout = layout_builder.build_for_row_atomic(shapes, dp_size=2)
 
-    assert layout.tensor_to_offset == (0, 18)
-    assert layout.size == 24
+    # The first multiple of both 6 and 64 after the first tensor is 192.
+    assert layout.tensor_to_offset == (0, 192)
+    assert layout.size == 216
+
+
+def test_padded_layout_rejects_misaligned_pair_and_keeps_rank_granularity():
+    layout = layout_builder.build_for_row_atomic([(4, 4), (4, 4), (1, 6)], dp_size=2)
+    assert layout.tensor_to_offset == (0, 64, 192)
+    assert layout.size == 216
+    assert layout.has_equal_shard_sizes
+
+
+def test_padded_layout_keeps_empty_fragments_outside_paired_tensors():
+    layout = layout_builder.build_for_row_atomic([(5, 64), (4, 64), (1, 96), (0, 1)], dp_size=2)
+    assert layout.tensor_to_offset[:2] == (0, 320)
+    assert layout.tensor_to_offset[3] >= 576
 
 
 def test_uneven_layout_excludes_alignment_gaps_from_split_targets():
@@ -66,7 +80,7 @@ def test_uneven_layout_aligns_tensor_offsets():
     """Every tensor starts at a multiple of the alignment and ranks never split a row."""
     shapes = [torch.Size((1,)), torch.Size((1,)), torch.Size((1,)), torch.Size((24, 96))]
     layout = layout_builder.build_for_row_atomic_unpadding(shapes, dp_size=4)
-    alignment = layout_builder.UNPADDED_TENSOR_ALIGNMENT
+    alignment = layout_builder.TENSOR_ALIGNMENT
     assert layout.tensor_to_offset == (0, alignment, 2 * alignment, 3 * alignment)
     assert layout.size == 3 * alignment + 24 * 96
     layout.validate_for_row_atomic()
@@ -194,8 +208,8 @@ def test_get_local_range_rejects_mesh_size_mismatch(distributed_setup):
     layout = layout_builder.build_for_row_atomic(
         [torch.Size((4, 4)), torch.Size((2, 4))], dp_size=2
     )
-    assert layout.rank_to_offset == (0, 12)
-    assert layout.get_local_range(mesh, (Replicate(),)) == Range(0, 24)
+    assert layout.rank_to_offset == (0, 36)
+    assert layout.get_local_range(mesh, (Replicate(),)) == Range(0, 72)
     with pytest.raises(ValueError, match="built for 2 shards"):
         layout.get_local_range(mesh, (RowAtomic(),))
 

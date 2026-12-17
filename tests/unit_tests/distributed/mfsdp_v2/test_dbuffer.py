@@ -32,12 +32,11 @@ def _row_atomic_layout(tensors, mesh, shard_layout, *, block_size=1):
 
 
 def _assert_layout_matches_shard_layout(layout, tensors, shard_layout) -> None:
-    """Padded layouts have equal segments; unpadded ones store the data at aligned offsets."""
+    """Both layouts align tensor starts. Only padded layouts require equal segments."""
+    assert all(offset % layout_builder.TENSOR_ALIGNMENT == 0 for offset in layout.tensor_to_offset)
     if shard_layout is ShardLayout.PADDED:
         assert layout.has_equal_shard_sizes
     else:
-        alignment = layout_builder.UNPADDED_TENSOR_ALIGNMENT
-        assert all(offset % alignment == 0 for offset in layout.tensor_to_offset)
         assert layout.size == layout.tensor_to_offset[-1] + tensors[-1].numel()
 
 
@@ -100,11 +99,11 @@ def test_compute_layout_fills_lcm_padding_gaps(distributed_setup):
 
     # P0-P4 are zero-based logical tensor names matching tensor indices.
     shapes = [
-        torch.Size((2, 6)),  # P0
-        torch.Size((4, 4)),  # P1
-        torch.Size((4, 4)),  # P2
-        torch.Size((1, 2)),  # P3
-        torch.Size((1, 6)),  # P4
+        torch.Size((2, 96)),  # P0
+        torch.Size((4, 64)),  # P1
+        torch.Size((4, 64)),  # P2
+        torch.Size((1, 32)),  # P3
+        torch.Size((1, 96)),  # P4
     ]
 
     mesh = init_device_mesh(distributed_setup.device.type, (5,))
@@ -120,23 +119,23 @@ def test_compute_layout_fills_lcm_padding_gaps(distributed_setup):
     )
     layout = buffer.layout
     expected_local_shapes_by_rank = [
-        [(2, 6), (0, 4), (0, 4), (0, 2), (0, 6)],
-        [(0, 6), (3, 4), (0, 4), (0, 2), (0, 6)],
-        [(0, 6), (1, 4), (1, 4), (1, 2), (0, 6)],
-        [(0, 6), (0, 4), (3, 4), (0, 2), (0, 6)],
-        [(0, 6), (0, 4), (0, 4), (0, 2), (1, 6)],
+        [(2, 96), (0, 64), (0, 64), (0, 32), (0, 96)],
+        [(0, 96), (3, 64), (0, 64), (0, 32), (0, 96)],
+        [(0, 96), (1, 64), (1, 64), (1, 32), (0, 96)],
+        [(0, 96), (0, 64), (3, 64), (0, 32), (0, 96)],
+        [(0, 96), (0, 64), (0, 64), (0, 32), (1, 96)],
     ]
 
     assert layout.tensor_shapes == tuple(shapes)
-    assert layout.tensor_to_offset == (0, 12, 32, 28, 48)
-    assert layout.size == 60
+    assert layout.tensor_to_offset == (0, 192, 512, 448, 768)
+    assert layout.size == 960
     expected_local_shapes = expected_local_shapes_by_rank[mesh.get_local_rank(0)]
     for index, expected_shape in enumerate(expected_local_shapes):
         assert buffer.get_tensor_view(index).shape == torch.Size(expected_shape)
         assert buffer.get_dtensor(index).shape == shapes[index]
     assert layout.has_equal_shard_sizes
     assert layout.dp_size == 5
-    assert layout.rank_to_offset == (0, 12, 24, 36, 48)
+    assert layout.rank_to_offset == (0, 192, 384, 576, 768)
 
 
 def test_constructor_allocates_local_buffer(distributed_setup):
@@ -1264,11 +1263,15 @@ def test_allgather_into_symmetric_view_keeps_surrounding_data(distributed_setup,
 
 def test_replicate_view_to_tensor_atomic_rejects_split_tensors(distributed_setup):
     """Viewing a Replicate buffer as TensorAtomic rejects tensors that span rank segments."""
-    if distributed_setup.world_size < 3:
-        pytest.skip("DBuffer layout test requires at least 3 ranks.")
+    if distributed_setup.world_size < 2:
+        pytest.skip("DBuffer layout test requires at least 2 ranks.")
 
     mesh = init_device_mesh(distributed_setup.device.type, (distributed_setup.world_size,))
-    tensors = _same_tensors_on_all_ranks(distributed_setup.device)
+    # Each rank owns two rows, so the first tensor necessarily spans ranks.
+    tensors = [
+        torch.ones((2 * mesh.size() - 1, 64), device=distributed_setup.device),
+        torch.ones((1, 64), device=distributed_setup.device),
+    ]
 
     replicated_buffer = DBuffer.distribute_tensors(tensors, mesh, [Replicate()])
     with pytest.raises(ValueError, match="incompatible"):
