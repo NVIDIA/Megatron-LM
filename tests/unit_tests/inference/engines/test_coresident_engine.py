@@ -20,6 +20,10 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from megatron.core.inference.batch_dimensions_utils import (
+    CUDAGraphBatchDimensionBuilder,
+    InferenceBatchDimensions,
+)
 from megatron.core.inference.config import CoresidentConfig, InferenceConfig, KVCacheManagementMode
 from megatron.core.inference.contexts.dynamic_context import BlockOverflowError
 from megatron.core.inference.coresident import expert_sharing
@@ -31,6 +35,7 @@ from megatron.core.inference.coresident.green_context import (
     sm_partitions,
     whole_device_partition,
 )
+from megatron.core.inference.coresident.prefill_executor import _prefill_only_graphs
 from megatron.core.inference.coresident.prefill_worker import (
     PREFILL_THREAD_STATE,
     check_cuda_env,
@@ -829,6 +834,35 @@ def test_prefill_must_fit_mtp_lookahead(outputs, limit):
     assert isinstance(check(engine, request), BlockOverflowError)
     context.enable_mtp_kv_cache = False
     assert check(engine, request) is None
+
+
+@pytest.mark.parametrize("drafts", [0, 2])
+def test_prefill_worker_omits_only_unused_decode_slots(drafts):
+    dummy = InferenceBatchDimensions(4 * (drafts + 1), 0, 4)
+    mixed = InferenceBatchDimensions(512, 4, 12)
+    full = InferenceBatchDimensions(512, 16, 0)
+    unaligned = InferenceBatchDimensions(256, 2, 14)
+    # Without decode slots, one of the four synthetic prompts would fill its context.
+    at_limit = InferenceBatchDimensions(1024, 4, 12)
+    original = [at_limit, full, mixed, unaligned, dummy]
+    graphs = _prefill_only_graphs(original, 4, 256, drafts)
+    compact = InferenceBatchDimensions(512, 4, 0)
+    assert graphs == [at_limit, full, compact, unaligned, dummy]
+    assert mixed.decode_req_count == 12
+    assert _prefill_only_graphs(original + [compact], 4, 256, drafts) == graphs
+
+    def match(table, prompts):
+        return CUDAGraphBatchDimensionBuilder.match_graph_config(
+            InferenceBatchDimensions(512, prompts, 0),
+            table,
+            match_ep_token_counts=False,
+            num_speculative_tokens=drafts,
+        )
+
+    for prompts in (1, 4):
+        assert match(original, prompts) == mixed
+        assert match(graphs, prompts) == compact
+    assert match(graphs, 5) == match(original, 5) == full
 
 
 def test_worker_chunking_applies_to_both_contexts():

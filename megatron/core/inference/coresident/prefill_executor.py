@@ -15,6 +15,7 @@ runs on one of the executor's SM levels, a green-context stream that its engine 
 
 import queue
 import time
+from dataclasses import replace
 
 import torch
 import torch.distributed as dist
@@ -25,6 +26,39 @@ from megatron.core.inference.contexts.attention_context.mamba_metadata import (
 from megatron.core.inference.coresident.messages import MambaCommit, RoundResult, RoundStarted
 from megatron.core.inference.engines.dynamic.engine import DynamicInferenceEngine
 from megatron.core.inference.inference_request import DynamicInferenceRequest
+from megatron.core.utils import get_pg_size
+
+
+def _prefill_only_graphs(graphs, tp_size, max_sequence_length, num_speculative_tokens):
+    """Keep each prefill bucket's token and prompt counts, dropping unused decode rows.
+
+    Real waves contain only prompts, so the matcher never needs a mixed graph's decode
+    capacity. Each such slot otherwise costs a whole verification window of logits and
+    a padded draft row. Keep decode-only graphs for idle expert-parallel peers.
+    """
+    result = {}
+    for graph in graphs:
+        # Keep the draft batch TP-aligned. As in the graph builder, each synthetic
+        # prefill needs room for one generated token during capture.
+        p = graph.prefill_req_count
+        if (
+            graph.decode_req_count
+            and p > 0
+            and p % tp_size == 0
+            and graph.token_count <= p * (max_sequence_length - 1)
+        ):
+            graph = replace(graph, decode_req_count=0)
+        result[graph] = None
+
+    # Keep the builder's capture order by prefill tokens, largest first.
+    return sorted(
+        result,
+        key=lambda g: (
+            g.token_count - g.decode_req_count * (num_speculative_tokens + 1),
+            g.decode_req_count,
+        ),
+        reverse=True,
+    )
 
 
 class PrefillExecutorEngine(DynamicInferenceEngine):
@@ -35,6 +69,23 @@ class PrefillExecutorEngine(DynamicInferenceEngine):
     """
 
     requires_recurrent_state_dummy_slot = True
+
+    def __init__(self, controller, context):
+        # Specialize the worker's graph list before the base engine captures it.
+        tp_size = get_pg_size(controller.inference_wrapped_model.tp_group)
+        if (
+            context._nvls_dispatcher
+            and tp_size > 1
+            and context.config.materialize_only_last_token_logits
+            and not controller.model_config.batch_invariant_mode
+        ):
+            context.cuda_graph_batch_dimensions_list = _prefill_only_graphs(
+                context.cuda_graph_batch_dimensions_list,
+                tp_size,
+                context.max_sequence_length,
+                context.num_speculative_tokens,
+            )
+        super().__init__(controller, context)
 
 
 class PrefillExecutor:
