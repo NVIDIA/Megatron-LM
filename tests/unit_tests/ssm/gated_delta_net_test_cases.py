@@ -66,6 +66,11 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
     def test_gpu_forward_thd_correctness(self):
         if self.sp_size > 1:
             pytest.skip("Sequence parallel is not supported for this test case.")
+        # Both formats must run the same compiled gating helpers. Earlier tests in
+        # this process can use up a helper's recompile limit; a call that then matches
+        # no cached entry runs uncompiled, and the rounding difference exceeds these
+        # tolerances. Start from an empty compile cache.
+        torch._dynamo.reset()
 
         if self.use_gdn2:
             # FLA uses different kernels for SBHD and THD:
@@ -115,6 +120,8 @@ class GatedDeltaNetModuleTestCases(GatedDeltaNetTestBase):
     def test_gpu_forward_thd_padding_correctness(self):
         if self.sp_size > 1:
             pytest.skip("Sequence parallel is not supported for this test case.")
+        # Start from an empty compile cache; see test_gpu_forward_thd_correctness.
+        torch._dynamo.reset()
 
         if self.use_gdn2:
             # See test_gpu_forward_thd_correctness: varlen vs batched kernel paths only
