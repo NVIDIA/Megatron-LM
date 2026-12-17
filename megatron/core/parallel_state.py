@@ -315,8 +315,11 @@ def create_group(
     use_local_synchronization=False,
     group_desc=None,
 ):
-    """Creates a ProcessGroup."""
-    local_sync = can_use_local_sync(use_local_synchronization, backend)
+    """Create a group with the caller's synchronization policy.
+
+    Only the caller can choose global enumeration: nonmembers may have
+    already skipped this call.
+    """
     kwargs = {
         "ranks": ranks,
         "timeout": timeout,
@@ -324,7 +327,7 @@ def create_group(
         "pg_options": pg_options,
         "group_desc": group_desc,
     }
-    if local_sync:
+    if use_local_synchronization:
         kwargs["use_local_synchronization"] = True
     if not is_torch_min_version("2.4.0"):
         kwargs.pop("group_desc")

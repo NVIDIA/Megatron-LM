@@ -3,6 +3,7 @@
 """Rank-local process-group membership, fallback and scaling checks."""
 
 import os
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ import torch.distributed as dist
 from megatron.core import parallel_state as ps
 from megatron.core._local_pg_sync import can_use_local_sync
 from megatron.core.hyper_comm_grid import HyperCommGrid
+from megatron.core.utils import is_torch_min_version
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -171,6 +173,32 @@ def test_offset_grid_followed_by_full_grid():
     finally:
         full.destroy()
         sub.destroy()
+
+
+@pytest.mark.skipif(
+    is_torch_min_version("2.14.0"), reason="Newer PyTorch counts even member-only group creations"
+)
+def test_explicit_local_group_before_global_group():
+    """A member-only call must not consume the next global group name on older PyTorch."""
+    if int(os.getenv("WORLD_SIZE", "1")) != 2 or "RANK" not in os.environ:
+        pytest.skip("requires a two-rank torchrun launch")
+    timeout = timedelta(seconds=10)
+    owns_world = not dist.is_initialized()
+    if owns_world:
+        dist.init_process_group("gloo", timeout=timeout)
+    try:
+        rank = dist.get_rank()
+        if rank == 0:
+            ps.create_group([0], backend="gloo", use_local_synchronization=True, timeout=timeout)
+        dist.barrier()
+        group = ps.create_group([0, 1], backend="gloo", timeout=timeout)
+        value = torch.tensor(rank)
+        dist.all_reduce(value, group=group)
+        assert value.item() == 1
+    finally:
+        ps.destroy_model_parallel()
+        if owns_world:
+            dist.destroy_process_group()
 
 
 def test_local_ranks_with_offset():

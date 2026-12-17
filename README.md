@@ -128,9 +128,10 @@ Run from the repository root in a Megatron development environment with eight GP
 The check uses Python 3.12, PyTorch 2.14.1 with CUDA 13.0, NCCL 2.30.7,
 Transformer Engine 3.0 (development build), pytest, einops and eight B300 GPUs.
 Use an unbound NCCL default group and the default initialization barrier setting
-to exercise rank-local creation. PyTorch versions before 2.14 and partial
-grids use global creation. Multi-stage pipelines and custom embedding callbacks
-create pipeline and embedding groups in global order on every rank.
+to exercise rank-local creation. Model and grid initialization use global
+creation on PyTorch before 2.14 or on partial grids. Multi-stage pipelines
+and custom embedding callbacks create pipeline and embedding groups in
+global order on every rank.
 
 The tests compare ordered membership and run collectives with eight ranks,
 including two tensor shards across four pipeline stages, two shared sequence
@@ -153,6 +154,17 @@ python -m torch.distributed.run --standalone --nproc-per-node=8 -m pytest -q \
   tests/unit_tests/test_parallel_state_teardown_fp8.py &&
 python -m torch.distributed.run --standalone --nproc-per-node=4 -m pytest -q \
   tests/unit_tests/generalized_tensor_parallel/test_gtp_cp_overlap.py
+```
+
+On PyTorch 2.10 with Gloo and Triton installed, run this CPU check. Rank zero
+creates a local singleton before both ranks form a global group and sum
+their ranks. Direct `create_group` calls preserve the caller's synchronization
+choice. PyTorch 2.14 counts local calls too, so this asymmetric sequence
+only applies to older versions.
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=2 -m pytest -q \
+  tests/unit_tests/test_parallel_state_local_pg_init.py::test_explicit_local_group_before_global_group
 ```
 
 ## Citation
