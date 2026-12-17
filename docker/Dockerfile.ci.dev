@@ -69,10 +69,21 @@ EOF
 # bundled UCX shares one process with it, and NIXL's UCX plugin binds to the HPC-X symbols and
 # crashes. Build NIXL against /opt/hpcx/ucx so its engine processes load a single UCX.
 FROM base AS nixl-wheel
-# Must match the nixl version in uv.lock; main checks this after installing the wheel.
-ARG NIXL_VERSION=1.5.2
-RUN bash -ex <<"EOF"
+RUN --mount=type=bind,source=uv.lock,target=/opt/uv.lock \
+    bash -ex <<"EOF"
     export PATH="/usr/local/cuda/bin:${PATH}"
+    # Build the locked nixl-cu13 version so a relock moves this wheel with it; main checks it
+    # matches nixl after installing.
+    NIXL_VERSION=$(python - <<'PY'
+import tomllib
+
+with open("/opt/uv.lock", "rb") as lock_file:
+    packages = tomllib.load(lock_file)["package"]
+versions = [package["version"] for package in packages if package["name"] == "nixl-cu13"]
+assert len(versions) == 1, f"expected one locked nixl-cu13 version, found {versions}"
+print(versions[0])
+PY
+)
     git clone --depth 1 --branch "v${NIXL_VERSION}" https://github.com/ai-dynamo/nixl.git /tmp/nixl
     uv venv --system-site-packages /tmp/nixl-build
     uv pip install --python /tmp/nixl-build/bin/python meson ninja pybind11 meson-python patchelf tomlkit
