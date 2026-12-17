@@ -603,6 +603,10 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
     # complete modules (nonempty, ending in a dot), never a wildcard or all keys.
     HF_EXPORT_IGNORED_SOURCE_PREFIXES: ClassVar[tuple[str, ...]] = ()
 
+    # Select HF-only keys to copy verbatim after mapped weights. Matching keys must
+    # have no Megatron owner; mapped weights and their scale companions use mappings.
+    HF_PASSTHROUGH_KEY: ClassVar[Callable[[str], bool] | None] = None
+
     # Leave unset unless HF export must copy nonstandard files in addition to the usual artifacts,
     # for example ``["*reasoning_parser.py"]``.
     ADDITIONAL_FILE_PATTERNS = None
@@ -2013,7 +2017,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
 
         Yields:
             HuggingFace weight tuples, optionally carrying source names, followed
-            by one ``None`` boundary marker after every conversion task.
+            by one ``None`` boundary marker per mapped task and per selected HF-only key.
 
         Example:
             .. code-block:: python
@@ -2222,6 +2226,20 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
             del megatron_weights, converted_weights_dict, merged_result, tensor
             yield None
 
+        select_key = type(self).HF_PASSTHROUGH_KEY
+        if select_key is None or hf_state_dict is None:
+            return
+        emit = self._should_emit_hf_passthrough(
+            megatron_model, current_pp_stage_only=current_pp_stage_only
+        )
+        for name in sorted(key for key in hf_state_dict if select_key(key)):
+            if emit:
+                yield from HFWeightTuple(name, hf_state_dict[name]).iter_finalized(
+                    cpu=cpu, megatron_param_names=() if with_megatron_names else None
+                )
+            # Non-writers skip tensor reads but still finish the same group on every rank.
+            yield None
+
     @torch.no_grad()
     def stream_weights_megatron_to_hf(
         self,
@@ -2259,7 +2277,7 @@ class MegatronModelBridge(MegatronQuantizationBridge, Generic[HFPreTrained, Mega
         weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
     ) -> Iterable[tuple[HFWeightTuple | HFSourcedWeightTuple, ...]]:
-        """Export one materialized output tuple per conversion task."""
+        """Export one output tuple per mapped task, then one per selected HF-only key."""
         outputs = []
         for event in self._stream_weight_events_megatron_to_hf(
             megatron_model,
