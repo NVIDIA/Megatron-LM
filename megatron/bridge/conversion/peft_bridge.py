@@ -33,6 +33,7 @@ import torch
 from megatron.bridge.conversion.gtp import _gather_gtp_weight
 from megatron.bridge.conversion.param_mapping import (
     ColumnParallelMapping,
+    MambaInProjMapping,
     ReplicatedMapping,
     RowParallelMapping,
     _split_gdn_grouped_to_separate,
@@ -802,6 +803,12 @@ class MegatronPeftBridge:
                     RowParallelMapping if input_is_parallel else ColumnParallelMapping
                 )
                 linear_out_mapping_cls = ColumnParallelMapping
+                base_mapping = mapping_registry.megatron_to_hf_lookup(
+                    f"{global_base_prefix}{base_suffix}"
+                )
+                if isinstance(base_mapping, MambaInProjMapping):
+                    # LoRA B shares the base projection's per-rank z|x|B|C|dt layout.
+                    linear_out_mapping_cls = MambaInProjMapping
             else:
                 linear_in_mapping_cls = ReplicatedMapping
                 linear_out_mapping_cls = ReplicatedMapping

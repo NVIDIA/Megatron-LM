@@ -251,3 +251,37 @@ def test_grouped_expert_adapter_export(layout, tmp_path_dist_ckpt, request):
             (IsADirectoryError, RuntimeError), match="(Is a directory|IsADirectoryError)"
         ):
             bridge.save_hf_adapter([model], invalid_output, peft_config=peft, show_progress=False)
+
+
+def test_nemotron_mamba_in_proj_gathers_each_lora_component(monkeypatch, request):
+    from megatron.bridge.models.nemotron.nemotron_3.nemotron_3_bridge import Nemotron3Bridge
+    from megatron.core import parallel_state
+    from tests.unit_tests.test_utilities import Utils
+
+    if Utils.world_size < 2:
+        pytest.skip("Requires two tensor-parallel ranks")
+    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
+    request.addfinalizer(Utils.destroy_model_parallel)
+    rank = parallel_state.get_tensor_model_parallel_rank()
+    config = SimpleNamespace(
+        mamba_num_heads=4, mamba_head_dim=1, mamba_state_dim=1, mamba_num_groups=2
+    )
+    # Each TP rank holds two z rows, two x rows, one B, one C, and two dt.
+    rows = torch.arange(8, dtype=torch.float32, device="cuda").unsqueeze(1)
+    adapter = SimpleNamespace(
+        linear_in=SimpleNamespace(weight=torch.ones(1, 2, device="cuda")),
+        linear_out=SimpleNamespace(weight=rows + 100 * rank, config=config),
+    )
+    bridge = Nemotron3Bridge()
+    bridge.hf_config = SimpleNamespace()
+    prefix = "decoder.layers.0.mixer.in_proj"
+    monkeypatch.setattr(
+        bridge,
+        "_megatron_global_adapters_info_all_pp_ranks",
+        lambda _: [(prefix + ".adapter", prefix, False, True, False, 1, 1, 0, 0)],
+    )
+    monkeypatch.setattr(bridge, "_get_adapter_wrap_module", lambda *_: (adapter, None))
+    tasks = bridge.build_adapter_conversion_tasks([torch.nn.Module()])
+    result = bridge.materialize_adapter_weights(tasks[prefix])[0].linear_out_weight.weight
+    expected = torch.cat([part for c in rows.split([2, 2, 1, 1, 2]) for part in (c, c + 100)])
+    torch.testing.assert_close(result, expected)
