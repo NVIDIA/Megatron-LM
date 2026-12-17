@@ -230,6 +230,8 @@ def inkling2_small_sft_128gpu_gb200_bf16_config() -> PretrainConfigContainer:
 def inkling2_small_sft_96gpu_gb200_bf16_config() -> PretrainConfigContainer:
     """Return the Inkling 2 Small BF16 full SFT recipe for 96 GB200 GPUs (TP4, PP3, EP32).
 
+    Early, unoptimized recipe: it uses full activation recompute on most layers.
+
     It trains the 128-GPU recipe's data, batch and schedule on three pipeline stages of 16 decoder
     blocks, each with one EP32 group in one NVL72 domain. As in Bridge, the first 20 of each
     stage's 32 layers recompute their activations. The last step saves the model weights, without
@@ -306,6 +308,8 @@ def inkling2_small_sft_96gpu_gb200_bf16_config() -> PretrainConfigContainer:
 
 def inkling2_small_sft_128gpu_gb200_bf16_long_context_config() -> PretrainConfigContainer:
     """Return the Inkling 2 Small BF16 32K full SFT recipe for 128 GB200 GPUs (TP4, PP4, CP4, EP32).
+
+    Early, unoptimized recipe: it uses full activation recompute on most layers.
 
     A 20-step run on 32K packs of Tulu 3 conversations. Context parallelism leaves two
     data-parallel replicas, so each runs four packs per step (GBS 8) and keeps the four pipeline
@@ -465,6 +469,8 @@ def inkling2_small_peft_32gpu_gb200_bf16_config() -> PretrainConfigContainer:
 def inkling2_small_peft_16gpu_gb200_bf16_config() -> PretrainConfigContainer:
     """Return the Inkling 2 Small BF16 LoRA recipe for 16 GB200 GPUs (TP2, EP16).
 
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
     It trains the 32-GPU LoRA recipe's adapters on the same data, batch and schedule. The frozen
     base runs in one pipeline stage: its EP16 group is all 16 GPUs in one NVL72 domain, and
     sequence parallelism over TP2 leaves eight data-parallel replicas, one pack each per step
@@ -545,6 +551,8 @@ def inkling2_small_peft_16gpu_gb200_bf16_config() -> PretrainConfigContainer:
 
 def inkling2_small_sft_128gpu_gb200_bf16_multimodal_config() -> PretrainConfigContainer:
     """Return the Inkling 2 Small BF16 image-text full SFT recipe for 128 GB200 GPUs (TP4, PP4, EP32).
+
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
 
     A 100-step run on CORD-v2 receipts. Sequence parallelism over TP4 leaves eight data-parallel
     replicas, eight receipts each per step (GBS 64). Images take one token per 40x40-pixel patch,

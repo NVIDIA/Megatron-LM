@@ -43,6 +43,8 @@ from megatron.training.peft import LoRAConfig
 def gemma4_vl_26b_sft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return full SFT of Gemma 4 VL 26B-A4B on CORD-v2 for eight H100 GPUs.
 
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
     TP4 with sequence parallelism and EP8 (dense DP 2, expert DP 1), full recompute of every
     layer, MBS 1, GBS 32, sequence length 4096. The LR warms up to 5e-5 over 10 iterations and
     follows a cosine to 5e-6 over 50; the recipe trains 40 iterations and validates every 10.

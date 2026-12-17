@@ -129,6 +129,8 @@ def glm52_pretrain_416gpu_h100_bf16_config() -> PretrainConfigContainer:
 def glm52_sft_416gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return the GLM-5.2 bounded full SFT recipe for 416 H100 GPUs (TP1, PP13, CP16, EP32).
 
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
     It fine-tunes on the first 10,000 Tulu 3 conversations, packed offline into 2,048-token rows.
     Native SFT batches are always padded to the full row; Bridge pads this recipe's rows only to
     the length of their pack.
@@ -213,6 +215,8 @@ def glm52_sft_416gpu_h100_bf16_config() -> PretrainConfigContainer:
 def glm52_sft_608gpu_h100_bf16_200k_config() -> PretrainConfigContainer:
     """Return the GLM-5.2 200K packed SFT recipe for 608 H100 GPUs (TP1, PP19, CP32, EP32).
 
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
     It packs the conversations of work/data/glm5-2/synthetic-200k offline into 200,000-token rows.
     """
     # Optional dataset dependencies are needed only when building an SFT recipe.
@@ -285,6 +289,8 @@ def glm52_sft_608gpu_h100_bf16_200k_config() -> PretrainConfigContainer:
 
 def glm52_peft_208gpu_h100_bf16_config() -> PretrainConfigContainer:
     """Return the GLM-5.2 bounded LoRA recipe for 208 H100 GPUs (TP1, PP13, EP16).
+
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
 
     It trains rank-8 attention adapters on the first 10,000 Tulu 3 conversations, packed offline
     into 2,048-token rows. Native SFT batches are always padded to the full row; Bridge pads this
