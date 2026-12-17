@@ -120,6 +120,13 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="xiaomi_mimo_asymmetric_sink_attention",
+        sources=("megatron/bridge/models/xiaomi_mimo/modeling/attention.py",),
+        tests=(K + "test_xiaomi_mimo_attention.py",),
+        kind="dispatch",
+        notes="TE fused attention with asymmetric Q/K and V, GQA, sliding windows, and frozen learnable sinks.",
+    ),
+    KernelEntry(
         name="peft_grouped_and_fused",
         sources=(
             "megatron/core/transformer/peft/adapters.py",
