@@ -366,6 +366,8 @@ def qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_dynamic_cp_config(
 def qwen35_text_35b_a3b_sft_8gpu_gb200_bf16_dynamic_cp_config() -> PretrainConfigContainer:
     """Return a Qwen3.5-35B-A3B long-context SFT config with global-batch packing and dynamic CP.
 
+    Early, unoptimized recipe: it uses full activation recompute on every layer.
+
     Fine-tunes on the CoderForge Preview SWE-Rebench trajectories (long, heavy-tailed chat
     samples) with Megatron Core's online sequence-packing scheduler: unpacked samples are
     packed into THD bins once per step across the DP x CP pool, and every bin runs on a
