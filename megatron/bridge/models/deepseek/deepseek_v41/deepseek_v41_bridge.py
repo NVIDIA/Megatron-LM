@@ -54,6 +54,7 @@ from transformers import AutoTokenizer, PretrainedConfig
 
 from megatron.bridge.conversion.mapping_registry import MegatronMappingRegistry
 from megatron.bridge.conversion.model_bridge import (
+    ExportWeightDtype,
     HFSourcedWeightTuple,
     HFWeightTuple,
     MegatronModelBridge,
@@ -428,10 +429,10 @@ class DeepSeekV41Bridge(MegatronModelBridge):
     ) -> dict[str, torch.Tensor]:
         """Restore the source checkpoint's quantized weight/scale pairs.
 
-        With an explicit export dtype the weights stay as they are; the generic export path
-        casts them.
+        Only the default ``"source"`` export does: with ``"megatron"`` or an explicit dtype the
+        weights stay as they are, and the generic export path casts them.
         """
-        if task.weight_dtype is not None:
+        if task.skip_requantize:
             return converted_weights_dict
         result: dict[str, torch.Tensor] = {}
         for name, weight in converted_weights_dict.items():
@@ -471,7 +472,7 @@ class DeepSeekV41Bridge(MegatronModelBridge):
         cpu: bool = True,
         show_progress: bool = True,
         conversion_tasks: list[WeightConversionTask] | None = None,
-        weight_dtype: torch.dtype | None = None,
+        weight_dtype: ExportWeightDtype = "source",
         with_megatron_names: bool = False,
         current_pp_stage_only: bool = False,
     ) -> Iterable[HFWeightTuple | HFSourcedWeightTuple]:
@@ -499,10 +500,12 @@ class DeepSeekV41Bridge(MegatronModelBridge):
         hf_state_dict: Mapping[str, torch.Tensor] = state if state is not None else {}
 
         for name, table in trained_tables.items():
-            if weight_dtype is not None:
+            if weight_dtype == "source":
+                exported = checkpoint_io.quantize_like_release(name, table, hf_state_dict)
+            elif isinstance(weight_dtype, torch.dtype):
                 exported = {name: table.to(weight_dtype)}
             else:
-                exported = checkpoint_io.quantize_like_release(name, table, hf_state_dict)
+                exported = {name: table}
             for exported_name, tensor in exported.items():
                 yield from HFWeightTuple(exported_name, tensor).iter_finalized(
                     cpu=cpu, megatron_param_names=sources

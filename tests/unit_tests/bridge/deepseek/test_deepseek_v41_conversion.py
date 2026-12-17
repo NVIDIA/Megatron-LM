@@ -1071,6 +1071,29 @@ class TestDeepSeekV41ToyConversion:
                 tensor.contiguous().view(torch.uint8), source[name].contiguous().view(torch.uint8)
             ), name
 
+    @pytest.mark.parametrize("weight_dtype", ["megatron", torch.float32])
+    def test_plain_exports_leave_the_engram_tables_unencoded(
+        self, tmp_path_dist_ckpt, weight_dtype
+    ):
+        """Only a "source" export restores the released encoding of a trained table."""
+        with TempNamedDir(tmp_path_dist_ckpt / "deepseek_v41_plain_export") as directory:
+            if torch.distributed.get_rank() == 0:
+                _toy_checkpoint(directory, quantized=True)
+            torch.distributed.barrier()
+            bridge = AutoBridge.from_hf_pretrained(directory / "checkpoint")
+            models = bridge.get_model(
+                bridge.get_model_config(), wrap_with_ddp=False, mixed_precision_wrapper=None
+            )
+            exported = dict(
+                bridge.export_hf_weights(
+                    models, cpu=True, show_progress=False, weight_dtype=weight_dtype
+                )
+            )
+
+        expected = torch.float32 if weight_dtype is torch.float32 else torch.bfloat16
+        for name in ("layers.1.engram.embed.weight", "layers.3.engram.embed.weight"):
+            assert exported[name].dtype == expected, name
+
     @pytest.mark.launch_on_gb200
     def test_fp8_parameters_export_as_they_were_quantized(self, tmp_path_dist_ckpt):
         """A model that keeps MXFP8 weights exports every tensor, the quantized ones rounded."""
