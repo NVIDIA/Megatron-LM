@@ -17,8 +17,9 @@ summary: >
   On 128 GB300s, an earlier driver imported the pinned MXFP4 release, replayed
   an optimizer step and exported BF16 weights. A separate 128K pretraining
   benchmark with random weights at CP32 and EP16 sustained 195.25 model
-  TFLOP/s/GPU. The public commands below still need full-model verification
-  at the target Megatron-LM revision.
+  TFLOP/s/GPU. The training metrics below come from 25-step runs with
+  random weights and mock data. Verification with the pinned checkpoint
+  remains pending.
 verification_index:
   model_level:
     unverified:
@@ -40,10 +41,14 @@ model:
 # Target environment for pending verification with the in-tree Megatron Bridge.
 verification_environment:
   base_container: nvcr.io/nvidia/pytorch:26.11-py3
-  bridge_commit: 12b017f551f014146e5da732d07e9cc86104dd35  # pragma: allowlist secret
+  bridge_commit: cca494a38f639e1f1ade7ae42adc08d80122b42c  # pragma: allowlist secret
 
 # Run from the repository root. Conversion assumes a configured Slurm account,
 # partition and container image, with work/ on shared storage.
+# For training, supply the node rank and rendezvous settings to torchrun on
+# each node as shown in recipes/gb300/README.md. Metrics use steps 1 and 25
+# for loss and steps 16–25 for average time and model TFLOP/s/GPU. Token
+# throughput divides 4,096 slots per GPU by the mean step time in seconds.
 items:
   hf_to_megatron_cpu:
     status: unverified
@@ -144,10 +149,22 @@ items:
         context_parallel_size: 32
         moe_dispatcher: ncclep
       command: >
-        uv run --no-sync python examples/bridge/recipes/run_recipe.py --dry-run
+        uv run --no-sync python -m torch.distributed.run --nnodes=32 --nproc-per-node=4
+        examples/bridge/recipes/run_recipe.py
         --recipe megatron.bridge.models.ergo.recipes.gb300.ergo:ergo_128k_sft_config
+      metrics:
+        initial_loss: 14.10648
+        final_loss: 12.20737
+        last_10_steps_step_time_ms_avg: 7755.23
+        last_10_steps_model_tflops_per_gpu_avg: 229.21
+        last_10_steps_tokens_per_second_per_gpu_avg: 528.16
       expected_result: >
-        The dry run validates a 131,072-token pack per replica. Use the SFT
-        instructions in recipes/gb300/README.md to load pretrained weights and
-        packed JSONL conversations. Verify conversation boundaries, padding
-        masks and finite updates at CP32 on the full model.
+        On 2026-12-16 the full-size SFT recipe completed 25 steps on 128 GB300s
+        with random weights and mock SFT data. Megatron FSDP v2 used full
+        sharding with TP1/PP1/ETP1, CP32/EP16/DP4 and MBS1/GBS4. Each replica
+        received one mock sequence padded to 131,072 tokens. The loss mask
+        excluded padding. Token-slot throughput includes padding. No updates
+        were skipped.
+
+        Fine-tuning the imported checkpoint on real packed conversations
+        remains unverified. See recipes/gb300/README.md for the data format.
