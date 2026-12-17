@@ -198,28 +198,33 @@ def build_for_row_atomic_unpadding(
     alignments = _row_atomic_alignments(tensor_shapes, block_size)
 
     tensor_to_offset: list[int] = []
-    # Compute split targets in data coordinates, then map them to aligned buffer offsets.
+    # (start, end, alignment) of every nonempty tensor, in ascending start order.
+    aligned_spans: list[tuple[int, int, int]] = []
+    # Balance ranks by data size, excluding gaps between aligned tensors.
     data_starts: list[int] = []
-    next_offset = data_size = 0
-    for shape in tensor_shapes:
+    data_size = 0
+    next_offset = 0
+    for shape, alignment in zip(tensor_shapes, alignments):
         next_offset = _pad_to_multiple(next_offset, TENSOR_ALIGNMENT)
         tensor_to_offset.append(next_offset)
-        data_starts.append(data_size)
+        if shape.numel() > 0:
+            data_starts.append(data_size)
+            data_size += shape.numel()
+            aligned_spans.append((next_offset, next_offset + shape.numel(), alignment))
         next_offset += shape.numel()
-        data_size += shape.numel()
     size = next_offset
 
     def nearest_aligned_boundary(target: int) -> int:
-        # A split rounded to the end belongs to the last nonempty tensor.
-        i = bisect.bisect_right(data_starts, min(target, data_size - 1)) - 1
-        alignment = alignments[i]
-        blocks, remainder = divmod(target - data_starts[i], alignment)
-        if 2 * remainder > alignment:
-            blocks += 1
-        return tensor_to_offset[i] + blocks * alignment
+        # Snap ``target`` to the closest row/block boundary of the tensor containing it.
+        span_index = bisect.bisect_right(data_starts, target) - 1
+        start, end, alignment = aligned_spans[span_index]
+        target += start - data_starts[span_index]
+        lower = start + ((target - start) // alignment) * alignment
+        upper = min(lower + alignment, end)
+        return lower if target - lower <= upper - target else upper
 
     rank_to_offset = [0]
-    if data_size > 0:
+    if size > 0:
         for rank in range(1, dp_size):
             # Round the even split to the nearest element before snapping.
             target = (data_size * rank + dp_size // 2) // dp_size
