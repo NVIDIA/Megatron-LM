@@ -273,8 +273,6 @@ def load_megatron_model(
         "use_cpu_initialization", dist.is_initialized() and dist.get_backend() == "gloo"
     )
     kwargs.setdefault("wrap_with_ddp", False)
-    common = dist_checkpointing.load_common_state_dict(str(checkpoint))
-    metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
     original_hooks = list(config.pre_wrap_hooks)
     if config.restore_modelopt_state:
         from megatron.core.post_training.modelopt.checkpointing import (
@@ -294,6 +292,8 @@ def load_megatron_model(
     finally:
         config.pre_wrap_hooks = original_hooks
     try:
+        common = dist_checkpointing.load_common_state_dict(str(checkpoint))
+        metadata = dist_checkpointing.load_content_metadata(preloaded_state_dict=common)
         template = _model_state_dict(models, metadata)
         loaded = dist_checkpointing.load(template, str(checkpoint))
         for i, model in enumerate(unwrap_model(models)):
