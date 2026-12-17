@@ -16,17 +16,18 @@ building equal ones. Checked:
 * test_csa2's CSA2 stacks (Full, Reindex, SWA, Reuse, Full, Reindex, Reuse: two KV sources of one
   ratio; the real kernels, cuDNN's deterministic backward) at CP 1 and 2 with the measured
   config's CSA2 switches, with the copy-kernel switches (MCORE_CSA2_COPY_KERNELS,
-  MCORE_CSA2_FUSED_GROUP_MASKS) off and on: every attention kernel call gets the same inputs;
-  outputs, losses, selections and all gradients match the switch off bit for bit; the layouts
-  and maps are built once per ratio and forward; and every built tensor still holds its values
-  after the backward (no consumer wrote one in place);
+  MCORE_CSA2_FUSED_GROUP_MASKS) and the KV gather overlap (MCORE_CSA2_DEFER_KV_GATHER_WAIT,
+  MCORE_CSA2_EARLY_KV_REDUCE_SCATTER) off and on: every attention kernel call gets the same
+  inputs; outputs, losses, selections and all gradients match the switch off bit for bit; the
+  layouts and maps are built once per ratio and forward; and every built tensor still holds its
+  values after the backward (no consumer wrote one in place);
 * chained V4.1 TransformerLayers (TE norms and MXFP8 linears with FP32 main_grad, DSv4 attention
   with the CSA2 core and the measured CP halo switches) with the model's layer kinds and both
   ratios (SWA; r2 Full, Reuse, second r2 Full, Reuse; r1 Full candidate source, Reindex, Reuse)
-  on packed documents with padding rows at CP 1, 2 and 4, with the measured CSA2 switches and
-  the copy-kernel switches off and on: outputs, indexer losses, parameter gradients, main_grads and
-  the input gradient match the switch off bit for bit, eagerly and replayed from one CUDA graph,
-  with the same build counts and untouched cached tensors.
+  on packed documents with padding rows at CP 1, 2 and 4, with the measured CSA2 switches, the
+  copy-kernel switches and the KV gather overlap off and on: outputs, indexer losses, parameter
+  gradients, main_grads and the input gradient match the switch off bit for bit, eagerly and
+  replayed from one CUDA graph, with the same build counts and untouched cached tensors.
 
 The compressor of every KV source takes the forward's first token layout (CSA2State.thd_layout).
 
@@ -48,6 +49,7 @@ from megatron.core.transformer.experimental_attention_variant import csa2
 from megatron.core.transformer.experimental_attention_variant.csa2 import CSA2State
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     csa2_context_parallel,
+    csa2_kv_gather,
     csa2_shared_layouts,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
@@ -291,18 +293,27 @@ def _build_counts(builds):
     return counts
 
 
-# (the copy-kernel switches MCORE_CSA2_COPY_KERNELS and MCORE_CSA2_FUSED_GROUP_MASKS)
-SETTINGS = {"copy_kernels": (True,), "plain": (False,)}
+# (the copy-kernel switches MCORE_CSA2_COPY_KERNELS and MCORE_CSA2_FUSED_GROUP_MASKS; the KV gather
+# overlap MCORE_CSA2_DEFER_KV_GATHER_WAIT and MCORE_CSA2_EARLY_KV_REDUCE_SCATTER)
+SETTINGS = {
+    "copy_kernels+gather": (True, True),
+    "copy_kernels": (True, False),
+    "gather": (False, True),
+    "plain": (False, False),
+}
 
 
 def _settings(cp_size):
-    """The settings of a stack: SETTINGS (at every CP size)."""
-    return list(SETTINGS)
+    """The settings of a stack: SETTINGS, at CP 1 without those that differ only in the KV gather
+    overlap (which acts only under CP)."""
+    return [name for name, (_, gather) in SETTINGS.items() if gather or cp_size > 1]
 
 
 def _set_context(monkeypatch, name):
-    (copy_kernels,) = SETTINGS[name]
+    copy_kernels, gather = SETTINGS[name]
     _copy_nodes()._set(monkeypatch, "both" if copy_kernels else "off")
+    monkeypatch.setattr(csa2_kv_gather, "DEFER_KV_GATHER_WAIT", gather)
+    monkeypatch.setattr(csa2_kv_gather, "EARLY_KV_REDUCE_SCATTER", gather)
 
 
 # ---- test_csa2's CSA2 stacks with the real kernels and the measured switches ---------------------
@@ -501,7 +512,7 @@ def test_layer_stack_bit_identical(monkeypatch, cp_size):
         Utils.destroy_model_parallel()
 
 
-@pytest.mark.parametrize("setting", ["copy_kernels", "plain"])
+@pytest.mark.parametrize("setting", ["copy_kernels", "plain", "copy_kernels+gather"])
 @pytest.mark.parametrize("cp_size", [1, 2, 4])
 def test_layer_stack_captures_in_one_cuda_graph(monkeypatch, cp_size, setting):
     """With the switch on, the stack's forward and backward capture in one CUDA graph (as with

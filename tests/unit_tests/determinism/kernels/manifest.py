@@ -1217,6 +1217,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/experimental_attention_variant/"
             "test_csa2_reindex_chunk_rows.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/"
+            "test_csa2_kv_gather_overlap.py",
             K + "test_component_nvtx.py",
             K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/"
@@ -1278,7 +1280,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "eager and replayed from one CUDA graph) with the measured switches and the copy-kernel "
         "switches (MCORE_CSA2_COPY_KERNELS, MCORE_CSA2_FUSED_GROUP_MASKS) off and on: outputs, "
         "losses, selections and gradients match bit for bit, and no cached tensor changes by the "
-        "end of the backward.",
+        "end of the backward. The opt-in MCORE_CSA2_DEFER_KV_GATHER_WAIT (a CP KV source joins its "
+        "global-KV all-gather after its indexer) and MCORE_CSA2_EARLY_KV_REDUCE_SCATTER (that "
+        "gather's reduce-scatter launched asynchronously before the indexer's projection backward; "
+        "csa2_kv_gather) launch no new kernel: the same collectives carry the same tensors in the "
+        "same order. test_csa2_kv_gather_overlap compares V4.1 attention stacks (CP 2 and 4, ratio "
+        "1 and 2, MXFP8 and BF16, with the CP halo, measured CSA2, shared-KV, "
+        "MCORE_CSA2_COPY_KERNELS and MCORE_CSA2_FUSED_GROUP_MASKS switches off and on, eagerly and "
+        "replayed from one CUDA graph) and the CSA2 CP2 stack's kernel inputs with the default bit "
+        "for bit, and checks where the join, the reduce-scatter launch and its wait now happen.",
     ),
     KernelEntry(
         name="csa_device_copy",

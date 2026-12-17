@@ -42,6 +42,7 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
+    csa2_kv_gather,
     packed_layout,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import (
@@ -1424,6 +1425,7 @@ class CompressedSparseAttention2(MegatronModule):
         cp_group = self.pg_collection.cp if cp_group is None else cp_group
         if not self.is_kv_source:
             state.prepare_shared_tensors(self.layer_idx, cp_group)
+        pending_kv = None
         if self.is_kv_source:
             cp_layout = None
             if thd_layout is None:
@@ -1473,7 +1475,10 @@ class CompressedSparseAttention2(MegatronModule):
                 state.global_kv = apply_csa2_thd_rope(
                     latent, self.rotary_pos_emb, self.config, local_layout, cp_group
                 )
-            if cp_layout is not None:
+            if cp_layout is not None and csa2_kv_gather.defers_kv_gather(self.is_index_source):
+                # MCORE_CSA2_DEFER_KV_GATHER_WAIT: the global KV is joined after the indexer.
+                pending_kv = csa2_kv_gather.gather_shared_k(state, cp_layout, cp_group)
+            elif cp_layout is not None:
                 # One autograd edge per shared tensor: reduce-scatter runs after
                 # all local consumers contribute, including future Reindex/Reuse.
                 indexer_gather = async_gather_from_sequence_parallel_region(
@@ -1560,6 +1565,8 @@ class CompressedSparseAttention2(MegatronModule):
                 f"CSA2 Reuse layer {self.layer_idx} requires indices from layer "
                 f"{self.index_source_layer} in the same forward's CSA2State."
             )
+        if pending_kv is not None:
+            csa2_kv_gather.join_shared_kv(state, pending_kv, pack=self.use_fused_kernels)
         return state.global_kv, state.global_indices, scores if use_indexer_loss else None
 
     def _compute_indexer_loss(
