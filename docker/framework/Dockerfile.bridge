@@ -45,15 +45,18 @@ ENV MCORE_SHA=${MCORE_SHA} \
 
 RUN --mount=type=bind,source=docker/framework/common/apply_pytorch_library_finalizer_patch.sh,target=/tmp/apply_pytorch_library_finalizer_patch.sh \
     --mount=type=bind,source=docker/framework/patches/pytorch-library-finalizer.patch,target=/tmp/pytorch-library-finalizer.patch \
-    bash /tmp/apply_pytorch_library_finalizer_patch.sh /tmp/pytorch-library-finalizer.patch
+    bash /tmp/apply_pytorch_library_finalizer_patch.sh /tmp/pytorch-library-finalizer.patch && \
+    install -d -o 1000 -g 1000 /opt/NeMo-FW
 
 # The root build context must be a clean checkout including its .git directory.
 # Do not substitute a Bridge submodule or a sparse source export here.
-COPY . /opt/Megatron-LM/
-COPY docker/framework/common/bridge_source.py /opt/NeMo-FW/bridge_source.py
+COPY --chown=1000:1000 . /opt/Megatron-LM/
+COPY --chown=1000:1000 docker/framework/common/bridge_source.py /opt/NeMo-FW/bridge_source.py
 COPY docker/framework/common/preserve_base_runtime.py /opt/preserve_base_runtime.py
-RUN python /opt/preserve_base_runtime.py record /opt/base-runtime-packages.json && \
-    python -c 'import sys; sys.path.insert(0, "/opt/NeMo-FW"); from pathlib import Path; from bridge_source import checked_revision, reject_standalone; import os; reject_standalone(); checked_revision(Path("/opt/Megatron-LM"), os.environ["MCORE_SHA"], bridge=True)'
+RUN git config --global --add safe.directory /opt/Megatron-LM && \
+    git config --global --add safe.directory /opt/Megatron-Bridge && \
+    python /opt/preserve_base_runtime.py record /opt/base-runtime-packages.json && \
+    python -B -c 'import sys; sys.path.insert(0, "/opt/NeMo-FW"); from pathlib import Path; from bridge_source import checked_revision, reject_standalone; import os; reject_standalone(); checked_revision(Path("/opt/Megatron-LM"), os.environ["MCORE_SHA"], bridge=True)'
 
 # Keep the independent scripts checkout, without its recursively pinned MCore or
 # its installable standalone project entering the environment.
@@ -63,7 +66,8 @@ RUN test ! -e /opt/Megatron-Bridge && \
     git -C /opt/Megatron-Bridge remote add origin https://github.com/NVIDIA-NeMo/Megatron-Bridge.git && \
     git -C /opt/Megatron-Bridge fetch --depth 1 origin "${MBRIDGE_SHA}" && \
     git -C /opt/Megatron-Bridge checkout --detach FETCH_HEAD && \
-    test "$(git -C /opt/Megatron-Bridge rev-parse HEAD)" = "${MBRIDGE_SHA}"
+    test "$(git -C /opt/Megatron-Bridge rev-parse HEAD)" = "${MBRIDGE_SHA}" && \
+    chown -R 1000:1000 /opt/Megatron-Bridge
 
 WORKDIR /opt/Megatron-LM
 # Sync the selected root lock's Bridge and standalone runtime dependencies.
@@ -85,7 +89,10 @@ RUN TMS_CUDA_MAJOR="$("${CUDA_HOME:-/usr/local/cuda}"/bin/nvcc --version | sed -
     FA4_BASE_PYTHON=$(python -c 'import sys; print(sys._base_executable)') && \
     uv --no-config pip uninstall --python "${FA4_BASE_PYTHON}" --break-system-packages flash-attn-4 && \
     python -c 'import nemo_run; from torchx.specs.api import AppState' && \
-    python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json
+    python /opt/preserve_base_runtime.py check /opt/base-runtime-packages.json && \
+    uv cache clean && \
+    chown -R 1000:1000 /opt/venv && \
+    find /opt/Megatron-LM -uid 0 -exec chown -h 1000:1000 {} +
 # Native dependencies are prepared after the frozen MLM sync. Never install the
 # standalone Bridge project or resolve another environment for its scripts.
 # Keep NVSHMEM aligned with the selected root lock, including its ABI backport.
@@ -104,7 +111,7 @@ RUN --mount=type=bind,source=docker/framework/patches/deepep.patch,target=/tmp/d
         ln -sfn "/usr/lib/${ARCH_LIB}" "${RDMA_CORE_HOME}/lib" && \
         if [ "${REINSTALL_NVSHMEM}" = "True" ]; then \
             NVSHMEM_REQUIREMENT=$(python -c 'import tomllib; from pathlib import Path; lock = tomllib.loads(Path("uv.lock").read_text()); print(next(item for item in lock["manifest"]["overrides"] if item["name"] == "nvidia-nvshmem-cu13")["specifier"])') && \
-            uv pip install --python /opt/venv/bin/python --no-deps \
+            uv pip install --python /opt/venv/bin/python --no-deps --no-cache \
                 "nvidia-nvshmem-cu13${NVSHMEM_REQUIREMENT}"; \
         fi && \
         NVSHMEM_ROOT=$(python -c 'from importlib.metadata import distribution; print(distribution("nvidia-nvshmem-cu13").locate_file("nvidia/nvshmem"))') && \
@@ -126,17 +133,20 @@ RUN --mount=type=bind,source=docker/framework/patches/deepep.patch,target=/tmp/d
             export NVCC_APPEND_FLAGS="${NVCC_APPEND_FLAGS:+${NVCC_APPEND_FLAGS} }--threads ${DEEPEP_NVCC_THREADS}"; \
         fi && \
         ONLY_FUNCS="SendRecv" TORCH_CUDA_ARCH_LIST="9.0 10.0 12.0" \
-            uv pip install --python /opt/venv/bin/python --no-deps --no-build-isolation -v . && \
+            uv pip install --python /opt/venv/bin/python --no-deps --no-build-isolation --no-cache -v . && \
         apt-get purge -y libnvidia-ml-dev && \
         apt-get autoremove -y && \
         apt-get clean && \
-        rm -rf /var/lib/apt/lists/* /opt/DeepEP; \
+        rm -rf /var/lib/apt/lists/* /opt/DeepEP && \
+        find /opt/venv -uid 0 -exec chown -h 1000:1000 {} +; \
     fi
 # The selected lock can supply NumPy 2.5 while the inherited Numba only supports <2.5.
 # Install its compatible LLVM pair without resolving or replacing locked dependencies.
-RUN uv pip install --python /opt/venv/bin/python --no-deps \
+RUN uv pip install --python /opt/venv/bin/python --no-deps --no-cache \
         "numba==0.68.1" "llvmlite==0.50.0" && \
-    python -c 'import numba; import llvmlite'
+    python -c 'import numba; import llvmlite' && \
+    find /opt/venv -uid 0 -exec chown -h 1000:1000 {} +
+USER 1000
 WORKDIR /workspace
 RUN --mount=type=bind,source=docker/framework/common/with_driverless_cuda.sh,target=/tmp/with_driverless_cuda.sh \
     if [ "${MBRIDGE_INSTALL_DEEPEP}" = "True" ]; then \
@@ -148,6 +158,4 @@ LABEL com.nvidia.mcore.revision="${MCORE_SHA}" \
       com.nvidia.mcore.requested-ref="${MCORE_REF}" \
       com.nvidia.bridge.source="NVIDIA/Megatron-LM" \
       com.nvidia.bridge.scripts-revision="${MBRIDGE_SHA}"
-RUN chown -R 1000:1000 /opt/Megatron-LM /opt/Megatron-Bridge /opt/NeMo-FW /opt/venv
-USER 1000
 WORKDIR /workspace
