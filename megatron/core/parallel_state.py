@@ -42,7 +42,7 @@ import torch
 
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 
-from ._local_pg_sync import advance_local_group_count, can_use_local_sync
+from ._local_pg_sync import can_use_local_sync
 from .tensor_parallel.gtp_parallel_layout import GTPParallelLayout, _RankView
 from .utils import GlobalMemoryBuffer, is_torch_min_version
 
@@ -317,10 +317,6 @@ def create_group(
 ):
     """Creates a ProcessGroup."""
     local_sync = can_use_local_sync(use_local_synchronization, backend)
-    if local_sync and ranks is not None and torch.distributed.is_initialized():
-        if torch.distributed.get_rank() not in ranks:
-            advance_local_group_count()
-            return torch.distributed.GroupMember.NON_GROUP_MEMBER
     kwargs = {
         "ranks": ranks,
         "timeout": timeout,
@@ -530,11 +526,6 @@ def create_hierarchical_groups(
     local_sync = can_use_local_sync(use_local_synchronization)
     if local_sync and int(np.prod(hierarchical_group_sizes)) != len(ranks):
         raise ValueError("Hierarchy sizes must multiply to the number of ranks")
-    if local_sync and rank not in ranks:
-        advance_local_group_count(
-            len(hierarchical_group_sizes) * (2 if create_gloo_process_groups else 1)
-        )
-        return hierarchical_groups, hierarchical_groups_gloo
     if not isinstance(pg_options, list):
         pg_options = [pg_options] * len(hierarchical_group_sizes)
     rank_pos = ranks.index(rank) if local_sync else -1
@@ -616,9 +607,6 @@ def create_dynamic_dp_cp_groups(
     group_sizes = [
         group_size for group_size in valid_group_sizes if min_cp_size <= group_size < len(ranks)
     ]
-    if local_sync and rank not in ranks:
-        advance_local_group_count(len(group_sizes))
-        return dynamic_dp_cp_groups
     for group_size in group_sizes:
         for i in _chunk_starts(ranks, rank, group_size, local_sync):
             group = create_group(
@@ -978,8 +966,10 @@ def initialize_model_parallel(
             This creates communicators; parameter-gather overlap is configured separately.
 
         use_local_synchronization (bool, default = False):
-            Create only member groups on supported unbound, counter-based backends.
+            Create member groups locally on unbound PyTorch 2.14+ worlds.
             Partial worlds and initialization barriers require global creation.
+            Multi-stage pipelines and custom embedding callbacks always create
+            pipeline and embedding groups in global order.
             All ranks must call initialization in the same order, including ranks
             outside the model grid (which receive an empty collection).
 
@@ -1642,7 +1632,17 @@ def initialize_model_parallel(
         os.environ["UCX_NET_DEVICES"] = "all"
         os.environ["UCC_CL_BASIC_TLS"] = "^sharp,nccl"
 
-    for ranks in token_rank_generator._iter_ranks("pp", local_rank=local_rank):
+    # Embedding membership can omit pipeline stages. All ranks must then enter
+    # the same ordered sequence, including nonmembers of each embedding group.
+    local_pipeline = (
+        local_sync
+        and pipeline_model_parallel_size == 1
+        and get_embedding_ranks is default_embedding_ranks
+        and get_position_embedding_ranks is default_position_embedding_ranks
+    )
+    for ranks in token_rank_generator._iter_ranks(
+        "pp", local_rank=rank if local_pipeline else None
+    ):
         group = create_group(
             ranks,
             timeout=timeout,
@@ -1652,7 +1652,7 @@ def initialize_model_parallel(
                 if pipeline_model_parallel_comm_backend == "ucc"
                 else get_nccl_options("pp", nccl_comm_cfgs)
             ),
-            use_local_synchronization=local_sync,
+            use_local_synchronization=local_pipeline,
             group_desc="PIPELINE_MODEL_PARALLEL_GROUP",
         )
         assert (
@@ -1678,7 +1678,7 @@ def initialize_model_parallel(
             embedding_ranks,
             timeout=timeout,
             pg_options=get_nccl_options("embd", nccl_comm_cfgs),
-            use_local_synchronization=local_sync,
+            use_local_synchronization=local_pipeline,
             group_desc="EMBEDDING_GROUP",
         )
         if rank in embedding_ranks:
@@ -1690,7 +1690,7 @@ def initialize_model_parallel(
             position_embedding_ranks,
             timeout=timeout,
             pg_options=get_nccl_options("pos_embd", nccl_comm_cfgs),
-            use_local_synchronization=local_sync,
+            use_local_synchronization=local_pipeline,
             group_desc="POSITION_EMBEDDING_GROUP",
         )
         if rank in position_embedding_ranks:

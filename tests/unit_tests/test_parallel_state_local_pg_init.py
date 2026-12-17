@@ -184,7 +184,7 @@ def test_local_ranks_with_offset():
         assert gen.get_local_ranks(token, 48) == []
 
 
-@pytest.mark.parametrize("condition", ["bound", "barrier", "mpi", "legacy"])
+@pytest.mark.parametrize("condition", ["bound", "barrier", "mpi", "legacy", "partial"])
 def test_global_fallback(monkeypatch, condition):
     """Unsupported worlds must select global enumeration before filtering ranks."""
     monkeypatch.setenv("WORLD_SIZE", "8")
@@ -199,24 +199,28 @@ def test_global_fallback(monkeypatch, condition):
             dist,
             is_initialized=lambda: True,
             get_rank=lambda: 1,
+            get_world_size=lambda: 8,
             get_backend=lambda: backend,
             group=SimpleNamespace(WORLD=SimpleNamespace(bound_device_id=device)),
         ),
         patch.object(dist, "new_subgroups_by_enumeration", return_value=(None, [])) as create,
     ):
-        grid = HyperCommGrid([2, 2], ["tp", "dp"], rank_offset=4, use_local_synchronization=True)
+        offset = 4 if condition == "partial" else 0
+        grid = HyperCommGrid(
+            [2, (8 - offset) // 2], ["tp", "dp"], rank_offset=offset, use_local_synchronization=True
+        )
         grid.create_pg("tp")
-        assert create.call_args.args[0] == [[4, 5], [6, 7]]
+        assert create.call_args.args[0] == [[i, i + 1] for i in range(offset, 8, 2)]
 
 
 @pytest.fixture
 def local_calls(monkeypatch):
     """Record member calls at scale without allocating communicators."""
     if not can_use_local_sync(True):
-        pytest.skip("requires counter-based local synchronization")
-    # Choose a first-stage rank so both embedding groups include this process.
+        pytest.skip("requires PyTorch 2.14+ with an unbound default group")
     rank = 1234
     calls = []
+    global_calls = []
 
     class RecordedGroup(tuple):
         """Expose membership and the group size used by dynamic CP."""
@@ -226,7 +230,12 @@ def local_calls(monkeypatch):
             return len(self)
 
     def record(ranks, use_local_synchronization=False, **kwargs):
-        assert use_local_synchronization and rank in ranks
+        if not use_local_synchronization:
+            global_calls.append(kwargs["group_desc"])
+            if rank not in ranks:
+                return dist.GroupMember.NON_GROUP_MEMBER
+            return RecordedGroup(ranks)
+        assert rank in ranks
         calls.append(ranks)
         return RecordedGroup(ranks)
 
@@ -240,7 +249,7 @@ def local_calls(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     try:
-        yield calls
+        yield calls, global_calls
     finally:
         ps.destroy_model_parallel()
 
@@ -281,15 +290,22 @@ def local_calls(monkeypatch):
     ],
 )
 def test_large_scale_local_groups(local_calls, config, limit):
-    """Bound new_group calls and reject full rank enumeration."""
-    with patch.object(ps.RankGenerator, "get_ranks", side_effect=AssertionError("global ranks")):
-        groups = ps.initialize_model_parallel(**config, use_local_synchronization=True)
-        assert 0 < len(local_calls) <= limit
-        local_calls.clear()
-        dense, expert = ps.create_all_gather_groups(for_expert_parallelism=True)
-        assert len(local_calls) == 2
-        assert dense == groups.intra_dp_cp
-        assert expert == groups.intra_expt_dp
+    """Only asymmetric pipeline lanes may require globally ordered calls."""
+    calls, global_calls = local_calls
+    groups = ps.initialize_model_parallel(**config, use_local_synchronization=True)
+    assert 0 < len(calls) <= limit
+    pipeline_size = config.get("pipeline_model_parallel_size", 1)
+    lanes = 32768 // pipeline_size if pipeline_size > 1 else 0
+    assert (
+        global_calls
+        == ["PIPELINE_MODEL_PARALLEL_GROUP", "EMBEDDING_GROUP", "POSITION_EMBEDDING_GROUP"] * lanes
+    )
+    calls.clear()
+    global_calls.clear()
+    dense, expert = ps.create_all_gather_groups(for_expert_parallelism=True)
+    assert len(calls) == 2 and not global_calls
+    assert dense == groups.intra_dp_cp
+    assert expert == groups.intra_expt_dp
 
 
 def test_large_scale_local_views(local_calls):
@@ -304,5 +320,6 @@ def test_large_scale_local_views(local_calls):
             grid.create_pg(dim)
         for dim in ("etp", "ep", "edp_shard"):
             grid.create_pg(dim, view="expert")
-    assert len(local_calls) == 8
+    calls, global_calls = local_calls
+    assert len(calls) == 8 and not global_calls
     assert grid.get_pg("dp_rep", view="expert") is grid.get_pg("dp_rep")

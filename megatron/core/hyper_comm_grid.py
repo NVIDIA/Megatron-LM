@@ -11,7 +11,7 @@ from typing import Any, Optional, Union
 import numpy as np
 import torch.distributed as dist
 
-from megatron.core._local_pg_sync import advance_local_group_count, can_use_local_sync
+from megatron.core._local_pg_sync import can_use_local_sync
 from megatron.core._rank_utils import log_single_rank
 
 logging: _std_logging.Logger
@@ -99,8 +99,8 @@ class HyperCommGrid:
         rank_offset: Starting rank when the grid doesn't span the entire communication world.
             Default 0.
         backend: Backend for creating process group. Default None and will use default backend.
-        use_local_synchronization: On supported unbound process groups with counter-based
-            naming and no initialization barrier, create only the local group via
+        use_local_synchronization: On a full grid with an unbound default group,
+            PyTorch 2.14 or later and no initialization barrier, create only the local group via
             ``dist.new_group(..., use_local_synchronization=True)`` instead of enumerating all
             subgroups. Default False.
     """
@@ -269,20 +269,20 @@ class HyperCommGrid:
             if use_local_synchronization is None
             else use_local_synchronization
         )
-        if can_use_local_sync(effective_local_sync, self.backend) and dist.is_initialized():
+        # A partial grid would skip creation on outsiders. Enumerate its groups
+        # in global order so the next full-grid rendezvous stays aligned.
+        if (
+            can_use_local_sync(effective_local_sync, self.backend)
+            and dist.is_initialized()
+            and self.rank_offset == 0
+            and self.size == dist.get_world_size()
+        ):
             local_ranks = self._gen_local_rank_list_for(
                 enum_view.shape, enum_view.dim_names, enum_dims, dist.get_rank()
             )
-            if local_ranks:
-                pg = dist.new_group(
-                    ranks=local_ranks,
-                    backend=self.backend,
-                    use_local_synchronization=True,
-                    **kwargs,
-                )
-            else:
-                advance_local_group_count()
-                pg = None
+            pg = dist.new_group(
+                ranks=local_ranks, backend=self.backend, use_local_synchronization=True, **kwargs
+            )
             label = (
                 unique_group_key
                 if self._is_base_pg_key(unique_group_key)

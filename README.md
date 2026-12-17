@@ -128,13 +128,17 @@ Run from the repository root in a Megatron development environment with eight GP
 The check uses Python 3.12, PyTorch 2.14.1 with CUDA 13.0, NCCL 2.30.7,
 Transformer Engine 3.0 (development build), pytest, einops and eight B300 GPUs.
 Use an unbound NCCL default group and the default initialization barrier setting
-to exercise rank-local creation. Older PyTorch builds that name groups by the
-number of registered groups use global creation instead.
+to exercise rank-local creation. PyTorch versions before 2.14 and partial
+grids use global creation. Multi-stage pipelines and custom embedding callbacks
+create pipeline and embedding groups in global order on every rank.
 
 The tests compare ordered membership and run collectives with eight ranks,
 including two tensor shards across four pipeline stages, two shared sequence
 shards, and a four-rank grid starting at rank four. The 32,768-rank cases
-count group creation calls without allocating communicators.
+count group creation calls without allocating communicators. The second launch
+runs the four-rank GTP cases. Both launches compare a globally initialized
+reference against a locally initialized sharded layer. Look for `Local GTP groups:`
+in the output to confirm local creation on the supported setup.
 
 ```bash
 python -m torch.distributed.run --standalone --nproc-per-node=8 -m pytest -q \
@@ -146,7 +150,9 @@ python -m torch.distributed.run --standalone --nproc-per-node=8 -m pytest -q \
   tests/unit_tests/test_dynamic_process_groups_config.py \
   tests/unit_tests/test_parallel_state_teardown.py \
   tests/unit_tests/test_parallel_state_teardown_resources.py \
-  tests/unit_tests/test_parallel_state_teardown_fp8.py
+  tests/unit_tests/test_parallel_state_teardown_fp8.py &&
+python -m torch.distributed.run --standalone --nproc-per-node=4 -m pytest -q \
+  tests/unit_tests/generalized_tensor_parallel/test_gtp_cp_overlap.py
 ```
 
 ## Citation
