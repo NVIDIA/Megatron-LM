@@ -260,9 +260,18 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
         for key in keys:
             param = src_dict[key]
             params = value_process_func(param)
-            for idx in range(num_local_experts):
-                new_key = key.replace(key_replace_old, key_replace_new).format(idx)
-                dist_dict[new_key] = params[ep_rank * num_local_experts + idx].clone()
+            start = ep_rank * num_local_experts
+            local_params = params[start : start + num_local_experts]
+            key_template = key.replace(key_replace_old, key_replace_new)
+            if experts_type == ExpertsType.TEGroupedMLP:
+                # TE can pack weights and biases independently. Match the target layout
+                # so an initialized packed tensor cannot shadow the converted parameters.
+                packed_key = key_template.format("")
+                if packed_key in dist_dict:
+                    dist_dict[packed_key] = torch.stack(local_params)
+                    continue
+            for idx, local_param in enumerate(local_params):
+                dist_dict[key_template.format(idx)] = local_param.clone()
         return
 
     if experts_type == ExpertsType.SequentialMLP:

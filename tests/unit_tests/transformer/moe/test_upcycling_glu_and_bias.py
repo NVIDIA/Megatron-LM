@@ -331,7 +331,7 @@ def test_squared_reglu_with_bias_is_exact_function_preserving_on_cpu():
 @pytest.mark.parametrize("ep_rank", [0, 1, 2, 3])
 def test_ep_rank_slicing_te_grouped_with_glu_and_bias(ep_rank):
     """Each EP rank receives the exact local slice of GLU weights and biases for TEGroupedMLP."""
-    granularity, num_experts, ep_size, dense_ffn = 2, 8, 4, 16
+    granularity, num_experts, ep_size, dense_ffn = 4, 8, 4, 16
     dense_model, moe_model = _build_dummy_pair(
         activation_func=F.gelu,
         gated_linear_unit=True,
@@ -369,3 +369,39 @@ def test_ep_rank_slicing_te_grouped_with_glu_and_bias(ep_rank):
             upcycled[f"layer.mlp.experts.linear_fc2.bias{local_idx}"],
             dense_model.state_dict()["layer.mlp.linear_fc2.bias"],
         )
+
+
+def test_upcycle_packed_te_bias_load():
+    """A packed target must load both nonzero biases from this EP rank's experts."""
+    dense_model, moe_model = _build_dummy_pair(
+        activation_func=F.gelu,
+        gated_linear_unit=True,
+        granularity=4,
+        num_experts=8,
+        ep_size=4,
+        ep_rank=1,
+        use_te_grouped=True,
+    )
+    indexed = upcycling_utils.upcycle_state_dict([moe_model], [dense_model])["model"]
+    moe_model.mlp.config.moe_single_grouped_bias = True
+    state = moe_model.state_dict()
+    prefix = "layer.mlp.experts."
+    target = torch.nn.Module()
+    for name in ("linear_fc1", "linear_fc2"):
+        linear = torch.nn.Module()
+        target.add_module(name, linear)
+        key = f"{prefix}{name}."
+        for i in range(2):
+            linear.register_parameter(f"weight{i}", torch.nn.Parameter(state[key + f"weight{i}"]))
+        bias = torch.stack([state.pop(key + f"bias{i}") for i in range(2)])
+        linear.register_parameter("bias", torch.nn.Parameter(bias))
+        state[key + "bias"] = bias
+
+    converted = upcycling_utils.upcycle_state_dict([moe_model], [dense_model])["model"]
+    target.load_state_dict(
+        {k.removeprefix(prefix): v for k, v in converted.items() if k.startswith(prefix)},
+        strict=True,
+    )
+    for name, linear in target.named_children():
+        expected = torch.stack([indexed[f"{prefix}{name}.bias{i}"] for i in range(2)])
+        torch.testing.assert_close(linear.bias, expected)
