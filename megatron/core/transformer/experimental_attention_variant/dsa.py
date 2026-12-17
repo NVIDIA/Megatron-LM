@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Source https://github.com/inclusionAI/megatron-lm/commit/ff74d2a351b1ba02b7144eea28ce92e48d26d5fb
+# BSD-3-Clause, see LICENSE.
 
 import copy
 import functools
@@ -7,6 +9,7 @@ import math
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
+from types import ModuleType
 from typing import Iterator, Optional, Tuple, Union
 
 import torch
@@ -232,6 +235,7 @@ def _run_sparse_attention(
     key_positions: Optional[torch.Tensor],
     topk_length: Optional[torch.Tensor] = None,
     all_topk_rows_nonempty: bool = False,
+    project_values=None,
 ) -> torch.Tensor:
     """Run sparse attention for absorbed and non-absorbed MLA paths."""
     if absorbed_mla:
@@ -276,7 +280,10 @@ def _run_sparse_attention(
                 key_positions=key_positions,
             )
         assert output is not None
-        output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
+        if project_values is None:
+            output = torch.einsum("sbhc,hdc->sbhd", output, up_v_weight).contiguous()
+        else:
+            output = project_values(output, up_v_weight)
         output = output.view(output.size(0), output.size(1), -1)
         return output
 
@@ -848,6 +855,7 @@ def _kpool_compress_keys_per_seg(
     ape: torch.Tensor,
     pool_size: int,
     cu_seqlens_kv: torch.Tensor,
+    compress=_kpool_compress_keys,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compress complete pools within each packed segment.
 
@@ -877,7 +885,7 @@ def _kpool_compress_keys_per_seg(
     token_positions = pool_token_base.unsqueeze(-1) + torch.arange(pool_size, device=k.device)
     token_positions = token_positions.clamp(0, sk - 1).reshape(-1)
     pooled_gate = gate_score[token_positions] if gate_score is not None else None
-    k_pooled = _kpool_compress_keys(k[token_positions], pooled_gate, ape, pool_size)
+    k_pooled = compress(k[token_positions], pooled_gate, ape, pool_size)
     pool_token_base = pool_token_base.masked_fill(~pool_valid, -1)
     return k_pooled, pool_token_base
 
@@ -1079,6 +1087,9 @@ def fused_qk_topk_kpool(
     fp8_indexer: bool = False,
     rotate_activation_enabled: bool = False,
     return_index_scores: bool = True,
+    *,
+    kpool_ops=None,
+    packed_cp_layout=None,
 ):
     """Select complete causal pools and append each query's incomplete tail.
 
@@ -1127,25 +1138,33 @@ def fused_qk_topk_kpool(
     if explicit_mask and not use_per_seg and sk > 0:
         pool_phase = _kpool_explicit_mask_pool_phase(mask, pool_size)
         k, gate_score, mask = _shift_kpool_explicit_mask_inputs(k, gate_score, mask, pool_phase)
-    if use_per_seg:
-        k_pooled, pool_token_base = _kpool_compress_keys_per_seg(
-            k, gate_score, ape, pool_size, cu_seqlens_kv
-        )
-        num_pools = k_pooled.size(0)
+    compress = _kpool_compress_keys if kpool_ops is None else kpool_ops.compress_keys
+    packed_keys = None
+    if kpool_ops is not None and use_per_seg and not return_index_scores:
+        packed_keys = kpool_ops.try_compress(k, gate_score, ape, pool_size, cu_seqlens_kv)
+    if packed_keys is not None:
+        k_pooled, pool_token_base, pool_positions, pool_exists = packed_keys
     else:
-        num_pools = sk // pool_size
-        k_pooled = _kpool_compress_keys(k, gate_score, ape, pool_size)
-        pool_token_base = torch.arange(num_pools, device=k.device, dtype=torch.int64) * pool_size
-
+        if use_per_seg:
+            k_pooled, pool_token_base = _kpool_compress_keys_per_seg(
+                k, gate_score, ape, pool_size, cu_seqlens_kv, compress=compress
+            )
+        else:
+            num_pools = sk // pool_size
+            k_pooled = compress(k, gate_score, ape, pool_size)
+            pool_token_base = (
+                torch.arange(num_pools, device=k.device, dtype=torch.int64) * pool_size
+            )
+        # A complete pool is visible once its final token is visible.
+        pool_exists = pool_token_base >= 0
+        pool_positions = pool_token_base.clamp_min(0) + (pool_size - 1)
     if fp8_indexer:
         q, k_pooled = _kpool_fp8_input(q), _kpool_fp8_input(k_pooled)
     elif rotate_activation_enabled:
         q = rotate_activation(q)
         if k_pooled.numel():
             k_pooled = rotate_activation(k_pooled)
-    # A pool is causal only when its final token is within the query's bounds.
-    pool_exists = pool_token_base >= 0
-    pool_positions = pool_token_base.clamp_min(0) + (pool_size - 1)
+    num_pools = k_pooled.size(0)
     eff_key_positions = (
         key_positions[pool_positions] if key_positions is not None else pool_positions
     )
@@ -1157,8 +1176,31 @@ def fused_qk_topk_kpool(
         sk=num_pools,
         device=q.device,
     )
+    if kpool_ops is not None and not use_relu:
+        raise ValueError("HF KPool scoring requires ReLU.")
+    if kpool_ops is not None and use_per_seg and not return_index_scores:
+        tokens = kpool_ops.try_select(
+            q,
+            k_pooled,
+            weights,
+            index_topk,
+            pool_size,
+            always_select_tail,
+            mask,
+            v_starts,
+            v_ends,
+            k_pos,
+            pool_exists,
+            pool_token_base,
+            packed_cp_layout if key_positions is None else None,
+        )
+        if tokens is not None:
+            return None, tokens
     if return_index_scores:
-        index_scores = _compute_index_scores(q, weights, k_pooled, use_relu=use_relu)
+        if kpool_ops is None:
+            index_scores = _compute_index_scores(q, weights, k_pooled, use_relu=use_relu)
+        else:
+            index_scores = kpool_ops.compute_scores(q, k_pooled, weights)
         if v_starts is not None:
             index_scores = dsa_masking.apply_starts_ends_mask_to_scores(
                 index_scores, v_starts, v_ends, k_pos
@@ -1193,7 +1235,8 @@ def fused_qk_topk_kpool(
         if mask is not None:
             assert mask.dtype == torch.float32, "mask dtype must be float32"
         index_scores = None
-        pool_topk = _kpool_topk_from_score_chunks(
+        select = _kpool_topk_from_score_chunks if kpool_ops is None else kpool_ops.select_chunks
+        pool_topk = select(
             q=q,
             k_pooled=k_pooled,
             weights=weights,
@@ -2333,6 +2376,9 @@ class DSAIndexer(MegatronModule):
             for param in self.parameters():
                 param.requires_grad_(False)
 
+    _kpool_ops: Optional[ModuleType] = None
+    _packed_rope: Optional[ModuleType] = None
+
     def _project_indexer_weights(self, x: torch.Tensor) -> torch.Tensor:
         """Run ``linear_weights_proj`` according to the DSA-specific precision contract."""
         weights_proj_context = (
@@ -2437,6 +2483,7 @@ class DSAIndexer(MegatronModule):
         # Prepare RoPE params
         # =========================================
         rotary_pos_cos = rotary_pos_sin = None
+        apply_rope = self._apply_rope
         if self.use_rope:
             rotary_seq_len = self.rotary_pos_emb.get_rotary_seq_len(
                 None, None, x, self.config, packed_seq_params
@@ -2444,6 +2491,11 @@ class DSAIndexer(MegatronModule):
             fused_indexer_rope = (
                 self.config.dsa_indexer_rope_interleaved and should_use_fused_mla_rope(self.config)
             )
+            if self._packed_rope is not None and self._packed_rope.supports_indexer(
+                self, x, packed_seq_params, cp_group
+            ):
+                apply_rope = self._packed_rope.rotate_indexer
+                fused_indexer_rope = True
             if fused_indexer_rope:
                 rotary_pos_cos, rotary_pos_sin = self.rotary_pos_emb.get_cached_cos_sin(
                     rotary_seq_len, dtype=x.dtype, packed_seq=packed_seq
@@ -2488,7 +2540,7 @@ class DSAIndexer(MegatronModule):
         # [seqlen, batch, index_n_heads * index_head_dim]
         #   -> [seqlen, batch, index_n_heads, index_head_dim]
         q = q.reshape(seqlen, bsz, self.index_n_heads, self.index_head_dim)
-        q = self._apply_rope(
+        q = apply_rope(
             q,
             rotary_pos_emb,
             mscale,
@@ -2527,7 +2579,7 @@ class DSAIndexer(MegatronModule):
                 k = self.k_norm(k)
             # [seqlen, batch, index_head_dim] -> [seqlen, batch, 1, index_head_dim]
             k = k.reshape(seqlen, bsz, 1, self.index_head_dim)
-            k = self._apply_rope(
+            k = apply_rope(
                 k,
                 rotary_pos_emb,
                 mscale,
@@ -2551,7 +2603,10 @@ class DSAIndexer(MegatronModule):
         # =========================================
         # [seqlen, batch, hidden_size] -> [seqlen, batch, index_n_heads]
         weights = self._project_indexer_weights(x)
-        weights = weights * (self.index_n_heads**-0.5) * self.softmax_scale
+        if self._kpool_ops is not None and self.index_kpool > 1:
+            weights = self._kpool_ops.scale_weights(weights, self.index_n_heads)
+        else:
+            weights = weights * (self.index_n_heads**-0.5) * self.softmax_scale
 
         # Save token-aligned compression scores for the subsequent pool selection.
         if self.index_kpool > 1 and self.index_kpool_compress_gate is not None:
@@ -2615,6 +2670,7 @@ class DSAIndexer(MegatronModule):
                 fp8_indexer=self.index_kpool_use_quantization,
                 rotate_activation_enabled=self.config.dsa_indexer_rotate_activation,
                 return_index_scores=return_index_scores,
+                kpool_ops=self._kpool_ops,
             )
             self._kpool_gate_score = None
         else:
@@ -2878,6 +2934,7 @@ class DSAttention(MegatronModule):
         return flops
 
     consumes_absorbed_v_up_projection = True
+    _packed_ops: Optional[ModuleType] = None
     requires_dsa_inputs = True
     logs_dsa_indexer_loss = True
     _HOLDER_ATTR = "_dsa_index_share_topk_holder"
@@ -3593,7 +3650,7 @@ class DSAttention(MegatronModule):
             return _normalize_dsattention_output_rank(output, x.ndim)
 
         fused_bounds = None
-        if use_fused_kernels and computes_topk:
+        if use_fused_kernels and computes_topk and not _is_kpool:
             assert q is not None
             fused_bounds = dsa_masking.build_fused_indexer_varlen_bounds(
                 sq=sq,
@@ -3689,6 +3746,11 @@ class DSAttention(MegatronModule):
             if _is_kpool:
                 # KPool selection is discrete and does not need an autograd graph.
                 with torch.no_grad():
+                    options = {}
+                    if self._packed_ops is not None:
+                        options = self._packed_ops.selection_options(
+                            self.indexer, packed_seq_params, cp_group, tp_size, skv
+                        )
                     _index_scores, topk_indices = fused_qk_topk_kpool(
                         q,
                         k,
@@ -3707,6 +3769,7 @@ class DSAttention(MegatronModule):
                         fp8_indexer=self.indexer.index_kpool_use_quantization,
                         rotate_activation_enabled=self.config.dsa_indexer_rotate_activation,
                         return_index_scores=False,
+                        **options,
                     )
                     del _index_scores
                     self.indexer._kpool_gate_score = None
@@ -3775,8 +3838,22 @@ class DSAttention(MegatronModule):
             varlen_ends=varlen_ends,
             key_positions=key_positions,
         )
+        sparse_options = {}
+        if self._packed_ops is not None and absorbed_mla:
+            sparse_options["project_values"] = self._packed_ops.project_absorbed_values
+            if (
+                packed_thd
+                and _is_kpool
+                and computes_topk
+                and use_local_indexer_varlen
+                and topk_length is None
+            ):
+                topk_indices, topk_length = self._packed_ops.prepare_indices(
+                    self, topk_indices, packed_seq_params, packed_global_output_size, skv
+                )
         output = _run_sparse_attention(
             absorbed_mla=absorbed_mla,
+            **sparse_options,
             query=query,
             key=key,
             value=value,
