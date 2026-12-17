@@ -2,9 +2,11 @@
 
 """CSA output rotation and alias-safe backward reconstruction.
 
-The attention Function owns and rotates its output in place. Backward reconstructs
-both the raw output and its gradient into private storage. Reconstruction trades
-one additional low-precision rotation for not retaining a second output activation.
+The attention Function owns and rotates its output in place. By default, backward
+reconstructs both the raw output and its gradient into private storage. Reconstruction
+trades one additional low-precision rotation for not retaining a second output activation.
+An opt-in switch un-rotates in place instead, rewriting only the rotary columns:
+MCORE_OUTPUT_ROPE_O_INPLACE for the saved output (see undo_output_rope_for_backward).
 """
 
 from dataclasses import dataclass
@@ -15,12 +17,19 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from megatron.core.env_flags import env_flag
 from megatron.core.fusions.fused_mla_yarn_rope_apply import (
     _autotuned_mla_rope_bwd_inplace_kernel,
     _autotuned_mla_rope_fwd_inplace_kernel,
     _get_thd_token_idx,
     fused_mla_rope_out_of_place,
 )
+
+# Read once at import, off by default; undo_output_rope_for_backward dispatches on it.
+# MCORE_OUTPUT_ROPE_O_INPLACE un-rotates the saved output in place, where its producer allows it
+# (OutputRopeParams.backward_may_overwrite_output), instead of copying all of it into a fresh
+# buffer.
+OUTPUT_ROPE_O_INPLACE = env_flag("MCORE_OUTPUT_ROPE_O_INPLACE", False)
 
 
 @triton.jit
@@ -46,8 +55,14 @@ def _mla_rope_reconstruct_output_kernel(
     REMOVE_INTERLEAVING: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
+    COPY_NOPE: tl.constexpr,
 ):
-    """Undo the output rotation and copy its non-rotary prefix into OUT."""
+    """Undo the output rotation into OUT, and copy the non-rotary prefix when COPY_NOPE.
+
+    OUT may alias DO, with COPY_NOPE off. With REMOVE_INTERLEAVING, each element is stored to
+    the offsets it was loaded from, after its own loads (a data dependence); without it, the
+    barrier before the stores finishes all loads first. Programs touch disjoint rows and heads.
+    """
     pid_m = tl.program_id(axis=0)
     pid_head = tl.program_id(axis=1)
 
@@ -103,11 +118,12 @@ def _mla_rope_reconstruct_output_kernel(
     tl.store(OUT + x_1_off, x_1, mask=mask)
     tl.store(OUT + x_2_off, x_2, mask=mask)
 
-    # Preserve the non-rotary prefix in the same launch as output reconstruction.
-    nope_idx = tl.arange(0, BLOCK_NOPE)[None, :]
-    nope_off = tl.arange(0, BLOCK_H)[:, None] * stride_x_nheads + nope_idx
-    nope_mask = mask & (nope_idx < nope_dim)
-    tl.store(OUT + nope_off, tl.load(DO + nope_off, mask=nope_mask), mask=nope_mask)
+    if COPY_NOPE:
+        # Preserve the non-rotary prefix in the same launch as output reconstruction.
+        nope_idx = tl.arange(0, BLOCK_NOPE)[None, :]
+        nope_off = tl.arange(0, BLOCK_H)[:, None] * stride_x_nheads + nope_idx
+        nope_mask = mask & (nope_idx < nope_dim)
+        tl.store(OUT + nope_off, tl.load(DO + nope_off, mask=nope_mask), mask=nope_mask)
 
 
 _autotuned_mla_rope_reconstruct_output_kernel = triton.autotune(
@@ -188,7 +204,13 @@ def mla_rope_unapply_raw(
     remove_interleaving=False,
     position_ids=None,
 ):
-    """Undo output RoPE, fusing non-rotary copy when rebuilding saved output."""
+    """Undo output RoPE, fusing non-rotary copy when rebuilding saved output.
+
+    ``out`` may also cover exactly the memory of ``t`` (``t`` itself or a view of it). The
+    reconstruction kernel then rewrites only the rotary columns, in place, with the launch
+    configuration its out-of-place launches tune for the same shape and dtypes. Only launch it
+    so once such a launch has run: a first, autotuning launch would rotate ``t`` repeatedly.
+    """
     if out is None:
         return _raw_output_rope(
             t,
@@ -237,6 +259,9 @@ def mla_rope_unapply_raw(
         INVERSE=inverse,
         REMOVE_INTERLEAVING=remove_interleaving,
         BLOCK_NOPE=triton.next_power_of_2(nope_dim),
+        # In place the non-rotary prefix is already there. COPY_NOPE is not part of the
+        # autotune key, so both forms share one tuned configuration.
+        COPY_NOPE=out.data_ptr() != t.data_ptr(),
     )
     return out
 
@@ -260,6 +285,11 @@ class OutputRopeParams:
     ``(sq * b, ...)`` rows are sq-major and the kernel derives the token index
     as ``row // batch_size``.  For thd it must be None and ``cu_seqlens_q``
     supplies the segment boundaries instead.
+
+    ``backward_may_overwrite_output`` is the producer's promise that every other
+    reader of the rotated output (or of a view of it) is done with it before the
+    attention backward runs. MCORE_OUTPUT_ROPE_O_INPLACE then lets that backward
+    un-rotate the saved output in place.
     """
 
     cos: Tensor
@@ -271,6 +301,7 @@ class OutputRopeParams:
     cp_size: int = 1
     position_ids: Optional[Tensor] = None
     sbhd_batch_size: Optional[int] = None
+    backward_may_overwrite_output: bool = False
 
     def _kernel_view(self, out_flat: Tensor) -> Tensor:
         """View a flat ``(rows, heads, head_dim)`` output the way the kernel wants it."""
@@ -285,6 +316,19 @@ class OutputRopeParams:
             raise ValueError("sbhd_batch_size is required when cu_seqlens_q is None.")
         rows, nheads, head_dim = out_flat.shape
         return out_flat.view(rows // self.sbhd_batch_size, self.sbhd_batch_size, nheads, head_dim)
+
+    def _launch_key(self, t: Tensor) -> tuple:
+        """What the reconstruction autotuner keys on for ``t`` (its key and argument dtypes)."""
+        return (
+            t.dtype,
+            t.shape[-2],
+            self.nope_dim,
+            self.pos_dim,
+            self.cos.dtype,
+            self.sin.dtype,
+            None if self.cu_seqlens_q is None else self.cu_seqlens_q.dtype,
+            None if self.position_ids is None else self.position_ids.dtype,
+        )
 
     def _kernel_kwargs(self) -> dict:
         return dict(
@@ -326,7 +370,8 @@ class OutputRopeParams:
 
         Pass ``out`` whenever ``t`` is aliased by a tensor that another autograd
         node still expects to hold the rotated values, which is the case for the
-        saved attention output.
+        saved attention output. ``out=t`` un-rotates in place with the
+        reconstruction kernel (see :func:`mla_rope_unapply_raw`).
         """
         mla_rope_unapply_raw(
             self._kernel_view(t),
@@ -340,18 +385,56 @@ class OutputRopeParams:
         return t if out is None else out
 
 
+# Launch keys (OutputRopeParams._launch_key) the reconstruction kernel has run out of place with,
+# recorded while an in-place switch is on. The first launch for a key autotunes: Triton runs every
+# candidate configuration on the launch's own arguments, which would rotate an aliased buffer once
+# per benchmark run. An in-place launch is therefore issued only for a recorded key, which also
+# gives it the configuration (BLOCK_H) of the out-of-place launches, and so the same rounding.
+_TUNED_LAUNCH_KEYS = set()
+
+
+def _unrotate_for_backward(out_rope: OutputRopeParams, t: Tensor, in_place: bool) -> Tensor:
+    """Return the pre-RoPE values of ``t``: ``t`` itself when un-rotated in place, else a copy."""
+    key = None
+    if OUTPUT_ROPE_O_INPLACE and t.numel() > 0:
+        key = out_rope._launch_key(t)
+        if in_place and key in _TUNED_LAUNCH_KEYS:
+            return out_rope.undo(t, out=t)
+    unrotated = torch.empty_like(t)
+    out_rope.undo(t, out=unrotated)
+    if key is not None:
+        _TUNED_LAUNCH_KEYS.add(key)
+    return unrotated
+
+
 def undo_output_rope_for_backward(
     out_rope: Optional[OutputRopeParams], out_flat: Tensor, dO_flat: Tensor
 ) -> Tuple[Tensor, Tensor]:
-    """Reconstruct cuDNN inputs without mutating saved output or upstream gradient.
+    """Reconstruct the cuDNN inputs: the pre-RoPE output and its gradient.
 
-    Either input may be shared with another autograd consumer. ``contiguous()``
-    alone does not establish exclusive ownership, so use separate destinations.
+    By default neither the saved output nor the upstream gradient changes. Either may be
+    shared with another autograd consumer, and ``contiguous()`` alone does not establish
+    exclusive ownership, so both are reconstructed into separate destinations.
+
+    MCORE_OUTPUT_ROPE_O_INPLACE un-rotates the saved output in place when its producer
+    allows it (``backward_may_overwrite_output``), and bumps its autograd version. A saved
+    tensor that refers to it and is unpacked later, as in a second backward through the
+    graph, then raises instead of reading the raw values. Plain references kept past this
+    backward (a weight gradient deferred to ``backward_dw``, say) are not detected: the
+    producer has to rule them out.
+
+    In place, only the rotary columns are read and written, by the same kernel code and
+    launch configuration as the out-of-place reconstruction, so the values match it bit for
+    bit. The first launch for each shape and dtype stays out of place (see
+    ``_TUNED_LAUNCH_KEYS``).
     """
     if out_rope is None:
         return out_flat, dO_flat
-    o_unrot = torch.empty_like(out_flat)
-    out_rope.undo(out_flat, out=o_unrot)
+    o_unrot = _unrotate_for_backward(
+        out_rope, out_flat, OUTPUT_ROPE_O_INPLACE and out_rope.backward_may_overwrite_output
+    )
+    if o_unrot is out_flat:
+        torch.autograd.graph.increment_version(out_flat)
     dO_flat = dO_flat.contiguous()
     do_unrot = torch.empty_like(dO_flat)
     out_rope.undo(dO_flat, out=do_unrot)

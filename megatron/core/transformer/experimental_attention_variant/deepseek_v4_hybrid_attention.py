@@ -1,9 +1,10 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 
+import logging
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import Callable, NoReturn, Optional, Union
 
 import torch
@@ -18,6 +19,7 @@ from megatron.core.models.common.embeddings import (
     YarnRotaryEmbedding,
     apply_rotary_pos_emb,
 )
+from megatron.core.ops.attention.csa import output_rope as output_rope_ops
 from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
@@ -296,6 +298,17 @@ def _rows_adjacent(head: torch.Tensor, tail: torch.Tensor) -> bool:
         and head.shape[1:] == tail.shape[1:]
         and head.untyped_storage().data_ptr() == tail.untyped_storage().data_ptr()
         and head.data_ptr() + head.numel() * head.element_size() == tail.data_ptr()
+    )
+
+
+@lru_cache(maxsize=None)
+def _warn_output_rope_o_inplace_unused(reason: str) -> None:
+    """Logged once per process and reason (MCORE_OUTPUT_ROPE_O_INPLACE)."""
+    logging.getLogger(__name__).warning(
+        "MCORE_OUTPUT_ROPE_O_INPLACE has no effect: %s, which is not verified to be done with "
+        "the rotated attention output before the attention backward, so the saved output is "
+        "still un-rotated out of place (the default path).",
+        reason,
     )
 
 
@@ -779,7 +792,23 @@ class DSv4HybridAttention(Attention):
                 1 if positions is not None else cp_size,
                 positions,
                 None if packed_seq else hidden_states.shape[1],
+                # The rotated output's only other reader is the grouped projection in
+                # _output_projection. The legacy one (strided BMM or einsum) reads its saved
+                # input for the weight gradient inside its own backward node, which completes
+                # before the attention backward that consumes its input gradient, and
+                # backward_dw does not defer it. TE BatchedLinear and offloaded core attention
+                # are not verified, so they keep the saved output intact.
+                backward_may_overwrite_output=(
+                    not self._uses_batched_linear and not self.offload_core_attention
+                ),
             )
+            if output_rope_ops.OUTPUT_ROPE_O_INPLACE and not out_rope.backward_may_overwrite_output:
+                # The switch then keeps the default out-of-place reconstruction: say so once.
+                _warn_output_rope_o_inplace_unused(
+                    "the grouped output projection is TE BatchedLinear"
+                    if self._uses_batched_linear
+                    else "the core attention is offloaded"
+                )
 
         # ==================================
         # core attention computation

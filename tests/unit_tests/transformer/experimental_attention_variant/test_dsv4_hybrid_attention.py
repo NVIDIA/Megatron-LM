@@ -1165,16 +1165,46 @@ class TestDSv4HybridRopeFusion:
                 assert param.grad is not None, f"No gradient for parameter {name}"
 
 
+class _PassThroughOffload:
+    """Offloading interface stand-in: only the offload configuration flag matters here."""
+
+    def __init__(self, _offload, tensor, _name):
+        self.tensor = tensor
+
+    def __enter__(self):
+        return self.tensor
+
+    def __exit__(self, *_args):
+        return False
+
+    def group_offload(self, tensor, **_kwargs):
+        return tensor
+
+
+@pytest.mark.parametrize("o_inplace", [False, True], ids=["o-inplace-off", "o-inplace-on"])
+@pytest.mark.parametrize("projection", ["legacy", "batched_linear", "offloaded_core"])
 @pytest.mark.parametrize("packed", [False, True])
-def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed):
-    """The fused core owns output rotation; the outer projection must not rotate twice."""
+def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed, projection, o_inplace):
+    """The fused core owns output rotation; the outer projection must not rotate twice.
+
+    Only the legacy grouped projection without offloaded core attention lets the attention
+    backward overwrite its saved output (MCORE_OUTPUT_ROPE_O_INPLACE). Elsewhere the switch
+    keeps the default path and says why (once per process and reason).
+    """
     from types import SimpleNamespace
     from unittest.mock import Mock
 
+    from megatron.core.ops.attention.csa import output_rope as output_rope_ops
     from megatron.core.packed_seq_params import PackedSeqParams
     from megatron.core.transformer.experimental_attention_variant import (
         deepseek_v4_hybrid_attention as hybrid,
     )
+
+    if projection == "offloaded_core":
+        monkeypatch.setattr(hybrid, "off_interface", _PassThroughOffload)
+    monkeypatch.setattr(output_rope_ops, "OUTPUT_ROPE_O_INPLACE", o_inplace)
+    unused = []
+    monkeypatch.setattr(hybrid, "_warn_output_rope_o_inplace_unused", unused.append)
 
     batch = 1 if packed else 2
     hidden = torch.randn(4, batch, 4, requires_grad=True)
@@ -1214,7 +1244,7 @@ def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed):
         rotary_pos_emb=SimpleNamespace(get_cached_cos_sin=cache),
         get_query_key_value_tensors=lambda *_args, **_kwargs: (hidden, hidden, hidden, None, None),
         core_attention=core,
-        offload_core_attention=False,
+        offload_core_attention=projection == "offloaded_core",
         offload_attn_proj=False,
         training=True,
         recompute_up_proj=False,
@@ -1222,7 +1252,11 @@ def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed):
         linear_o_group_proj=torch.eye(4),
         linear_proj=lambda x: (x, None),
     )
-    model._uses_batched_linear = False
+    model._uses_batched_linear = projection == "batched_linear"
+    if model._uses_batched_linear:
+        # A BatchedLinear stand-in with the identity weight's output.
+        model._group_projection_high_precision = False
+        model.linear_o_group_proj = torch.nn.Identity()
     model._linear_o_group_proj_weight = model.linear_o_group_proj
     model._apply_linear_o_group_proj = (
         hybrid.DSv4HybridAttention._apply_linear_o_group_proj.__get__(model)
@@ -1238,7 +1272,45 @@ def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed):
     assert rope.cu_seqlens_q is cu
     assert rope.sbhd_batch_size == (None if packed else batch)
     assert (rope.nope_dim, rope.pos_dim, rope.cp_rank, rope.cp_size) == (2, 2, 0, 1)
+    assert rope.backward_may_overwrite_output == (projection == "legacy")
+    reasons = {
+        "legacy": [],
+        "batched_linear": ["the grouped output projection is TE BatchedLinear"],
+        "offloaded_core": ["the core attention is offloaded"],
+    }
+    assert unused == (reasons[projection] if o_inplace else [])
     cache.assert_called_once_with(
         3 if packed else 4, dtype=hidden.dtype, packed_seq=packed, mscale=1.0
     )
     outer_rope.assert_not_called()
+
+
+def test_output_rope_o_inplace_fallback_is_logged_once_per_reason():
+    """MCORE_OUTPUT_ROPE_O_INPLACE's fallback message: one warning per process and reason."""
+    import logging
+
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as hybrid,
+    )
+
+    messages = []
+
+    class _Collect(logging.Handler):
+        def emit(self, record):
+            messages.append(record.getMessage())
+
+    logger = logging.getLogger(hybrid.__name__)
+    handler, level = _Collect(level=logging.WARNING), logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.WARNING)
+    hybrid._warn_output_rope_o_inplace_unused.cache_clear()
+    try:
+        for reason in ("first reason", "first reason", "second reason"):
+            hybrid._warn_output_rope_o_inplace_unused(reason)
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+        hybrid._warn_output_rope_o_inplace_unused.cache_clear()
+    assert len(messages) == 2
+    assert all("MCORE_OUTPUT_ROPE_O_INPLACE has no effect" in message for message in messages)
+    assert "first reason" in messages[0] and "second reason" in messages[1]
