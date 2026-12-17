@@ -47,6 +47,10 @@ def _ergo_128k_config(dataset_cls: type[GPTDatasetConfig]) -> PretrainConfigCont
     transformer.moe_flex_dispatcher_backend = "ncclep"
     transformer.moe_flex_dispatcher_num_sms = 32
     transformer.moe_use_grouped_tensor = True
+    # TE's grouped MLP op fuser requires ScaledSReLU for Ergo's non-gated experts.
+    # Ergo applies the actual routing weights after expert output normalization.
+    transformer.use_transformer_engine_op_fuser = True
+    transformer.use_fused_weighted_squared_relu = True
     transformer.moe_router_fusion = True
     transformer.moe_router_aux_loss_fusion = True
     transformer.init_model_with_meta_device = True

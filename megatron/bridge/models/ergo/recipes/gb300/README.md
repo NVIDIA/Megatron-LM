@@ -6,14 +6,19 @@ samples or packs, one per replica. Megatron FSDP v2 shards parameters, gradients
 and optimizer state. The recipes disable prefetch and recompute one complete
 Ergo block at a time to limit peak memory.
 
-Use a Transformer Engine build with NCCL EP, GroupedTensor GEMMs, fused routing
-and fused cross-entropy, plus Triton for Ergo's fused expert output kernel.
+Use a Transformer Engine build with NCCL EP, GroupedTensor GEMMs, the grouped
+MLP op fuser with `ScaledSReLU`, fused routing and fused cross-entropy. The op
+fuser uses unit scales because Ergo applies routing weights after the expert
+output normalization. That final operation uses a Triton kernel.
 The kernel normalizes in FP32, rounds to BF16, applies the routing weight in
 FP32 and sends BF16 outputs to NCCL EP for combination. FSDP communicates
 gradients in BF16 and stores the main gradients in FP32. These rounding steps
 can change training results relative to the FP32 all-to-all path.
 
-Both recipes start with random weights and mock data. They run 25 steps
+Both recipes start with random weights and mock data. Megatron FSDP v2
+initializes one sharding unit at a time on the GPU. This uses the CUDA RNG
+streams for expert initialization, so a CPU-initialized run with the same
+seed can start with different weights. The recipes run 25 steps
 without downloading a model or writing checkpoints. These are throughput
 presets. Adjust the learning rate, schedule and training duration for your data.
 
@@ -93,6 +98,8 @@ model.transformer.expert_model_parallel_size=32 \
 model.transformer.moe_token_dispatcher_type=alltoall \
 model.transformer.moe_flex_dispatcher_backend=deepep \
 model.transformer.moe_use_grouped_tensor=false \
+model.transformer.use_transformer_engine_op_fuser=false \
+model.transformer.use_fused_weighted_squared_relu=false \
 model.transformer.moe_router_fusion=false model.transformer.moe_router_aux_loss_fusion=false \
 model.transformer.cross_entropy_loss_fusion=false \
 ddp.grad_reduce_in_fp32=true ddp.megatron_fsdp_grad_comm_dtype=float32
