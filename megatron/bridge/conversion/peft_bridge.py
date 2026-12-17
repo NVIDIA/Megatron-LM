@@ -26,7 +26,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass
 from string import digits
-from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar, Union
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, TypeVar, Union
 
 import torch
 
@@ -38,6 +38,7 @@ from megatron.bridge.conversion.param_mapping import (
     RowParallelMapping,
     _split_gdn_grouped_to_separate,
     split_gdn_linear_weights,
+    split_qkv_weights,
 )
 from megatron.bridge.conversion.utils import (
     extract_sort_key,
@@ -62,8 +63,26 @@ if TYPE_CHECKING:
         MegatronWeightTuple,
         WeightConversionTask,
     )
-    from megatron.bridge.conversion.param_mapping import MegatronParamMapping
     from megatron.training.peft.config import LoRAConfig as PEFT
+
+
+class _AbsentProjectionSentinel:
+    """Singleton sentinel returned by ``_split_qkv_linear_out_weight`` to declare that
+    a projection key has no counterpart in the HF model and should be skipped during
+    adapter export.  Example: ``v_proj`` on Gemma4 global-attention layers that use K=V
+    tying (no ``v_proj`` weight exists in HF).
+
+    Bridges that need this behaviour should return this sentinel for the absent key so
+    that the generic export code can distinguish an intentional skip from a bug.
+    """
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "ABSENT_PROJECTION"
+
+
+ABSENT_PROJECTION = _AbsentProjectionSentinel()
 
 
 MegatronModel = TypeVar("MegatronModel", bound=MegatronModule)
@@ -99,7 +118,6 @@ class AdapterWeightConversionTask:
     linear_in_task: "WeightConversionTask"
     linear_out_task: "WeightConversionTask"
     requires_expert_splits: bool = False
-    split_output_rows: Callable[[torch.Tensor], dict[str, torch.Tensor]] | None = None
 
 
 @dataclass(frozen=True)
@@ -112,7 +130,6 @@ class AdapterWeight:
     dim: int
     linear_in_weight: "MegatronWeightTuple"
     linear_out_weight: "MegatronWeightTuple"
-    output_projections: dict[str, torch.Tensor] | None = None
 
 
 def _select_hf_base_param_name(
@@ -206,7 +223,8 @@ class MegatronPeftBridge:
 
     def _resolve_hf_adapter_param_name(
         self,
-        base_mapping: "MegatronParamMapping",
+        mapping_registry: "MegatronMappingRegistry",
+        global_base_prefix: str,
         megatron_adapter_suffix: str,
         base_suffix: str,
         adapter_key: Optional[str],
@@ -224,6 +242,11 @@ class MegatronPeftBridge:
         assert (
             hf_suffix is not None
         ), f"Unsupported adapter suffix '{megatron_adapter_suffix}'. Update MEGATRON_TO_HF_LORA_SUFFIX."
+
+        base_mapping = mapping_registry.megatron_to_hf_lookup(f"{global_base_prefix}{base_suffix}")
+        assert (
+            base_mapping is not None
+        ), f"Expected mapping for adapter base '{global_base_prefix}{base_suffix}' but none found"
 
         # Strip expert layers numbering
         base_suffix = base_suffix.rstrip(digits)
@@ -278,6 +301,17 @@ class MegatronPeftBridge:
         # Some HF base names (e.g., Qwen3.5 MoE expert gate_up_proj) omit ".weight".
         return base_name + hf_suffix
 
+    def _is_fused_qkv(self, hf_weight_names: Iterable[str]) -> bool:
+        """Check whether the provided HF names correspond to a fused QKV weight."""
+
+        names = list(hf_weight_names)
+        if len(names) != 3:
+            return False
+
+        required = {"q_proj", "k_proj", "v_proj"}
+        discovered = {token for name in names for token in required if token in name}
+        return discovered == required
+
     def _is_gdn_in_proj_split(self, hf_weight_names: Iterable[str]) -> bool:
         """Check whether the provided HF names correspond to split GDN in_proj weights."""
 
@@ -317,6 +351,17 @@ class MegatronPeftBridge:
             return False
 
         return True
+
+    def _infer_qkv_projection_from_name(self, hf_name: str) -> Optional[str]:
+        """Return q_proj/k_proj/v_proj identifier based on the HF name."""
+
+        if "q_proj" in hf_name:
+            return "q_proj"
+        if "k_proj" in hf_name:
+            return "k_proj"
+        if "v_proj" in hf_name:
+            return "v_proj"
+        return None
 
     def _infer_gdn_in_proj_projection_from_name(self, hf_name: str) -> Optional[str]:
         """Return in_proj_qkv/z/b/a identifier based on the HF name."""
@@ -368,6 +413,22 @@ class MegatronPeftBridge:
         if experts_idx + 1 < len(parts) and parts[experts_idx + 1].isdigit():
             del parts[experts_idx + 1]
         return ".".join(parts)
+
+    def _split_qkv_linear_out_weight(
+        self,
+        megatron_model: Union[MegatronModel, List[MegatronModel]],
+        linear_out_weight: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """Split a fused LoRA linear_out tensor for QKV adapters."""
+
+        model = megatron_model[0] if isinstance(megatron_model, list) else megatron_model
+        # Pass the LoRA rank as feature_dim so split_qkv_weights doesn't
+        # mistake it for an FP8 compressed hidden_size.
+        feature_dim = linear_out_weight.shape[-1] if linear_out_weight.ndim == 2 else None
+        q_out, k_out, v_out = split_qkv_weights(
+            model.config, linear_out_weight, feature_dim=feature_dim
+        )
+        return {"q_proj": q_out, "k_proj": k_out, "v_proj": v_out}
 
     def _split_gdn_in_proj_linear_out_weight(
         self,
@@ -715,32 +776,18 @@ class MegatronPeftBridge:
                 # To get expert layer hf mapping properly
                 base_suffix = ".weight0"
 
-            base_mapping = mapping_registry.megatron_to_hf_lookup(
-                f"{global_base_prefix}{base_suffix}"
-            )
-            if base_mapping is None:
-                raise ValueError(
-                    f"No HF mapping for adapter base {global_base_prefix}{base_suffix}"
-                )
             hf_linear_in_name = self._resolve_hf_adapter_param_name(
-                base_mapping, ".linear_in.weight", base_suffix, adapter_key
+                mapping_registry, global_base_prefix, ".linear_in.weight", base_suffix, adapter_key
             )
             hf_linear_out_name = self._resolve_hf_adapter_param_name(
-                base_mapping, ".linear_out.weight", base_suffix, adapter_key
+                mapping_registry, global_base_prefix, ".linear_out.weight", base_suffix, adapter_key
             )
 
             linear_in_module, linear_in_weight = None, None
             linear_out_module, linear_out_weight = None, None
-            config_module = None
             if parallel_state.get_pipeline_model_parallel_rank() == pp_rank:
-                adapter, wrapped = self._get_adapter_wrap_module(
+                adapter, _ = self._get_adapter_wrap_module(
                     local_base_prefix, megatron_model, vp_stage
-                )
-                # Plain nn.Linear has no Megatron config; its owning model supplies the geometry.
-                config_module = (
-                    wrapped
-                    if hasattr(wrapped, "config")
-                    else unwrap_model(megatron_model)[vp_stage]
                 )
                 if isinstance(adapter, ModuleDict):
                     adapter = adapter[adapter_key]
@@ -756,6 +803,9 @@ class MegatronPeftBridge:
                     RowParallelMapping if input_is_parallel else ColumnParallelMapping
                 )
                 linear_out_mapping_cls = ColumnParallelMapping
+                base_mapping = mapping_registry.megatron_to_hf_lookup(
+                    f"{global_base_prefix}{base_suffix}"
+                )
                 if isinstance(base_mapping, MambaInProjMapping):
                     # LoRA B shares the base projection's per-rank z|x|B|C|dt layout.
                     linear_out_mapping_cls = MambaInProjMapping
@@ -787,14 +837,6 @@ class MegatronPeftBridge:
                 param_weight=linear_out_weight,
             )
 
-            split_output_rows = None
-            if adapter_key is None and hasattr(base_mapping, "split_output_rows"):
-                config = base_mapping.broadcast_layer_config(config_module, "adapter_output_config")
-                tp_size = base_mapping.tp_size if base_linear_is_parallel else 1
-                split_output_rows = functools.partial(
-                    base_mapping.split_output_rows, config=config, tp_size=tp_size
-                )
-
             tasks_by_base[global_base_prefix].append(
                 AdapterWeightConversionTask(
                     global_base_prefix=global_base_prefix,
@@ -802,7 +844,6 @@ class MegatronPeftBridge:
                     alpha=alpha,
                     dim=dim,
                     requires_expert_splits=requires_expert_splits,
-                    split_output_rows=split_output_rows,
                     linear_in_task=linear_in_task,
                     linear_out_task=linear_out_task,
                 )
@@ -844,11 +885,6 @@ class MegatronPeftBridge:
 
             materialized.append(
                 AdapterWeight(
-                    output_projections=(
-                        adapter_task.split_output_rows(linear_out_tensor)
-                        if adapter_task.split_output_rows is not None
-                        else None
-                    ),
                     global_base_prefix=adapter_task.global_base_prefix,
                     adapter_key=adapter_task.adapter_key,
                     alpha=adapter_task.alpha,
@@ -1067,8 +1103,7 @@ class MegatronPeftBridge:
 
                 if cpu:
                     current_linear_in_tensor = current_linear_in_tensor.cpu()
-                    if adapter_weight.output_projections is None:
-                        current_linear_out_tensor = current_linear_out_tensor.cpu()
+                    current_linear_out_tensor = current_linear_out_tensor.cpu()
 
                 base_hf_weight_names = self._get_base_hf_param_names_for_adapter(
                     mapping_registry,
@@ -1079,24 +1114,31 @@ class MegatronPeftBridge:
                 linear_in_hf_names, linear_out_hf_names = self._build_lora_hf_names(
                     base_hf_weight_names
                 )
-                if not base_hf_weight_names:
-                    continue
-                per_base = adapter_weight.output_projections
-                if per_base is None and adapter_task.adapter_key is None:
-                    per_base = self._get_fused_adapter_linear_out_slices(
+                if adapter_task.adapter_key is None:
+                    # Handle fused adapters (e.g., gate/up or q/k/v) by splitting the fused tensor
+                    # into per-base slices keyed by the HF weight names.
+                    # Example: base_hf_weight_names = ["...gate_proj.weight", "...up_proj.weight"]
+                    per_base_linear_out = self._get_fused_adapter_linear_out_slices(
                         megatron_model,
                         base_hf_weight_names,
                         current_linear_out_tensor,
-                        is_expert=is_expert,
+                        is_expert=is_expert_linear(adapter_task.global_base_prefix),
                     )
-                if per_base is not None:
-                    for name, a_name, b_name in zip(
-                        base_hf_weight_names, linear_in_hf_names, linear_out_hf_names, strict=True
-                    ):
-                        yield emit_in(a_name, current_linear_in_tensor)
-                        b = per_base[name]
-                        yield emit_out(b_name, b.cpu() if cpu else b)
-                    continue
+                    if per_base_linear_out is not None:
+                        for index, base_name in enumerate(base_hf_weight_names):
+                            current_linear_out_tensor = per_base_linear_out.get(base_name)
+                            if isinstance(current_linear_out_tensor, _AbsentProjectionSentinel):
+                                # Bridge explicitly declared this projection absent (e.g.,
+                                # v_proj on Gemma4 global-attention K=V layers).  Skip it.
+                                continue
+                            assert current_linear_out_tensor is not None, (
+                                f"No linear_out slice for {base_name!r}. "
+                                "Return ABSENT_PROJECTION from _split_qkv_linear_out_weight "
+                                "to intentionally skip a projection."
+                            )
+                            yield emit_in(linear_in_hf_names[index], current_linear_in_tensor)
+                            yield emit_out(linear_out_hf_names[index], current_linear_out_tensor)
+                        continue
 
                 yield emit_in(linear_in_hf_names[0], current_linear_in_tensor)
                 yield emit_out(linear_out_hf_names[0], current_linear_out_tensor)
@@ -1339,10 +1381,22 @@ class MegatronPeftBridge:
     ) -> Optional[Dict[str, torch.Tensor]]:
         """Return per-base-name linear_out slices for fused adapters, else None.
 
-        This supports fused GDN input projections and fused FC1 adapters
+        This supports fused QKV adapters (split into q/k/v) and fused FC1 adapters
         (split into gate/up along dim=0). The returned dict is keyed by the HF
         base weight name (e.g. `...q_proj.weight` or `...gate_proj.weight`).
         """
+
+        if self._is_fused_qkv(base_hf_weight_names):
+            qkv_linear_out_weights = self._split_qkv_linear_out_weight(
+                megatron_model, linear_out_tensor
+            )
+            per_base: Dict[str, torch.Tensor] = {}
+            for base_name in base_hf_weight_names:
+                projection_key = self._infer_qkv_projection_from_name(base_name)
+                if projection_key is None:
+                    continue
+                per_base[base_name] = qkv_linear_out_weights[projection_key]
+            return per_base
 
         if self._is_gdn_in_proj_split(base_hf_weight_names):
             gdn_linear_out_weights = self._split_gdn_in_proj_linear_out_weight(
@@ -1456,6 +1510,14 @@ class MegatronPeftBridge:
         is_fused_fc1 = self._is_fused_fc1_gate_up(
             weight_names, linear_out_weight_shape_view, base_weight_shape
         )
+        is_fused_qkv = self._is_fused_qkv(weight_names) and not is_expert
+        qkv_linear_out_weights = (
+            self._get_fused_adapter_linear_out_slices(
+                megatron_model, list(weight_names), linear_out_weight
+            )
+            if is_fused_qkv
+            else None
+        )
         fc1_gate_weight = fc1_up_weight = None
         if is_fused_fc1 and not is_expert:
             fc1_gate_weight, fc1_up_weight = self._split_fused_fc1_linear_out_weight(
@@ -1485,8 +1547,11 @@ class MegatronPeftBridge:
                     current_linear_out_weight = fc1_up_weight
                 else:
                     raise ValueError(f"Unknown weight name: {hf_name}")
-            elif adapter_weight.output_projections is not None:
-                current_linear_out_weight = adapter_weight.output_projections[hf_name]
+            elif is_fused_qkv and qkv_linear_out_weights is not None:
+                current_linear_out_weight = qkv_linear_out_weights[hf_name]
+                if current_linear_out_weight is ABSENT_PROJECTION:
+                    del converted_weights_dict[hf_name]
+                    continue
 
             merged_weight = self._merge_single_adapter_weight(
                 base_weight, alpha, dim, current_linear_in_weight, current_linear_out_weight
