@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import inspect
 import logging
+import os
 import warnings
 import weakref
 from collections.abc import Callable, Iterable
@@ -57,6 +58,10 @@ from megatron.core.transformer.moe.moe_utils import (
     ProcessGroupCollection,
     get_align_size_for_quantization,
     skip_routed_expert_padding,
+)
+from megatron.core.transformer.moe.torch_grouped_mm import (
+    is_torch_grouped_mm_available,
+    torch_grouped_linear,
 )
 from megatron.core.transformer.moe.paged_stash import (
     get_paged_stash_context,
@@ -441,6 +446,18 @@ class TEGroupedMLP(MegatronModule):
             )
 
         self._use_grouped_tensor = self.config.moe_use_grouped_tensor
+        self._use_torch_grouped_mm = (
+            os.environ.get("MEGATRON_MOE_USE_TORCH_GROUPED_MM", "0") == "1"
+            and is_torch_grouped_mm_available()
+            and not self._with_fused_impl
+            and not self._use_grouped_tensor
+            and not self.config.fp8
+            and not self.config.fp4
+            and not self.config.add_bias_linear
+            and self.config.expert_tensor_parallel_size == 1
+            and hasattr(self.linear_fc1, "weight0")
+            and hasattr(self.linear_fc2, "weight0")
+        )
 
         # Imported lazily: a module-scope import can silently flip HAVE_GTP to False
         from megatron.core.tensor_parallel import gtp_api
@@ -1216,9 +1233,18 @@ class TEGroupedMLP(MegatronModule):
                 offload_expert_fc1, permuted_local_hidden_states, "expert_fc1"
             )
             with expert_fc1_manager as permuted_local_hidden_states:
-                fc1_output, bias_parallel = apply_module(self.linear_fc1)(
-                    permuted_local_hidden_states, tokens_per_expert
-                )
+                if self._use_torch_grouped_mm:
+                    fc1_output, bias_parallel = torch_grouped_linear(
+                        permuted_local_hidden_states,
+                        tokens_per_expert,
+                        self.linear_fc1,
+                        self.num_local_experts,
+                        use_main_grad=self.config.gradient_accumulation_fusion,
+                    )
+                else:
+                    fc1_output, bias_parallel = apply_module(self.linear_fc1)(
+                        permuted_local_hidden_states, tokens_per_expert
+                    )
             fc1_output = expert_fc1_manager.group_offload(
                 fc1_output,
                 forced_released_tensors=[permuted_local_hidden_states],
@@ -1239,7 +1265,16 @@ class TEGroupedMLP(MegatronModule):
         # fc2 runs outside the group-MLP offload group's saved-tensor hooks: with moe_act
         # recompute its saved input is discarded (storage resized to 0) right after fc2, and an
         # offload group must not hold such a tensor. The commit still happens after fc2 (below).
-        output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
+        if self._use_torch_grouped_mm:
+            output, output_bias = torch_grouped_linear(
+                bias_act_output,
+                tokens_per_expert,
+                self.linear_fc2,
+                self.num_local_experts,
+                use_main_grad=self.config.gradient_accumulation_fusion,
+            )
+        else:
+            output, output_bias = apply_module(self.linear_fc2)(bias_act_output, tokens_per_expert)
         if setup_activation_checkpoint:
             self.activation_checkpoint.discard_output_and_register_recompute(output)
 
@@ -1334,6 +1369,9 @@ class TEGroupedMLP(MegatronModule):
                 tokens_per_expert = tokens_per_expert.to(
                     device=permuted_local_hidden_states.device, dtype=torch.int64, non_blocking=True
                 )
+        elif self._use_torch_grouped_mm:
+            # Keep tokens_per_expert on GPU to avoid blocking host .tolist() sync.
+            pass
         elif isinstance(tokens_per_expert, torch.Tensor):
             tokens_per_expert = tokens_per_expert.tolist()
 
