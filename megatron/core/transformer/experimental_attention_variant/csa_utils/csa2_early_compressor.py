@@ -46,7 +46,8 @@ gradient contributions now arrive in another order, the halo rows (the KV projec
 compressor's) get two, whose sum does not depend on their order; the attention input's
 contributions (wkv's, the compressor's, wq_a's last) keep theirs (the KV projection's reaches
 it through a view node created before this stage). MCORE_DSV4_WQA_DGRAD_ACCUMULATE's routing
-node still runs after all other readers.
+node still runs after all other readers; MCORE_DSV4_SHARED_INPUT_QUANT's wq_a/wkv pair still
+quantizes once (the compressor's BF16 linears in between are not armed).
 
 Not done where the stage cannot share the default path's inputs exactly: SBHD input, no CP, the
 unfused path, eval or no grad, mla_up_proj recompute, a KV source without an indexer, and a

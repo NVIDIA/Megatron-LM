@@ -214,6 +214,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             K + "test_fused_activations.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
@@ -254,6 +255,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
             K + "test_dsv4_grouped_projection.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_cp_halo_async.py",
@@ -437,6 +439,32 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "TELayerNormColumnParallelLinear, eagerly and in one CUDA graph over all microbatches.",
     ),
     KernelEntry(
+        name="te_shared_input_quantization",
+        sources=(
+            "megatron/core/extensions/te_shared_input_quantization.py",
+            "megatron/core/transformer/experimental_attention_variant/deepseek_v4_hybrid_attention.py",
+        ),
+        tests=(
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            K + "test_te_shared_input_quantization.py",
+            "tests/unit_tests/extension/test_te_shared_input_quantization.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in (MCORE_DSV4_SHARED_INPUT_QUANT=1): DSv4 attention's wq_a quantizes its input "
+        "h with TE's MXFP8 quantize (tex.quantize, the layer's own quantizer and usages) into rows "
+        "D_window.. of buffers sized for [halo; h], and wkv, whose input is the halo rows in front "
+        "of h's memory (MCORE_DSV4_CP_HALO_KV_BUFFER; h itself without CP), quantizes only the halo "
+        "rows (the same TE kernel) and interleaves the two blocks' column-wise scale tiles "
+        "(torch.cat); a wrapper of TE's _linear_forward_impl hands each armed layer that "
+        "quantization through a stand-in input quantizer. Replayed bit-exactly under contention "
+        "(two MXFP8 linears, MXFP8 primary weights, fused FP32 main_grad) in "
+        "test_te_shared_input_quantization.py; the extension test compares every quantized byte "
+        "with TE's own quantization of each input and the layers' outputs, input gradients and "
+        "main_grads with separate quantizations, eagerly and in one CUDA graph; the DSv4 test "
+        "does the same for V4.1 attention stacks (CP 1, 2 and 4, the halo switches off and on).",
+    ),
+    KernelEntry(
         name="te_wgrad_overlap",
         sources=(
             "megatron/core/extensions/te_wgrad_overlap.py",
@@ -444,6 +472,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
             K + "test_te_wgrad_overlap.py",
             "tests/unit_tests/extension/test_te_wgrad_overlap.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_hybrid_attention.py",
@@ -500,6 +529,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         ),
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_early_compressor.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_shared_input_quant.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_wqa_dgrad_accumulate.py",
         ),
@@ -1356,9 +1386,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "The opt-in MCORE_CSA2_EARLY_COMPRESSOR (csa2_early_compressor: a CP KV source's "
         "compressor stage and shared-K gather launches run in the DSv4 QKV projection, before "
         "wq_b) launches no new kernel; test_csa2_early_compressor compares V4.1 attention stacks "
-        "(CP 2 and 4, with the halo, wq_a-dgrad, MCORE_CSA2_COPY_KERNELS and "
-        "MCORE_CSA2_FUSED_GROUP_MASKS switches off and on, eagerly and replayed from one CUDA "
-        "graph) with the default bit for bit.",
+        "(CP 2 and 4, with the halo, shared-input-quantization, wq_a-dgrad, "
+        "MCORE_CSA2_COPY_KERNELS and MCORE_CSA2_FUSED_GROUP_MASKS switches off and on, eagerly and "
+        "replayed from one CUDA graph) with the default bit for bit.",
     ),
     KernelEntry(
         name="csa_device_copy",

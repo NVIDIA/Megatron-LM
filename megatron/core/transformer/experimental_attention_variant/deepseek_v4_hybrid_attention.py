@@ -312,6 +312,24 @@ def _rows_adjacent(head: torch.Tensor, tail: torch.Tensor) -> bool:
     )
 
 
+# MCORE_DSV4_SHARED_INPUT_QUANT (read once at import; off by default): the input norm's output h
+# is quantized to MXFP8 once for the query down-projection (wq_a) and the KV projection (wkv).
+# Each TE Linear quantized its own input (row-wise for fprop, column-wise for wgrad, kept for
+# backward): h [4096, 5120] for wq_a (12.8 us) and, under context parallelism, the halo rows and
+# h, [4224, 5120], for wkv (19.6-20 us per layer and microbatch in a 16-GPU profile, h having left
+# the L2 cache). With the switch (te_shared_input_quantization), wq_a's quantization of h writes
+# into rows 128.. of buffers sized for [halo; h], and wkv's quantizes only the 128 halo rows
+# (after the halo exchange) and interleaves the two blocks' column-wise scale tiles (676 KB):
+# MXFP8 scales cover 32-element blocks and the halo is whole 128-row tiles of the swizzled scale
+# layout, so every byte equals TE's own quantization of each input. Only where wkv's input is
+# the halo rows in front of h's memory (MCORE_DSV4_CP_HALO_KV_BUFFER), or h itself (no context
+# parallelism); not under mla_up_proj recompute. Measured at the proxy shape: 5.1-6.7 us less per
+# layer and microbatch (the halo quantize and the interleave cost 7.6 us, and wkv's GEMM reads h's
+# FP8 rows from DRAM instead of L2). Both layers keep the shared column-wise data for backward
+# (20 MiB less per layer and microbatch). Bit-identical.
+_SHARED_INPUT_QUANT = env_flag("MCORE_DSV4_SHARED_INPUT_QUANT", False)
+
+
 # MCORE_DSV4_WQA_DGRAD_ACCUMULATE (read once at import; off by default): the attention input (the
 # normalized hidden states, 4096 x 5120 at the 64K CP16 proxy shape) is read by the Q
 # down-projection (wq_a) and by the KV projection (and, in Full layers, by the CSA compressor),
@@ -353,6 +371,17 @@ def _warn_output_rope_o_inplace_unused(reason: str) -> None:
         "the rotated attention output before the attention backward, so the saved output is "
         "still un-rotated out of place (the default path).",
         reason,
+    )
+
+
+@lru_cache(maxsize=None)
+def _warn_shared_input_quant_unused() -> None:
+    """Logged once per process (MCORE_DSV4_SHARED_INPUT_QUANT)."""
+    logging.getLogger(__name__).warning(
+        "MCORE_DSV4_SHARED_INPUT_QUANT has no effect under context parallelism where the input "
+        "norm did not write h behind the halo rows of the KV projection's input "
+        "(MCORE_DSV4_CP_HALO_KV_BUFFER): wq_a and wkv quantize their inputs separately (the "
+        "default path)."
     )
 
 
@@ -1162,6 +1191,8 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             config=self.config,
             eps=self.config.attention_latent_norm_epsilon,
         )
+        if _SHARED_INPUT_QUANT:
+            self._share_input_quantization()
 
     @component("qkv_proj")
     def get_query_key_value_tensors(
@@ -1247,6 +1278,9 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         # QKV down projection and layernorm
         # =========================================
         # q_compressed: [s, b, q_lora_rank]
+        # MCORE_DSV4_SHARED_INPUT_QUANT: wkv's forward below reuses this call's MXFP8
+        # quantization of hidden_states (matched by data pointer and size), so nothing may write
+        # hidden_states in place between the two projections.
         q_compressed, _ = self.linear_q_down_proj(hidden_states)
         # MCORE_DSV4_WQA_DGRAD_ACCUMULATE: the other readers read hidden_states through a node
         # that hands their gradient sum to wq_a's dgrad GEMM, which accumulates into it.
@@ -1565,6 +1599,37 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         if routed is not hidden_states:
             self._wqa_routed_hidden = (hidden_states, routed)
         return routed, q_compressed
+
+    def _share_input_quantization(self) -> None:
+        """MCORE_DSV4_SHARED_INPUT_QUANT: wq_a's MXFP8 quantization of h also serves wkv, whose
+        input is h behind ``_shared_input_head_rows`` rows (te_shared_input_quantization)."""
+        if not (
+            HAVE_TE
+            and isinstance(self.linear_q_down_proj, TELinear)
+            and isinstance(self.linear_kv_proj, TELinear)
+        ):
+            return
+        from megatron.core.extensions import te_shared_input_quantization
+
+        te_shared_input_quantization.enable(
+            self.linear_q_down_proj, self.linear_kv_proj, self._shared_input_head_rows
+        )
+
+    def _shared_input_head_rows(self, hidden_states: torch.Tensor) -> Optional[int]:
+        """The rows in front of h (wq_a's input) in wkv's next input: 0 without context
+        parallelism (wkv reads h), the halo rows when the input norm wrote h behind them in the
+        KV projection's buffer (MCORE_DSV4_CP_HALO_KV_BUFFER); None (separate quantizations)
+        otherwise (logged once), under mla_up_proj recompute and with the switch off."""
+        if not _SHARED_INPUT_QUANT or self.recompute_up_proj:
+            return None
+        cp_group = self.pg_collection.cp
+        if cp_group is None or cp_group.size() == 1:
+            return 0
+        rows = _cp_halo_rows(self._dsv4_compress_ratio, self.config.csa_window_size)
+        if hidden_states.storage_offset() != rows * hidden_states.shape[-1]:
+            _warn_shared_input_quant_unused()
+            return None  # torch.cat builds wkv's input from a copy of h
+        return rows
 
     def backward_dw(self) -> NoReturn:
         """Execute weight gradient computation"""
