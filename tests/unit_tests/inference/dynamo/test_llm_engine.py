@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import msgpack
+import numpy as np
 import pytest
 import zmq
 import zmq.asyncio
@@ -30,9 +31,10 @@ from megatron.core.inference.disaggregation.handoff_ownership import (
 from megatron.core.inference.engine_endpoint import InferenceEngineEndpoint
 from megatron.core.inference.headers import Headers
 from megatron.core.inference.inference_client import InferenceRequestAborted, InferenceRequestError
+from megatron.core.inference.inference_request import serialize_ndarray
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.inference.integrations.dynamo.args import Config
-from megatron.inference.integrations.dynamo.llm_engine import MegatronLLMEngine
+from megatron.inference.integrations.dynamo.llm_engine import MegatronLLMEngine, final_routing
 
 
 def _config(role="aggregated"):
@@ -1051,6 +1053,38 @@ async def test_final_chunk_has_no_engine_data_without_policy_epoch(policy_epoch)
     chunks = [chunk async for chunk in engine.generate({"token_ids": [1]}, _Context())]
 
     assert "engine_data" not in chunks[-1]
+
+
+@pytest.mark.asyncio
+async def test_subclass_reads_decode_routing_in_its_final_engine_data():
+    # A decode engine's record routes from the prompt's end (see routing_token_offset).
+    routing = np.arange(2 * 3 * 2, dtype=np.int32).reshape(2, 3, 2)
+    final = {
+        "generated_tokens": [7, 8, 9],
+        "policy_epoch": [[0, 3]],
+        "routing_indices": ("ndarray", serialize_ndarray(routing)),
+        "routing_token_offset": 4,
+    }
+    seen = []
+
+    class _Embedding(MegatronLLMEngine):
+        def _final_engine_data(self, final):
+            seen.append(final_routing(final))
+            return super()._final_engine_data(final)
+
+    engine = _Embedding(_config())
+    engine.client = SimpleNamespace(
+        add_request_streaming=MagicMock(return_value=_stream({"final": final}))
+    )
+
+    chunks = [chunk async for chunk in engine.generate({"token_ids": [1, 2, 3, 4]}, _Context())]
+
+    # The routes stay in the process; the chunk the frontend receives carries none.
+    assert chunks[-1]["engine_data"] == {"policy_epoch": [[0, 3]]}
+    [(offset, rows)] = seen
+    assert offset == 4
+    np.testing.assert_array_equal(rows, routing)
+    assert final_routing({"generated_tokens": [7]}) is None
 
 
 @pytest.mark.asyncio

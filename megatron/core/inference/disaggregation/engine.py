@@ -2,14 +2,23 @@
 
 """Dynamic inference engine composed with the KV/state hand-off behavior."""
 
+import asyncio
+import logging
+
 from megatron.core.inference.disaggregation.coordinator_setup import NativeDisaggregationConfig
 from megatron.core.inference.disaggregation.inference_state_handoff import (
     InferenceStateHandoffMixin,
 )
 from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine
 from megatron.core.inference.headers import Headers
-from megatron.core.inference.inference_request import DynamicInferenceRequest
-from megatron.core.utils import internal_api
+from megatron.core.inference.inference_request import (
+    DynamicInferenceRequest,
+    RoutingFragment,
+    RoutingFragmentStager,
+)
+from megatron.core.utils import internal_api, trace_async_exceptions
+
+logger = logging.getLogger(__name__)
 
 try:
     import msgpack
@@ -30,8 +39,71 @@ class StateHandoffDynamicInferenceEngine(InferenceStateHandoffMixin, DynamicInfe
     ) -> dict | None:
         """A prefill handoff is intermediate, not a ledger/stager completion."""
         if request.disaggregated_params:
-            return request.serialize()
+            self._stage_handoff_routing(request)
+            routing = getattr(request, "routing_indices", None)
+            if routing is None:
+                return request.serialize()
+            # Routing never rides the handoff: each engine reports the routing it records.
+            request.routing_indices = None
+            try:
+                return request.serialize()
+            finally:
+                request.routing_indices = routing
         return super()._record_and_serialize_finished_request(request)
+
+    def _stage_handoff_routing(self, request: DynamicInferenceRequest) -> None:
+        """Hand a prefill handoff's prompt routing to the routing stager, without waiting.
+
+        Side: prefill engine, model-parallel rank zero. The decode engine reports routing
+        only from the prompt's end, so this is the prompt's only record. Staging runs on a
+        worker thread while the handoff goes on; the fragment holds a host copy of the
+        routing, which stays valid after the request's KV blocks are released.
+        """
+        routing = getattr(request, "routing_indices", None)
+        if routing is None:
+            if getattr(getattr(self, "context", None), "moe_enable_routing_replay", False):
+                logger.warning(
+                    "Prefill handoff has no prompt routing to stage (a prompt block holds no "
+                    "routing): request_id=%s uid=%s",
+                    request.request_id,
+                    request.uid,
+                )
+            return
+        stager = self.routing_stager
+        if stager is None:
+            if not getattr(self, "_warned_unstaged_routing", False):
+                self._warned_unstaged_routing = True
+                logger.warning(
+                    "MoE routing replay is on, but this prefill engine has no routing_stager; "
+                    "prompt routing is dropped and decode completions report routing only "
+                    "from the prompt's end"
+                )
+            return
+        fragment = RoutingFragment(
+            request_uid=request.uid,
+            token_offset=request.routing_token_offset,
+            routing_indices=routing,
+            policy_epoch=None if request.policy_epoch is None else list(request.policy_epoch),
+            offload_params=request.offload_params,
+        )
+        task = asyncio.get_running_loop().create_task(
+            self._stage_routing_fragment(stager, fragment)
+        )
+        # Shares the payload stager's task set, so shutdown waits for it too.
+        self._staging_tasks.add(task)
+        task.add_done_callback(self._staging_tasks.discard)
+        self._staging_tasks_peak = max(self._staging_tasks_peak, len(self._staging_tasks))
+
+    @staticmethod
+    @trace_async_exceptions
+    async def _stage_routing_fragment(
+        stager: RoutingFragmentStager, fragment: RoutingFragment
+    ) -> None:
+        """Run one ``stage_routing()`` call on a worker thread; log a failure."""
+        try:
+            await asyncio.to_thread(stager.stage_routing, fragment)
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("Routing staging failed for request %s", fragment.request_uid)
 
     def _send_requests_to_coordinator(self, requests: list[DynamicInferenceRequest]) -> None:
         """Register external handoffs before publishing their source descriptors."""
@@ -65,6 +137,7 @@ class DisaggDynamicInferenceEngine(StateHandoffDynamicInferenceEngine):
     ) -> dict | None:
         """Send handoff metadata and canonical tokens on the internal decode hop."""
         if self._is_disaggregated_role("prefill") and request.disaggregated_params:
+            self._stage_handoff_routing(request)
             return {
                 "request_id": request.request_id,
                 "disaggregated_params": request.disaggregated_params,

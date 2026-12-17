@@ -97,34 +97,45 @@ class MoERoutingReplayCache:
             offset += count
 
     def reconstruct_routing_from_blocks(
-        self, block_ids: List[int], total_routing_tokens: int
+        self, block_ids: List[int], total_routing_tokens: int, start_token: int = 0
     ) -> Optional[np.ndarray]:
-        """Reconstruct routing indices from per-block storage.
+        """Reconstruct routing indices for token positions `[start_token, total_routing_tokens)`.
+
+        Positions are absolute within the request's sequence, so `block_ids[i]` holds
+        positions `[i * block_size, (i + 1) * block_size)`. Blocks wholly before
+        `start_token` are not read and may hold no routing: a disaggregated decode engine
+        imports its prompt blocks without running them forward, so it records rows only from
+        the prompt's end, which may fall in the middle of the prompt's last block.
 
         Args:
             block_ids: Ordered list of block IDs for the request.
-            total_routing_tokens: Expected number of routing tokens.
+            total_routing_tokens: End (exclusive) of the token range to reconstruct.
+            start_token: Start of the token range to reconstruct.
 
         Returns:
-            ndarray of shape `[total_routing_tokens, num_layers, topk]` or `None`.
+            ndarray of shape `[total_routing_tokens - start_token, num_layers, topk]`, or
+            `None` when a block in the range holds no routing or the range is empty.
         """
+        assert start_token >= 0, f"Routing start token {start_token} is negative"
         block_size = self.block_size_tokens
         routing_parts = []
         tokens_collected = 0
+        wanted = total_routing_tokens - start_token
 
-        for bid in block_ids:
-            # Speculative preparation can add a trailing block the result does not need.
-            remaining = total_routing_tokens - tokens_collected
-            if remaining <= 0:
+        # Speculative preparation can add a trailing block the result does not need.
+        for block_idx in range(start_token // block_size, len(block_ids)):
+            if tokens_collected >= wanted:
                 break
-            routing = self.get_block_routing(bid)
+            routing = self.get_block_routing(block_ids[block_idx])
             if routing is None:
                 return None  # Missing routing data for this block.
-            take = min(block_size, remaining)
-            routing_parts.append(routing[:take])
+            # Only the block holding start_token starts mid-block.
+            first = start_token - block_idx * block_size if tokens_collected == 0 else 0
+            take = min(block_size - first, wanted - tokens_collected)
+            routing_parts.append(routing[first : first + take])
             tokens_collected += take
 
-        if not routing_parts or tokens_collected != total_routing_tokens:
+        if not routing_parts or tokens_collected != wanted:
             return None
 
         return np.concatenate(routing_parts, axis=0)

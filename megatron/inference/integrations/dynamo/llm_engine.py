@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import msgpack
+import numpy as np
 import zmq
 import zmq.asyncio
 from dynamo._core import Context
@@ -46,7 +47,7 @@ from megatron.core.inference.inference_client import (
     InferenceRequestAborted,
     InferenceRequestError,
 )
-from megatron.core.inference.inference_request import unwrap_serialized_tensors
+from megatron.core.inference.inference_request import deserialize_ndarray, unwrap_serialized_tensors
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.inference.integrations.dynamo.args import Config, parse_args
 from megatron.inference.integrations.dynamo.handoff_channel import HandoffChannel
@@ -56,6 +57,29 @@ from megatron.inference.integrations.dynamo.telemetry import EngineEventReceiver
 logger = logging.getLogger(__name__)
 _HEALTH_CHECK_TIMEOUT = 5.0
 _RELEASE_TIMEOUT = 5.0
+
+
+def final_routing(final: dict[str, Any]) -> tuple[int, np.ndarray] | None:
+    """Return the MoE routing a finished record carries, with its first token's position.
+
+    An aggregated engine routes every token but the last, from position 0. A decode engine
+    behind a prefill handoff routes from the prompt's end; the prefill engine reports the
+    prompt's routing to its ``routing_stager``.
+
+    Args:
+        final (dict[str, Any]): The finished request as the engine serialized it (and
+            :func:`unwrap_serialized_tensors` unwrapped it).
+
+    Returns:
+        tuple[int, np.ndarray] | None: ``(routing_token_offset, routing_indices)``, the
+            routing shaped ``[tokens, layers, topk]``; None when routing replay is off.
+    """
+    value = final.get("routing_indices")
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)) and len(value) == 2 and value[0] == "ndarray":
+        value = deserialize_ndarray(value[1])
+    return int(final.get("routing_token_offset") or 0), np.asarray(value)
 
 
 class InferenceRequestRejected(InferenceRequestError, ValueError):
@@ -517,10 +541,9 @@ class MegatronLLMEngine(LLMEngine):
                 }
                 if params.return_log_probs:
                     chunk["log_probs"] = log_probs
-                if final.get("policy_epoch") is not None:
-                    chunk["engine_data"] = {
-                        "policy_epoch": [list(boundary) for boundary in final["policy_epoch"]]
-                    }
+                engine_data = self._final_engine_data(final)
+                if engine_data:
+                    chunk["engine_data"] = engine_data
                 completed = True
                 yield chunk
                 return
@@ -553,6 +576,24 @@ class MegatronLLMEngine(LLMEngine):
                 f"{len(log_probs)} selected log probabilities for "
                 f"{len(token_ids)} generated tokens"
             )
+
+    def _final_engine_data(self, final: dict[str, Any]) -> dict[str, Any] | None:
+        """Build the final chunk's ``engine_data`` from the engine's finished record.
+
+        This is the result hook for backends that embed the adapter: a subclass can
+        extend what reaches its own code, e.g. with :func:`final_routing`, and strip it
+        again before a chunk leaves the process. The default publishes only the request's
+        ``policy_epoch`` boundaries.
+
+        Args:
+            final (dict[str, Any]): The finished request, as the engine serialized it.
+
+        Returns:
+            dict[str, Any] | None: The chunk's ``engine_data``, or None for none.
+        """
+        if final.get("policy_epoch") is None:
+            return None
+        return {"policy_epoch": [list(boundary) for boundary in final["policy_epoch"]]}
 
     @staticmethod
     def _validate_final_result(final: dict[str, Any]) -> None:

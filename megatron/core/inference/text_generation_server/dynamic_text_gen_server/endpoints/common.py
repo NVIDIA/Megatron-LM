@@ -367,7 +367,11 @@ def add_moe_routing_to_choice(choice_data, result, prompt_len):
     """Add MOE routing indices to a choice dict if present in the result."""
     if result["routing_indices"] is not None:
         choice_data["moe_topk_indices"] = result["routing_indices"]
-        if prompt_len:
+        offset = result.get("routing_token_offset") or 0
+        if offset:
+            # A disaggregated decode engine routes from the prompt's end, not the prompt.
+            choice_data["moe_topk_indices_token_offset"] = offset
+        elif prompt_len:
             choice_data["prompt_moe_topk_indices"] = result["routing_indices"][:prompt_len]
 
 

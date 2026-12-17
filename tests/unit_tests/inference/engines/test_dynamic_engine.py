@@ -3529,7 +3529,8 @@ def test_snapshot_live_requests(replay):
     }
     reads = []
 
-    def reconstruct(block_ids, total_routing_tokens):
+    def reconstruct(block_ids, total_routing_tokens, start_token=0):
+        assert start_token == 0  # An aggregated request routes from its first token.
         reads.append((block_ids, total_routing_tokens))
         return routing[block_ids[0]]
 

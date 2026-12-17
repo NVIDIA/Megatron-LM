@@ -646,14 +646,27 @@ def resolve_multimodal_data_for_engine(
         )
 
 
-def _merge_routing(parts: List[np.ndarray], total_rows: int) -> Optional[np.ndarray]:
-    """Combine the routing of a sequence's segments, each recorded from the sequence's first row."""
+def _merge_routing(
+    parts: List[np.ndarray], total_rows: int, start_row: int = 0
+) -> Optional[np.ndarray]:
+    """Combine the routing of a sequence's segments.
+
+    Each segment's routing starts at the same absolute row, `start_row`, and covers the
+    rows its segment ran forward, so a later segment extends an earlier one.
+
+    Args:
+        parts: Each segment's routing, `[rows, num_layers, topk]`, starting at `start_row`.
+        total_rows: End (exclusive) of the rows the merged routing must cover.
+        start_row: The absolute row every part starts at.
+    """
+    if parts and total_rows == start_row:
+        return parts[0][:0]  # An empty range, e.g. a decode import that routes no token.
     merged, covered = [], 0
     for part in parts:
         if len(part) > covered:
             merged.append(part[covered:])
             covered = len(part)
-    if not merged or covered != total_rows:
+    if not merged or covered != total_rows - start_row:
         return None
     if any(part.shape[1:] != merged[0].shape[1:] for part in merged[1:]):
         return None  # ensure sure we can't record segments with different topk
@@ -1042,6 +1055,10 @@ class DynamicInferenceRequest(InferenceRequest):
     latency: Optional[float] = None
     # routing_indices is reconstructed from per-block storage when a request finishes.
     routing_indices: Optional[np.ndarray] = None
+    # Absolute token position of routing_indices' first row. Zero unless this engine ran
+    # only part of the sequence forward: a disaggregated decode engine imports the prompt's
+    # KV without its routing, so it reports routing from the prompt's end.
+    routing_token_offset: int = 0
     finished_chunk_token_count: int = 0
     stop_word_ids: Optional[List[List[int]]] = None  # Tokenized stop words (populated internally)
     # Consecutive steps this request has been deferred by CG-aware admission gating.
@@ -1207,14 +1224,12 @@ class DynamicInferenceRequest(InferenceRequest):
         # views around super(), then restore the request's local state.
         prompt_len = len(self.prompt_tokens) if self.prompt_tokens is not None else None
 
-        # Sanity check routing_indices: ndarray [total_tokens - 1, num_layers, topk]
+        # Sanity check routing_indices: ndarray [end - start, num_layers, topk]
         if self.routing_indices is not None:
-            total_tokens = prompt_len + len(self.generated_tokens)
-            # the last generated token does not undergo a forward pass
-            # hence we expect routing indices for total_tokens - 1
-            assert self.routing_indices.shape[0] == total_tokens - 1, (
+            start, end = self.routing_token_range()
+            assert self.routing_indices.shape[0] == end - start, (
                 f"routing_indices first dimension {self.routing_indices.shape[0]} does not match "
-                f"total tokens {total_tokens-1}."
+                f"routed tokens [{start}, {end})."
             )
 
         # An offloaded reply never carries the prompt tensors: the stager already holds
@@ -1267,6 +1282,21 @@ class DynamicInferenceRequest(InferenceRequest):
     def _post_deserialize(self, obj):
         super()._post_deserialize(obj)
         self.events = [DynamicInferenceEvent.deserialize(e) for e in obj.get("events", [])]
+
+    def routing_token_range(self) -> Tuple[int, int]:
+        """The absolute token positions `[start, end)` a finished request's routing covers.
+
+        A token has routing once it runs forward. The last generated token never does, so a
+        request routes `prompt + generated - 1` tokens. A prefill handoff ends at the prompt:
+        it runs every prompt token forward and hands its sampled token to the decode engine,
+        which runs it. Routing starts at `routing_token_offset`.
+        """
+        prompt_len = len(self.prompt_tokens)
+        if self.sampling_params is not None and self.sampling_params.do_kv_handoff:
+            end = prompt_len
+        else:
+            end = prompt_len + len(self.generated_tokens) - 1
+        return self.routing_token_offset, end
 
     @property
     def tracked_metadata(self) -> List[Any]:
@@ -1579,6 +1609,7 @@ class DynamicInferenceRequestRecord:
             finish_reason=old_request.finish_reason,
             policy_epoch=policy_epoch,
             kv_cache_epoch=kv_cache_epoch,
+            routing_token_offset=old_request.routing_token_offset,
             stop_word_ids=copy.deepcopy(old_request.stop_word_ids),
             block_size_tokens=old_request.block_size_tokens,
             enable_prefix_caching=old_request.enable_prefix_caching,
@@ -1655,12 +1686,15 @@ class DynamicInferenceRequestRecord:
         generated_tokens = merge_lists("generated_tokens")
         # A resumed request (checkpointing) grabs routing indices from its history.
         # A recomputed request recomputes routing indices.
+        # Every segment's routing starts at the first segment's offset (see checkpoint()).
         routing_indices = None
+        routing_token_offset = first_request.routing_token_offset
         routing_parts = [r.routing_indices for r in self.requests if r.routing_indices is not None]
         if routing_parts:
-            routing_indices = _merge_routing(
-                routing_parts, len(prompt_tokens) + len(generated_tokens) - 1
-            )
+            routing_end = len(prompt_tokens) + len(generated_tokens) - 1
+            if getattr(first_request.sampling_params, "do_kv_handoff", False):
+                routing_end = len(prompt_tokens)  # See routing_token_range().
+            routing_indices = _merge_routing(routing_parts, routing_end, routing_token_offset)
 
         # Detach the merged result's outer epoch lists under the engine's append-only
         # mutation pattern described in checkpoint().
@@ -1703,6 +1737,7 @@ class DynamicInferenceRequestRecord:
             latency=self.latency,
             events=merge_lists("events"),
             routing_indices=routing_indices,
+            routing_token_offset=routing_token_offset,
             block_size_tokens=self.requests[0].block_size_tokens,
             enable_prefix_caching=self.requests[0].enable_prefix_caching,
             block_hash_salt=self.requests[0].block_hash_salt,
@@ -1772,6 +1807,9 @@ class OffloadedRequestPayload:
     prompt_log_probs: Optional[list[float]]
     routing_indices: Optional[np.ndarray]
     media_tensors: Optional[Dict[str, torch.Tensor]] = None
+    # Absolute token position of routing_indices' first row; see
+    # DynamicInferenceRequest.routing_token_offset.
+    routing_token_offset: int = 0
     prompt_top_n_logprobs: Optional[List[Dict[str, float]]] = None
     generated_top_n_logprobs: Optional[List[Dict[str, float]]] = None
     acceptance_step_lengths: List[int] = field(default_factory=list)
@@ -1809,6 +1847,7 @@ class OffloadedRequestPayload:
             generated_log_probs=to_plain_list(request.generated_log_probs),
             prompt_log_probs=to_plain_list(request.prompt_log_probs),
             routing_indices=request.routing_indices,
+            routing_token_offset=request.routing_token_offset,
             media_tensors=(None if request.media_tensors is None else dict(request.media_tensors)),
             prompt_top_n_logprobs=to_plain_list(request.prompt_top_n_logprobs),
             generated_top_n_logprobs=to_plain_list(request.generated_top_n_logprobs),
@@ -1851,6 +1890,52 @@ class RequestPayloadStager(Protocol):
 
 
 @dataclass(frozen=True)
+class RoutingFragment:
+    """MoE routing one engine recorded for part of a request's sequence.
+
+    With disaggregated inference, no engine runs a whole request forward: the prefill engine
+    runs the prompt and the decode engine runs the generated tokens. Each reports the routing
+    it recorded, and a consumer joins the fragments by ``request_uid`` and ``token_offset``.
+    The decode engine's fragment is the completion's payload
+    (``OffloadedRequestPayload.routing_indices`` from ``routing_token_offset``); the prefill
+    engine's is handed to a :class:`RoutingFragmentStager`.
+
+    Attributes:
+        request_uid: The request's uid. A prefill handoff keeps it on the decode engine, so
+            both engines' fragments carry the same one; a retried request gets a new uid.
+        token_offset: Absolute token position of the first row.
+        routing_indices: Expert IDs shaped ``[num_tokens, num_moe_layers, topk]``, a host copy
+            that stays valid after the request's KV blocks are released.
+        policy_epoch: The request's ``(token_index, epoch)`` boundaries, to check that both
+            engines ran the same weights.
+        offload_params: The request's consumer-owned metadata (see
+            ``DynamicInferenceRequest.offload_params``).
+    """
+
+    request_uid: str
+    token_offset: int
+    routing_indices: np.ndarray
+    policy_epoch: Optional[List[Tuple[int, int]]] = None
+    offload_params: Optional[Dict[str, Any]] = None
+
+
+class RoutingFragmentStager(Protocol):
+    """Receives a prefill engine's routing for a request it hands off to a decode engine.
+
+    A prefill handoff is not a completion, so it never reaches the
+    :class:`RequestPayloadStager`. The engine calls ``stage_routing()`` once per handoff, on
+    a worker thread, without waiting for it: the handoff and the decode engine's work go on
+    while it runs. The rules of :class:`RequestPayloadStager` apply. An exception is logged
+    and the fragment is dropped; a consumer that needs the routing must detect the missing
+    fragment.
+    """
+
+    def stage_routing(self, fragment: RoutingFragment) -> None:
+        """Stage one fragment."""
+        ...
+
+
+@dataclass(frozen=True)
 class LiveRequestSnapshot:
     """Snapshot of a live request, allowing for its later resumption.
 
@@ -1876,7 +1961,9 @@ class LiveRequestSnapshot:
         if routing_indices is not None:
             carried = [r.routing_indices for r in record.requests if r.routing_indices is not None]
             total_rows = len(merged.prompt_tokens) + len(merged.generated_tokens) - 1
-            merged.routing_indices = _merge_routing([*carried, routing_indices], total_rows)
+            merged.routing_indices = _merge_routing(
+                [*carried, routing_indices], total_rows, merged.routing_token_offset
+            )
         return cls(
             uid=merged.uid,
             request_id=merged.request_id,

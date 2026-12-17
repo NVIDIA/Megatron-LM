@@ -293,7 +293,9 @@ class RequestIntakeMixin:
             return None
         total_tokens = len(request.prompt_tokens) + len(request.generated_tokens)
         return routing_replay.reconstruct_routing_from_blocks(
-            self.context.get_committed_kv_block_ids(index), total_tokens - 1
+            self.context.get_committed_kv_block_ids(index),
+            total_tokens - 1,
+            start_token=request.routing_token_offset,
         )
 
     def has_unfinished_requests(self) -> bool:

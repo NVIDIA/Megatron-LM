@@ -259,7 +259,12 @@ python -m torch.distributed.run --standalone --nproc-per-node=1 -m pytest -q \
   `set_generation_epoch` while it ran). Clients receive it in
   `nvext.engine_data` by requesting `nvext.extra_fields: ["engine_data"]`.
   Without an epoch, and on partial or cancelled chunks, there is no
-  `engine_data`.
+  `engine_data`. A backend that embeds the adapter can extend it by overriding
+  `MegatronLLMEngine._final_engine_data`; `final_routing` reads the finished
+  record's MoE routing and the position of its first token.
+- With MoE routing replay, no handoff carries routing. The prefill engine hands
+  the prompt's routing to its `routing_stager`, and the decode engine's final
+  record carries routing from the prompt's end (`routing_token_offset`).
 - Engine failures are returned as errors, including failures received through
   the normal final-result channel. Selected-token logprobs and
   `sampling_options.include_stop_str_in_output` are supported; nonzero
