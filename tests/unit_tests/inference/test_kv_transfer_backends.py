@@ -1059,16 +1059,51 @@ def _staged_reshard_pair(monkeypatch, staging_bytes=1 << 20, **agent_overrides):
         monkeypatch.setattr(nixl_mod, "nixl_agent", agent_cls)
     layers, blocks, tokens, head_dim = 1, 4, 2, 2
     source = torch.randn(2, layers, blocks, tokens, 2, head_dim)
-    prefill_meta = _kv_backend(nixl_mod, "prefill", source, 1, 0, 0).export_meta()
+    prefill = _kv_backend(nixl_mod, "prefill", source, 1, 0, 0)
+    prefill_meta = prefill.export_meta()
     buffer = torch.zeros(2, layers, blocks, tokens, 1, head_dim)
     decode = _kv_backend(nixl_mod, "decode", buffer, 2, 1, 1, reshard_staging_bytes=staging_bytes)
 
     def peer_meta(*src_blocks):
         return {"pp_metas": [{"tp_metas": [prefill_meta], "block_ids": list(src_blocks)}]}
 
+    # The fake agent's READ copies from the source's address, so the source (and the
+    # backend that owns it) must outlive the pulls rather than die with this helper.
     return SimpleNamespace(
-        nixl=nixl_mod, agent=agent_cls, decode=decode, buffer=buffer, peer_meta=peer_meta
+        nixl=nixl_mod,
+        agent=agent_cls,
+        decode=decode,
+        buffer=buffer,
+        peer_meta=peer_meta,
+        prefill=prefill,
+        source=source,
     )
+
+
+class _FakeCopyEvent:
+    """Stands in for the CUDA event that marks a queued staged copy done."""
+
+    def __init__(self):
+        self.synchronized = False
+
+    def synchronize(self):
+        self.synchronized = True
+
+
+def _track_copy_events(monkeypatch, nixl_mod):
+    """Give each copy-gated ``retire`` a fake event, so host-only tests can see who waits."""
+    events = []
+    real_retire = nixl_mod._ReshardStaging.retire
+
+    def retire(self, offset, nbytes, after_copy):
+        real_retire(self, offset, nbytes, after_copy)
+        if not after_copy:
+            return None
+        events.append(_FakeCopyEvent())
+        return events[-1]
+
+    monkeypatch.setattr(nixl_mod._ReshardStaging, "retire", retire)
+    return events
 
 
 def _staging_is_whole(decode):
@@ -1101,6 +1136,45 @@ def test_nixl_staged_scatter_failure_fails_pull_once_and_frees_staging(monkeypat
     assert len(calls) == 2
     assert handle.storage_safe
     assert _staging_is_whole(env.decode)
+
+
+def test_nixl_staged_scatter_failure_waits_for_copies_already_queued(monkeypatch):
+    """The caller frees a failed pull's destination blocks, so the copies the earlier
+    scatters queued into them must have run by the time the pull reports failure."""
+    env = _staged_reshard_pair(monkeypatch)
+    events = _track_copy_events(monkeypatch, env.nixl)
+    run = env.nixl._StagedScatter.run
+    calls = []
+
+    def flaky_run(scatter):
+        calls.append(scatter)
+        if len(calls) == 2:
+            scatter.src = scatter.src[:, :, :, :0]
+        run(scatter)
+
+    monkeypatch.setattr(env.nixl._StagedScatter, "run", flaky_run)
+    handle = env.decode.begin_pull_blocks(env.peer_meta(0), [0], [3])
+    with pytest.raises(RuntimeError, match="staged scatter"):
+        handle.poll()
+    assert len(events) == 2  # the scatter that ran, and the one that raised
+    assert all(event.synchronized for event in events)
+    assert handle.storage_safe
+
+
+def test_nixl_staged_pull_wait_runs_copies_but_poll_does_not_block(monkeypatch):
+    """A settled pull's copies are stream-ordered, and ``storage_safe`` doubles as the
+    source-free signal, so ``poll`` must not wait for them. ``wait`` is what the cancel
+    path calls before freeing the destination, so it does."""
+    env = _staged_reshard_pair(monkeypatch)
+    events = _track_copy_events(monkeypatch, env.nixl)
+    handle = env.decode.begin_pull_blocks(env.peer_meta(0), [0], [3])
+    assert handle.poll() is True
+    assert handle.storage_safe
+    assert len(events) == 2  # one copy per K/V plane
+    assert not any(event.synchronized for event in events)
+    handle.wait()
+    assert all(event.synchronized for event in events)
+    assert handle.copy_events == []
 
 
 def test_nixl_staged_pull_with_failed_transfer_leaves_cache_untouched(monkeypatch):

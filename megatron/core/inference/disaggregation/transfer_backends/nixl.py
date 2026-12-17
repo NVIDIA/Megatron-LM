@@ -24,6 +24,7 @@ from typing import Any, Deque, Dict, List, NamedTuple, Optional, Tuple
 import torch
 
 from megatron.core.extensions.nixl_transfers import (
+    DEFAULT_POLL_INTERVAL_S,
     NixlTransfers,
     post_xfer,
     validate_ucx_tls_for_cuda,
@@ -228,13 +229,18 @@ class _ReshardStaging:
         # not pin every handle queued behind it.
         self._pulls = deque(pull for pull in self._pulls if not pull.done)
 
-    def retire(self, offset: int, nbytes: int, after_copy: bool) -> None:
-        """Return a region; with ``after_copy``, only once the queued GPU copy has run."""
+    def retire(self, offset: int, nbytes: int, after_copy: bool) -> Optional[torch.cuda.Event]:
+        """Return a region; with ``after_copy``, only once the queued GPU copy has run.
+
+        Returns the event that marks that copy done, or None when the region is released
+        at once (or the staging memory is on the host).
+        """
         event = None
         if after_copy and self.buffer.is_cuda:
             event = torch.cuda.Event()
             event.record(torch.cuda.current_stream(self.buffer.device))
         self._retiring.append((offset, nbytes, event))
+        return event
 
     def close(self, agent: Any) -> None:
         """Deregister the staging memory."""
@@ -291,6 +297,9 @@ class _StagedScatter:
     src: torch.Tensor
     dst: torch.Tensor
     runs: List[Tuple[int, int, int]]
+    # Marks the queued copy done once ``run`` has queued it; None until then, and for
+    # host memory.
+    copy_event: Optional[torch.cuda.Event] = field(default=None, init=False)
 
     def run(self) -> None:
         """Queue the copy on the current stream and release the region after it."""
@@ -300,7 +309,7 @@ class _StagedScatter:
         finally:
             # Even a copy that raised may have queued reads of the region, so it is
             # released behind whatever reached the stream.
-            self.staging.retire(self.offset, self.nbytes, after_copy=True)
+            self.copy_event = self.staging.retire(self.offset, self.nbytes, after_copy=True)
 
     def discard(self) -> None:
         """Release the region of a transfer that failed or was abandoned."""
@@ -320,12 +329,38 @@ class NixlPullHandle(NixlTransfers):
     # Staging regions of transfers that will never be copied out (their pull failed to
     # start); released, without copying, once every transfer here has settled.
     released: List[_StagedScatter] = field(default_factory=list)
+    # Events marking the queued staged-to-cache copies done.
+    copy_events: List[torch.cuda.Event] = field(default_factory=list)
 
     @property
     def storage_safe(self) -> bool:
-        """Whether every operation has stopped accessing its buffers."""
+        """Whether every operation has stopped accessing its buffers.
+
+        A settled pull may still have staged-to-cache copies queued on the stream. They
+        run before anything later on that stream, and ``storage_safe`` is also what tells
+        the prefill side its source blocks are free, so it must not wait for them. The
+        paths that go on to free the destination blocks of a pull that failed or was
+        cancelled (``wait`` and a failed scatter) wait for the copies first.
+        """
 
         return self.done
+
+    def wait(self, poll_interval_s: float = DEFAULT_POLL_INTERVAL_S) -> None:
+        """Block until every transfer settles and its queued cache copies have run.
+
+        Raises like ``NixlTransfers.wait``. A caller that frees the destination blocks
+        after this returns or raises cannot race a copy still writing them.
+        """
+        try:
+            super().wait(poll_interval_s)
+        finally:
+            self._wait_for_copies()
+
+    def _wait_for_copies(self) -> None:
+        """Block until the copies queued so far have run on the GPU."""
+        events, self.copy_events = self.copy_events, []
+        for event in events:
+            event.synchronize()
 
     def poll(self) -> bool:
         """Return True once every transfer has settled and its staged rows are queued
@@ -370,6 +405,14 @@ class NixlPullHandle(NixlTransfers):
                             f"staged scatter: {exc}"
                         ]
                         self.error = f"NIXL transfer failed ({', '.join(self.failed_contexts)})"
+                    finally:
+                        if scatter.copy_event is not None:
+                            self.copy_events.append(scatter.copy_event)
+            if self.failed_contexts:
+                # Scatters that ran before the failure queued copies into destination
+                # blocks the caller is about to free. Let them land first, so a later pull
+                # into those blocks is not overwritten by a stale copy.
+                self._wait_for_copies()
         while self.released:
             self.released.pop().discard()
 
