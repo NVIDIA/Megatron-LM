@@ -789,7 +789,9 @@ class TestWideResidualLayerIntegration:
         assert type(layer) is TransformerLayer
         assert not hasattr(layer, "residual_connection_self_attn")
         assert not hasattr(layer, "residual_connection_mlp")
-        assert torch.allclose(output, 12.0 * hidden_states + 4.0)
+        # The layer reaches 12x + 4 in several float32 steps. Where that value is near zero
+        # the default relative tolerance is tighter than the rounding error, so add atol.
+        assert torch.allclose(output, 12.0 * hidden_states + 4.0, atol=1.0e-5)
 
     @pytest.mark.parametrize(
         ("norm_field", "expected_error"),
@@ -875,7 +877,8 @@ class TestWideResidualLayerIntegration:
         expected = expand_wide_residual_stream(12.0 * base + 4.0, 3)
         assert context is None
         assert output.shape[-1] == 3 * config.hidden_size
-        assert torch.allclose(output, expected)
+        # See test_disabled_path_preserves_ordinary_transformer_behavior for the atol.
+        assert torch.allclose(output, expected, atol=1.0e-5)
         assert layer.self_attention.last_hidden_size == config.hidden_size
         assert layer.mlp.last_hidden_size == config.hidden_size
 
