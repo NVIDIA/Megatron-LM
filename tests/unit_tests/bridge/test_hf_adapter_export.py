@@ -39,6 +39,35 @@ def test_adapter_weights_convert_to_peft_layout():
     assert config["use_dora"] is False
 
 
+def test_muse_glimmer_fused_lora_rejects_unsupported_projection_split(monkeypatch):
+    from megatron.bridge.models.muse.muse_glimmer.muse_glimmer_bridge import MuseGlimmerBridge
+
+    bridge = MuseGlimmerBridge()
+    models = [SimpleNamespace(config=SimpleNamespace(num_moe_experts=None))]
+    prefix = "decoder.layers.0.self_attention.linear_qkv"
+    adapter = SimpleNamespace(
+        global_base_prefix=prefix,
+        adapter_key=None,
+        alpha=2,
+        dim=2,
+        linear_in_weight=SimpleNamespace(param_name="linear_in", weight=torch.ones(2, 4)),
+        linear_out_weight=SimpleNamespace(param_name="linear_out", weight=torch.ones(12, 2)),
+    )
+    monkeypatch.setattr(
+        bridge, "build_adapter_conversion_tasks", lambda *a, **kw: {prefix: [adapter]}
+    )
+    monkeypatch.setattr(bridge, "materialize_adapter_weights", lambda tasks: tasks)
+    with pytest.raises(ValueError, match="no projection split.*gate_proj"):
+        next(bridge.stream_adapter_weights_megatron_to_hf(models, show_progress=False))
+
+    mapping = bridge.mapping_registry().megatron_to_hf_lookup(prefix + ".weight")
+    base = {
+        name: torch.zeros(rows, 4) for name, rows in zip(mapping.hf_param.values(), [4, 2, 2, 4])
+    }
+    with pytest.raises(ValueError, match="no projection split.*gate_proj"):
+        bridge._merge_lora_adapter_weights(models, base, [adapter])
+
+
 def test_saved_llama_adapter_and_merged_weights(tmp_path, run_config):
     """The checkpoint export recovers both factors; merged export applies alpha/r * B @ A."""
     from safetensors.torch import load_file

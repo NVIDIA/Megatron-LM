@@ -24,7 +24,7 @@ import functools
 import itertools
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from string import digits
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, TypeVar, Union
@@ -1141,6 +1141,7 @@ class MegatronPeftBridge:
                             yield emit_out(linear_out_hf_names[index], current_linear_out_tensor)
                         continue
 
+                self._require_single_adapter_target(base_hf_weight_names)
                 yield emit_in(linear_in_hf_names[0], current_linear_in_tensor)
                 yield emit_out(linear_out_hf_names[0], current_linear_out_tensor)
 
@@ -1428,6 +1429,13 @@ class MegatronPeftBridge:
 
         return None
 
+    @staticmethod
+    def _require_single_adapter_target(hf_weight_names: Collection[str]) -> None:
+        if len(hf_weight_names) != 1:
+            raise ValueError(
+                f"LoRA export has no projection split for these HF weights: {list(hf_weight_names)}"
+            )
+
     def _merge_lora_adapter_weights(
         self,
         megatron_model: List[MegatronModel],
@@ -1514,6 +1522,8 @@ class MegatronPeftBridge:
             weight_names, linear_out_weight_shape_view, base_weight_shape
         )
         is_fused_qkv = self._is_fused_qkv(weight_names) and not is_expert
+        if not (is_expert or is_fused_fc1 or is_fused_qkv):
+            self._require_single_adapter_target(weight_names)
         qkv_linear_out_weights = (
             self._get_fused_adapter_linear_out_slices(
                 megatron_model, list(weight_names), linear_out_weight
