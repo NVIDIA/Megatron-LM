@@ -12,6 +12,7 @@ import torch.distributed
 from megatron.core import config
 from megatron.core.utils import is_te_min_version
 from tests.test_utils.python_scripts.download_unit_tests_dataset import download_and_extract_asset
+from tests.unit_tests import failed_rank_exit
 from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.shard_selection import keep_shards, record_kept_tests
 from tests.unit_tests.test_utilities import (
@@ -38,6 +39,8 @@ def pytest_configure(config):
     """
     os.environ.setdefault("NCCL_MAX_NCHANNELS", "1")
     os.environ.setdefault("NCCL_NVLS_ENABLE", "0")
+    # A rank whose test failed exits instead of waiting for the others until the NCCL timeout.
+    config.pluginmanager.register(failed_rank_exit)
     # run_ci_test.sh's unit-tests-large scope collects with UNIT_TEST_LARGE_PLAN set, and reads
     # each case's ranks from the Testmon selector's output there.
     plan = os.environ.get("UNIT_TEST_LARGE_PLAN")
