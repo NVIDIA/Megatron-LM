@@ -1056,9 +1056,25 @@ def _reference_topk_hook(
 
 
 def _reference_topk_with_loss_hook(
-    config, q, k, weights, index_topk, starts, ends, block_size, *, query, key, softmax_scale, loss_coeff,
-    pg_collection, query_valid_rows=None, calculate_per_token_loss=False, use_relu=True, **kwargs,
-):  # fmt: skip
+    config,
+    q,
+    k,
+    weights,
+    index_topk,
+    starts,
+    ends,
+    block_size,
+    *,
+    query,
+    key,
+    softmax_scale,
+    loss_coeff,
+    pg_collection,
+    query_valid_rows=None,
+    calculate_per_token_loss=False,
+    use_relu=True,
+    **kwargs,
+):
     from megatron.core.transformer.experimental_attention_variant import dsa_cudnn_kernels
 
     index_scores, topk = dsa.fused_qk_topk_naive(
