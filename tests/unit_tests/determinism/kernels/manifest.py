@@ -1012,6 +1012,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/optimizer/test_sinkhorn_fused.py",
             K + "test_muon_fused_elementwise.py",
             "tests/unit_tests/optimizer/test_muon_fused_elementwise.py",
+            K + "test_muon_syrk_configs.py",
+            "tests/unit_tests/optimizer/test_muon_syrk_configs.py",
             "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
             "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
         ),
@@ -1022,6 +1024,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "clip coefficient per matrix into the momentum pass, or applies TE's clip multiply right "
         "before EO's step (muon_clip_fold); optimizer/test_muon_step_order_clip_fold.py and "
         "test_muon_step_order_clip_fold_e2e.py check both bit for bit against today's step. "
+        "With use_syrk and MCORE_MUON_SYRK_FIXED_CONFIGS, TensorParallelMuon.__init__ "
+        "installs the fixed SYRK launch configurations (muon_syrk_fixed_configs). "
         "TensorParallelMuon dispatches batched Newton-Schulz for complete query heads "
         "and single shared key heads. Replays cover FP32 and BF16 NS with spectral and "
         "actual per-head RMS scaling, including zero updates, under GEMM contention; "
@@ -1037,12 +1041,39 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "with EO's step, the dispatch and the order of the others.",
     ),
     KernelEntry(
+        name="muon_syrk_fixed_configs",
+        sources=("megatron/core/optimizer/muon_syrk_configs.py",),
+        tests=(
+            K + "test_muon_syrk_configs.py",
+            "tests/unit_tests/optimizer/test_muon_syrk_configs.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in (MCORE_MUON_SYRK_FIXED_CONFIGS=1) launch configuration of Emerging-"
+        "Optimizers' Triton SYRK kernels (syrk_kernel_bf16, batched_syrk_kernel_bf16; the "
+        "kernels live outside this repository) per tuning key from a per-architecture table "
+        "instead of the per-shape autotune: the autotuner holds a one-entry candidate list for "
+        "the call. The kernels compute each output element once in a fixed K order (no atomics, "
+        "no split-K), so a fixed configuration replays bit for bit: "
+        "determinism/kernels/test_muon_syrk_configs.py replays the proxy's heaviest keys (2-D "
+        "and batched, X X^T and A A^T, transposed input, N >= 5000 tiles) and two Muon steps "
+        "under contention; optimizer/test_muon_syrk_configs.py checks bit-identity with the "
+        "autotuned kernel that picked the same configuration, the same bits from other pruned "
+        "candidates of proxy keys (so the switch matches an autotune that picks another one), "
+        "the fallback to the autotune, the table's entries against the kernels' pruned "
+        "candidates, and whole TensorParallelMuon steps with the fused elementwise path on and "
+        "off. MCORE_MUON_SYRK_BY_SHAPE (use_syrk_for) only chooses between those SYRK steps "
+        "and the cuBLAS steps per Newton-Schulz input shape, and keeps SYRK for the listed "
+        "inputs whose cuBLAS steps round differently (KEEP_SYRK_SHAPES); the test checks each "
+        "choice bit for bit against use_syrk off and on.",
+    ),
+    KernelEntry(
         name="muon_fused_elementwise",
         sources=("megatron/core/optimizer/muon_fused.py",),
         tests=(
             K + "test_muon_fused_elementwise.py",
             "tests/unit_tests/optimizer/test_muon_fused_elementwise.py",
             "tests/unit_tests/test_muon_fused_elementwise_e2e.py",
+            "tests/unit_tests/optimizer/test_muon_syrk_configs.py",
             "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
             "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
         ),
@@ -1052,6 +1083,9 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "before both lerps: determinism/kernels/test_muon_fused_elementwise.py replays it under "
         "contention, optimizer/test_muon_step_order_clip_fold.py checks it bit for bit against TE's "
         "clip kernel over every FP32 pattern around the subnormal boundary. "
+        "Its Newton-Schulz plan keeps the inputs that MCORE_MUON_SYRK_BY_SHAPE routes on "
+        "the cuBLAS steps (optimizer/test_muon_syrk_configs.py: bit-identical to use_syrk off for "
+        "those, to SYRK for the others). "
         "Opt-in (MCORE_MUON_FUSED_ELEMENTWISE=1) elementwise passes of the Muon step with "
         "RMS scaling: momentum/Nesterov, prenormalization with the BF16 cast, absmax, squares and "
         "the (transposing) update with weight decay, flat or register-tiled, one program per "

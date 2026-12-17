@@ -263,7 +263,7 @@ def _grad_values(shape, step, gen):
 class _Model:
     """Parameters, main_grad buffers and the optimizer chain of one trajectory."""
 
-    def __init__(self, bf16, mtp=True):
+    def __init__(self, bf16, mtp=True, use_syrk=False, shapes=None):
         gen = torch.Generator(device="cuda").manual_seed(1234)
         dtype = torch.bfloat16 if bf16 else torch.float32
         self.bf16 = bf16
@@ -273,7 +273,7 @@ class _Model:
             return torch.nn.Parameter(values.to(dtype))
 
         self.muon_params, self.kinds = [], []
-        for shape, kind in MUON:
+        for shape, kind in shapes or MUON:
             p = param(shape)
             if kind == "qkv":
                 p.is_qkv, p.qkv_split_shapes = True, [shape[0] // 4] * 4
@@ -312,6 +312,7 @@ class _Model:
             num_ns_steps=10,
             scale_mode="rms",
             extra_scale_factor=0.18,
+            use_syrk=use_syrk,
         )
         sinkhorn = eo_mod.Sinkhorn(self.sinkhorn_params, lr=2e-4, momentum=0.95)
         inner_adam = torch.optim.AdamW(self.inner_adam_params, lr=1e-3, weight_decay=0.1)
@@ -364,10 +365,19 @@ class _Model:
 
 
 def _trajectory(
-    bf16, steps=4, reorder=False, fold=False, fused=True, sinkhorn=True, spy=None, **config
+    bf16,
+    steps=4,
+    reorder=False,
+    fold=False,
+    fused=True,
+    sinkhorn=True,
+    spy=None,
+    use_syrk=False,
+    shapes=None,
+    **config,
 ):
     with _switches(reorder=reorder, fold=fold, fused=fused, sinkhorn=sinkhorn):
-        model = _Model(bf16)
+        model = _Model(bf16, use_syrk=use_syrk, shapes=shapes)
         for key, value in config.items():
             setattr(model.config, key, value)
         history = []
@@ -448,6 +458,54 @@ def test_chain_bit_identical(bf16, sinkhorn):
     for reorder, fold in ((True, False), (False, True), (True, True)):
         got = _trajectory(bf16, reorder=reorder, fold=fold, sinkhorn=sinkhorn)
         _compare(reference, got, f"reorder={reorder} fold={fold}")
+
+
+@pytest.mark.parametrize("by_shape", [False, True], ids=["syrk", "syrk-by-shape"])
+def test_chain_bit_identical_syrk(by_shape, monkeypatch):
+    """The same with SYRK Newton-Schulz steps (``--muon-use-syrk``) launched with the fixed GB300
+    configurations (``MCORE_MUON_SYRK_FIXED_CONFIGS``: proxy shapes, nothing autotunes), with
+    ``MCORE_MUON_SYRK_BY_SHAPE`` off (SYRK for every input) and on (cuBLAS for these)."""
+    from megatron.core.optimizer import muon_syrk_configs
+    from megatron.core.optimizer.emerging_optimizers import _SYRK_MIN_EO_VERSION
+    from megatron.core.utils import is_emerging_optimizers_min_version
+
+    if not is_emerging_optimizers_min_version(_SYRK_MIN_EO_VERSION):
+        pytest.skip("SYRK Newton-Schulz needs a newer emerging_optimizers")
+    if muon_syrk_configs.TABLES.get(torch.cuda.get_device_capability()) is None:
+        pytest.skip("no SYRK table for this GPU")
+    from emerging_optimizers.triton_kernels import batched_syrk, syrk
+
+    kernels = [syrk.syrk_kernel_bf16, batched_syrk.batched_syrk_kernel_bf16]
+    runs = [vars(kernel).get("run") for kernel in kernels]
+
+    def no_bench(self, *args, config, **meta):
+        raise AssertionError(f"autotune timed {config} of {self.base_fn.__name__}")
+
+    monkeypatch.setattr(type(kernels[0]), "_bench", no_bench)
+    monkeypatch.setattr(muon_syrk_configs, "MUON_SYRK_FIXED_CONFIGS", True)
+    monkeypatch.setattr(muon_syrk_configs, "_installed", None)
+    monkeypatch.setattr(muon_syrk_configs, "MUON_SYRK_BY_SHAPE", by_shape)
+    monkeypatch.setattr(muon_syrk_configs, "_cublas_shapes_by_device", {})
+    # Expert fc2 (transposed), attention down projection, mHC projection, a per-head batch,
+    # and a matrix with a transposed gradient (EO's step; its first SYRK step has the expert
+    # fc2's tabled key (2304, 5120, TRANS)).
+    shapes = [
+        ((5120, 2304), "fused"),
+        ((1280, 5120), "fused"),
+        ((4 * 512, 1280), "qkv"),
+        ((2304, 5120), "strided"),
+        ((24, 20480), "fused"),
+    ]
+    try:
+        reference = _trajectory(False, steps=3, use_syrk=True, shapes=shapes)
+        got = _trajectory(False, steps=3, reorder=True, fold=True, use_syrk=True, shapes=shapes)
+    finally:
+        for kernel, run in zip(kernels, runs):
+            if run is None:
+                muon_syrk_configs.uninstall(kernel)
+            else:
+                vars(kernel)["run"] = run
+    _compare(reference, got, f"syrk by_shape={by_shape} reorder+fold")
 
 
 @pytest.mark.parametrize("reorder", [False, True])

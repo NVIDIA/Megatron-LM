@@ -26,7 +26,7 @@ from megatron.core.utils import (
     log_single_rank,
 )
 
-from . import muon_clip_fold, muon_fused, muon_step_order, sinkhorn_fused
+from . import muon_clip_fold, muon_fused, muon_step_order, muon_syrk_configs, sinkhorn_fused
 from .optimizer_config import ParamKey, ParamPredicate
 
 logger = logging.getLogger(__name__)
@@ -639,6 +639,9 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 f"{get_emerging_optimizers_version()} is installed. Upgrade "
                 "emerging_optimizers or drop --muon-use-syrk."
             )
+        if use_syrk:
+            # MCORE_MUON_SYRK_FIXED_CONFIGS: tabled SYRK configurations instead of the autotune.
+            muon_syrk_configs.maybe_install()
         if split_qkv_per_head and not split_qkv:
             raise ValueError("split_qkv_per_head requires split_qkv=True")
         if scale_mode == "rms":
@@ -678,7 +681,12 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
                 raise ValueError("Muon RMS scaling requires a complete, unpadded update matrix")
             # Only forward the kwarg when enabled; older emerging_optimizers do not
             # accept it at all, and __init__ has already rejected use_syrk on those.
-            ns_kwargs = {"use_syrk": True} if use_syrk else {}
+            # MCORE_MUON_SYRK_BY_SHAPE keeps the unsharded inputs listed for the GPU on cuBLAS.
+            syrk_here = use_syrk and (
+                (partition_dim is not None and get_pg_size(tp_group) > 1)
+                or muon_syrk_configs.use_syrk_for(grad)
+            )
+            ns_kwargs = {"use_syrk": True} if syrk_here else {}
             orth_grad = newton_schulz_tp(
                 grad,
                 steps=num_ns_steps,

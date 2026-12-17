@@ -68,6 +68,8 @@ import torch
 
 from megatron.core.env_flags import env_flag
 
+from . import muon_syrk_configs
+
 try:
     import triton
     import triton.language as tl
@@ -640,8 +642,10 @@ def _newton_schulz_plan(
 
     Mirrors its dispatch for an unsharded input (no TP group): the coefficient iterator, the
     batched step for 3D input, and with FP32 matmul precision "medium" the BF16 iterate and,
-    with ``use_syrk``, the SYRK steps for 8-aligned shapes. Returns (coefficients, step
-    function, iterate dtype); raises like the reference for unknown coefficient types.
+    with ``use_syrk``, the SYRK steps for 8-aligned shapes (not for the shapes that
+    ``MCORE_MUON_SYRK_BY_SHAPE`` keeps on cuBLAS, as the reference is then called without
+    ``use_syrk``). Returns (coefficients, step function, iterate dtype); raises like the
+    reference for unknown coefficient types.
     """
     if coefficient_type not in muon_utils._COEFFICIENT_SETS:
         raise ValueError(f"Invalid coefficient type: {coefficient_type}")
@@ -654,7 +658,13 @@ def _newton_schulz_plan(
     step_fn = muon_utils.batched_newton_schulz_step if batched else muon_utils.newton_schulz_step
     if torch.get_float32_matmul_precision() != "medium":
         return coefficients, step_fn, torch.float32
-    if use_syrk and x.size(-1) % 8 == 0 and x.size(-2) % 8 == 0:
+    # MCORE_MUON_SYRK_BY_SHAPE: the inputs listed for the GPU keep the cuBLAS steps.
+    if (
+        use_syrk
+        and x.size(-1) % 8 == 0
+        and x.size(-2) % 8 == 0
+        and muon_syrk_configs.use_syrk_for(x)
+    ):
         step_fn = (
             muon_utils.batched_newton_schulz_step_tsyrk
             if batched

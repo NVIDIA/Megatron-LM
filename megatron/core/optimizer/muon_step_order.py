@@ -25,12 +25,12 @@ issuing; with a slow host that wait adds to the step, which a longest-first orde
 The order changes no result. Each matrix's update reads and writes only its own parameter,
 gradient and momentum buffer (and the clip coefficient, ``MCORE_MUON_CLIP_FOLD``): the fused
 kernels share no scratch memory between matrices and draw no random numbers, the SYRK steps
-(``--muon-use-syrk``) choose their kernels from the shape alone, and the switch only reorders
-at TP size 1 without GTP sharding, where neither the fused update nor Emerging-Optimizers'
-per-matrix fallback issues a collective (with TP or GTP the ranks' collectives must line up,
-and the step keeps its order). The LayerWise optimizer gathers the parameters after the whole
-step, so it sees the same values; the Sinkhorn optimizer steps its own matrices after this
-one, as before.
+(``MCORE_MUON_SYRK_FIXED_CONFIGS`` / ``MCORE_MUON_SYRK_BY_SHAPE``) choose their kernels from the
+shape alone, and the switch only reorders at TP size 1 without GTP sharding, where neither the
+fused update nor Emerging-Optimizers' per-matrix fallback issues a collective (with TP or GTP
+the ranks' collectives must line up, and the step keeps its order). The LayerWise optimizer
+gathers the parameters after the whole step, so it sees the same values; the Sinkhorn optimizer
+steps its own matrices after this one, as before.
 """
 
 from typing import Iterator, List, Sequence, Tuple
