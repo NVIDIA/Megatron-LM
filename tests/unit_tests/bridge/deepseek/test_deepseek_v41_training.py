@@ -14,6 +14,7 @@ from megatron.bridge.models.common.recipes.common import _pretrain_common
 from megatron.core import num_microbatches_calculator, rerun_state_machine
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.core.full_cuda_graph import FullCudaGraphWrapper, StaticBufferLoader
+from megatron.core.optimizer.emerging_optimizers import HAVE_EMERGING_OPTIMIZERS
 from megatron.core.tensor_parallel import random
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossAutoScaler
 from megatron.training import global_vars
@@ -162,7 +163,20 @@ def _assert_parts_trained(initial, trained):
 
 @pytest.mark.parametrize(
     "setup",
-    ["bf16", "bf16-recompute", pytest.param("mxfp8-weights", marks=pytest.mark.launch_on_gb200)],
+    [
+        "bf16",
+        "bf16-recompute",
+        pytest.param("mxfp8-weights", marks=pytest.mark.launch_on_gb200),
+        pytest.param(
+            "mxfp8-muon",
+            marks=[
+                pytest.mark.launch_on_gb200,
+                pytest.mark.skipif(
+                    not HAVE_EMERGING_OPTIMIZERS, reason="Muon needs emerging_optimizers"
+                ),
+            ],
+        ),
+    ],
 )
 def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, setup):
     """Three optimizer steps on documents that the packing scheduler lays over the CP ranks.
@@ -171,9 +185,10 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, s
     and updates the weights: the Engram tables, and the indexer, which only its own supervision
     loss trains, included. ``bf16-recompute`` recomputes all layers in backward, in chunks
     whose last has no indexer. ``mxfp8-weights`` computes in MXFP8 on MXFP8 weights, which the
-    data-parallel wrapper gathers as such.
+    data-parallel wrapper gathers as such. ``mxfp8-muon`` also updates the matrices with Muon
+    in its compact layout, which reduces the gradients of all of them in one collective.
     """
-    fp8_param = setup == "mxfp8-weights"
+    fp8_param = setup in ("mxfp8-weights", "mxfp8-muon")
     if fp8_param and torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("MXFP8 needs a Blackwell GPU")
 
@@ -187,6 +202,13 @@ def test_trains_on_scheduler_packed_documents(tmp_path_dist_ckpt, monkeypatch, s
             transformer.moe_router_padding_for_quantization = True
             cfg.ddp.fp8_param_gather = True
             cfg.optimizer.reuse_grad_buf_for_mxfp8_param_ag = True
+        if setup == "mxfp8-muon":
+            cfg.optimizer.optimizer = "muon"
+            cfg.optimizer.muon_tp_mode = "duplicated"
+            cfg.optimizer.layer_wise_param_layout = "compact"
+            # BF16 gradient buffers, as in the recipes: a Muon matrix kept in FP32 would bring
+            # a second precision into that collective.
+            cfg.ddp.grad_reduce_in_fp32 = False
         if setup == "bf16-recompute":
             transformer.recompute_granularity = "full"
             transformer.recompute_method = "uniform"

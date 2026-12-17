@@ -648,6 +648,11 @@ class V41HyperConnection(nn.Module):
         self.fused = uses_fused_kernels(config)
         num_mixes = self.n * self.n + 2 * self.n
         self.mapping_proj = weight(self.n * config.hidden_size, num_mixes, nn.init.xavier_uniform_)
+        # The coefficients stay in FP32, so Muon would hold the one FP32 matrix among BF16
+        # ones, and Megatron's compact optimizer layout reduces the gradients of all Muon
+        # tensors in one collective of a single precision. Like the MoE router's weight, this
+        # one is left to the scalar optimizer.
+        self.mapping_proj.weight.use_muon = False
         init_alpha = config.mhc_init_gating_factor
         self.alpha_pre = nn.Parameter(torch.full((1,), init_alpha))
         self.alpha_post = nn.Parameter(torch.full((1,), init_alpha))
