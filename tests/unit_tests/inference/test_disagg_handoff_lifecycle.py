@@ -2766,14 +2766,17 @@ def _routed_handoff(routing):
     return request
 
 
+@pytest.mark.parametrize("stage_fails", [False, True], ids=["staged", "staging_fails"])
 @pytest.mark.parametrize(
     "engine_cls", [DisaggDynamicInferenceEngine, StateHandoffDynamicInferenceEngine]
 )
 def test_prefill_stages_prompt_routing_as_a_handoff_and_keeps_it_out_of_the_reply(
-    handoff_loop, engine_cls
+    handoff_loop, engine_cls, stage_fails
 ):
     routing = np.arange(6 * 3 * 2, dtype=np.int32).reshape(6, 3, 2)
     stager = mock.Mock()
+    if stage_fails:
+        stager.stage.side_effect = RuntimeError("store down")
     prefill = _routing_prefill(engine_cls, stager=stager)
 
     async def send_and_drain():
@@ -2789,24 +2792,11 @@ def test_prefill_stages_prompt_routing_as_a_handoff_and_keeps_it_out_of_the_repl
     assert kwargs["finished_metadata"].policy_epoch == [(0, 2)]
     assert payload.routing_token_offset == 0
     np.testing.assert_array_equal(payload.routing_indices, routing)
-    # The handoff reply the decode side receives carries no routing.
+    # The handoff reply goes out even if staging fails, and carries no routing.
+    prefill.socket_for_receiving_requests.send_multipart.assert_called_once()
     frames = prefill.socket_for_receiving_requests.send_multipart.call_args.args[0]
     reply = msgpack.unpackb(frames[1], raw=False)
     assert reply.get("routing_indices") is None
-
-
-def test_failed_routing_staging_does_not_block_the_handoff(handoff_loop):
-    stager = mock.Mock()
-    stager.stage.side_effect = RuntimeError("store down")
-    prefill = _routing_prefill(StateHandoffDynamicInferenceEngine, stager=stager)
-
-    async def send_and_drain():
-        prefill._send_requests_to_coordinator([_routed_handoff(np.zeros((6, 3, 2), np.int32))])
-        await prefill._drain_staging_tasks()
-
-    handoff_loop.run_until_complete(send_and_drain())
-    stager.stage.assert_called_once()
-    prefill.socket_for_receiving_requests.send_multipart.assert_called_once()
 
 
 @pytest.mark.parametrize("budget", [1, 3])

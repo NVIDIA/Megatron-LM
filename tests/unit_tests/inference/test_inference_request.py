@@ -1468,29 +1468,29 @@ def test_routing_from_an_offset_survives_checkpoint_merge_and_the_wire():
     assert wire["routing_token_offset"] == 4
     assert deserialize_ndarray(wire["routing_indices"][1]).shape == (3, 2, 1)
 
-    # A decode import the transferred token finishes routes no token on its engine.
-    done = DynamicInferenceRequest(
+
+@pytest.mark.parametrize(
+    ("generated", "offset", "rows", "handoff"),
+    [
+        # A decode import the transferred token finishes routes no token on its engine.
+        pytest.param([10], 4, 0, False, id="decode_finished_on_import"),
+        # A prefill handoff routes every prompt token, whether or not it kept its token.
+        pytest.param([], 0, 4, True, id="prefill_handoff"),
+        pytest.param([10], 0, 4, True, id="prefill_handoff_with_token"),
+    ],
+)
+def test_routing_range_at_the_disaggregation_boundaries(generated, offset, rows, handoff):
+    request = DynamicInferenceRequest(
         request_id=6,
         prompt_tokens=torch.tensor([1, 2, 3, 4]),
-        sampling_params=sp,
-        generated_tokens=[10],
-        routing_token_offset=4,
-        routing_indices=np.zeros((0, 2, 1), dtype=np.int32),
+        sampling_params=SamplingParams(
+            num_tokens_to_generate=0 if handoff else 8, do_kv_handoff=handoff
+        ),
+        generated_tokens=list(generated),
+        routing_token_offset=offset,
+        routing_indices=np.zeros((rows, 2, 1), dtype=np.int32),
     )
-    assert DynamicInferenceRequestRecord.from_request(done).merge().routing_indices.shape == (
-        0,
-        2,
-        1,
-    )
-
-    # A prefill handoff routes every prompt token, whether or not it kept its sampled token.
-    for generated in ([], [10]):
-        handoff = DynamicInferenceRequest(
-            request_id=7,
-            prompt_tokens=torch.tensor([1, 2, 3, 4]),
-            sampling_params=SamplingParams(num_tokens_to_generate=0, do_kv_handoff=True),
-            generated_tokens=list(generated),
-            routing_indices=np.zeros((4, 2, 1), dtype=np.int32),
-        )
-        assert handoff.routing_token_range() == (0, 4)
-        handoff.serialize()  # The routing shape check accepts the prompt's rows.
+    assert request.routing_token_range() == (offset, offset + rows)
+    merged = DynamicInferenceRequestRecord.from_request(request).merge()
+    assert merged.routing_indices.shape == (rows, 2, 1)
+    merged.serialize()  # The routing shape check accepts the range's rows.
