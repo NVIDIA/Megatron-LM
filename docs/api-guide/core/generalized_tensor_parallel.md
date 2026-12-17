@@ -1,5 +1,7 @@
 # Generalized Tensor Parallelism (GTP)
 
+> **Tech Report.** The GTP technical report is now online: [*Generalized Tensor Parallelism: Powering Trillion-Parameter LLM Training at 10+ EFLOP/s*](https://arxiv.org/abs/2611.32057) (`arXiv:2611.32057`).
+
 > 📦 **Requires TransformerEngine >= 2.19** (GTP support is merged into TE main). On an older TE, GTP is disabled at import (`HAVE_GTP = False`) and enabling it raises an `ImportError` — please install TransformerEngine >= 2.19.
 
 **Generalized Tensor Parallelism (GTP)** is a lightweight, high-performance, memory-efficient distributed-training strategy implemented jointly in Megatron-LM and TransformerEngine. It **shards weight tensors across a GTP process group and reconstructs them on demand via asynchronous all-gather**, so larger models fit in the same memory without sacrificing throughput — the communication is overlapped with computation rather than added to it.
