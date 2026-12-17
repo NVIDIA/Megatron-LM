@@ -147,6 +147,27 @@ class _Projection(MegatronModule):
             return self.projection(inputs)
 
 
+def test_preserved_initializer_survives_parameter_swap(monkeypatch):
+    """Exercise the swap path even where MXFP8 initialization is unavailable."""
+    from megatron.core.extensions.te_batched_linear import _attach_high_precision_init_val
+
+    config = TransformerConfig(
+        num_layers=1, hidden_size=128, num_attention_heads=2, params_dtype=torch.bfloat16, bf16=True
+    )
+    module = _Projection(config, "bf16")
+    weight = module.projection_weight()
+    initial = weight.detach().cpu()
+    _attach_high_precision_init_val(weight, initial)
+    monkeypatch.setattr(torch.__future__, "get_swap_module_params_on_conversion", lambda: True)
+    module.float()
+
+    assert module.projection_weight() is weight
+    assert weight.dtype == torch.float32
+    assert weight.get_high_precision_init_val() is initial
+    weight.clear_high_precision_init_val()
+    assert weight.get_high_precision_init_val() is None
+
+
 @pytest.mark.parametrize("conversion", ["cuda", "dtype"])
 def test_preserved_initializer_survives_module_conversion(conversion):
     """Module conversions swap the MXFP8 weight's payload but must keep its initializer.
