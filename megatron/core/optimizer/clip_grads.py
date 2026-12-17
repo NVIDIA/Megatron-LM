@@ -196,6 +196,21 @@ def clip_grad_by_total_norm_fp32(
         )
 
 
+def clip_coefficient(
+    max_norm: Union[int, float], total_norm: Union[float, torch.Tensor]
+) -> Union[float, torch.Tensor]:
+    """Computes the factor ``clip_grad_by_total_norm_fp32`` multiplies the gradients by.
+
+    With the same operations: ``max_norm / (total_norm + 1e-6)``; for a device ``total_norm`` a
+    new one-element tensor, clamped to at most 1 (the gradients are multiplied by it also when it
+    is 1). ``muon_clip_fold`` hands it to the fused Muon step.
+    """
+    clip_coeff = max_norm / (total_norm + 1.0e-6)
+    if isinstance(clip_coeff, torch.Tensor):
+        clip_coeff.clamp_max_(1.0)
+    return clip_coeff
+
+
 def _gtp_pad_zero_count(param: torch.Tensor, grad: torch.Tensor) -> int:
     """Structural GTP alignment-padding zeros to exclude from ``grad``'s raw zero count.
 

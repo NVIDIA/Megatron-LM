@@ -673,11 +673,15 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/optimizer/test_grad_norm_gtp_invariance.py",
             "tests/unit_tests/test_muon_fp8_param_gather.py",
             "tests/unit_tests/test_fp8_param.py",
+            "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
         ),
         kind="external-lib",
         notes="multi_tensor l2norm / scale (TE, apex or local fallback) and fused Adam; "
         "optimizer.py (gradient unscaling) and training/utils/common_utils.py (param / grad norm "
-        "logging) launch the same multi_tensor kernels through multi_tensor_applier.",
+        "logging) launch the same multi_tensor kernels through multi_tensor_applier. The clip "
+        "computes its coefficient inline; clip_grads.clip_coefficient repeats those operations "
+        "for MCORE_MUON_CLIP_FOLD (muon_clip_fold_and_step_order), which ChainedOptimizer.step "
+        "and MegatronOptimizer.clip_grad_norm call for the main gradients.",
     ),
     KernelEntry(
         name="tensor_metric_l2",
@@ -890,6 +894,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/test_fp8_param.py",
             "tests/unit_tests/test_muon_fp8_param_gather.py",
             "tests/unit_tests/models/test_v41_engram.py",
+            "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
         ),
         kind="dispatch",
         notes="TE cast_master_weights_to_fp8 / cast_to_fp8 (covered at model level by "
@@ -1001,9 +1006,17 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/optimizer/test_sinkhorn_fused.py",
             K + "test_muon_fused_elementwise.py",
             "tests/unit_tests/optimizer/test_muon_fused_elementwise.py",
+            "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
+            "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
         ),
         kind="dispatch",
-        notes="TensorParallelMuon dispatches batched Newton-Schulz for complete query heads "
+        notes="With MCORE_MUON_STEP_REORDER, TensorParallelMuon's fused step updates the matrices "
+        "in another order, GPU-heavy and host-heavy ones interleaved by estimated GPU time "
+        "(muon_step_order); with MCORE_MUON_CLIP_FOLD it takes the "
+        "clip coefficient per matrix into the momentum pass, or applies TE's clip multiply right "
+        "before EO's step (muon_clip_fold); optimizer/test_muon_step_order_clip_fold.py and "
+        "test_muon_step_order_clip_fold_e2e.py check both bit for bit against today's step. "
+        "TensorParallelMuon dispatches batched Newton-Schulz for complete query heads "
         "and single shared key heads. Replays cover FP32 and BF16 NS with spectral and "
         "actual per-head RMS scaling, including zero updates, under GEMM contention; "
         "V4.1 layout construction and update/resume parity are covered in test_csa2.py. "
@@ -1024,9 +1037,16 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_muon_fused_elementwise.py",
             "tests/unit_tests/optimizer/test_muon_fused_elementwise.py",
             "tests/unit_tests/test_muon_fused_elementwise_e2e.py",
+            "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
+            "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
         ),
         kind="triton",
-        notes="Opt-in (MCORE_MUON_FUSED_ELEMENTWISE=1) elementwise passes of the Muon step with "
+        notes="With a clip coefficient (MCORE_MUON_CLIP_FOLD) the momentum pass multiplies the "
+        "gradient by it in registers with inline PTX mul.rn.ftz.f32 (TE's fast-math FMUL.FTZ) "
+        "before both lerps: determinism/kernels/test_muon_fused_elementwise.py replays it under "
+        "contention, optimizer/test_muon_step_order_clip_fold.py checks it bit for bit against TE's "
+        "clip kernel over every FP32 pattern around the subnormal boundary. "
+        "Opt-in (MCORE_MUON_FUSED_ELEMENTWISE=1) elementwise passes of the Muon step with "
         "RMS scaling: momentum/Nesterov, prenormalization with the BF16 cast, absmax, squares and "
         "the (transposing) update with weight decay, flat or register-tiled, one program per "
         "block, no reductions except the absmax's per-program maxima combined by integer atomic "
@@ -1037,6 +1057,29 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "optimizer/test_muon_fused_elementwise.py checks every pass against the PyTorch ops it "
         "replaces and whole steps bit-identical to EO's, and test_muon_fused_elementwise_e2e.py "
         "whole model trajectories (Muon + Adam, LayerWise, MXFP8 primary weights) on and off.",
+    ),
+    KernelEntry(
+        name="muon_clip_fold_and_step_order",
+        sources=(
+            "megatron/core/optimizer/muon_clip_fold.py",
+            "megatron/core/optimizer/muon_step_order.py",
+        ),
+        tests=(
+            K + "test_muon_fused_elementwise.py",
+            "tests/unit_tests/optimizer/test_muon_step_order_clip_fold.py",
+            "tests/unit_tests/test_muon_step_order_clip_fold_e2e.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in MCORE_MUON_CLIP_FOLD: the gradient clip hands its device coefficient to "
+        "TensorParallelMuon's fused step instead of TE's multi_tensor_scale_tensor pass over the "
+        "Muon gradients (the momentum kernel multiplies with FMUL.FTZ; matrices on EO's step get "
+        "TE's kernel on their gradient right before it; all other gradients keep TE's multiply in "
+        "the clip). Opt-in MCORE_MUON_STEP_REORDER: the fused step's update order (GPU-heavy and "
+        "host-heavy matrices interleaved; no kernel of its own). Replayed under contention in "
+        "determinism/kernels/test_muon_fused_elementwise.py; the optimizer and model tests check "
+        "parameters, momenta, Sinkhorn and Adam states and MXFP8 weights bit for bit against "
+        "today's clip and order (clip active and clamped to 1 with subnormal gradients, fallback "
+        "matrices, nested chains, LayerWise on four ranks).",
     ),
     KernelEntry(
         name="sinkhorn_fused_step",

@@ -54,6 +54,7 @@ from ..fp8_utils import (
 from ..optimizer_param_scheduler import ParamGroupOverride as _ParamGroupOverride
 from ..transformer.module import param_is_not_shared
 from ..utils import log_single_rank
+from . import muon_clip_fold
 from .clip_grads import clip_grad_by_total_norm_fp32, count_zeros_fp32, get_grad_norm_fp32
 from .grad_scaler import MegatronGradScaler
 from .optimizer_config import OptimizerConfig
@@ -455,7 +456,8 @@ class MegatronOptimizer(ABC):
                 else:
                     main_params.append(p)
             if main_params:
-                clip_grad_by_total_norm_fp32(
+                muon_clip_fold.clip_grad_by_total_norm_fp32(
+                    self,
                     main_params,
                     clip_grad,
                     grad_norm,
@@ -2047,7 +2049,8 @@ class ChainedOptimizer(MegatronOptimizer):
 
             if optimizer.config.clip_grad > 0.0:
                 if main_params:
-                    clip_grad_by_total_norm_fp32(
+                    muon_clip_fold.clip_grad_by_total_norm_fp32(
+                        optimizer,
                         main_params,
                         max_norm=optimizer.config.clip_grad,
                         total_norm=grad_norm,

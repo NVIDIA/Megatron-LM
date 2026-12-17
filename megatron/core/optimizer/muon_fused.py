@@ -30,6 +30,8 @@ strides and values, and the Newton-Schulz steps as the same Emerging-Optimizers 
 same input, and does everything else in five Triton passes (about 48 bytes per element):
 
 1. momentum: m and G from g and m, in place and into a new tensor (16 bytes per element);
+   with ``MCORE_MUON_CLIP_FOLD`` it also does the gradient clip's multiply of g in registers
+   (``muon_clip_fold``), which then no longer reads and writes g in a pass of its own;
 2. prenormalize: X0 = bf16(x / max(norm, eps)) in x's memory order, which is the layout PyTorch
    gives ``x / denom`` and the BF16 copy (6 bytes); it also zeroes the maxima of pass 3;
 3. absmax: max |X| per matrix, as an atomic maximum of the bit patterns (2 bytes);
@@ -120,10 +122,29 @@ if HAVE_TRITON:
         return pid * BLOCK + tl.arange(0, BLOCK)
 
     @triton.jit
+    def _clip_multiply(x, scale):
+        """``x * scale`` as TE's ``multi_tensor_scale_tensor`` computes it (gradient clipping).
+
+        TE compiles that kernel with ``--use_fast_math``, so its FP32 multiply is FMUL.FTZ:
+        subnormal inputs and results become zeros of the same sign, also when the coefficient
+        is 1. ``mul.rn.ftz.f32`` is that instruction; its explicit rounding mode keeps ptxas
+        from contracting it into a following add.
+        """
+        return tl.inline_asm_elementwise(
+            "mul.rn.ftz.f32 $0, $1, $2;",
+            "=f,f,f",
+            [x, tl.broadcast_to(scale, x.shape)],
+            dtype=tl.float32,
+            is_pure=True,
+            pack=1,
+        )
+
+    @triton.jit
     def _muon_momentum_kernel(
         grad,
         momentum,
         nesterov,
+        grad_scale,
         numel,
         momentum_weight,
         momentum_one_minus,
@@ -132,13 +153,21 @@ if HAVE_TRITON:
         MOMENTUM_SMALL: tl.constexpr,
         NESTEROV_SMALL: tl.constexpr,
         NESTEROV: tl.constexpr,
+        SCALE_GRAD: tl.constexpr,
         BLOCK: tl.constexpr,
         INT64: tl.constexpr,
     ):
-        """m = lerp(m, g, 1 - beta) in place; with NESTEROV also G = lerp(g, m, beta)."""
+        """m = lerp(m, g, 1 - beta) in place; with NESTEROV also G = lerp(g, m, beta).
+
+        With SCALE_GRAD, g is first multiplied by the clip coefficient ``grad_scale[0]`` as the
+        gradient clip would have done in memory (``MCORE_MUON_CLIP_FOLD``); ``grad`` is not
+        written.
+        """
         offs = _offsets(tl.program_id(0), BLOCK, INT64)
         ok = offs < numel
         g = tl.load(grad + offs, ok, other=0.0)
+        if SCALE_GRAD:
+            g = _clip_multiply(g, tl.load(grad_scale))
         m = tl.load(momentum + offs, ok, other=0.0)
         m = _lerp(m, g, momentum_weight, momentum_one_minus, MOMENTUM_SMALL)
         tl.store(momentum + offs, m, ok)
@@ -416,14 +445,30 @@ def _int64(numel: int) -> bool:
 
 
 def momentum_update(
-    grad: torch.Tensor, momentum_buffer: torch.Tensor, momentum: float, nesterov: bool
+    grad: torch.Tensor,
+    momentum_buffer: torch.Tensor,
+    momentum: float,
+    nesterov: bool,
+    grad_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``momentum_buffer.lerp_(grad, 1 - momentum)`` and, with ``nesterov``, returns
-    ``grad.lerp(momentum_buffer, momentum)`` (a new contiguous tensor); else the buffer."""
+    ``grad.lerp(momentum_buffer, momentum)`` (a new contiguous tensor); else the buffer.
+
+    ``grad_scale`` (a one-element FP32 tensor on grad's device): use ``grad * grad_scale``,
+    multiplied as the gradient clip's TE kernel multiplies (``_clip_multiply``), in place of
+    ``grad``, which is left unchanged.
+    """
     numel = grad.numel()
     out = torch.empty_like(grad) if nesterov else momentum_buffer
     momentum_weight = _f32(1 - momentum)
     nesterov_weight = _f32(momentum)
+    scale_grad = grad_scale is not None
+    if scale_grad and (
+        grad_scale.dtype != torch.float32
+        or grad_scale.numel() != 1
+        or grad_scale.device != grad.device
+    ):
+        raise ValueError("grad_scale must be a one-element FP32 tensor on the gradient's device")
     with _device(grad):
         _momentum_launch(
             (triton.cdiv(numel, _BLOCK),),
@@ -431,6 +476,7 @@ def momentum_update(
                 grad,
                 momentum_buffer,
                 out,
+                grad_scale if scale_grad else grad,  # unread without SCALE_GRAD
                 numel,
                 momentum_weight,
                 _f32(1.0 - momentum_weight),
@@ -441,6 +487,7 @@ def momentum_update(
                 abs(momentum_weight) < 0.5,
                 abs(nesterov_weight) < 0.5,
                 nesterov,
+                scale_grad,
                 _BLOCK,
                 _int64(numel),
             ),

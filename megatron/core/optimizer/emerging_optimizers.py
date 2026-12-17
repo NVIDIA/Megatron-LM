@@ -26,7 +26,7 @@ from megatron.core.utils import (
     log_single_rank,
 )
 
-from . import muon_fused, sinkhorn_fused
+from . import muon_clip_fold, muon_fused, muon_step_order, sinkhorn_fused
 from .optimizer_config import ParamKey, ParamPredicate
 
 logger = logging.getLogger(__name__)
@@ -1202,6 +1202,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         """Emerging-Optimizers' step, or with ``MCORE_MUON_FUSED_ELEMENTWISE=1`` the same step
         with the elementwise work of eligible matrices fused (see ``muon_fused``)."""
         if not (muon_fused.MUON_FUSED_ELEMENTWISE and muon_fused.HAVE_TRITON):
+            muon_clip_fold.clip_all_pending(self)  # A clip folded before the switch went off.
             return super().step(closure)
         if closure is not None:
             raise ValueError("closure is not supported")
@@ -1210,25 +1211,28 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
     def _step_with_fused_elementwise(self):
         """EO's step loop with the eligible matrices updated by ``muon_fused``.
 
-        Parameters keep their order, and every other one runs EO's own step on a one-parameter
-        view of its group, so the collectives of the reference path (TP and GTP gathers) line
-        up across ranks whatever each rank selects.
+        Parameters keep their order (``MCORE_MUON_STEP_REORDER``: GPU-heavy and host-heavy
+        matrices interleaved by estimated GPU time, at TP 1 without GTP; see ``muon_step_order``),
+        and every other one runs EO's own step on a one-parameter view of its group, so the
+        collectives of the reference path (TP and GTP gathers) line up across ranks whatever each
+        rank selects. A gradient whose clip was folded into this step (``MCORE_MUON_CLIP_FOLD``)
+        is multiplied in the momentum pass, or by TE's clip kernel right before EO's step.
         """
-        for group in self.param_groups:
-            self._init_group(group)
-            for param in group["params"]:
-                if param.grad is None:
-                    continue
-                plan = self._fused_elementwise_plan(param, group)
-                if plan is not None:
-                    self._fused_elementwise_update(param, group, *plan)
-                    continue
-                param_groups = self.param_groups
-                self.param_groups = [{**group, "params": [param]}]
-                try:
-                    super().step()
-                finally:
-                    self.param_groups = param_groups
+        for group, param in muon_step_order.step_order(self):
+            if param.grad is None:
+                continue
+            plan = self._fused_elementwise_plan(param, group)
+            if plan is not None:
+                self._fused_elementwise_update(param, group, *plan)
+                continue
+            muon_clip_fold.clip_before_reference_step(self, param)
+            param_groups = self.param_groups
+            self.param_groups = [{**group, "params": [param]}]
+            try:
+                super().step()
+            finally:
+                self.param_groups = param_groups
+        muon_clip_fold.drop_pending(self)
         return None
 
     def _fused_elementwise_plan(self, param, group):
@@ -1379,7 +1383,11 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         if self.split_qkv and self.is_qkv_fn(param):  # type: ignore[misc]
             self._warn_distributed_qkv_fallback(param)
         nesterov_grad = muon_fused.momentum_update(
-            param.grad, self.state[param]["momentum_buffer"], group["momentum"], self.nesterov
+            param.grad,
+            self.state[param]["momentum_buffer"],
+            group["momentum"],
+            self.nesterov,
+            grad_scale=muon_clip_fold.take(self, param),
         )
         with fp32_matmul_precision(self.fp32_matmul_prec):
             muon_fused.newton_schulz_rms_update(

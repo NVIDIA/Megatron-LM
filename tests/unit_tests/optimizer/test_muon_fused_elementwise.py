@@ -29,7 +29,7 @@ import pytest
 import torch
 
 from megatron.core.optimizer import emerging_optimizers as eo_mod
-from megatron.core.optimizer import muon_fused
+from megatron.core.optimizer import muon_fused, muon_step_order
 
 pytestmark = [
     pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
@@ -43,6 +43,13 @@ pytestmark = [
 # columns, so Newton-Schulz runs on its transpose), output projection, router, mHC projection.
 PROXY_SHAPES = [(4608, 5120), (5120, 2304), (5120, 8192), (48, 5120), (24, 20480)]
 ODD_SHAPES = [(37, 7), (7, 37), (1, 5), (5, 1), (300, 4097), (1024, 1024), (129, 257)]
+
+
+@pytest.fixture(autouse=True)
+def _step_order_off(monkeypatch):
+    """The order assertions below expect the parameter groups' order, whatever
+    MCORE_MUON_STEP_REORDER is set to (its own tests: test_muon_step_order_clip_fold.py)."""
+    monkeypatch.setattr(muon_step_order, "MUON_STEP_REORDER", False)
 
 
 @contextlib.contextmanager
