@@ -188,26 +188,6 @@ def test_overlaps_communication_and_compute(
         torch.cuda.synchronize(device)
 
     gemm_groups = collect_linked_event_groups(prof, _GEMM_OP_NAME_SUBSTRING)
-    reduce_scatter_groups = collect_linked_event_groups(prof, _REDUCE_SCATTER_OP_NAME_SUBSTRING)
-    reduce_scatter_overlap_count = sum(
-        any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
-        for group in reduce_scatter_groups
-    )
-
-    # Assert on the rank with the most reduce-scatter overlap. This only matters for
-    # ZeRO-1, whose reduce_outer_gradients reduce-scatters are not rate-limited:
-    # compute never waits for them. ZeRO-2/3 reduce-scatters are rate-limited
-    # because compute waits on the reduction stream before packing the next
-    # gradients. When one rank lags, e.g., on a thermally throttled GPU, every other
-    # rank's first reduce-scatter waits for it while their remaining GEMMs finish,
-    # so their later reduce-scatters overlap nothing. The lagging rank never waits
-    # for a peer, so its count reflects the schedule MFSDP issued. Reduce before any
-    # rank-local assertion so a failing rank cannot leave its peers waiting here.
-    # https://github.com/NVIDIA/Megatron-LM/issues/10801
-    reduce_scatter_overlap_count_tensor = torch.tensor(reduce_scatter_overlap_count, device=device)
-    dist.all_reduce(reduce_scatter_overlap_count_tensor, op=dist.ReduceOp.MAX, group=dp_group)
-    reduce_scatter_overlap_count = int(reduce_scatter_overlap_count_tensor.item())
-
     # Each child Linear runs one forward and two backward matmuls per microbatch.
     # aten::mm may also launch auxiliary kernels, so check only the matmul lower bound.
     expected_gemm_count = 6 * num_children
@@ -217,6 +197,7 @@ def test_overlaps_communication_and_compute(
     )
 
     allgather_groups = collect_linked_event_groups(prof, _ALL_GATHER_OP_NAME_SUBSTRING)
+    reduce_scatter_groups = collect_linked_event_groups(prof, _REDUCE_SCATTER_OP_NAME_SUBSTRING)
     # ZeRO-1/2 all-gather once per optimizer step. ZeRO-1 reduces only the second
     # microbatch, while ZeRO-2 reduces both. ZeRO-3 gathers for every forward and
     # backward and reduces every microbatch.
@@ -271,6 +252,26 @@ def test_overlaps_communication_and_compute(
         any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
         for group in allgather_groups
     )
+    reduce_scatter_overlap_count = sum(
+        any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
+        for group in reduce_scatter_groups
+    )
+
+    # Assert on the rank with the most reduce-scatter overlap. This only matters for
+    # ZeRO-1, whose reduce_outer_gradients reduce-scatters are not rate-limited:
+    # compute never waits for them. ZeRO-2/3 reduce-scatters are rate-limited
+    # because compute waits on the reduction stream before packing the next
+    # gradients. When one rank lags, e.g., on a thermally throttled GPU, every other
+    # rank's first reduce-scatter waits for it while their remaining GEMMs finish,
+    # so their later reduce-scatters overlap nothing. The lagging rank never waits
+    # for a peer, so its count reflects the schedule MFSDP issued. Reduce before the
+    # timing-dependent overlap assertions so a failing rank cannot leave its peers
+    # waiting here.
+    # https://github.com/NVIDIA/Megatron-LM/issues/10801
+    reduce_scatter_overlap_count_tensor = torch.tensor(reduce_scatter_overlap_count, device=device)
+    dist.all_reduce(reduce_scatter_overlap_count_tensor, op=dist.ReduceOp.MAX, group=dp_group)
+    reduce_scatter_overlap_count = int(reduce_scatter_overlap_count_tensor.item())
+
     if not use_symmetric_memory:
         assert allgather_overlap_count == expected_allgather_overlap_count, (
             f"Expected exactly {expected_allgather_overlap_count} all-gathers to "
