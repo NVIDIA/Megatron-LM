@@ -2409,12 +2409,36 @@ class TestGtpDcpHelper:
 @pytest.mark.launch_on_gb200
 @pytest.mark.usefixtures("run_config")
 @pytest.mark.parametrize(
-    "saved_placement,loaded_placement,singleton_local_shards",
+    "saved_placement,loaded_placement,singleton_local_shards,saved_egtp,loaded_egtp,ep",
     [
-        ("whole_matrix", "row_shard", False),
-        ("row_shard", "whole_matrix", False),
-        ("whole_matrix", "row_shard", True),
-        ("row_shard", "whole_matrix", True),
+        ("whole_matrix", "row_shard", False, 2, 2, 1),
+        ("row_shard", "whole_matrix", False, 2, 2, 1),
+        ("whole_matrix", "row_shard", True, 2, 2, 1),
+        ("row_shard", "whole_matrix", True, 2, 2, 1),
+        *[
+            pytest.param(
+                saved,
+                loaded,
+                False,
+                src,
+                dst,
+                ep,
+                id=f"{label}-egtp{src}to{dst}-ep{ep}",
+                marks=pytest.mark.xfail(
+                    ep == 1,
+                    reason="EGTP crossing dense GTP changes optimizer param-group metadata",
+                    raises=ValueError,
+                    strict=True,
+                ),
+            )
+            for ep in (1, 2)
+            for saved, loaded, label in (
+                ("whole_matrix", "whole_matrix", "whole-to-whole"),
+                ("whole_matrix", "row_shard", "whole-to-row"),
+                ("row_shard", "whole_matrix", "row-to-whole"),
+            )
+            for src, dst in ((2, 4), (4, 2))
+        ],
     ],
 )
 @pytest.mark.parametrize("storage", ["bf16", "mxfp8"])
@@ -2424,9 +2448,12 @@ def test_whole_matrix_restart_across_placements(
     saved_placement,
     loaded_placement,
     singleton_local_shards,
+    saved_egtp,
+    loaded_egtp,
+    ep,
     storage,
 ):
-    """Both layouts save the same global SwiGLU expert tensors (standard & singleton keys)."""
+    """Restart global SwiGLU expert tensors across layouts and EGTP group sizes."""
     from megatron.core import dist_checkpointing
     from megatron.core.utils import unwrap_model
     from tests.unit_tests.dist_checkpointing import TempNamedDir
@@ -2437,8 +2464,8 @@ def test_whole_matrix_restart_across_placements(
     )
     from tests.unit_tests.test_utilities import Utils
 
-    if Utils.world_size != 4:
-        pytest.skip("requires four ranks")
+    if Utils.world_size != 4 * ep:
+        pytest.skip(f"requires {4 * ep} ranks")
     if storage == "mxfp8":
         _requires_mxfp8()
     monkeypatch.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")
@@ -2450,13 +2477,10 @@ def test_whole_matrix_restart_across_placements(
     Utils.initialize_distributed()
     with TempNamedDir(tmp_path_dist_ckpt / "gtp_whole_matrix_restart", sync=True) as checkpoint:
         with _owner_harness() as harness:
-            harness._run_test_helper(
-                1,
-                "mxfp8",
-                num_steps=2,
-                swiglu=True,
-                **_case_kwargs(saved_placement, 1, storage=storage),
-            )
+            case_kwargs = _case_kwargs(saved_placement, ep, storage=storage)
+            case_kwargs.update(num_experts=4 * ep, global_batch_size=Utils.world_size)
+            case_kwargs["expert_tensor_parallel_num_weight_shards"] = saved_egtp
+            harness._run_test_helper(1, "mxfp8", num_steps=2, swiglu=True, **case_kwargs)
             saved = _expert_state(harness)
             model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
             dist_checkpointing.save(
@@ -2470,13 +2494,10 @@ def test_whole_matrix_restart_across_placements(
             expected = _expert_state(harness)
 
         with _owner_harness() as harness:
-            harness._run_test_helper(
-                1,
-                "mxfp8",
-                num_steps=0,
-                swiglu=True,
-                **_case_kwargs(loaded_placement, 1, storage=storage),
-            )
+            case_kwargs = _case_kwargs(loaded_placement, ep, storage=storage)
+            case_kwargs.update(num_experts=4 * ep, global_batch_size=Utils.world_size)
+            case_kwargs["expert_tensor_parallel_num_weight_shards"] = loaded_egtp
+            harness._run_test_helper(1, "mxfp8", num_steps=0, swiglu=True, **case_kwargs)
             model_sd = unwrap_model(harness.model).sharded_state_dict(metadata=ckpt_meta)
             state = dist_checkpointing.load(
                 {
@@ -2494,8 +2515,12 @@ def test_whole_matrix_restart_across_placements(
             for ref, cur in ((saved, _expert_state(harness)),):
                 assert ref.keys() == cur.keys()
                 for name in ref:
-                    torch.testing.assert_close(ref[name], cur[name], rtol=0, atol=0, msg=name)
+                    torch.testing.assert_close(
+                        ref[name], cur[name], rtol=0, atol=0, msg=lambda msg: f"{name}: {msg}"
+                    )
             harness.run_train_steps(harness.args, [harness.model], harness.optimizer, num_steps=1)
             actual = _expert_state(harness)
             for name in expected:
-                torch.testing.assert_close(expected[name], actual[name], rtol=0, atol=0, msg=name)
+                torch.testing.assert_close(
+                    expected[name], actual[name], rtol=0, atol=0, msg=lambda msg: f"{name}: {msg}"
+                )
