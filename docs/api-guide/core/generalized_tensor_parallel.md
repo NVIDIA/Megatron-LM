@@ -1,6 +1,6 @@
 # Generalized Tensor Parallelism (GTP)
 
-> **Tech Report.** The GTP technical report is now online: [*Generalized Tensor Parallelism: Powering Trillion-Parameter LLM Training at 10+ EFLOP/s*](https://arxiv.org/abs/2611.32057) (`arXiv:2611.32057`).
+> 📄 **Tech Report Available!** Read the GTP technical report on arXiv: [*Generalized Tensor Parallelism: Powering Trillion-Parameter LLM Training at 10+ EFLOP/s*](https://arxiv.org/abs/2611.32057) (`arXiv:2611.32057`).
 
 > 📦 **Requires TransformerEngine >= 2.19** (GTP support is merged into TE main). On an older TE, GTP is disabled at import (`HAVE_GTP = False`) and enabling it raises an `ImportError` — please install TransformerEngine >= 2.19.
 
