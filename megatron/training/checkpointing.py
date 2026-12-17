@@ -33,6 +33,7 @@ except ImportError:
 from megatron.core import dist_checkpointing, mpu, tensor_parallel
 from megatron.core._rank_utils import safe_get_rank as get_rank_safe
 from megatron.core._rank_utils import safe_get_world_size
+from megatron.core.dist_checkpointing.core import CheckpointingException
 from megatron.core.dist_checkpointing.dict_utils import dict_list_map_inplace
 from megatron.core.dist_checkpointing.layer_key_aliases import remap_sharded_state_dict_for_load
 from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedObject
@@ -93,6 +94,7 @@ try:
         preprocess_state_dict_for_uneven_dtensor,
     )
     from megatron.core.transformer.fsdp_dtensor_checkpoint import (
+        get_pp_global_layer_prefixes,
         handle_experts_in_state_dict,
         handle_fp8_extra_state_case,
         handle_mla_down_proj_in_state_dict,
@@ -101,6 +103,7 @@ try:
         handle_swiglu_in_state_dict,
         localize_pp_layers_in_optimizer_state_dict,
         print_diff_in_state_dicts,
+        rename_pp_layer_keys,
         validate_fsdp_dtensor_model_load,
     )
 
@@ -1158,7 +1161,9 @@ def save_checkpoint(
                 ensure_directory_exists(checkpoint_name, check_parent=False)
 
             if ckpt_format == 'fsdp_dtensor':
-                state_dict = preprocess_fsdp_dtensor_state_dict(cfg.model.transformer, state_dict, model[0])
+                state_dict = preprocess_fsdp_dtensor_state_dict(
+                    cfg.model.transformer, state_dict, model
+                )
 
             if checkpoint.async_save:
                 from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import (
@@ -2137,8 +2142,75 @@ def _localize_redundant_extra_states(state_dict):
     dict_list_map_inplace(_maybe_localize, state_dict)
 
 
-def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
+def _partition_fsdp_optimizer_state(chunks, optimizer_state_dict, num_experts):
+    """Split a shared FQN-keyed optimizer state dict by virtual pipeline chunk."""
+    if len(chunks) <= 1 or optimizer_state_dict is None or not optimizer_state_dict.get("state"):
+        return [optimizer_state_dict for _ in chunks], {}
+
+    def strip(key):
+        return re.sub(r"^(?:(?:module|model)(?:\.|$))+", "", key)
+
+    owner_by_path = {}
+    for i, chunk in enumerate(chunks):
+        paths = rename_pp_layer_keys(
+            dict.fromkeys(name for name, _ in chunk.named_parameters()),
+            get_pp_global_layer_prefixes(chunk),
+        )
+        if num_experts:
+            paths = handle_experts_in_state_dict(paths, num_experts)
+        for name in paths:
+            path = strip(name)
+            if path in owner_by_path:
+                raise CheckpointingException(
+                    f"Virtual pipeline chunks {owner_by_path[path]} and {i} both own {path!r}."
+                )
+            owner_by_path[path] = i
+
+    chunk_states = [{} for _ in chunks]
+    unmatched = {}
+    for key, value in optimizer_state_dict["state"].items():
+        owner = owner_by_path.get(strip(key)) if isinstance(key, str) else None
+        (unmatched if owner is None else chunk_states[owner])[key] = value
+    return [{**optimizer_state_dict, "state": state} for state in chunk_states], unmatched
+
+
+def _preprocess_vpp_fsdp_dtensor_state_dict(config, raw_state_dict, chunks):
+    """Preprocess an FSDP DTensor state dict across virtual pipeline chunks."""
     state_dict = raw_state_dict.copy()
+    opt = state_dict.get("optimizer")
+    chunk_opts, unmatched = _partition_fsdp_optimizer_state(chunks, opt, config.num_moe_experts)
+    for i, chunk in enumerate(chunks):
+        section = f"model{i}"
+        if section not in state_dict:
+            continue
+        chunk_sd = {"model": state_dict[section]}
+        if chunk_opts[i] is not None:
+            chunk_sd["optimizer"] = chunk_opts[i]
+        processed = preprocess_fsdp_dtensor_state_dict(config, chunk_sd, chunk)
+        state_dict[section] = processed["model"]
+        chunk_opts[i] = processed.get("optimizer")
+    if opt is not None:
+        if unmatched:
+            preprocess_state_dict_for_uneven_dtensor(unmatched)
+        merged = {}
+        for chunk_opt in (*chunk_opts, {"state": unmatched}):
+            for key, value in (chunk_opt or {}).get("state", {}).items():
+                if key in merged:
+                    raise CheckpointingException(
+                        f"Virtual pipeline optimizer preprocessing maps two entries to {key!r}."
+                    )
+                merged[key] = value
+        state_dict["optimizer"] = {**opt, "state": merged}
+    return state_dict
+
+
+def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
+    if not isinstance(model, torch.nn.Module):
+        if len(model) > 1:
+            return _preprocess_vpp_fsdp_dtensor_state_dict(config, raw_state_dict, model)
+        model = model[0]
+    state_dict = raw_state_dict.copy()
+    state_dict['model'] = state_dict['model'].copy()
     handle_fp8_extra_state_case(state_dict['model'])
 
     def apply(handler):
@@ -2628,10 +2700,12 @@ def _load_base_checkpoint(
         raw_optimizer_state_dict = (
             state_dict['optimizer'].copy() if 'optimizer' in state_dict else None
         )
-        raw_model_state_dict = state_dict['model'].copy() if 'model' in state_dict else None
+        raw_model_state_dicts = {
+            key: value.copy() for key, value in state_dict.items() if re.fullmatch(r"model\d*", key)
+        }
         model = state_dict.pop('_model')
         cfg = get_run_config()
-        state_dict = preprocess_fsdp_dtensor_state_dict(cfg.model.transformer, state_dict, model[0])
+        state_dict = preprocess_fsdp_dtensor_state_dict(cfg.model.transformer, state_dict, model)
         fs_storage_reader = torch.distributed.checkpoint.FileSystemReader(checkpoint_name)
         state_dict_metadata = fs_storage_reader.read_metadata().state_dict_metadata
         if gpt_compat_layer_maps is not None:
@@ -2639,12 +2713,13 @@ def _load_base_checkpoint(
                 retarget_fsdp_state_dict_to_gpt_checkpoint,
             )
 
-            state_dict['model'] = retarget_fsdp_state_dict_to_gpt_checkpoint(
-                state_dict['model'],
-                gpt_compat_layer_maps,
-                tuple(key for key in state_dict_metadata if key.startswith('model.')),
-                checkpoint_prefix='model',
-            )
+            for model_key in raw_model_state_dicts:
+                state_dict[model_key] = retarget_fsdp_state_dict_to_gpt_checkpoint(
+                    state_dict[model_key],
+                    gpt_compat_layer_maps,
+                    tuple(key for key in state_dict_metadata if key.startswith(f"{model_key}.")),
+                    checkpoint_prefix=model_key,
+                )
             if 'optimizer' in state_dict:
                 state_dict['optimizer'] = retarget_fsdp_state_dict_to_gpt_checkpoint(
                     state_dict['optimizer'],
@@ -2680,8 +2755,7 @@ def _load_base_checkpoint(
         if raw_optimizer_state_dict is not None:
             state_dict['optimizer'] = raw_optimizer_state_dict
 
-        if raw_model_state_dict is not None:
-            state_dict['model'] = raw_model_state_dict
+        state_dict.update(raw_model_state_dicts)
     else:
         raise NotImplementedError(f'checkpoint format {ckpt_format} not supported')
 
