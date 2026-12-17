@@ -248,14 +248,24 @@ def test_overlaps_communication_and_compute(
     assert allgather_streams.isdisjoint(gemm_streams)
     assert reduce_scatter_streams.isdisjoint(gemm_streams)
 
-    allgather_overlap_count = sum(
-        any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
-        for group in allgather_groups
+    overlap_counts = torch.tensor(
+        [
+            sum(
+                any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
+                for group in collective_groups
+            )
+            for collective_groups in (allgather_groups, reduce_scatter_groups)
+        ],
+        device=device,
     )
-    reduce_scatter_overlap_count = sum(
-        any(event_groups_overlap(group, gemm_group) for gemm_group in gemm_groups)
-        for group in reduce_scatter_groups
-    )
+    # Check the slowest rank's schedule. Its collectives never wait for a peer,
+    # so they run when issued. On a faster rank, a collective waits for the
+    # slowest rank, and later GEMMs can finish before the next collective
+    # starts, e.g., when one GPU is thermally throttled. That rank loses
+    # overlap without losing step time, which the slowest rank bounds. The
+    # slowest rank has the most overlap, so take the maximum.
+    dist.all_reduce(overlap_counts, op=dist.ReduceOp.MAX, group=dp_group)
+    allgather_overlap_count, reduce_scatter_overlap_count = overlap_counts.tolist()
     if not use_symmetric_memory:
         assert allgather_overlap_count == expected_allgather_overlap_count, (
             f"Expected exactly {expected_allgather_overlap_count} all-gathers to "
