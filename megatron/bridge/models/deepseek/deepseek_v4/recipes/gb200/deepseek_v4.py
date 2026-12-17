@@ -12,9 +12,15 @@ recipe also loads the DeepSeek-V4-Flash tokenizer at startup.
 As in Bridge, the recipes enable fused mHC only when built on a Blackwell GPU. The MXFP8
 (``fp8mx``) recipes need Blackwell GPUs.
 
-Launch with MLM's examples/bridge/recipes/run_recipe.py as shown in
-megatron.bridge.models.deepseek.deepseek_v4.recipes.h100.deepseek_v4, with MODULE set to this
-module and --nnodes and --nproc-per-node giving the GPU count in the recipe name.
+Launch with MLM's examples/bridge/recipes/run_recipe.py. On each of the 16 nodes, for example:
+
+    MODULE=megatron.bridge.models.deepseek.deepseek_v4.recipes.gb200.deepseek_v4
+    python -m torch.distributed.run --nnodes=16 --nproc-per-node=4 --node-rank=<rank> \\
+        --master-addr=<first node> --master-port=<port> \\
+        examples/bridge/recipes/run_recipe.py \\
+        --recipe $MODULE:deepseek_v4_flash_pretrain_64gpu_gb200_bf16_config
+
+The 8-GPU proxy recipe runs on two such nodes (--nnodes=2).
 
 Replace cfg.data and cfg.tokenizer together to train on tokenized real data.
 
