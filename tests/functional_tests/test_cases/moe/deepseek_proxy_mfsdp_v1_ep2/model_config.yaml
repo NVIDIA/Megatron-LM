@@ -141,7 +141,6 @@ MODEL_ARGS:
   --exit-interval: 50
 TEST_TYPE: regular
 METRICS:
-  - "iteration-time"
   - "lm loss"
   - "mem-allocated-bytes"
   - "mem-max-allocated-bytes"

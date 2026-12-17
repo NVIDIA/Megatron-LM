@@ -55,6 +55,7 @@ def _count_local_tokens_kernel(
     routing_map_ptr,  # [max_tokens, topk] flattened expert assignments
     tokens_per_expert_ptr,  # [num_local_experts] output counters (zeroed by caller)
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
+    max_tokens,  # routing-map height
     topk,  # number of expert choices per token
     local_expert_start,  # first global expert index owned by this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
@@ -70,7 +71,7 @@ def _count_local_tokens_kernel(
     pairs are actually processed — required for CUDA graph compatibility.
     """
     pid = tl.program_id(0)
-    valid_tokens = tl.load(valid_tokens_ptr)
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
     valid_pairs = valid_tokens * topk
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < valid_pairs
@@ -85,6 +86,7 @@ def _count_local_tokens_kernel_persistent(
     routing_map_ptr,  # [max_tokens, topk] flattened expert assignments
     tokens_per_expert_ptr,  # [num_local_experts] output counters (zeroed by caller)
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
+    max_tokens,  # routing-map height
     topk,  # number of expert choices per token
     local_expert_start,  # first global expert index owned by this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
@@ -97,7 +99,7 @@ def _count_local_tokens_kernel_persistent(
     chunks, with total work determined device-side from valid_tokens.
     """
     pid = tl.program_id(0)
-    valid_tokens = tl.load(valid_tokens_ptr)
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
     valid_pairs = valid_tokens * topk
 
     total_blocks = tl.cdiv(valid_pairs, BLOCK_SIZE)
@@ -137,8 +139,7 @@ def compute_local_tokens_per_expert(
         pre_initialized_output_buffer: Optional contiguous int32 output buffer, already zeroed on
             the current stream. The caller must zero it before every invocation or graph replay.
     """
-    max_pairs = routing_map.numel()
-    topk = routing_map.shape[1]
+    max_tokens, topk = routing_map.shape
     if pre_initialized_output_buffer is None:
         tokens_per_expert = torch.zeros(
             num_local_experts, dtype=torch.int32, device=routing_map.device
@@ -158,6 +159,7 @@ def compute_local_tokens_per_expert(
             routing_map,
             tokens_per_expert,
             valid_tokens,
+            max_tokens,
             topk,
             local_expert_start,
             num_local_experts,
@@ -165,10 +167,11 @@ def compute_local_tokens_per_expert(
             BLOCK_SIZE=BLOCK,
         )
     else:
-        _count_local_tokens_kernel[(_ceil_div(max_pairs, BLOCK),)](
+        _count_local_tokens_kernel[(_ceil_div(routing_map.numel(), BLOCK),)](
             routing_map,
             tokens_per_expert,
             valid_tokens,
+            max_tokens,
             topk,
             local_expert_start,
             num_local_experts,
@@ -252,6 +255,25 @@ def compute_expert_offsets(tokens_per_expert: torch.Tensor, alignment: int = 1) 
     return exclusive_cumsum, inclusive_cumsum
 
 
+# Tiling of the unpermute below. Each program strides over (token tile, column tile)
+# pairs of the live tokens, _TOKEN_TILE tokens by up to _COL_TILE columns per tile, so
+# the work scales with the live tokens (read on device) while the number of programs is
+# capped per SM: enough programs to saturate HBM, but not a worst-case-sized grid of
+# empty programs when few tokens are live. The tiles are latency-bound (top-k dependent
+# row loads per tile), so the unpermute wants many programs in flight. Batch-invariant
+# mode is bound by fp64 throughput instead; one token per tile lets each tile stop at its
+# token's last local row.
+_TOKEN_TILE = 8
+_BI_TOKEN_TILE = 1
+_COL_TILE = 256
+_UNPERMUTE_PROGRAMS_PER_SM = 16
+
+
+def _persistent_grid(max_tiles: int, device: torch.device, programs_per_sm: int) -> int:
+    """Programs for a persistent tiled kernel over at most ``max_tiles`` tiles."""
+    return max(1, min(max_tiles, programs_per_sm * _get_num_sms(device)))
+
+
 @triton.jit
 def _permute_tokens_kernel(
     hidden_ptr,  # [max_tokens, hidden_dim] input hidden states
@@ -261,29 +283,33 @@ def _permute_tokens_kernel(
     out_probs_ptr,  # [output_size] output: permuted probabilities
     out_src_idx_ptr,  # [output_size] output: permutation_map (original token index, -1 for padding)
     inverse_map_ptr,  # [max_tokens, num_local_experts] token/local-expert -> permuted row
+    slot_map_ptr,  # [max_tokens, topk] output: permuted row of each (token, slot), -1 if non-local
     counters_ptr,  # [num_local_experts] exclusive offsets, atomically incremented
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     hidden_dim,  # hidden dimension
-    max_pairs,  # max_tokens * topk (fixed for CG)
+    max_tokens,  # input buffer height (fixed for CG)
     topk: tl.constexpr,  # number of expert choices per token
     local_expert_start,  # first global expert index on this rank
     num_local_experts: tl.constexpr,  # number of experts on this rank
     BLOCK_H: tl.constexpr,  # tile size for copying hidden_dim
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
     HAS_INVERSE: tl.constexpr,  # whether to write inverse_map_ptr
+    HAS_SLOT_MAP: tl.constexpr,  # whether to write slot_map_ptr
 ):
     """Permute tokens into expert-grouped order.
 
     Grid: fixed NUM_BLOCKS CTAs, each iterating over multiple (token, topk) pairs.
     valid_tokens gates which pairs are actually processed — required for CUDA graph
-    compatibility since the grid size never changes across steps.
+    compatibility since the grid size never changes across steps. With HAS_SLOT_MAP, every
+    live (token, slot) pair records its permuted row in slot_map, -1 when its expert is
+    not local.
     """
     pid = tl.program_id(0)
-    valid_tokens = tl.load(valid_tokens_ptr)
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
     valid_pairs = valid_tokens * topk
     if pid >= valid_pairs:
         return
-    for pair in tl.range(pid, tl.minimum(valid_pairs, max_pairs), NUM_BLOCKS):
+    for pair in tl.range(pid, valid_pairs, NUM_BLOCKS):
         tok = pair // topk
         if tok < valid_tokens:
             k = pair % topk
@@ -307,6 +333,10 @@ def _permute_tokens_kernel(
                 tl.store(out_src_idx_ptr + pos, tok)
                 if HAS_INVERSE:
                     tl.store(inverse_map_ptr + tok * num_local_experts + lid, pos)
+                if HAS_SLOT_MAP:
+                    tl.store(slot_map_ptr + pair, pos)
+            elif HAS_SLOT_MAP:
+                tl.store(slot_map_ptr + pair, -1)
 
 
 @triton.jit
@@ -344,6 +374,7 @@ def permute_tokens(
     return_batch_invariant_inverse_map: bool = False,
     row_alignment: int = 1,
     zero_padding: bool = False,
+    return_slot_map: bool = False,
 ) -> tuple:
     """Permute tokens into expert-grouped order.
 
@@ -360,26 +391,32 @@ def permute_tokens(
         valid_tokens: scalar int32 CUDA tensor with the number of valid tokens this
             iteration. Fixed address; value updated each step before graph replay.
         alignment: per-expert token alignment (default 1).
-        return_batch_invariant_inverse_map: if True, also return the map used by
-            batch-invariant unpermute.
+        return_batch_invariant_inverse_map: if True, also return the [max_tokens,
+            num_local_experts] map of each (token, local expert) to its permuted row
+            (-1 if none), read by ``moe_ep_invariant_combine``.
         row_alignment: alignment for the fixed output-buffer row count (default 1).
         zero_padding: explicitly zero alignment-padding rows inside the used prefix.
             Rows beyond the used prefix remain undefined. This is required by grouped
             GEMM backends that consume padding values rather than masking them.
+        return_slot_map: if True, also return the [max_tokens, topk] map of each
+            (token, slot) to its permuted row (-1 if the expert is not local), read by
+            unpermute_tokens.
 
     Returns:
         By default, returns the original 4-tuple:
         (permuted_hidden, permuted_probs, permutation_map, inclusive_offsets).
-        If return_batch_invariant_inverse_map=True, appends the inverse map as a
-        fifth return value.
+        If return_batch_invariant_inverse_map=True, appends the inverse map; if
+        return_slot_map=True, appends the slot map after it.
         - permuted_hidden: [output_size, hidden_size]
         - permuted_probs: [output_size]
         - permutation_map: [output_size] int32, maps each permuted row back to
-          its original token index. Used by unpermute_tokens to scatter expert
-          outputs back and by activation kernels to skip padding rows (-1).
+          its original token index. Used by activation kernels to skip padding rows (-1).
         - inclusive_offsets: [num_local_experts] int32 cumulative offsets for grouped_mm
         - inverse map: [max_tokens, num_local_experts] int32 map from token/local-expert
           to permuted row, only present when requested.
+        - slot map: [max_tokens, topk] int32 permuted row of each (token, slot), -1 when
+          the slot's expert is not local, only present when requested. Rows at or beyond
+          valid_tokens are undefined.
     """
     max_tokens, hidden_dim = hidden_states.shape
     topk = probs.shape[1]
@@ -413,17 +450,22 @@ def permute_tokens(
         batch_invariant_inverse_map = torch.full(
             (max_tokens, num_local_experts), -1, dtype=torch.int32, device=probs.device
         )
-    # Only initialize [0, n_used) to -1; activation and unpermute kernels are gated
-    # by the same inclusive_expert_offsets[-1] pointer so they never read beyond n_used.
+    slot_map = None
+    if return_slot_map:
+        slot_map = torch.empty(max_tokens, topk, dtype=torch.int32, device=probs.device)
+    # Only initialize [0, n_used) to -1; the activation kernels are gated by the same
+    # inclusive_expert_offsets[-1] pointer so they never read beyond n_used.
     init_permutation_map(permutation_map, inclusive_expert_offsets[-1:])
     BLOCK_H = min(triton.next_power_of_2(hidden_dim), 1024)
     max_pairs = max_tokens * topk
     NUM_BLOCKS = min(max_pairs, 512)
-    # The inverse-map pointer is unused when HAS_INVERSE=False. Reuse an existing
-    # int32 device tensor instead of allocating a dummy buffer for that kernel variant.
+    # The inverse-map and slot-map pointers are unused when HAS_INVERSE / HAS_SLOT_MAP is
+    # False. Reuse an existing int32 device tensor instead of allocating a dummy buffer
+    # for those kernel variants.
     inverse_map_ptr = (
         batch_invariant_inverse_map if batch_invariant_inverse_map is not None else permutation_map
     )
+    slot_map_ptr = slot_map if slot_map is not None else permutation_map
     _permute_tokens_kernel[(NUM_BLOCKS,)](
         hidden_states,
         probs,
@@ -432,16 +474,18 @@ def permute_tokens(
         permuted_probs,
         permutation_map,
         inverse_map_ptr,
+        slot_map_ptr,
         exclusive_expert_offsets,
         valid_tokens,
         hidden_dim,
-        max_pairs,
+        max_tokens,
         topk,
         local_expert_start,
         num_local_experts,
         BLOCK_H=BLOCK_H,
         NUM_BLOCKS=NUM_BLOCKS,
         HAS_INVERSE=batch_invariant_inverse_map is not None,
+        HAS_SLOT_MAP=slot_map is not None,
     )
     if zero_padding:
         zero_blocks = min(output_size, 512)
@@ -454,160 +498,154 @@ def permute_tokens(
             BLOCK_H=BLOCK_H,
             NUM_BLOCKS=zero_blocks,
         )
+    result = [permuted_hidden, permuted_probs, permutation_map, inclusive_expert_offsets]
     if return_batch_invariant_inverse_map:
-        return (
-            permuted_hidden,
-            permuted_probs,
-            permutation_map,
-            inclusive_expert_offsets,
-            batch_invariant_inverse_map,
-        )
-    return permuted_hidden, permuted_probs, permutation_map, inclusive_expert_offsets
-
-
-@triton.jit
-def _zero_output_rows_kernel(
-    output_ptr,  # [num_tokens, hidden_dim] fp32 buffer to partially zero
-    valid_tokens_ptr,  # scalar int32 CUDA tensor: number of rows to zero
-    hidden_dim,  # hidden dimension
-    num_tokens,  # max token count (fixed for CG)
-    BLOCK_H: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
-):
-    """Zero rows [0, valid_tokens) of the fp32 output buffer.
-
-    Grid: fixed NUM_BLOCKS CTAs, each iterating over multiple rows.
-    valid_tokens gates which rows are zeroed — required for CUDA graph compatibility.
-    """
-    pid = tl.program_id(0)
-    valid_tokens = tl.load(valid_tokens_ptr)
-    if pid >= valid_tokens:
-        return
-    zero = tl.zeros([BLOCK_H], dtype=tl.float32)
-    for row in tl.range(pid, num_tokens, NUM_BLOCKS):
-        if row < valid_tokens:
-            for h in tl.range(0, hidden_dim, BLOCK_H):
-                o = h + tl.arange(0, BLOCK_H)
-                m = o < hidden_dim
-                tl.store(output_ptr + row.to(tl.int64) * hidden_dim + o, zero, mask=m)
+        result.append(batch_invariant_inverse_map)
+    if return_slot_map:
+        result.append(slot_map)
+    return tuple(result)
 
 
 @triton.jit
 def _unpermute_tokens_kernel(
     expert_out_ptr,  # [output_size, hidden_dim] expert outputs in permuted order
-    probs_ptr,  # [output_size] fp32 routing probabilities (permuted)
-    src_idx_ptr,  # [output_size] permutation_map: original token index, or -1 for padding
-    output_ptr,  # [max_tokens, hidden_dim] fp32 output buffer (zeroed by caller)
-    n_used_ptr,  # pointer to inclusive_expert_offsets[-1]: number of used rows this iteration
+    probs_ptr,  # [output_size] fp32 routing probabilities (permuted); unused if BATCH_INVARIANT
+    slot_map_ptr,  # [max_tokens, topk] permuted row of each (token, slot), -1 if non-local
+    output_ptr,  # [max_tokens, hidden_dim] output buffer
+    valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens
     hidden_dim,  # hidden dimension
-    max_rows,  # output_size (fixed for CG)
-    BLOCK_H: tl.constexpr,  # tile size for processing hidden_dim
-    NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
+    num_tokens,  # slot-map height and output capacity
+    n_col_tiles,  # cdiv(hidden_dim, BLOCK_H)
+    topk: tl.constexpr,
+    TOPK_POW2: tl.constexpr,  # next power of two >= topk
+    BLOCK_T: tl.constexpr,  # tokens per tile
+    BLOCK_H: tl.constexpr,  # hidden columns per tile
+    NUM_PROGRAMS: tl.constexpr,  # grid size (fixed for CG)
+    BATCH_INVARIANT: tl.constexpr,  # fp64 sum in expert order without probs, see below
 ):
-    """Scatter weighted expert outputs back to original token positions.
+    """Gather each token's local expert outputs, summing over its top-k slots.
 
-    Grid: fixed NUM_BLOCKS CTAs, each iterating over multiple rows.
-    Rows beyond n_used and alignment-padding rows (src_idx == -1) are skipped.
-    Multiple topk selections for the same token are accumulated via atomic adds.
-    All arithmetic is in fp32 to avoid precision loss.
+    Grid: NUM_PROGRAMS persistent programs striding over the (token tile, column tile)
+    pairs of the live tokens, whose count is read on device, so the grid is CUDA-graph
+    safe. Every row below valid_tokens is written, including zeros for tokens without a
+    local expert, so no zeroing pass is needed. A token's sum reads only its own rows in
+    an order fixed by its routing, so the result is deterministic and unaffected by the
+    other tokens.
+
+    The two modes differ only in the accumulation:
+    - default: prob * row in fp32, in slot order.
+    - BATCH_INVARIANT: the rows (probs were applied before FC2) in fp64, rounded once to
+      fp32, as training's batch-invariant unpermute does; an fp32 accumulator drops small
+      contributions next to a large one. Rows are added in increasing local expert id:
+      the permuted buffer is expert-grouped, so that is a token's rows in ascending order.
     """
-    pid = tl.program_id(0)
-    n_used = tl.load(n_used_ptr)
-    if pid >= n_used:
-        return
-    for row in tl.range(pid, max_rows, NUM_BLOCKS):
-        if row < n_used:
-            source_idx = tl.load(src_idx_ptr + row)
-            # Skip alignment-padding rows within the used range
-            if source_idx >= 0:
-                prob = tl.load(probs_ptr + row)  # fp32
-                for h in tl.range(0, hidden_dim, BLOCK_H):
-                    offsets = h + tl.arange(0, BLOCK_H)
-                    m = offsets < hidden_dim
-                    # Upcast bf16 expert output to fp32 before multiply + accumulate
-                    v = tl.load(
-                        expert_out_ptr + row.to(tl.int64) * hidden_dim + offsets, mask=m
-                    ).to(tl.float32)
-                    tl.atomic_add(
-                        output_ptr + source_idx.to(tl.int64) * hidden_dim + offsets,
-                        v * prob,
-                        mask=m,
-                    )
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), num_tokens)
+    num_tiles = tl.cdiv(valid_tokens, BLOCK_T) * n_col_tiles
+    for tile in tl.range(tl.program_id(0), num_tiles, NUM_PROGRAMS):
+        toks = (tile // n_col_tiles) * BLOCK_T + tl.arange(0, BLOCK_T)
+        cols = (tile % n_col_tiles) * BLOCK_H + tl.arange(0, BLOCK_H)
+        tok_mask = toks < valid_tokens
+        col_mask = cols < hidden_dim
+        if BATCH_INVARIANT:
+            slots = tl.arange(0, TOPK_POW2)
+            rows = tl.load(
+                slot_map_ptr + toks[:, None] * topk + slots[None, :],
+                mask=tok_mask[:, None] & (slots[None, :] < topk),
+                other=-1,
+            )
+            acc64 = tl.zeros([BLOCK_T, BLOCK_H], dtype=tl.float64)
+            pos = tl.full([BLOCK_T], -1, tl.int32)
+            # fp64 adds are the cost here, so loop only as far as the tile's rows go.
+            for _ in tl.range(0, tl.max(tl.sum((rows >= 0).to(tl.int32), axis=1), axis=0)):
+                # The token's next row above the previous one; INT32_MAX once it has no more.
+                pos = tl.min(tl.where(rows > pos[:, None], rows, 2147483647), axis=1)
+                v = tl.load(
+                    expert_out_ptr + pos.to(tl.int64)[:, None] * hidden_dim + cols[None, :],
+                    mask=(pos != 2147483647)[:, None] & col_mask[None, :],
+                    other=0.0,
+                )
+                acc64 += v.to(tl.float64)
+            acc = acc64.to(tl.float32)
+        else:
+            acc = tl.zeros([BLOCK_T, BLOCK_H], dtype=tl.float32)
+            for k in tl.static_range(topk):
+                pos = tl.load(slot_map_ptr + toks * topk + k, mask=tok_mask, other=-1)
+                live = tok_mask & (pos >= 0)
+                prob = tl.load(probs_ptr + pos, mask=live, other=0.0)
+                v = tl.load(
+                    expert_out_ptr + pos.to(tl.int64)[:, None] * hidden_dim + cols[None, :],
+                    mask=live[:, None] & col_mask[None, :],
+                    other=0.0,
+                )
+                acc += v.to(tl.float32) * prob[:, None]
+        tl.store(
+            output_ptr + toks.to(tl.int64)[:, None] * hidden_dim + cols[None, :],
+            acc,
+            mask=tok_mask[:, None] & col_mask[None, :],
+        )
 
 
 def unpermute_tokens(
     expert_output: torch.Tensor,
     permuted_probs: Optional[torch.Tensor],
-    permutation_map: torch.Tensor,
-    num_tokens: int,
-    n_used: torch.Tensor,
+    slot_map: torch.Tensor,
     valid_tokens: torch.Tensor,
-    out: torch.Tensor = None,
-    batch_invariant_inverse_map: torch.Tensor = None,
-    ep_invariant_leaves: Optional[int] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Unpermute expert outputs back to original token order.
 
-    Accumulates in fp32 to avoid precision loss from multiple topk atomic adds.
-    Returns fp32 output.
+    Each token gathers its local expert rows through ``slot_map`` and sums them, so the
+    result is deterministic. Returns fp32 output. By default the sum is
+    ``prob * row`` in fp32 in top-k slot order. In batch-invariant mode the same kernel
+    sums the rows in fp64 in local-expert order and rounds once to fp32, matching
+    training's batch-invariant unpermute bit for bit.
 
     Args:
         expert_output: [output_size, hidden_dim] expert outputs in permuted order.
-        permuted_probs: [output_size] fp32 routing probabilities, or None when
-            batch-invariant inference applied them before FC2.
-        permutation_map: [output_size] int32, original token index or -1 for padding.
-        num_tokens: max token count (output buffer height); always fixed for CG.
-        n_used: scalar int32 CUDA tensor = inclusive_expert_offsets[-1]. Rows
-            beyond this are skipped without reading permutation_map.
+        permuted_probs: [output_size] fp32 routing probabilities, or None in
+            batch-invariant mode, which applies them before FC2.
+        slot_map: [num_tokens, topk] int32 permuted row of each (token, slot), -1 when the
+            slot's expert is not local (from ``permute_tokens(..., return_slot_map=True)``).
         valid_tokens: scalar int32 CUDA tensor = number of valid input tokens.
-            Only rows [0, valid_tokens) are zeroed; all atomic_adds target
-            source_idx < valid_tokens so rows beyond are never written.
+            Writes up to the slot-map height and leaves rows past the live count untouched.
         out: optional pre-allocated [num_tokens, hidden_dim] fp32 output buffer.
-            Pass a symmetric memory tensor to scatter directly into it, avoiding
+            Pass a symmetric memory tensor to write directly into it, avoiding
             a separate copy before RSV. If None, a local buffer is allocated.
-        ep_invariant_leaves: batch-invariant mode only (``moe_ep_invariant_combine``):
-            sum each token over this rank's subtree of the EP-invariant combine tree,
-            which has this many leaves (see ``unpermute_tokens_in_expert_order``).
     """
-    output_size, hidden_dim = expert_output.shape
+    hidden_dim = expert_output.shape[1]
+    batch_invariant_mode = batch_invariant.enabled()
 
-    # Triton kernel below uses tl.atomic_add (non-deterministic). Batch-invariant
-    # MoE instead reduces each token independently in fixed local-expert order,
-    # so unrelated tokens cannot affect the accumulation tree.
-    if batch_invariant.enabled():
+    if batch_invariant_mode:
+        assert permuted_probs is None, "batch-invariant mode applies the probs before FC2"
+    else:
         assert (
-            batch_invariant_inverse_map is not None
-        ), "batch-invariant MoE unpermute requires its inverse map"
-        # The expert-order kernel stores every row tok < valid_tokens, including zero
-        # rows for tokens with no local expert contribution. Rows beyond
-        # valid_tokens are not read by the graphed RSV combine.
-        return batch_invariant.unpermute_tokens_in_expert_order(
-            expert_output, batch_invariant_inverse_map, valid_tokens, out, ep_invariant_leaves
-        )
-
-    assert ep_invariant_leaves is None, "moe_ep_invariant_combine requires batch-invariant mode"
-
-    assert (
-        permuted_probs is not None and permuted_probs.dtype == torch.float32
-    ), "permuted_probs must be fp32"
-    BLOCK_H = min(triton.next_power_of_2(hidden_dim), 1024)
+            permuted_probs is not None and permuted_probs.dtype == torch.float32
+        ), "permuted_probs must be fp32"
+    assert slot_map.is_contiguous() and slot_map.dtype == torch.int32
+    num_tokens, topk = slot_map.shape
     if out is None:
         out = torch.empty(num_tokens, hidden_dim, dtype=torch.float32, device=expert_output.device)
-    NUM_BLOCKS_ZERO = min(num_tokens, 512)
-    _zero_output_rows_kernel[(NUM_BLOCKS_ZERO,)](
-        out, valid_tokens, hidden_dim, num_tokens, BLOCK_H=BLOCK_H, NUM_BLOCKS=NUM_BLOCKS_ZERO
+    token_tile = _BI_TOKEN_TILE if batch_invariant_mode else _TOKEN_TILE
+    BLOCK_H = min(triton.next_power_of_2(hidden_dim), _COL_TILE)
+    n_col_tiles = _ceil_div(hidden_dim, BLOCK_H)
+    num_programs = _persistent_grid(
+        _ceil_div(num_tokens, token_tile) * n_col_tiles, out.device, _UNPERMUTE_PROGRAMS_PER_SM
     )
-    NUM_BLOCKS = min(output_size, 512)
-    _unpermute_tokens_kernel[(NUM_BLOCKS,)](
+    _unpermute_tokens_kernel[(num_programs,)](
         expert_output,
-        permuted_probs,
-        permutation_map,
+        slot_map if batch_invariant_mode else permuted_probs,  # probs unused if batch-invariant
+        slot_map,
         out,
-        n_used,
+        valid_tokens,
         hidden_dim,
-        output_size,
+        num_tokens,
+        n_col_tiles,
+        topk=topk,
+        TOPK_POW2=triton.next_power_of_2(topk),
+        BLOCK_T=token_tile,
         BLOCK_H=BLOCK_H,
-        NUM_BLOCKS=NUM_BLOCKS,
+        NUM_PROGRAMS=num_programs,
+        BATCH_INVARIANT=batch_invariant_mode,
     )
     return out
 
@@ -622,11 +660,12 @@ def _permute_quantize_mxfp8_kernel(
     out_probs_ptr,
     out_src_idx_ptr,
     inverse_map_ptr,
+    slot_map_ptr,  # [max_tokens, topk] permuted row of each (token, slot), -1 if non-local
     counters_ptr,
     valid_tokens_ptr,  # scalar int32 CUDA tensor: number of valid tokens this iteration
     K,
     n_col_blocks,
-    max_pairs,  # max_tokens * topk (fixed for CG)
+    max_tokens,  # input buffer height (fixed for CG)
     topk: tl.constexpr,
     local_expert_start,
     num_local_experts: tl.constexpr,
@@ -635,20 +674,22 @@ def _permute_quantize_mxfp8_kernel(
     BLOCK_GROUPS: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
     HAS_INVERSE: tl.constexpr,
+    HAS_SLOT_MAP: tl.constexpr,
 ):
     """Fused permute + MXFP8 quantize + swizzle in one kernel.
 
     Grid: fixed NUM_BLOCKS CTAs, each iterating over multiple (token, topk) pairs.
     valid_tokens gates which pairs are actually processed — required for CUDA graph
-    compatibility since the grid size never changes across steps.
+    compatibility since the grid size never changes across steps. The slot map is
+    recorded as in _permute_tokens_kernel.
     """
     pid = tl.program_id(0)
-    valid_tokens = tl.load(valid_tokens_ptr)
+    valid_tokens = tl.minimum(tl.load(valid_tokens_ptr), max_tokens)
     valid_pairs = valid_tokens * topk
     if pid >= valid_pairs:
         return
 
-    for pair in tl.range(pid, tl.minimum(valid_pairs, max_pairs), NUM_BLOCKS):
+    for pair in tl.range(pid, valid_pairs, NUM_BLOCKS):
         tok = pair // topk
         if tok < valid_tokens:
             k = pair % topk
@@ -702,6 +743,10 @@ def _permute_quantize_mxfp8_kernel(
                 tl.store(out_src_idx_ptr + pos, tok)
                 if HAS_INVERSE:
                     tl.store(inverse_map_ptr + tok * num_local_experts + lid, pos)
+                if HAS_SLOT_MAP:
+                    tl.store(slot_map_ptr + pair, pos)
+            elif HAS_SLOT_MAP:
+                tl.store(slot_map_ptr + pair, -1)
 
 
 def permute_and_quantize_mxfp8(
@@ -714,6 +759,7 @@ def permute_and_quantize_mxfp8(
     alignment: int = 128,
     return_batch_invariant_inverse_map: bool = False,
     zero_padding: bool = False,
+    return_slot_map: bool = False,
 ) -> tuple:
     """Fused permute + MXFP8 quantize + swizzle.
 
@@ -731,22 +777,25 @@ def permute_and_quantize_mxfp8(
         valid_tokens: scalar int32 CUDA tensor with the number of valid tokens this
             iteration. Fixed address; value updated each step before graph replay.
         alignment: per-expert token alignment (default 128, required for MXFP8 swizzle).
-        return_batch_invariant_inverse_map: if True, append the map used by
-            batch-invariant unpermute to the returned tuple.
+        return_batch_invariant_inverse_map: if True, append the inverse map read by
+            ``moe_ep_invariant_combine`` to the returned tuple (see permute_tokens).
         zero_padding: initialize alignment-padding rows to MXFP8 zero. This is required
             by grouped GEMM backends that consume padding values rather than masking them.
+        return_slot_map: if True, also return the [max_tokens, topk] slot map used by
+            unpermute_tokens (see permute_tokens).
 
     Returns:
         By default, returns the original 4-tuple:
         (permuted_mxfp8, permuted_probs, permutation_map, inclusive_offsets).
-        If return_batch_invariant_inverse_map=True, appends the inverse map as a
-        fifth return value.
+        If return_batch_invariant_inverse_map=True, appends the inverse map; if
+        return_slot_map=True, appends the slot map after it.
         - permuted_mxfp8: MXFP8Tensor with .data [output_size, K] and .scale (swizzled)
         - permuted_probs: [output_size] routing probs
         - permutation_map: [output_size] int32, original token index or -1 for padding
         - inclusive_offsets: [num_local_experts] int32 cumulative offsets for scaled_grouped_mm
         - inverse map: [max_tokens, num_local_experts] int32 map from token/local-expert
           to permuted row, only present when requested.
+        - slot map: as in permute_tokens, only present when requested.
     """
     from megatron.core.inference.quantization.mxfp8_tensor import MXFP8Tensor
 
@@ -789,6 +838,9 @@ def permute_and_quantize_mxfp8(
         batch_invariant_inverse_map = torch.full(
             (max_tokens, num_local_experts), -1, dtype=torch.int32, device=probs.device
         )
+    slot_map = None
+    if return_slot_map:
+        slot_map = torch.empty(max_tokens, topk, dtype=torch.int32, device=probs.device)
     init_permutation_map(permutation_map, inclusive_expert_offsets[-1:])
 
     BLOCK_K = triton.next_power_of_2(K)
@@ -798,6 +850,7 @@ def permute_and_quantize_mxfp8(
     inverse_map_ptr = (
         batch_invariant_inverse_map if batch_invariant_inverse_map is not None else permutation_map
     )
+    slot_map_ptr = slot_map if slot_map is not None else permutation_map
     _permute_quantize_mxfp8_kernel[(NUM_BLOCKS,)](
         hidden_states,
         probs,
@@ -807,11 +860,12 @@ def permute_and_quantize_mxfp8(
         permuted_probs,
         permutation_map,
         inverse_map_ptr,
+        slot_map_ptr,
         exclusive_expert_offsets,
         valid_tokens,
         K,
         n_col_blocks,
-        max_pairs,
+        max_tokens,
         topk,
         local_expert_start,
         num_local_experts,
@@ -820,6 +874,7 @@ def permute_and_quantize_mxfp8(
         BLOCK_GROUPS=BLOCK_GROUPS,
         NUM_BLOCKS=NUM_BLOCKS,
         HAS_INVERSE=batch_invariant_inverse_map is not None,
+        HAS_SLOT_MAP=slot_map is not None,
     )
     if zero_padding:
         # MXFP8 zero is the all-zero byte; padding rows keep their zero scales.
@@ -840,12 +895,9 @@ def permute_and_quantize_mxfp8(
         dtype=hidden_states.dtype,
         backend="triton",
     )
+    result = [permuted_mxfp8, permuted_probs, permutation_map, inclusive_expert_offsets]
     if return_batch_invariant_inverse_map:
-        return (
-            permuted_mxfp8,
-            permuted_probs,
-            permutation_map,
-            inclusive_expert_offsets,
-            batch_invariant_inverse_map,
-        )
-    return permuted_mxfp8, permuted_probs, permutation_map, inclusive_expert_offsets
+        result.append(batch_invariant_inverse_map)
+    if return_slot_map:
+        result.append(slot_map)
+    return tuple(result)
