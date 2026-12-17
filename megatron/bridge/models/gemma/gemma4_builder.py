@@ -39,7 +39,7 @@ from megatron.bridge.models.gemma.modeling_gemma4.model import (
     install_gemma4_dense_load_state_aliases,
     wire_gemma4_kv_sharing,
 )
-from megatron.bridge.models.gemma.modules import Gemma3LanguageModelEmbedding, extend_instance
+from megatron.bridge.models.gemma.modules import Gemma4LanguageModelEmbedding, extend_instance
 from megatron.core.models.gpt import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import ModuleSpec
@@ -198,7 +198,7 @@ class Gemma4ModelBuilder(GPTModelBuilder):
             tp_group = getattr(
                 model_pg_collection, "tp", getattr(model.embedding, "tp_group", None)
             )
-            model.embedding = Gemma3LanguageModelEmbedding(
+            model.embedding = Gemma4LanguageModelEmbedding(
                 config=config,
                 vocab_size=model.vocab_size,
                 max_sequence_length=model_config.seq_length,
