@@ -200,8 +200,7 @@ def test_group_uses_physical_quantization_and_delayed_wgrad_configs(monkeypatch)
         visits.append((config, layer_index))
         yield
 
-    monkeypatch.setattr(hybrid_callables, "get_fp8_context", record_context)
-    monkeypatch.setattr(hybrid_callables, "get_fp4_context", record_context)
+    monkeypatch.setattr(hybrid_callables, "get_quantization_context", record_context)
     attention = SimpleNamespace(
         config=_config(
             Symbols.ATTENTION, fp8="e4m3", fp8_recipe=Fp8Recipe.tensorwise, delay_wgrad_compute=True
@@ -228,6 +227,34 @@ def test_group_uses_physical_quantization_and_delayed_wgrad_configs(monkeypatch)
     torch.testing.assert_close(group.forward[2](node, hidden), (x + 1) * 3)
     assert visits == [(attention.config, 3), (mlp.config, 4)]
     assert group.backward_dw == {"pre_dispatch_computation": [attention.backward_dw_wrapper]}
+
+
+@pytest.mark.parametrize(
+    "quant_kwargs,entered",
+    [
+        pytest.param(dict(fp8="e4m3", fp8_recipe=Fp8Recipe.tensorwise), True, id="fp8"),
+        pytest.param(dict(fp4="e2m1"), True, id="fp4"),
+        pytest.param(dict(custom_recipe="package.module.factory"), True, id="custom"),
+        # Delayed FP8 is entered once around the whole schedule, not per layer.
+        pytest.param(dict(fp8="e4m3", fp8_recipe=Fp8Recipe.delayed), False, id="fp8-delayed"),
+        pytest.param({}, False, id="bf16"),
+    ],
+)
+def test_inner_quant_context_enters_every_per_layer_recipe(monkeypatch, quant_kwargs, entered):
+    """Custom recipes enter each physical layer's context, like FP8, FP4 and TransformerLayer."""
+    calls = []
+
+    def record_context(config, layer_index):
+        calls.append((config, layer_index))
+        return nullcontext()
+
+    monkeypatch.setattr(hybrid_callables, "get_quantization_context", record_context)
+    layer = SimpleNamespace(config=_config(**quant_kwargs), layer_number=3)
+
+    with hybrid_callables._get_inner_quant_context(layer):
+        pass
+
+    assert calls == ([(layer.config, 2)] if entered else [])
 
 
 @pytest.mark.parametrize("delay_wgrad_compute", [False, True])

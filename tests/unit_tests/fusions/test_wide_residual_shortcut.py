@@ -960,6 +960,38 @@ def test_gemm_format_follows_precision_overrides(
     )
 
 
+@pytest.mark.parametrize(
+    "override,takes",
+    [
+        (None, False),  # only the custom factory knows the GEMM's format
+        ({}, True),  # overrides a quantized (custom-recipe) autocast by default
+        # A custom-recipe layer is quantized, so a BF16-only override does not apply.
+        (dict(override_quantized_autocast=False, override_nonquantized_autocast=True), False),
+    ],
+)
+def test_gemm_format_treats_custom_recipe_as_quantized_autocast(monkeypatch, override, takes):
+    """A custom recipe runs layers under a quantized autocast, like FP8 and FP4."""
+    from megatron.core.extensions import transformer_engine
+
+    monkeypatch.setattr(transformer_engine, "TELinear", torch.nn.Linear)
+    linear = torch.nn.Linear(4, 4)
+    if override is not None:
+        linear.te_quant_params = SimpleNamespace(
+            training_recipe=_recipe(**override), evaluation_recipe=None
+        )
+    config = TransformerConfig(
+        num_layers=1,
+        hidden_size=128,
+        num_attention_heads=1,
+        custom_recipe="megatron.core.extensions.te_quantization.build_custom_recipe",
+    )
+    layer = SimpleNamespace(config=config, layer_number=1)
+    gemm_format = wide_residual.WriteReadNorm._gemm_format
+    expected = ("mxfp8" if takes else "bf16", takes)
+    assert gemm_format(config, linear, layer) == expected
+    assert gemm_format(config, linear, layer, output_grad=True) == expected
+
+
 def test_mxfp8_handoff_uses_effective_backward_override(monkeypatch):
     from transformer_engine.common.recipe import MXFP8BlockScaling
 
