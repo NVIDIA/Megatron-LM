@@ -149,11 +149,13 @@ def _padding_values(case):
     return invalid, values
 
 
+@pytest.mark.parametrize("fused", [False, True], ids=["aten", "fused"])
 @pytest.mark.parametrize("case", ["mixed", "all_padding", "no_padding", "empty"])
-def test_sparse_pad_zero_matches_masked_fill(case):
+def test_sparse_pad_zero_matches_masked_fill(monkeypatch, case, fused):
     """In-place padding-row zeroing (MCORE_CSA2_SPARSE_PAD_ZERO) writes the bits masked_fill
     writes, forward and through its gradient hook, restores saved rows exactly, and replays
-    bit-exactly under contention."""
+    bit-exactly under contention; also with the fused kernels (MCORE_CSA2_FUSED_PAD_MASK)."""
+    monkeypatch.setattr(thd_utils, "FUSED_PAD_MASK", fused)
     seeded()
     invalid, values = _padding_values(case)
     mask = invalid[:, None, None]
@@ -214,10 +216,13 @@ def _spy_attention_kernels(padding, calls):
     return forward, backward
 
 
-def _run_pad_zero_attention(monkeypatch, function, sparse_pad_zero, refill, inputs):
-    """One CSA2 THD attention forward/backward with SPARSE_PAD_ZERO set as given."""
+def _run_pad_zero_attention(monkeypatch, function, sparse_pad_zero, refill, inputs, fused=False):
+    """One CSA2 THD attention forward/backward with SPARSE_PAD_ZERO (and FUSED_PAD_MASK) set as
+    given."""
     for module in (csa2, packed_sparse_attention, csa2_indexer):
         monkeypatch.setattr(module, "SPARSE_PAD_ZERO", sparse_pad_zero)
+    for module in (csa2, packed_sparse_attention, csa2_indexer, thd_utils):
+        monkeypatch.setattr(module, "FUSED_PAD_MASK", fused)
     padding = inputs["padding"]
     calls = []
     forward, backward = _spy_attention_kernels(padding, calls)
@@ -305,16 +310,19 @@ def _run_pad_zero_attention(monkeypatch, function, sparse_pad_zero, refill, inpu
     return output.detach(), grads, calls
 
 
+@pytest.mark.parametrize("fused", [False, True], ids=["aten", "fused"])
 @pytest.mark.parametrize("refill", [False, True], ids=["eager", "recompute_refill"])
 @pytest.mark.parametrize("function", ["sparse_attention", "indexer_sparse_attention"])
-def test_sparse_pad_zero_attention_matches_masked_fill(monkeypatch, function, refill):
+def test_sparse_pad_zero_attention_matches_masked_fill(monkeypatch, function, refill, fused):
     """CSA2 THD attention with in-place padding-row zeroing is bit-identical to masked_fill.
 
     Covers both autograd Functions (packed sparse attention and the joint attention/indexer
     loss), an upstream gradient shared with another consumer, and q/KV storage refilled with
     raw padding rows between forward and backward, as mla_up_proj recompute does. The kernels
     get identical q, out, dO and lse. Refilled KV padding rows only meet zero queries and zero
-    gradients, and their gradient rows are zeroed, so only valid KV rows are compared.
+    gradients, and their gradient rows are zeroed, so only valid KV rows are compared. With
+    ``fused``, the in-place path runs the fused padding-row kernels (MCORE_CSA2_FUSED_PAD_MASK):
+    row list, query/key and output zeroing, the backward's save/zero/restore and the hooks.
     """
     seeded()
     rows, heads, dim = 12, 2, 8
@@ -339,7 +347,9 @@ def test_sparse_pad_zero_attention_matches_masked_fill(monkeypatch, function, re
         .masked_fill(padding[:, None], float("nan")),
     )
     results = [
-        _run_pad_zero_attention(monkeypatch, function, sparse_pad_zero, refill, inputs)
+        _run_pad_zero_attention(
+            monkeypatch, function, sparse_pad_zero, refill, inputs, fused=sparse_pad_zero and fused
+        )
         for sparse_pad_zero in (False, True)
     ]
     (expected_out, expected_grads, expected_calls), (out, grads, calls) = results

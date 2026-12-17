@@ -614,16 +614,30 @@ The optimizations below speed up the 16-GPU 64K proxy on GB300: 40 V/E blocks, h
 MoK experts, and transformer_engine CUDA graphs of the attention layers. A training step takes
 24.36 s (579 TFLOP/s per GPU) without them and 18.02 s (783 TFLOP/s per GPU) with all of them,
 including the run settings below and the opt-in `MCORE_CSA2_CUDNN_INDEXER_LOSS` and
-`MCORE_MHC_SP_CUTILE_PROJ_RMS`; the later Engram switches and `MCORE_SINKHORN_FUSED` are not in
-these numbers.
+`MCORE_MHC_SP_CUTILE_PROJ_RMS`; the later Engram switches, `MCORE_SINKHORN_FUSED` and the switches
+measured end to end below are not in these numbers.
 
-Each switch is an environment variable, read once at import. Every optimization that keeps
-training results bit-identical is on by default, and its variable is a kill switch. The one
-exception is `MCORE_ROUTER_SAVE_FP32_INPUT`, which trades memory for time and stays opt-in. The
-debugging and profiling aids (`MCORE_CSA2_DEVICE_CHECKS`, `MCORE_ROUTER_CHECK_STATIC_TOKENS`,
-`MCORE_ENGRAM_HASH_CHECKS` and `MCORE_COMPONENT_NVTX`) are off by default. The cuDNN sparse indexer
-loss, the cuTile mHC projection, the fused Engram gate and the fused Sinkhorn step change numerics,
-so they are opt-in and off by default. The router switches (`MCORE_ROUTER_*`,
+Where a row says "Measured end to end", the saving is the difference of the median step time
+(iterations 11-20) between two runs of that proxy on the same four GB300 nodes, one with the row's
+switches set and one without; switches that the sentence names as on in both runs were on in both.
+Both runs used the settings of the GB300 recipe in `examples/moe_recipes/deepseek_v41_flash/gb300/`
+(the CuTe MoK backend with 34/34 communication SMs, an 8,192-token minibatch and a 32,768-token
+macrobatch, `--muon-use-syrk`, no recompute), the full-iteration CUDA graph with the symmetric
+Engram lookup, `MCORE_CSA2_CUDNN_INDEXER_LOSS`, `MCORE_MHC_SP_CUTILE_PROJ_RMS`,
+`MCORE_ENGRAM_FUSED_GATE`, `MCORE_SINKHORN_FUSED`, `MCORE_CSA2_PAD_ROW_CAPACITY=32`, eight
+data-loader workers (`--num-workers 8`) and the fused single-pass mHC of hxbai/Megatron-LM PR #2.
+The savings are differences of the unrounded medians.
+
+Each switch is an environment variable, read once at import. The optimizations that are on by
+default keep training results bit-identical, and their variables are kill switches. Every switch
+that is off (or unset) by default is opt-in and does nothing until its variable is set, also where
+the last column says it is bit-identical. `MCORE_ROUTER_SAVE_FP32_INPUT` trades memory for time;
+the other bit-identical optimizations stay off so that a run that sets none of them computes
+exactly what it did before they were added. The debugging and profiling aids
+(`MCORE_CSA2_DEVICE_CHECKS`, `MCORE_ROUTER_CHECK_STATIC_TOKENS`, `MCORE_ENGRAM_HASH_CHECKS` and
+`MCORE_COMPONENT_NVTX`) are off by default. The cuDNN sparse indexer loss, the cuTile mHC
+projection, the fused Engram gate and the fused Sinkhorn step change numerics, so they are opt-in
+and off by default too. The router switches (`MCORE_ROUTER_*`,
 `MCORE_AUX_LOSS_SCALE_0DIM` and `MCORE_RANDOM_STE_EMPTY_LIKE`) apply to every MoE model, with or
 without MoK; the `MCORE_MOK_*` switches apply to the MoK backend only.
 Boolean switches accept `1`, `true`, `yes` or `on` and `0`, `false`, `no` or `off` (any case);
@@ -645,6 +659,7 @@ switches raise one for non-integer values too; `MCORE_CSA2_CANDIDATE_CHUNK_MIB` 
 | `MCORE_RANDOM_STE_EMPTY_LIKE` | on | `0` | RandomSTE draws its random logits into `torch.empty_like` instead of a clone. | Yes: the same draws |
 | `MCORE_CSA2_SPARSE_PAD_ZERO` | on | `0` restores `masked_fill` | CSA2 zeroes only the THD padding rows in place instead of building masked copies of whole tensors: the attention query, key and output (and, through hooks, their gradients) in forward, and the incoming gradient and LSE rows in backward, which it restores after the kernel. | Yes: the same `+0` values |
 | `MCORE_CSA2_PAD_ROW_CAPACITY` | `512` | positive integer | Static number of padding rows one zeroing call handles, which keeps the row list capturable in CUDA graphs; the zeroing work grows with it. More padding rows in one call trip a device assert; raise it or set `MCORE_CSA2_SPARSE_PAD_ZERO=0`. Data with many short documents per microbatch, each padded to the dataset's granularity (a multiple of 2 x CP rows), can exceed 512 rows on one CP rank. | Yes |
+| `MCORE_CSA2_FUSED_PAD_MASK` | off | `1` opts in | CSA2's THD padding-row work takes one Triton launch per call, with work that follows the padding rows instead of whole tensors (`megatron/core/ops/attention/csa/padding_rows.py`): the padding-row list (about 15 small kernels before), the zeroing of the listed query and key rows (one launch for both; 8 kernels before), of the attention output, of the backward's q, incoming gradient and LSE with their save and restore (3 launches; 16 kernels before), and of the query and key gradients. The masked copies of x and qr (40 and 10 MiB per layer and microbatch at 64K: a device copy plus a strided `masked_fill` pass each) are made only in the Full and Reindex layers, whose compressor and indexer read them, as one-pass copies, like the gradient of x and the CP boundary KV and its gradient; SWA and Reuse layers no longer make them. Measured on GB300 as CUDA-graph replays at the 64K proxy's per-rank shapes (4096 rows, `MCORE_CSA2_PAD_ROW_CAPACITY=32`, one padding row): 151 us less per SWA or Reuse layer and microbatch, 137 us per Reindex and 173 us per Full layer, and 39 us per padding-row list (11 per microbatch); in a six-layer CSA2 stack at those shapes, forward and backward replayed from one graph, 0.95 to 0.97 ms less (of 22 to 25 ms). Measured end to end: 0.337 s less per step (14.26 instead of 14.60 s). Only contiguous CUDA tensors take the kernels; others keep the ATen ops. | Yes, by test: the same row values (copied as integer words, +0 zeros); kernel inputs, outputs, losses, selections and gradients match bit for bit with the switch off, CP 1 and 2, eagerly and in a CUDA graph |
 | `MCORE_CSA2_TOPK_PAD_SEGMENTS` | on | `0` | Compact Top-K gives THD padding rows empty key spans, so their tied scores no longer stall the selection launch on the last CP rank. | Yes: real rows keep their spans |
 | `MCORE_MHC_SP_FUSED_GRAD_ADD` | `exact` | `0` | One kernel sums the three gradients of each single-pass mHC residual input, rounding after each add in the order autograd accumulates them. `fp32` rounds the FP32 sum once instead (opt-in). | `exact`: yes; `fp32`: no |
 | `MCORE_CSA2_CANDIDATE_CHUNK_MIB` | `152` | `32` restores the old budget | Score budget per dense-scorer launch of the candidate-source layer, in MiB: fewer, fuller launches for about 120 MiB more transient memory per call. | Yes: rows are scored independently |

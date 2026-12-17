@@ -3,6 +3,8 @@
 """CSA2 ownership, loss-gradient and packed-layout contracts on small reference inputs."""
 
 import copy
+import dataclasses
+import inspect
 import os
 import unittest
 from datetime import timedelta
@@ -14,8 +16,10 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.enums import AttnMaskType
+from megatron.core.transformer.experimental_attention_variant import csa2
 from megatron.core.transformer.experimental_attention_variant.csa import (
     CompressedSparseAttentionSubmodules,
     CompressorSubmodules,
@@ -28,13 +32,24 @@ from megatron.core.transformer.experimental_attention_variant.csa2 import (
     CSA2State,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+    cp_utils,
+    csa2_indexer,
+)
+from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     csa2_shared_state as shared_state,
+)
+from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+    fused_sparse_attention,
+    packed_sparse_attention,
+    thd_utils,
 )
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAIndexerLossLoggingHelper,
 )
 from megatron.core.transformer.transformer_config import MLATransformerConfig
+from tests.unit_tests.determinism.kernels.harness import bytes_equal, seeded
+from tests.unit_tests.test_utilities import Utils
 
 
 @pytest.fixture(autouse=True)
@@ -1594,6 +1609,420 @@ def test_mxfp8_selection_heads(monkeypatch, native):
     monkeypatch.setattr(csa2_candidates, "_MXFP8_NATIVE_H32", native)
     assert csa2_candidates.mxfp8_selection_heads(32) == (32 if native else 64)
     assert csa2_candidates.mxfp8_selection_heads(64) == 64
+
+
+# ---- CSA2 stacks with the real kernels ----------------------------------------------------------
+
+
+class _DeterministicRecordingDSA:
+    """cuDNN Frontend's DSA namespace with bitwise-reproducible backward kernels, counting the
+    compactify launches."""
+
+    def __init__(self, namespace):
+        self._namespace = namespace
+        self.compactify_calls = 0
+
+    def __getattr__(self, name):
+        return getattr(self._namespace, name)
+
+    def _deterministic(self, name, *args, **kwargs):
+        wrapper = getattr(self._namespace, name)
+        if "deterministic" in inspect.signature(wrapper).parameters:
+            kwargs["deterministic"] = True
+        return wrapper(*args, **kwargs)
+
+    def sparse_attention_backward_wrapper(self, *args, **kwargs):
+        return self._deterministic("sparse_attention_backward_wrapper", *args, **kwargs)
+
+    def indexer_backward_wrapper(self, *args, **kwargs):
+        return self._deterministic("indexer_backward_wrapper", *args, **kwargs)
+
+    def compactify_wrapper(self, *args, **kwargs):
+        self.compactify_calls += 1
+        return self._namespace.compactify_wrapper(*args, **kwargs)
+
+
+def _instrument(monkeypatch):
+    """Record every attention kernel call's inputs; count compactify and assert launches."""
+    fused_sparse_attention._ensure_dsa_namespace()
+    dsa = _DeterministicRecordingDSA(fused_sparse_attention._DSA)
+    monkeypatch.setattr(fused_sparse_attention, "_DSA", dsa)
+    monkeypatch.setattr(packed_sparse_attention, "_DSA", packed_sparse_attention._DSA)
+    calls, counts = [], {"assert": 0}
+    forward, backward = (
+        fused_sparse_attention._csa_fwd_flash_mla,
+        fused_sparse_attention._csa_sparse_attention_backward,
+    )
+
+    def record_forward(q, kv, indices, scale, **kwargs):
+        length = kwargs.get("topk_length")
+        calls.append(("fwd", kv.data_ptr(), [t.clone() for t in (q, kv, indices, length)]))
+        return forward(q, kv, indices, scale, **kwargs)
+
+    def record_backward(q, kv, out, d_out, lse, sink, indices, *args, **kwargs):
+        length = kwargs.get("topk_length", args[1] if len(args) > 1 else None)
+        tensors = (q, kv, out, d_out, lse, sink, indices, length)
+        calls.append(("bwd", kv.data_ptr(), [t.clone() for t in tensors]))
+        return backward(q, kv, out, d_out, lse, sink, indices, *args, **kwargs)
+
+    for module in (fused_sparse_attention, packed_sparse_attention):
+        monkeypatch.setattr(module, "_csa_fwd_flash_mla", record_forward)
+        monkeypatch.setattr(module, "_csa_sparse_attention_backward", record_backward)
+    assert_async = torch._assert_async
+
+    def counting_assert(*args, **kwargs):
+        counts["assert"] += 1
+        return assert_async(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "_assert_async", counting_assert)
+    return dsa, calls, counts
+
+
+# Full (KV and index source), Reindex, SWA, Reuse, second Full, Reindex, Reuse.
+_RATIOS = (1, 1, 0, 1, 1, 1, 1)
+_KV_SOURCES, _INDEX_SOURCES = [0, 4], [0, 1, 4, 5]
+
+
+def _build_stack(ratio, precision, candidates, groups, cp_size=1):
+    from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+
+    cfg, _ = _setup()
+    cfg = dataclasses.replace(
+        cfg,
+        num_layers=len(_RATIOS),
+        params_dtype=torch.bfloat16,
+        bf16=True,
+        num_attention_heads=64,
+        v_head_dim=512,
+        q_lora_rank=128,
+        qk_pos_emb_head_dim=64,
+        csa_compress_ratios=[r * ratio for r in _RATIOS],
+        csa2_kv_source_layers=_KV_SOURCES,
+        csa2_index_source_layers=_INDEX_SOURCES,
+        dsa_indexer_n_heads=32,
+        dsa_indexer_head_dim=128,
+        dsa_indexer_topk=32,
+        dsa_indexer_use_sparse_loss=True,
+        dsa_indexer_precision=precision,
+        csa_window_size=8,
+        csa2_candidate_source_layer=4 if candidates else None,
+        csa2_candidate_topk_blocks=4 if candidates else 0,
+        csa2_candidate_block_size=8 if candidates else 0,
+        dsa_kernel_backend="cudnn",
+        apply_rope_fusion=True,
+        context_parallel_size=cp_size,
+        attention_cp_layout="contiguous",
+        linear_cp_layout="contiguous",
+    )
+    modules = CompressedSparseAttentionSubmodules(
+        compressor=partial(
+            CSA2Compressor,
+            submodules=CompressorSubmodules(linear_wkv=Linear, linear_wgate=Linear, norm=Norm),
+        ),
+        indexer=partial(
+            CSA2Indexer,
+            submodules=CSA2IndexerSubmodules(
+                linear_wq_b=Linear, linear_wk=Linear, k_norm=Norm, linear_weights_proj=Linear
+            ),
+        ),
+    )
+    rope = RotaryEmbedding(64, rotary_percent=1.0, cp_group=groups.cp)
+    layers = (
+        torch.nn.ModuleList(
+            [
+                CompressedSparseAttention2(
+                    cfg, modules, i + 1, AttnMaskType.causal, "self", groups, rotary_pos_emb=rope
+                )
+                for i in range(len(_RATIOS))
+            ]
+        )
+        .cuda()
+        .bfloat16()
+    )
+    # Attention sinks are FP32 in the real module, including BF16 training.
+    for layer in layers:
+        layer.attn_sink.data = layer.attn_sink.data.float()
+    return layers, rope
+
+
+def _packed_params(logical, physical, max_seqlen, cp_group=None):
+    def prefix(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    return PackedSeqParams(
+        qkv_format="thd",
+        cu_seqlens_q=prefix(logical),
+        cu_seqlens_kv=prefix(logical),
+        cu_seqlens_q_padded=prefix(physical),
+        cu_seqlens_kv_padded=prefix(physical),
+        max_seqlen_q=max_seqlen,
+        max_seqlen_kv=max_seqlen,
+        cp_group=cp_group,
+    )
+
+
+def _stack_case(monkeypatch, *, ratio, precision, candidates, cudnn_loss, output_rope, cp=None):
+    """Build the stack and return ``run(sync=True)``: one forward and backward with a fresh
+    CSA2State, returning forward tensors (outputs, losses, selections), gradients, the recorded
+    attention kernel inputs and the compactify and assert counts.
+
+    Packed input of two sequences (113 and 114 valid tokens in 128 rows each; with ``cp``, 180
+    and 312 valid tokens in 192 and 320 rows, the second one crossing the CP cut), H64 D512
+    attention with a window of 8, H32 D128 indexer with Top-K 32, Reindex chunks of 48 rows.
+    """
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the fused CSA2 kernels and cuDNN's deterministic backward need an SM10x GPU")
+    pytest.importorskip("cudnn")
+    pytest.importorskip("flash_mla.cuda")
+    monkeypatch.setattr(csa2_indexer, "_CUDNN_INDEXER_LOSS", cudnn_loss)
+    monkeypatch.setattr(csa2_indexer, "_QUERY_CHUNK_SIZE", 48)
+    losses = []
+    monkeypatch.setattr(
+        DSAIndexerLossLoggingHelper,
+        "save_loss_to_tracker",
+        lambda **kwargs: losses.append(kwargs["loss"].detach().clone()),
+    )
+    dsa, calls, counts = _instrument(monkeypatch)
+    seeded()
+    if cp is None:
+        g = Group()
+        groups = ProcessGroupCollection(tp=g, cp=g)
+        # Logical prefixes: 113 and 114 valid tokens. [0, 113, 242] gave the second sequence
+        # 129 > 128 rows, against the layout's contract; its compact Top-K segment then ran one
+        # row past Q, and the MXFP8 scale packing read past its source (compute-sanitizer).
+        packed = _packed_params([0, 113, 227], [0, 128, 256], 128)
+        rows, total = slice(0, 256), 256
+    else:
+        groups = cp
+        packed = _packed_params([0, 180, 492], [0, 192, 512], 320, cp_group=groups.cp)
+        rank, total = groups.cp.rank(), 512
+        rows = slice(rank * 256, (rank + 1) * 256)
+    layers, rope = _build_stack(ratio, precision, candidates, groups, 1 if cp is None else 2)
+    shapes = ((total, 64, 512), (total, 1, 512), (total, 1, 16), (total, 1, 128))
+    inputs = [
+        tuple(torch.randn(shape, device="cuda", dtype=torch.bfloat16)[rows] for shape in shapes)
+        for _ in layers
+    ]
+    out_rope = None
+    if output_rope:
+        from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
+
+        cos, sin = rope.get_cached_cos_sin(
+            packed.max_seqlen_q, dtype=torch.bfloat16, packed_seq=True, mscale=1.0
+        )
+        out_rope = OutputRopeParams(cos, sin, 448, 64, packed.cu_seqlens_q_padded)
+
+    def run(sync=True):
+        losses.clear()
+        calls.clear()
+        dsa.compactify_calls = counts["assert"] = 0
+        layers.zero_grad(set_to_none=True)
+        state, outputs, leaves, selections = CSA2State(), [], [], []
+        for layer, values in zip(layers, inputs):
+            q, kv, x, qr = [v.detach().clone().requires_grad_() for v in values]
+            leaves.extend((q, kv, x, qr))
+            boundary = {}
+            if cp is not None:
+                with torch.no_grad():
+                    boundary = {
+                        name: cp_utils.exchange_cp_boundary_hidden(
+                            value, layer.compress_ratio, 8, groups.cp
+                        ).requires_grad_()
+                        for name, value in (("boundary_hidden", x), ("boundary_kv", kv))
+                    }
+                leaves.extend(boundary.values())
+            outputs.append(
+                layer(
+                    q,
+                    kv,
+                    kv,
+                    None,
+                    packed_seq_params=packed,
+                    x=x,
+                    qr=qr,
+                    csa2_state=state,
+                    out_rope=out_rope,
+                    **boundary,
+                )
+            )
+            if layer.is_index_source:
+                selections.append(state.global_indices.clone())
+        sum(y.float().square().mean() for y in outputs).backward()
+        if sync:
+            torch.cuda.synchronize()
+        grads = {n: p.grad.clone() for n, p in layers.named_parameters() if p.grad is not None}
+        for index, leaf in enumerate(leaves):
+            if leaf.grad is not None:
+                grads[f"input {index}"] = leaf.grad.clone()
+        assert len(losses) == len(_INDEX_SOURCES), "each Full/Reindex layer reports a loss"
+        forward = [y.detach().clone() for y in outputs] + list(losses) + selections
+        recorded = [(kind, pointer, tensors) for kind, pointer, tensors in calls]
+        return forward, grads, recorded, dsa.compactify_calls, counts["assert"]
+
+    return run
+
+
+def _assert_same_gradients(results, reference, unstable):
+    """Every result's gradients equal the reference's: bit for bit, or within the tolerance of
+    the unordered atomics for the ``unstable`` ones."""
+    for name, result in results.items():
+        grads = result[1]
+        assert grads.keys() == reference[1].keys(), name
+        for key, want in reference[1].items():
+            if key in unstable:
+                error = (grads[key].float() - want.float()).norm() / want.float().norm()
+                assert error < 1e-2, f"{name}: gradient {key}"
+            else:
+                assert bytes_equal(grads[key], want), f"{name}: gradient {key}"
+
+
+# ---- MCORE_CSA2_FUSED_PAD_MASK against the default path -----------------------------------------
+#
+# The switch (thd_utils.FUSED_PAD_MASK, imported by name into csa2, packed_sparse_attention and
+# csa2_indexer; set by monkeypatching all four) runs CSA2's THD padding-row writes as one Triton
+# launch each (megatron.core.ops.attention.csa.padding_rows): the padding-row lists, the zeroing
+# of query/key, of the attention output and of the backward's q/dO/LSE with its save and restore,
+# the gradient hooks, and the masked copies of x, qr and the CP boundary KV. It also skips the
+# masked copies of x and qr in SWA and Reuse layers, which never read them. The stack above
+# (Full, Reindex, SWA, Reuse; CP 1 and 2), eager and captured in one CUDA graph, must hand every
+# FlashMLA forward and cuDNN backward call bit-identical inputs and give bit-identical outputs,
+# losses, selections and gradients, with the same compactify and assert counts. The kernels
+# themselves are compared with the ATen ops in
+# tests/unit_tests/determinism/kernels/test_csa_padding_rows.py.
+
+
+def _set_fused(monkeypatch, on):
+    for module in (csa2, thd_utils, packed_sparse_attention, csa2_indexer):
+        monkeypatch.setattr(module, "FUSED_PAD_MASK", on)
+
+
+def _count_masked_copies(monkeypatch):
+    """Count the tensors CSA2 masks out of place through the fused path."""
+    counts = {"copies": 0}
+    mask = csa2.mask_padding_rows
+
+    def counting(tensor, valid_rows):
+        counts["copies"] += 1
+        return mask(tensor, valid_rows)
+
+    monkeypatch.setattr(csa2, "mask_padding_rows", counting)
+    return counts
+
+
+def _stack_fused_off_vs_on(monkeypatch, *, output_rope, cudnn_loss, cp=None, **case):
+    """Run the stack with FUSED_PAD_MASK off and on and compare the on runs with the off run bit
+    for bit."""
+    run = _stack_case(monkeypatch, output_rope=output_rope, cudnn_loss=cudnn_loss, cp=cp, **case)
+    copies = _count_masked_copies(monkeypatch)
+    results = {}
+    for name in ("off", "off again", "on", "on again"):
+        _set_fused(monkeypatch, name.startswith("on"))
+        copies["copies"] = 0
+        results[name] = run() + (copies["copies"],)
+    reference = results["off"]
+    for selected in reference[0][len(_RATIOS) + len(_INDEX_SOURCES) :]:
+        assert bool((selected >= 0).any()), "degenerate test: nothing selected"
+    unstable = {
+        name
+        for name, grad in reference[1].items()
+        if not bytes_equal(grad, results["off again"][1][name])
+        or (not cudnn_loss and ("indexer.linear_wk" in name or "indexer.k_norm" in name))
+    }
+    print(f"gradients not reproducible with the switches fixed: {sorted(unstable)}")
+    _assert_same_gradients(results, reference, unstable)
+    assert reference[5] == 0, "the default path masks x, qr and the boundary KV with masked_fill"
+    for name in ("on", "on again"):
+        forward, grads, recorded, compactify, asserts, masked = results[name]
+        assert len(forward) == len(reference[0])
+        for index, (got, want) in enumerate(zip(forward, reference[0])):
+            assert bytes_equal(got, want), f"{name}: forward tensor {index}"
+        assert [c[0] for c in recorded] == [c[0] for c in reference[2]], name
+        for index, (got, want) in enumerate(zip(recorded, reference[2])):
+            for position, (a, b) in enumerate(zip(got[2], want[2])):
+                same = (a is None and b is None) or bytes_equal(a, b)
+                assert same, f"{name}: kernel call {index} ({got[0]}) input {position}"
+        assert (compactify, asserts) == (reference[3], reference[4]), name
+        # x and qr in the Full and Reindex layers only, and each layer's CP boundary KV.
+        assert masked == 2 * len(_INDEX_SOURCES) + (len(_RATIOS) if cp is not None else 0), name
+
+
+@pytest.mark.parametrize(
+    "ratio,precision,candidates,cudnn_loss,output_rope",
+    [
+        (2, "mxfp8", False, True, True),
+        (1, "mxfp8", True, True, True),
+        (2, "mxfp8", True, False, False),
+        (1, "bf16", False, False, False),
+    ],
+    ids=["r2-mxfp8-cudnn-rope", "r1-mxfp8-reindex-cudnn-rope", "r2-reindex-triton", "r1-bf16"],
+)
+def test_thd_stack_fused_pad_mask_bit_identical(
+    monkeypatch, ratio, precision, candidates, cudnn_loss, output_rope
+):
+    """The CSA2 stack on packed input with padding rows, FUSED_PAD_MASK off vs on."""
+    _stack_fused_off_vs_on(
+        monkeypatch,
+        ratio=ratio,
+        precision=precision,
+        candidates=candidates,
+        cudnn_loss=cudnn_loss,
+        output_rope=output_rope,
+    )
+
+
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_thd_cp2_stack_fused_pad_mask_bit_identical(monkeypatch, ratio):
+    """The same through the CP path on two ranks: masked boundary KV halos (all padding on the
+    first rank), a sequence crossing the CP cut, all-gathered shared K."""
+    if Utils.world_size < 2:
+        pytest.skip("requires 2 ranks")
+    Utils.initialize_model_parallel(1, 1, context_parallel_size=2)
+    try:
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        _stack_fused_off_vs_on(
+            monkeypatch,
+            ratio=ratio,
+            precision="mxfp8",
+            candidates=ratio == 1,
+            cudnn_loss=True,
+            output_rope=True,
+            cp=groups,
+        )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_thd_stack_fused_pad_mask_captures_in_one_cuda_graph(monkeypatch):
+    """With FUSED_PAD_MASK, the whole stack's forward and backward capture in one CUDA graph
+    (static launch shapes, no host synchronization) and its replays reproduce the eager run with
+    the switch off bit for bit."""
+    run = _stack_case(
+        monkeypatch, ratio=1, precision="mxfp8", candidates=True, cudnn_loss=True, output_rope=True
+    )
+    # A device scale: the indexer-loss backward would copy a host scale inside the capture.
+    monkeypatch.setattr(
+        DSAIndexerLossAutoScaler, "main_loss_backward_scale", torch.tensor(1.0, device="cuda")
+    )
+    _set_fused(monkeypatch, False)
+    default, default_again = run(), run()
+    unstable = {
+        name for name, g in default[1].items() if not bytes_equal(g, default_again[1][name])
+    }
+    _set_fused(monkeypatch, True)
+    eager = run()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream), torch.cuda.graph(graph, stream=stream):
+        captured = run(sync=False)
+    torch.cuda.current_stream().wait_stream(stream)
+    for _ in range(2):
+        graph.replay()
+        torch.cuda.synchronize()
+        for index, (got, want) in enumerate(zip(captured[0], default[0])):
+            assert bytes_equal(got, want), f"replay: forward tensor {index}"
+        _assert_same_gradients({"replay": captured, "eager": eager}, default, unstable)
+    assert captured[3:] == default[3:], "the capture launches the same compactify and asserts"
 
 
 # Shared-state ownership and delayed restoration.

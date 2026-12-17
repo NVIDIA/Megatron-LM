@@ -40,12 +40,14 @@ from .csa2_candidates import (
 from .csa2_teacher_lse import fused_csa_window_lse
 from .csa_indexer_loss_kernels import sparse_kl_loss
 from .thd_utils import (
+    FUSED_PAD_MASK,
     SPARSE_PAD_ZERO,
     CSA2THDCompressionLayout,
     CSA2THDLayout,
     padding_rows,
     restore_rows_,
     save_rows,
+    zero_backward_padding_rows_,
     zero_rows_,
 )
 
@@ -1273,9 +1275,15 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
         if grad_out is not None:
             kv = torch.cat((local, global_kv))
             restore = ()
+            restore_fused = None
             if q_padding_mask is not None:
                 with forward_range("pad_mask.bwd"):
-                    if SPARSE_PAD_ZERO:
+                    if SPARSE_PAD_ZERO and FUSED_PAD_MASK and q.is_cuda:
+                        # The same writes in three launches, the restore included.
+                        grad_out, lse, restore_fused = zero_backward_padding_rows_(
+                            q, grad_out, lse, *(ctx.pad_rows or padding_rows(q_padding_mask))
+                        )
+                    elif SPARSE_PAD_ZERO:
                         rows, keep = ctx.pad_rows or padding_rows(q_padding_mask)
                         if q.is_contiguous():
                             # mla_up_proj recompute refills q, zeroed in place by csa2, with raw
@@ -1297,6 +1305,8 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
             )
             for tensor, saved in restore:
                 restore_rows_(tensor, rows, saved)
+            if restore_fused is not None:
+                restore_fused()
             dlocal, dglobal = dkv.split((local.shape[0], global_kv.shape[0]))
         gradients = (
             (None, None, None)

@@ -31,7 +31,15 @@ from .fused_sparse_attention import (
 )
 from .fused_sparse_attention import _get_topk_alignment as get_flash_mla_topk_alignment
 from .fused_sparse_attention import _kl_loss_from_dense_scores
-from .thd_utils import SPARSE_PAD_ZERO, padding_rows, restore_rows_, save_rows, zero_rows_
+from .thd_utils import (
+    FUSED_PAD_MASK,
+    SPARSE_PAD_ZERO,
+    padding_rows,
+    restore_rows_,
+    save_rows,
+    zero_backward_padding_rows_,
+    zero_rows_,
+)
 
 _DSA: Any = None
 
@@ -194,9 +202,15 @@ class CSASparseAttnFunc(torch.autograd.Function):
             q, kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
 
         restore = ()
+        restore_fused = None
         if ctx.q_padding_mask is not None:
             with forward_range("pad_mask.bwd"):
-                if SPARSE_PAD_ZERO:
+                if SPARSE_PAD_ZERO and FUSED_PAD_MASK and q.is_cuda:
+                    # The same writes in three launches, the restore included.
+                    dO, lse, restore_fused = zero_backward_padding_rows_(
+                        q, dO, lse, *(ctx.pad_rows or padding_rows(ctx.q_padding_mask))
+                    )
+                elif SPARSE_PAD_ZERO:
                     rows, keep = ctx.pad_rows or padding_rows(ctx.q_padding_mask)
                     if q.is_contiguous():
                         # mla_up_proj recompute refills q, zeroed in place by csa2, with raw
@@ -226,6 +240,8 @@ class CSASparseAttnFunc(torch.autograd.Function):
         )
         for tensor, saved in restore:
             restore_rows_(tensor, rows, saved)
+        if restore_fused is not None:
+            restore_fused()
         return (dq, dkv, d_sink, None, None, None, None, None, None, None)[: ctx.num_forward_inputs]
 
 

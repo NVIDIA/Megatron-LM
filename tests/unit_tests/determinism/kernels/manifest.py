@@ -1062,7 +1062,31 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "sparse indexer loss (MCORE_CSA2_CUDNN_INDEXER_LOSS, off by default) accumulates dK "
         "with unordered FP32 adds and is not replay bit-exact; its slot-map Triton kernel "
         "replays bit-exactly in test_csa_packed_kernels, and test_csa2 bounds the objective "
-        "against Triton.",
+        "against Triton. The opt-in MCORE_CSA2_FUSED_PAD_MASK runs the THD padding-row writes of "
+        "csa2 and thd_utils with the csa_padding_rows kernels and skips the unread masked copies "
+        "of x and qr in SWA and Reuse layers; test_csa2 compares the stacks with it off and on "
+        "bit for bit.",
+    ),
+    KernelEntry(
+        name="csa_padding_rows",
+        sources=("megatron/core/ops/attention/csa/padding_rows.py",),
+        tests=(
+            K + "test_csa_padding_rows.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
+        ),
+        kind="triton",
+        notes="Opt-in (MCORE_CSA2_FUSED_PAD_MASK) THD padding-row kernels: the padding-row list "
+        "(one program, a running cumsum over the flags), zeroing listed rows of up to three "
+        "tensors, saving and restoring them, and the masked row copy (MaskRows) for x, qr and "
+        "the CP boundary KV. Pure copies and stores of integer words, each output word written "
+        "by one program (duplicate list entries write equal values). test_csa_padding_rows "
+        "compares each kernel with the ATen path bit for bit (NaN, infinities and signed zeros "
+        "in padding rows; lists with unused, duplicate or no entries, capacity overflow; 4-, 2- "
+        "and 1-byte words; non-contiguous gradients) and replays them under contention and "
+        "from a CUDA graph; test_csa_packed_kernels runs both attention Functions with them "
+        "against masked_fill; test_csa2 runs the CSA2 stacks (CP 1 and 2, captured in one CUDA "
+        "graph) with the switch off and on: kernel inputs, outputs, losses, selections and "
+        "gradients match bit for bit.",
     ),
     KernelEntry(
         name="csa_teacher_lse",
@@ -1092,7 +1116,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "numerical CP parity is covered by test_dsv4_packed_cp.py. The opt-in device metadata "
         "checks (MCORE_CSA2_DEVICE_CHECKS) only validate; parity is in test_csa_packed_kernels, "
         "which also compares the packed attention autograd Function with in-place padding-row "
-        "zeroing (MCORE_CSA2_SPARSE_PAD_ZERO) against masked_fill bit for bit.",
+        "zeroing (MCORE_CSA2_SPARSE_PAD_ZERO) against masked_fill bit for bit. With "
+        "MCORE_CSA2_FUSED_PAD_MASK, both attention Functions save, zero and restore the "
+        "backward's padding rows with the csa_padding_rows kernels; test_csa_packed_kernels "
+        "compares them with masked_fill bit for bit.",
     ),
     KernelEntry(
         name="v41_engram_embedding",

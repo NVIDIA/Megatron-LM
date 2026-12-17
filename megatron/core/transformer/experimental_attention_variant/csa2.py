@@ -89,12 +89,14 @@ from .csa_utils.fused_sparse_attention import (
 from .csa_utils.packed_sparse_attention import csa_sparse_attn as packed_csa_sparse_attn
 from .csa_utils.packed_sparse_attention import get_flash_mla_topk_alignment
 from .csa_utils.thd_utils import (
+    FUSED_PAD_MASK,
     SPARSE_PAD_ZERO,
     CSA2THDCompressionLayout,
     CSA2THDLayout,
     build_csa2_thd_layout,
     get_thd_token_metadata,
     get_window_topk_idxs_thd,
+    mask_padding_rows,
     zero_padding_rows_,
 )
 
@@ -103,6 +105,15 @@ from .csa_utils.thd_utils import (
 def _zero_padding_rows(invalid: torch.Tensor, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
     """Zero THD padding rows out of place (``invalid`` broadcasts over each tensor)."""
     return tuple(t.masked_fill(invalid, 0) for t in tensors)
+
+
+@component("pad_mask")
+def _mask_padding_rows(
+    valid_rows: torch.Tensor, *tensors: torch.Tensor
+) -> tuple[torch.Tensor, ...]:
+    """:func:`_zero_padding_rows` of ``~valid_rows`` (flags of dim 0) with one kernel per tensor
+    and direction (MCORE_CSA2_FUSED_PAD_MASK); the same bits."""
+    return tuple(mask_padding_rows(t, valid_rows) for t in tensors)
 
 
 @component("pad_mask")
@@ -1747,7 +1758,10 @@ class CompressedSparseAttention2(MegatronModule):
         _, _, boundary_valid = get_thd_token_metadata(
             layout.cu_seqlens, layout.cu_seqlens_padded, boundary_rows
         )
-        (boundary_kv,) = _zero_padding_rows(~boundary_valid[:, None, None], boundary_kv)
+        if FUSED_PAD_MASK:
+            (boundary_kv,) = _mask_padding_rows(boundary_valid, boundary_kv)
+        else:
+            (boundary_kv,) = _zero_padding_rows(~boundary_valid[:, None, None], boundary_kv)
         local = torch.cat((boundary_kv, key), dim=0).squeeze(1)
         window = None
         if not self.use_fused_kernels or query.shape[0] == 0:
@@ -1841,11 +1855,18 @@ class CompressedSparseAttention2(MegatronModule):
                 raise ValueError(
                     "CSA2 THD hidden states and query latents must have shape [T, 1, dim]."
                 )
-            invalid = ~thd_layout.valid_tokens[:, None, None]
+            invalid = None if FUSED_PAD_MASK else ~thd_layout.valid_tokens[:, None, None]
             # Query and key are the large ones. x and qr also feed the indexer and the
             # compressor; keep them out of place.
             query, key = _zero_padding_rows_inplace(thd_layout.valid_tokens, query, key)
-            x, qr = _zero_padding_rows(invalid, x, qr)
+            if not FUSED_PAD_MASK:
+                x, qr = _zero_padding_rows(invalid, x, qr)
+            elif self.compress_ratio and (self.is_kv_source or self.is_index_source):
+                x, qr = _mask_padding_rows(thd_layout.valid_tokens, x, qr)
+            else:
+                # Only the compressor and the indexer of Full and Reindex layers read x and qr
+                # (_shared_global_attention); SWA and Reuse layers need no masked copies.
+                x = qr = None
         elif thd_layout is not None:
             raise ValueError("CSA2 THD layout requires packed sequence metadata.")
         elif query.ndim != 4 or query.shape[0] == 0:

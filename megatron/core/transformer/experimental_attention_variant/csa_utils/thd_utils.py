@@ -10,6 +10,7 @@ sequence registered in both sets of prefixes is processed as an ordinary sequenc
 
 import os
 from dataclasses import dataclass
+from typing import Callable
 
 import torch
 from torch import Tensor
@@ -112,6 +113,33 @@ def get_thd_compressed_group_indices(
 # Both write the same +0 values, so results are bit-identical.
 SPARSE_PAD_ZERO = env_flag("MCORE_CSA2_SPARSE_PAD_ZERO", True)
 
+# MCORE_CSA2_FUSED_PAD_MASK=1 (opt-in; read once at import) makes CSA2's THD padding-row work one
+# launch per step (up to three tensors each), with work that follows the padding rows instead of
+# whole tensors (the Triton kernels of megatron.core.ops.attention.csa.padding_rows): the
+# padding-row list (padding_rows), zeroing the listed rows (zero_rows_, zero_padding_rows_ and the
+# gradient hooks), saving and restoring the backward's rows (zero_backward_padding_rows_), and
+# masked copies (mask_padding_rows). CSA2 also masks x and qr only in the layers that read them
+# (its Full and Reindex layers). Every write is the same as the default path's (row copies as
+# integer words, +0 zeros), so results are bit-identical. Only contiguous CUDA tensors take the
+# kernels; others keep the ATen ops.
+FUSED_PAD_MASK = env_flag("MCORE_CSA2_FUSED_PAD_MASK", False)
+_PAD_KERNELS = None
+
+
+def _pad_kernels():
+    """The padding-row kernels, imported on first use (they need Triton)."""
+    global _PAD_KERNELS
+    if _PAD_KERNELS is None:
+        from megatron.core.ops.attention.csa import padding_rows as kernels
+
+        _PAD_KERNELS = kernels
+    return _PAD_KERNELS
+
+
+def _fused_pad_rows(*tensors: Tensor) -> bool:
+    """Whether the fused padding-row kernels handle ``tensors`` (MCORE_CSA2_FUSED_PAD_MASK)."""
+    return FUSED_PAD_MASK and all(t.is_cuda and t.is_contiguous() for t in tensors)
+
 
 def _pad_row_capacity() -> int:
     """Parse MCORE_CSA2_PAD_ROW_CAPACITY, a positive integer (default 512)."""
@@ -145,13 +173,16 @@ def padding_rows(invalid: Tensor) -> tuple[Tensor, Tensor]:
     invalid = invalid.reshape(-1)
     count = invalid.numel()
     capacity = PAD_ROW_CAPACITY
+    message = (
+        "CSA2 THD padding rows exceed MCORE_CSA2_PAD_ROW_CAPACITY; raise it or set "
+        "MCORE_CSA2_SPARSE_PAD_ZERO=0"
+    )
+    if invalid.dtype == torch.bool and _fused_pad_rows(invalid):
+        # The same list and device assert from one kernel (MCORE_CSA2_FUSED_PAD_MASK).
+        return _pad_kernels().padding_rows(invalid, capacity, message)
     position = invalid.cumsum(0) - 1
     if count:
-        torch._assert_async(
-            position[-1] < capacity,
-            "CSA2 THD padding rows exceed MCORE_CSA2_PAD_ROW_CAPACITY; raise it or set "
-            "MCORE_CSA2_SPARSE_PAD_ZERO=0",
-        )
+        torch._assert_async(position[-1] < capacity, message)
     slot = torch.where(invalid & (position < capacity), position, capacity)
     rows = torch.full((capacity + 1,), -1, dtype=torch.long, device=invalid.device)
     rows = rows.scatter(0, slot, torch.arange(count, device=invalid.device))[:capacity]
@@ -176,6 +207,9 @@ def zero_rows_(tensor: Tensor, rows: Tensor, keep: Tensor) -> Tensor:
     """
     if tensor.numel() == 0:
         # Empty THD batches: view(0, -1) is ambiguous, and padding_rows names row 0.
+        return tensor
+    if _fused_pad_rows(tensor):
+        _pad_kernels().zero_rows_((tensor,), rows, keep)
         return tensor
     flat = tensor.data.view(tensor.shape[0], -1)
     # where, not a 0/1 product: padding rows may hold NaN or inf, and NaN * 0 is NaN.
@@ -212,11 +246,48 @@ def zero_padding_rows_(invalid: Tensor, *tensors: Tensor) -> tuple[Tensor, ...]:
         """Zero the padding rows of an incoming gradient."""
         return zero_rows_(grad.contiguous(), rows, keep)
 
+    if _fused_pad_rows(*tensors):
+        # One launch for all of them (MCORE_CSA2_FUSED_PAD_MASK).
+        _pad_kernels().zero_rows_(tensors, rows, keep)
+    else:
+        for tensor in tensors:
+            zero_rows_(tensor, rows, keep)
     for tensor in tensors:
-        zero_rows_(tensor, rows, keep)
         if tensor.requires_grad:
             tensor.register_hook(zero_grad_rows)
     return tensors
+
+
+def zero_backward_padding_rows_(
+    q: Tensor, grad: Tensor, lse: Tensor, rows: Tensor, keep: Tensor
+) -> tuple[Tensor, Tensor, Callable[[], None]]:
+    """The packed attention backward's padding-row writes with the fused kernels
+    (MCORE_CSA2_FUSED_PAD_MASK, CUDA tensors): save the padding rows of ``grad`` and ``lse`` (one
+    launch), then zero them and those of ``q`` (if contiguous; one launch).
+
+    Returns the contiguous ``grad`` and ``lse`` for the kernel, and a callable that writes the
+    saved rows back in one launch (after the kernel: the gradient may be shared with another
+    autograd consumer, and ``lse`` is a saved tensor). Writes the same values as :func:`save_rows`,
+    :func:`zero_rows_` and :func:`restore_rows_` do, row by row.
+    """
+    kernels = _pad_kernels()
+    grad, lse = grad.contiguous(), lse.contiguous()
+    saved = kernels.save_rows((grad, lse), rows, keep)
+    kernels.zero_rows_((q, grad, lse) if q.is_contiguous() else (grad, lse), rows, keep)
+
+    def restore():
+        kernels.restore_rows_((grad, lse), rows, keep, saved)
+
+    return grad, lse, restore
+
+
+def mask_padding_rows(tensor: Tensor, valid_rows: Tensor) -> Tensor:
+    """``tensor.masked_fill(~valid_rows, 0)`` with ``valid_rows`` flagging dim 0, forward and
+    backward. With MCORE_CSA2_FUSED_PAD_MASK and a contiguous CUDA tensor, one kernel copies the
+    valid rows and zeroes the others (the same bits), in each direction."""
+    if valid_rows.dtype == torch.bool and _fused_pad_rows(tensor, valid_rows):
+        return _pad_kernels().MaskRows.apply(tensor, valid_rows)
+    return tensor.masked_fill(~valid_rows.view(-1, *[1] * (tensor.ndim - 1)), 0)
 
 
 # Device-side validation of packed THD metadata: every check is a compare/reduce plus a
