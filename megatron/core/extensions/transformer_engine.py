@@ -24,6 +24,7 @@ from typing_extensions import override
 from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
+from megatron.core.extensions import mxfp8_weight_swizzle_cache
 from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.parallel_state import (
@@ -1462,8 +1463,13 @@ class TELinear(te.pytorch.Linear):
         """Forward."""
         _is_first_microbatch = _resolve_is_first_microbatch(self)
         quant_context = _get_fp8_autocast_for_quant_params(self.te_quant_params, self.training)
+        weight_scales_context = (
+            mxfp8_weight_swizzle_cache.cached_weight_scales(self)
+            if mxfp8_weight_swizzle_cache.MXFP8_WEIGHT_SWIZZLE_CACHE
+            else nullcontext()
+        )
 
-        with quant_context:
+        with quant_context, weight_scales_context:
             out = super().forward(x, is_first_microbatch=_is_first_microbatch)
         self.is_first_microbatch = False
 
@@ -1718,8 +1724,13 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
         # input; the residual tensor retained by TransformerLayer remains FP32.
         if x.dtype != self.layer_norm_weight.dtype:
             x = x.to(self.layer_norm_weight.dtype)
+        weight_scales_context = (
+            mxfp8_weight_swizzle_cache.cached_weight_scales(self)
+            if mxfp8_weight_swizzle_cache.MXFP8_WEIGHT_SWIZZLE_CACHE
+            else nullcontext()
+        )
 
-        with quant_context:
+        with quant_context, weight_scales_context:
             out = super().forward(x, is_first_microbatch=_is_first_microbatch)
 
         self.is_first_microbatch = False

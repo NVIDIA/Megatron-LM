@@ -11,6 +11,7 @@ contention; the bare TE modules are what the model-level suite composes, so a re
 localises to one kernel family.
 """
 
+import importlib
 import inspect
 import os
 from types import SimpleNamespace
@@ -915,6 +916,70 @@ class TestTEWrappers:
             contention=True,
             what=f"TELayerNormColumnParallelLinear[{normalization}]",
         )
+
+    @pytest.mark.internal
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(not _IS_BLACKWELL, reason="MXFP8 parameters need Blackwell")
+    def test_te_layernorm_column_parallel_linear_cached_swizzled_mxfp8_replays(self, monkeypatch):
+        """MCORE_MXFP8_WEIGHT_SWIZZLE_CACHE through the fused norm + linear wrapper: each replay
+        starts a step, so it refreshes the cached swizzled scales of the MXFP8 primary weight,
+        and the forward and dgrad GEMMs read them (the column-parallel wrapper is replayed in
+        test_mxfp8_weight_swizzle_cache.py)."""
+        from megatron.core.extensions import mxfp8_weight_swizzle_cache as swizzle_cache
+
+        if not swizzle_cache.HAVE_TE_MXFP8_SWIZZLE:
+            pytest.skip("Transformer Engine lacks swizzle_scales_for_gemm_")
+        monkeypatch.setattr(swizzle_cache, "MXFP8_WEIGHT_SWIZZLE_CACHE", True)
+        for name in swizzle_cache._TE_MODULES:
+            te_module = importlib.import_module(name)
+            # Records the current function, so that teardown removes the installed wrapper.
+            monkeypatch.setattr(te_module, "quantize_weight", te_module.quantize_weight)
+        seeded()
+        config = _config(
+            fp8="e4m3",
+            fp8_recipe=Fp8Recipe.mxfp8,
+            fp8_param=True,
+            gradient_accumulation_fusion=True,
+            normalization="RMSNorm",
+        )
+        with get_fp8_context(config, 0, is_init=True):
+            linear = TELayerNormColumnParallelLinear(
+                HIDDEN,
+                3 * HIDDEN,
+                config=config,
+                init_method=init_method_normal(0.02),
+                gather_output=False,
+                bias=False,
+                skip_bias_add=False,
+                is_expert=False,
+            ).cuda()
+        weight = linear.weight
+        assert is_mxfp8tensor(weight)
+        weight.main_grad = torch.zeros(weight.shape, dtype=torch.float32, device="cuda")
+        weight.grad_added_to_main_grad = False
+
+        class Step(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = linear
+
+            def forward(self, x):
+                self.linear.is_first_microbatch = True
+                with get_fp8_context(config, 0):
+                    return self.linear(x)[0]
+
+        x = torch.randn(
+            TOKENS // 2, 2, HIDDEN, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        assert_module_replays_bit_exact(
+            Step(),
+            (x,),
+            replays=3,
+            contention=True,
+            what="TELayerNormColumnParallelLinear with cached swizzled MXFP8 weight scales",
+        )
+        cache = getattr(weight, swizzle_cache.CACHE_ATTR)
+        assert cache.operand is not None and cache.operand._with_gemm_swizzled_scales
 
     @pytest.mark.parametrize("normalization", ["LayerNorm", "RMSNorm"])
     def test_te_norm_replays(self, normalization):

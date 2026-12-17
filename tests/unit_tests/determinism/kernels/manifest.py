@@ -396,11 +396,35 @@ KERNELS: Tuple[KernelEntry, ...] = (
             K + "test_te_wrappers.py",
             C + "test_fp8_determinism.py",
             K + "test_runtime_cp_attention.py",
+            K + "test_mxfp8_weight_swizzle_cache.py",
         ),
         kind="te-wrapper",
         notes="TE Linear / LayerNormLinear / Norm / GroupedLinear / DotProductAttention / fused RoPE replayed standalone; "
         "FP8/FP4 recipes in the model-level suite. Runtime CP binding and restoration are "
-        "replayed through packed SelfAttention in test_runtime_cp_attention.py.",
+        "replayed through packed SelfAttention in test_runtime_cp_attention.py. The Linear and "
+        "LayerNormLinear forwards' MCORE_MXFP8_WEIGHT_SWIZZLE_CACHE hook "
+        "(mxfp8_weight_swizzle_cache) is replayed in test_mxfp8_weight_swizzle_cache.py and "
+        "test_te_wrappers.py.",
+    ),
+    KernelEntry(
+        name="mxfp8_weight_swizzle_cache",
+        sources=("megatron/core/extensions/mxfp8_weight_swizzle_cache.py",),
+        tests=(
+            K + "test_mxfp8_weight_swizzle_cache.py",
+            K + "test_te_wrappers.py",
+            "tests/unit_tests/extension/test_mxfp8_weight_swizzle_cache.py",
+        ),
+        kind="dispatch",
+        notes="Opt-in (MCORE_MXFP8_WEIGHT_SWIZZLE_CACHE=1): on the first microbatch of a step, "
+        "TE's swizzle_scales_for_gemm_ (the scale swizzle TE's GEMM runs) writes the scales of "
+        "an MXFP8 primary weight into a staging buffer, which a device copy moves into "
+        "persistent buffers; TE Linear/LayerNormLinear forward and dgrad GEMMs then read them "
+        "instead of swizzling per GEMM. Replayed bit-exactly under contention through "
+        "TEColumnParallelLinear (test_mxfp8_weight_swizzle_cache.py) and "
+        "TELayerNormColumnParallelLinear (test_te_wrappers.py); the extension test compares "
+        "outputs, input gradients and main_grad with the switch off and on across in-place "
+        "weight updates, for TELinear, the column/row-parallel wrappers and "
+        "TELayerNormColumnParallelLinear, eagerly and in one CUDA graph over all microbatches.",
     ),
     KernelEntry(
         name="dsv4_rmsnorm_into_halo_buffer",
