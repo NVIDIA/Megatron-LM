@@ -1209,6 +1209,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_teacher_lse.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/csa2_context_parallel.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/thd_utils.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/"
+            "csa2_shared_layouts.py",
         ),
         tests=(
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
@@ -1217,6 +1219,8 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
             K + "test_component_nvtx.py",
             K + "test_csa_packed_kernels.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/"
+            "test_csa2_shared_cp_layout.py",
         ),
         kind="triton",
         notes="CPU owner-gradient and packed-capacity contracts, plus window/sink teacher GPU parity "
@@ -1263,7 +1267,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "selections with the default bit for bit, and runs the CSA2 stacks with the measured "
         "config's switches (CP 1 and 2, eager and replayed from one CUDA graph, whose memcpy "
         "nodes it counts) and chained V4.1 TransformerLayers (CP 2) with the switches off and on: "
-        "kernel inputs, outputs, losses, selections and gradients match bit for bit.",
+        "kernel inputs, outputs, losses, selections and gradients match bit for bit. The opt-in "
+        "MCORE_CSA2_SHARED_CP_LAYOUT (csa2_shared_layouts: the compression layout, under CP the "
+        "CP compression layout and the compressor's projection maps, built by the first KV source "
+        "of each ratio and kept on the forward's CSA2State for the later ones) launches no new "
+        "kernel: test_csa2_shared_cp_layout compares the shared layouts and maps with per-layer "
+        "builds field by field (CP 1, 2 and 4, ratio 1 and 2, padded packings, "
+        "MCORE_CSA2_COPY_KERNELS off and on), and runs the CSA2 stacks (CP 1 and 2, kernel inputs "
+        "recorded) and chained V4.1 TransformerLayers with both ratios (CP 1, 2 and 4, main_grad, "
+        "eager and replayed from one CUDA graph) with the measured switches and the copy-kernel "
+        "switches (MCORE_CSA2_COPY_KERNELS, MCORE_CSA2_FUSED_GROUP_MASKS) off and on: outputs, "
+        "losses, selections and gradients match bit for bit, and no cached tensor changes by the "
+        "end of the backward.",
     ),
     KernelEntry(
         name="csa_device_copy",

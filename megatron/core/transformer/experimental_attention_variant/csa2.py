@@ -24,10 +24,7 @@ from megatron.core.env_flags import env_flag
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.ops._backends import require
-from megatron.core.ops.attention.csa.compressor_projection import (
-    compact_cp_projection,
-    cp_projection_maps,
-)
+from megatron.core.ops.attention.csa.compressor_projection import compact_cp_projection
 from megatron.core.ops.attention.csa.cudnn_pooling import get_cudnn_r2_pool
 from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -65,10 +62,7 @@ from .csa_utils.csa2_candidates import (
     candidate_blocks_from_scores,
     fused_candidate_blocks,
 )
-from .csa_utils.csa2_context_parallel import (
-    CSA2CPCompressionLayout,
-    build_csa2_cp_compression_layout,
-)
+from .csa_utils.csa2_context_parallel import CSA2CPCompressionLayout
 from .csa_utils.csa2_indexer import (
     CSA2IndexerInputs,
     fused_candidate_topk,
@@ -76,6 +70,12 @@ from .csa_utils.csa2_indexer import (
     fused_csa2_indexer_loss,
     fused_csa2_indexer_sparse_attn,
     prepare_csa2_indexer_inputs,
+)
+from .csa_utils.csa2_shared_layouts import (
+    SHARED_CP_LAYOUT,
+    shared_compression_layout,
+    shared_cp_compression_layout,
+    shared_projection_maps,
 )
 from .csa_utils.csa2_shared_state import (
     CSA2SharedStatePlan,
@@ -585,6 +585,7 @@ class CSA2Compressor(MegatronModule):
         thd_layout: CSA2THDLayout | None = None,
         input_is_sanitized: bool = False,
         boundary_hidden: torch.Tensor | None = None,
+        layout_cache: CSA2State | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, CSA2THDCompressionLayout | CSA2CPCompressionLayout]:
         """Compress SBHD input or return THD latents with their physical layout.
 
@@ -597,6 +598,8 @@ class CSA2Compressor(MegatronModule):
         unused tokens, including incomplete groups, are cleared before Linear.
         CP requires ``boundary_hidden`` from DSv4's exchange and returns local
         latents plus a ``CSA2CPCompressionLayout`` describing local/global rows.
+        ``layout_cache``, the forward's CSA2State (MCORE_CSA2_SHARED_CP_LAYOUT), keeps the
+        compression layout and CP projection maps for the forward's later KV sources.
         """
         if packed_seq_params is not None or thd_layout is not None:
             if x.ndim != 3 or x.shape[1] != 1:
@@ -613,11 +616,15 @@ class CSA2Compressor(MegatronModule):
                 if boundary_hidden is None:
                     raise ValueError("CSA2 CP compression requires the DSv4 left boundary")
                 return self._forward_thd_cp(
-                    x, boundary_hidden, thd_layout, input_is_sanitized=input_is_sanitized
+                    x,
+                    boundary_hidden,
+                    thd_layout,
+                    input_is_sanitized=input_is_sanitized,
+                    layout_cache=layout_cache,
                 )
             return self._forward_thd(
                 x,
-                thd_layout.for_compression(self.compress_ratio),
+                shared_compression_layout(layout_cache, thd_layout, self.compress_ratio),
                 thd_layout.cu_seqlens_padded,
                 input_is_sanitized=input_is_sanitized,
             )
@@ -693,17 +700,21 @@ class CSA2Compressor(MegatronModule):
             if linear is not None
         )
 
-    def _forward_thd_cp(self, x, boundary_hidden, token_layout, *, input_is_sanitized=False):
+    def _forward_thd_cp(
+        self, x, boundary_hidden, token_layout, *, input_is_sanitized=False, layout_cache=None
+    ):
         """Project original local/halo storage before compacting narrow KV/gate.
 
         Reuse the caller's sanitized local hidden rather than saving a separate
         hidden-size compact allocation. Both
         projections share the source/inverse maps and the small sanitized halo.
+        With a ``layout_cache`` (MCORE_CSA2_SHARED_CP_LAYOUT) the layout and maps are built
+        once per CSA2State and ratio.
         """
         if boundary_hidden.ndim != x.ndim or boundary_hidden.shape[1:] != x.shape[1:]:
             raise ValueError("CSA2 compressor boundary must match local hidden dimensions")
-        layout = build_csa2_cp_compression_layout(
-            token_layout, self.compress_ratio, boundary_hidden.shape[0]
+        layout = shared_cp_compression_layout(
+            layout_cache, token_layout, self.compress_ratio, boundary_hidden.shape[0]
         )
         if self._cp_requires_single_projection():
             # FSDP may set overwrite_main_grad only inside Linear's pre-forward
@@ -713,7 +724,8 @@ class CSA2Compressor(MegatronModule):
             )
         else:
             halo_rows = self.compress_ratio
-            sources, inverse = cp_projection_maps(
+            sources, inverse = shared_projection_maps(
+                layout_cache,
                 layout.local.source_indices,
                 layout.local.valid_groups,
                 boundary_hidden.shape[0],
@@ -1426,6 +1438,8 @@ class CompressedSparseAttention2(MegatronModule):
                     thd_layout=thd_layout,
                     input_is_sanitized=True,
                     boundary_hidden=boundary_hidden,
+                    # MCORE_CSA2_SHARED_CP_LAYOUT: layouts and maps built once per state.
+                    **({"layout_cache": state} if SHARED_CP_LAYOUT else {}),
                 )
                 if isinstance(local_layout, CSA2CPCompressionLayout):
                     cp_layout = local_layout
