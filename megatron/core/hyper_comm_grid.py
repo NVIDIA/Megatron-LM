@@ -206,12 +206,7 @@ class HyperCommGrid:
         self._views[name] = _RankViewSpec(name, shape[:], dim_names[:], shared_dims[:])
 
     def create_pg(
-        self,
-        dims: Union[str, list[str]],
-        *,
-        view: Optional[str] = None,
-        use_local_synchronization: Optional[bool] = None,
-        **kwargs: Any,
+        self, dims: Union[str, list[str]], *, view: Optional[str] = None, **kwargs: Any
     ) -> dist.ProcessGroup | None:
         r"""Create a process group based on a list of dimension names
 
@@ -223,13 +218,8 @@ class HyperCommGrid:
         Args:
             dims: Name of leading dimensions to create process group
             view: Optional registered rank view name. Defaults to the base view.
-            use_local_synchronization: Optional per-call override for rank-local process-group
-                creation. Defaults to ``self.use_local_synchronization``.
 
-        Keyword arguments are directly passed into new_subgroups_by_enumeration(). The docstring
-        is copied from new_subgroups_by_enumeration().
-
-        Keyword args from `dist.new_subgroups_by_enumeration`:
+        Keyword arguments passed to `dist.new_group` or `dist.new_subgroups_by_enumeration`:
             timeout (timedelta, optional): see `init_process_group` for details and default value.
             pg_options (ProcessGroupOptions, optional): process group options
                 specifying what additional options need to be passed in during
@@ -264,15 +254,10 @@ class HyperCommGrid:
                 f"has already been created before."
             )
 
-        effective_local_sync = (
-            self.use_local_synchronization
-            if use_local_synchronization is None
-            else use_local_synchronization
-        )
         # A partial grid would skip creation on outsiders. Enumerate its groups
         # in global order so the next full-grid rendezvous stays aligned.
         if (
-            can_use_local_sync(effective_local_sync, self.backend)
+            can_use_local_sync(self.use_local_synchronization, self.backend)
             and dist.is_initialized()
             and self.rank_offset == 0
             and self.size == dist.get_world_size()
