@@ -36,7 +36,7 @@ def _ergo_128k_config(dataset_cls: type[GPTDatasetConfig]) -> PretrainConfigCont
     transformer = model.transformer
     transformer.tensor_model_parallel_size = 1
     transformer.pipeline_model_parallel_size = 1
-    transformer.context_parallel_size = 32
+    transformer.context_parallel_size = 16
     transformer.expert_model_parallel_size = 16
     transformer.expert_tensor_parallel_size = 1
     transformer.sequence_parallel = False
@@ -66,7 +66,7 @@ def _ergo_128k_config(dataset_cls: type[GPTDatasetConfig]) -> PretrainConfigCont
 
     return PretrainConfigContainer(
         model=model,
-        train=TrainingConfig(train_iters=25, micro_batch_size=1, global_batch_size=4),
+        train=TrainingConfig(train_iters=25, micro_batch_size=1, global_batch_size=8),
         validation=ValidationConfig(eval_iters=0),
         optimizer=OptimizerConfig(
             optimizer="adam", lr=1e-5, min_lr=1e-5, bf16=True, params_dtype=torch.bfloat16

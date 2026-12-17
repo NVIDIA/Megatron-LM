@@ -1,7 +1,7 @@
 # Amazon Ergo at 128K on GB300
 
 The pretraining and packed SFT recipes use 128 GB300s with TP=PP=ETP=1,
-CP=32, EP=16 and four data-parallel replicas. Each step processes four 131,072-token
+CP=16, EP=16 and eight data-parallel replicas. Each step processes eight 131,072-token
 samples or packs, one per replica. Megatron FSDP v2 shards parameters, gradients
 and optimizer state. The recipes disable prefetch and recompute one complete
 Ergo block at a time to limit peak memory.
@@ -61,6 +61,20 @@ For a sustained throughput measurement, skip the first five iterations and
 divide the total model FLOPs for steps 6–25 by their elapsed seconds, 128 GPUs
 and `1e12`. SFT throughput depends on the lengths of the packed conversations.
 
+## Choose a context parallel size
+
+At CP=16 each GPU handles 8,192 token slots per step. Each step processes
+1,048,576 slots across the 128 GPUs. If you need a global batch of four or
+more memory headroom, append these overrides after the final `bash` above.
+
+```bash
+model.transformer.context_parallel_size=32 train.global_batch_size=4
+```
+
+Both configurations use all-gather for context parallelism. Ergo has eight
+key/value heads, so pure Ulysses all-to-all supports at most CP=8. Ring
+attention is unavailable for the sliding-window layers in this setup.
+
 ## Train on your data
 
 Append overrides to the `srun` command after the final `bash`. For pretraining,
@@ -90,10 +104,11 @@ or `checkpoint.load=/checkpoints/run`, respectively.
 
 ## Use the FP32 all-to-all path and check a replay
 
-For the original EP=32 configuration, append these overrides after the final
+For the original CP=32, EP=32 configuration, append these overrides after the final
 `bash`. Resetting the unused flex backend clears the NCCL EP requirement.
 
 ```bash
+model.transformer.context_parallel_size=32 train.global_batch_size=4 \
 model.transformer.expert_model_parallel_size=32 \
 model.transformer.moe_token_dispatcher_type=alltoall \
 model.transformer.moe_flex_dispatcher_backend=deepep \
