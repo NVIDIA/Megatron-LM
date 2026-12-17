@@ -35,6 +35,19 @@ this file → applicable style guidance → review).
     migration fallback
   - Prefer passing a `ProcessGroupCollection` or explicit
     `torch.distributed.ProcessGroup` from the caller
+- Quantization that silently skips custom recipes in `megatron/core`
+  production code
+  - Flag new code that decides whether or how to quantize from `config.fp8` or
+    `config.fp4` alone, or opens its own Transformer Engine autocast with a
+    recipe it builds for FP8 or FP4 only: a `--custom-recipe` run then
+    executes that path in BF16 without an error
+  - Expect contexts from `quantization.context.get_quantization_context` (or
+    `get_quantization_disabled_context`), recipes from
+    `extensions.te_quantization.get_te_quantization_recipe`, and
+    `quantization.utils.is_quantization_enabled` for "is quantization on";
+    ruff (`TID251`) already rejects direct imports of the FP8/FP4 helpers
+  - A feature that cannot support custom recipes must reject
+    `custom_recipe` in `TransformerConfig` validation instead
 - GPU kernel changes without a determinism test
   - If the PR adds or changes a GPU kernel (Triton kernel,
     `jit_fuser`/`torch.compile` function, CUDA extension, Transformer Engine

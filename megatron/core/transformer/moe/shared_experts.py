@@ -19,8 +19,8 @@ from megatron.core.extensions.transformer_engine import (
     _get_fused_linears_quant_context,
     get_te_weight_local_shape,
 )
-from megatron.core.fp4_utils import get_fp4_recipe
-from megatron.core.fp8_utils import get_fp8_recipe
+from megatron.core.fp4_utils import get_fp4_recipe  # noqa: TID251
+from megatron.core.fp8_utils import get_fp8_recipe  # noqa: TID251
 from megatron.core.fusions.fused_bias_geglu import bias_geglu_impl
 from megatron.core.fusions.fused_bias_gelu import bias_gelu_impl
 from megatron.core.fusions.fused_bias_swiglu import bias_swiglu_impl

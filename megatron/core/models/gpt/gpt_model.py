@@ -15,7 +15,7 @@ from megatron.core.config_logger import has_config_logger_enabled, log_config_to
 from megatron.core.context_parallel import ContextParallelBatch
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
-from megatron.core.fp8_utils import get_fp8_recipe, is_mxfp8_output_proj_active
+from megatron.core.fp8_utils import get_fp8_recipe, is_mxfp8_output_proj_active  # noqa: TID251
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings import YarnRotaryEmbedding

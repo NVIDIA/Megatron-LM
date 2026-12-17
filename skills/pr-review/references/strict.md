@@ -85,6 +85,24 @@ caller for diff analysis.
   it to `megatron/training` or other training-loop code unless the PR opts into
   that migration.
 
+### Quantization recipe resolution
+
+- In `megatron/core` production code, quantization must resolve FP8, FP4 and
+  custom recipes through one path. Flag new code that decides whether or how to
+  quantize from `config.fp8` or `config.fp4` alone, or that opens its own
+  Transformer Engine autocast with a recipe it builds for FP8 or FP4 only: a
+  `--custom-recipe` run then executes that path in BF16 without an error.
+- Expect contexts from `quantization.context.get_quantization_context` (or
+  `get_quantization_disabled_context`), recipes from
+  `extensions.te_quantization.get_te_quantization_recipe`, and
+  `quantization.utils.is_quantization_enabled` for "is quantization on".
+  Ruff (`TID251`) already rejects direct imports of the FP8/FP4 helpers; this
+  check covers the attribute branching and custom autocasts it cannot see.
+- A feature that cannot support custom recipes must reject `custom_recipe` in
+  `TransformerConfig` validation, so the gap fails loudly.
+- Do not flag code that is FP8- or FP4-specific by nature (FP8 format, delayed
+  scaling amax state, FP8 parameter storage) or that only disables quantization.
+
 ### Mandatory check: unused new variables / arguments
 
 - For each changed file, list newly added identifiers (function args, config fields, locals).

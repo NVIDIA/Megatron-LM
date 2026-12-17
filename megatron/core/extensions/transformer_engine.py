@@ -2471,7 +2471,8 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
         output_dtype: Optional[torch.dtype] = None,
     ):
         """Run TE MXFP8 output projection. Returns ``(output, bias)``."""
-        from megatron.core.fp8_utils import get_fp8_context
+        # The MXFP8 output projection is FP8/FP4-only; validation rejects custom recipes.
+        from megatron.core.fp8_utils import get_fp8_context  # noqa: TID251
 
         if weight is not None and weight is not self.weight:
             raise RuntimeError("TE MXFP8 output projection does not support runtime weight.")
@@ -4359,17 +4360,12 @@ if HAVE_TE and is_te_min_version("1.13.0"):
                         qfactory=make_nvfp4_ue5m3_quantizer
                     )
                     self._recipe.enable_cutedsl_fused_grouped_mlp = True
-                elif self.config.fp8:
-                    # Recipe helpers import TE linear wrappers, so keep these imports lazy.
-                    from megatron.core.fp8_utils import get_fp8_recipe
-
-                    self._recipe = get_fp8_recipe(self.config)
-                elif self.config.fp4:
-                    from megatron.core.fp4_utils import get_fp4_recipe
-
-                    self._recipe = get_fp4_recipe(self.config)
                 else:
-                    self._recipe = None
+                    # Recipe helpers import TE linear wrappers, so keep this import lazy.
+                    from megatron.core.extensions.te_quantization import get_te_quantization_recipe
+
+                    # FP8, FP4 or custom recipe; None when quantization is disabled.
+                    self._recipe = get_te_quantization_recipe(self.config)
             recipe = self._recipe
 
             if self._fused_impl is None:
