@@ -35,7 +35,7 @@ import inspect
 import types
 import weakref
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import partial
 from typing import TYPE_CHECKING, Optional, Tuple
 
 import torch
@@ -54,7 +54,10 @@ from megatron.core.extensions.transformer_engine import (
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.backends import LocalSpecProvider
-from megatron.core.models.common.embeddings.rotary_pos_embedding import RotaryEmbedding
+from megatron.core.models.common.embeddings.rotary_pos_embedding import (
+    RotaryCacheKey,
+    RotaryEmbedding,
+)
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.attention import SelfAttention, SelfAttentionSubmodules
@@ -2097,10 +2100,28 @@ class Gemma4RotaryEmbedding(RotaryEmbedding):
             return (rope_local, rope_global)
         return self._forward_cached(max_seq_len, offset, packed_seq)
 
-    @lru_cache(maxsize=32)
     def _forward_cached(
         self, max_seq_len: int, offset: int = 0, packed_seq: bool = False
     ) -> tuple[Tensor, Tensor]:
-        rope_global = super().forward(max_seq_len, offset, packed_seq, None)
-        rope_local = self.rope_local.forward(max_seq_len, offset, packed_seq, None)
-        return (rope_local, rope_global)
+        device, emb_dtype = (
+            self._cache_device_and_dtype() if hasattr(self, "inv_freq") else (None, None)
+        )
+        key = RotaryCacheKey.from_params(
+            self._get_cache_owner(),
+            "gemma4_pair",
+            {
+                "seq_len": max_seq_len,
+                "offset": offset,
+                "packed_seq": packed_seq,
+                "device": device,
+                "dtype": emb_dtype,
+            },
+        )
+        return self._cache.get(
+            key,
+            seq_len=max_seq_len,
+            compute=lambda: (
+                self.rope_local.forward(max_seq_len, offset, packed_seq, None),
+                super(Gemma4RotaryEmbedding, self).forward(max_seq_len, offset, packed_seq, None),
+            ),
+        )
