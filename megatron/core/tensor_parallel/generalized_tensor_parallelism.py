@@ -2116,9 +2116,9 @@ class GTPShardedParam(torch.nn.Parameter):
                     "cache.get() would return stale data. Check the chain's "
                     "_need_weight_prefetch flag and issuer's prefetch logic."
                 )
-        # This handoff marker is specific to CUDA graphs: capture-side wait_async_comms retires
-        # the producer's host tracking handle and sets it. In eager execution, the consumer
-        # retires the handle directly instead.
+        # Handoff marker set when an AG's host handle was already retired before consume
+        # (capture-side wait_async_comms or eager _peek_gathered_weight) so _prefetch_available()
+        # knows the gather is ready. In normal eager/intra-graph consume, retire inline below.
         _was_drained = getattr(self, "_already_ag_drained", False)
         if _was_drained:
             # The producer already retired host tracking (ag_event was recorded at issue time).
@@ -3328,8 +3328,9 @@ def wait_async_comms(
     operations belong to the producer graph. Partial graphs use ``external=True`` to emit
     event-record and event-wait nodes that preserve the dependency
     between separately captured graphs at replay. The host must launch the producer graph before
-    the consumer graph so its record is the one observed by the wait. An AG handoff marker prevents
-    the consumer from re-draining host tracking; the consumer still waits on the event.
+    the consumer graph so its record is the one observed by the wait. An AG handoff marker tells
+    the consumer's ``_prefetch_available()`` that the gather is already ready after its host
+    handle was retired; the consumer still waits on the event.
     When requested, an RS result is also accumulated into ``main_grad`` before graph completion.
     Full-iteration graphs use internal events because the producer and consumer are in one
     graph, exposing their dependencies to capture-time allocator reuse.
