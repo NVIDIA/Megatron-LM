@@ -1403,14 +1403,18 @@ class TestRoutingPolicies:
         assert coord._kv_handoff_request_ids == {11}
         assert coord._pending_counts[0] == 1
 
-        HANDLERS[Headers.ABORT_REQUEST](coord, b"client-A", [Headers.ABORT_REQUEST.value, 7], [])
+        abort = [Headers.ABORT_REQUEST.value, 7]
+        HANDLERS[Headers.ABORT_REQUEST](coord, b"client-A", abort, [])
+        destination, metadata = coord.router_socket.send_multipart.call_args.args[0]
+        assert destination == b"rank-0"
+        assert msgpack.unpackb(metadata) == [Headers.ABORT_REQUEST.value, 11, True]
         assert coord._pending_kv_handoff_aborts == {11}
         coord.router_socket.send_multipart.reset_mock()
         coord._handle_rank_registration(b"rank-0")
         coord.router_socket.send_multipart.assert_called_once()
         destination, metadata = coord.router_socket.send_multipart.call_args.args[0]
         assert destination == b"rank-0"
-        assert msgpack.unpackb(metadata) == [Headers.ABORT_REQUEST.value, 11]
+        assert msgpack.unpackb(metadata) == [Headers.ABORT_REQUEST.value, 11, True]
         assert coord._pending_kv_handoff_aborts == {11}
 
         HANDLERS[Headers.REQUEST_ABORTED](
@@ -1424,6 +1428,41 @@ class TestRoutingPolicies:
         assert not coord._kv_handoff_request_ids
         assert not coord._pending_kv_handoff_aborts
         assert coord._pending_counts[0] == 0
+
+    def test_abort_after_reconnect_targets_unconfirmed_owner(self):
+        coord = _make_routing_coordinator(num_ranks=1)
+        coord.router_socket = unittest.mock.MagicMock()
+        coord.known_clients = {b"client-A"}
+        coord.client_request_to_request_id = {(b"client-A", 7): 11}
+        coord._kv_handoff_request_ids = {11}
+        coord._unconfirmed_kv_handoff_ranks = {11: b"rank-0"}
+
+        HANDLERS[Headers.ABORT_REQUEST](coord, b"client-A", [Headers.ABORT_REQUEST.value, 7], [])
+
+        coord.router_socket.send_multipart.assert_called_once()
+        destination, metadata = coord.router_socket.send_multipart.call_args.args[0]
+        assert destination == b"rank-0"
+        assert msgpack.unpackb(metadata) == [Headers.ABORT_REQUEST.value, 11, True]
+
+    @pytest.mark.parametrize(
+        "request_id,expected",
+        [(11, [Headers.ABORT_REQUEST.value, 11, True]), (12, [Headers.ABORT_REQUEST.value, 12])],
+    )
+    def test_abort_after_reconnect_with_surviving_assignment(self, request_id, expected):
+        coord = _make_routing_coordinator(num_ranks=1)
+        coord.router_socket = unittest.mock.MagicMock()
+        coord.known_clients = {b"client-A"}
+        coord.client_request_to_request_id = {(b"client-A", 7): request_id}
+        coord.request_id_to_rank = {11: b"rank-0", 12: b"rank-0"}
+        coord._kv_handoff_request_ids = {11}
+        coord._handle_rank_registration(b"rank-0")
+
+        HANDLERS[Headers.ABORT_REQUEST](coord, b"client-A", [Headers.ABORT_REQUEST.value, 7], [])
+
+        coord.router_socket.send_multipart.assert_called_once()
+        destination, metadata = coord.router_socket.send_multipart.call_args.args[0]
+        assert destination == b"rank-0"
+        assert msgpack.unpackb(metadata) == expected
 
     def test_late_partial_reply_is_ignored(self, caplog):
         coord = _make_routing_coordinator(num_ranks=1)

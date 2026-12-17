@@ -992,6 +992,7 @@ class CoordinatorMixin:
                 )
             elif header == Headers.ABORT_REQUEST:
                 request_id = int(data[1])
+                replay = bool(data[2]) if len(data) > 2 else False
                 if self.abort_kv_handoff(request_id):
                     continue
                 if request_id in getattr(self, "_failed_handoff_requests", ()) or any(
@@ -1023,8 +1024,10 @@ class CoordinatorMixin:
                             )
                     if not self._is_disaggregated_role("prefill"):
                         self._notify_request_aborted(request_id, source_safe=True)
-                elif not self._is_disaggregated_role("prefill") and request_id in getattr(
-                    self, "_confirmed_source_safe_requests", ()
+                elif (
+                    replay
+                    and not self._is_disaggregated_role("prefill")
+                    and request_id in getattr(self, "_confirmed_source_safe_requests", ())
                 ):
                     self._notify_request_aborted(request_id, source_safe=True)
             elif header == Headers.SET_GENERATION_EPOCH:

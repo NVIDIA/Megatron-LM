@@ -841,7 +841,7 @@ class DataParallelInferenceCoordinator:
                 or self.request_id_to_rank.get(request_id) == sender_identity
             ):
                 metadata = msgpack.packb(
-                    [Headers.ABORT_REQUEST.value, request_id], use_bin_type=True
+                    [Headers.ABORT_REQUEST.value, request_id, True], use_bin_type=True
                 )
                 if not self._send_to_engine(sender_identity, [metadata]):
                     break

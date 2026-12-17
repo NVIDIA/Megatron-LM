@@ -783,17 +783,18 @@ def handle_abort_request(coordinator, sender_identity, metadata, bodies):
         coordinator.disaggregated_runtime.abort_request(request_id)
         return
     assigned_rank = coordinator.request_id_to_rank.get(request_id)
-    if request_id in coordinator._kv_handoff_request_ids:
+    is_kv_handoff = request_id in coordinator._kv_handoff_request_ids
+    if is_kv_handoff:
         coordinator._pending_kv_handoff_aborts.add(request_id)
     if assigned_rank is None:
         assigned_rank = coordinator._unconfirmed_kv_handoff_ranks.get(request_id)
         if assigned_rank not in coordinator.identities_of_data_parallel_ranks:
             return
     if assigned_rank is not None:
-        coordinator._send_to_engine(
-            assigned_rank,
-            [msgpack.packb([Headers.ABORT_REQUEST.value, request_id], use_bin_type=True)],
-        )
+        abort = [Headers.ABORT_REQUEST.value, request_id]
+        if is_kv_handoff or request_id in coordinator._unconfirmed_kv_handoff_ranks:
+            abort.append(True)
+        coordinator._send_to_engine(assigned_rank, [msgpack.packb(abort, use_bin_type=True)])
 
 
 @message_handler(Headers.DISCONNECT)

@@ -245,7 +245,7 @@ def test_replayed_abort_only_acknowledges_retired_decode_request(role, terminal)
     engine = new_engine()
     socket = engine.socket_for_receiving_requests
     failed, quarantined, retired = 11, 12, 13
-    abort = [msgpack.packb([Headers.ABORT_REQUEST.value, retired])]
+    replay = [msgpack.packb([Headers.ABORT_REQUEST.value, retired, True])]
     if terminal == Headers.ENGINE_REPLY:
         engine.local_metadata_ledger_enabled = False
         engine.payload_stager = None
@@ -265,7 +265,7 @@ def test_replayed_abort_only_acknowledges_retired_decode_request(role, terminal)
     # A replacement can reuse the socket identity without owning the original import.
     replacement = new_engine()
     replacement_socket = replacement.socket_for_receiving_requests
-    replacement_socket.recv_multipart.side_effect = [abort, zmq.Again()]
+    replacement_socket.recv_multipart.side_effect = [replay, zmq.Again()]
     assert replacement.schedule_requests() == 1
     replacement_socket.send.assert_not_called()
 
@@ -273,7 +273,10 @@ def test_replayed_abort_only_acknowledges_retired_decode_request(role, terminal)
         # Unsafe handoffs take precedence even if a prior confirmation exists.
         engine._notify_request_aborted(failed, source_safe=True)
         engine._notify_request_aborted(quarantined, source_safe=True)
-        engine._failed_handoff_requests.add(failed)
+        if isinstance(engine._failed_handoff_requests, dict):
+            engine._failed_handoff_requests[failed] = Mock(request_id=failed)
+        else:
+            engine._failed_handoff_requests.add(failed)
         engine._quarantined_kv_imports.append(
             Mock(
                 request_id=quarantined,
@@ -285,9 +288,16 @@ def test_replayed_abort_only_acknowledges_retired_decode_request(role, terminal)
         )
     socket.send.reset_mock()
     socket.recv_multipart.side_effect = [
-        [msgpack.packb([Headers.ABORT_REQUEST.value, failed])],
-        [msgpack.packb([Headers.ABORT_REQUEST.value, quarantined])],
-        abort,
+        [msgpack.packb([Headers.ABORT_REQUEST.value, retired])],
+        zmq.Again(),
+    ]
+    assert engine.schedule_requests() == 1
+    socket.send.assert_not_called()
+
+    socket.recv_multipart.side_effect = [
+        [msgpack.packb([Headers.ABORT_REQUEST.value, failed, True])],
+        [msgpack.packb([Headers.ABORT_REQUEST.value, quarantined, True])],
+        replay,
         zmq.Again(),
     ]
 
@@ -305,7 +315,7 @@ def test_replayed_abort_only_acknowledges_retired_decode_request(role, terminal)
             msgpack.packb([1]),
             msgpack.packb([0]),
         ]
-        socket.recv_multipart.side_effect = [submit, abort, zmq.Again()]
+        socket.recv_multipart.side_effect = [submit, replay, zmq.Again()]
         assert engine.schedule_requests() == 2
         engine.add_request_with_kv_handoff.assert_called_once()
         socket.send.assert_not_called()
@@ -415,6 +425,7 @@ async def test_decode_disconnect_does_not_acknowledge_kv_handoff_source_safety(
             assert msgpack.unpackb(engine.socket.recv()) == [
                 Headers.ABORT_REQUEST.value,
                 server_request_id,
+                True,
             ]
         else:
             # The transport is still open, but the removed peer must not receive the abort.
