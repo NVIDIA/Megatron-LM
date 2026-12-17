@@ -46,6 +46,9 @@ from .thd_utils import (
     SPARSE_PAD_ZERO,
     CSA2THDCompressionLayout,
     CSA2THDLayout,
+    copy_into_,
+    lengths_with_padding_rows,
+    masked_fill_owned,
     padding_rows,
     restore_rows_,
     save_rows,
@@ -175,7 +178,10 @@ class CSA2IndexerInputs:
         offsets = torch.zeros_like(self.packed_metadata[0][:-1])
         if self.thd_layout is not None and self.thd_layout.cp_size > 1:
             cu_q = self.thd_layout.cu_seqlens_padded
-            offsets[: cu_q.numel() - 1] = (self.thd_layout.global_start - cu_q[:-1]).clamp_min(0)
+            # The slice assignment (copy_), with MCORE_CSA2_COPY_KERNELS a copy kernel.
+            copy_into_(
+                offsets[: cu_q.numel() - 1], (self.thd_layout.global_start - cu_q[:-1]).clamp_min(0)
+            )
         return offsets
 
     @cached_property
@@ -259,7 +265,10 @@ def prepare_csa2_indexer_inputs(
             raise ValueError("CSA2 indexer requires a matching THD compression layout")
         expected_k_shape = tuple(k.shape)
         starts = compressed_layout.cu_seqlens_padded[thd_layout.sequence_ids.clamp_min(0)].int()
-        visible = ((thd_layout.position_ids + 1) // ratio).masked_fill(~thd_layout.valid_tokens, 0)
+        # A new tensor of this call: masked in place with MCORE_CSA2_COPY_KERNELS.
+        visible = masked_fill_owned(
+            (thd_layout.position_ids + 1) // ratio, ~thd_layout.valid_tokens, 0
+        )
         visible = visible.int()
         valid, max_keys, shape = (
             thd_layout.valid_tokens,
@@ -1258,7 +1267,8 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
                     "in their dtype"
                 )
             kv = kv_buffer
-            kv[: local.shape[0]].copy_(local)
+            # MCORE_CSA2_COPY_KERNELS: a copy kernel instead of a memcpy node.
+            copy_into_(kv[: local.shape[0]], local)
         out, lse, _ = fused_sparse_attention._csa_fwd_flash_mla(
             q, kv, indices, scale, attn_sink=sink, topk_length=topk_length
         )
@@ -1308,9 +1318,8 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
         if topk_length is not None:
             if index_metadata is None:
                 indices = indices.clamp_min(0)
-                topk_length = topk_length.clone()
-                if q_padding_mask is not None:
-                    topk_length.masked_fill_(q_padding_mask, 1)
+                # clone and masked_fill_, or one torch.where (MCORE_CSA2_COPY_KERNELS).
+                topk_length = lengths_with_padding_rows(topk_length, q_padding_mask)
             else:
                 indices = index_metadata.backward_indices(indices)
                 topk_length = index_metadata.backward_length()
@@ -1351,7 +1360,7 @@ class _CSA2IndexerSparseAttn(torch.autograd.Function):
             else:
                 # Other consumers have written their local KV into the head since forward.
                 kv = ctx.kv_buffer
-                kv[: local.shape[0]].copy_(local)
+                copy_into_(kv[: local.shape[0]], local)
             restore = ()
             restore_fused = None
             if q_padding_mask is not None:

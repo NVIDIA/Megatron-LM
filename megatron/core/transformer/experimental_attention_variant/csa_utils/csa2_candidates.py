@@ -27,7 +27,7 @@ from megatron.core.ops.attention.csa.indexer_quantization import (
 )
 
 from . import fused_sparse_attention
-from .thd_utils import CSA2THDCompressionLayout, CSA2THDLayout
+from .thd_utils import COPY_KERNELS, CSA2THDCompressionLayout, CSA2THDLayout
 
 if TYPE_CHECKING:
     from .csa2_indexer import CSA2IndexerInputs
@@ -249,9 +249,17 @@ if HAVE_TRITON:
 
 @torch.no_grad()
 def _select_blocks(
-    scores: Tensor, visible: Tensor, topk_blocks: int, block_size: int
+    scores: Tensor,
+    visible: Tensor,
+    topk_blocks: int,
+    block_size: int,
+    *,
+    out_indices: Tensor | None = None,
+    out_lengths: Tensor | None = None,
 ) -> CSA2CandidateBlocks:
-    """Reduce one score chunk and reuse cuDNN radix selection on its block maxima."""
+    """Reduce one score chunk and reuse cuDNN radix selection on its block maxima.
+
+    ``out_indices`` / ``out_lengths``: see :func:`select_compact_positions`."""
     rows, width = scores.shape
     num_blocks = (width + block_size - 1) // block_size
     topk = min(topk_blocks, num_blocks)
@@ -273,29 +281,59 @@ def _select_blocks(
         32,
         triton.next_power_of_2(block_size),
     )
-    indices, lengths = select_compact_positions(block_scores, block_lengths, topk)
+    if out_indices is None and out_lengths is None:
+        indices, lengths = select_compact_positions(block_scores, block_lengths, topk)
+    else:
+        indices, lengths = select_compact_positions(
+            block_scores, block_lengths, topk, out_indices=out_indices, out_lengths=out_lengths
+        )
     return CSA2CandidateBlocks(indices, lengths, block_size)
 
 
 @torch.no_grad()
 def select_compact_positions(
-    scores: Tensor, valid_lengths: Tensor, topk: int
+    scores: Tensor,
+    valid_lengths: Tensor,
+    topk: int,
+    *,
+    out_indices: Tensor | None = None,
+    out_lengths: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Reuse radix Top-K and compact exact winners with stable boundary ties.
 
     FP32 score rows must be 32-byte aligned; masked positions contain -inf.
     Valid output positions are sorted, followed by -1. Candidate block scores
     may contain +inf to retain the newest block.
+    ``out_indices`` (contiguous int32 [rows, topk]) and ``out_lengths`` (contiguous
+    [rows], ``valid_lengths``' dtype) receive the results in place of new tensors
+    (MCORE_CSA2_COPY_KERNELS: the caller's output rows, without a copy). The kernels
+    write every entry of both.
     """
     rows, score_stride = scores.shape
     if scores.stride(0) % 8 or scores.stride(1) != 1 or not 0 < topk <= score_stride:
         raise ValueError("Radix scores require aligned rows and 0 < topk <= row width")
+    if out_indices is not None and (
+        out_indices.shape != (rows, topk)
+        or out_indices.dtype != torch.int32
+        or not out_indices.is_contiguous()
+    ):
+        raise ValueError("out_indices must be a contiguous int32 [rows, topk] tensor")
+    if out_lengths is not None and (
+        out_lengths.shape != valid_lengths.shape
+        or out_lengths.dtype != valid_lengths.dtype
+        or not out_lengths.is_contiguous()
+    ):
+        raise ValueError("out_lengths must be a contiguous tensor like valid_lengths")
     fused_sparse_attention._ensure_dsa_namespace()
     result = fused_sparse_attention._DSA.indexer_top_k_wrapper(
         scores, valid_lengths, top_k=topk, next_n=1, return_val=False
     )
-    indices = torch.empty((rows, topk), dtype=torch.int32, device=scores.device)
-    lengths = torch.empty_like(valid_lengths)
+    indices = (
+        torch.empty((rows, topk), dtype=torch.int32, device=scores.device)
+        if out_indices is None
+        else out_indices
+    )
+    lengths = torch.empty_like(valid_lengths) if out_lengths is None else out_lengths
     _compact_blocks_kernel[(rows,)](
         scores,
         result["indices"],
@@ -452,12 +490,31 @@ def fused_candidate_blocks(
             aligned = triton.cdiv(max(scores.shape[1], token_width), 8) * 8
             if scores.stride(0) % 8 or aligned > scores.shape[1]:
                 token_scores = F.pad(scores, (0, aligned - scores.shape[1]), value=-torch.inf)
-            selected_tokens, _ = select_compact_positions(
-                token_scores, visible[start:end], token_width
+            if COPY_KERNELS:
+                # The chunk's selections land in their output rows (no memcpy node).
+                select_compact_positions(
+                    token_scores,
+                    visible[start:end],
+                    token_width,
+                    out_indices=token_indices[start:end],
+                )
+                del token_scores
+            else:
+                selected_tokens, _ = select_compact_positions(
+                    token_scores, visible[start:end], token_width
+                )
+                token_indices[start:end].copy_(selected_tokens)
+                del token_scores, selected_tokens
+        if topk_blocks and COPY_KERNELS:
+            _select_blocks(
+                scores[:, :max_k],
+                visible[start:end],
+                topk_blocks,
+                block_size,
+                out_indices=indices[start:end],
+                out_lengths=lengths[start:end],
             )
-            token_indices[start:end].copy_(selected_tokens)
-            del token_scores, selected_tokens
-        if topk_blocks:
+        elif topk_blocks:
             selected = _select_blocks(
                 scores[:, :max_k], visible[start:end], topk_blocks, block_size
             )

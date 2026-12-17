@@ -293,6 +293,124 @@ def mask_padding_rows(tensor: Tensor, valid_rows: Tensor) -> Tensor:
     return tensor.masked_fill(~valid_rows.view(-1, *[1] * (tensor.ndim - 1)), 0)
 
 
+# MCORE_CSA2_COPY_KERNELS=1 (opt-in; read once at import) removes the device-to-device memcpy
+# nodes that CSA2's own code puts into a captured CUDA graph (in CSA2's full-iteration graph the
+# device idles about 1.3 us after a memcpy node against 0.55 us between two kernels):
+# out-of-place masked_fill on integer metadata the code has just computed (each a clone, i.e. a
+# memcpy node, and a kernel) runs in place on that temporary (masked_fill_owned): the packed
+# token metadata, the compression layouts, the CP projection maps and the indexer's visible
+# counts; the backward lengths (clone and masked_fill_) become one torch.where; the shared-KV
+# buffer's head and tail copies and the layout's prefix snapshots run as a Triton copy kernel
+# (megatron.core.ops.attention.csa.device_copy: integer words, bit for bit); and the candidate
+# source writes each chunk's selections straight into its output rows. Every value is the same,
+# so outputs and gradients are bit-identical.
+COPY_KERNELS = env_flag("MCORE_CSA2_COPY_KERNELS", False)
+
+# MCORE_CSA2_FUSED_GROUP_MASKS=1 (opt-in; read once at import) runs the compressor's and the
+# indexer's own row masks (masked_fill(~valid, 0) over the rows of compressed groups or tokens:
+# the CP halo rows and the pooling inputs and output, the normalized latent, the indexer's key
+# latent, the THD RoPE outputs, the sequence-major gather of the shared K and the indexer
+# inputs) with MCORE_CSA2_FUSED_PAD_MASK's MaskRows kernel
+# (megatron.core.ops.attention.csa.padding_rows), forward and backward: one launch each way
+# instead of a memcpy node (two for some [C, 1, 512] latents) and a strided masked_fill pass.
+# Valid rows are copied as integer words and invalid rows written as +0, as masked_fill does,
+# so results are bit-identical. Only contiguous CUDA tensors take the kernel.
+FUSED_GROUP_MASKS = env_flag("MCORE_CSA2_FUSED_GROUP_MASKS", False)
+_COPY_KERNEL_MODULE = None
+
+
+def _device_copy():
+    """The copy kernel module, imported on first use (it needs Triton)."""
+    global _COPY_KERNEL_MODULE
+    if _COPY_KERNEL_MODULE is None:
+        from megatron.core.ops.attention.csa import device_copy
+
+        _COPY_KERNEL_MODULE = device_copy
+    return _COPY_KERNEL_MODULE
+
+
+def masked_fill_owned(tensor: Tensor, mask: Tensor, value) -> Tensor:
+    """``tensor.masked_fill(mask, value)`` of a temporary the caller has just computed and owns
+    (no other reference reads it later; no autograd). With MCORE_CSA2_COPY_KERNELS the fill runs
+    in place on it (no memcpy node). ``mask`` must broadcast to ``tensor``'s shape."""
+    if COPY_KERNELS:
+        return tensor.masked_fill_(mask, value)
+    return tensor.masked_fill(mask, value)
+
+
+def copy_into_(dst: Tensor, src: Tensor) -> Tensor:
+    """``dst.copy_(src)``; with MCORE_CSA2_COPY_KERNELS a copy kernel instead of a memcpy node
+    for contiguous CUDA tensors (no autograd: callers copy into workspace buffers)."""
+    if COPY_KERNELS and _device_copy_supported(dst, src):
+        return _device_copy().copy_(dst, src)
+    return dst.copy_(src)
+
+
+def _device_copy_supported(dst: Tensor, src: Tensor) -> bool:
+    return (
+        dst.is_cuda
+        and src.is_cuda
+        and dst.dtype == src.dtype
+        and dst.shape == src.shape
+        and dst.is_contiguous()
+        and src.is_contiguous()
+    )
+
+
+def clone_metadata(tensor: Tensor) -> Tensor:
+    """``tensor.clone()`` of non-differentiable metadata; with MCORE_CSA2_COPY_KERNELS a copy
+    kernel instead of a memcpy node for contiguous CUDA tensors."""
+    if COPY_KERNELS and tensor.is_cuda and tensor.is_contiguous():
+        return _device_copy().clone(tensor)
+    return tensor.clone()
+
+
+# 0-dim ones per (device, dtype) for lengths_with_padding_rows: torch.where with a Python scalar
+# materializes it on the device with a fill kernel per call; a CUDA 0-dim tensor made outside
+# graph capture (and kept alive for the graphs that read it) needs none.
+_ONES: dict = {}
+
+
+def _one(like: Tensor) -> Tensor | int:
+    key = (like.device, like.dtype)
+    one = _ONES.get(key)
+    if one is None:
+        if like.is_cuda and torch.cuda.is_current_stream_capturing():
+            return 1  # first use inside a capture: the scalar (one more kernel), no cached tensor
+        one = _ONES[key] = torch.ones((), dtype=like.dtype, device=like.device)
+    return one
+
+
+def lengths_with_padding_rows(topk_length: Tensor, q_padding_mask: Tensor | None) -> Tensor:
+    """``topk_length`` with the padding rows set to 1 (cuDNN DSA's backward lengths), as a new
+    tensor: ``clone`` and ``masked_fill_``, or one ``torch.where`` kernel with
+    MCORE_CSA2_COPY_KERNELS (the same values, no memcpy node)."""
+    if COPY_KERNELS and q_padding_mask is not None:
+        return torch.where(q_padding_mask, _one(topk_length), topk_length)
+    length = topk_length.clone()
+    if q_padding_mask is not None:
+        length.masked_fill_(q_padding_mask, 1)
+    return length
+
+
+def mask_group_rows(tensor: Tensor, valid_rows: Tensor) -> Tensor:
+    """``tensor.masked_fill(~valid_rows, 0)`` with ``valid_rows`` flagging dim 0, forward and
+    backward, for the MCORE_CSA2_FUSED_GROUP_MASKS call sites (which check the switch): with a
+    bool ``valid_rows`` of one flag per row and a contiguous CUDA tensor, one MaskRows kernel
+    each way (the same bits), else masked_fill."""
+    if (
+        valid_rows.dtype == torch.bool
+        and valid_rows.ndim == 1
+        and valid_rows.numel() == tensor.shape[0]
+        and tensor.is_cuda
+        and valid_rows.is_cuda
+        and tensor.is_contiguous()
+        and valid_rows.is_contiguous()
+    ):
+        return _pad_kernels().MaskRows.apply(tensor, valid_rows)
+    return tensor.masked_fill(~valid_rows.view(-1, *[1] * (tensor.ndim - 1)), 0)
+
+
 # Device-side validation of packed THD metadata: every check is a compare/reduce plus a
 # torch._assert_async launch, about 17 per layout build, captured CUDA graphs included. The
 # checks never change a tensor, and a failing one aborts the CUDA context without a Python
@@ -339,7 +457,12 @@ def get_thd_token_metadata(
     positions = global_rows - cu_seqlens_padded[sequence_ids].to(torch.int64)
     assigned = (global_rows >= 0) & (global_rows < cu_seqlens_padded[-1])
     valid = assigned & (positions < cu_seqlens.diff()[sequence_ids])
-    return sequence_ids.masked_fill(~assigned, -1), positions.masked_fill(~valid, 0), valid
+    # Both are new tensors of this function (bucketize/clamp_max and the subtraction).
+    return (
+        masked_fill_owned(sequence_ids, ~assigned, -1),
+        masked_fill_owned(positions, ~valid, 0),
+        valid,
+    )
 
 
 @dataclass(frozen=True)
@@ -418,7 +541,8 @@ class CSA2THDLayout:
         )
         # Keep DSv4's physical addresses while excluding groups past the logical
         # sequence length. Dummy sequences remain ordinary logical segments.
-        sources = sources.to(torch.int64).masked_fill(~assigned[:, None], 0)
+        # (sources, the product below and sequence_ids are new tensors of this call.)
+        sources = masked_fill_owned(sources.to(torch.int64), ~assigned[:, None], 0)
         if self.cp_size == 1:
             source_valid = self.valid_tokens[sources]
         else:
@@ -426,8 +550,8 @@ class CSA2THDLayout:
                 self.cu_seqlens, self.cu_seqlens_padded, sources
             )
         valid_groups = assigned & source_valid.all(dim=-1)
-        positions = (local_groups.to(torch.int64) * ratio).masked_fill(~valid_groups, 0)
-        sequence_ids = sequence_ids.masked_fill(~assigned, -1)
+        positions = masked_fill_owned(local_groups.to(torch.int64) * ratio, ~valid_groups, 0)
+        sequence_ids = masked_fill_owned(sequence_ids, ~assigned, -1)
 
         return CSA2THDCompressionLayout(
             ratio=ratio,
@@ -572,8 +696,8 @@ def build_csa2_thd_layout(
 
     # Snapshot metadata so a shared state cannot silently observe a subsequent
     # microbatch's in-place replacement of static cumulative-length buffers.
-    cu_q = cu_q.clone()
-    physical_q = physical_q.clone()
+    cu_q = clone_metadata(cu_q)
+    physical_q = clone_metadata(physical_q)
     rows = (
         torch.arange(total_tokens, device=cu_q.device, dtype=torch.int64) + cp_rank * total_tokens
     )

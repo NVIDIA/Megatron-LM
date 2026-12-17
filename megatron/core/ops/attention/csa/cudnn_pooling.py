@@ -48,13 +48,16 @@ class _CudnnR2Pool(torch.autograd.Function):
         return grad_kv, grad_gate, None, None, None, None, None
 
 
-def _pool_r2(kv, gate, dtype, valid_groups=None, *, forward_fn, backward_fn):
+def _pool_r2(kv, gate, dtype, valid_groups=None, *, forward_fn, backward_fn, mask_rows=None):
     """Return fused BF16 pooling, or None when the native path is required.
 
     Batch/channel columns pool independently, so flattening them avoids a
     sequence/batch transpose. Softmax, products and accumulation stay FP32.
     The frontend also computes an unused atomic dAPE; strict determinism keeps
     the native path. Warm up each shape before CUDA Graph capture.
+    ``mask_rows(tensor, valid_groups)``, if given, replaces the three
+    ``masked_fill(~valid_groups, 0)`` over the groups (dim 0) with the same
+    values (MCORE_CSA2_FUSED_GROUP_MASKS passes the MaskRows kernel).
     """
     if (
         not kv.is_cuda
@@ -71,7 +74,10 @@ def _pool_r2(kv, gate, dtype, valid_groups=None, *, forward_fn, backward_fn):
     total, batch, dim = kv.shape
     if total % 2 or kv.numel() >= 2**31:
         return None
-    if valid_groups is not None:
+    if valid_groups is not None and mask_rows is not None:
+        kv = mask_rows(kv.reshape(-1, 2, batch, dim), valid_groups)
+        gate = mask_rows(gate.reshape(-1, 2, batch, dim), valid_groups)
+    elif valid_groups is not None:
         invalid = ~valid_groups[:, None, None, None]
         kv = kv.reshape(-1, 2, batch, dim).masked_fill(invalid, 0)
         gate = gate.reshape(-1, 2, batch, dim).masked_fill(invalid, 0)
@@ -82,7 +88,9 @@ def _pool_r2(kv, gate, dtype, valid_groups=None, *, forward_fn, backward_fn):
     ape = torch.zeros((2, batch * dim), device=kv.device, dtype=torch.float32)
     pooled = _CudnnR2Pool.apply(kv, gate, ape, cu, compressed_cu, forward_fn, backward_fn)
     pooled = pooled.reshape(total // 2, batch, dim)
-    if valid_groups is not None:
+    if valid_groups is not None and mask_rows is not None:
+        pooled = mask_rows(pooled, valid_groups)
+    elif valid_groups is not None:
         pooled = pooled.masked_fill(~valid_groups[:, None, None], 0)
     return pooled
 

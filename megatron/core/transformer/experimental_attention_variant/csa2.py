@@ -91,13 +91,17 @@ from .csa_utils.packed_sparse_attention import SparseIndexMetadata
 from .csa_utils.packed_sparse_attention import csa_sparse_attn as packed_csa_sparse_attn
 from .csa_utils.packed_sparse_attention import get_flash_mla_topk_alignment
 from .csa_utils.thd_utils import (
+    COPY_KERNELS,
+    FUSED_GROUP_MASKS,
     FUSED_PAD_MASK,
     SPARSE_PAD_ZERO,
     CSA2THDCompressionLayout,
     CSA2THDLayout,
     build_csa2_thd_layout,
+    copy_into_,
     get_thd_token_metadata,
     get_window_topk_idxs_thd,
+    mask_group_rows,
     mask_padding_rows,
     padding_rows,
     zero_padding_rows_,
@@ -336,7 +340,8 @@ class CSA2State:
         buffer = self.fused_kv_buffer
         if buffer is None or self.fused_kv_buffer_source is not flat or buffer.shape[0] != rows:
             buffer = flat.new_empty((rows, flat.shape[1]))
-            buffer[local.shape[0] :].copy_(flat.detach())
+            # MCORE_CSA2_COPY_KERNELS: a copy kernel instead of a memcpy node.
+            copy_into_(buffer[local.shape[0] :], flat.detach())
             self.fused_kv_buffer, self.fused_kv_buffer_source = buffer, flat
         return buffer
 
@@ -439,6 +444,9 @@ def apply_csa2_thd_rope(x, rotary_pos_emb, config, layout, cp_group, *, rotary_d
             mscale=1.0,
         )
         output = torch.cat((content, rotary), -1)
+    if FUSED_GROUP_MASKS:
+        # One MaskRows kernel each way instead of masked_fill's memcpy node and pass.
+        return mask_group_rows(output, valid)
     return output.masked_fill(~valid.reshape(-1, *([1] * (x.ndim - 1))), 0)
 
 
@@ -624,7 +632,13 @@ class CSA2Compressor(MegatronModule):
 
     def _pool_r2(self, latent, gate, dtype, valid_groups=None):
         if self._fused_r2_pool is not None:
-            pooled = self._fused_r2_pool(latent, gate, dtype, valid_groups)
+            if FUSED_GROUP_MASKS and valid_groups is not None:
+                # The pooling inputs' and output's group masks as MaskRows kernels.
+                pooled = self._fused_r2_pool(
+                    latent, gate, dtype, valid_groups, mask_rows=mask_group_rows
+                )
+            else:
+                pooled = self._fused_r2_pool(latent, gate, dtype, valid_groups)
             if pooled is not None:
                 return pooled
         return self._pool_r2_native(latent, gate, dtype, valid_groups)
@@ -667,6 +681,8 @@ class CSA2Compressor(MegatronModule):
             latent = latent * self.norm.weight
         else:
             latent = self.norm(latent)
+        if FUSED_GROUP_MASKS:
+            return mask_group_rows(latent, layout.valid_groups)
         return latent.masked_fill(~layout.valid_groups[:, None, None], 0)
 
     def _cp_requires_single_projection(self):
@@ -703,15 +719,22 @@ class CSA2Compressor(MegatronModule):
                 boundary_hidden.shape[0],
                 halo_rows,
                 x.shape[0],
+                inplace=COPY_KERNELS,
             )
             local = x
-            if not input_is_sanitized:
-                # Standalone calls may contain NaN padding. Attention forwards
-                # pass their already sanitized storage without another copy.
-                local = local.masked_fill((inverse[halo_rows:] < 0)[:, None, None], 0)
-            halo = boundary_hidden[-halo_rows:].masked_fill(
-                (inverse[:halo_rows] < 0)[:, None, None], 0
-            )
+            if FUSED_GROUP_MASKS:
+                # The same row masks as MaskRows kernels (forward and backward).
+                if not input_is_sanitized:
+                    local = mask_group_rows(local, inverse[halo_rows:] >= 0)
+                halo = mask_group_rows(boundary_hidden[-halo_rows:], inverse[:halo_rows] >= 0)
+            else:
+                if not input_is_sanitized:
+                    # Standalone calls may contain NaN padding. Attention forwards
+                    # pass their already sanitized storage without another copy.
+                    local = local.masked_fill((inverse[halo_rows:] < 0)[:, None, None], 0)
+                halo = boundary_hidden[-halo_rows:].masked_fill(
+                    (inverse[:halo_rows] < 0)[:, None, None], 0
+                )
             projections = []
             with get_fp8_disabled_context(self.config):
                 for linear in (self.linear_wkv, self.linear_wgate):
@@ -748,9 +771,14 @@ class CSA2Compressor(MegatronModule):
         )
         # Physical compaction includes logical padding; clear it before Linear
         # so a zero output gradient cannot multiply a saved NaN input in wgrad.
-        inputs = inputs.masked_fill(
-            ~layout.local.valid_groups.repeat_interleave(self.compress_ratio)[:, None, None], 0
-        )
+        if FUSED_GROUP_MASKS:
+            inputs = mask_group_rows(
+                inputs, layout.local.valid_groups.repeat_interleave(self.compress_ratio)
+            )
+        else:
+            inputs = inputs.masked_fill(
+                ~layout.local.valid_groups.repeat_interleave(self.compress_ratio)[:, None, None], 0
+            )
         latent, gate = self._project(inputs)
         if self.compress_ratio == 2:
             latent = self._pool_r2(latent, gate, x.dtype, layout.local.valid_groups)
@@ -775,16 +803,25 @@ class CSA2Compressor(MegatronModule):
                 layout.source_indices.flatten(),
                 layout.valid_groups[:, None].expand(-1, ratio).reshape(-1).int(),
             )
-            inputs = inputs.masked_fill((counts == 0)[:, None, None], 0)
+            if FUSED_GROUP_MASKS:
+                inputs = mask_group_rows(inputs, counts != 0)
+            else:
+                inputs = inputs.masked_fill((counts == 0)[:, None, None], 0)
         latent, gate = self._project(inputs)
         if ratio == 1:
             # r1 physical compressed addresses equal the original token addresses.
+            if FUSED_GROUP_MASKS:
+                return mask_group_rows(latent, layout.valid_groups)
             return latent.masked_fill(~layout.valid_groups[:, None, None], 0)
         # Unsupported frontend/device or deterministic mode: gather only the
         # smaller projections and retain the FP32-intermediate pooling reference.
-        invalid = ~layout.valid_groups[:, None, None, None]
-        latent = latent[layout.source_indices].masked_fill(invalid, 0)
-        gate = gate[layout.source_indices].masked_fill(invalid, 0)
+        if FUSED_GROUP_MASKS:
+            latent = mask_group_rows(latent[layout.source_indices], layout.valid_groups)
+            gate = mask_group_rows(gate[layout.source_indices], layout.valid_groups)
+        else:
+            invalid = ~layout.valid_groups[:, None, None, None]
+            latent = latent[layout.source_indices].masked_fill(invalid, 0)
+            gate = gate[layout.source_indices].masked_fill(invalid, 0)
         shape = (layout.capacity * ratio, 1, latent.shape[-1])
         return self._pool_r2(
             latent.reshape(shape), gate.reshape(shape), x.dtype, layout.valid_groups
@@ -904,7 +941,12 @@ class CSA2Indexer(MegatronModule):
                 or latent.device != thd_layout.valid_groups.device
             ):
                 raise ValueError("CSA2 indexer latent must match its THD compression layout.")
-            latent = latent.masked_fill(~thd_layout.valid_groups[:, None, None], 0)
+            if FUSED_GROUP_MASKS:
+                # Also the new tensor that linear_wk saves: the caller rotates the latent in
+                # place afterwards (apply_csa2_thd_rope).
+                latent = mask_group_rows(latent, thd_layout.valid_groups)
+            else:
+                latent = latent.masked_fill(~thd_layout.valid_groups[:, None, None], 0)
         with get_fp8_disabled_context(self.config):
             k, _ = self.linear_wk(latent)
         # An incomplete first compression group produces no key rows.
@@ -954,9 +996,13 @@ class CSA2Indexer(MegatronModule):
                 raise ValueError("CSA2 indexer compression ratio must match its THD layout.")
             if x.shape[:2] != (thd_layout.total_tokens, 1) or qr.shape[:2] != x.shape[:2]:
                 raise ValueError("CSA2 THD indexer inputs must have shape [total_tokens, 1, dim].")
-            invalid = ~thd_layout.valid_tokens[:, None, None]
-            x = x.masked_fill(invalid, 0)
-            qr = qr.masked_fill(invalid, 0)
+            if FUSED_GROUP_MASKS:
+                x = mask_group_rows(x, thd_layout.valid_tokens)
+                qr = mask_group_rows(qr, thd_layout.valid_tokens)
+            else:
+                invalid = ~thd_layout.valid_tokens[:, None, None]
+                x = x.masked_fill(invalid, 0)
+                qr = qr.masked_fill(invalid, 0)
         elif compressed_layout is not None:
             raise ValueError("CSA2 compressed THD layout requires a token layout.")
         if indexer_k is None:
@@ -973,7 +1019,10 @@ class CSA2Indexer(MegatronModule):
         if thd_layout is not None:
             if indexer_k.shape[:2] != (compressed_layout.capacity, 1):
                 raise ValueError("CSA2 shared indexer keys must match the THD compression layout.")
-            indexer_k = indexer_k.masked_fill(~compressed_layout.valid_groups[:, None, None], 0)
+            if FUSED_GROUP_MASKS:
+                indexer_k = mask_group_rows(indexer_k, compressed_layout.valid_groups)
+            else:
+                indexer_k = indexer_k.masked_fill(~compressed_layout.valid_groups[:, None, None], 0)
             q = apply_csa2_thd_rope(
                 q,
                 rotary_pos_emb,

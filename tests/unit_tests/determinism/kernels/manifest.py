@@ -1111,11 +1111,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_csa_packed_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
         ),
         kind="triton",
         notes="Compiled narrow CP projection gather and unique-source inverse gather. "
         "Bit-exact forward/backward replay and live-map graph replay cover r1/r2; CPU "
-        "compressor tests check hidden-storage ownership, NaN padding and wgrad accumulation.",
+        "compressor tests check hidden-storage ownership, NaN padding and wgrad accumulation. "
+        "cp_projection_maps(inplace=True) (MCORE_CSA2_COPY_KERNELS) masks its two new index "
+        "tensors in place; test_csa2_copy_nodes compares the maps with the default bit for bit.",
     ),
     KernelEntry(
         name="csa2_cudnn_r2_pool",
@@ -1123,10 +1126,14 @@ KERNELS: Tuple[KernelEntry, ...] = (
         tests=(
             K + "test_fused_triton_kernels.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
         ),
         kind="dispatch",
         notes="cuDNN ratio-2 forward/dKV/dGate replay with unused dAPE; native fallback under "
-        "strict determinism. BF16 padding and warmed CUDA Graph gradients are checked separately.",
+        "strict determinism. BF16 padding and warmed CUDA Graph gradients are checked separately. "
+        "With mask_rows (MCORE_CSA2_FUSED_GROUP_MASKS passes the csa_padding_rows MaskRows "
+        "kernel) the input and output group masks give the masked_fill path's bits, forward and "
+        "backward, in test_csa2_copy_nodes.",
     ),
     KernelEntry(
         name="csa2_shared_attention",
@@ -1143,6 +1150,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/experimental_attention_variant/test_csa2.py",
             "tests/unit_tests/transformer/experimental_attention_variant/"
             "test_csa2_reindex_chunk_rows.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
             K + "test_component_nvtx.py",
             K + "test_csa_packed_kernels.py",
         ),
@@ -1181,7 +1189,35 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "(chunks of 192 to 4096 rows, which run cuDNN's large-occupancy radix Top-K), on packed "
         "segments with ragged chunks, on rows whose candidates all tie, and through a "
         "Full/Reindex/Reuse stack; the larger chunks replay bit-exactly under contention and in a "
-        "CUDA graph.",
+        "CUDA graph. The opt-in MCORE_CSA2_COPY_KERNELS (integer metadata masked in place on the "
+        "new temporaries instead of through masked_fill's copy, backward lengths from one "
+        "torch.where, the candidate source's chunk results written straight into its output rows, "
+        "and the csa_device_copy kernel for the remaining device copies) and "
+        "MCORE_CSA2_FUSED_GROUP_MASKS (the compressor's and indexer's own row masks with the "
+        "csa_padding_rows MaskRows kernel) remove memcpy nodes without changing a value: "
+        "test_csa2_copy_nodes compares the layouts, maps, indexer inputs, masks and candidate "
+        "selections with the default bit for bit, and runs the CSA2 stacks with the measured "
+        "config's switches (CP 1 and 2, eager and replayed from one CUDA graph, whose memcpy "
+        "nodes it counts) and chained V4.1 TransformerLayers (CP 2) with the switches off and on: "
+        "kernel inputs, outputs, losses, selections and gradients match bit for bit.",
+    ),
+    KernelEntry(
+        name="csa_device_copy",
+        sources=("megatron/core/ops/attention/csa/device_copy.py",),
+        tests=(
+            K + "test_csa_device_copy.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
+        ),
+        kind="triton",
+        notes="Opt-in (MCORE_CSA2_COPY_KERNELS) copy of contiguous CUDA tensors as one Triton "
+        "launch instead of a cudaMemcpyAsync (a memcpy node in captured graphs): CSA2's shared-KV "
+        "buffer head and tail, the packed causal offsets and the layout's prefix snapshots. A "
+        "pure copy of integer words (8, 4, 2 or 1 bytes); each output word is written by one "
+        "program. test_csa_device_copy compares it with Tensor.copy_/clone bit for bit (NaN "
+        "payloads, infinities, signed zeros; odd sizes and offsets into a buffer; fallbacks), "
+        "checks the captured graph holds a kernel node instead of a memcpy node, and replays it "
+        "under contention and from a CUDA graph; test_csa2_copy_nodes runs the CSA2 stacks with "
+        "the switch off and on.",
     ),
     KernelEntry(
         name="csa_padding_rows",
@@ -1228,6 +1264,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_packed_cp.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_cp_halo_async.py",
             "tests/unit_tests/transformer/experimental_attention_variant/test_dsv4_qkv_glue.py",
+            "tests/unit_tests/transformer/experimental_attention_variant/test_csa2_copy_nodes.py",
         ),
         kind="triton",
         notes="Tensor-based packed layout, index sanitation and compiled KL. "
@@ -1250,7 +1287,10 @@ KERNELS: Tuple[KernelEntry, ...] = (
         "CUDA graph). "
         "With MCORE_CSA2_FUSED_PAD_MASK, both attention Functions save, zero and restore the "
         "backward's padding rows with the csa_padding_rows kernels; test_csa_packed_kernels "
-        "compares them with masked_fill bit for bit.",
+        "compares them with masked_fill bit for bit. With MCORE_CSA2_COPY_KERNELS the shared-KV "
+        "Functions copy the local KV into the buffer's head with the csa_device_copy kernel and "
+        "build the backward lengths with one torch.where; test_csa2_copy_nodes compares them and "
+        "the CSA2 stacks with the default bit for bit.",
     ),
     KernelEntry(
         name="v41_engram_embedding",

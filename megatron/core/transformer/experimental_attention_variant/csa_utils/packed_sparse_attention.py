@@ -34,6 +34,8 @@ from .fused_sparse_attention import _kl_loss_from_dense_scores
 from .thd_utils import (
     FUSED_PAD_MASK,
     SPARSE_PAD_ZERO,
+    copy_into_,
+    lengths_with_padding_rows,
     padding_rows,
     restore_rows_,
     save_rows,
@@ -167,10 +169,8 @@ class SparseIndexMetadata:
     def backward_length(self) -> Tensor:
         """``topk_length`` with padding rows set to 1 (out of cuDNN DSA's zero-tile path)."""
         if self._backward_length is None:
-            length = self.topk_length.clone()
-            if self.q_padding_mask is not None:
-                length.masked_fill_(self.q_padding_mask, 1)
-            self._backward_length = length
+            # clone and masked_fill_, or one torch.where (MCORE_CSA2_COPY_KERNELS).
+            self._backward_length = lengths_with_padding_rows(self.topk_length, self.q_padding_mask)
         return self._backward_length
 
     def pad_rows(self) -> Tuple[Tensor, Tensor]:
@@ -219,9 +219,8 @@ def _attention_forward(
     if topk_length is not None:
         if index_metadata is None:
             topk_idxs = topk_idxs.clamp_min(0)
-            topk_length = topk_length.clone()
-            if q_padding_mask is not None:
-                topk_length.masked_fill_(q_padding_mask, 1)
+            # clone and masked_fill_, or one torch.where (MCORE_CSA2_COPY_KERNELS).
+            topk_length = lengths_with_padding_rows(topk_length, q_padding_mask)
         else:
             topk_idxs = index_metadata.backward_indices(topk_idxs)
             topk_length = index_metadata.backward_length()
@@ -392,7 +391,8 @@ class CSASharedKVSparseAttnFunc(torch.autograd.Function):
                 "The shared KV buffer must hold the local rows, then the global rows, "
                 "in their dtype"
             )
-        kv_buffer[:rows].copy_(local_kv)
+        # MCORE_CSA2_COPY_KERNELS: a copy kernel instead of a memcpy node.
+        copy_into_(kv_buffer[:rows], local_kv)
         out, lse, _, topk_idxs = _attention_forward(
             ctx,
             q,
@@ -418,7 +418,7 @@ class CSASharedKVSparseAttnFunc(torch.autograd.Function):
         q, local_kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
         rows = local_kv.shape[0]
         kv = ctx.kv_buffer
-        kv[:rows].copy_(local_kv)
+        copy_into_(kv[:rows], local_kv)
         dq, dkv, d_sink = _attention_backward(ctx, q, kv, attn_sink, topk_idxs, out, lse, dO)
         return (dq, dkv[:rows], dkv[rows:], d_sink, *([None] * 7))[: ctx.num_forward_inputs]
 

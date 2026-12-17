@@ -6,18 +6,26 @@ import torch
 from torch import Tensor
 
 
-def cp_projection_maps(source_indices, valid_groups, full_halo_rows, halo_rows, local_rows):
+def cp_projection_maps(
+    source_indices, valid_groups, full_halo_rows, halo_rows, local_rows, *, inplace=False
+):
     """Build shared forward/inverse maps, excluding all logically padded groups.
 
     Compression groups do not overlap for CSA2 r1/r2. Each participating source
     therefore has exactly one compact row, so backward gathers instead of using
     an atomic scatter. Invalid compact rows never overwrite a real inverse entry.
+    ``inplace`` masks the two new index tensors in place instead of through
+    masked_fill's copy (MCORE_CSA2_COPY_KERNELS; the same values).
     """
     sources = source_indices.flatten() - (full_halo_rows - halo_rows)
     valid = valid_groups[:, None].expand_as(source_indices).flatten()
-    sources = sources.masked_fill(~valid, -1)
+    if inplace:
+        sources = sources.masked_fill_(~valid, -1)
+    else:
+        sources = sources.masked_fill(~valid, -1)
     inverse = torch.full((halo_rows + local_rows,), -1, dtype=torch.int64, device=sources.device)
-    rows = torch.arange(sources.numel(), device=sources.device).masked_fill(~valid, -1)
+    rows = torch.arange(sources.numel(), device=sources.device)
+    rows = rows.masked_fill_(~valid, -1) if inplace else rows.masked_fill(~valid, -1)
     if inverse.numel():
         inverse.scatter_reduce_(0, sources.clamp_min(0), rows, reduce="amax", include_self=True)
     return sources, inverse
