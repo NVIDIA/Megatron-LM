@@ -2140,7 +2140,7 @@ def _localize_redundant_extra_states(state_dict):
     dict_list_map_inplace(_maybe_localize, state_dict)
 
 
-def _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks):
+def _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks, layer_prefix_maps):
     """Present this rank's model chunks as one model to checkpoint handlers.
 
     For example, two chunks' local ``decoder.layers.0`` can appear as global
@@ -2150,8 +2150,7 @@ def _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks):
     """
     parameters = {}
     modules = {}
-    for chunk in model_chunks:
-        layer_prefixes = get_pp_global_layer_prefixes(chunk)
+    for chunk, layer_prefixes in zip(model_chunks, layer_prefix_maps):
         parameters_in_chunk = rename_pp_layer_keys(
             dict(chunk.named_parameters(remove_duplicate=False)), layer_prefixes
         )
@@ -2191,17 +2190,20 @@ def preprocess_fsdp_dtensor_state_dict(config, raw_state_dict, model):
     """
     state_dict = raw_state_dict.copy()
     model_chunks = model if isinstance(model, (list, tuple)) else [model]
+    layer_prefix_maps = [get_pp_global_layer_prefixes(chunk) for chunk in model_chunks]
     model_state_dict = {}
-    for chunk_index, chunk in enumerate(model_chunks):
+    for chunk_index, (chunk, layer_prefixes) in enumerate(zip(model_chunks, layer_prefix_maps)):
         model_key = "model" if len(model_chunks) == 1 else f"model{chunk_index}"
         if model_key in state_dict:
-            model_state_dict.update(
-                rename_pp_layer_keys(
-                    state_dict.pop(model_key), get_pp_global_layer_prefixes(chunk)
+            renamed_chunk = rename_pp_layer_keys(state_dict.pop(model_key), layer_prefixes)
+            duplicates = model_state_dict.keys() & renamed_chunk.keys()
+            if duplicates:
+                raise ValueError(
+                    f"Non-unique model state dict key across model chunks: {sorted(duplicates)[0]}"
                 )
-            )
+            model_state_dict.update(renamed_chunk)
     state_dict['model'] = model_state_dict
-    model = _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks)
+    model = _build_fsdp_dtensor_global_fqn_lookup(config, model_chunks, layer_prefix_maps)
 
     if 'optimizer' in state_dict:
         optimizer_names = list(state_dict['optimizer']['state'])
