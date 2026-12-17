@@ -4844,6 +4844,7 @@ class TestMultiTokenPredictionHybrid:
             assert kwargs["mtp_input_mask"] is mtp_input_mask
             assert kwargs["metric_avg_group"] is metric_avg_group
             assert kwargs["main_hidden_states"] is hidden_states
+            assert kwargs["mtp_loss_normalization_factor"] == 2.0
             assert kwargs["tp_group"] is model.tp_group
             return kwargs["main_hidden_states"]
 
@@ -4861,6 +4862,7 @@ class TestMultiTokenPredictionHybrid:
             loss_mask=loss_mask,
             mtp_input_mask=mtp_input_mask,
             compute_mtp_loss=compute_mtp_loss,
+            mtp_loss_normalization_factor=2.0,
         )
 
         expected_block_mask = mtp_input_mask if expected_mtp_calls else None
