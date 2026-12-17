@@ -62,51 +62,6 @@ class InferenceRequestRejected(InferenceRequestError, ValueError):
     """A non-transient admission error, mapped to HTTP 400 by Dynamo."""
 
 
-def build_sampling_params(request: GenerateRequest) -> SamplingParams:
-    """Translate one Dynamo generation request to Megatron sampling parameters.
-
-    Dynamo's selected generated-token log probabilities are supported with
-    ``logprobs=0``. Prompt and top-N log probabilities are rejected because
-    Megatron's current wire representation cannot satisfy Dynamo's schema.
-    """
-
-    sampling = request.get("sampling_options") or {}
-    stop = request.get("stop_conditions") or {}
-    params = SamplingParams()
-    params.seed = sampling.get("seed")
-    if sampling.get("temperature") is not None:
-        params.temperature = float(sampling["temperature"])
-    if sampling.get("top_p") is not None:
-        params.top_p = float(sampling["top_p"])
-    if sampling.get("top_k") is not None:
-        params.top_k = max(0, int(sampling["top_k"]))
-    if stop.get("max_tokens") is not None:
-        params.num_tokens_to_generate = int(stop["max_tokens"])
-    if stop.get("min_tokens", 0):
-        raise ValueError("Megatron Dynamo backend does not support nonzero min_tokens")
-    params.detokenize_stop_sequence = bool(sampling.get("include_stop_str_in_output", False))
-    if stop.get("stop"):
-        params.stop_words = list(stop["stop"])
-    stop_token_ids = sorted({int(t) for t in (stop.get("stop_token_ids") or [])})
-    if stop.get("ignore_eos"):
-        params.termination_id = -1
-    params.stop_token_ids = stop_token_ids or None
-    output = request.get("output_options") or {}
-    token_logprobs, prompt_logprobs = parse_logprob_options(output)
-    if prompt_logprobs is not None:
-        raise ValueError("Megatron Dynamo backend does not support prompt_logprobs")
-    if token_logprobs not in (None, 0):
-        raise ValueError(
-            "Megatron Dynamo backend supports selected-token logprobs only; use logprobs=0"
-        )
-    params.top_n_logprobs = 0
-    params.return_log_probs = token_logprobs == 0
-    params.skip_prompt_log_probs = True
-    params.detokenize_generations = False
-    params.add_attributes({})  # Normalizes the filters, e.g. temperature 0 to greedy.
-    return params
-
-
 class MegatronLLMEngine(LLMEngine):
     """Unified Dynamo backend for one Megatron DP replica."""
 
@@ -341,7 +296,7 @@ class MegatronLLMEngine(LLMEngine):
         token_ids = list(request.get("token_ids") or [])
         if not token_ids:
             raise ValueError("Megatron backend requires token_ids")
-        params = build_sampling_params(request)
+        params = self.build_sampling_params(request)
         params.add_attributes({"streaming_interval": self.config.streaming_interval})
         n = int((request.get("sampling_options") or {}).get("n") or 1)
         if n != 1:
@@ -472,6 +427,49 @@ class MegatronLLMEngine(LLMEngine):
                         self._release_aborted_handoff(stream.request_id, release)
                     )
 
+    def build_sampling_params(self, request: GenerateRequest) -> SamplingParams:
+        """Translate a Dynamo request to Megatron sampling parameters.
+
+        Supports selected-token logprobs (``logprobs=0``) only. Hosts may
+        override it; health probes reach it too, so pass ``is_probe`` requests
+        to ``super()``.
+        """
+        sampling = request.get("sampling_options") or {}
+        stop = request.get("stop_conditions") or {}
+        params = SamplingParams()
+        params.seed = sampling.get("seed")
+        if sampling.get("temperature") is not None:
+            params.temperature = float(sampling["temperature"])
+        if sampling.get("top_p") is not None:
+            params.top_p = float(sampling["top_p"])
+        if sampling.get("top_k") is not None:
+            params.top_k = max(0, int(sampling["top_k"]))
+        if stop.get("max_tokens") is not None:
+            params.num_tokens_to_generate = int(stop["max_tokens"])
+        if stop.get("min_tokens", 0):
+            raise ValueError("Megatron Dynamo backend does not support nonzero min_tokens")
+        params.detokenize_stop_sequence = bool(sampling.get("include_stop_str_in_output", False))
+        if stop.get("stop"):
+            params.stop_words = list(stop["stop"])
+        stop_token_ids = sorted({int(t) for t in (stop.get("stop_token_ids") or [])})
+        if stop.get("ignore_eos"):
+            params.termination_id = -1
+        params.stop_token_ids = stop_token_ids or None
+        output = request.get("output_options") or {}
+        token_logprobs, prompt_logprobs = parse_logprob_options(output)
+        if prompt_logprobs is not None:
+            raise ValueError("Megatron Dynamo backend does not support prompt_logprobs")
+        if token_logprobs not in (None, 0):
+            raise ValueError(
+                "Megatron Dynamo backend supports selected-token logprobs only; use logprobs=0"
+            )
+        params.top_n_logprobs = 0
+        params.return_log_probs = token_logprobs == 0
+        params.skip_prompt_log_probs = True
+        params.detokenize_generations = False
+        params.add_attributes({})  # Normalizes the filters, e.g. temperature 0 to greedy.
+        return params
+
     async def _stream_chunks(
         self, stream, prompt_token_ids: list[int], params: SamplingParams
     ) -> AsyncGenerator[GenerateChunk, None]:
@@ -519,6 +517,10 @@ class MegatronLLMEngine(LLMEngine):
                 }
                 if params.return_log_probs:
                     chunk["log_probs"] = log_probs
+                if final.get("policy_epoch") is not None:
+                    chunk["engine_data"] = {
+                        "policy_epoch": [list(boundary) for boundary in final["policy_epoch"]]
+                    }
                 completed = True
                 yield chunk
                 return

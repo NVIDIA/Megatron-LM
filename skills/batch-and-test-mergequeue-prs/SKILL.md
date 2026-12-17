@@ -97,7 +97,7 @@ description after pushes; pass bodies through files or structured API payloads.
 Use only `Run Merge-Queue jobs` as the batch's test-scope label. It selects the
 same configuration branch as an actual merge-group event: L1 functional tests
 with one repetition, normal training steps and golden comparisons, merge-group
-cadence filtering, full unit buckets, dev images, AWS H100 routing, MBridge L1,
+cadence filtering, full unit buckets, dev images, AWS H100 routing,
 and no NeMo RL downstream run. Do not inherit source PR scope, image, or
 downstream labels. Platform eligibility and PR approval controls still apply.
 See [mcore-cicd](../mcore-cicd/SKILL.md) for the shared configuration reference.
@@ -112,10 +112,9 @@ releases the run's `public-ci` gate. Verify that a
 - Inspect the configure job's actual outputs: expect `merge_queue_jobs=true`,
   `scope=L1`, `lightweight=false`, `n_repeat=1`, `cadence=mergegroup`,
   `cadence_bypass=false`, `unit_testmon_eligible=false`, `lts=false`,
-  `run_functional=true`, `run_h100_functional=true`, `run_mbridge=true`,
-  `mbridge_suite=L1`, and `run_nemo_rl=false`. GB200 functional jobs retain their
-  existing approval, unit-test, maintainer, and feature gates; downstream feature
-  gates still apply.
+  `run_functional=true`, `run_h100_functional=true`, and
+  `run_nemo_rl=false`. GB200 functional jobs retain their
+  existing approval, unit-test, maintainer, and feature gates.
 - CI may test a synthetic merge SHA rather than the source head. Record it and
   compare its tree with the expected source patches on its actual upstream base.
   Do not call a different or stale revision validated.
